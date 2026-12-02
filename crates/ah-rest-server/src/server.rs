@@ -2209,6 +2209,13 @@ impl Server {
                 post(handlers::inbox::claim_inbox_item)
                     .delete(handlers::inbox::release_inbox_item_claim),
             )
+            // POST /inbox/items/:itemId/stop-manager - the user stops the
+            // Manager's activity on a waiting item (specs/REST-Service/API.md
+            // § Stop the Manager's activity on an item; FM25 S7, B35)
+            .route(
+                "/inbox/items/:item_id/stop-manager",
+                post(handlers::inbox::stop_inbox_item_manager),
+            )
             // Federated-Remote-Daemon M2: the coarse lifecycle feed a local
             // daemon follows for its index of this server's sessions.
             .route(

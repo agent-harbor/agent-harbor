@@ -280,6 +280,19 @@ pub trait FleetUpstream: Send + Sync {
         Err(FleetUpstreamError::UnknownServer(server.to_string()))
     }
 
+    /// Stop the Manager's activity on `server`'s inbox item `item_id`, for
+    /// the user (its `POST /api/v1/inbox/items/{itemId}/stop-manager`): the
+    /// stop is taken where the item's claims are held. A refusal is the
+    /// server's, relayed.
+    async fn stop_manager(
+        &self,
+        server: &str,
+        item_id: &str,
+    ) -> Result<ah_rest_api_contract::InboxManagerStopped, FleetUpstreamError> {
+        let _ = item_id;
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
     /// Send `server` a Manager's decision about its session `session_id`
     /// (its `POST /api/v1/sessions/{id}/manager-decision`): only the decision
     /// crosses servers, and the owner checks the claim, the wait and the

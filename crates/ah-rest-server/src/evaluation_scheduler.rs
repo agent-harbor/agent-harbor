@@ -1218,13 +1218,19 @@ impl ManagerItemEvaluator {
     }
 
     /// Evaluate `item` at `now_ms`, `elapsed` into its elapsed schedule,
-    /// as `planned`.
+    /// as `planned`, until `cancel` is cancelled: the user answered the
+    /// item's session or stopped the Manager on it, or the item left the
+    /// inbox (`specs/Manager-Agent.md` § The evaluation scheduler, "The
+    /// user's send wins"). A cancelled evaluation drops the Manager's turn
+    /// (an LLM request ends, a spawned Manager session is ended), delivers
+    /// nothing, and releases its claim.
     pub(crate) async fn evaluate(
         &self,
         item: &WaitingItem,
         planned: PlannedEvaluation,
         now_ms: u64,
         elapsed: Duration,
+        cancel: tokio_util::sync::CancellationToken,
     ) -> Evaluated {
         let mut decision_time = None;
         // No double decisions: the item is claimed before it is decided, and
@@ -1236,6 +1242,12 @@ impl ManagerItemEvaluator {
         // stops its own scheduler and every other one; a claim held here
         // would stop no one ("Sessions on other servers").
         let claims = &self.state.config.inbox_claims;
+        // The user's send and stop are heard here as well as in the run
+        // loop, which may be busy reading the merged inbox when they come
+        // (a fleet server's read can take seconds): the evaluation ends at
+        // once, not after that read (review of FM25 S7). Subscribed before
+        // the claim, so a send that ends the claim is not missed.
+        let mut cancellations = claims.cancellations();
         let not_evaluated = |why: String| Evaluated {
             outcome: EvaluationOutcome::NotEvaluated(why),
             decision_time: None,
@@ -1272,14 +1284,28 @@ impl ManagerItemEvaluator {
         if site.is_none() && claims.decisions().answered(&item.id, item.request_id.as_deref()) {
             return not_evaluated("a decision was delivered to the item already".into());
         }
+        // An item the operator holds (the user answered it, or stopped the
+        // Manager on it) is theirs: its point is used up, as a deferral's,
+        // and the item is not retried a minute later.
+        let operators = |held: &str| Evaluated {
+            outcome: EvaluationOutcome::Deferred(format!("the operator holds the item{held}")),
+            decision_time: None,
+        };
         let evaluating = match &site {
             None => match claims.claim(&item.id, &self.claimant, now_ms) {
-                Ok(claim) => Evaluating {
-                    now_ms,
-                    elapsed,
-                    claim_expires_at_ms: claim.expires_at_ms,
-                    remote_lease_ms: None,
-                },
+                Ok(claim) => {
+                    // The inbox stream's readers see the Manager composing.
+                    self.state.inbox.change_signal().notify_waiters();
+                    Evaluating {
+                        now_ms,
+                        elapsed,
+                        claim_expires_at_ms: claim.expires_at_ms,
+                        remote_lease_ms: None,
+                    }
+                }
+                Err(held) if held.claimant == crate::inbox_claims::OPERATOR_CLAIMANT => {
+                    return operators("");
+                }
                 Err(held) => return not_evaluated(format!("claimed by {}", held.claimant)),
             },
             Some(site) => match self.claim_on(site, item).await {
@@ -1292,6 +1318,11 @@ impl ManagerItemEvaluator {
                     claim_expires_at_ms: now_ms.saturating_add(millis(claims.lifetime())),
                     remote_lease_ms: Some(claim_ms(&claim)),
                 },
+                Ok(InboxClaimOutcome::Held(held))
+                    if held.claimant == crate::inbox_claims::OPERATOR_CLAIMANT =>
+                {
+                    return operators(&format!(" on {site}"));
+                }
                 Ok(InboxClaimOutcome::Held(held)) => {
                     return not_evaluated(format!("claimed by {} on {site}", held.claimant));
                 }
@@ -1302,23 +1333,47 @@ impl ManagerItemEvaluator {
                 }
             },
         };
-        let outcome = match self
-            .try_evaluate(
+        let session_cancelled = async {
+            loop {
+                match cancellations.recv().await {
+                    Ok(session_id) if session_id == item.session_id => return,
+                    // Another session's; or fallen behind, which the run loop
+                    // makes good by checking the operator's holds.
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            }
+        };
+        let cancelled = || {
+            Ok(EvaluationOutcome::NotEvaluated(
+                "cancelled: the user answered or stopped the Manager, or the item left the inbox"
+                    .into(),
+            ))
+        };
+        let evaluated = tokio::select! {
+            biased;
+            () = cancel.cancelled() => cancelled(),
+            () = session_cancelled => cancelled(),
+            evaluated = self.try_evaluate(
                 item,
                 planned,
                 evaluating,
                 site.as_ref(),
                 consent,
                 &mut decision_time,
-            )
-            .await
-        {
+            ) => evaluated,
+        };
+        let outcome = match evaluated {
             Ok(outcome) => outcome,
             Err(error) => EvaluationOutcome::NotEvaluated(format!("failed: {error}")),
         };
         match &site {
             None => {
-                claims.release(&item.id, &self.claimant);
+                if claims.release(&item.id, &self.claimant) {
+                    self.state.inbox.change_signal().notify_waiters();
+                }
             }
             Some(site) => self.release_on(site, &item.session_id, &item.id).await,
         }
@@ -1862,6 +1917,12 @@ impl Tracked {
     }
 }
 
+/// An evaluation running: its item's session, and what cancels it.
+struct Running {
+    session_id: String,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
 /// An evaluation that ended: the item, the plan it fired on, when, how long
 /// it took, and what it made.
 struct Finished {
@@ -2038,7 +2099,11 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
     // The items being evaluated, kept apart from their timers: an item that
     // leaves the inbox and comes back under the same id mid-evaluation gets a
     // new timer, which must not fire a second evaluation of the same wait.
-    let mut evaluating = std::collections::HashSet::<String>::new();
+    // Each with its session and what cancels it.
+    let mut evaluating = HashMap::<String, Running>::new();
+    // The user's send and stop cancel the evaluations of their session
+    // ("The user's send wins").
+    let mut cancellations = state.config.inbox_claims.cancellations();
     let mut times = DecisionTimes::default();
     let (finished_tx, mut finished_rx) = tokio::sync::mpsc::unbounded_channel::<Finished>();
     let mut estimates = state.cache_warmth.subscribe();
@@ -2118,6 +2183,10 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
                     }
                 }
                 for (left, server) in &left {
+                    // An evaluation of an item that left decides nothing.
+                    if let Some(evaluation) = evaluating.get(left) {
+                        evaluation.cancel.cancel();
+                    }
                     match server {
                         None => state.config.inbox_claims.end(left),
                         // On another server only this scheduler's own claim is
@@ -2192,14 +2261,21 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
             entry.item.server.as_ref().is_none_or(|server| !degraded.contains(server))
         };
         for (id, entry) in tracked.iter_mut().filter(|_| read.is_some()) {
-            if !entry.timer.due(now_ms) || evaluating.contains(id) || !reachable(entry) {
+            if !entry.timer.due(now_ms) || evaluating.contains_key(id) || !reachable(entry) {
                 continue;
             }
             let Some(planned) = entry.timer.planned() else {
                 continue;
             };
             entry.timer.start();
-            evaluating.insert(id.clone());
+            let cancel = tokio_util::sync::CancellationToken::new();
+            evaluating.insert(
+                id.clone(),
+                Running {
+                    session_id: entry.item.session_id.clone(),
+                    cancel: cancel.clone(),
+                },
+            );
             let elapsed = entry.timer.elapsed_at(now_ms);
             // Kept as evaluated before it runs: a server that stops while the
             // Manager decides, or after it delivered, does not decide this
@@ -2237,7 +2313,7 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
                 }),
             };
             tokio::spawn(async move {
-                let evaluated = evaluator.evaluate(&item, planned, now_ms, elapsed).await;
+                let evaluated = evaluator.evaluate(&item, planned, now_ms, elapsed, cancel).await;
                 if let Some(finished) = report.finished.as_mut() {
                     finished.evaluated = evaluated;
                 }
@@ -2250,7 +2326,7 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
         let next_evaluation = tracked
             .iter()
             .filter(|_| read.is_some())
-            .filter(|(id, _)| !evaluating.contains(*id))
+            .filter(|(id, _)| !evaluating.contains_key(*id))
             .map(|(_, entry)| entry)
             .filter(|entry| reachable(entry))
             .filter(|entry| !entry.timer.is_held() && !entry.timer.in_flight)
@@ -2296,6 +2372,35 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
             _ = estimates.recv() => {}
             () = &mut changed => {}
             () = &mut holds_changed => {}
+            cancelled = cancellations.recv() => {
+                match cancelled {
+                    Ok(session_id) => {
+                        for evaluation in evaluating.values() {
+                            if evaluation.session_id == session_id {
+                                evaluation.cancel.cancel();
+                            }
+                        }
+                    }
+                    // Fallen behind: an evaluation whose item the operator
+                    // holds now is cancelled.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let now_ms = unix_ms(clock.now());
+                        for (id, evaluation) in &evaluating {
+                            let operators = state
+                                .config
+                                .inbox_claims
+                                .holder(id, now_ms)
+                                .is_some_and(|claim| {
+                                    claim.claimant == crate::inbox_claims::OPERATOR_CLAIMANT
+                                });
+                            if operators {
+                                evaluation.cancel.cancel();
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+                }
+            }
             Some(done) = finished_rx.recv() => {
                 evaluating.remove(&done.item_id);
                 // Only a decision the Manager made is a decision time.

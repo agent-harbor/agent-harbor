@@ -1155,11 +1155,17 @@ pub async fn inbox_for(
         ),
         None => (None, 0),
     };
+    let now_ms =
+        u64::try_from(state.cache_warmth.clock().now().timestamp_millis()).unwrap_or_default();
     Ok(InboxResponse {
         items: ranked
             .items
             .into_iter()
-            .map(|(item, context)| wire_item(item, context))
+            .map(|(item, context)| {
+                let mut item = wire_item(item, context);
+                item.manager_composing = manager_composing(state, &item.id, now_ms);
+                item
+            })
             .collect(),
         generated_at: ranked.now,
         next_change_at: ranked.next_change_at,
@@ -1726,6 +1732,30 @@ fn wire_reason(reason: ah_inbox::BoostReason) -> InboxBoostReason {
     }
 }
 
+/// The item's `managerComposing` (`specs/Inbox-Prioritization.md` § "Manager
+/// composing"): the claim a Manager holds on it in this server's claims,
+/// read from memory, so the polled read costs nothing more. A claim this
+/// server relayed to a direct session's origin is held there, and shows on
+/// the origin's inbox.
+fn manager_composing(
+    state: &AppState,
+    item_id: &str,
+    now_ms: u64,
+) -> Option<ah_rest_api_contract::InboxManagerComposing> {
+    let claim = state.config.inbox_claims.composing(item_id, now_ms)?;
+    let at = |ms: u64| {
+        i64::try_from(ms)
+            .ok()
+            .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+            .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC)
+    };
+    Some(ah_rest_api_contract::InboxManagerComposing {
+        since: at(claim.taken_at_ms),
+        expires_at: at(claim.expires_at_ms),
+        claimant: claim.claimant,
+    })
+}
+
 /// The wire shape of a ranked item. The stake stays behind: it is in the
 /// candidate's estimate, which is not copied out.
 fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
@@ -1762,6 +1792,7 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         request_id: context.request_id,
         manager: context.manager,
         manager_role: context.manager_role,
+        manager_composing: None,
     }
 }
 

@@ -283,6 +283,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             InboxBoost,
             InboxSessionSummary,
             InboxItem,
+            InboxManagerComposing,
             InboxBudgetApproval,
             InboxBudgetSpend,
             BudgetTokenBreakdown,

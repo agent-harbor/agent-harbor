@@ -1181,6 +1181,7 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
         request_id: None,
         manager: None,
         manager_role: None,
+        manager_composing: None,
     }
 }
 

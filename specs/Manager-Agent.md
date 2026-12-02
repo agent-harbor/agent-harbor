@@ -3390,8 +3390,10 @@ was given, and so it does not schedule evaluations.
   (`DecisionTimes`).
 - **Re-planning and cancelling.** A timer is re-planned when the session's
   warmth estimate changes. It is cancelled when the operator answers, which ends
-  the timeline. It is held while the operator has the item open, as the
-  answering timeline says.
+  the timeline, and an evaluation running then is cancelled with it ("The
+  user's send wins", decided 2026-11-26 by operator, relayed by fm-mgr, B35).
+  It is held while the operator has the item open, as the answering timeline
+  says.
 - **At the fire time** the scheduler first checks that the session's
   `--auto-answer` set covers the item ("Which boundary" below: a session
   not configured with auto-answering gets nothing), then runs the decision
@@ -3544,6 +3546,40 @@ was given, and so it does not schedule evaluations.
   - **A claim is not a hold.** The operator's own answer is never refused
     for a claim: the operator outranks every Manager, and their answer ends
     the item and with it the claim.
+  - <a id="the-users-send-wins"></a>**The user's send wins** (decided
+    2026-11-26 by operator, relayed by fm-mgr, B35). The user sees that a
+    Manager is composing an answer for an item, and that never stops them
+    from typing their own: the inbox views show "Manager composing" on the
+    item, with a button that stops the Manager's activity
+    ([Inbox-Prioritization.md → Manager composing](Inbox-Prioritization.md#manager-composing)).
+    The evaluation-time claim stays, as a cost guard between Managers, but
+    never blocks the user. The user's send claims the item at send time and
+    wins: it ends the Manager's claim and cancels the Manager's evaluation of
+    the item, so nothing the Manager decides afterwards is delivered. The
+    stop action ends the Manager's claim and evaluation the same way, and
+    the item stays with the operator.
+    ☐ Proposed, approval pending (FM25, 2026-11-28):
+    - The send takes the session's items for the operator before it is
+      delivered, for one `manager.claim-lifetime`; the stop takes the one
+      item until its wait ends. Meanwhile a Manager's claim is refused,
+      naming the claimant `operator`, and the scheduler that meets that
+      refusal uses up the item's point as a deferral's, so the stopped item
+      is not evaluated again; a new wait of the session is a new item
+      ([REST-Service/API.md → The user's send wins](REST-Service/API.md#the-users-send-wins),
+      [→ Stop the Manager's activity on an item](REST-Service/API.md#stop-the-managers-activity-on-an-item)).
+    - An evaluation running on the server where the user sends or stops is
+      cancelled at once: the Manager's turn is dropped, as at the claim
+      lifetime (an LLM request ends, a spawned Manager session is ended), it
+      delivers nothing and releases its claim, and it is retried a minute
+      later, when the operator's hold turns it into a deferral. An evaluation
+      of an item that leaves the inbox (the user typed into the terminal, or
+      answered on another surface) is cancelled the same way.
+    - An evaluation on another server learns that its claim ended when it
+      renews its lease or asks for the claim again before it delivers, or
+      when it reads the item gone; the owner refuses its decision meanwhile.
+      A daemon that relays the user's send or stop cancels its own
+      evaluation of the item, and a hub relaying them to a direct session's
+      origin does too.
 
 - **Sessions on other servers** (☐ Proposed, approval pending, FM25,
   2026-11-24; the operator, 2026-11-24, verbatim: "the hub and the daemons form

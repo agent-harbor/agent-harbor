@@ -272,6 +272,16 @@ impl FleetUpstream for OneServer {
             .await
             .map_err(|error| refused_or_unavailable(server, error))
     }
+    async fn stop_manager(
+        &self,
+        server: &str,
+        item_id: &str,
+    ) -> Result<ah_rest_api_contract::InboxManagerStopped, FleetUpstreamError> {
+        self.client(server)?
+            .stop_inbox_item_manager(item_id)
+            .await
+            .map_err(|error| refused_or_unavailable(server, error))
+    }
 }
 
 /// A server's refusal as the connection pool reports it (its status and
@@ -2000,5 +2010,226 @@ async fn e2e_a_decision_refused_claim_not_held_is_retried_not_counted_delivered(
         the_answer(),
         "the retried decision is delivered once; log: {}",
         log.path.display()
+    );
+}
+
+/// What the user types in the S7 tests below.
+const USER_ANSWER: &str = "no, stop there and show me the diff first";
+
+/// The item `item` as `harness`'s `GET /api/v1/inbox` serves it, if listed.
+async fn served_item(harness: &RestHarness, item: &str) -> Option<serde_json::Value> {
+    let inbox: serde_json::Value = reqwest::Client::new()
+        .get(format!("{}/api/v1/inbox", harness.rest_url))
+        .send()
+        .await
+        .expect("GET inbox")
+        .json()
+        .await
+        .expect("inbox JSON");
+    inbox["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|served| served["id"] == item)
+        .cloned()
+}
+
+/// FM25 S7 (B35, decided 2026-11-26 by operator, relayed by fm-mgr), across
+/// the substrate: the daemon's (A's) Manager is composing a continuation for
+/// the hub's (B's) ended turn, holding the item's claim on the hub. Both the
+/// hub's inbox and the daemon's merged inbox show it composing. The user
+/// types their own answer on the daemon, for the hub's session: it reaches
+/// the hub's session at once, it ends the daemon's claim on the hub, and it
+/// cancels the daemon's evaluation (the Manager never replies once the gate
+/// opens). Nothing the Manager would have decided reaches the session, then
+/// or at a retry.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+/// @spec specs/Inbox-Prioritization.md#manager-composing
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_users_answer_to_a_fleet_item_wins_over_a_remote_manager() {
+    let mut log = TestLog::new("fleet-user-wins");
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("now");
+    let clock = Arc::new(ManualWarmthClock::new(now));
+    let hub_claims = InboxClaims::default();
+    let (hub, hub_controller) = hub(&clock, hub_claims.clone()).await;
+    let consenting = ManagerRequest {
+        auto_answer: vec![ah_domain_types::AutoAnswerCategory::Questions],
+        ..ManagerRequest::default()
+    };
+    let (hub_session, served) = ended_turn(&hub, now, Some(consenting)).await;
+    let item = served["id"].as_str().expect("item id").to_string();
+    let fleet = daemon(hub, hub_controller, hub_claims, clock, now, answering()).await;
+    fleet.hub_listed.lock().expect("listed").push(FleetSession {
+        server: HUB.to_string(),
+        session_id: hub_session.clone(),
+        executor: None,
+        status: SessionStatus::Running,
+        agent: Some("claude".to_string()),
+        repo: None,
+        created_at: None,
+        updated_at: None,
+        ended_at: None,
+        origin_front_end: Default::default(),
+    });
+
+    fleet.at(ChronoDuration::minutes(54));
+    fleet.asked().await;
+    assert_eq!(
+        fleet.hub_claim(&item).map(|(claimant, _)| claimant),
+        Some(fleet.claimant.clone()),
+        "premise: the daemon's Manager holds the item on the hub while it composes"
+    );
+    for (server, harness) in [("hub", &fleet.hub), ("daemon", &fleet.daemon)] {
+        let served = served_item(harness, &item).await;
+        log.record(format!("{server} serves: {served:?}"));
+        assert_eq!(
+            served.as_ref().map(|served| served["managerComposing"]["claimant"].clone()),
+            Some(serde_json::Value::String(fleet.claimant.clone())),
+            "the {server}'s inbox shows the daemon's Manager composing the item; log: {}",
+            log.path.display()
+        );
+    }
+
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/api/v1/sessions/{hub_session}/prompt",
+            fleet.daemon.rest_url
+        ))
+        .json(&serde_json::json!({ "prompt": USER_ANSWER }))
+        .send()
+        .await
+        .expect("POST prompt");
+    let status = response.status().as_u16();
+    let body: serde_json::Value = response.json().await.unwrap_or_default();
+    log.record(format!("the user's send on the daemon: {status} {body}"));
+    assert_eq!(
+        status, 200,
+        "the user's send is never refused for a claim: {body}"
+    );
+    let frames = frames_once(&fleet.hub_controller, &hub_session).await;
+    log.record(format!("frames on the hub: {frames:?}"));
+    assert!(
+        frames.iter().any(|frame| matches!(
+            frame,
+            InjectedFrame::Bytes(bytes) if String::from_utf8_lossy(bytes).contains(USER_ANSWER)
+        )),
+        "the user's answer reaches the hub's session: {frames:?}"
+    );
+    let claim = fleet.hub_claim(&item);
+    log.record(format!("the hub's claim after the send: {claim:?}"));
+    assert_ne!(
+        claim.map(|(claimant, _)| claimant),
+        Some(fleet.claimant.clone()),
+        "the user's send ends the daemon's claim on the hub; log: {}",
+        log.path.display()
+    );
+
+    fleet.llm.gate.add_permits(1);
+    tokio::time::sleep(QUIET).await;
+    let replies = fleet.scripted.recorded_prompts();
+    log.record(format!(
+        "Manager replies after the gate opened: {}",
+        replies.len()
+    ));
+    assert!(
+        replies.is_empty(),
+        "the daemon's evaluation was cancelled, so its Manager never replied; log: {}",
+        log.path.display()
+    );
+    fleet.llm.gate.add_permits(4);
+    fleet.at(ChronoDuration::minutes(56));
+    tokio::time::sleep(QUIET * 2).await;
+    let frames = Fleet::frames(&fleet.hub_controller, &hub_session).await;
+    log.record(format!("frames on the hub at the end: {frames:?}"));
+    assert!(
+        frames.iter().all(|frame| !matches!(
+            frame,
+            InjectedFrame::Bytes(bytes) if String::from_utf8_lossy(bytes).contains("please continue")
+        )),
+        "nothing the daemon's Manager decided reaches the session: {frames:?}; log: {}",
+        log.path.display()
+    );
+    assert!(
+        Fleet::frames(&fleet.daemon_controller, &hub_session).await.is_empty(),
+        "the daemon delivers nothing itself"
+    );
+}
+
+/// FM25 S7 (B35): the stop action on a daemon, for an item of its fleet,
+/// reaches the server that owns the item. The daemon's Manager composes for
+/// the hub's ended turn, holding the claim on the hub; the user stops it on
+/// the daemon. The hub ends the daemon's claim and keeps the item for the
+/// operator, the daemon's evaluation is cancelled (its Manager never replies
+/// once the gate opens), and nothing is delivered, then or at the retry.
+///
+/// @tag inbox-prioritization
+/// @spec specs/REST-Service/API.md#stop-the-managers-activity-on-an-item
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_on_a_daemon_reaches_the_owner_of_a_fleet_item() {
+    let mut log = TestLog::new("fleet-stop");
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("now");
+    let clock = Arc::new(ManualWarmthClock::new(now));
+    let hub_claims = InboxClaims::default();
+    let (hub, hub_controller) = hub(&clock, hub_claims.clone()).await;
+    let consenting = ManagerRequest {
+        auto_answer: vec![ah_domain_types::AutoAnswerCategory::Questions],
+        ..ManagerRequest::default()
+    };
+    let (hub_session, served) = ended_turn(&hub, now, Some(consenting)).await;
+    let item = served["id"].as_str().expect("item id").to_string();
+    let fleet = daemon(hub, hub_controller, hub_claims, clock, now, answering()).await;
+    fleet.hub_listed.lock().expect("listed").push(FleetSession {
+        server: HUB.to_string(),
+        session_id: hub_session.clone(),
+        executor: None,
+        status: SessionStatus::Running,
+        agent: Some("claude".to_string()),
+        repo: None,
+        created_at: None,
+        updated_at: None,
+        ended_at: None,
+        origin_front_end: Default::default(),
+    });
+    fleet.at(ChronoDuration::minutes(54));
+    fleet.asked().await;
+
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/api/v1/inbox/items/{item}/stop-manager",
+            fleet.daemon.rest_url
+        ))
+        .send()
+        .await
+        .expect("POST stop-manager");
+    let status = response.status().as_u16();
+    let body: serde_json::Value = response.json().await.unwrap_or_default();
+    log.record(format!("stop on the daemon: {status} {body}"));
+    assert_eq!(status, 200, "the hub's answer is relayed: {body}");
+    assert_eq!(body["ended"]["claimant"], fleet.claimant.as_str(), "{body}");
+    assert_eq!(
+        fleet.hub_claim(&item).map(|(claimant, _)| claimant),
+        Some("operator".to_string()),
+        "the hub keeps the item for the operator; log: {}",
+        log.path.display()
+    );
+
+    fleet.llm.gate.add_permits(4);
+    tokio::time::sleep(QUIET).await;
+    assert!(
+        fleet.scripted.recorded_prompts().is_empty(),
+        "the daemon's evaluation was cancelled; log: {}",
+        log.path.display()
+    );
+    fleet.at(ChronoDuration::minutes(56));
+    tokio::time::sleep(QUIET * 2).await;
+    assert!(
+        fleet.scripted.recorded_prompts().is_empty(),
+        "and not run again for the stopped item"
+    );
+    assert!(
+        Fleet::frames(&fleet.hub_controller, &hub_session).await.is_empty(),
+        "nothing is delivered to the hub's session"
     );
 }

@@ -11553,7 +11553,24 @@ pub async fn prompt_session_here(
 ) -> ServerResult<Json<SessionPromptResponse>> {
     let (session, participant) =
         admit_prompt(state, tenant_ctx, principal, &session_id, &payload).await?;
-    deliver_admitted_prompt(state, tenant_ctx, session_id, session, participant, payload).await
+    // The relaying server took the send as the user's, and so does the
+    // origin, which holds the item's claims: the user's send wins over a
+    // Manager composing for the session here (`specs/Manager-Agent.md`
+    // § The evaluation scheduler, "The user's send wins").
+    crate::handlers::inbox::the_user_answers(state, &session_id);
+    let delivered = deliver_admitted_prompt(
+        state,
+        tenant_ctx,
+        session_id.clone(),
+        session,
+        participant,
+        payload,
+    )
+    .await;
+    if delivered.is_err() {
+        state.config.inbox_claims.operator_withdraws(&session_id);
+    }
+    delivered
 }
 
 /// The checks every prompt passes before it is delivered or relayed: a

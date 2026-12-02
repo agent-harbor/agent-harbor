@@ -2789,6 +2789,18 @@ impl RestClient {
         Err(error_for_status(status, text))
     }
 
+    /// `POST /api/v1/inbox/items/{itemId}/stop-manager`: stop the Manager's
+    /// activity on the item for the user (`specs/REST-Service/API.md` § Stop
+    /// the Manager's activity on an item). Any refusal is an error.
+    pub async fn stop_inbox_item_manager(
+        &self,
+        item_id: &str,
+    ) -> RestClientResult<ah_rest_api_contract::InboxManagerStopped> {
+        let url = self.inbox_item_url(item_id, "stop-manager")?;
+        let response = self.send_authenticated(self.http_client.post(url)).await?;
+        self.handle_response(response).await
+    }
+
     /// `POST /api/v1/sessions/{id}/manager-decision`: send a Manager's
     /// decision about one of the server's sessions to that server, the
     /// session's owner (`specs/REST-Service/API.md` § Deliver a Manager
@@ -2831,6 +2843,11 @@ impl RestClient {
 
     /// The claim route of inbox item `item_id`, the id one path segment.
     fn inbox_item_claim_url(&self, item_id: &str) -> RestClientResult<Url> {
+        self.inbox_item_url(item_id, "claim")
+    }
+
+    /// `/api/v1/inbox/items/{itemId}/{action}`, the item id escaped.
+    fn inbox_item_url(&self, item_id: &str, action: &str) -> RestClientResult<Url> {
         let mut url = self.base_url.join("/api/v1/inbox/items/")?;
         url.path_segments_mut()
             .map_err(|()| {
@@ -2838,7 +2855,7 @@ impl RestClient {
             })?
             .pop_if_empty()
             .push(item_id)
-            .push("claim");
+            .push(action);
         Ok(url)
     }
 

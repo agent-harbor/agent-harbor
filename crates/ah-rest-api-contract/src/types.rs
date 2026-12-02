@@ -3852,6 +3852,51 @@ pub struct InboxItem {
     /// The `ah.manager.role` label of a Manager's own session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager_role: Option<String>,
+    /// A Manager composing an answer for the item now: the live claim a
+    /// Manager holds on it on the server that owns it
+    /// (`specs/Inbox-Prioritization.md` § "Manager composing"). Absent while
+    /// no Manager holds it, and while the operator holds it
+    /// ([`INBOX_OPERATOR_CLAIMANT`]). It never stops the user from answering:
+    /// the user's send wins, and ends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_composing: Option<InboxManagerComposing>,
+}
+
+/// The claimant the operator's own hold on an item is named by: the user's
+/// send, and the stop action, take the item for the operator, and a Manager
+/// that claims it then is refused (`409`) with this claimant
+/// (`specs/REST-Service/API.md` § Claim an inbox item, "The user's send
+/// wins").
+pub const INBOX_OPERATOR_CLAIMANT: &str = "operator";
+
+/// An inbox item's `managerComposing`: which Manager is composing an answer
+/// for it, since when, and when its claim lapses unless renewed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxManagerComposing {
+    /// The claim's claimant: a scheduler's `evaluation-scheduler:<id>`, or a
+    /// Manager session's id.
+    pub claimant: String,
+    /// When the claimant took the claim (a renewal by the same claimant
+    /// keeps it).
+    pub since: DateTime<Utc>,
+    /// When the claim lapses unless renewed.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// The answer to `POST /api/v1/inbox/items/{itemId}/stop-manager`
+/// (`specs/REST-Service/API.md` § Stop the Manager's activity on an item):
+/// the item is the operator's until its wait ends.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxManagerStopped {
+    pub item_id: String,
+    /// The Manager's claim the stop ended; absent when no Manager held the
+    /// item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<InboxClaim>,
 }
 
 /// `GET /api/v1/inbox`: every item waiting for the operator, in order.

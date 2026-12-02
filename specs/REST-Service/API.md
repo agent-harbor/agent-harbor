@@ -2826,6 +2826,22 @@ and `project_id` query filters.
   ([Inbox-Prioritization.md → A fleet's inbox through the local daemon](../Inbox-Prioritization.md#a-fleets-inbox-through-the-local-daemon)).
 - `cacheWarmth` is the session's estimate as on the session list; the stake
   that ranks the items is never part of the response.
+- `managerComposing`: a Manager is composing an answer for the item now
+  (decided 2026-11-26 by operator, relayed by fm-mgr, B35: the user sees
+  that the Manager is composing, and it never stops the user from answering;
+  [Inbox-Prioritization.md → Manager composing](../Inbox-Prioritization.md#manager-composing)).
+  ☐ Proposed, approval pending (FM25, 2026-11-28): the field is
+  `{"claimant", "since", "expiresAt"}`, the live claim a Manager holds on the
+  item in this server's claims (§ Claim an inbox item): its claimant (a
+  scheduler's `evaluation-scheduler:<instance id>`, or a Manager session's
+  id), when the claimant took it (a renewal keeps it) and when it lapses
+  unless renewed. It is absent while no Manager holds the item, while the
+  operator holds it (the user's send or the stop action), and for a
+  Manager session's hold of its own session, which composes no answer. It
+  is read from the claims in memory, so the polled read costs nothing more.
+  On a daemon's merged inbox a fleet item carries its owning server's
+  value; a direct session's item on the hub carries none, since its claims
+  are held at its origin, whose own inbox shows it.
 - `nextChangeAt` is the next instant the order or an explanation changes on
   its own: a boost ends, or a cache starts expiring or goes cold. A client
   fetches again then (and the WebUI when its session list changes) instead of
@@ -2883,6 +2899,46 @@ loop's decision point and an agentic campaign manager all claim here.
   evaluation in flight, ends every claim too.
 - A claim never refuses the operator: their answer ends the item and the
   claim with it.
+- <a id="the-users-send-wins"></a>**The user's send wins** (decided
+  2026-11-26 by operator, relayed by fm-mgr, B35). The claim is a cost guard
+  between Managers and never blocks the user. The user's send claims the
+  item at send time and wins: it is never refused for a Manager's claim, it
+  ends that claim, and it cancels the Manager's evaluation of the item, so
+  nothing the Manager decides afterwards is delivered.
+  ☐ Proposed, approval pending (FM25, 2026-11-28):
+  - The user's send is a request to a route that answers a session
+    (`POST /api/v1/sessions/{id}/prompt`, `/input`,
+    `/permissions/{reqId}`, `/feedback/{request}/respond`,
+    `/sudo-approvals/{rid}/decision`, `/domain-approvals/{rid}/decision`,
+    and `POST /api/v1/tasks/{id}/feedback/{fid}/respond` for a request that
+    names a session) by a caller that is neither an agent (a session
+    capability token or an SDK token) nor a Manager (a token naming its
+    Manager session). A person's UI credential is the user's.
+  - Before the send is delivered, the server takes the session's items for
+    the operator: every claim on them ends, whoever holds it, and for one
+    `manager.claim-lifetime` a claim on any of them is refused `409` with
+    `{"claimant": "operator", "expiresAt"}`. A send that fails gives the
+    items back. The evaluations of the session's items that run on this
+    server are cancelled at once: the Manager's turn is dropped (an LLM
+    request ends, a spawned Manager session is ended) and its claim is
+    released. A Manager session's hold of its own session is not a claim on
+    an item and stands.
+  - A scheduler on another server whose claim the send ended learns it when
+    it renews its lease or asks for the claim again before delivering (the
+    renewal is answered `409` naming `operator`), or when the item leaves
+    the inbox it reads; either ends its evaluation, and the owner refuses
+    its decision (`409 claim_not_held`) until then. A scheduler that finds
+    the item held by `operator` does not evaluate it at that point: the
+    point is used up, as a deferral's.
+  - Through the substrate: a daemon that relays the user's send for a fleet
+    session (§ Send Prompt to Existing Session) cancels its own evaluations
+    of the session too, and the owning server, which receives the send on
+    its own route, takes the items there. A hub relaying a prompt to a direct
+    session's origin does the same, and the origin, which holds the item's
+    claims, takes the relayed prompt as the user's send. Neither the fleet
+    connection nor the reverse stream carries who sent the message, so a
+    message an agent or a Manager sends through a relaying server's prompt
+    route is taken as the user's at the owner.
 - ☐ Proposed, approval pending (FM25, 2026-11-24;
   [Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler),
   "Sessions on other servers"):
@@ -2992,6 +3048,43 @@ loop's decision point and an agentic campaign manager all claim here.
   wait, so the server reads that session's wait state. An item of a session
   paused on a budget cap is folded with the others paused on the cap into one
   item named after one of them, and only for it is the whole inbox read.
+
+<a id="stop-the-managers-activity-on-an-item"></a>
+
+#### Stop the Manager's activity on an item
+
+- `POST /api/v1/inbox/items/{itemId}/stop-manager`
+
+The user stops a Manager composing an answer for an item (decided
+2026-11-26 by operator, relayed by fm-mgr, B35: a button to stop the
+Manager's activity; [Inbox-Prioritization.md → Manager composing](../Inbox-Prioritization.md#manager-composing)).
+☐ Proposed, approval pending (FM25, 2026-11-28):
+
+- No body. `200 OK` with `{"itemId", "ended"}`, where `ended` is the
+  Manager's claim it ended (`{"claimant", "expiresAt"}`), absent when no
+  Manager held the item. `404` when the item is not waiting.
+- The Manager's claim ends, its evaluation of the item is cancelled (as for
+  the user's send, § Claim an inbox item, "The user's send wins"), and the
+  item stays with the operator until its wait ends: every claim on it is
+  refused `409` with `{"claimant": "operator", "expiresAt"}`, the
+  `expiresAt` one `manager.claim-lifetime` from the refusal, and the
+  scheduler does not evaluate it. A new wait of the session is a new item,
+  which the Manager may evaluate. The item's `managerComposing` goes, and
+  the inbox stream lists the item under `claims`. Stopping again answers
+  `200` with no `ended`. The user may answer the item as before.
+- Who may call: the user, as for any route that answers an item. A person's
+  UI credential (`AhUiToken`, the WebUI's cookie) is admitted. An agent's
+  credential (a session capability token, an SDK token) and a Manager's
+  token are refused `403`, and nothing changes.
+- Where it is taken: where the item's claims are held. On a hub, a direct
+  session's item is stopped at its origin down its reverse stream (request
+  kind `stopManager`, § Daemon channel), the origin's answer relayed
+  unchanged, or `503` `{"code": "origin_unreachable"}` /
+  `{"code": "origin_no_answer"}`. On a daemon, an item of a fleet session
+  (one its fleet index lists) is stopped on the server that holds the
+  session, over the daemon's fleet connection, and that server's answer or
+  refusal is relayed. In both cases the relaying server cancels its own
+  scheduler's evaluation of the item after the owner answered.
 
 <a id="deliver-a-manager-decision"></a>
 
@@ -3161,7 +3254,11 @@ data: {"epoch":"3f6c2a9d1e0b4c77","seq":2,"left":["01HVZ6K9T1N8S6M3V3Q3F0X5B7@17
   items no longer listed, whatever ended them (answered, dismissed, the
   session ended or deleted, folded into a budget item), so a scheduler ends
   its claim on them at once; `claims` the items still listed whose claim was
-  taken, renewed, released or lapsed. `reasons` names the kinds of change
+  taken, renewed, released or lapsed. ☐ Proposed, approval pending (FM25,
+  2026-11-28): a Manager starting or ending its composition of an item
+  (its `managerComposing`), and the operator taking an item (the user's
+  send, the stop action), are claim changes; the evaluation scheduler's own
+  claim wakes the stream as a claim through the route does. `reasons` names the kinds of change
   (`entered`, `left`, `claim`, and `rank` for a change of order or of
   `nextChangeAt`). Empty lists are omitted.
 - The server reads the caller's inbox when something that can change it
@@ -4180,6 +4277,7 @@ them identically:
   - `prompt`: `{"id", "kind": "prompt", "sessionId", "request": <SessionPromptRequest>}` — a message for the session, answered as `POST /api/v1/sessions/{id}/prompt` with that body would answer it on that machine, for a local caller that presents no credential (§ Send Prompt to Existing Session, "A direct session" below). `request.operationId` is always set: the caller's, or one this server generates. The origin delivers only to a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream), as for `sessionDeleted`: a server may write only to what it was given. A request naming any other session is answered `404` `{"code": "session_not_found"}` and nothing is delivered (review, 2026-11-17).
   - ☐ Proposed, approval pending (FM25, 2026-11-24): `managerDecision`: `{"id", "kind": "managerDecision", "sessionId", "request": <ManagerDecisionDelivery>}`. It carries a Manager decision for the session, answered as `POST /api/v1/sessions/{id}/manager-decision` with that body would answer it on that machine, for a local caller that presents no credential, as for `prompt` (§ Deliver a Manager decision): the origin trusts this stream and the relayed `claimant`, and makes the claim, wait and consent checks itself. `request.operationId` is always set. The origin delivers only to a session it uploads to this server, as for `prompt`. A request naming any other session is answered `404` `{"code": "session_not_found"}`, and nothing is delivered.
   - ☐ Proposed, approval pending (FM25, 2026-11-24): `claimItem`: `{"id", "kind": "claimItem", "sessionId", "itemId", "claimant"}` and `releaseClaim`: `{"id", "kind": "releaseClaim", "sessionId", "itemId", "claimant"}`. They claim and release an item of a direct session at its origin, answered as `POST` and `DELETE /api/v1/inbox/items/{itemId}/claim` would answer them on that machine, for a local caller that presents no credential (§ Claim an inbox item): the claimant is the one this server relays, and the claim is the origin's ordinary lease, with its `expiresAt`. The same session rule as for `prompt` applies.
+  - ☐ Proposed, approval pending (FM25, 2026-11-28): `stopManager`: `{"id", "kind": "stopManager", "sessionId", "itemId"}`. The user stops the Manager on an item of a direct session at its origin, answered as `POST /api/v1/inbox/items/{itemId}/stop-manager` would answer it on that machine for a local caller that presents no credential (§ Stop the Manager's activity on an item), within 4 s as a claim. The same session rule as for `prompt` applies.
   - ☐ `fileAction`: `{"id", "kind": "fileAction", "sessionId", "idempotencyKey", "request": <the body of POST /api/v1/sessions/{id}/file-actions>}` — a UI action on the session's workspace, applied by the origin as that route specifies ([UI-Actions-On-Session-Files.md](../UI-Actions-On-Session-Files.md)), answered `{"status", "body"}` with the route's answer. Only for a session the origin uploads to this server, as for `prompt`.
   - `sessionDeleted`: `{"id", "kind": "sessionDeleted", "sessionId"}` — this server deleted the session (`DELETE /api/v1/sessions/{id}`), and the origin deletes its own copy (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6). The server sends one for every session of this origin it deleted and the origin has not acknowledged: at the deletion when the origin's stream is live, and again on every new stream of the origin until it is acknowledged. The origin deletes its copy as a local `DELETE` would (no `session.finished` is published again) and acknowledges with `{"status": 204}` once it holds no copy, its copy having been deleted or never held; the server then forgets the request. The origin deletes only a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream): a server can delete only what it was given, so a request naming any other session is acknowledged `204` with nothing deleted, as one the origin holds no copy of on this server's behalf (amended 2026-11-14 when building it; otherwise any server in an origin's catalog could delete that machine's sessions, including ones uploaded only elsewhere). Any other answer, or none, is not an acknowledgement, so a daemon that predates this kind (and answers it as unknown, or not at all) keeps being sent it on its later streams. The server keeps the unacknowledged deletions across its own restarts.
 

@@ -8,9 +8,11 @@
 //! and the ranking live in [`crate::inbox`].
 
 use ah_local_db::TenantContext;
-use ah_rest_api_contract::{FilterQuery, InboxClaim, InboxClaimRequest, InboxResponse};
+use ah_rest_api_contract::{
+    FilterQuery, InboxClaim, InboxClaimRequest, InboxManagerStopped, InboxResponse,
+};
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 
 use crate::ServerResult;
@@ -302,6 +304,155 @@ fn release_held_here(state: &AppState, item_id: &str, claimant: &str) -> Respons
         state.inbox.change_signal().notify_waiters();
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// The user answers `session_id` now: the user's send wins over a composing
+/// Manager (`specs/Manager-Agent.md` § The evaluation scheduler, "The user's
+/// send wins"; B35, decided 2026-11-26 by operator, relayed by fm-mgr). The
+/// session's items are taken for the operator in this server's claims
+/// ([`crate::inbox_claims::InboxClaims::operator_answers`]): every Manager's
+/// claim on them ends, the evaluations of them running here are cancelled,
+/// and the inbox stream's readers see the claim change.
+pub(crate) fn the_user_answers(state: &AppState, session_id: &str) {
+    let ended = state.config.inbox_claims.operator_answers(session_id, now_ms(state));
+    if !ended.is_empty() {
+        tracing::info!(
+            session_id,
+            claimants = ?ended.iter().map(|claim| claim.claimant.as_str()).collect::<Vec<_>>(),
+            "the user's send ended the Manager's claim"
+        );
+    }
+    state.inbox.change_signal().notify_waiters();
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/inbox/items/{itemId}/stop-manager",
+    params(("itemId" = String, Path, description = "The inbox item's id")),
+    responses(
+        (status = 200, description = "The Manager's activity on the item is stopped; the item is the operator's until its wait ends", body = InboxManagerStopped),
+        (status = 403, description = "An agent's credential (session capability token, SDK token) or a Manager's: only the user stops the Manager"),
+        (status = 404, description = "The item is not waiting"),
+        (status = 503, description = "The server that holds the item's claims (a direct session's origin, a fleet session's server) is unreachable or did not answer: nothing was stopped there")
+    ),
+    tag = "sessions"
+)]
+/// Stop the Manager's activity on a waiting item (`specs/REST-Service/API.md`
+/// § Stop the Manager's activity on an item; B35): the Manager's claim on it
+/// ends, its evaluation is cancelled, and no Manager claims the item again
+/// until its wait ends. Answered where the item's claims are held: here, a
+/// direct session's origin (down its reverse stream, `stopManager`), or, on
+/// a daemon, the fleet server that owns the item; the evaluations of it
+/// running here are cancelled too.
+pub async fn stop_inbox_item_manager(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<ah_local_db::TeamContext>,
+    manager: Option<Extension<crate::manager_consent::ManagerCaller>>,
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    // The stop is the user's: an agent's credential, and a Manager's own
+    // token, are refused. A person's UI credential is the user's.
+    if !crate::manager_consent::guarded::users(
+        &headers,
+        manager.as_ref().map(|Extension(caller)| caller),
+    ) {
+        return ServerError::Forbidden(
+            "only the user stops a Manager's activity on an item; an agent's or a Manager's \
+             credential cannot"
+                .to_string(),
+        )
+        .into_response();
+    }
+    match waiting_item_session(&state, &tenant_ctx, &team_ctx, &item_id).await {
+        Ok(Some(session_id)) => {
+            match crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id)
+                .await
+            {
+                Ok(Some(direct)) => {
+                    let answer = state
+                        .daemon_channels
+                        .request_stop_manager(
+                            tenant_ctx.org_id().as_str(),
+                            &direct.origin_device_id,
+                            &session_id,
+                            &item_id,
+                        )
+                        .await;
+                    // This server's own scheduler claims the item at the
+                    // origin; its evaluation here ends too, once the origin
+                    // ended the claim (so its release finds nothing to free).
+                    state.config.inbox_claims.cancel_evaluations(&session_id);
+                    relayed(answer)
+                }
+                Ok(None) => stop_held_here(&state, &item_id),
+                Err(error) => error.into_response(),
+            }
+        }
+        Ok(None) => stop_on_fleet(&state, &item_id).await,
+        Err(error) => error.into_response(),
+    }
+}
+
+/// [`stop_inbox_item_manager`] for an item this server does not list: on a
+/// daemon, an item of a session one of its fleet servers holds, stopped on
+/// that server, the evaluations of it running here cancelled; otherwise not
+/// waiting.
+async fn stop_on_fleet(state: &AppState, item_id: &str) -> Response {
+    let Some(session_id) = crate::inbox_claims::item_session(item_id) else {
+        return not_waiting(item_id);
+    };
+    let Some(upstream) = crate::handlers::fleet_sessions::upstream(state) else {
+        return not_waiting(item_id);
+    };
+    let Some(entry) =
+        crate::handlers::fleet_sessions::find_fleet_session(upstream.as_ref(), session_id)
+    else {
+        return not_waiting(item_id);
+    };
+    let stopped = upstream.stop_manager(&entry.server, item_id).await;
+    // This server's scheduler may be evaluating the item, its claim on that
+    // server: it ends once the server ended the claim.
+    state.config.inbox_claims.cancel_evaluations(session_id);
+    match stopped {
+        Ok(stopped) => (StatusCode::OK, Json(stopped)).into_response(),
+        Err(error) => ServerError::from(error).into_response(),
+    }
+}
+
+/// Stop the Manager on the item `item_id` of `session_id` on this server,
+/// never relaying it: what a daemon answers the `stopManager` request its
+/// reverse stream carries with, as its own route answers a local caller
+/// (`200`, or `404` for an item of that session that is not waiting here).
+pub async fn stop_inbox_item_manager_here(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    team_ctx: &ah_local_db::TeamContext,
+    session_id: &str,
+    item_id: &str,
+) -> Response {
+    match waiting_item_session(state, tenant_ctx, team_ctx, item_id).await {
+        Ok(Some(waiting)) if waiting == session_id => stop_held_here(state, item_id),
+        Ok(_) => not_waiting(item_id),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// Stop the Manager on `item_id` in this server's own claims
+/// ([`crate::inbox_claims::InboxClaims::stop_manager`]): `200` naming the
+/// claim it ended, if any; the inbox stream's readers see the change.
+fn stop_held_here(state: &AppState, item_id: &str) -> Response {
+    let ended = state.config.inbox_claims.stop_manager(item_id, now_ms(state));
+    state.inbox.change_signal().notify_waiters();
+    (
+        StatusCode::OK,
+        Json(InboxManagerStopped {
+            item_id: item_id.to_string(),
+            ended: ended.as_ref().map(claim_body),
+        }),
+    )
+        .into_response()
 }
 
 fn not_waiting(item_id: &str) -> Response {

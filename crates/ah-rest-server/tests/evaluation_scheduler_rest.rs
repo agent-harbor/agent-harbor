@@ -3345,3 +3345,606 @@ async fn e2e_a_claude_code_manager_feeds_its_baseline_and_forks_it() {
     // SAFETY: as above.
     unsafe { std::env::remove_var("AH_REQUEST_CAPTURE_OUT_DIR") };
 }
+
+// ---------------------------------------------------------------------------
+// The user's send wins over a composing Manager; "Manager composing" is
+// visible; the stop action (FM25 S7; B35, decided 2026-11-26 by operator,
+// relayed by fm-mgr).
+
+/// What the user types in the tests below.
+const USER_ANSWER: &str = "no, stop there and show me the diff first";
+
+/// A server whose Manager continues every ended turn behind a shut gate, and
+/// the claims it keeps: the test acts while the Manager composes.
+struct Composing {
+    fixture: Fixture,
+    llm: Arc<GatedLlm>,
+    scripted: Arc<ScriptedManagerLlm>,
+    claims: InboxClaims,
+    session_id: String,
+    item: String,
+}
+
+impl Composing {
+    /// A consenting session's ended turn, past its acting point, which the
+    /// Manager is composing a decision for: it was asked, and the gate holds
+    /// its reply.
+    async fn start() -> Self {
+        let decision = format!(r#"{{"action":"continue","message":"{CONTINUE}"}}"#);
+        let scripted =
+            Arc::new(ScriptedManagerLlm::new().with(ManagerSituation::HeartbeatDecision, decision));
+        let llm = Arc::new(GatedLlm {
+            inner: scripted.clone(),
+            asked: tokio::sync::Semaphore::new(0),
+            gate: tokio::sync::Semaphore::new(0),
+        });
+        let claims = InboxClaims::default();
+        let fixture =
+            Fixture::start_configured(llm.clone(), scripted.clone(), None, None, claims.clone())
+                .await;
+        let (session_id, item) = fixture.ended_turn().await;
+        fixture.at(ChronoDuration::minutes(54));
+        tokio::time::timeout(DUE, llm.asked.acquire())
+            .await
+            .expect("the Manager is asked at the acting point")
+            .expect("open")
+            .forget();
+        Self {
+            fixture,
+            llm,
+            scripted,
+            claims,
+            session_id,
+            item,
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        millis(self.fixture.clock.now())
+    }
+
+    /// The live claim on the item: its claimant.
+    fn holder(&self) -> Option<String> {
+        self.claims.holder(&self.item, self.now_ms()).map(|claim| claim.claimant)
+    }
+
+    /// The item as `GET /api/v1/inbox` serves it now, if listed.
+    async fn served(&self) -> Option<serde_json::Value> {
+        let inbox = inbox_listing(&self.fixture).await;
+        inbox["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|item| item["id"] == self.item.as_str())
+            .cloned()
+    }
+
+    /// `POST /api/v1/sessions/{id}/prompt` with [`USER_ANSWER`], as
+    /// `authorization` when given: the status and body.
+    async fn user_sends(&self, authorization: Option<&str>) -> (u16, serde_json::Value) {
+        let mut request = reqwest::Client::new()
+            .post(format!(
+                "{}/api/v1/sessions/{}/prompt",
+                self.fixture.harness.rest_url, self.session_id
+            ))
+            .json(&serde_json::json!({ "prompt": USER_ANSWER }));
+        if let Some(authorization) = authorization {
+            request = request.header("authorization", authorization);
+        }
+        let response = request.send().await.expect("POST prompt");
+        let status = response.status().as_u16();
+        (
+            status,
+            response.json().await.unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    /// `POST /api/v1/inbox/items/{itemId}/stop-manager` for `item`, as
+    /// `authorization` when given (a cookie header when it starts with
+    /// `cookie:`): the status and body.
+    async fn stop(&self, item: &str, authorization: Option<&str>) -> (u16, serde_json::Value) {
+        let mut request = reqwest::Client::new().post(format!(
+            "{}/api/v1/inbox/items/{item}/stop-manager",
+            self.fixture.harness.rest_url
+        ));
+        match authorization {
+            Some(cookie) if cookie.starts_with("cookie:") => {
+                request = request.header("cookie", cookie.trim_start_matches("cookie:"));
+            }
+            Some(authorization) => request = request.header("authorization", authorization),
+            None => {}
+        }
+        let response = request.send().await.expect("POST stop-manager");
+        let status = response.status().as_u16();
+        (
+            status,
+            response.json().await.unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    /// Open the gate, then wait [`QUIET`]: a Manager whose evaluation still
+    /// runs replies now.
+    async fn release_the_manager(&self) {
+        self.llm.gate.add_permits(1);
+        tokio::time::sleep(QUIET).await;
+    }
+}
+
+/// B35 (decided 2026-11-26 by operator, relayed by fm-mgr): the user's send
+/// wins over a composing Manager. The scheduler's Manager is composing a
+/// continuation for an ended turn, holding the item's claim; the user types
+/// their own answer. It is accepted and delivered at once (a claim never
+/// refuses the user), it ends the Manager's claim, and it cancels the
+/// evaluation: the Manager's turn is dropped before it replies (the scripted
+/// Manager records no reply once the gate opens), and nothing the Manager
+/// would have decided reaches the session, at the moment or at a retry.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+/// @spec specs/Inbox-Prioritization.md#manager-composing
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_users_answer_wins_over_a_composing_manager_and_cancels_its_evaluation() {
+    let mut log = TestLog::new("user-wins");
+    let composing = Composing::start().await;
+    let manager = composing.holder();
+    log.record(format!("claim while the Manager composes: {manager:?}"));
+    assert!(
+        manager
+            .as_deref()
+            .is_some_and(|claimant| claimant.starts_with("evaluation-scheduler")),
+        "premise: the scheduler holds the item while its Manager composes: {manager:?}"
+    );
+
+    let (status, body) = composing.user_sends(None).await;
+    log.record(format!("the user's send: {status} {body}"));
+    assert_eq!(
+        status, 200,
+        "the user's send is never refused for a claim: {body}"
+    );
+    let after = composing.holder();
+    log.record(format!("claim after the user's send: {after:?}"));
+    assert_ne!(after, manager, "the user's send ends the Manager's claim");
+    let delivered = composing.fixture.delivered_within(&composing.session_id, DUE, &mut log).await;
+    assert!(
+        delivered.iter().any(|message| message.contains(USER_ANSWER)),
+        "the user's answer is delivered: {delivered:?}"
+    );
+
+    composing.release_the_manager().await;
+    let replies = composing.scripted.recorded_prompts();
+    log.record(format!(
+        "Manager replies after the gate opened: {}",
+        replies.len()
+    ));
+    assert!(
+        replies.is_empty(),
+        "the Manager's evaluation was cancelled, so it never replied; log: {}",
+        log.path.display()
+    );
+    // A retry, a minute later and past it, delivers nothing of the Manager's.
+    composing.fixture.at(ChronoDuration::minutes(56));
+    tokio::time::sleep(QUIET).await;
+    composing.fixture.at(ChronoDuration::hours(3));
+    let delivered =
+        composing.fixture.delivered_within(&composing.session_id, QUIET, &mut log).await;
+    assert!(
+        delivered.iter().all(|message| !message.contains(CONTINUE)),
+        "nothing the Manager decided is delivered: {delivered:?}; log: {}",
+        log.path.display()
+    );
+    assert_eq!(delivered.len(), 1, "only the user's answer: {delivered:?}");
+}
+
+/// The frames of `GET /api/v1/inbox/events`, one at a time.
+struct InboxFrames {
+    response: reqwest::Response,
+    buffer: String,
+}
+
+impl InboxFrames {
+    async fn connect(fixture: &Fixture) -> Self {
+        let response = reqwest::Client::new()
+            .get(format!("{}/api/v1/inbox/events", fixture.harness.rest_url))
+            .send()
+            .await
+            .expect("GET /api/v1/inbox/events");
+        Self {
+            response,
+            buffer: String::new(),
+        }
+    }
+
+    /// The next frame naming an event (keep-alive comments skipped); panics
+    /// when none comes within [`DUE`].
+    async fn next(&mut self) -> String {
+        loop {
+            if let Some(end) = self.buffer.find("\n\n") {
+                let frame = self.buffer[..end].to_string();
+                self.buffer.drain(..end + 2);
+                if frame.lines().any(|line| line.starts_with("event:")) {
+                    return frame;
+                }
+                continue;
+            }
+            let chunk = tokio::time::timeout(DUE, self.response.chunk())
+                .await
+                .expect("a frame within DUE")
+                .expect("a chunk")
+                .expect("the stream stays open");
+            self.buffer.push_str(&String::from_utf8_lossy(&chunk).replace("\r\n", "\n"));
+        }
+    }
+}
+
+/// B35: the user sees that a Manager is composing an answer for an item.
+/// While the scheduler's Manager composes, `GET /api/v1/inbox` serves the
+/// item's `managerComposing` (the claimant, since when, and when the claim
+/// lapses); an item no Manager composes for carries none. The inbox stream
+/// tells its reader to read again when the Manager starts: a `changed` frame
+/// lists the item under `claims`.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Inbox-Prioritization.md#manager-composing
+/// @spec specs/REST-Service/API.md#inbox-stream
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_inbox_shows_the_manager_composing_an_item() {
+    let mut log = TestLog::new("composing-visible");
+    let decision = format!(r#"{{"action":"continue","message":"{CONTINUE}"}}"#);
+    let scripted =
+        Arc::new(ScriptedManagerLlm::new().with(ManagerSituation::HeartbeatDecision, decision));
+    let llm = Arc::new(GatedLlm {
+        inner: scripted.clone(),
+        asked: tokio::sync::Semaphore::new(0),
+        gate: tokio::sync::Semaphore::new(0),
+    });
+    let claims = InboxClaims::default();
+    let fixture =
+        Fixture::start_configured(llm.clone(), scripted, None, None, claims.clone()).await;
+    let (_, item) = fixture.ended_turn().await;
+    // A session with no `manager` block waits too, and no Manager composes
+    // for it (B34).
+    let silent = fixture.running_session().await;
+    fixture
+        .event(
+            &silent,
+            SessionEvent::session_awaiting_input("claude-stop-hook", millis(fixture.now)),
+        )
+        .await;
+    let silent_item = fixture.item_of(&silent).await;
+
+    let mut frames = InboxFrames::connect(&fixture).await;
+    let first = frames.next().await;
+    assert!(
+        first.contains("event: resync"),
+        "the stream starts with a resync: {first}"
+    );
+
+    fixture.at(ChronoDuration::minutes(54));
+    tokio::time::timeout(DUE, llm.asked.acquire())
+        .await
+        .expect("the Manager is asked at the acting point")
+        .expect("open")
+        .forget();
+    let claim = claims
+        .holder(&item, millis(fixture.clock.now()))
+        .expect("the scheduler holds the item while its Manager composes");
+    let changed = loop {
+        let frame = frames.next().await;
+        log.record(format!("frame: {frame}"));
+        if frame.contains("event: changed") && frame.contains(&item) {
+            break frame;
+        }
+    };
+    assert!(
+        changed.contains("\"claims\"") && changed.contains("\"claim\""),
+        "the Manager's start is a claim change of the item: {changed}"
+    );
+
+    let inbox = inbox_listing(&fixture).await;
+    log.record(format!("inbox: {inbox}"));
+    let served = |id: &str| {
+        inbox["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|served| served["id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("{id} is listed: {inbox}"))
+    };
+    let composed = served(&item);
+    let composing = &composed["managerComposing"];
+    assert_eq!(
+        composing["claimant"],
+        claim.claimant.as_str(),
+        "the item names the Manager composing it: {composed}; log: {}",
+        log.path.display()
+    );
+    let since: DateTime<Utc> = serde_json::from_value(composing["since"].clone()).expect("since");
+    let expires: DateTime<Utc> =
+        serde_json::from_value(composing["expiresAt"].clone()).expect("expiresAt");
+    assert_eq!(
+        since,
+        fixture.now + ChronoDuration::minutes(54),
+        "since the claim"
+    );
+    assert_eq!(
+        expires,
+        fixture.now + ChronoDuration::minutes(64),
+        "lapsing with the claim"
+    );
+    let other = served(&silent_item);
+    assert!(
+        other.get("managerComposing").is_none(),
+        "no Manager composes for the other item: {other}"
+    );
+    llm.gate.add_permits(1);
+}
+
+/// B35: the stop action. While the Manager composes, the user stops it
+/// (`POST /api/v1/inbox/items/{itemId}/stop-manager`): the answer names the
+/// claim it ended, the item stays listed with no `managerComposing`, the
+/// evaluation is cancelled (the Manager never replies once the gate opens,
+/// and nothing is delivered), and the item stays with the operator: hours
+/// later the scheduler has not asked its Manager again, and a Manager that
+/// tries to claim it is refused, naming the operator. The user may still
+/// answer it. An item that is not waiting cannot be stopped.
+///
+/// @tag inbox-prioritization
+/// @spec specs/REST-Service/API.md#stop-the-managers-activity-on-an-item
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_stop_action_ends_the_managers_activity_and_keeps_the_item_with_the_operator() {
+    let mut log = TestLog::new("stop-manager");
+    let composing = Composing::start().await;
+    let manager = composing.holder().expect("premise: the Manager holds the item");
+
+    let (status, body) = composing.stop(&composing.item, None).await;
+    log.record(format!("stop: {status} {body}"));
+    assert_eq!(status, 200, "the stop is taken: {body}");
+    assert_eq!(body["itemId"], composing.item.as_str(), "{body}");
+    assert_eq!(
+        body["ended"]["claimant"],
+        manager.as_str(),
+        "it names the claim it ended: {body}"
+    );
+    let served = composing.served().await.expect("the stopped item stays listed");
+    log.record(format!("served after the stop: {served}"));
+    assert!(
+        served.get("managerComposing").is_none(),
+        "no Manager composes it any more: {served}"
+    );
+
+    composing.release_the_manager().await;
+    assert!(
+        composing.scripted.recorded_prompts().is_empty(),
+        "the evaluation was cancelled, so the Manager never replied; log: {}",
+        log.path.display()
+    );
+    composing.llm.gate.add_permits(4);
+    for later in [
+        ChronoDuration::minutes(56),
+        ChronoDuration::minutes(70),
+        ChronoDuration::hours(3),
+    ] {
+        composing.fixture.at(later);
+        tokio::time::sleep(QUIET).await;
+    }
+    let again = tokio::time::timeout(QUIET, composing.llm.asked.acquire()).await;
+    assert!(
+        again.is_err(),
+        "the scheduler leaves the stopped item with the operator; log: {}",
+        log.path.display()
+    );
+    assert!(
+        composing.fixture.delivered(&composing.session_id).await.is_empty(),
+        "nothing of the Manager's is delivered"
+    );
+    let (status, held) = composing.fixture.claim(&composing.item, "campaign-manager").await;
+    log.record(format!("another Manager's claim: {status} {held}"));
+    assert_eq!(
+        status, 409,
+        "a Manager cannot take the stopped item: {held}"
+    );
+    assert_eq!(held["claimant"], "operator", "{held}");
+
+    let (status, body) = composing.user_sends(None).await;
+    assert_eq!(status, 200, "the user answers the stopped item: {body}");
+    let delivered = composing.fixture.delivered_within(&composing.session_id, DUE, &mut log).await;
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    assert!(delivered[0].contains(USER_ANSWER), "{delivered:?}");
+
+    let (status, body) = composing.stop("no-such-session@1", None).await;
+    assert_eq!(status, 404, "an item that is not waiting: {body}");
+}
+
+/// B35: the stop action is the user's. An agent's credentials (a session
+/// capability token, an SDK token) are refused `403` and change nothing: the
+/// Manager keeps composing. A person's UI credential (`AhUiToken`, the
+/// WebUI's cookie), may stop it.
+///
+/// @tag inbox-prioritization
+/// @spec specs/REST-Service/API.md#stop-the-managers-activity-on-an-item
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_stop_route_refuses_agent_credentials_and_admits_the_users() {
+    let mut log = TestLog::new("stop-auth");
+    let composing = Composing::start().await;
+    let manager = composing.holder().expect("premise: the Manager holds the item");
+    let harness = &composing.fixture.harness;
+    let session_token = harness
+        .sdk_tokens
+        .mint_session_capability_token(&composing.session_id, &[])
+        .expect("mint a session token");
+    let sdk_token = harness.sdk_tokens.mint_manager_token(&composing.session_id).expect("mint");
+    for authorization in [
+        format!("AhSessionToken {session_token}"),
+        format!("AhSdkToken {sdk_token}"),
+    ] {
+        let (status, body) = composing.stop(&composing.item, Some(&authorization)).await;
+        log.record(format!("{authorization}: {status} {body}"));
+        assert_eq!(status, 403, "an agent cannot stop the Manager: {body}");
+        assert_eq!(
+            composing.holder().as_deref(),
+            Some(manager.as_str()),
+            "the Manager keeps composing after a refused stop"
+        );
+    }
+
+    let (status, body) = composing.stop(&composing.item, Some("AhUiToken ui-token")).await;
+    log.record(format!("UI token: {status} {body}"));
+    assert_eq!(status, 200, "the user's UI may stop the Manager: {body}");
+    assert_eq!(body["ended"]["claimant"], manager.as_str(), "{body}");
+    let cookie = format!(
+        "cookie:{}=webui-session",
+        ah_rest_server::data_auth::UI_SESSION_COOKIE
+    );
+    let (status, body) = composing.stop(&composing.item, Some(&cookie)).await;
+    log.record(format!("WebUI cookie: {status} {body}"));
+    assert_eq!(status, 200, "the WebUI may stop it, again: {body}");
+    assert!(
+        body.get("ended").is_none_or(serde_json::Value::is_null),
+        "nothing left to end: {body}"
+    );
+    composing.llm.gate.add_permits(1);
+}
+
+/// B35: only the user's send wins. A send that presents an agent's
+/// credential (a session capability token, or an SDK token such as a
+/// Manager's) is not the user's, whatever it carries: it never takes the
+/// item from the Manager composing an answer for it, so the Manager keeps
+/// its claim whether the send is admitted or refused (review of FM25 S7).
+///
+/// @tag inbox-prioritization
+/// @spec specs/REST-Service/API.md#the-users-send-wins
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agents_send_does_not_take_the_item_from_a_composing_manager() {
+    let mut log = TestLog::new("agent-send");
+    let composing = Composing::start().await;
+    let manager = composing.holder().expect("premise: the Manager holds the item");
+    let harness = &composing.fixture.harness;
+    let session_token = harness
+        .sdk_tokens
+        .mint_session_capability_token(&composing.session_id, &[])
+        .expect("mint a session token");
+    let sdk_token = harness.sdk_tokens.mint_manager_token(&composing.session_id).expect("mint");
+    for authorization in [
+        format!("AhSessionToken {session_token}"),
+        format!("AhSdkToken {sdk_token}"),
+    ] {
+        let (status, body) = composing.user_sends(Some(&authorization)).await;
+        log.record(format!("{authorization}: {status} {body}"));
+        assert_eq!(
+            composing.holder().as_deref(),
+            Some(manager.as_str()),
+            "an agent's send leaves the Manager its claim ({status} {body}); log: {}",
+            log.path.display()
+        );
+    }
+    composing.llm.gate.add_permits(1);
+}
+
+/// B35: an evaluation of an item that leaves the inbox is cancelled, as for
+/// the user's send (`specs/Manager-Agent.md` § The evaluation scheduler, "The
+/// user's send wins": "An evaluation of an item that leaves the inbox (the
+/// user typed into the terminal, or answered on another surface) is
+/// cancelled the same way"). The user answers in the terminal while the
+/// Manager composes: the item leaves the inbox, and the Manager's turn is
+/// dropped before it replies (review of FM25 S7).
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_evaluation_of_an_item_that_leaves_the_inbox_is_cancelled() {
+    let mut log = TestLog::new("left-cancels");
+    let composing = Composing::start().await;
+    assert!(
+        composing.holder().is_some(),
+        "premise: the Manager holds the item"
+    );
+    composing
+        .fixture
+        .event(
+            &composing.session_id,
+            SessionEvent::session_resumed(
+                SessionDeliverer::Human,
+                composing.now_ms().saturating_add(1_000),
+            ),
+        )
+        .await;
+    let left = tokio::time::timeout(DUE, async {
+        while composing.served().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        left.is_ok(),
+        "premise: the resumed session's item leaves the inbox"
+    );
+    // The scheduler reads the inbox the change woke it for, and sees the item
+    // gone, before the Manager may reply.
+    tokio::time::sleep(QUIET).await;
+    composing.release_the_manager().await;
+    let replies = composing.scripted.recorded_prompts();
+    log.record(format!(
+        "Manager replies after the gate opened: {}",
+        replies.len()
+    ));
+    assert!(
+        replies.is_empty(),
+        "the evaluation of the item that left was cancelled, so the Manager never replied; log: {}",
+        log.path.display()
+    );
+}
+
+/// B35: a user's send that fails gives the session's items back. The user's
+/// empty prompt is refused `400`; it still ended the composing Manager's
+/// claim and cancelled its evaluation (the send is taken before it is
+/// delivered), but the operator does not keep the item: another Manager may
+/// claim it at once, instead of being refused for a claim lifetime naming
+/// the operator (review of FM25 S7).
+///
+/// @tag inbox-prioritization
+/// @spec specs/REST-Service/API.md#the-users-send-wins
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_users_send_that_fails_gives_the_items_back() {
+    let mut log = TestLog::new("failed-send");
+    let composing = Composing::start().await;
+    let manager = composing.holder().expect("premise: the Manager holds the item");
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/api/v1/sessions/{}/prompt",
+            composing.fixture.harness.rest_url, composing.session_id
+        ))
+        .json(&serde_json::json!({ "prompt": "   " }))
+        .send()
+        .await
+        .expect("POST prompt");
+    let status = response.status().as_u16();
+    log.record(format!("the empty send: {status}"));
+    assert_eq!(status, 400, "premise: an empty prompt is refused");
+    let holder = composing.holder();
+    log.record(format!("holder after the failed send: {holder:?}"));
+    assert_ne!(
+        holder.as_deref(),
+        Some("operator"),
+        "the operator does not keep the items of a failed send; log: {}",
+        log.path.display()
+    );
+    assert_ne!(
+        holder.as_deref(),
+        Some(manager.as_str()),
+        "the send ended the Manager's claim before it failed"
+    );
+    // The item is still waiting, so only the send's own cancellation stops
+    // the Manager here (not the item leaving the inbox): it stays cancelled.
+    composing.release_the_manager().await;
+    assert!(
+        composing.scripted.recorded_prompts().is_empty(),
+        "the send cancelled the Manager's evaluation before it failed; log: {}",
+        log.path.display()
+    );
+    let (status, body) = composing.fixture.claim(&composing.item, "campaign-manager").await;
+    log.record(format!("another Manager's claim: {status} {body}"));
+    assert_eq!(status, 200, "the item is given back: {body}");
+    composing.llm.gate.add_permits(1);
+}

@@ -487,7 +487,12 @@ timeline, measured from the moment it entered the inbox:
   write every answer: `auto-draft = ["all"]`, `auto-answer = ["none"]`.
 - **The operator's answer ends the timeline.** Sending the draft, editing it, or
   answering directly cancels every later step. A draft that arrives after the
-  operator answered is discarded.
+  operator answered is discarded. A Manager composing an answer when the
+  operator sends theirs never delays or refuses it: the operator's send wins,
+  ends the Manager's claim and cancels its evaluation, and the inbox shows
+  the Manager composing with a button to stop it (decided 2026-11-26 by
+  operator, relayed by fm-mgr, B35;
+  [Manager-Agent.md → The user's send wins](Manager-Agent.md#the-users-send-wins)).
 - **An item on the operator's screen is not answered for them.** While the operator
   has the item open (its task-details page shows it), the `time-to-answer` timer is
   held; it resumes, with the time already elapsed, when they navigate away. Drafting

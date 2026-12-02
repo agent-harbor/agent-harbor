@@ -54,6 +54,7 @@ fn item(session: &str, position: u32, server: Option<&str>) -> InboxItem {
         request_id: None,
         manager: None,
         manager_role: None,
+        manager_composing: None,
     }
 }
 
