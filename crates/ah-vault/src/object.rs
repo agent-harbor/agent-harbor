@@ -325,6 +325,14 @@ pub struct ObjectState {
     pub version: u64,
     /// Key epoch (Team-Key / UMK rotation generation). Starts at 1.
     pub epoch: u64,
+    /// The version the platform last confirmed this copy at: set when a push
+    /// is stored or a pulled copy is installed, and left alone by local writes,
+    /// which bump `version`. While it equals `version` the copy is the
+    /// platform's and a sync pass does not push it. `None` for an object never
+    /// synced, and for every object of a ledger written before the field
+    /// existed (each is pushed once more).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_version: Option<u64>,
 }
 
 impl ObjectState {
@@ -332,7 +340,14 @@ impl ObjectState {
         Self {
             version: 1,
             epoch: 1,
+            synced_version: None,
         }
+    }
+
+    /// Whether this copy changed locally since the platform last confirmed it
+    /// (or was never confirmed): what a sync pass pushes.
+    pub fn changed_since_sync(&self) -> bool {
+        self.synced_version != Some(self.version)
     }
 }
 
@@ -392,8 +407,25 @@ impl SyncState {
         match self.objects.get_mut(object_id) {
             Some(state) => state.version = version,
             None => {
-                self.objects.insert(object_id.to_string(), ObjectState { version, epoch: 1 });
+                self.objects.insert(
+                    object_id.to_string(),
+                    ObjectState {
+                        version,
+                        epoch: 1,
+                        synced_version: None,
+                    },
+                );
             }
+        }
+    }
+
+    /// Record that the platform holds this copy of `object_id` at `version`
+    /// (a push it stored, or a pull installed): the version, and that the copy
+    /// is in step with the platform until a local write bumps the version.
+    pub fn mark_synced(&mut self, object_id: &str, version: u64) {
+        self.set_version(object_id, version);
+        if let Some(state) = self.objects.get_mut(object_id) {
+            state.synced_version = Some(version);
         }
     }
 }
