@@ -935,6 +935,32 @@ logged as a warning. A hot-upgrade successor also writes the step it is in as th
 and its reports name it
 ([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md) § _Current implementation: signal-based hand-over_).
 
+### Clients and the daemon's database
+
+The daemon's database (`daemon.sqlite`) is the daemon's. A second process that
+opens it maps its WAL index (`daemon.sqlite-shm`) too, read-only opens included, and
+a daemon recorded under a tracer (CodeTracer's MCR keeps a private copy of that
+mapping) has its whole recording refused when another process does. Until every
+client reaches the daemon's data through its API, a client that would open the
+database itself first asks whether a daemon holds the instance lock:
+
+- a fallback, taken only because the daemon did not answer (the account limits a
+  `ah credentials status` reads when no daemon answers), is refused whenever a daemon
+  holds the lock: the daemon is running, so the database is its;
+- a primary path (a launch writing its session rows itself, which it does only when
+  the daemon does not perform the session writes for it, `ah session cost` and the
+  `ah review` account pick reading plan usage) is refused only when the environment
+  variable `AH_DAEMON_DB_DIRECT_OPEN` is `refuse`. Refused always, a launch whose
+  daemon predates the session writes would register no session row. A harness that
+  records the daemon sets it, beside `AH_DAEMON_DISCOVERY_TIMEOUT`; a launch still
+  registers its session through the daemon, goes on without its row when the daemon
+  does not perform the write, and the plan-usage reads report the refusal.
+
+A refusal says what was not opened and why, naming the daemon's pid and PID file (or
+its instance lock, before it has written a PID file). Without a daemon holding the
+lock nothing is refused, so a host that never started a daemon still registers its
+sessions.
+
 ### Sockets and ports
 
 - **Control socket** (`control_sock`): a per-user UDS dedicated to

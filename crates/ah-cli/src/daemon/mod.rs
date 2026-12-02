@@ -42,6 +42,7 @@ pub mod activate;
 pub mod agent_screen_collector;
 pub mod browser_page_collector;
 pub mod desktop_input;
+pub(crate) mod direct_db_open;
 pub(crate) mod displacement;
 pub(crate) mod exec_in_place;
 pub(crate) mod isolated;

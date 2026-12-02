@@ -126,8 +126,16 @@ async fn account_quotas(
         .context("read the credentials registry")?;
     let limits_db = match limits_db {
         Some(path) => path.to_path_buf(),
-        None => ah_local_db::Database::default_daemon_path()
-            .context("resolve the daemon database for plan usage")?,
+        None => {
+            if let Some(refusal) = crate::daemon::direct_db_open::direct_daemon_db_open_refusal(
+                "reading plan usage",
+                crate::daemon::direct_db_open::DirectDbOpen::Primary,
+            ) {
+                anyhow::bail!(refusal);
+            }
+            ah_local_db::Database::default_daemon_path()
+                .context("resolve the daemon database for plan usage")?
+        }
     };
     let limits = ah_credentials::StoreLimitSnapshots::load_daemon_database(&limits_db)
         .await

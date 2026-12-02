@@ -530,6 +530,18 @@ impl RunSessions {
                 "no daemon performs session writes ({reason}); writing the registry directly"
             ),
         }
+        // Only the direct path is refused: a daemon that performs the writes
+        // (above) is how a launch registers under `AH_DAEMON_DB_DIRECT_OPEN=refuse`.
+        if let Some(refusal) = crate::daemon::direct_db_open::direct_daemon_db_open_refusal(
+            "registering this run's session",
+            crate::daemon::direct_db_open::DirectDbOpen::Primary,
+        ) {
+            Self::complain(format_args!(
+                "{refusal}, so this run registers no session and `ah session show {run_id}` \
+                 will not resolve it"
+            ));
+            return None;
+        }
         if let Some(parent) = path.parent() {
             if let Err(error) = std::fs::create_dir_all(parent) {
                 Self::complain(format_args!(

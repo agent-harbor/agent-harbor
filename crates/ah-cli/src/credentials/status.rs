@@ -914,6 +914,12 @@ fn no_local_copy(error: anyhow::Error) -> anyhow::Error {
 /// The daemon database, opened read-only, once it is known to hold the
 /// account limits store. It is never migrated or written.
 pub(super) async fn open_daemon_database_read_only() -> Result<ah_local_db::AnyPool> {
+    if let Some(refusal) = crate::daemon::direct_db_open::direct_daemon_db_open_refusal(
+        "reading the account limits from the daemon database",
+        crate::daemon::direct_db_open::DirectDbOpen::Fallback,
+    ) {
+        anyhow::bail!(refusal);
+    }
     let path = ah_server::recorder::default_daemon_db_path();
     let pool = ah_local_db::connection::open_sqlite_read_only(&path).await.with_context(|| {
         format!(
