@@ -106,8 +106,12 @@ pub fn goose_sqlite_records(
     db_path: &Path,
     session_id: Option<&str>,
 ) -> SessionWatcherResult<Option<StoreSessionRecords>> {
-    // A one-shot read of a foreign file: full untrusted-database hardening.
-    let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new()).map_err(sqlite_error)?;
+    // A one-shot read of a foreign file: full untrusted-database hardening,
+    // and the agent's store is left as it was found, no `-wal` or `-shm`
+    // created or written (`specs/Fleet-Session-Archive.md` §6 "Read-only on
+    // native stores"; `ForeignOpenMode::NoSideFiles`).
+    let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new().without_side_files())
+        .map_err(sqlite_error)?;
     let session_id = match session_id {
         Some(id) => id.to_string(),
         None => match conn.query_row(
@@ -166,7 +170,9 @@ pub fn opencode_sqlite_records(
         return Ok(None);
     };
     let session_id = session.id;
-    let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new()).map_err(sqlite_error)?;
+    // As the Goose read above: hardened, and no side file created or written.
+    let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new().without_side_files())
+        .map_err(sqlite_error)?;
     let mut records = query_records(
         &conn,
         "SELECT * FROM session WHERE id = ?1",

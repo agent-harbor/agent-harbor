@@ -1,0 +1,65 @@
+#+TITLE: The =safety_permission_prompt_mcp= bin is built on every build, but no code path can reach it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: agent-harbor @ 435b21e8d (agents)
+  :area: =crates/ah-agents/src/bin/safety_permission_prompt_mcp.rs=
+  :END:
+
+* Observed
+
+  =crates/ah-agents/src/bin/safety_permission_prompt_mcp.rs= (76 lines) is a
+  binary target of =ah-agents= and is compiled on every build of that crate.
+  It is an autobin: =crates/ah-agents/Cargo.toml= declares no =[[bin]]= entry
+  at all, and the package is edition 2021, so cargo auto-discovers every
+  =src/bin/*.rs=. =cargo metadata= lists it alongside the three others:
+
+  #+begin_example
+  bin target: extras_fixture_mcp
+  bin target: fake_agent_cli
+  bin target: safety_permission_prompt_mcp
+  bin target: safety_permission_prompt_relay
+  #+end_example
+
+  Nothing launches it. The only reference to the name anywhere in the tree
+  outside the file itself is a doc comment:
+
+  #+begin_example
+  crates/ah-agents/src/safety_permission_prompt.rs:708:
+    /// Held by [`crate::bin::safety_permission_prompt_mcp`](../../bin/safety_permission_prompt_mcp.rs),
+  #+end_example
+
+  So the binary ships, is runnable by anyone who finds it, and is named by a
+  doc comment as though it were the live surface, while no launch path
+  constructs it.
+
+* Expected
+
+  A binary that ships is reachable, or it says why it is not. Either is fine;
+  the current state is neither.
+
+* Evidence
+
+  Running it is inert rather than permissive: the gate it serves parks every
+  prompt as =Input-Required= and never answers, so a stray invocation denies
+  rather than approves. That is why this is a clarity and maintenance issue
+  and not a safety hole.
+
+  The reason it went unwired is recorded in
+  [[file:../specs/Agent-Safety-Prompts.md]]: M-S4 measured that the headless
+  surface cannot be a stdio MCP server inside the sandbox, because such a
+  server is a child of the agent and the gate's evidence lives at a path the
+  agent must never learn. The headless path therefore uses the host-side gate
+  with the authority-free relay (=safety_permission_prompt_relay=) over a
+  transport. This file is what remains of the shape that measurement ruled
+  out.
+
+* Suggested direction
+
+  Remove the binary together with the dangling doc-comment reference in
+  =crates/ah-agents/src/safety_permission_prompt.rs=, since the relay covers
+  the headless surface. If it is instead worth keeping as a reference
+  implementation, say so in its own module docs and in the comment that points
+  at it, so the next reader is not left inferring which of the two is live.
