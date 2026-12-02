@@ -11,6 +11,7 @@
 import { ModelSwitchDialog } from '../../components/task-details/ModelSwitchDialog';
 import { formatAttachmentSize } from './composer-attachments';
 import { Present } from '@agent-harbor/webui-shared/components/common/Present';
+import { isTerminalStatus } from '@agent-harbor/sse-client';
 import { answerOwnedQuestion, sessionClosedToAnswers } from '../../lib/answer-owned-question';
 import { StepUpPrompt } from '../../components/data-access/StepUpPrompt';
 import {
@@ -117,22 +118,6 @@ import type { ChatHistorySessionDetailDto } from './history-types';
 import type { TaskDetailsPageVM } from './task-details-page-vm';
 import type { SessionViewModel } from './session-view-models';
 import { modelLabel, modelTooltip } from '@agent-harbor/webui-shared/lib/model-display-name';
-
-/**
- * Whether a session is in a terminal state (Session-Sharing M7: a completed
- * session may only be shared View-only, with the run-ended note).
- */
-function isSessionCompleted(status: string | undefined): boolean {
-  return (
-    status === 'completed' ||
-    status === 'failed' ||
-    status === 'cancelled' ||
-    status === 'stopped' ||
-    status === 'interrupted' ||
-    status === 'finished' ||
-    status === 'reclaimed'
-  );
-}
 
 /** A tab of the centre's view switch: a segment of the shared segmented control. */
 function ExportButton(props: {
@@ -1336,7 +1321,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       small
                       downloads={downloads()}
                       sessionId={focusedSessionId()!}
-                      sessionCompleted={isSessionCompleted(task()?.status)}
+                      // Session-Sharing M7: a completed session may only be
+                      // shared View-only, with the run-ended note.
+                      sessionCompleted={isTerminalStatus(task()?.status ?? '')}
                       policy={sharingPolicy()}
                       client={api}
                       branchShare={{

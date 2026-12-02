@@ -46,26 +46,6 @@ import {
 } from '../../viewmodel/llm-traffic-page-vm';
 import type { SessionViewKind } from '../../viewmodel/reframed-question-vm';
 
-/**
- * Whether a session in this status has no live agent, so its terminal can only
- * be watched: opening an interactive socket to it addresses a process that is
- * gone.
- */
-export function isEndedSessionStatus(status: string | undefined): boolean {
-  return ENDED_STATUSES.has(String(status ?? '').toLowerCase());
-}
-
-const ENDED_STATUSES = new Set([
-  'completed',
-  'failed',
-  'cancelled',
-  'canceled',
-  'stopped',
-  'interrupted',
-  'finished',
-  'reclaimed',
-]);
-
 /** One session's terminal and LLM-traffic models. */
 export interface SessionViewModel {
   readonly sessionId: string;

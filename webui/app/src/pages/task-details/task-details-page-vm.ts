@@ -116,7 +116,7 @@ import {
   createMemoryTrafficStateStore,
   type TrafficStateStore,
 } from '../../viewmodel/llm-traffic-page-vm';
-import { createSessionViewModels, isEndedSessionStatus } from './session-view-models';
+import { createSessionViewModels } from './session-view-models';
 import type { DiffSummaryStats } from '@agent-harbor/webui-shared/viewmodel/task-diff-summary-vm';
 import { MilestoneProgressVM } from '@agent-harbor/webui-shared/viewmodel/milestone-progress-vm';
 import {
@@ -837,9 +837,10 @@ export function createTaskDetailsPageVM(
   const [terminalWatchOnly, setTerminalWatchOnly] = createSignal(false);
   // A session whose work ended has no live agent, so its terminal must be
   // read-only: opening an interactive socket to it addresses a process that is
-  // gone. The focused session's status as its detail was last read.
+  // gone. The focused session's status as its detail was last read, against
+  // the one list of ended statuses (`sse-client`'s `isTerminalStatus`).
   const focusedSessionEnded = createMemo(() =>
-    isEndedSessionStatus(String((task() as { status?: unknown } | null | undefined)?.status ?? '')),
+    isTerminalStatus(String((task() as { status?: unknown } | null | undefined)?.status ?? '')),
   );
 
   // The view the page shows (see `center-view-vm`), applied with its sidebar
@@ -1152,11 +1153,13 @@ export function createTaskDetailsPageVM(
     sessionOptions().find(session => session.id === sessionId)?.status;
   const sessionViews = createSessionViewModels({
     sessionIds: () => [focusedSessionId(), managerViewSession()()],
+    // "No live agent" and "its terminal is the recording" read the same
+    // status list; they differ only for the focused session, whose event
+    // stream may say it ended before its status does.
     ended: sessionId =>
       sessionId === focusedSessionId()
         ? focusedSessionEnded()
-        : isEndedSessionStatus(statusOfSession(sessionId)),
-    // The focused session's stream may say it ended before its status does.
+        : isTerminalStatus(statusOfSession(sessionId) ?? ''),
     recorded: sessionId =>
       sessionId === focusedSessionId()
         ? focusedSessionIsTerminal()
