@@ -102,7 +102,7 @@ export function ActiveCall(props: ActiveCallProps): JSX.Element {
           <div class="border-t border-default bg-surface-page p-2 text-right">
             <button
               type="button"
-              class="inline-flex h-8 items-center rounded-md border border-default px-3 text-[13px] font-semibold text-primary focus-visible:outline-none focus-visible:ring-2"
+              class="inline-flex h-8 items-center rounded-md border border-default px-3 text-[13px] font-semibold text-primary focus-ring"
               onClick={() => props.onDismiss()}
               data-testid="active-call-close"
             >

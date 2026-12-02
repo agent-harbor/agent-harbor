@@ -350,7 +350,7 @@ at 1280, 652 px at 1600, 812 px at 1920. Strip of two rows: 69 px.
   px (current 20×20 — fails); Retry ≥ 24 px high; lightbox arrows 40×40;
   Close ≥ 32×32.
 - **FB-48** Row hover: one fill step; open: selected style (FB-5); focus
-  visible: 2 px ring at 3:1, offset so it is not hidden by the next row.
+  visible: the focus ring (3 px `--focus-ring-width`) at 3:1, offset so it is not hidden by the next row.
 - **FB-49** Keyboard: Tab reaches each row; Enter/Space toggles; `Escape`
   closes the open form and returns focus to its row; with the `All N` list
   open, `Escape` closes the list first; ↑/↓ move in the list, Enter opens.

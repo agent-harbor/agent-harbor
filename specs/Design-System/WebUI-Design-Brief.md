@@ -405,7 +405,8 @@ the actual surface the element sits on (the chrome surface
   share one state set, defined once (`barIconButtonClass`):
   rest `--text-secondary` on transparent; hover `--surface-hover` fill and
   `--text-heading`; pressed/on (a shown panel, an open popup) `--brand-primary`
-  glyph; focus-visible a 2 px `--brand` ring at ≥ 3:1; disabled
+  glyph; focus-visible the focus ring (`focus-ring`: 3 px `--focus-ring-width`,
+  6 px in large-screen mode, `--border-active`, ≥ 3:1); disabled
   `--text-muted`, no hover fill, `cursor-not-allowed`. No icon button of the
   same group differs at rest (the operator's "share icon using a different
   color"), no ad-hoc `ring-cyan-400`, no `opacity-40` disabled variant beside
