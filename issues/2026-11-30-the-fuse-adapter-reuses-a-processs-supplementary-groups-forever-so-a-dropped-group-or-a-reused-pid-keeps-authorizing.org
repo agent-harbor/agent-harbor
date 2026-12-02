@@ -1,0 +1,90 @@
+#+TITLE: The FUSE adapter reuses a process's supplementary groups forever, so a dropped group or a reused PID keeps authorizing
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 10dffdf261
+  :area: crates/agentharborfs-fuse-host/src/adapter.rs, specs/AgentHarborFS/AgentHarborFS-Permissions.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the cov-agent-harbor-notes cluster, batch d039), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =crates/agentharborfs-fuse-host/src/adapter.rs=, =get_client_pid=: for a
+  request with a non-zero pid, =cached_client_identity(pid, uid, gid)= is
+  tried first. On a hit it returns the PID registered earlier, without
+  reading the process's groups again. On a miss it reads them from
+  =/proc/<pid>/status= (=load_process_groups=), registers
+  =(pid, uid, gid, groups)= with the core (=register_process_identity=) and
+  caches the triple (=cache_client_identity=). The map is keyed by the pid
+  alone, and its entries are never removed or refreshed.
+
+  So when the core enforces permissions
+  (=security.enforce_posix_permissions=, with kernel =default_permissions=
+  off), two kinds of request are decided with groups the caller does not
+  have: a request from a process that has dropped a supplementary group
+  (=setgroups=, or an =exec= of a binary that changes groups) without
+  changing its uid and gid, and a request from a new process that reuses an
+  earlier process's pid with the same uid and gid.
+
+* Expected
+
+  =specs/AgentHarborFS/AgentHarborFS-Permissions.md= § "Terminology",
+  Process identity (=bdff7dfd2=): the identity is the caller's at the time
+  of the operation. A cached =supplementary_groups[]= is not reused for a
+  process whose groups may have changed since they were read, or for a
+  later process that reuses the pid. Where the adapter cannot tell, it reads
+  the groups again for each operation whose decision depends on them.
+
+* Evidence
+
+  A search of the code at =10dffdf261= for the cache's uses finds the field,
+  its construction, one read and one insert, and no removal:
+
+  #+begin_example
+  $ git grep -n client_identity_cache 10dffdf261 -- crates/
+  crates/agentharborfs-fuse-host/src/adapter.rs:598:    client_identity_cache: Mutex<HashMap<u32, CachedClientIdentity>>,
+  crates/agentharborfs-fuse-host/src/adapter.rs:599:    /// Atomic single-slot shortcut over `client_identity_cache` for
+  crates/agentharborfs-fuse-host/src/adapter.rs:750:            client_identity_cache: Mutex::new(HashMap::with_capacity(
+  crates/agentharborfs-fuse-host/src/adapter.rs:1156:        let cache = self.client_identity_cache.lock().unwrap();
+  crates/agentharborfs-fuse-host/src/adapter.rs:1169:        let mut cache = self.client_identity_cache.lock().unwrap();
+  #+end_example
+
+  Line 1156 is the lookup in =cached_client_identity=, and line 1169 is the
+  insert in =cache_client_identity=. The single-slot atomic shortcut
+  (=last_client_*=) has the same key. Nothing was run. Not read: whether the
+  core's =register_process_identity= re-reads groups on its side for a pid
+  it already holds. An independent checker, given only the claim, upheld
+  this part. It rejected the claim's other half (PID-based branch binding):
+  FUSE resolves branches by path, and the interpose daemon's binding is
+  kernel-attested (=specs/AgentHarborFS/AgentHarborFS-Control-Messages.md=
+  § "Bound control channels").
+
+* Suggested direction
+
+  Key the cache by the process's identity at a point in time, not by its
+  pid: for example the pid together with its start time
+  (=/proc/<pid>/stat= field 22), so that pid reuse misses. Also re-read
+  =Groups:= for each operation whose decision depends on a supplementary
+  group (the group class of a mode check, =chown= to a group). The cost is
+  one =/proc= read on those paths only.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Demonstrated by the search above. The regression test the fix owes is a
+  Linux FUSE test in =crates/agentharborfs-fuse-host/tests/=, run with
+  core-enforced permissions. A process in group =G= opens a file of mode
+  =0060= owned by =G= (allowed). It then drops =G= with =setgroups= and
+  opens the file again. Today the second open is allowed; it should fail
+  with =EACCES=. The control is a fresh process without =G=, whose open is
+  refused today. The test needs a mount with =default_permissions= off and
+  =CAP_SETGID= for the =setgroups= step. No test was written: Rust's harness
+  has no expected-failure marker, and the test needs a privileged FUSE
+  runner.

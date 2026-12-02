@@ -61,12 +61,16 @@ import json
 import os
 import socket
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.parse import urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "keys"))
+from inference_node_key import auth_headers  # noqa: E402
 
 # --------------------------------------------------------------------------
 # one bench per host
@@ -145,7 +149,9 @@ def talker_health(talker_url: str, timeout: float = 5) -> dict:
     On failure: {"error": ...}, with "up": True when something answered on the
     port but not with our health document (an older talker, another server)."""
     try:
-        with urllib.request.urlopen(health_url(talker_url), timeout=timeout) as r:
+        url = health_url(talker_url)
+        # The inference node's key, when this host has one (IN-AREQ9; keys/inference_node_key.py).
+        with urllib.request.urlopen(urllib.request.Request(url, headers=auth_headers(url)), timeout=timeout) as r:
             data = json.loads(r.read().decode())
         if not isinstance(data, dict) or not isinstance(data.get("clients"), int):
             return {"error": f"not a talker health document: {str(data)[:120]}", "up": True}

@@ -1,0 +1,78 @@
+#+TITLE: run_everywhere reports a host lost mid-command as an ordinary failure, with no unknown outcome
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 1a3df2db91e3
+  :area: crates/ah-fleet-orchestrator/src/leader_followers.rs (HostRunResult, RunEverywhereOutcome, run_everywhere); tests/fleet-e2e; specs/Multi-OS-Testing.md § Failure Modes
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review, batch d032), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  HostRunResult has an exit code and an optional transport error and nothing
+  else. When the per-host runner returns an error, whether the connection
+  dropped before the command was sent or after it ran, run_everywhere records
+  exit_code -1 with the error and counts the host as failed (is_success is
+  false); RunEverywhereOutcome lists failures only. There is no outcome for a
+  host whose command may have run, so a follower that executed a non-
+  idempotent command and then lost its connection is reported as an ordinary
+  failure, the same as one that never received it. The fleet E2E suite has no
+  host-disconnect scenario: tests/fleet-e2e/scenarios holds
+  happy_path_three_hosts, leader_sync_fence, partial_failure and
+  timeout_handling, while Fleet-E2E-Test-Design.md lists host-disconnect.yaml
+  in its file layout; the reconnection() scenario in
+  tests/fleet-e2e/src/scenarios.rs only adds a 2000 ms response delay and
+  expects AllPass.
+
+* Expected
+
+  specs/Multi-OS-Testing.md § Failure Modes, "Host lost mid-run": the host set
+  is fixed at the fence and each host ends with exactly one hostExited; a host
+  lost after dispatch that Stage 6 re-routing cannot restore gets outcome
+  `unknown` with no exit code, is never resent automatically, is listed under
+  `unknown` in the summary, and makes run_everywhere return non-zero; a host
+  lost before dispatch is `failed` with the transport error.
+
+* Evidence
+
+  Measured by search on 2026-11-30 against agents 1a3df2db91e3. Nothing ran.
+  An independent reader upheld the finding as written. The rule was added to
+  the spec in 1916d7067 (branch campaign/spec-review-d032); before that, the
+  host-disconnect assertion was "Reconnection or failure handling" and nothing
+  defined either.
+
+  #+begin_example
+  $ git show 1a3df2db91e3:crates/ah-fleet-orchestrator/src/leader_followers.rs | grep -n -e 'pub error: Option<String>' -e 'exit_code: -1' -e 'fn is_success' -e 'Unknown\|unknown'
+  417:    pub error: Option<String>,
+  422:    pub fn is_success(&self) -> bool {
+  438:    pub fn is_success(&self) -> bool {
+  530:                exit_code: -1,
+  $ git ls-tree --name-only 1a3df2db91e3 tests/fleet-e2e/scenarios/
+  tests/fleet-e2e/scenarios/happy_path_three_hosts.yaml
+  tests/fleet-e2e/scenarios/leader_sync_fence.yaml
+  tests/fleet-e2e/scenarios/partial_failure.yaml
+  tests/fleet-e2e/scenarios/timeout_handling.yaml
+  #+end_example
+
+* Related
+
+  - specs/Durable-Execution-State-and-HA.md
+    (received/started/succeeded/failed/outcome_unknown journal for server-to-
+    executor commands) uses the same idea on a different path.
+
+* Confirmation
+
+  Demonstrated by the search under * Evidence. The regression test owed by the
+  fix is a run_everywhere unit test in leader_followers.rs with a
+  MockHostRunner extended to fail after the command was handed over (a
+  transport error flagged as post-dispatch): the outcome lists that host as
+  unknown, not failed, its result carries no exit code, the runner records
+  exactly one dispatch for it, and is_success is false. A second case fails
+  before dispatch and expects failed. Control: the existing partial-failure
+  test (exit code 1) still reports failed. The fleet E2E suite then gains
+  tests/fleet-e2e/scenarios/host_disconnect.yaml asserting hostExited outcome
+  unknown and the summary's unknown list.

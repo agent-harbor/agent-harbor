@@ -12,11 +12,11 @@
 //! other REST-backed `ah` command resolves it (`--remote-server` / config
 //! `[network] service-base-url` / `AH_REMOTE_SERVER` — see [`crate::rest_cli`]),
 //! which is the same `service-base-url` the paid-Extras entitlement client
-//! (`agent::extras_entitlement`) targets.
+//! (`agent::extensions_entitlement`) targets.
 //!
 //! The acting org is resolved from `--org`, falling back to the
 //! `AH_PLATFORM_ORG` environment variable (the same env var
-//! `agent::extras_entitlement::platform_org_from_env` reads for the launch-gate
+//! `agent::extensions_entitlement::platform_org_from_env` reads for the launch-gate
 //! entitlement check).
 
 use ah_rest_client::{
@@ -26,7 +26,7 @@ use ah_rest_client::{
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
 
-use crate::agent::extras_entitlement::platform_org_from_env;
+use crate::agent::extensions_entitlement::platform_org_from_env;
 use crate::config::Config;
 use crate::rest_cli::{RestTargetArgs, print_json, write_stdout_line};
 

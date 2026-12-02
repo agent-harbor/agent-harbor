@@ -15,7 +15,7 @@ the same refresher with Gemini CLI's client, the placeholder shape
 `gemini-google`, the token-info answer on `oauth2.googleapis.com`, checked
 against the real Gemini CLI 0.64.0 and 0.40.1.
 ☐ The replay of a request after a refreshed `401`
-([§ Serving without custody](#serving-without-custody), the *When.* item).
+([§ Serving without custody](#serving-without-custody), the _When._ item).
 
 **Problem.** agy (the AntiGravity CLI) signs in with a Google account. Its
 login carries a Google OAuth refresh token, so the proxy's rotating-credential

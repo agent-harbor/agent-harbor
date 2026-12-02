@@ -177,7 +177,13 @@ Two ways, chosen per branch. The policy is metacraft-dev-guidelines
   host with no hub session behind it, which only the queue's `--remote-notify`
   route reaches (it warns). With no hub named it refuses; `--unverified`
   skips the check. A manager handle gets a copy of any notice the session
-  certainly missed.
+  certainly missed, or that was left in its composer without being submitted.
+  A notice is one line. It goes first to the handle's window through
+  `fleet-campaign send`, which submits it and confirms that. `ah` (the
+  host's daemon, or the hub) is tried only when that typed nothing, and the
+  composer is read afterwards. A longer notice, such as a bounce with its
+  diagnostics, is kept in a file on the gate host. Its line ends
+  `Full notice: <gate host>:<path>`.
   You `git push origin <b>`, which runs only the changed-file checks, never the
   whole-workspace lint. The push reads the registration from the record store
   above the checkout, or above its main checkout for a `git worktree add`

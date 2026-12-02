@@ -395,7 +395,7 @@
    home projection; switching measured for every pinned version.
 
 *** Deliverables
-    - [ ] Acquisition (region-explicit browser login), import from =~/.minimax=, reauth
+    - [ ] Acquisition (region-explicit login through the device authorization grant of the spec's § Credentials, observed end to end against a live account of each region before hosted enrollment is offered), import from =~/.minimax=, reauth
     - [ ] Projection reusing =KeyPlan::Minimax= accounts
     - [ ] Credential-switch probe records and the spec § Credential switching tables
 

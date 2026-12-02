@@ -585,6 +585,109 @@ async fn device_relay_tunnels_non_provider_connect_locally() {
     );
 }
 
+/// The `/tmp` cleaner leaves a running launch's CA copy alone (issue
+/// `2026-11-30-the-tmp-cleaner-deletes-a-live-sessions-proxy-ca-file-ten-days-after-its-launch`).
+/// The agent is a shell script. It ages the file its `NODE_EXTRA_CA_CERTS`
+/// names, and that file's directory, to 30 days old. Then it runs the real
+/// `systemd-tmpfiles --clean` with a ten-day rule over the whole scratch
+/// tree, and records whether the file survived. A 30-day-old file in a
+/// sibling directory nobody holds is the control: the cleaner removes it, so
+/// it did run. Linux only, and only where `systemd-tmpfiles` is installed;
+/// `capture_dir`'s unit tests cover the lock itself everywhere.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tmp_cleaner_leaves_a_running_launchs_ca_copy_alone() {
+    let mut log = TestLog::new("the_tmp_cleaner_leaves_a_running_launchs_ca_copy_alone");
+    let Some(tmpfiles) = systemd_tmpfiles() else {
+        log.line("systemd-tmpfiles is not installed here; capture_dir's lock tests cover this");
+        return;
+    };
+    let work = tempfile::tempdir().expect("tempdir");
+    let results = tempfile::tempdir().expect("tempdir");
+    let provider = ProviderSim::start(work.path()).await;
+    let (_setup, proxy, ca_path, session) =
+        proxy_with_session(work.path(), &provider, &mut log).await;
+
+    // The control: as old as the aged CA copy, in a directory no launch holds.
+    let control = work.path().join("unheld-launch").join("remote-proxy-ca.pem");
+    std::fs::create_dir_all(control.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&control, "stale").expect("write");
+    let month_ago = std::time::SystemTime::now() - Duration::from_secs(30 * 86_400);
+    for path in [&control, &control.parent().expect("parent").to_path_buf()] {
+        std::fs::File::open(path).expect("open").set_modified(month_ago).expect("age");
+    }
+    // Modification times alone: the script cannot set a change time back.
+    let rules = results.path().join("rules.conf");
+    std::fs::write(
+        &rules,
+        format!("d {} - - - mM:10d\n", work.path().display()),
+    )
+    .expect("rules");
+    let verdict = results.path().join("verdict");
+    let script = r#"ca="$NODE_EXTRA_CA_CERTS"
+[ -n "$ca" ] || { echo no-ca-variable > "$3"; exit 0; }
+touch -m -d '30 days ago' "$ca" "$(dirname "$ca")"
+"$1" --clean "$2" || { echo cleaner-failed > "$3"; exit 0; }
+if [ -e "$ca" ]; then echo "kept $ca"; else echo "gone $ca"; fi > "$3"
+if [ -e "$4" ]; then echo control-kept; else echo control-gone; fi >> "$3""#;
+    let launch = relay_command_for_agent(
+        work.path(),
+        &proxy,
+        proxy.addr().port(),
+        &ca_path,
+        &session,
+        VALID_TOKEN,
+        &[],
+        |_fifo| {
+            vec![
+                "sh".into(),
+                "-c".into(),
+                script.into(),
+                "sh".into(),
+                tmpfiles.clone().into(),
+                rules.clone().into(),
+                verdict.clone().into(),
+                control.clone().into(),
+            ]
+        },
+    );
+    let run = finish_relay(launch.spawn(), &mut log).await;
+    log.check(
+        run.status.success(),
+        format!("the launch exited 0: {}", run.output),
+    );
+
+    let verdict = std::fs::read_to_string(&verdict).unwrap_or_default();
+    log.line(format!("verdict: {verdict}"));
+    log.check(
+        verdict.lines().any(|line| line == "control-gone"),
+        format!("vacuity guard: the cleaner removed the unheld 30-day-old file: {verdict:?}"),
+    );
+    let out_dir = work.path().join("relay-out");
+    let expected = out_dir.join(relay::REMOTE_CA_FILE_NAME);
+    log.check(
+        verdict.lines().next() == Some(format!("kept {}", expected.display()).as_str()),
+        format!(
+            "the agent's NODE_EXTRA_CA_CERTS is the launch's CA copy, and it survived the \
+             cleaner while the launch ran: {verdict:?}"
+        ),
+    );
+}
+
+/// `systemd-tmpfiles` on `PATH`, else where NixOS and other distributions
+/// install it.
+#[cfg(target_os = "linux")]
+fn systemd_tmpfiles() -> Option<PathBuf> {
+    let on_path = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .unwrap_or_default();
+    on_path
+        .into_iter()
+        .chain(["/run/current-system/sw/bin", "/usr/bin", "/bin"].map(PathBuf::from))
+        .map(|dir| dir.join("systemd-tmpfiles"))
+        .find(|candidate| candidate.is_file())
+}
+
 /// The relay's tunnel log (decision Q104) of the run whose output directory
 /// is `out_dir`: one JSON object per request the relay answered.
 fn tunnel_log(out_dir: &Path) -> Vec<Value> {

@@ -1,0 +1,21 @@
+#+TITLE: The spawn audit flags the manager fresh-spawn and subset-operations runners
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor branch =status-bar-m9g= at =236c47c72b= (before and after M9g parts 3-5), on arch
+  :area: =crates/ah-rest-server/src/spawn_audit.rs=, =manager_fresh_spawn.rs=, =subset_operations.rs=
+  :END:
+
+* Observed
+
+  =spawn_audit::tests::every_server_spawn_is_scrubbed_or_explained= fails on
+  every run, naming two spawns that neither use =ah_core::server_secrets= nor
+  appear in =UNSCRUBBED=: =manager_fresh_spawn.rs:99= (=for_tenant=) and
+  =subset_operations.rs:90= (=command=). The 2026-11-19 issue on the changes
+  sidebar's git runner is the same check failing for a different spawn.
+
+* What closes it
+
+  Scrub both spawns, or list each in =UNSCRUBBED= with its reason.

@@ -195,6 +195,7 @@ let
     inherit
       pkgs
       lib
+      cudaPkgs
       pyproject-nix
       uv2nix
       pyproject-build-systems
@@ -495,5 +496,8 @@ in
     ah-vllm
     sglang-env
     ah-sglang
+    driver-nvml-check
+    llm-engines-check
+    sglang-jit-check
     ;
 }

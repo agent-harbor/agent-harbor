@@ -693,7 +693,7 @@ async fn e2e_wa1_db_only_source_loads_the_db_workspace_layer() {
         let stored = &mut stored;
         async move {
             let response = reqwest::Client::new()
-                .put(format!("{base_url}/api/v1/extras/defaults"))
+                .put(format!("{base_url}/api/v1/extensions/defaults"))
                 .json(&serde_json::json!({
                     "scope": "workspace",
                     "workspaceId": uid,

@@ -1905,11 +1905,11 @@ pub async fn sync_account_limit_windows(
     State(state): State<AppState>,
     Query(query): Query<ah_rest_api_contract::AccountLimitsSyncWindowsQuery>,
 ) -> ServerResult<Json<ah_rest_api_contract::AccountLimitsSyncWindows>> {
-    // Read the clock first: a row written while the rows are read is newer
-    // than `now_ms` and is served again by the next pull.
-    let now = now_ms();
-    let rows = AccountLimitStore::new(state.db.pool())
-        .pulled_windows(tenant.org_id().as_str(), query.changed_since)
+    // From the per-organization windows held in memory (production 0.6.18
+    // HF3): `now` is the clock read before the held read, so a row written
+    // after it is newer than the device's next cursor and served again.
+    let (now, rows) = crate::account_limits::sync_windows::SyncWindows::of(&state)
+        .pulled(&state, tenant.org_id().as_str(), query.changed_since)
         .await?;
     let windows = rows
         .into_iter()
@@ -1988,13 +1988,20 @@ pub async fn account_limit_history(
         return Ok(Json(history.into_inner()));
     }
     let now = now_ms();
-    let mut history = read_account_limit_history(
-        state.db.pool(),
-        state.config.credential_registry.as_ref(),
+    // Production 0.6.18 HF8: the accounts from the in-memory view (as the list
+    // answers) and the page on the read pool. Read from the store, the
+    // accounts took six main-pool connections one after another and the page
+    // a seventh; behind a busy main pool they outlasted the client, which
+    // gave up after 60 s, so the read never completed.
+    let accounts = read_accounts(&state, tenant.org_id().as_str()).await?;
+    let mut history = history_from(
+        state.db.read_pool(),
+        &accounts,
         tenant.org_id().as_str(),
         &account_id,
         &query,
         now,
+        None,
     )
     .await?;
     history.view = Some(answering.own_store_view(now));
@@ -2094,6 +2101,27 @@ async fn read_history_of(
     now_ms: i64,
     own_device: Option<&str>,
 ) -> ServerResult<ah_rest_api_contract::AccountLimitHistory> {
+    // Validated before the store is read, as before.
+    validated_history_query(query)?;
+    let accounts = read_accounts_from(pool, registry, org_id, None).await?;
+    history_from(
+        pool, &accounts, org_id, account_id, query, now_ms, own_device,
+    )
+    .await
+}
+
+/// [`read_history_of`] once `accounts` (the caller's, from the store or the
+/// in-memory view) are known: the page of `account_id`'s window, read on
+/// `pool`.
+async fn history_from(
+    pool: &AnyPool,
+    accounts: &BTreeMap<String, AccountRows>,
+    org_id: &str,
+    account_id: &str,
+    query: &ah_rest_api_contract::AccountLimitHistoryQuery,
+    now_ms: i64,
+    own_device: Option<&str>,
+) -> ServerResult<ah_rest_api_contract::AccountLimitHistory> {
     use ah_rest_api_contract::{AccountLimitHistory, AccountLimitHistoryRow};
     let HistoryRequest {
         window_kind,
@@ -2101,7 +2129,6 @@ async fn read_history_of(
         until,
     } = validated_history_query(query)?;
     let scope = query.scope.clone().unwrap_or_default();
-    let accounts = read_accounts_from(pool, registry, org_id, None).await?;
     if !accounts.contains_key(account_id) {
         return Err(ServerError::NotFound(
             ACCOUNT_LIMITS_NO_SUCH_ACCOUNT.to_string(),
@@ -2668,6 +2695,197 @@ mod tests {
             split_account_id("orphan"),
             (String::new(), "orphan".to_string())
         );
+    }
+
+    /// A five-hour reading of `used_percent` for `claude:work-a`, written
+    /// for `org_id` through `store`.
+    async fn record_five_hour(store: &AccountLimitStore<'_>, org_id: &str, used_percent: f64) {
+        let at = now_ms();
+        let observation = ah_account_limits::WindowObservation {
+            values: WindowValues {
+                account_id: "claude:work-a".to_string(),
+                agent: "claude".to_string(),
+                limit_provider: LimitProvider::Anthropic,
+                window_kind: WindowKind::Rolling5h,
+                scope: String::new(),
+                label: None,
+                used_percent: Some(used_percent),
+                used: None,
+                limit_value: None,
+                unit: None,
+                status: WindowStatus::Ok,
+                reset_at_ms: Some(at + 3_600_000),
+                window_seconds: Some(18_000),
+                observed_at_ms: at,
+                source: ah_account_limits::LimitSource::ProxyHeader,
+                source_detail: None,
+                device_id: "dev-two-orgs".to_string(),
+                observation_id: ah_account_limits::ObservationId::generate(at),
+            },
+            observed_at_raw_ms: at,
+            reset_basis: ah_account_limits::ResetBasis::Absolute,
+        };
+        store
+            .record_observation(org_id, &observation, None, at)
+            .await
+            .expect("record a reading");
+    }
+
+    /// Whether `accounts` holds a window reading `used_percent`.
+    fn holds(accounts: &BTreeMap<String, AccountRows>, used_percent: f64) -> bool {
+        accounts.values().any(|account| {
+            account
+                .windows
+                .iter()
+                .any(|window| window.values.used_percent == Some(used_percent))
+        })
+    }
+
+    /// Production hotfix 191b9fa4d5's guarantee (4), kept against the R4
+    /// view that replaced its read cache: two organizations never share an
+    /// answer, and a write announced for one rebuilds only that one, the
+    /// other is served from memory.
+    ///
+    /// Revert check: drop the organization from the view's key (one view for
+    /// every org) and "ours" reads 90.0 or 95.0; rebuild every organization
+    /// on a write and the targeted count moves on "ours".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::parallel(env)]
+    async fn two_organizations_never_share_the_view() {
+        const OTHER_ORG: &str = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+        let ours = ah_local_db::DEFAULT_TENANT_ID;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = crate::ServerConfig {
+            database_path: temp.path().join("daemon.sqlite").to_string_lossy().to_string(),
+            ..crate::ServerConfig::default()
+        };
+        let deps = Box::pin(crate::dependencies::DefaultServerDependencies::new_read_only(config))
+            .await
+            .expect("dependencies");
+        let (state, _aborts) = deps.into_state_with_abort_handles();
+        let store = AccountLimitStore::for_database(&state.db);
+        record_five_hour(&store, ours, 20.0).await;
+        record_five_hour(&store, OTHER_ORG, 90.0).await;
+
+        let our_rows = read_accounts(&state, ours).await.expect("ours");
+        let their_rows = read_accounts(&state, OTHER_ORG).await.expect("theirs");
+        assert!(
+            holds(&our_rows, 20.0) && !holds(&our_rows, 90.0),
+            "ours: {our_rows:?}"
+        );
+        assert!(
+            holds(&their_rows, 90.0) && !holds(&their_rows, 20.0),
+            "theirs: {their_rows:?}"
+        );
+
+        let view = crate::account_limits::view::AccountLimitsView::of(&state);
+        let (full, targeted) = (view.full_rebuilds(), view.targeted_rebuilds());
+        record_five_hour(&store, OTHER_ORG, 95.0).await;
+        let our_rows = read_accounts(&state, ours).await.expect("ours");
+        assert!(
+            holds(&our_rows, 20.0) && !holds(&our_rows, 95.0),
+            "ours, from memory"
+        );
+        assert_eq!(
+            (view.full_rebuilds(), view.targeted_rebuilds()),
+            (full, targeted),
+            "the other organization's write rebuilds nothing of ours"
+        );
+        let their_rows = read_accounts(&state, OTHER_ORG).await.expect("theirs");
+        assert!(holds(&their_rows, 95.0), "theirs, rebuilt: {their_rows:?}");
+        assert_eq!(view.full_rebuilds(), full, "no full rebuild for it");
+        assert_eq!(
+            view.targeted_rebuilds(),
+            targeted + 1,
+            "one targeted rebuild, theirs"
+        );
+    }
+
+    /// Production 0.6.18 HF8: `GET /account-limits/{account}/history` takes no
+    /// main-pool connection. Its account check reads the in-memory view and its
+    /// page the read pool. Read from the store, the check took six main-pool
+    /// connections and the page a seventh; behind a busy main pool, on
+    /// production, the read outlasted its client's 60 s and never completed.
+    ///
+    /// With every main-pool connection held, a history read (limit 5000, as
+    /// the proxy asks) answers within 2 s.
+    ///
+    /// Revert check: read the accounts from the store and the page on the main
+    /// pool (as before), and the read waits for a connection past the bound.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn a_history_read_takes_no_main_pool_connection() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = crate::ServerConfig {
+            database_path: temp.path().join("daemon.sqlite").to_string_lossy().to_string(),
+            ..crate::ServerConfig::default()
+        };
+        let deps = Box::pin(crate::dependencies::DefaultServerDependencies::new_read_only(config))
+            .await
+            .expect("dependencies");
+        let (state, _aborts) = deps.into_state_with_abort_handles();
+        let at = now_ms() - 60_000;
+        let observation = ah_account_limits::WindowObservation {
+            values: WindowValues {
+                account_id: "claude:work-a".to_string(),
+                agent: "claude".to_string(),
+                limit_provider: LimitProvider::Anthropic,
+                window_kind: WindowKind::Rolling5h,
+                scope: String::new(),
+                label: None,
+                used_percent: Some(20.0),
+                used: None,
+                limit_value: None,
+                unit: None,
+                status: WindowStatus::Ok,
+                reset_at_ms: Some(at + 3_600_000),
+                window_seconds: Some(18_000),
+                observed_at_ms: at,
+                source: ah_account_limits::LimitSource::ProxyHeader,
+                source_detail: None,
+                device_id: "dev-hf8".to_string(),
+                observation_id: ah_account_limits::ObservationId::generate(at),
+            },
+            observed_at_raw_ms: at,
+            reset_basis: ah_account_limits::ResetBasis::Absolute,
+        };
+        AccountLimitStore::for_database(&state.db)
+            .record_observation(ah_local_db::DEFAULT_TENANT_ID, &observation, None, at)
+            .await
+            .expect("record a reading");
+        // The view warm, as on a running hub (its first build reads the store).
+        read_accounts(&state, ah_local_db::DEFAULT_TENANT_ID).await.expect("the view");
+        assert!(
+            !std::ptr::eq(state.db.pool(), state.db.read_pool()),
+            "a file database has a read pool of its own"
+        );
+
+        let pool = state.db.pool();
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.expect("a main-pool connection"));
+        }
+        let query = ah_rest_api_contract::AccountLimitHistoryQuery {
+            window_kind: Some("rolling_5h".to_string()),
+            limit: Some(5000),
+            ..Default::default()
+        };
+        let history = tokio::time::timeout(
+            Duration::from_secs(2),
+            account_limit_history(
+                Extension(TenantContext::default()),
+                State(state.clone()),
+                Path("claude:work-a".to_string()),
+                Query(query),
+                Query(AccountLimitsViewQuery::default()),
+            ),
+        )
+        .await
+        .expect("the history answers with the main pool held")
+        .expect("the history");
+        drop(held);
+        assert_eq!(history.0.rows.len(), 1, "the one reading");
+        assert_eq!(history.0.rows[0].used_percent, Some(20.0));
     }
 }
 

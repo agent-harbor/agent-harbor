@@ -922,6 +922,7 @@ mod tests {
                 ObjectState {
                     version: 1,
                     epoch: 1,
+                    synced_version: None,
                 },
             );
         }
@@ -1006,6 +1007,7 @@ mod tests {
             ObjectState {
                 version: 1,
                 epoch: 1,
+                synced_version: None,
             },
         );
         Vault::open(&storage).write_sync_state_public(&ledger).unwrap();

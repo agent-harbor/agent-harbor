@@ -15,11 +15,11 @@ For how `ah browser` enforces it, see
 
 ## The three modes
 
-| Mode            | What an agent may do                                                                                                   |
-| --------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `agent`         | Everything (the default for a site you do not list).                                                                   |
-| `read-only`     | Open pages, follow links, search with a `GET` form, fetch. No `POST` forms, no state-changing requests, no WebSockets. |
-| `operator-only` | Nothing: no page, no request. Use it for a site whose terms forbid agents.                                             |
+| Mode            | What an agent may do                                                                                                                                                                                                                                         |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `agent`         | Everything (the default for a site you do not list).                                                                                                                                                                                                         |
+| `read-only`     | Only requests with a safe method (`GET`, `HEAD`, `OPTIONS`): open pages, follow links, `GET` forms, fetch. No `POST` forms, no `POST`/`PUT`/`PATCH`/`DELETE` requests, no beacons, no WebSockets. A site that changes something on a `GET` is not protected. |
+| `operator-only` | Nothing: no page, no request. Use it for a site whose terms forbid agents.                                                                                                                                                                                   |
 
 ## Setting them
 
@@ -120,7 +120,9 @@ modes as `ah browser` reads them (or the error).
 
 - The modes are enforced by the Agent Harbor app's browser (the Electron
   automation host), which reads them from `metadata.json` itself each time
-  it opens the profile. The `AH_BROWSER_SCRIPT_BACKEND=local|playwright` test
+  it opens the profile. A change therefore applies to browsers opened after
+  it: an instance already open keeps the modes it opened with until you close
+  it (`ah browser instance kill <instance>`) and open a new one. The `AH_BROWSER_SCRIPT_BACKEND=local|playwright` test
   backends refuse a profile that restricts any site rather than ignore the
   modes, and `ah browser` refuses an older app that does not enforce them.
 - `ah browser run-script --os linux` runs inside a guest VM with the guest's

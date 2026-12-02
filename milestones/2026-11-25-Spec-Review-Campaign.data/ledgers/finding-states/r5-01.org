@@ -1,0 +1,2520 @@
+# Generated and edited by the spec-review pipeline; the property drawers are the data.
+* bod-core-design: high class b forward closure does not preserve the claimed historical belief semantics during an in flight transaction
+:PROPERTIES:
+:ID: r5/bod-core-design/high class b forward closure does not preserve the claimed historical belief semantics during an in flight transaction
+:ROUND: r5
+:CLUSTER: bod-core-design
+:KEY: high class b forward closure does not preserve the claimed historical belief semantics during an in flight transaction
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-core-design: high staff identity is not cryptographically or transactionally bound to the database actor
+:PROPERTIES:
+:ID: r5/bod-core-design/high staff identity is not cryptographically or transactionally bound to the database actor
+:ROUND: r5
+:CLUSTER: bod-core-design
+:KEY: high staff identity is not cryptographically or transactionally bound to the database actor
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-core-design: high supplier held backup retention is not bounded by the assessment
+:PROPERTIES:
+:ID: r5/bod-core-design/high supplier held backup retention is not bounded by the assessment
+:ROUND: r5
+:CLUSTER: bod-core-design
+:KEY: high supplier held backup retention is not bounded by the assessment
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-core-design: high the audit entry correlation mechanism does not guarantee one entry per command
+:PROPERTIES:
+:ID: r5/bod-core-design/high the audit entry correlation mechanism does not guarantee one entry per command
+:ROUND: r5
+:CLUSTER: bod-core-design
+:KEY: high the audit entry correlation mechanism does not guarantee one entry per command
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-core-design: high the development clone prohibition is not backed by a demonstrated enforcement gate
+:PROPERTIES:
+:ID: r5/bod-core-design/high the development clone prohibition is not backed by a demonstrated enforcement gate
+:ROUND: r5
+:CLUSTER: bod-core-design
+:KEY: high the development clone prohibition is not backed by a demonstrated enforcement gate
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-core-design: high the plaintext search projection s rebuild and erasure guarantees need a stronger generation fence
+:PROPERTIES:
+:ID: r5/bod-core-design/high the plaintext search projection s rebuild and erasure guarantees need a stronger generation fence
+:ROUND: r5
+:CLUSTER: bod-core-design
+:KEY: high the plaintext search projection s rebuild and erasure guarantees need a stronger generation fence
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-core-design: medium the agreement acceptance boundary still relies on an application level consent assertion
+:PROPERTIES:
+:ID: r5/bod-core-design/medium the agreement acceptance boundary still relies on an application level consent assertion
+:ROUND: r5
+:CLUSTER: bod-core-design
+:KEY: medium the agreement acceptance boundary still relies on an application level consent assertion
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-core-design: medium the business objective inventory contains conflicting counts and unresolved operational deadlines
+:PROPERTIES:
+:ID: r5/bod-core-design/medium the business objective inventory contains conflicting counts and unresolved operational deadlines
+:ROUND: r5
+:CLUSTER: bod-core-design
+:KEY: medium the business objective inventory contains conflicting counts and unresolved operational deadlines
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-core-design: medium the database design does not yet demonstrate that the complete payout decision is protected against compromised application writers
+:PROPERTIES:
+:ID: r5/bod-core-design/medium the database design does not yet demonstrate that the complete payout decision is protected against compromised application writers
+:ROUND: r5
+:CLUSTER: bod-core-design
+:KEY: medium the database design does not yet demonstrate that the complete payout decision is protected against compromised application writers
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-core-design: medium the database s temporal model has an acknowledged but consequential limitation for long running decisions
+:PROPERTIES:
+:ID: r5/bod-core-design/medium the database s temporal model has an acknowledged but consequential limitation for long running decisions
+:ROUND: r5
+:CLUSTER: bod-core-design
+:KEY: medium the database s temporal model has an acknowledged but consequential limitation for long running decisions
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-core-design: medium the managed backup assessment does not establish the full restore isolation boundary
+:PROPERTIES:
+:ID: r5/bod-core-design/medium the managed backup assessment does not establish the full restore isolation boundary
+:ROUND: r5
+:CLUSTER: bod-core-design
+:KEY: medium the managed backup assessment does not establish the full restore isolation boundary
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-core-design: medium the temporal classification and the exclusion constraint design still contain an unresolved table specific contradiction
+:PROPERTIES:
+:ID: r5/bod-core-design/medium the temporal classification and the exclusion constraint design still contain an unresolved table specific contradiction
+:ROUND: r5
+:CLUSTER: bod-core-design
+:KEY: medium the temporal classification and the exclusion constraint design still contain an unresolved table specific contradiction
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-partner-finance: a missing bank observation can become permission to pay twice
+:PROPERTIES:
+:ID: r5/bod-partner-finance/a missing bank observation can become permission to pay twice
+:ROUND: r5
+:CLUSTER: bod-partner-finance
+:KEY: a missing bank observation can become permission to pay twice
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-partner-finance: a repost and an ordinary accrual can represent the same entitlement twice
+:PROPERTIES:
+:ID: r5/bod-partner-finance/a repost and an ordinary accrual can represent the same entitlement twice
+:ROUND: r5
+:CLUSTER: bod-partner-finance
+:KEY: a repost and an ordinary accrual can represent the same entitlement twice
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-partner-finance: a valid dispatch can create an immutable transaction that cannot be translated
+:PROPERTIES:
+:ID: r5/bod-partner-finance/a valid dispatch can create an immutable transaction that cannot be translated
+:ROUND: r5
+:CLUSTER: bod-partner-finance
+:KEY: a valid dispatch can create an immutable transaction that cannot be translated
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-partner-finance: an after payment statement cannot serve as a required pre payment invoice match
+:PROPERTIES:
+:ID: r5/bod-partner-finance/an after payment statement cannot serve as a required pre payment invoice match
+:ROUND: r5
+:CLUSTER: bod-partner-finance
+:KEY: an after payment statement cannot serve as a required pre payment invoice match
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-partner-finance: an unmatched bank movement can be assigned to the wrong funding account
+:PROPERTIES:
+:ID: r5/bod-partner-finance/an unmatched bank movement can be assigned to the wrong funding account
+:ROUND: r5
+:CLUSTER: bod-partner-finance
+:KEY: an unmatched bank movement can be assigned to the wrong funding account
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-partner-finance: commercial reconciliation establishes reference coverage not the amount owed
+:PROPERTIES:
+:ID: r5/bod-partner-finance/commercial reconciliation establishes reference coverage not the amount owed
+:ROUND: r5
+:CLUSTER: bod-partner-finance
+:KEY: commercial reconciliation establishes reference coverage not the amount owed
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-partner-finance: correction assumes that the predecessor had a posting
+:PROPERTIES:
+:ID: r5/bod-partner-finance/correction assumes that the predecessor had a posting
+:ROUND: r5
+:CLUSTER: bod-partner-finance
+:KEY: correction assumes that the predecessor had a posting
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-partner-finance: finance can hard close against a discrepancy it never resolved
+:PROPERTIES:
+:ID: r5/bod-partner-finance/finance can hard close against a discrepancy it never resolved
+:ROUND: r5
+:CLUSTER: bod-partner-finance
+:KEY: finance can hard close against a discrepancy it never resolved
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-partner-finance: human dispatch through a scheduler can bypass executor separation
+:PROPERTIES:
+:ID: r5/bod-partner-finance/human dispatch through a scheduler can bypass executor separation
+:ROUND: r5
+:CLUSTER: bod-partner-finance
+:KEY: human dispatch through a scheduler can bypass executor separation
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-partner-finance: refunding an immature earning temporarily consumes unrelated mature earnings
+:PROPERTIES:
+:ID: r5/bod-partner-finance/refunding an immature earning temporarily consumes unrelated mature earnings
+:ROUND: r5
+:CLUSTER: bod-partner-finance
+:KEY: refunding an immature earning temporarily consumes unrelated mature earnings
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-partner-finance: refunds do not specify how to unwind a budget capped subsidy
+:PROPERTIES:
+:ID: r5/bod-partner-finance/refunds do not specify how to unwind a budget capped subsidy
+:ROUND: r5
+:CLUSTER: bod-partner-finance
+:KEY: refunds do not specify how to unwind a budget capped subsidy
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-partner-finance: revised beneficiary evidence cannot correct an over released shortfall
+:PROPERTIES:
+:ID: r5/bod-partner-finance/revised beneficiary evidence cannot correct an over released shortfall
+:ROUND: r5
+:CLUSTER: bod-partner-finance
+:KEY: revised beneficiary evidence cannot correct an over released shortfall
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-partner-finance: some promised reductions have no admitted financial event
+:PROPERTIES:
+:ID: r5/bod-partner-finance/some promised reductions have no admitted financial event
+:ROUND: r5
+:CLUSTER: bod-partner-finance
+:KEY: some promised reductions have no admitted financial event
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-partner-finance: the credit check can spend the same cash twice across asynchronous provider updates
+:PROPERTIES:
+:ID: r5/bod-partner-finance/the credit check can spend the same cash twice across asynchronous provider updates
+:ROUND: r5
+:CLUSTER: bod-partner-finance
+:KEY: the credit check can spend the same cash twice across asynchronous provider updates
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-partner-finance: the forced payout fee exception is not bound to the approved line
+:PROPERTIES:
+:ID: r5/bod-partner-finance/the forced payout fee exception is not bound to the approved line
+:ROUND: r5
+:CLUSTER: bod-partner-finance
+:KEY: the forced payout fee exception is not bound to the approved line
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-partner-finance: the ownership cutover has no certified opening position
+:PROPERTIES:
+:ID: r5/bod-partner-finance/the ownership cutover has no certified opening position
+:ROUND: r5
+:CLUSTER: bod-partner-finance
+:KEY: the ownership cutover has no certified opening position
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-partner-finance: the same income can be withheld at accrual and again at payout
+:PROPERTIES:
+:ID: r5/bod-partner-finance/the same income can be withheld at accrual and again at payout
+:ROUND: r5
+:CLUSTER: bod-partner-finance
+:KEY: the same income can be withheld at accrual and again at payout
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-partner-finance: the signed instruction does not explicitly name the contract that incurs the debt
+:PROPERTIES:
+:ID: r5/bod-partner-finance/the signed instruction does not explicitly name the contract that incurs the debt
+:ROUND: r5
+:CLUSTER: bod-partner-finance
+:KEY: the signed instruction does not explicitly name the contract that incurs the debt
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-partner-finance: the system can recognize a tax liability it cannot clear
+:PROPERTIES:
+:ID: r5/bod-partner-finance/the system can recognize a tax liability it cannot clear
+:ROUND: r5
+:CLUSTER: bod-partner-finance
+:KEY: the system can recognize a tax liability it cannot clear
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-partner-finance: wholesale sales have no defined override base
+:PROPERTIES:
+:ID: r5/bod-partner-finance/wholesale sales have no defined override base
+:ROUND: r5
+:CLUSTER: bod-partner-finance
+:KEY: wholesale sales have no defined override base
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: integration md command layer importproductpricemappingprojection metacraft back office database md ownership boundaries temporal model
+:PROPERTIES:
+:ID: r5/bod-privacy-reliability-integration/integration md command layer importproductpricemappingprojection metacraft back office database md ownership boundaries temporal model
+:ROUND: r5
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: integration md command layer importproductpricemappingprojection metacraft back office database md ownership boundaries temporal model
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: integration md command layer staff onboarding and offboarding metacraft back office database md d24
+:PROPERTIES:
+:ID: r5/bod-privacy-reliability-integration/integration md command layer staff onboarding and offboarding metacraft back office database md d24
+:ROUND: r5
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: integration md command layer staff onboarding and offboarding metacraft back office database md d24
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: integration md what a checkpoint must prove and what a live producer does not the freshness ceiling
+:PROPERTIES:
+:ID: r5/bod-privacy-reliability-integration/integration md what a checkpoint must prove and what a live producer does not the freshness ceiling
+:ROUND: r5
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: integration md what a checkpoint must prove and what a live producer does not the freshness ceiling
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: privacy md compliance data backup restore and drill as built bod m12b
+:PROPERTIES:
+:ID: r5/bod-privacy-reliability-integration/privacy md compliance data backup restore and drill as built bod m12b
+:ROUND: r5
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: privacy md compliance data backup restore and drill as built bod m12b
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: privacy md multi subject payloads the quarantine hole this closes erasure execution sequence
+:PROPERTIES:
+:ID: r5/bod-privacy-reliability-integration/privacy md multi subject payloads the quarantine hole this closes erasure execution sequence
+:ROUND: r5
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: privacy md multi subject payloads the quarantine hole this closes erasure execution sequence
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: privacy md the search projection one place plaintext lives erasure execution sequence
+:PROPERTIES:
+:ID: r5/bod-privacy-reliability-integration/privacy md the search projection one place plaintext lives erasure execution sequence
+:ROUND: r5
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: privacy md the search projection one place plaintext lives erasure execution sequence
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: privacy md the search projection one place plaintext lives integration md global entity search
+:PROPERTIES:
+:ID: r5/bod-privacy-reliability-integration/privacy md the search projection one place plaintext lives integration md global entity search
+:ROUND: r5
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: privacy md the search projection one place plaintext lives integration md global entity search
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: reliability md a restore does not un send a payment or un issue an artifact
+:PROPERTIES:
+:ID: r5/bod-privacy-reliability-integration/reliability md a restore does not un send a payment or un issue an artifact
+:ROUND: r5
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: reliability md a restore does not un send a payment or un issue an artifact
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: reliability md a restore does not un send a payment or un issue an artifact what recovery needs to rebuild module scoped database roles
+:PROPERTIES:
+:ID: r5/bod-privacy-reliability-integration/reliability md a restore does not un send a payment or un issue an artifact what recovery needs to rebuild module scoped database roles
+:ROUND: r5
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: reliability md a restore does not un send a payment or un issue an artifact what recovery needs to rebuild module scoped database roles
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: reliability md degraded modes erasure journal head unreachable privacy md the readiness protocol steady state
+:PROPERTIES:
+:ID: r5/bod-privacy-reliability-integration/reliability md degraded modes erasure journal head unreachable privacy md the readiness protocol steady state
+:ROUND: r5
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: reliability md degraded modes erasure journal head unreachable privacy md the readiness protocol steady state
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: reliability md recovery cases on the managed profile two deployment profiles privacy md epoch wrapped subject keys
+:PROPERTIES:
+:ID: r5/bod-privacy-reliability-integration/reliability md recovery cases on the managed profile two deployment profiles privacy md epoch wrapped subject keys
+:ROUND: r5
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: reliability md recovery cases on the managed profile two deployment profiles privacy md epoch wrapped subject keys
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: page descriptions md 12 threat model md 8 1 8 14 settings reintroduces the remote registry capability the security design removed
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/page descriptions md 12 threat model md 8 1 8 14 settings reintroduces the remote registry capability the security design removed
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: page descriptions md 12 threat model md 8 1 8 14 settings reintroduces the remote registry capability the security design removed
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec commit efda626d (Page-Descriptions §12, Configuration) on codetracer-pm `latest`; no gap record owed (blocktracer code has no registry override)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: page descriptions md 7 0 rendering and delivery md 3 3 4 3 seo and crawl budget md 10 3 13 a promoted transaction has incompatible loading and indexing rules
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/page descriptions md 7 0 rendering and delivery md 3 3 4 3 seo and crawl budget md 10 3 13 a promoted transaction has incompatible loading and indexing rules
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: page descriptions md 7 0 rendering and delivery md 3 3 4 3 seo and crawl budget md 10 3 13 a promoted transaction has incompatible loading and indexing rules
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: new:13 (d069 Q4; sitemap half fixed in 045cc8fc; warming half is the open (awaiting decision) record codetracer-pm issues/2026-11-30-an-indexable-transaction-page-is-told-to-prefetch-the-replay-wasm-and-trace-bytes-and-forbidden-to-load-them.md, a5834d07) [d069 F12]
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: pipeline architecture md 3 1a 5 3 1 trace artifacts md 2 8a 2 9 7 expiry loses information needed to honor renewals and verify regenerated bytes
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/pipeline architecture md 3 1a 5 3 1 trace artifacts md 2 8a 2 9 7 expiry loses information needed to honor renewals and verify regenerated bytes
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: pipeline architecture md 3 1a 5 3 1 trace artifacts md 2 8a 2 9 7 expiry loses information needed to honor renewals and verify regenerated bytes
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-885 (only the /t/ 404 row landed, 62d0ed80)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: pipeline architecture md 3 2 3 3 the sync loop confuses catch up distance with reorg depth and can miss finality changes
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/pipeline architecture md 3 2 3 3 the sync loop confuses catch up distance with reorg depth and can miss finality changes
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: pipeline architecture md 3 2 3 3 the sync loop confuses catch up distance with reorg depth and can miss finality changes
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d013 F29: spec commit 62417f38 (codetracer-pm latest, Pipeline-Architecture.md); gap record Chain-Ingestion.milestones.org ING-2 deliverable + 2 tests (same commit)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: pipeline architecture md 5 3 2 threat model md bt 25 anonymous job status reveals more than the stated residual privacy risk
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/pipeline architecture md 5 3 2 threat model md bt 25 anonymous job status reveals more than the stated residual privacy risk
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: pipeline architecture md 5 3 2 threat model md bt 25 anonymous job status reveals more than the stated residual privacy risk
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: re050/new:15 (d069 Q6; no edit; in d069 ledger) [d069 F13]
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: pipeline architecture md 5 3 2 trace artifacts md 2 2 2 3 the work key the job attempt and the user s request are three different identities
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/pipeline architecture md 5 3 2 trace artifacts md 2 2 2 3 the work key the job attempt and the user s request are three different identities
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: pipeline architecture md 5 3 2 trace artifacts md 2 2 2 3 the work key the job attempt and the user s request are three different identities
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-883
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: pipeline architecture md 5 3 5 3 2 page descriptions md 14 1 shared jobs do not have a complete authorization and quota state machine
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/pipeline architecture md 5 3 5 3 2 page descriptions md 14 1 shared jobs do not have a complete authorization and quota state machine
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: pipeline architecture md 5 3 5 3 2 page descriptions md 14 1 shared jobs do not have a complete authorization and quota state machine
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-884
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: product requirements md fr 5 threat model md 8 5 trace artifacts md 6 1 a valid coordinate in the wrong recording can silently restore to the wrong instruction
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/product requirements md fr 5 threat model md 8 5 trace artifacts md 6 1 a valid coordinate in the wrong recording can silently restore to the wrong instruction
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: product requirements md fr 5 threat model md 8 5 trace artifacts md 6 1 a valid coordinate in the wrong recording can silently restore to the wrong instruction
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: below the bar (stale); spec commit cb473e4b on codetracer-pm `latest`; gap record: existing plan BlockTracer.milestones.org 'Versioned link payload' items
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: publishing and caching md 2 2 2 3 rendering and delivery md 6 0a threat model md 9 4 13 1 the visibility flip is not fenced or made safe on the mirror
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/publishing and caching md 2 2 2 3 rendering and delivery md 6 0a threat model md 9 4 13 1 the visibility flip is not fenced or made safe on the mirror
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: publishing and caching md 2 2 2 3 rendering and delivery md 6 0a threat model md 9 4 13 1 the visibility flip is not fenced or made safe on the mirror
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-882
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: recording readers md 2 0 2 2 3 2 4 product requirements md 4 2a 9 the supplied measurements do not establish production stepping correctness
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/recording readers md 2 0 2 2 3 2 4 product requirements md 4 2a 9 the supplied measurements do not establish production stepping correctness
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: recording readers md 2 0 2 2 3 2 4 product requirements md 4 2a 9 the supplied measurements do not establish production stepping correctness
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-890
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: recording readers md 4 publishing and caching md 7 two prescribed repairs violate immutable urls
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/recording readers md 4 publishing and caching md 7 two prescribed repairs violate immutable urls
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: recording readers md 4 publishing and caching md 7 two prescribed repairs violate immutable urls
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-886
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: rendering and delivery md 6 1 trace artifacts md 5 1a 9 pipeline architecture md 3 8 7 offline replay and read cost are stronger claims than the mechanism supports
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/rendering and delivery md 6 1 trace artifacts md 5 1a 9 pipeline architecture md 3 8 7 offline replay and read cost are stronger claims than the mechanism supports
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: rendering and delivery md 6 1 trace artifacts md 5 1a 9 pipeline architecture md 3 8 7 offline replay and read cost are stronger claims than the mechanism supports
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: spec 29f25d25 (Pipeline-Architecture, Rendering-And-Delivery); gap: codetracer-pm milestones/BlockTracer.milestones.org M8, M13 [d069 F14]
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: search and routing md 3 6 8 page descriptions md 9 two search promises cannot be implemented by their stated indexes
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/search and routing md 3 6 8 page descriptions md 9 two search promises cannot be implemented by their stated indexes
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: search and routing md 3 6 8 page descriptions md 9 two search promises cannot be implemented by their stated indexes
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: re050/new:14 (d069 Q5; no edit; in d069 ledger) [d069 F11]
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: search and routing md 5 0a 5 5 6 static site architecture md 2 9 search format version and corpus generation occupy the same url slot
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/search and routing md 5 0a 5 5 6 static site architecture md 2 9 search format version and corpus generation occupy the same url slot
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: search and routing md 5 0a 5 5 6 static site architecture md 2 9 search format version and corpus generation occupy the same url slot
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: new:12 (d069 Q3; open (awaiting decision) record codetracer-pm issues/2026-11-30-the-search-index-version-segment-names-the-wire-format-so-a-rebuild-rewrites-year-cached-immutable-urls.md, a5834d07) [d069 F10]
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: source resolution md 4 threat model md 8 13 the verification algorithm can accept unrelated source and debug information
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/source resolution md 4 threat model md 8 13 the verification algorithm can accept unrelated source and debug information
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: source resolution md 4 threat model md 8 13 the verification algorithm can accept unrelated source and debug information
+:SEVERITY: CRITICAL
+:STATE: awaiting-decision
+:REF: re060/new:2
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: source resolution md 8 threat model md 8 13 seo and crawl budget md 7 1 build verification is used as permission to redistribute
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/source resolution md 8 threat model md 8 13 seo and crawl budget md 7 1 build verification is used as permission to redistribute
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: source resolution md 8 threat model md 8 13 seo and crawl budget md 7 1 build verification is used as permission to redistribute
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-891
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: static site architecture md 2 2 3 4 pipeline architecture md 3 5 address segments have no fork identity before finality
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/static site architecture md 2 2 3 4 pipeline architecture md 3 5 address segments have no fork identity before finality
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: static site architecture md 2 2 3 4 pipeline architecture md 3 5 address segments have no fork identity before finality
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: re060/new:1
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: static site architecture md 2 3 2 3b 3 4 re inclusion aliases two executions to one immutable facts object
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/static site architecture md 2 3 2 3b 3 4 re inclusion aliases two executions to one immutable facts object
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: static site architecture md 2 3 2 3b 3 4 re inclusion aliases two executions to one immutable facts object
+:SEVERITY: CRITICAL
+:STATE: resolved
+:REF: duplicate (r5ct bt-1, holds) of codetracer-pm issues/2026-11-29-blocktracer-keeps-a-transactions-inclusion-and-outcome-in-never-changing-facts-keyed-by-hash-so-a-re-inclusion-has-nowhere-to-go.md (provisional); evidence note cdd9c89e on latest
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: static site architecture md 2 3b trace artifacts md 6 6 1 page descriptions md 7 0 availability and verdict are not bound to the artifact they describe
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/static site architecture md 2 3b trace artifacts md 6 6 1 page descriptions md 7 0 availability and verdict are not bound to the artifact they describe
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: static site architecture md 2 3b trace artifacts md 6 6 1 page descriptions md 7 0 availability and verdict are not bound to the artifact they describe
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-881
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: threat model md 8 1 13 1 16 17 trace artifacts md 6 1 the producer of application origin html is not consistently assigned to a trust boundary
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/threat model md 8 1 13 1 16 17 trace artifacts md 6 1 the producer of application origin html is not consistently assigned to a trust boundary
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: threat model md 8 1 13 1 16 17 trace artifacts md 6 1 the producer of application origin html is not consistently assigned to a trust boundary
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-892
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: threat model md 8 9 8 11 13 1 16 2 17 some v1 launch controls require v2 mechanisms and applied is not test evidence
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/threat model md 8 9 8 11 13 1 16 2 17 some v1 launch controls require v2 mechanisms and applied is not test evidence
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: threat model md 8 9 8 11 13 1 16 2 17 some v1 launch controls require v2 mechanisms and applied is not test evidence
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: re038/Q-893 (only the status-table half landed, e50e154a)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: trace artifacts md 2 0 2 2 6 pipeline architecture md 3 4 5 3 first time on demand generation has a circular prerequisite
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/trace artifacts md 2 0 2 2 6 pipeline architecture md 3 4 5 3 first time on demand generation has a circular prerequisite
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: trace artifacts md 2 0 2 2 6 pipeline architecture md 3 4 5 3 first time on demand generation has a circular prerequisite
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-603
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: trace artifacts md 2 5 4 trace processing md 4 1 4 1b the fixed trace manifest contains facts that can change with no change to its address
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/trace artifacts md 2 5 4 trace processing md 4 1 4 1b the fixed trace manifest contains facts that can change with no change to its address
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: trace artifacts md 2 5 4 trace processing md 4 1 4 1b the fixed trace manifest contains facts that can change with no change to its address
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-887
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: trace artifacts md 5 1 11 product requirements md nfr 5 encoded containers bypass the lazy load budgets by design
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/trace artifacts md 5 1 11 product requirements md nfr 5 encoded containers bypass the lazy load budgets by design
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: trace artifacts md 5 1 11 product requirements md nfr 5 encoded containers bypass the lazy load budgets by design
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-889
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: trace artifacts md 5 1a threat model md 8 7 the asynchronous retry loop invalidates its own single request assumption
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/trace artifacts md 5 1a threat model md 8 7 the asynchronous retry loop invalidates its own single request assumption
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: trace artifacts md 5 1a threat model md 8 7 the asynchronous retry loop invalidates its own single request assumption
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-888
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-blocktracer-s2: trace processing md 5 5 2 threat model md 8 3 8 6 a recorder can vouch for its own fabricated output
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-blocktracer-s2/trace processing md 5 5 2 threat model md 8 3 8 6 a recorder can vouch for its own fabricated output
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-blocktracer-s2
+:KEY: trace processing md 5 5 2 threat model md 8 3 8 6 a recorder can vouch for its own fabricated output
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-604
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-planned-features-s2: high arbitrary project actions are incompatible with the specified browser execution model
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-planned-features-s2/high arbitrary project actions are incompatible with the specified browser execution model
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-planned-features-s2
+:KEY: high arbitrary project actions are incompatible with the specified browser execution model
+:SEVERITY: HIGH
+:STATE: checked
+:REF: r5ct3 #4 holds (gap, medium) and clears the bar, but it waits in reports/r5ct3/ledger-waiting.json for a provisional slot. No record is filed in codetracer-pm issues/ at latest, the report names no operator decision or spec text, and the report says it needs NS3a to exist
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-planned-features-s2: high cross device project updates can silently overwrite each other
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-planned-features-s2/high cross device project updates can silently overwrite each other
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-planned-features-s2
+:KEY: high cross device project updates can silently overwrite each other
+:SEVERITY: HIGH
+:STATE: checked
+:REF: r5ct3 #5 holds (gap, medium) and clears the bar, but it waits in reports/r5ct3/ledger-waiting.json for a provisional slot. No record is filed in codetracer-pm issues/ at latest, the report names no operator decision or spec text, and the report says it needs NS6 to exist
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-planned-features-s2: high project writer locking is not atomic
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-planned-features-s2/high project writer locking is not atomic
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-planned-features-s2
+:KEY: high project writer locking is not atomic
+:SEVERITY: HIGH
+:STATE: checked
+:REF: r5ct3 #1 holds in part (gap, medium) and clears the bar, but it waits in reports/r5ct3/ledger-waiting.json for a provisional slot. No record is filed in codetracer-pm issues/ at latest, and the report names no operator decision or spec text (its two-session interleaving test is not run)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-planned-features-s2: high session invitation tokens leak through url based infrastructure
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-planned-features-s2/high session invitation tokens leak through url based infrastructure
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-planned-features-s2
+:KEY: high session invitation tokens leak through url based infrastructure
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-507
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-planned-features-s2: high snapshot and project publication lack an implementation grade authorization and validation contract
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-planned-features-s2/high snapshot and project publication lack an implementation grade authorization and validation contract
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-planned-features-s2
+:KEY: high snapshot and project publication lack an implementation grade authorization and validation contract
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: holds in part, below the bar (r5ct3 #7): already planned in NS8a FLOW-1/2/4 and NS7a; rejected for filing
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-planned-features-s2: high the browser execution environment lacks a defined isolation and resource control boundary
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-planned-features-s2/high the browser execution environment lacks a defined isolation and resource control boundary
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-planned-features-s2
+:KEY: high the browser execution environment lacks a defined isolation and resource control boundary
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: holds in part, below the bar (r5ct3 #6): already planned in NS2a, NS0 and NS9; rejected for filing
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-planned-features-s2: high the browser s shared origin creates an unresolved boundary between application privileges and untrusted projects
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-planned-features-s2/high the browser s shared origin creates an unresolved boundary between application privileges and untrusted projects
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-planned-features-s2
+:KEY: high the browser s shared origin creates an unresolved boundary between application privileges and untrusted projects
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-507
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-planned-features-s2: high the project filesystem s ownership invariant has no concurrency safe implementation
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-planned-features-s2/high the project filesystem s ownership invariant has no concurrency safe implementation
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-planned-features-s2
+:KEY: high the project filesystem s ownership invariant has no concurrency safe implementation
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: holds in part, below the bar (r5ct3 #3, checked as 'Multi-file operations have no consistency contract', §4.4): the checkout trigger is NS5, after launch; rejected for filing
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-planned-features-s2: high verification report freshness is vulnerable to stale report confusion
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-planned-features-s2/high verification report freshness is vulnerable to stale report confusion
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-planned-features-s2
+:KEY: high verification report freshness is vulnerable to stale report confusion
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: holds in part, below the bar (r5ct3 #8): Verification-Payload-Contract §8 keeps the verdict; rejected for filing
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-planned-features-s2: high verification trust classifications are self asserted rather than independently established
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-planned-features-s2/high verification trust classifications are self asserted rather than independently established
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-planned-features-s2
+:KEY: high verification trust classifications are self asserted rather than independently established
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: does not hold (r5ct3 #9): the trust class is the producer's label by design; §8 treats the payload as untrusted
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-planned-features-s2: low video framework extraction has no explicit package compatibility contract
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-planned-features-s2/low video framework extraction has no explicit package compatibility contract
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-planned-features-s2
+:KEY: low video framework extraction has no explicit package compatibility contract
+:SEVERITY: LOW
+:STATE: resolved
+:REF: does not hold: per-consumer revision pins in repro.lock and the provider-nimcache key (same doc, Build-graph consequence; Working-with-the-CodeTracer-Repos.md) prevent the described harm
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-planned-features-s2: medium browser persistence guarantees are overstated
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-planned-features-s2/medium browser persistence guarantees are overstated
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-planned-features-s2
+:KEY: medium browser persistence guarantees are overstated
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: already specified (reviewer miss); §4.1/§4.2 wording tension fixed in f837d2db9 [d070 #16]
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-planned-features-s2: medium deployment s exact transaction guarantee is not operationally defined
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-planned-features-s2/medium deployment s exact transaction guarantee is not operationally defined
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-planned-features-s2
+:KEY: medium deployment s exact transaction guarantee is not operationally defined
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: spec 376e1b40b (spec/Planned-Features/Noir-Studio.md); gap: codetracer-pm milestones/Noir-Studio.milestones.org NS9a, NS2a [d070 #18]
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-planned-features-s2: medium native recognition does not define the semantics of its two levels of primary
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-planned-features-s2/medium native recognition does not define the semantics of its two levels of primary
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-planned-features-s2
+:KEY: medium native recognition does not define the semantics of its two levels of primary
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: spec a16d31869 (spec/Planned-Features/Native-Target-Recognition.md); gap: codetracer-pm milestones/Native-Target-Recognition.milestones.org NTR-3 (core-side ledger). Residual proposed amendment: §5.1 names one owner per signal, not made [d070 #15]
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-planned-features-s2: medium native recognition s evidence model does not adequately specify partial failures
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-planned-features-s2/medium native recognition s evidence model does not adequately specify partial failures
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-planned-features-s2
+:KEY: medium native recognition s evidence model does not adequately specify partial failures
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: spec 4a2ce09e4 (spec/Planned-Features/Native-Target-Recognition.md); gap codetracer-pm issues/2026-11-30-the-recognizers-dwarf-source-language-map-swallows-its-read-error-so-a-partial-components-list-carries-no-diagnostic.md (96e055254) [d070 #21]
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-planned-features-s2: medium noir studio s deployment routing does not fully specify the url rewrite contract
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-planned-features-s2/medium noir studio s deployment routing does not fully specify the url rewrite contract
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-planned-features-s2
+:KEY: medium noir studio s deployment routing does not fully specify the url rewrite contract
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: new:22 (d070 Q5; rewrite-root fix 5141e787c landed, code matches; the /s/<id> immutable residual waits in d070 ledger on the decision) [d070 #19]
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-planned-features-s2: medium recording derived go to definition lacks a specified identity to source mapping
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-planned-features-s2/medium recording derived go to definition lacks a specified identity to source mapping
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-planned-features-s2
+:KEY: medium recording derived go to definition lacks a specified identity to source mapping
+:SEVERITY: MEDIUM
+:STATE: edit-pending
+:REF: below the bar, no edit: the report's proposed amendment is owed: define the Go To Definition request and its four-outcome response as a ct/ request in CodeTracer-DAP-Extensions.md, which Recording-Powered-Go-To-Definition.md points at [d070 #20]
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-planned-features-s2: medium the native recognizer s certain confidence level is not justified by its evidence definition
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-planned-features-s2/medium the native recognizer s certain confidence level is not justified by its evidence definition
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-planned-features-s2
+:KEY: medium the native recognizer s certain confidence level is not justified by its evidence definition
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: re050/new:20 (d070 Q3; certain-level fix 4a912b1d2 landed, code matches; the primary rule for a two-language binary awaits the decision) [d070 #14]
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-codetracer-specs-spec-planned-features-s2: medium the web platform facade does not define how filesystem operations remain consistent with vcs operations
+:PROPERTIES:
+:ID: r5/cov-codetracer-specs-spec-planned-features-s2/medium the web platform facade does not define how filesystem operations remain consistent with vcs operations
+:ROUND: r5
+:CLUSTER: cov-codetracer-specs-spec-planned-features-s2
+:KEY: medium the web platform facade does not define how filesystem operations remain consistent with vcs operations
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: spec a13203178 (spec/Planned-Features/Noir-Studio.md); gap: codetracer-pm milestones/Noir-Studio.milestones.org NS5 [d070 #17]
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* cov-reprobuild-specs-spec-s1: reproos anywhere preflight md 5 1 6 2
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s1/reproos anywhere preflight md 5 1 6 2
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: reproos anywhere preflight md 5 1 6 2
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: reproos anywhere safety contract md 3
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s1/reproos anywhere safety contract md 3
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: reproos anywhere safety contract md 3
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: reproos cloud image provider matrix md 7
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s1/reproos cloud image provider matrix md 7
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: reproos cloud image provider matrix md 7
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: reproos cloud image provider matrix md 8 g10
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s1/reproos cloud image provider matrix md 8 g10
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: reproos cloud image provider matrix md 8 g10
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: reproos cloud image threat model md 1 3 4 3 12
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s1/reproos cloud image threat model md 1 3 4 3 12
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: reproos cloud image threat model md 1 3 4 3 12
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: reproos cloud image threat model md 11 1 sup 4 11 2 evid 1 6 12 kg 16
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s1/reproos cloud image threat model md 11 1 sup 4 11 2 evid 1 6 12 kg 16
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: reproos cloud image threat model md 11 1 sup 4 11 2 evid 1 6 12 kg 16
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: reproos roaming profiles md collection discovery and enrollment offline operation quota and recovery
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s1/reproos roaming profiles md collection discovery and enrollment offline operation quota and recovery
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: reproos roaming profiles md collection discovery and enrollment offline operation quota and recovery
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: reproos roaming profiles md receive review and apply are separate operations
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s1/reproos roaming profiles md receive review and apply are separate operations
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: reproos roaming profiles md receive review and apply are separate operations
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: reproos roaming profiles md roam areq6 authoritative requirements
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s1/reproos roaming profiles md roam areq6 authoritative requirements
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: reproos roaming profiles md roam areq6 authoritative requirements
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: runquota host configuration md introduction the shared per user daemon posix
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s1/runquota host configuration md introduction the shared per user daemon posix
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: runquota host configuration md introduction the shared per user daemon posix
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: runquota memory caps md declaring growth
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s1/runquota memory caps md declaring growth
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: runquota memory caps md declaring growth
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: runquota memory caps md design the cap linux
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s1/runquota memory caps md design the cap linux
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: runquota memory caps md design the cap linux
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: runquota memory caps md linux the switch and the per run override
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s1/runquota memory caps md linux the switch and the per run override
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: runquota memory caps md linux the switch and the per run override
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: runquota memory caps md macos operator decision q6
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s1/runquota memory caps md macos operator decision q6
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: runquota memory caps md macos operator decision q6
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: runquota memory caps md windows the cap
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s1/runquota memory caps md windows the cap
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: runquota memory caps md windows the cap
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: runquota shared memory decision md what this decision does not rest on what would reopen this
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s1/runquota shared memory decision md what this decision does not rest on what would reopen this
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: runquota shared memory decision md what this decision does not rest on what would reopen this
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: shared clone pool integrity md 3 2 borrower registry 3 3 retention hook
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s1/shared clone pool integrity md 3 2 borrower registry 3 3 retention hook
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: shared clone pool integrity md 3 2 borrower registry 3 3 retention hook
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: shared clone pool integrity md implementation status open questions
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s1/shared clone pool integrity md implementation status open questions
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: shared clone pool integrity md implementation status open questions
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: push gateway wiring and policy md 2 5 1 6 1 workspace identity is not globally unique
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s4/push gateway wiring and policy md 2 5 1 6 1 workspace identity is not globally unique
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: push gateway wiring and policy md 2 5 1 6 1 workspace identity is not globally unique
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: push gateway wiring and policy md 4 2 7 7 shipped ratchet permits delete and recreate policy relaxation
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s4/push gateway wiring and policy md 4 2 7 7 shipped ratchet permits delete and recreate policy relaxation
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: push gateway wiring and policy md 4 2 7 7 shipped ratchet permits delete and recreate policy relaxation
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: push gateway wiring and policy md 5 2 5 3 upstream publication can succeed while the gateway returns failure
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s4/push gateway wiring and policy md 5 2 5 3 upstream publication can succeed while the gateway returns failure
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: push gateway wiring and policy md 5 2 5 3 upstream publication can succeed while the gateway returns failure
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: push gateway wiring and policy md 6 2 6 3 shared object pool reclamation can invalidate live borrowers
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s4/push gateway wiring and policy md 6 2 6 3 shared object pool reclamation can invalidate live borrowers
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: push gateway wiring and policy md 6 2 6 3 shared object pool reclamation can invalidate live borrowers
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: push gateway wiring and policy md 8 7 6 5 gateway binary compatibility is not enforced at serving time
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s4/push gateway wiring and policy md 8 7 6 5 gateway binary compatibility is not enforced at serving time
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: push gateway wiring and policy md 8 7 6 5 gateway binary compatibility is not enforced at serving time
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: remix experience journeys md coverage rule open items implemented state vocabulary does not satisfy the specified behavioral contract
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s4/remix experience journeys md coverage rule open items implemented state vocabulary does not satisfy the specified behavioral contract
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: remix experience journeys md coverage rule open items implemented state vocabulary does not satisfy the specified behavioral contract
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: remix protocol md acceptance across logs cross log revocation ordering remains undefined
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s4/remix protocol md acceptance across logs cross log revocation ordering remains undefined
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: remix protocol md acceptance across logs cross log revocation ordering remains undefined
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: remix protocol md activation and migrations od 12 the atomicity guarantee depends on an undefined multi store commit operation
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s4/remix protocol md activation and migrations od 12 the atomicity guarantee depends on an undefined multi store commit operation
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: remix protocol md activation and migrations od 12 the atomicity guarantee depends on an undefined multi store commit operation
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: remix protocol md activation and migrations steps 1 6 live migration handling is incomplete for reversible and backup restore migrations
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s4/remix protocol md activation and migrations steps 1 6 live migration handling is incomplete for reversible and backup restore migrations
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: remix protocol md activation and migrations steps 1 6 live migration handling is incomplete for reversible and backup restore migrations
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: remix protocol md install lock install planning m6 the install lock requires information that does not exist when it is created
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s4/remix protocol md install lock install planning m6 the install lock requires information that does not exist when it is created
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: remix protocol md install lock install planning m6 the install lock requires information that does not exist when it is created
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: remix protocol md install planning m6 a same size checkpoint fork is not covered by the specified persistent client state
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s4/remix protocol md install planning m6 a same size checkpoint fork is not covered by the specified persistent client state
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: remix protocol md install planning m6 a same size checkpoint fork is not covered by the specified persistent client state
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: remix registry md admission signature independent record identity leaves an authority changing duplicate case unresolved
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s4/remix registry md admission signature independent record identity leaves an authority changing duplicate case unresolved
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: remix registry md admission signature independent record identity leaves an authority changing duplicate case unresolved
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: remix registry md boundary vocabulary read api moderation query has no specified response path
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s4/remix registry md boundary vocabulary read api moderation query has no specified response path
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: remix registry md boundary vocabulary read api moderation query has no specified response path
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: remix registry md events interest and popularity m5 event identity and retraction cannot meet the claimed integrity guarantees without an additional protocol
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s4/remix registry md events interest and popularity m5 event identity and retraction cannot meet the claimed integrity guarantees without an additional protocol
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: remix registry md events interest and popularity m5 event identity and retraction cannot meet the claimed integrity guarantees without an additional protocol
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: remix registry md publication is per generation read api a symlink switch does not create a consistent multi request snapshot
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s4/remix registry md publication is per generation read api a symlink switch does not create a consistent multi request snapshot
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: remix registry md publication is per generation read api a symlink switch does not create a consistent multi request snapshot
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s4: remix registry md what the registrar parses untrusted decoding occurs inside the privileged registrar
+:PROPERTIES:
+:ID: r5/cov-reprobuild-specs-spec-s4/remix registry md what the registrar parses untrusted decoding occurs inside the privileged registrar
+:ROUND: r5
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: remix registry md what the registrar parses untrusted decoding occurs inside the privileged registrar
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: async continuation matching can associate unrelated tasks
+:PROPERTIES:
+:ID: r5/ctfs-seek-reader-and-format-evolution/async continuation matching can associate unrelated tasks
+:ROUND: r5
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: async continuation matching can associate unrelated tasks
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: auxiliary index construction is not actually bounded memory
+:PROPERTIES:
+:ID: r5/ctfs-seek-reader-and-format-evolution/auxiliary index construction is not actually bounded memory
+:ROUND: r5
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: auxiliary index construction is not actually bounded memory
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: block overlay and live follow architecture contradict each other
+:PROPERTIES:
+:ID: r5/ctfs-seek-reader-and-format-evolution/block overlay and live follow architecture contradict each other
+:ROUND: r5
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: block overlay and live follow architecture contradict each other
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: call context lookup has incorrect ordering assumptions
+:PROPERTIES:
+:ID: r5/ctfs-seek-reader-and-format-evolution/call context lookup has incorrect ordering assumptions
+:ROUND: r5
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: call context lookup has incorrect ordering assumptions
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: calltrace viewport reconstruction defeats the scalability objective
+:PROPERTIES:
+:ID: r5/ctfs-seek-reader-and-format-evolution/calltrace viewport reconstruction defeats the scalability objective
+:ROUND: r5
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: calltrace viewport reconstruction defeats the scalability objective
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: event pagination does not support scalable filtered queries
+:PROPERTIES:
+:ID: r5/ctfs-seek-reader-and-format-evolution/event pagination does not support scalable filtered queries
+:ROUND: r5
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: event pagination does not support scalable filtered queries
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: file backed refactoring completion is being confused with seek based reader completion
+:PROPERTIES:
+:ID: r5/ctfs-seek-reader-and-format-evolution/file backed refactoring completion is being confused with seek based reader completion
+:ROUND: r5
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: file backed refactoring completion is being confused with seek based reader completion
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: finalization detection through quiescence is unsafe
+:PROPERTIES:
+:ID: r5/ctfs-seek-reader-and-format-evolution/finalization detection through quiescence is unsafe
+:ROUND: r5
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: finalization detection through quiescence is unsafe
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: http request capture does not define actual request completion semantics
+:PROPERTIES:
+:ID: r5/ctfs-seek-reader-and-format-evolution/http request capture does not define actual request completion semantics
+:ROUND: r5
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: http request capture does not define actual request completion semantics
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: legacy format migration contains documented functional regressions
+:PROPERTIES:
+:ID: r5/ctfs-seek-reader-and-format-evolution/legacy format migration contains documented functional regressions
+:ROUND: r5
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: legacy format migration contains documented functional regressions
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: live follow reader has no correct cache invalidation contract
+:PROPERTIES:
+:ID: r5/ctfs-seek-reader-and-format-evolution/live follow reader has no correct cache invalidation contract
+:ROUND: r5
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: live follow reader has no correct cache invalidation contract
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: request spans use geid ranges despite geid not being a cross thread time order
+:PROPERTIES:
+:ID: r5/ctfs-seek-reader-and-format-evolution/request spans use geid ranges despite geid not being a cross thread time order
+:ROUND: r5
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: request spans use geid ranges despite geid not being a cross thread time order
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: span intervals lack sufficiently precise boundary semantics
+:PROPERTIES:
+:ID: r5/ctfs-seek-reader-and-format-evolution/span intervals lack sufficiently precise boundary semantics
+:ROUND: r5
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: span intervals lack sufficiently precise boundary semantics
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: the claimed streaming index construction has an incompatible finalization step
+:PROPERTIES:
+:ID: r5/ctfs-seek-reader-and-format-evolution/the claimed streaming index construction has an incompatible finalization step
+:ROUND: r5
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: the claimed streaming index construction has an incompatible finalization step
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: the ctfs reader s chunk indexing is insufficiently specified for variable sized records
+:PROPERTIES:
+:ID: r5/ctfs-seek-reader-and-format-evolution/the ctfs reader s chunk indexing is insufficiently specified for variable sized records
+:ROUND: r5
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: the ctfs reader s chunk indexing is insufficiently specified for variable sized records
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: the origin tracking algorithm is not sound for mutable object graphs
+:PROPERTIES:
+:ID: r5/ctfs-seek-reader-and-format-evolution/the origin tracking algorithm is not sound for mutable object graphs
+:ROUND: r5
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: the origin tracking algorithm is not sound for mutable object graphs
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: the request deduplication and loading guidelines are not fully compatible with the new reader model
+:PROPERTIES:
+:ID: r5/ctfs-seek-reader-and-format-evolution/the request deduplication and loading guidelines are not fully compatible with the new reader model
+:ROUND: r5
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: the request deduplication and loading guidelines are not fully compatible with the new reader model
+:SEVERITY: LOW
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: the tracereader interface is not a practical contract for an evictable file backed cache
+:PROPERTIES:
+:ID: r5/ctfs-seek-reader-and-format-evolution/the tracereader interface is not a practical contract for an evictable file backed cache
+:ROUND: r5
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: the tracereader interface is not a practical contract for an evictable file backed cache
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: value storage layouts
+:PROPERTIES:
+:ID: r5/ctfs-seek-reader-and-format-evolution/value storage layouts
+:ROUND: r5
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: value storage layouts
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: adding repomix just targets md 4 target structure
+:PROPERTIES:
+:ID: r5/policies-ci-build-nix/adding repomix just targets md 4 target structure
+:ROUND: r5
+:CLUSTER: policies-ci-build-nix
+:KEY: adding repomix just targets md 4 target structure
+:SEVERITY: LOW
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci shared dev env md 1 contract 3 consumer workflow shape
+:PROPERTIES:
+:ID: r5/policies-ci-build-nix/ci shared dev env md 1 contract 3 consumer workflow shape
+:ROUND: r5
+:CLUSTER: policies-ci-build-nix
+:KEY: ci shared dev env md 1 contract 3 consumer workflow shape
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci shared dev env md 1 dev exec contract
+:PROPERTIES:
+:ID: r5/policies-ci-build-nix/ci shared dev env md 1 dev exec contract
+:ROUND: r5
+:CLUSTER: policies-ci-build-nix
+:KEY: ci shared dev env md 1 dev exec contract
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci shared dev env md 3 3 ci runs the fleet s reprobuild
+:PROPERTIES:
+:ID: r5/policies-ci-build-nix/ci shared dev env md 3 3 ci runs the fleet s reprobuild
+:ROUND: r5
+:CLUSTER: policies-ci-build-nix
+:KEY: ci shared dev env md 3 3 ci runs the fleet s reprobuild
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci workflow standards md 1 in house artifact store
+:PROPERTIES:
+:ID: r5/policies-ci-build-nix/ci workflow standards md 1 in house artifact store
+:ROUND: r5
+:CLUSTER: policies-ci-build-nix
+:KEY: ci workflow standards md 1 in house artifact store
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci workflow standards md 1 in house artifact store cross repo cloning
+:PROPERTIES:
+:ID: r5/policies-ci-build-nix/ci workflow standards md 1 in house artifact store cross repo cloning
+:ROUND: r5
+:CLUSTER: policies-ci-build-nix
+:KEY: ci workflow standards md 1 in house artifact store cross repo cloning
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci workflow standards md branch filters standard ci template
+:PROPERTIES:
+:ID: r5/policies-ci-build-nix/ci workflow standards md branch filters standard ci template
+:ROUND: r5
+:CLUSTER: policies-ci-build-nix
+:KEY: ci workflow standards md branch filters standard ci template
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci workflow standards md cross repo cloning required secrets and required workflow shape
+:PROPERTIES:
+:ID: r5/policies-ci-build-nix/ci workflow standards md cross repo cloning required secrets and required workflow shape
+:ROUND: r5
+:CLUSTER: policies-ci-build-nix
+:KEY: ci workflow standards md cross repo cloning required secrets and required workflow shape
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci workflow standards md cross repo cloning required workflow shape
+:PROPERTIES:
+:ID: r5/policies-ci-build-nix/ci workflow standards md cross repo cloning required workflow shape
+:ROUND: r5
+:CLUSTER: policies-ci-build-nix
+:KEY: ci workflow standards md cross repo cloning required workflow shape
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci workflow standards md cross repo cloning resolving the sibling revision
+:PROPERTIES:
+:ID: r5/policies-ci-build-nix/ci workflow standards md cross repo cloning resolving the sibling revision
+:ROUND: r5
+:CLUSTER: policies-ci-build-nix
+:KEY: ci workflow standards md cross repo cloning resolving the sibling revision
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci workflow standards md maximum parallelism test suite sharding
+:PROPERTIES:
+:ID: r5/policies-ci-build-nix/ci workflow standards md maximum parallelism test suite sharding
+:ROUND: r5
+:CLUSTER: policies-ci-build-nix
+:KEY: ci workflow standards md maximum parallelism test suite sharding
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci workflow standards md merge queue triggers
+:PROPERTIES:
+:ID: r5/policies-ci-build-nix/ci workflow standards md merge queue triggers
+:ROUND: r5
+:CLUSTER: policies-ci-build-nix
+:KEY: ci workflow standards md merge queue triggers
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci workflow standards md required self hosted coverage matrix ephemeral runner classes
+:PROPERTIES:
+:ID: r5/policies-ci-build-nix/ci workflow standards md required self hosted coverage matrix ephemeral runner classes
+:ROUND: r5
+:CLUSTER: policies-ci-build-nix
+:KEY: ci workflow standards md required self hosted coverage matrix ephemeral runner classes
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci workflow standards md reserved release capacity
+:PROPERTIES:
+:ID: r5/policies-ci-build-nix/ci workflow standards md reserved release capacity
+:ROUND: r5
+:CLUSTER: policies-ci-build-nix
+:KEY: ci workflow standards md reserved release capacity
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci workflow standards md self hosted runner pool ci runner mode
+:PROPERTIES:
+:ID: r5/policies-ci-build-nix/ci workflow standards md self hosted runner pool ci runner mode
+:ROUND: r5
+:CLUSTER: policies-ci-build-nix
+:KEY: ci workflow standards md self hosted runner pool ci runner mode
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: ci workflow standards md standard ci template 1 full log preservation
+:PROPERTIES:
+:ID: r5/policies-ci-build-nix/ci workflow standards md standard ci template 1 full log preservation
+:ROUND: r5
+:CLUSTER: policies-ci-build-nix
+:KEY: ci workflow standards md standard ci template 1 full log preservation
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: cross repo builds md 2 2 windows diy 2 3 reprobuild
+:PROPERTIES:
+:ID: r5/policies-ci-build-nix/cross repo builds md 2 2 windows diy 2 3 reprobuild
+:ROUND: r5
+:CLUSTER: policies-ci-build-nix
+:KEY: cross repo builds md 2 2 windows diy 2 3 reprobuild
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: cross repo builds md 2 3 reprobuild 3 consumer recipe shape
+:PROPERTIES:
+:ID: r5/policies-ci-build-nix/cross repo builds md 2 3 reprobuild 3 consumer recipe shape
+:ROUND: r5
+:CLUSTER: policies-ci-build-nix
+:KEY: cross repo builds md 2 3 reprobuild 3 consumer recipe shape
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: direnv 3 consumer recipe shape
+:PROPERTIES:
+:ID: r5/policies-ci-build-nix/direnv 3 consumer recipe shape
+:ROUND: r5
+:CLUSTER: policies-ci-build-nix
+:KEY: direnv 3 consumer recipe shape
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: writing nix flakes md 1 central input 2 flake parts
+:PROPERTIES:
+:ID: r5/policies-ci-build-nix/writing nix flakes md 1 central input 2 flake parts
+:ROUND: r5
+:CLUSTER: policies-ci-build-nix
+:KEY: writing nix flakes md 1 central input 2 flake parts
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: add md the lock authoritative requirements
+:PROPERTIES:
+:ID: r5/rb-cli-surface/add md the lock authoritative requirements
+:ROUND: r5
+:CLUSTER: rb-cli-surface
+:KEY: add md the lock authoritative requirements
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: build md daemon mode environment forwarding
+:PROPERTIES:
+:ID: r5/rb-cli-surface/build md daemon mode environment forwarding
+:ROUND: r5
+:CLUSTER: rb-cli-surface
+:KEY: build md daemon mode environment forwarding
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: ci md where the policy comes from
+:PROPERTIES:
+:ID: r5/rb-cli-surface/ci md where the policy comes from
+:ROUND: r5
+:CLUSTER: rb-cli-surface
+:KEY: ci md where the policy comes from
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: clean md ownership records
+:PROPERTIES:
+:ID: r5/rb-cli-surface/clean md ownership records
+:ROUND: r5
+:CLUSTER: rb-cli-surface
+:KEY: clean md ownership records
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: clean md ownership records path resolution
+:PROPERTIES:
+:ID: r5/rb-cli-surface/clean md ownership records path resolution
+:ROUND: r5
+:CLUSTER: rb-cli-surface
+:KEY: clean md ownership records path resolution
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: gateway md pre receive certificate policy ratcheting
+:PROPERTIES:
+:ID: r5/rb-cli-surface/gateway md pre receive certificate policy ratcheting
+:ROUND: r5
+:CLUSTER: rb-cli-surface
+:KEY: gateway md pre receive certificate policy ratcheting
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: gateway md summary hook binary handshake
+:PROPERTIES:
+:ID: r5/rb-cli-surface/gateway md summary hook binary handshake
+:ROUND: r5
+:CLUSTER: rb-cli-surface
+:KEY: gateway md summary hook binary handshake
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: gc md budget mode cas eviction
+:PROPERTIES:
+:ID: r5/rb-cli-surface/gc md budget mode cas eviction
+:ROUND: r5
+:CLUSTER: rb-cli-surface
+:KEY: gc md budget mode cas eviction
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: readme md command discovery and implemented surface
+:PROPERTIES:
+:ID: r5/rb-cli-surface/readme md command discovery and implemented surface
+:ROUND: r5
+:CLUSTER: rb-cli-surface
+:KEY: readme md command discovery and implemented surface
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: readme md report documents reports on failure
+:PROPERTIES:
+:ID: r5/rb-cli-surface/readme md report documents reports on failure
+:ROUND: r5
+:CLUSTER: rb-cli-surface
+:KEY: readme md report documents reports on failure
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: readme md reports on failure are written by default
+:PROPERTIES:
+:ID: r5/rb-cli-surface/readme md reports on failure are written by default
+:ROUND: r5
+:CLUSTER: rb-cli-surface
+:KEY: readme md reports on failure are written by default
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: remove md high level rules lock validation
+:PROPERTIES:
+:ID: r5/rb-cli-surface/remove md high level rules lock validation
+:ROUND: r5
+:CLUSTER: rb-cli-surface
+:KEY: remove md high level rules lock validation
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: remove md removing a package dependency
+:PROPERTIES:
+:ID: r5/rb-cli-surface/remove md removing a package dependency
+:ROUND: r5
+:CLUSTER: rb-cli-surface
+:KEY: remove md removing a package dependency
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-cli-surface: watch md user daemon hosting
+:PROPERTIES:
+:ID: r5/rb-cli-surface/watch md user daemon hosting
+:ROUND: r5
+:CLUSTER: rb-cli-surface
+:KEY: watch md user daemon hosting
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: critical the committed lock is not actually authoritative during solving
+:PROPERTIES:
+:ID: r5/rb-locking-and-lock-files/critical the committed lock is not actually authoritative during solving
+:ROUND: r5
+:CLUSTER: rb-locking-and-lock-files
+:KEY: critical the committed lock is not actually authoritative during solving
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: high develop mode source identity and variant solving are inverted in the implementation
+:PROPERTIES:
+:ID: r5/rb-locking-and-lock-files/high develop mode source identity and variant solving are inverted in the implementation
+:ROUND: r5
+:CLUSTER: rb-locking-and-lock-files
+:KEY: high develop mode source identity and variant solving are inverted in the implementation
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: high named locks are outside the existing publication and enforcement boundary
+:PROPERTIES:
+:ID: r5/rb-locking-and-lock-files/high named locks are outside the existing publication and enforcement boundary
+:ROUND: r5
+:CLUSTER: rb-locking-and-lock-files
+:KEY: high named locks are outside the existing publication and enforcement boundary
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: high network access for cached metadata acquisition has no defined authorization contract
+:PROPERTIES:
+:ID: r5/rb-locking-and-lock-files/high network access for cached metadata acquisition has no defined authorization contract
+:ROUND: r5
+:CLUSTER: rb-locking-and-lock-files
+:KEY: high network access for cached metadata acquisition has no defined authorization contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: high the lock identity cache tests do not establish actual cache correctness
+:PROPERTIES:
+:ID: r5/rb-locking-and-lock-files/high the lock identity cache tests do not establish actual cache correctness
+:ROUND: r5
+:CLUSTER: rb-locking-and-lock-files
+:KEY: high the lock identity cache tests do not establish actual cache correctness
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: high the proposed solver cache is not implementable under the current execution architecture
+:PROPERTIES:
+:ID: r5/rb-locking-and-lock-files/high the proposed solver cache is not implementable under the current execution architecture
+:ROUND: r5
+:CLUSTER: rb-locking-and-lock-files
+:KEY: high the proposed solver cache is not implementable under the current execution architecture
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: high the solver s package instance identity cannot express the proposed multiplicity
+:PROPERTIES:
+:ID: r5/rb-locking-and-lock-files/high the solver s package instance identity cannot express the proposed multiplicity
+:ROUND: r5
+:CLUSTER: rb-locking-and-lock-files
+:KEY: high the solver s package instance identity cannot express the proposed multiplicity
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: medium cross lock runtime consumption has no instance identity constraint
+:PROPERTIES:
+:ID: r5/rb-locking-and-lock-files/medium cross lock runtime consumption has no instance identity constraint
+:ROUND: r5
+:CLUSTER: rb-locking-and-lock-files
+:KEY: medium cross lock runtime consumption has no instance identity constraint
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: medium lock file path resolution is insufficiently specified
+:PROPERTIES:
+:ID: r5/rb-locking-and-lock-files/medium lock file path resolution is insufficiently specified
+:ROUND: r5
+:CLUSTER: rb-locking-and-lock-files
+:KEY: medium lock file path resolution is insufficiently specified
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: medium multiversion does not protect against conflicts between different package identities
+:PROPERTIES:
+:ID: r5/rb-locking-and-lock-files/medium multiversion does not protect against conflicts between different package identities
+:ROUND: r5
+:CLUSTER: rb-locking-and-lock-files
+:KEY: medium multiversion does not protect against conflicts between different package identities
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: medium the new publication protocol has not passed its required platform gate
+:PROPERTIES:
+:ID: r5/rb-locking-and-lock-files/medium the new publication protocol has not passed its required platform gate
+:ROUND: r5
+:CLUSTER: rb-locking-and-lock-files
+:KEY: medium the new publication protocol has not passed its required platform gate
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: medium the treatment of unselected packages in lock identity is unresolved
+:PROPERTIES:
+:ID: r5/rb-locking-and-lock-files/medium the treatment of unselected packages in lock identity is unresolved
+:ROUND: r5
+:CLUSTER: rb-locking-and-lock-files
+:KEY: medium the treatment of unselected packages in lock identity is unresolved
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* rb-locking-and-lock-files: target distinction
+:PROPERTIES:
+:ID: r5/rb-locking-and-lock-files/target distinction
+:ROUND: r5
+:CLUSTER: rb-locking-and-lock-files
+:KEY: target distinction
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: database md capture is off by default
+:PROPERTIES:
+:ID: r5/runquota-observation-store/database md capture is off by default
+:ROUND: r5
+:CLUSTER: runquota-observation-store
+:KEY: database md capture is off by default
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: database md export and redaction
+:PROPERTIES:
+:ID: r5/runquota-observation-store/database md export and redaction
+:ROUND: r5
+:CLUSTER: runquota-observation-store
+:KEY: database md export and redaction
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: database md merge
+:PROPERTIES:
+:ID: r5/runquota-observation-store/database md merge
+:ROUND: r5
+:CLUSTER: runquota-observation-store
+:KEY: database md merge
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* runquota-observation-store: database md reading it back
+:PROPERTIES:
+:ID: r5/runquota-observation-store/database md reading it back
+:ROUND: r5
+:CLUSTER: runquota-observation-store
+:KEY: database md reading it back
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: database md scheduling
+:PROPERTIES:
+:ID: r5/runquota-observation-store/database md scheduling
+:ROUND: r5
+:CLUSTER: runquota-observation-store
+:KEY: database md scheduling
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: database md state boundary requirements
+:PROPERTIES:
+:ID: r5/runquota-observation-store/database md state boundary requirements
+:ROUND: r5
+:CLUSTER: runquota-observation-store
+:KEY: database md state boundary requirements
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: database md what exists today
+:PROPERTIES:
+:ID: r5/runquota-observation-store/database md what exists today
+:ROUND: r5
+:CLUSTER: runquota-observation-store
+:KEY: database md what exists today
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: readme md shape of the api why the sqlite3 command line tool schema versions
+:PROPERTIES:
+:ID: r5/runquota-observation-store/readme md shape of the api why the sqlite3 command line tool schema versions
+:ROUND: r5
+:CLUSTER: runquota-observation-store
+:KEY: readme md shape of the api why the sqlite3 command line tool schema versions
+:SEVERITY: LOW
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: runquota observation store md ambient samples sizing data and replay
+:PROPERTIES:
+:ID: r5/runquota-observation-store/runquota observation store md ambient samples sizing data and replay
+:ROUND: r5
+:CLUSTER: runquota-observation-store
+:KEY: runquota observation store md ambient samples sizing data and replay
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: runquota observation store md domain extensions declaration failure must not wedge the store sqlite in process
+:PROPERTIES:
+:ID: r5/runquota-observation-store/runquota observation store md domain extensions declaration failure must not wedge the store sqlite in process
+:ROUND: r5
+:CLUSTER: runquota-observation-store
+:KEY: runquota observation store md domain extensions declaration failure must not wedge the store sqlite in process
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: runquota observation store md host profiles sizing data and replay
+:PROPERTIES:
+:ID: r5/runquota-observation-store/runquota observation store md host profiles sizing data and replay
+:ROUND: r5
+:CLUSTER: runquota-observation-store
+:KEY: runquota observation store md host profiles sizing data and replay
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: runquota observation store md hosts and host profiles merge and the company wide knowledge base
+:PROPERTIES:
+:ID: r5/runquota-observation-store/runquota observation store md hosts and host profiles merge and the company wide knowledge base
+:ROUND: r5
+:CLUSTER: runquota-observation-store
+:KEY: runquota observation store md hosts and host profiles merge and the company wide knowledge base
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: runquota observation store md sizing data and replay bounded answers
+:PROPERTIES:
+:ID: r5/runquota-observation-store/runquota observation store md sizing data and replay bounded answers
+:ROUND: r5
+:CLUSTER: runquota-observation-store
+:KEY: runquota observation store md sizing data and replay bounded answers
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* runquota-observation-store: runquota observation store md sizing data and replay macos amendment
+:PROPERTIES:
+:ID: r5/runquota-observation-store/runquota observation store md sizing data and replay macos amendment
+:ROUND: r5
+:CLUSTER: runquota-observation-store
+:KEY: runquota observation store md sizing data and replay macos amendment
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: runquota observation store md sizing data and replay schema version 8
+:PROPERTIES:
+:ID: r5/runquota-observation-store/runquota observation store md sizing data and replay schema version 8
+:ROUND: r5
+:CLUSTER: runquota-observation-store
+:KEY: runquota observation store md sizing data and replay schema version 8
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: runquota observation store md write path capture completeness the execution spine
+:PROPERTIES:
+:ID: r5/runquota-observation-store/runquota observation store md write path capture completeness the execution spine
+:ROUND: r5
+:CLUSTER: runquota-observation-store
+:KEY: runquota observation store md write path capture completeness the execution spine
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-observation-store: runquota protocol and client libraries md learned estimate store
+:PROPERTIES:
+:ID: r5/runquota-observation-store/runquota protocol and client libraries md learned estimate store
+:ROUND: r5
+:CLUSTER: runquota-observation-store
+:KEY: runquota protocol and client libraries md learned estimate store
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: m1 socket baseline md what is missing
+:PROPERTIES:
+:ID: r5/runquota-protocol-and-admission/m1 socket baseline md what is missing
+:ROUND: r5
+:CLUSTER: runquota-protocol-and-admission
+:KEY: m1 socket baseline md what is missing
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: runquota basic acquire md failure semantics
+:PROPERTIES:
+:ID: r5/runquota-protocol-and-admission/runquota basic acquire md failure semantics
+:ROUND: r5
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota basic acquire md failure semantics
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: runquota protocol and client libraries md client estimate and learned estimate learned estimate store
+:PROPERTIES:
+:ID: r5/runquota-protocol-and-admission/runquota protocol and client libraries md client estimate and learned estimate learned estimate store
+:ROUND: r5
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota protocol and client libraries md client estimate and learned estimate learned estimate store
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: runquota protocol and client libraries md daemon retirement supervisor lost orphan policy
+:PROPERTIES:
+:ID: r5/runquota-protocol-and-admission/runquota protocol and client libraries md daemon retirement supervisor lost orphan policy
+:ROUND: r5
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota protocol and client libraries md daemon retirement supervisor lost orphan policy
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: runquota protocol and client libraries md handshake encoding
+:PROPERTIES:
+:ID: r5/runquota-protocol-and-admission/runquota protocol and client libraries md handshake encoding
+:ROUND: r5
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota protocol and client libraries md handshake encoding
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: runquota protocol and client libraries md host configuration reload security and trust
+:PROPERTIES:
+:ID: r5/runquota-protocol-and-admission/runquota protocol and client libraries md host configuration reload security and trust
+:ROUND: r5
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota protocol and client libraries md host configuration reload security and trust
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: runquota protocol and client libraries md lease messages completion observation messages learned estimate store
+:PROPERTIES:
+:ID: r5/runquota-protocol-and-admission/runquota protocol and client libraries md lease messages completion observation messages learned estimate store
+:ROUND: r5
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota protocol and client libraries md lease messages completion observation messages learned estimate store
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: runquota protocol and client libraries md nested bridges ownership
+:PROPERTIES:
+:ID: r5/runquota-protocol-and-admission/runquota protocol and client libraries md nested bridges ownership
+:ROUND: r5
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota protocol and client libraries md nested bridges ownership
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: runquota protocol and client libraries md pipelining and flow control sessions lease messages
+:PROPERTIES:
+:ID: r5/runquota-protocol-and-admission/runquota protocol and client libraries md pipelining and flow control sessions lease messages
+:ROUND: r5
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota protocol and client libraries md pipelining and flow control sessions lease messages
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: runquota protocol and client libraries md session groups classes transports
+:PROPERTIES:
+:ID: r5/runquota-protocol-and-admission/runquota protocol and client libraries md session groups classes transports
+:ROUND: r5
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota protocol and client libraries md session groups classes transports
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: runquota protocol and client libraries md sessions pipelining and flow control lease messages
+:PROPERTIES:
+:ID: r5/runquota-protocol-and-admission/runquota protocol and client libraries md sessions pipelining and flow control lease messages
+:ROUND: r5
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota protocol and client libraries md sessions pipelining and flow control lease messages
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: runquota protocol and client libraries md sessions supervisor lost orphan policy
+:PROPERTIES:
+:ID: r5/runquota-protocol-and-admission/runquota protocol and client libraries md sessions supervisor lost orphan policy
+:ROUND: r5
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota protocol and client libraries md sessions supervisor lost orphan policy
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: runquota protocol and client libraries md supervisor lost orphan policy handshake
+:PROPERTIES:
+:ID: r5/runquota-protocol-and-admission/runquota protocol and client libraries md supervisor lost orphan policy handshake
+:ROUND: r5
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota protocol and client libraries md supervisor lost orphan policy handshake
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: runquota protocol and client libraries md supervisor lost orphan policy nested bridges
+:PROPERTIES:
+:ID: r5/runquota-protocol-and-admission/runquota protocol and client libraries md supervisor lost orphan policy nested bridges
+:ROUND: r5
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota protocol and client libraries md supervisor lost orphan policy nested bridges
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: runquota protocol and client libraries md virtual machines and the host link charge
+:PROPERTIES:
+:ID: r5/runquota-protocol-and-admission/runquota protocol and client libraries md virtual machines and the host link charge
+:ROUND: r5
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota protocol and client libraries md virtual machines and the host link charge
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: runquota repository layout md external clients
+:PROPERTIES:
+:ID: r5/runquota-protocol-and-admission/runquota repository layout md external clients
+:ROUND: r5
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota repository layout md external clients
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: high a producer crash can permanently wedge the observation ring
+:PROPERTIES:
+:ID: r5/runquota-shared-memory-transport/high a producer crash can permanently wedge the observation ring
+:ROUND: r5
+:CLUSTER: runquota-shared-memory-transport
+:KEY: high a producer crash can permanently wedge the observation ring
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: high multi resource admission is not implemented by the shared memory arbiter
+:PROPERTIES:
+:ID: r5/runquota-shared-memory-transport/high multi resource admission is not implemented by the shared memory arbiter
+:ROUND: r5
+:CLUSTER: runquota-shared-memory-transport
+:KEY: high multi resource admission is not implemented by the shared memory arbiter
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: high the release path is outside the epoch fencing proof
+:PROPERTIES:
+:ID: r5/runquota-shared-memory-transport/high the release path is outside the epoch fencing proof
+:ROUND: r5
+:CLUSTER: runquota-shared-memory-transport
+:KEY: high the release path is outside the epoch fencing proof
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: high the steal detector does not actually provide the stated progress bound under severe oversubscription
+:PROPERTIES:
+:ID: r5/runquota-shared-memory-transport/high the steal detector does not actually provide the stated progress bound under severe oversubscription
+:ROUND: r5
+:CLUSTER: runquota-shared-memory-transport
+:KEY: high the steal detector does not actually provide the stated progress bound under severe oversubscription
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: medium observation ring format compatibility is coupled to an external library without a complete versioning contract
+:PROPERTIES:
+:ID: r5/runquota-shared-memory-transport/medium observation ring format compatibility is coupled to an external library without a complete versioning contract
+:ROUND: r5
+:CLUSTER: runquota-shared-memory-transport
+:KEY: medium observation ring format compatibility is coupled to an external library without a complete versioning contract
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: medium packed cas reservations can leak permanently after process death
+:PROPERTIES:
+:ID: r5/runquota-shared-memory-transport/medium packed cas reservations can leak permanently after process death
+:ROUND: r5
+:CLUSTER: runquota-shared-memory-transport
+:KEY: medium packed cas reservations can leak permanently after process death
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: medium single consumer ownership is a convention not an enforced invariant
+:PROPERTIES:
+:ID: r5/runquota-shared-memory-transport/medium single consumer ownership is a convention not an enforced invariant
+:ROUND: r5
+:CLUSTER: runquota-shared-memory-transport
+:KEY: medium single consumer ownership is a convention not an enforced invariant
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-shared-memory-transport: medium the verification evidence does not establish linux correctness
+:PROPERTIES:
+:ID: r5/runquota-shared-memory-transport/medium the verification evidence does not establish linux correctness
+:ROUND: r5
+:CLUSTER: runquota-shared-memory-transport
+:KEY: medium the verification evidence does not establish linux correctness
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:

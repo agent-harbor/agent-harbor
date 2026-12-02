@@ -1,0 +1,78 @@
+#+TITLE: In headless Chromium, a notification the worker showed is sometimes missing from getNotifications()
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor =mobile-pwa= after the merge of =origin/agents= (e2615550aa), the phone suite's =phn_m1_worker_push_e2e= on the =phone-android= profile (Playwright 1.59.1, Chromium revision 1217, headless, under =scripts/xvfb-run-test.sh=); a build executor at load average 100 to 170
+  :area: =webui/e2e-tests/phone-pwa/test_phone_pwa_push.spec.ts=; =webui/app/pwa/sw.js= (the worker's push handler), as far as it is involved
+  :severity: medium (the push check fails about one run in four to eight, which blocks a suite gate on an unrelated change)
+  :END:
+
+* Observed
+
+  The test delivers pushes to the worker through CDP
+  =ServiceWorker.deliverPushMessage= and polls the page's
+  =registration.getNotifications()= for each one. In about one run in four
+  to eight, one notification never appears in that list within 60 s:
+  - the first notification, =task-42=;
+  - the call, =call-7=;
+  - the fallback for a malformed push (no tag);
+  - or the other-origin push, =elsewhere=.
+  Which one varies from run to run.
+
+  In-worker observers, which the test installs beside the worker's own
+  listeners, show the following for the failing runs:
+  - the worker received the push event;
+  - it called =registration.showNotification= with the expected title and
+    options, and the call *resolved*, within 15 to 70 ms;
+  - there was no unhandled rejection, and the worker was not restarted or
+    replaced;
+  - yet =getNotifications()= never lists that notification.
+
+  So the worker does its part, and the notification is lost between a
+  resolved =showNotification= and the notification store that
+  =getNotifications()= reads.
+
+* Ruled out
+
+  - *A lost push:* the worker's push listener sees every push.
+  - *A failing or hanging =showNotification=:* every call resolves.
+  - *A worker restart:* the CDP version events show one version, running,
+    throughout.
+  - *The desktop notification service.* The host's session bus has no
+    =org.freedesktop.Notifications= ("not activatable"), so Chrome falls
+    back. Running with =--disable-features=NativeNotifications= (Chrome's
+    own message center) still failed 1 of 8.
+  - *Timing between pushes:* a 1 s pause after each push passed 5 of 5,
+    but that was not repeated enough to tell, and a pause would only hide
+    the cause.
+
+* Expected
+
+  Either the cause is found and fixed in the worker, if the worker is
+  involved, or it is shown to be in headless Chromium and the check
+  observes the notification in a way that does not depend on it. The check
+  must not be weakened, retried or skipped to make it pass.
+
+* Evidence
+
+  - The suite run of 2026-11-30 17:42: 7 passed, and the push check failed
+    at the =elsewhere= poll ("Expected: "/" Received: undefined").
+  - Repeated runs of the push check alone:
+    | Change                                     | Failed |
+    |--------------------------------------------+--------|
+    | none                                       | 2 of 5 |
+    | 1 s pause after each push                  | 0 of 5 |
+    | without the pause                          | 2 of 8 |
+    | =showNotification= recorded                | 2 of 8 |
+    | =--disable-features=NativeNotifications=   | 1 of 8 |
+  - The per-run logs, each with its push lines, what was shown and what
+    the worker saw: =target/test-logs/webui-e2e/phone-pwa/phn_m1_worker_push_e2e-*.log=
+    on that executor.
+
+* Not investigated
+
+  - Chromium's notification database write path in headless mode.
+  - Whether a headed Chromium, or a Chrome on Android (PHN-M6's real
+    device), loses notifications in the same way.

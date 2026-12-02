@@ -129,6 +129,10 @@ pub struct ServerOptions {
     pub port: u16,
     /// Demand authentication for one repository.
     pub auth: Option<BasicAuth>,
+    /// Demand authentication, each its own, for more repositories (a forge
+    /// serving two tenants' private repositories, each with its own
+    /// password).
+    pub more_auth: Vec<BasicAuth>,
     /// Answer every request with `302 Found` to this base URL followed by
     /// the request's path and query, instead of serving it.
     pub redirect_to: Option<String>,
@@ -140,6 +144,7 @@ impl Default for ServerOptions {
             ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 0,
             auth: None,
+            more_auth: Vec::new(),
             redirect_to: None,
         }
     }
@@ -278,7 +283,11 @@ fn serve(
         )?;
         return stream.flush();
     }
-    let guarded = options.auth.as_ref().filter(|auth| path.starts_with(&auth.prefix));
+    let guarded = options
+        .auth
+        .iter()
+        .chain(&options.more_auth)
+        .find(|auth| path.starts_with(&auth.prefix));
     if guarded.is_some_and(|auth| headers.get("authorization") != Some(&auth.expected)) {
         let message = b"authentication required\n";
         write!(

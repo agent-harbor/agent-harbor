@@ -17,10 +17,11 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   applySeekResponse,
-  momentIndexToTimeline,
+  momentIndexToStrip,
+  momentAt,
+  tsNsToMs,
   resolveFsDiffBaseForMoment,
   resolveFsSnapshotForMoment,
-  tsNsToIso,
 } from './recording-seek-vm.js';
 import {
   createRecordingClient,
@@ -64,28 +65,34 @@ const index: RecordingMomentIndex = {
   ],
 };
 
-describe('momentIndexToTimeline', () => {
-  it('maps the M13 moment index onto the scrubber timeline incl. fsSnapshotId', () => {
-    const timeline = momentIndexToTimeline(index);
-
-    expect(timeline.moments).toHaveLength(3);
-    // FS correlation rides along as SessionMoment.snapshotId.
-    expect(timeline.moments[1]!.snapshotId).toBe('fs-A');
-    expect(timeline.moments[2]!.snapshotId).toBe('fs-B');
-    expect(timeline.moments[0]!.snapshotId).toBeUndefined();
+describe('momentIndexToStrip', () => {
+  it("maps the M13 moment index onto the activity strip's moment ticks", () => {
+    const strip = momentIndexToStrip(index)!;
+    expect(strip.events).toHaveLength(3);
+    expect(strip.events.every(e => e.kind === 'moment')).toBe(true);
+    expect(strip.events.map(e => e.momentId)).toEqual(['m0', 'm1', 'm2']);
     // Labels: real label kept, else a stable fallback.
-    expect(timeline.moments[1]!.label).toBe('wrote src/main.rs');
-    expect(timeline.moments[0]!.label).toBe('Moment 1');
-    // Read-only: no branch points (no "Fork here" affordance).
-    expect(timeline.moments.every(m => m.isBranchPoint === false)).toBe(true);
-    // Duration spans first→last moment; default position is the tail.
-    expect(timeline.totalDuration).toBe(3);
-    expect(timeline.currentMomentId).toBe('m2');
-    expect(timeline.moments[0]!.timestamp).toBe(tsNsToIso(T));
+    expect(strip.events[1]!.label).toBe('wrote src/main.rs');
+    expect(strip.events[0]!.label).toBe('Moment 1');
+    // Read-only: no snapshot on a tick, so the strip offers no "Fork here".
+    expect(strip.events.every(e => e.snapshotId === undefined)).toBe(true);
+    // The span runs first to last moment.
+    expect(strip.endMs - strip.startMs).toBe(3000);
+    expect(strip.startMs).toBe(tsNsToMs(T));
   });
 
-  it('honours an explicit current moment id', () => {
-    expect(momentIndexToTimeline(index, 'm1').currentMomentId).toBe('m1');
+  it('is null for a recording without moments', () => {
+    expect(momentIndexToStrip({ ...index, moments: [] })).toBeNull();
+  });
+});
+
+describe('momentAt', () => {
+  it('lands on the last moment at or before the time, else the first', () => {
+    const t0 = tsNsToMs(T);
+    expect(momentAt(index.moments, t0 - 5000)?.id).toBe('m0');
+    expect(momentAt(index.moments, t0 + 1500)?.id).toBe('m1');
+    expect(momentAt(index.moments, t0 + 60_000)?.id).toBe('m2');
+    expect(momentAt([], t0)).toBeUndefined();
   });
 });
 
@@ -179,10 +186,10 @@ describe('createRecordingClient — bound M13 RPCs + moment-click seek flow', ()
 
     const client = createRecordingClient('/api/v1', fetchFn as unknown as typeof fetch);
 
-    // (1) fetch the index → maps to the scrubber timeline with the correlation.
+    // (1) fetch the index → maps to the strip's moment ticks.
     const fetched = await client.fetchMoments('session-42');
-    const timeline = momentIndexToTimeline(fetched);
-    expect(timeline.moments[1]!.snapshotId).toBe('fs-A');
+    const strip = momentIndexToStrip(fetched)!;
+    expect(strip.events[1]!.momentId).toBe('m1');
 
     // (2) a moment click issues the seek and updates viewer state.
     const response = await client.seek('session-42', { momentId: 'm1', includeGrid: true });

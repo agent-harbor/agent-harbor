@@ -2299,7 +2299,7 @@ fn timeline_task_request(org_id: &str, workspace: &std::path::Path) -> CreateTas
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: std::collections::HashMap::new(),
         webhooks: Vec::new(),

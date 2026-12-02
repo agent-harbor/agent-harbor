@@ -37,6 +37,13 @@ agent". Three structural facts of the harness bound it:
    copilot) get the AHR-vs-scenario-expectation mode (the scenario's declared
    events are the contract). A "session header / native metadata" event is
    therefore only meaningful for the native-file agents.
+   Where the AHR tool events come from the proxy → AHR bridge, they record the
+   calls the mock _served_, built from the same scenario they are compared
+   with, so the comparison alone proves nothing about the agent. Each such
+   call therefore also needs an observation the mock did not produce: the
+   agent's tool result for that call id in its next request to the proxy, and,
+   for a write, edit or shell step, the effect the scenario declares in the
+   workspace. A served call with no such observation fails the agreement.
 3. **Ordering model per agent.** OpenCode is compared with an _exact ordered_
    tool sequence (`is_tool_sequence_exact`); most agents use an _ordered
    subsequence_ cover (`is_tool_sequence_covered`); **only Codex** has a

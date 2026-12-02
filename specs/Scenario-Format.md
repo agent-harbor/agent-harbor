@@ -725,11 +725,10 @@ actual work the agent does in response to LLM instructions.
   - `requiresMode`: a capability predicate; only agents whose `(agent, version)`
     resolves — against the capability model — to genuinely offering this mode
     execute the event. Defaults to `plan` for `enterPlanMode`.
-  - **Skip-vs-fail semantics** during playback: an agent that does not match the
-    restriction, or that genuinely LACKS the mode, SKIPS the event as a benign
-    recorded no-op (NOT an error). An agent that should offer the mode (the
-    capability model gates a facet on it) but has no known native entry mechanism
-    is an explicit HARD FAILURE carrying the capability reason. In the native-TUI
+  - **Skip-vs-fail semantics** during playback are those of
+    [Agent Capability Model § Playback semantics](Agent-Capability-Model.md#playback-semantics):
+    a benign recorded skip for an agent the restriction excludes, a hard failure
+    for one that should offer the mode but cannot be driven into it. In the native-TUI
     recorder path the resolved native entry (e.g. Codex's Plan-mode entry) is
     injected into the recorder PTY before the scripted turn.
 

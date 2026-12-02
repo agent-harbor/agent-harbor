@@ -31,7 +31,8 @@ Procedure:
 4. Keep the user informed with a concise reply describing what you did or will do.
 
 Honor user preferences and the authoritative requirements; do not take irreversible product actions
-beyond your autonomy boundary without saying so.
+beyond your autonomy boundary. When a request needs one, say what it needs and leave the decision
+to the developer.
 
 ## Injected Context
 

@@ -1166,6 +1166,32 @@ security_critical_keys! {
         // value, not the empty list.
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
+    /// `[semantic-index] embedding-endpoint` (`specs/Semantic-Index.md`
+    /// SI-AREQ6): the embeddings endpoint that receives the repository's
+    /// document text. Honoured only from trusted scopes, so a cloned
+    /// repository cannot send its documents, or the key below, to a server
+    /// of its choosing.
+    SemanticIndexEmbeddingEndpoint => "semantic-index.embedding-endpoint",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: an untrusted value is ignored whether or not a
+        // trusted scope named one; with none, there is no endpoint.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[semantic-index] embedding-api-key-env`: the environment variable
+    /// whose value is sent to the endpoint as its bearer token. Trusted
+    /// scopes only, the rule of the `[telemetry.otel]` credential
+    /// references: a repository must not choose which of the user's
+    /// variables is sent.
+    SemanticIndexEmbeddingApiKeyEnv => "semantic-index.embedding-api-key-env",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[semantic-index] embedding-api-key-file`: the file whose content is
+    /// the bearer token. Trusted scopes only, as `embedding-api-key-env`.
+    SemanticIndexEmbeddingApiKeyFile => "semantic-index.embedding-api-key-file",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
     /// `[credentials.account-limits.fallback-exercise] device-class`
     /// (`specs/Account-Limits-Dashboard.md` § Collector health, "Fallback
     /// exercise"; milestone AL23): whether this device is a development
@@ -3211,7 +3237,9 @@ mod tests {
         // intents key (`intents.from-links.session-popup` — Intents D3) and
         // 20 VCS activity metrics keys (the `[vcs-activity-metrics]` keys
         // VAM-M1 and VAM-M2 read, VAM-M3's templated `authors.*`, and
-        // VAM-M4's eight forge import keys).
+        // VAM-M4's eight forge import keys) and 3 semantic index keys (the
+        // embeddings endpoint and its two key references — Semantic-Index
+        // SI-AREQ6, SIE3).
         assert_eq!(
             10 + 3
                 + 5
@@ -3238,10 +3266,11 @@ mod tests {
                 + 14
                 + 2
                 + 1
-                + 20,
-            133
+                + 20
+                + 3,
+            136
         );
-        assert_eq!(SecurityCriticalKey::ALL.len(), 133);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 136);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -3861,6 +3890,20 @@ mod tests {
             (K::BreakageReportsDryRun, AbsentFloor::LowerScopeStands),
             (K::BreakageReportsEndpoint, AbsentFloor::LowerScopeStands),
             (K::BreakageReportsSubsystems, AbsentFloor::LowerScopeStands),
+            // SIE3: the endpoint and its key references have no value to
+            // clamp to; with no trusted value there is none.
+            (
+                K::SemanticIndexEmbeddingEndpoint,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::SemanticIndexEmbeddingApiKeyEnv,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::SemanticIndexEmbeddingApiKeyFile,
+                AbsentFloor::LowerScopeStands,
+            ),
             // AL23: `production` is the default and the safe rung; the ratio
             // has no value to clamp to.
             (

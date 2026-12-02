@@ -69,7 +69,7 @@ pub const FIELD_RULES: &[(&str, MergeRule)] = &[
     ("model", MergeRule::Replace),
     ("agents", MergeRule::Replace),
     ("task-executor", MergeRule::Replace),
-    ("extras", MergeRule::Replace),
+    ("extensions", MergeRule::Replace),
     ("auto-answer", MergeRule::Replace),
     ("workspace-template", MergeRule::Replace),
     ("capabilities", MergeRule::Intersect),

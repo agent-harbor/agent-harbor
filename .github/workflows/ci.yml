@@ -23,6 +23,21 @@ name: CI
 on:
   # Enable option to manually run the action:
   workflow_dispatch:
+    inputs:
+      # The metacraft-github-actions revision the Windows jobs run
+      # setup-reprobuild and setup-dev-env from (the `.mga` checkout in each
+      # of them). Pull request and merge-queue runs have no inputs and use
+      # `dev`. To replay a failed run at the revision it used, dispatch this
+      # workflow with the SHA its log reports; see
+      # docs/contributors/how-to-run-all-test-suites-to-fix-issues.md,
+      # "Replaying a failed CI run at the same metacraft-github-actions
+      # revision". Pinned by tests/workflow_action_pins_contract.py.
+      mga-ref:
+        description: >-
+          metacraft-github-actions revision to run its actions from: dev, or
+          the 40-character commit a previous run reported, to replay it.
+        type: string
+        default: dev
 
   # No push trigger, and no pull requests into `agents`: no CI runs on
   # `agents` (metacraft-dev-guidelines policies/branching-policy.md,
@@ -385,7 +400,7 @@ jobs:
       - name: Verify workflows pass repro no `..` paths
         run: just test-workflow-reprobuild-paths-contract
 
-      - name: Verify workflows pin metacraft-github-actions to commits
+      - name: Verify workflows run metacraft-github-actions from the mga-ref checkout
         run: just test-workflow-action-pins-contract
 
       - name: Verify release publisher least privilege
@@ -1872,18 +1887,58 @@ jobs:
             Get-ChildItem -Path $sdkIncludeRoot -Directory | ForEach-Object { Write-Host "    $($_.Name)" }
           }
 
+      # metacraft-github-actions runs from a checkout at `mga-ref` (`dev`
+      # unless a dispatch names a commit), so a failed run can be replayed at
+      # the revision it used: operator decision (7), 2026-12-01, and the
+      # pattern of that repository's README, "Following `dev`, and replaying
+      # a run at the same revision" (its replay/example-workflow.yml is the
+      # canonical copy of these two steps). The checkout must come after this
+      # job's own checkout, which cleans the workspace, and before the first
+      # `./.mga/` action. The report step logs and summarises the commit
+      # `.mga` is at, which is the value to pass as `mga-ref` to replay this
+      # run. The two steps are anchored here and reused by every job that
+      # runs these actions (tests/workflow_action_pins_contract.py).
+      # BEGIN mga-ref
+      - &mga-checkout
+        name: Check out metacraft-github-actions at mga-ref
+        uses: actions/checkout@v5
+        with:
+          repository: metacraft-labs/metacraft-github-actions
+          ref: ${{ inputs.mga-ref || 'dev' }}
+          path: .mga
+          persist-credentials: false
+
+      - &mga-report
+        name: Report the metacraft-github-actions revision
+        shell: bash
+        env:
+          MGA_REF: ${{ inputs.mga-ref || 'dev' }}
+        run: |
+          set -euo pipefail
+          sha="$(git -C .mga rev-parse HEAD)"
+          if [[ "$MGA_REF" =~ ^[0-9a-f]{40}$ && "$sha" != "$MGA_REF" ]]; then
+            echo "::error::.mga is at $sha, not the requested $MGA_REF"
+            exit 1
+          fi
+          echo "metacraft-github-actions: mga-ref '$MGA_REF' (SHA:$sha)"
+          echo "metacraft-github-actions \`$MGA_REF\` = \`$sha\`; replay with mga-ref=$sha" >>"$GITHUB_STEP_SUMMARY"
+          if exclude="$(git rev-parse --git-path info/exclude 2>/dev/null)"; then
+            mkdir -p "$(dirname "$exclude")"
+            grep -qxF /.mga/ "$exclude" 2>/dev/null || echo /.mga/ >>"$exclude"
+          fi
+      # END mga-ref
       # Both installers in this job install the organisation's Reprobuild pin,
       # `pins/reprobuild.json` in metacraft-github-actions, read from the
-      # action commit each `uses:` names. Neither is given a version or a
-      # revision, and both name the same commit, so they install the same
-      # engine. See the note on the same pair in `test-rust-windows` for why
-      # this job must not mix two engines. This step runs first only so that
-      # the reprobuild sibling can be checked out at the engine's commit
-      # before `setup-dev-env` compiles `repro.nim`.
+      # `.mga` checkout above. Neither is given a version or a revision, and
+      # both run from that one checkout, so they read the same pin file and
+      # install the same engine. See the note on the same pair in
+      # `test-rust-windows` for why this job must not mix two engines. This
+      # step runs first only so that the reprobuild sibling can be checked out
+      # at the engine's commit before `setup-dev-env` compiles `repro.nim`.
       - &install-pinned-repro
         name: Install the pinned repro CLI
         id: pinned-repro
-        uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@648b34cb917967a71048b7486f5f1ed0a2726dd6 # dev, 2026-11-27 (metacraft-github-actions#151)
+        uses: ./.mga/setup-reprobuild
         with:
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -1952,7 +2007,7 @@ jobs:
       # `test-rust-windows`; 50 stays inside this job's 120 min budget.
       - name: Set up the Reprobuild dev environment
         timeout-minutes: 75
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@648b34cb917967a71048b7486f5f1ed0a2726dd6 # dev, 2026-11-27 (metacraft-github-actions#151)
+        uses: ./.mga/setup-dev-env
         with:
           env-flavor: reprobuild
           gh-token: ${{ secrets.GITHUB_TOKEN }}
@@ -2157,9 +2212,10 @@ jobs:
       #
       # Neither step is given a version or a revision. Each installs the
       # organisation's Reprobuild pin, `pins/reprobuild.json` read from the
-      # metacraft-github-actions commit its `uses:` names, and both name the
-      # same commit (tests/workflow_action_pins_contract.py). The step after
-      # setup-dev-env checks that the CLI that will run is that pin.
+      # one `.mga` checkout of metacraft-github-actions at `mga-ref` that both
+      # run from (see `build-electron-windows`;
+      # tests/workflow_action_pins_contract.py). The step after setup-dev-env
+      # checks that the CLI that will run is that pin.
       #
       # The engine decides whether this job can run at all. An interface
       # fingerprint is hashed at the CLI's EnvelopeVersion over a
@@ -2175,6 +2231,9 @@ jobs:
       # needs that catalog entry moved with it. The reprobuild sibling, whose
       # libs `repro.nim` compiles against, is checked out at the engine's own
       # commit by the step after this one, so it cannot skew.
+      - *mga-checkout
+      - *mga-report
+
       - *install-pinned-repro
 
       - *reprobuild-sibling
@@ -2237,7 +2296,7 @@ jobs:
       - name: Set up the Reprobuild dev environment
         id: dev-env
         timeout-minutes: 90
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@648b34cb917967a71048b7486f5f1ed0a2726dd6 # dev, 2026-11-27 (metacraft-github-actions#151)
+        uses: ./.mga/setup-dev-env
         with:
           env-flavor: reprobuild
           gh-token: ${{ secrets.GITHUB_TOKEN }}
@@ -2802,9 +2861,13 @@ jobs:
           $producer = $env:REPRO_PUBLISH_CERT.Trim()
           Write-Host "publishing ENABLED as producer $($producer.Substring(0, [Math]::Min(16, $producer.Length)))..."
 
+      # metacraft-github-actions at `mga-ref`; see `build-electron-windows`.
+      - *mga-checkout
+      - *mga-report
+
       - name: Set up the Reprobuild dev environment
         id: dev-env
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@648b34cb917967a71048b7486f5f1ed0a2726dd6 # dev, 2026-11-27 (metacraft-github-actions#151)
+        uses: ./.mga/setup-dev-env
         with:
           env-flavor: reprobuild
           gh-token: ${{ secrets.GITHUB_TOKEN }}

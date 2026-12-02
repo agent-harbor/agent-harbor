@@ -131,5 +131,10 @@
     - Fix: its =/events= replays the server's stream while a local surface
       follows it, the session raised to its full stream (the elevation the
       terminal panel already uses), instead of index-only status frames.
+      Done (FES-M2 driver, 2026-11-29), more simply than the elevation:
+      =FleetUpstream::session_events= proxies the server's own =/events=
+      with the caller's query and =Last-Event-ID=, each frame with the
+      server's id; the index's status frames remain the fallback when the
+      server cannot be read.
   - *A stale index (hypothesis 1):* waits for the operator's approval of a
     resync that reads only active and recently changed sessions.

@@ -1,0 +1,1178 @@
+# Generated and edited by the spec-review pipeline; the property drawers are the data.
+* bod-privacy-reliability-integration: customer and subscription projection imports are not sufficiently specified to implement
+:PROPERTIES:
+:ID: r12/bod-privacy-reliability-integration/customer and subscription projection imports are not sufficiently specified to implement
+:ROUND: r12
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: customer and subscription projection imports are not sufficiently specified to implement
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: financial safety depends on an incomplete commercialevent trust boundary
+:PROPERTIES:
+:ID: r12/bod-privacy-reliability-integration/financial safety depends on an incomplete commercialevent trust boundary
+:ROUND: r12
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: financial safety depends on an incomplete commercialevent trust boundary
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: staff identity lifecycle is not implemented despite being part of the authorization architecture
+:PROPERTIES:
+:ID: r12/bod-privacy-reliability-integration/staff identity lifecycle is not implemented despite being part of the authorization architecture
+:ROUND: r12
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: staff identity lifecycle is not implemented despite being part of the authorization architecture
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: the api gateway and data subject request retention boundary cannot be verified
+:PROPERTIES:
+:ID: r12/bod-privacy-reliability-integration/the api gateway and data subject request retention boundary cannot be verified
+:ROUND: r12
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: the api gateway and data subject request retention boundary cannot be verified
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: the backup and erasure design has unresolved gdpr obligations around immutable backups
+:PROPERTIES:
+:ID: r12/bod-privacy-reliability-integration/the backup and erasure design has unresolved gdpr obligations around immutable backups
+:ROUND: r12
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: the backup and erasure design has unresolved gdpr obligations around immutable backups
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: the compliance vault creates an external availability dependency on the payout path without a fully specified failure contract
+:PROPERTIES:
+:ID: r12/bod-privacy-reliability-integration/the compliance vault creates an external availability dependency on the payout path without a fully specified failure contract
+:ROUND: r12
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: the compliance vault creates an external availability dependency on the payout path without a fully specified failure contract
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: the producer required by the architecture does not yet exist in the specified form
+:PROPERTIES:
+:ID: r12/bod-privacy-reliability-integration/the producer required by the architecture does not yet exist in the specified form
+:ROUND: r12
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: the producer required by the architecture does not yet exist in the specified form
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: the production recovery guarantees are stronger than the demonstrated recovery evidence
+:PROPERTIES:
+:ID: r12/bod-privacy-reliability-integration/the production recovery guarantees are stronger than the demonstrated recovery evidence
+:ROUND: r12
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: the production recovery guarantees are stronger than the demonstrated recovery evidence
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: the staff search projection is a concentrated plaintext exposure point
+:PROPERTIES:
+:ID: r12/bod-privacy-reliability-integration/the staff search projection is a concentrated plaintext exposure point
+:ROUND: r12
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: the staff search projection is a concentrated plaintext exposure point
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* bod-privacy-reliability-integration: there is no service availability objective or complete operational ownership model
+:PROPERTIES:
+:ID: r12/bod-privacy-reliability-integration/there is no service availability objective or complete operational ownership model
+:ROUND: r12
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: there is no service availability objective or complete operational ownership model
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: 2 1 bootstrap handshake 3 10 r5
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s2/2 1 bootstrap handshake 3 10 r5
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: 2 1 bootstrap handshake 3 10 r5
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: 3 13 p3 p5 p9 li0 8d implementation status
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s2/3 13 p3 p5 p9 li0 8d implementation status
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: 3 13 p3 p5 p9 li0 8d implementation status
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: 3 14 pm 1 pm 12 3 11 fallback policy
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s2/3 14 pm 1 pm 12 3 11 fallback policy
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: 3 14 pm 1 pm 12 3 11 fallback policy
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: 3 16 compiler ticks tick source compiler
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s2/3 16 compiler ticks tick source compiler
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: 3 16 compiler ticks tick source compiler
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: 3 4 e4 e4a instruction boundary assumptions
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s2/3 4 e4 e4a instruction boundary assumptions
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: 3 4 e4 e4a instruction boundary assumptions
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: 3 4 e9a trampoline placement near the main stack
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s2/3 4 e9a trampoline placement near the main stack
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: 3 4 e9a trampoline placement near the main stack
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: 3 6 1 and plain atomic accesses no family ties to an update yh 3f yf 1 yf 9
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s2/3 6 1 and plain atomic accesses no family ties to an update yh 3f yf 1 yf 9
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: 3 6 1 and plain atomic accesses no family ties to an update yh 3f yf 1 yf 9
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: 3 7 wx 6b and j8 the emulator s missed capture diagnosis
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s2/3 7 wx 6b and j8 the emulator s missed capture diagnosis
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: 3 7 wx 6b and j8 the emulator s missed capture diagnosis
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: 3 7 x object capture at protocol hand overs xo 1 xo 4 xo 5
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s2/3 7 x object capture at protocol hand overs xo 1 xo 4 xo 5
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: 3 7 x object capture at protocol hand overs xo 1 xo 4 xo 5
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: 3 7 xw 1 xw 5 vulkan boundary and gpu device memory
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s2/3 7 xw 1 xw 5 vulkan boundary and gpu device memory
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: 3 7 xw 1 xw 5 vulkan boundary and gpu device memory
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: 3 8 a file mapping is named at the mapping filemap bin provenance
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s2/3 8 a file mapping is named at the mapping filemap bin provenance
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: 3 8 a file mapping is named at the mapping filemap bin provenance
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: 3 8 file provenance and finalize time hashing
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s2/3 8 file provenance and finalize time hashing
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: 3 8 file provenance and finalize time hashing
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: e4a
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s2/e4a
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: e4a
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: mcr linux instruction0 md 3 7 memory another process writes is an input xo 1 xo 10 3 8 file backed mappings
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s2/mcr linux instruction0 md 3 7 memory another process writes is an input xo 1 xo 10 3 8 file backed mappings
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: mcr linux instruction0 md 3 7 memory another process writes is an input xo 1 xo 10 3 8 file backed mappings
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: p9 process genealogy and replay selection
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s2/p9 process genealogy and replay selection
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: p9 process genealogy and replay selection
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: a fixed guest va is reserved without a complete ownership and lifetime contract
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s3/a fixed guest va is reserved without a complete ownership and lifetime contract
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: a fixed guest va is reserved without a complete ownership and lifetime contract
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: bootstrap event v2 is not a complete defensive wire format contract
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s3/bootstrap event v2 is not a complete defensive wire format contract
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: bootstrap event v2 is not a complete defensive wire format contract
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: documented default replay behavior and actual platform dispatch disagree
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s3/documented default replay behavior and actual platform dispatch disagree
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: documented default replay behavior and actual platform dispatch disagree
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: mode 3 ring lifecycle and failure recovery are not specified to the same standard as producer saturation
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s3/mode 3 ring lifecycle and failure recovery are not specified to the same standard as producer saturation
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: mode 3 ring lifecycle and failure recovery are not specified to the same standard as producer saturation
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: provenance event consumption lacks an explicit transactional commit point
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s3/provenance event consumption lacks an explicit transactional commit point
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: provenance event consumption lacks an explicit transactional commit point
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: recorder internal provenance is not an adequate tenant authorization boundary
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s3/recorder internal provenance is not an adequate tenant authorization boundary
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: recorder internal provenance is not an adequate tenant authorization boundary
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: recorder internal thread exclusion is not symmetric in every supported capture configuration
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s3/recorder internal thread exclusion is not symmetric in every supported capture configuration
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: recorder internal thread exclusion is not symmetric in every supported capture configuration
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: recreation operations can partially mutate guest state before returning an error
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s3/recreation operations can partially mutate guest state before returning an error
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: recreation operations can partially mutate guest state before returning an error
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: resolved design decisions contradict the proposed api and migration gates
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s3/resolved design decisions contradict the proposed api and migration gates
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: resolved design decisions contradict the proposed api and migration gates
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: strong replay portability is stated more broadly than its verified compatibility contract
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s3/strong replay portability is stated more broadly than its verified compatibility contract
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: strong replay portability is stated more broadly than its verified compatibility contract
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: the proposed global snapshot barrier has no guaranteed path to quiescence
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s3/the proposed global snapshot barrier has no guaranteed path to quiescence
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: the proposed global snapshot barrier has no guaranteed path to quiescence
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: the windows stage0 acceptance matrix remains incomplete
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s3/the windows stage0 acceptance matrix remains incomplete
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: the windows stage0 acceptance matrix remains incomplete
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: the zero allocation and zero overhead claims are stronger than the specified evidence
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s3/the zero allocation and zero overhead claims are stronger than the specified evidence
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: the zero allocation and zero overhead claims are stronger than the specified evidence
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: v2 bootstrap va catalog silently truncates data and tolerates incomplete reconstruction
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s3/v2 bootstrap va catalog silently truncates data and tolerates incomplete reconstruction
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: v2 bootstrap va catalog silently truncates data and tolerates incomplete reconstruction
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: windows stage0 still has a reproducible event order failure
+:PROPERTIES:
+:ID: r12/cov-codetracer-specs-spec-recording-backends-s3/windows stage0 still has a reproducible event order failure
+:ROUND: r12
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: windows stage0 still has a reproducible event order failure
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: a blob missing now does not prove the user s file was never checked out the detector treats an absent working tree file unchanged index entry and absent blob as evidence of an interrupted checkout that inference fails in the very failure mode this design addresses borrowed objects can disappear after a successful checkout trigger a user intentionally deletes an unstaged file its borrowed blob subsequently disappears with the pool repair fetches the blob and writes the file back reversing the user s edit while reporting that it was not a user deletion fix record failed materialization when the checkout actually fails bound to worktree index generation path and blob without that provenance report ambiguity and do not restore automatically add this deletion before pool loss case beside the genuine interrupted checkout case
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/a blob missing now does not prove the user s file was never checked out the detector treats an absent working tree file unchanged index entry and absent blob as evidence of an interrupted checkout that inference fails in the very failure mode this design addresses borrowed objects can disappear after a successful checkout trigger a user intentionally deletes an unstaged file its borrowed blob subsequently disappears with the pool repair fetches the blob and writes the file back reversing the user s edit while reporting that it was not a user deletion fix record failed materialization when the checkout actually fails bound to worktree index generation path and blob without that provenance report ambiguity and do not restore automatically add this deletion before pool loss case beside the genuine interrupted checkout case
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: a blob missing now does not prove the user s file was never checked out the detector treats an absent working tree file unchanged index entry and absent blob as evidence of an interrupted checkout that inference fails in the very failure mode this design addresses borrowed objects can disappear after a successful checkout trigger a user intentionally deletes an unstaged file its borrowed blob subsequently disappears with the pool repair fetches the blob and writes the file back reversing the user s edit while reporting that it was not a user deletion fix record failed materialization when the checkout actually fails bound to worktree index generation path and blob without that provenance report ambiguity and do not restore automatically add this deletion before pool loss case beside the genuine interrupted checkout case
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: a busy macos host daemon can be replaced while it is still granting leases the host endpoint has a start lock not the lifetime lock used for the shared per user daemon the spec acknowledges that a full macos backlog can produce five econnrefused responses and that the retry rule does not close the race trigger a second host daemon starts while the first has a full backlog it unlinks and rebinds the path existing connections continue to use the old ledger new ones use the new ledger both can grant against the same host fix retain exclusive ownership for the listener s lifetime or let the service manager own a single listener across restarts never infer death solely from refused connects on a platform where overload gives the same result test with an old client holding a live lease throughout replacement
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/a busy macos host daemon can be replaced while it is still granting leases the host endpoint has a start lock not the lifetime lock used for the shared per user daemon the spec acknowledges that a full macos backlog can produce five econnrefused responses and that the retry rule does not close the race trigger a second host daemon starts while the first has a full backlog it unlinks and rebinds the path existing connections continue to use the old ledger new ones use the new ledger both can grant against the same host fix retain exclusive ownership for the listener s lifetime or let the service manager own a single listener across restarts never infer death solely from refused connects on a platform where overload gives the same result test with an old client holding a live lease throughout replacement
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: a busy macos host daemon can be replaced while it is still granting leases the host endpoint has a start lock not the lifetime lock used for the shared per user daemon the spec acknowledges that a full macos backlog can produce five econnrefused responses and that the retry rule does not close the race trigger a second host daemon starts while the first has a full backlog it unlinks and rebinds the path existing connections continue to use the old ledger new ones use the new ledger both can grant against the same host fix retain exclusive ownership for the listener s lifetime or let the service manager own a single listener across restarts never infer death solely from refused connects on a platform where overload gives the same result test with an old client holding a live lease throughout replacement
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: a data only receiver can still arrange execution by another process the sync client must not compile or execute arrivals but the user can adopt a populated directory the destination rules do not exclude paths automatically consumed by a shell editor plugin loader or git hook trigger a user adopts their home directory a compromised enrolled device synchronizes a changed shell startup file the receiver executes nothing and passes the proposed compiler sentinel test the next login executes the change without local evaluation approval fix distinguish inert sync storage from active configuration destinations refuse overlaps with executable autoload and credential roots by default require a separate reviewed installation step for those files enforce containment during writes including symlink changes test the next login or application startup not only the sync process
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/a data only receiver can still arrange execution by another process the sync client must not compile or execute arrivals but the user can adopt a populated directory the destination rules do not exclude paths automatically consumed by a shell editor plugin loader or git hook trigger a user adopts their home directory a compromised enrolled device synchronizes a changed shell startup file the receiver executes nothing and passes the proposed compiler sentinel test the next login executes the change without local evaluation approval fix distinguish inert sync storage from active configuration destinations refuse overlaps with executable autoload and credential roots by default require a separate reviewed installation step for those files enforce containment during writes including symlink changes test the next login or application startup not only the sync process
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: a data only receiver can still arrange execution by another process the sync client must not compile or execute arrivals but the user can adopt a populated directory the destination rules do not exclude paths automatically consumed by a shell editor plugin loader or git hook trigger a user adopts their home directory a compromised enrolled device synchronizes a changed shell startup file the receiver executes nothing and passes the proposed compiler sentinel test the next login executes the change without local evaluation approval fix distinguish inert sync storage from active configuration destinations refuse overlaps with executable autoload and credential roots by default require a separate reviewed installation step for those files enforce containment during writes including symlink changes test the next login or application startup not only the sync process
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: a job level choice can bypass a safety condition whose blast radius is the enclosing user manager an unsafe enclosing oompolicy can stop more than the offending task the check narrows only default kill mode explicit modes are not narrowed and a safe verdict can remain cached for 600 seconds after a policy change trigger the enclosing unit changes to oompolicy stop or a launcher explicitly requests kill under an already unsafe unit a cap event can stop sibling work in the same user manager fix make verified enclosing unit safety mandatory for hard enforcement on managed hosts regardless of an untrusted job s environment invalidate on policy change or isolate the work beneath a host controlled safe unit test policy reload and explicit kill while an unrelated sibling remains active
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/a job level choice can bypass a safety condition whose blast radius is the enclosing user manager an unsafe enclosing oompolicy can stop more than the offending task the check narrows only default kill mode explicit modes are not narrowed and a safe verdict can remain cached for 600 seconds after a policy change trigger the enclosing unit changes to oompolicy stop or a launcher explicitly requests kill under an already unsafe unit a cap event can stop sibling work in the same user manager fix make verified enclosing unit safety mandatory for hard enforcement on managed hosts regardless of an untrusted job s environment invalidate on policy change or isolate the work beneath a host controlled safe unit test policy reload and explicit kill while an unrelated sibling remains active
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: a job level choice can bypass a safety condition whose blast radius is the enclosing user manager an unsafe enclosing oompolicy can stop more than the offending task the check narrows only default kill mode explicit modes are not narrowed and a safe verdict can remain cached for 600 seconds after a policy change trigger the enclosing unit changes to oompolicy stop or a launcher explicitly requests kill under an already unsafe unit a cap event can stop sibling work in the same user manager fix make verified enclosing unit safety mandatory for hard enforcement on managed hosts regardless of an untrusted job s environment invalidate on policy change or isolate the work beneath a host controlled safe unit test policy reload and explicit kill while an unrelated sibling remains active
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: a malformed edit can leave the daemon and launcher enforcing different policy revisions on invalid reload the daemon keeps its last valid configuration a launcher reading the same invalid file treats it as absent and selects platform defaults trigger a managed macos host was explicitly advisory an unrelated syntax error is introduced the daemon rejects the edit while a newly launched eligible command can select default kill mode the operator reasonably believes the rejected edit changed nothing fix return the effective managed enforcement mode and policy generation with the grant or have both parties consume the same last known good version a parse failure must not silently select a different mode test new and existing launchers across an invalid reload
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/a malformed edit can leave the daemon and launcher enforcing different policy revisions on invalid reload the daemon keeps its last valid configuration a launcher reading the same invalid file treats it as absent and selects platform defaults trigger a managed macos host was explicitly advisory an unrelated syntax error is introduced the daemon rejects the edit while a newly launched eligible command can select default kill mode the operator reasonably believes the rejected edit changed nothing fix return the effective managed enforcement mode and policy generation with the grant or have both parties consume the same last known good version a parse failure must not silently select a different mode test new and existing launchers across an invalid reload
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: a malformed edit can leave the daemon and launcher enforcing different policy revisions on invalid reload the daemon keeps its last valid configuration a launcher reading the same invalid file treats it as absent and selects platform defaults trigger a managed macos host was explicitly advisory an unrelated syntax error is introduced the daemon rejects the edit while a newly launched eligible command can select default kill mode the operator reasonably believes the rejected edit changed nothing fix return the effective managed enforcement mode and policy generation with the grant or have both parties consume the same last known good version a parse failure must not silently select a different mode test new and existing launchers across an invalid reload
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: Q2
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* cov-reprobuild-specs-spec-s1: dissociation or disable expiry while the borrower s fate is unknown test unmount gc past expiry remount with upstream recovery unavailable
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/dissociation or disable expiry while the borrower s fate is unknown test unmount gc past expiry remount with upstream recovery unavailable
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: dissociation or disable expiry while the borrower s fate is unknown test unmount gc past expiry remount with upstream recovery unavailable
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: first enrollment assumes something that only exists after first enrollment the described unlock requires another authorized device or user held recovery material it does not distinguish an empty new account from an existing collection whose owner has lost every key trigger a brand new subscriber starts on their first installed client a literal implementation dead ends a permissive no device create a root fallback would also be reachable after catastrophic key loss fix define distinct never initialized initialized but locked and no surviving authority states for a new account create keys locally establish recovery and atomically initialize the collection once never apply that path to an existing locked collection test two concurrent first devices and account only login after the last key is lost
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/first enrollment assumes something that only exists after first enrollment the described unlock requires another authorized device or user held recovery material it does not distinguish an empty new account from an existing collection whose owner has lost every key trigger a brand new subscriber starts on their first installed client a literal implementation dead ends a permissive no device create a root fallback would also be reachable after catastrophic key loss fix define distinct never initialized initialized but locked and no surviving authority states for a new account create keys locally establish recovery and atomically initialize the collection once never apply that path to an existing locked collection test two concurrent first devices and account only login after the last key is lost
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: first enrollment assumes something that only exists after first enrollment the described unlock requires another authorized device or user held recovery material it does not distinguish an empty new account from an existing collection whose owner has lost every key trigger a brand new subscriber starts on their first installed client a literal implementation dead ends a permissive no device create a root fallback would also be reachable after catastrophic key loss fix define distinct never initialized initialized but locked and no surviving authority states for a new account create keys locally establish recovery and atomically initialize the collection once never apply that path to an existing locked collection test two concurrent first devices and account only login after the last key is lost
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: 3d54ea9d; gap ReproOS-Roaming-Profiles RR1 (7718feec)
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* cov-reprobuild-specs-spec-s1: metadata rather than choosing the first or highest priority one keep ssh and provider readiness closed until verification succeeds test substitution of just the keyset while preserving valid identity evidence
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/metadata rather than choosing the first or highest priority one keep ssh and provider readiness closed until verification succeeds test substitution of just the keyset while preserving valid identity evidence
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: metadata rather than choosing the first or highest priority one keep ssh and provider readiness closed until verification succeeds test substitution of just the keyset while preserving valid identity evidence
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: network schemas before any anywhere codec it is clear that m1 remains open it is not clear which accepted decisions are prototype only and which change the eventual target trigger a second controller implements the body while the first signs prototype json both call their output a preflight plan but they do not verify the same bytes or necessarily acknowledge the same identity fix publish a versioned conformance table covering serialization accepted input signing domain content id acknowledgment id and allowed use give prototype evidence a distinct domain test that neither profile accepts the other s signatures or promotes fixture evidence to destructive authority
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/network schemas before any anywhere codec it is clear that m1 remains open it is not clear which accepted decisions are prototype only and which change the eventual target trigger a second controller implements the body while the first signs prototype json both call their output a preflight plan but they do not verify the same bytes or necessarily acknowledge the same identity fix publish a versioned conformance table covering serialization accepted input signing domain content id acknowledgment id and allowed use give prototype evidence a distinct domain test that neither profile accepts the other s signatures or promotes fixture evidence to destructive authority
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: network schemas before any anywhere codec it is clear that m1 remains open it is not clear which accepted decisions are prototype only and which change the eventual target trigger a second controller implements the body while the first signs prototype json both call their output a preflight plan but they do not verify the same bytes or necessarily acknowledge the same identity fix publish a versioned conformance table covering serialization accepted input signing domain content id acknowledgment id and allowed use give prototype evidence a distinct domain test that neither profile accepts the other s signatures or promotes fixture evidence to destructive authority
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: Q1
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* cov-reprobuild-specs-spec-s1: project policy precedence and read it before collecting keys until an os login integration is qualified explicitly refuse that launch profile rather than substituting metadata key login gate it with a valid old key that must not authenticate
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/project policy precedence and read it before collecting keys until an os login integration is qualified explicitly refuse that launch profile rather than substituting metadata key login gate it with a valid old key that must not authenticate
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: project policy precedence and read it before collecting keys until an os login integration is qualified explicitly refuse that launch profile rather than substituting metadata key login gate it with a valid old key that must not authenticate
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: rate and idempotent ledger posting keyed to the award not the submission specify rejection and reversal test duplicate delivery cross account replay an attested but rejected result and accepted work posted exactly once
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/rate and idempotent ledger posting keyed to the award not the submission specify rejection and reversal test duplicate delivery cross account replay an attested but rejected result and accepted work posted exactly once
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: rate and idempotent ledger posting keyed to the award not the submission specify rejection and reversal test duplicate delivery cross account replay an attested but rejected result and accepted work posted exactly once
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: ready require deliberate reprovisioning test both the old owner s failed login and the new owner s authorized login including delayed metadata
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/ready require deliberate reprovisioning test both the old owner s failed login and the new owner s authorized login including delayed metadata
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: ready require deliberate reprovisioning test both the old owner s failed login and the new owner s authorized login including delayed metadata
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: recreation of the same class name
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/recreation of the same class name
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: recreation of the same class name
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: reset queries aggregate learned values and last breach across scopes the 4 096 entry limit is global trigger tenant a declares a host sized cap for a known command id used by tenant b b s regression guard is weakened b cannot reset the declaration and a can query the command s prior breach a can also consume all declaration slots with unrelated ids fix key declarations learning and reads by authenticated resource owner plus stable command identity apply per owner quotas make genuinely shared training or declarations an explicit administrative policy do not silently import old unscoped rows into tenant private histories
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/reset queries aggregate learned values and last breach across scopes the 4 096 entry limit is global trigger tenant a declares a host sized cap for a known command id used by tenant b b s regression guard is weakened b cannot reset the declaration and a can query the command s prior breach a can also consume all declaration slots with unrelated ids fix key declarations learning and reads by authenticated resource owner plus stable command identity apply per owner quotas make genuinely shared training or declarations an explicit administrative policy do not silently import old unscoped rows into tenant private histories
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: reset queries aggregate learned values and last breach across scopes the 4 096 entry limit is global trigger tenant a declares a host sized cap for a known command id used by tenant b b s regression guard is weakened b cannot reset the declaration and a can query the command s prior breach a can also consume all declaration slots with unrelated ids fix key declarations learning and reads by authenticated resource owner plus stable command identity apply per owner quotas make genuinely shared training or declarations an explicit administrative policy do not silently import old unscoped rows into tenant private histories
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: revocation and how all issuing roles check it a restored or partitioned controller unable to establish the active epoch must not authorize acquisition an archived epoch should remain verifiable as history not usable as authority
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/revocation and how all issuing roles check it a restored or partitioned controller unable to establish the active epoch must not authorize acquisition an archived epoch should remain verifiable as history not usable as authority
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: revocation and how all issuing roles check it a restored or partitioned controller unable to establish the active epoch must not authorize acquisition an archived epoch should remain verifiable as history not usable as authority
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: signer separation release authorization evidence ingestion retention and incident response owned prerequisites block first publication on two observed negatives a compromised builder cannot promote its artifact and a compromised guest cannot read alter or delete evidence already accepted off host
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/signer separation release authorization evidence ingestion retention and incident response owned prerequisites block first publication on two observed negatives a compromised builder cannot promote its artifact and a compromised guest cannot read alter or delete evidence already accepted off host
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: signer separation release authorization evidence ingestion retention and incident response owned prerequisites block first publication on two observed negatives a compromised builder cannot promote its artifact and a compromised guest cannot read alter or delete evidence already accepted off host
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: tenant ceilings in a trusted host owned parent exclude unavailable reservations from other classes headroom and keep per run overrides below that ceiling test actual simultaneous consumption not just grant arithmetic
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/tenant ceilings in a trusted host owned parent exclude unavailable reservations from other classes headroom and keep per run overrides below that ceiling test actual simultaneous consumption not just grant arithmetic
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: tenant ceilings in a trusted host owned parent exclude unavailable reservations from other classes headroom and keep per run overrides below that ceiling test actual simultaneous consumption not just grant arithmetic
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: the disk that passes the check need not be the disk that receives the write the contract requires fresh resolution before each operation and a held session lock it does not specify what prevents the backing attachment from changing between validation and the destructive helper s open or require the helper to use the already validated device handle the matrix explicitly accepts that a same slot virtio blk replacement can be indistinguishable trigger preflight validates volume a a management plane operation rebinds the slot before mkfs opens it the broker formats volume b repeating the same lookup does not establish continuity fix require an externally enforced exclusive attachment lease spanning the identity check through completion of the write bind the grant to the attachment generation and make the broker operate on the validated handle not a reopened pathname refuse destructive support on profiles that cannot fence remapping test a remap after validation and assert that neither replacement nor non target disk changed
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/the disk that passes the check need not be the disk that receives the write the contract requires fresh resolution before each operation and a held session lock it does not specify what prevents the backing attachment from changing between validation and the destructive helper s open or require the helper to use the already validated device handle the matrix explicitly accepts that a same slot virtio blk replacement can be indistinguishable trigger preflight validates volume a a management plane operation rebinds the slot before mkfs opens it the broker formats volume b repeating the same lookup does not establish continuity fix require an externally enforced exclusive attachment lease spanning the identity check through completion of the write bind the grant to the attachment generation and make the broker operate on the validated handle not a reopened pathname refuse destructive support on profiles that cannot fence remapping test a remap after validation and assert that neither replacement nor non target disk changed
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: the disk that passes the check need not be the disk that receives the write the contract requires fresh resolution before each operation and a held session lock it does not specify what prevents the backing attachment from changing between validation and the destructive helper s open or require the helper to use the already validated device handle the matrix explicitly accepts that a same slot virtio blk replacement can be indistinguishable trigger preflight validates volume a a management plane operation rebinds the slot before mkfs opens it the broker formats volume b repeating the same lookup does not establish continuity fix require an externally enforced exclusive attachment lease spanning the identity check through completion of the write bind the grant to the attachment generation and make the broker operate on the validated handle not a reopened pathname refuse destructive support on profiles that cannot fence remapping test a remap after validation and assert that neither replacement nor non target disk changed
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: the hetzner snapshot can publish bytes outside the canonical image the lane writes a raw image to a server disk and snapshots the server the canonical digest covers the raw image not any remaining sectors on a larger staging disk trigger a 4 gib image is written to a previously initialized 20 gib disk the guest boots and the ssh gate passes the snapshot can still include recoverable staging data beyond 4 gib fix bind the staging server and disk to the publish operation enforce an exact decompressed length and digest and verify the entire snapshot input canonical image prefix plus a specified verified empty tail or a disk of exactly the intended size make an injected tail canary fail publication even when boot succeeds
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/the hetzner snapshot can publish bytes outside the canonical image the lane writes a raw image to a server disk and snapshots the server the canonical digest covers the raw image not any remaining sectors on a larger staging disk trigger a 4 gib image is written to a previously initialized 20 gib disk the guest boots and the ssh gate passes the snapshot can still include recoverable staging data beyond 4 gib fix bind the staging server and disk to the publish operation enforce an exact decompressed length and digest and verify the entire snapshot input canonical image prefix plus a specified verified empty tail or a disk of exactly the intended size make an injected tail canary fail publication even when boot succeeds
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: the hetzner snapshot can publish bytes outside the canonical image the lane writes a raw image to a server disk and snapshots the server the canonical digest covers the raw image not any remaining sectors on a larger staging disk trigger a 4 gib image is written to a previously initialized 20 gib disk the guest boots and the ssh gate passes the snapshot can still include recoverable staging data beyond 4 gib fix bind the staging server and disk to the publish operation enforce an exact decompressed length and digest and verify the entire snapshot input canonical image prefix plus a specified verified empty tail or a disk of exactly the intended size make an injected tail canary fail publication even when boot succeeds
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: the openstack tier 1 launch recipe does not guarantee a metadata source the adapter implements the matrix describes native network metadata or config 2 its launch row does not force a config drive the adapter inventory lists the drive reader not a native openstack network collector trigger a nova deployment provides native network metadata but does not attach a config drive the offline fixture passes the launched vm cannot obtain its key fix either force and verify img config drive for the qualified lane or implement and qualify the native network collector record the chosen profile in the gate and test both missing media refusal and successful authenticated enrollment
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/the openstack tier 1 launch recipe does not guarantee a metadata source the adapter implements the matrix describes native network metadata or config 2 its launch row does not force a config drive the adapter inventory lists the drive reader not a native openstack network collector trigger a nova deployment provides native network metadata but does not attach a config drive the offline fixture passes the launched vm cannot obtain its key fix either force and verify img config drive for the qualified lane or implement and qualify the native network collector record the chosen profile in the gate and test both missing media refusal and successful authenticated enrollment
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: the openstack tier 1 launch recipe does not guarantee a metadata source the adapter implements the matrix describes native network metadata or config 2 its launch row does not force a config drive the adapter inventory lists the drive reader not a native openstack network collector trigger a nova deployment provides native network metadata but does not attach a config drive the offline fixture passes the launched vm cannot obtain its key fix either force and verify img config drive for the qualified lane or implement and qualify the native network collector record the chosen profile in the gate and test both missing media refusal and successful authenticated enrollment
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: 04fcdd2f; gap ReproOS-Cloud-Images M6 (3ce731da)
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* cov-reprobuild-specs-spec-s1: the prescribed recovery can discard staged only work or overwrite a subsequently repaired branch b1 first recommends update ref without an expected old value then a mixed reset leaving working tree files untouched does not preserve an index version that differs from both the working tree and the replacement commit trigger the index holds version b of a file and the working tree holds version c the user follows b1 c survives but b is no longer staged or named a branch repaired since the diagnostic was printed can also be overwritten fix require the expected old oid and checked out branch to match preserve the index and its staged objects under a recovery reference before offering a reset show precisely which staged changes it would remove test with three different versions of one file
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/the prescribed recovery can discard staged only work or overwrite a subsequently repaired branch b1 first recommends update ref without an expected old value then a mixed reset leaving working tree files untouched does not preserve an index version that differs from both the working tree and the replacement commit trigger the index holds version b of a file and the working tree holds version c the user follows b1 c survives but b is no longer staged or named a branch repaired since the diagnostic was printed can also be overwritten fix require the expected old oid and checked out branch to match preserve the index and its staged objects under a recovery reference before offering a reset show precisely which staged changes it would remove test with three different versions of one file
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: the prescribed recovery can discard staged only work or overwrite a subsequently repaired branch b1 first recommends update ref without an expected old value then a mixed reset leaving working tree files untouched does not preserve an index version that differs from both the working tree and the replacement commit trigger the index holds version b of a file and the working tree holds version c the user follows b1 c survives but b is no longer staged or named a branch repaired since the diagnostic was printed can also be overwritten fix require the expected old oid and checked out branch to match preserve the index and its staged objects under a recovery reference before offering a reset show precisely which staged changes it would remove test with three different versions of one file
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: 68f09d2a; gap SPI-5 (d1cf1a4b)
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* cov-reprobuild-specs-spec-s1: the sampled sum can kill a process tree that never exceeded its cap the text correctly avoids summing lifetime maxima taken at different times but treats sequential current readings from different processes as simultaneous it freezes the tree after deciding to kill not to confirm the measurement trigger with a 1 gib cap a holds 600 mib when sampled then frees it b allocates 600 mib and is sampled next the computed 1 2 gib need never have existed fix distinguish an estimated crossing from a confirmed breach before irreversible action obtain a coherent measurement or freeze and remeasure the same members resume them if not confirmed where confirmation is unavailable report sampled pressure rather than lfcapexceeded test a synchronized allocation handoff between two children
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/the sampled sum can kill a process tree that never exceeded its cap the text correctly avoids summing lifetime maxima taken at different times but treats sequential current readings from different processes as simultaneous it freezes the tree after deciding to kill not to confirm the measurement trigger with a 1 gib cap a holds 600 mib when sampled then frees it b allocates 600 mib and is sampled next the computed 1 2 gib need never have existed fix distinguish an estimated crossing from a confirmed breach before irreversible action obtain a coherent measurement or freeze and remeasure the same members resume them if not confirmed where confirmation is unavailable report sampled pressure rather than lfcapexceeded test a synchronized allocation handoff between two children
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: the sampled sum can kill a process tree that never exceeded its cap the text correctly avoids summing lifetime maxima taken at different times but treats sequential current readings from different processes as simultaneous it freezes the tree after deciding to kill not to confirm the measurement trigger with a 1 gib cap a holds 600 mib when sampled then frees it b allocates 600 mib and is sampled next the computed 1 2 gib need never have existed fix distinguish an estimated crossing from a confirmed breach before irreversible action obtain a coherent measurement or freeze and remeasure the same members resume them if not confirmed where confirmation is unavailable report sampled pressure rather than lfcapexceeded test a synchronized allocation handoff between two children
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: time for the server figures reserve atomically on reconnect specify expiration and retry reconciliation and keep an unaccepted upload visibly pending test concurrent reconnects and a lost acknowledgment after commit
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/time for the server figures reserve atomically on reconnect specify expiration and retry reconciliation and keep an unaccepted upload visibly pending test concurrent reconnects and a lost acknowledgment after commit
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: time for the server figures reserve atomically on reconnect specify expiration and retry reconciliation and keep an unaccepted upload visibly pending test concurrent reconnects and a lost acknowledgment after commit
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: db9eaa92; gap ReproOS-Roaming-Profiles RR3 (7718feec)
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* cov-reprobuild-specs-spec-s1: unavailable on the last outcome preserve the ref and report the transport error for deletion verify the current upstream ref state protect user dependent history and compare and delete the exact old oid do not claim that an object exists nowhere merely because a server declined to serve it
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/unavailable on the last outcome preserve the ref and report the transport error for deletion verify the current upstream ref state protect user dependent history and compare and delete the exact old oid do not claim that an object exists nowhere merely because a server declined to serve it
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: unavailable on the last outcome preserve the ref and report the transport error for deletion verify the current upstream ref state protect user dependent history and compare and delete the exact old oid do not claim that an object exists nowhere merely because a server declined to serve it
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: 4847c802; gap SPI-5 (d1cf1a4b)
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* cov-reprobuild-specs-spec-s1: var becomes writable an accounting write already violates the promise fix make read only protection fail closed independently of the monitor release it only after the session and descendants are dead devices are fenced and observation has a terminal record test supervisor death and lease expiry during authentication a running probe and disconnect not just between reads
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/var becomes writable an accounting write already violates the promise fix make read only protection fail closed independently of the monitor release it only after the session and descendants are dead devices are fenced and observation has a terminal record test supervisor death and lease expiry during authentication a running probe and disconnect not just between reads
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: var becomes writable an accounting write already violates the promise fix make read only protection fail closed independently of the monitor release it only after the session and descendants are dead devices are fenced and observation has a terminal record test supervisor death and lease expiry during authentication a running probe and disconnect not just between reads
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s1: windows defines two incompatible meanings of the advertised cap in kill mode a notification at 95 terminates the job and is classified as lfcapexceeded separately the general size rule says to enforce the chosen size while the windows subsection groups size with off as a lifted run with no hard limit trigger a job that stabilizes at 96 of its advertised cap can be killed without requesting another byte conversely two implementers following different paragraphs can enforce or not enforce the same runquota memory cap 1g fix specify one truth table for explicit sizes and modes distinguish warning threshold hard commit ceiling refused allocation and confirmed termination reason do not report a 95 warning as exceeding 100 test a stable 96 workload and one allocation that jumps across the ceiling
+:PROPERTIES:
+:ID: r12/cov-reprobuild-specs-spec-s1/windows defines two incompatible meanings of the advertised cap in kill mode a notification at 95 terminates the job and is classified as lfcapexceeded separately the general size rule says to enforce the chosen size while the windows subsection groups size with off as a lifted run with no hard limit trigger a job that stabilizes at 96 of its advertised cap can be killed without requesting another byte conversely two implementers following different paragraphs can enforce or not enforce the same runquota memory cap 1g fix specify one truth table for explicit sizes and modes distinguish warning threshold hard commit ceiling refused allocation and confirmed termination reason do not report a 95 warning as exceeding 100 test a stable 96 workload and one allocation that jumps across the ceiling
+:ROUND: r12
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: windows defines two incompatible meanings of the advertised cap in kill mode a notification at 95 terminates the job and is classified as lfcapexceeded separately the general size rule says to enforce the chosen size while the windows subsection groups size with off as a lifted run with no hard limit trigger a job that stabilizes at 96 of its advertised cap can be killed without requesting another byte conversely two implementers following different paragraphs can enforce or not enforce the same runquota memory cap 1g fix specify one truth table for explicit sizes and modes distinguish warning threshold hard commit ceiling refused allocation and confirmed termination reason do not report a 95 warning as exceeding 100 test a stable 96 workload and one allocation that jumps across the ceiling
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: activation and intra step ordinal start with the last assignment at or before observation resolve each rhs as of immediately before its assignment keep observed value change recorded assignment and unknown origin distinct
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/activation and intra step ordinal start with the last assignment at or before observation resolve each rhs as of immediately before its assignment keep observed value change recorded assignment and unknown origin distinct
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: activation and intra step ordinal start with the last assignment at or before observation resolve each rhs as of immediately before its assignment keep observed value change recorded assignment and unknown origin distinct
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: allocation generation revalidation before an overlay s first mutation otherwise keep it read only or write to a separate derivative file test a paused writer and two overlays constructed before either persists
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/allocation generation revalidation before an overlay s first mutation otherwise keep it read only or write to a separate derivative file test a paused writer and two overlays constructed before either persists
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: allocation generation revalidation before an overlay s first mutation otherwise keep it read only or write to a separate derivative file test a paused writer and two overlays constructed before either persists
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: completion distinguish pending cancelled ambiguous and truncated use an explicit end state rather than end step 0 which also denotes a valid step zero end make the sidecar a derived view or specify its reconciliation with the authoritative stream
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/completion distinguish pending cancelled ambiguous and truncated use an explicit end state rather than end step 0 which also denotes a valid step zero end make the sidecar a derived view or specify its reconciliation with the authoritative stream
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: completion distinguish pending cancelled ambiguous and truncated use an explicit end state rather than end step 0 which also denotes a valid step zero end make the sidecar a derived view or specify its reconciliation with the authoritative stream
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: critical a published checkpoint is not necessarily a recoverable checkpoint ctfs binary format md 2 6 2 13a 2 14 problem option a says a checkpoint survives once its last member is written the reported linux runs published cppages only at finalize leaving earlier checkpoint records without their page bytes the document explicitly distinguishes closing the specification conflict from fixing every recorder path four windows kill point tests were not run for the publication change trigger kill the recorder after a periodic checkpoint becomes visible but before page store finalization a reader can find the checkpoint and still be unable to restore any of its memory fix advance the recoverable checkpoint frontier only after the page frame index lookup records and referencing snapshot are published in that order gate each recorder arm on the existing 2 14 test remove the live page reopen the file resolve every referenced page and replay to the claimed frontier report metadata visible separately from recoverable until that gate passes
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/critical a published checkpoint is not necessarily a recoverable checkpoint ctfs binary format md 2 6 2 13a 2 14 problem option a says a checkpoint survives once its last member is written the reported linux runs published cppages only at finalize leaving earlier checkpoint records without their page bytes the document explicitly distinguishes closing the specification conflict from fixing every recorder path four windows kill point tests were not run for the publication change trigger kill the recorder after a periodic checkpoint becomes visible but before page store finalization a reader can find the checkpoint and still be unable to restore any of its memory fix advance the recoverable checkpoint frontier only after the page frame index lookup records and referencing snapshot are published in that order gate each recorder arm on the existing 2 14 test remove the live page reopen the file resolve every referenced page and replay to the claimed frontier report metadata visible separately from recoverable until that gate passes
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: critical a published checkpoint is not necessarily a recoverable checkpoint ctfs binary format md 2 6 2 13a 2 14 problem option a says a checkpoint survives once its last member is written the reported linux runs published cppages only at finalize leaving earlier checkpoint records without their page bytes the document explicitly distinguishes closing the specification conflict from fixing every recorder path four windows kill point tests were not run for the publication change trigger kill the recorder after a periodic checkpoint becomes visible but before page store finalization a reader can find the checkpoint and still be unable to restore any of its memory fix advance the recoverable checkpoint frontier only after the page frame index lookup records and referencing snapshot are published in that order gate each recorder arm on the existing 2 14 test remove the live page reopen the file resolve every referenced page and replay to the claimed frontier report metadata visible separately from recoverable until that gate passes
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: error results exercise eviction with overlapping requests through dyn tracereader not just the concrete reader
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/error results exercise eviction with overlapping requests through dyn tracereader not just the concrete reader
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: error results exercise eviction with overlapping requests through dyn tracereader not just the concrete reader
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: facade refactor and production use of ctfstracereader are meaningful but narrower than completion of block on demand seekingctfstracereader the bundle distinguishes the whole file streaming and split readers and requires tests through the real product path trigger a streaming test passes against its test specific reader while the production dap entry point still performs a whole file read or never observes a newly sealed chunk fix publish a capability matrix by actual entry point and build pin drive the same trace through production local final local follow and http range entry points assert equal answers bounded bytes fetched visibility after refresh and identical corruption refusals mark the unified reader gate complete only on those results
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/facade refactor and production use of ctfstracereader are meaningful but narrower than completion of block on demand seekingctfstracereader the bundle distinguishes the whole file streaming and split readers and requires tests through the real product path trigger a streaming test passes against its test specific reader while the production dap entry point still performs a whole file read or never observes a newly sealed chunk fix publish a capability matrix by actual entry point and build pin drive the same trace through production local final local follow and http range entry points assert equal answers bounded bytes fetched visibility after refresh and identical corruption refusals mark the unified reader gate complete only on those results
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: facade refactor and production use of ctfstracereader are meaningful but narrower than completion of block on demand seekingctfstracereader the bundle distinguishes the whole file streaming and split readers and requires tests through the real product path trigger a streaming test passes against its test specific reader while the production dap entry point still performs a whole file read or never observes a newly sealed chunk fix publish a capability matrix by actual entry point and build pin drive the same trace through production local final local follow and http range entry points assert equal answers bounded bytes fetched visibility after refresh and identical corruption refusals mark the unified reader gate complete only on those results
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: fallback result do not expose the shared memory handle as authority to inspect arbitrary hosted sessions
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/fallback result do not expose the shared memory handle as authority to inspect arbitrary hosted sessions
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: fallback result do not expose the shared memory handle as authority to inspect arbitrary hosted sessions
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: filter settings the cited multi replay migration also distinguishes having a replaysession object from completing session scoped ipc trigger a request for more locals joins an older truncated request at the same tick or a response arrives after the user switches replay sessions fix enforce the document s canonical argument rule and include replay session artifact generation and view generation where they affect the answer discard late responses that no longer match the active generation test overlapping requests and session switches not just sequential cache hits
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/filter settings the cited multi replay migration also distinguishes having a replaysession object from completing session scoped ipc trigger a request for more locals joins an older truncated request at the same tick or a response arrives after the user switches replay sessions fix enforce the document s canonical argument rule and include replay session artifact generation and view generation where they affect the answer discard late responses that no longer match the active generation test overlapping requests and session switches not just sequential cache hits
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: filter settings the cited multi replay migration also distinguishes having a replaysession object from completing session scoped ipc trigger a request for more locals joins an older truncated request at the same tick or a response arrives after the user switches replay sessions fix enforce the document s canonical argument rule and include replay session artifact generation and view generation where they affect the answer discard late responses that no longer match the active generation test overlapping requests and session switches not just sequential cache hits
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: format cleanup can silently turn a nonempty recording into an empty one legacy ctfs format cleanup md is new format flips funcs dat
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/format cleanup can silently turn a nonempty recording into an empty one legacy ctfs format cleanup md is new format flips funcs dat
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: format cleanup can silently turn a nonempty recording into an empty one legacy ctfs format cleanup md is new format flips funcs dat
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: high a remote cache hit lacks a specified object version and authorization check ctfs binary format md 4 4 seek based ctfs reader md 5 6 3 problem the described ctp records source url and block presence a hit is served locally metadata indexes binaries and symbols can be retained permanently the supplied contract does not bind those bytes to an immutable remote version or define the access check for a shared hosted cache trigger a url is repointed from recording a to b between two range reads the result can combine a s cached directory with b s data separately a hosted cache that authorizes only misses can return an already cached block after a grant is revoked the bundle does not establish that such a cache is deployed fix bind every read to a recording artifact generation or strong content identity enforce conditional range reads and invalidate on generation mismatch for hosted reuse authorize the requesting principal before serving hits as well as misses do not persist bearer credentials in source url
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/high a remote cache hit lacks a specified object version and authorization check ctfs binary format md 4 4 seek based ctfs reader md 5 6 3 problem the described ctp records source url and block presence a hit is served locally metadata indexes binaries and symbols can be retained permanently the supplied contract does not bind those bytes to an immutable remote version or define the access check for a shared hosted cache trigger a url is repointed from recording a to b between two range reads the result can combine a s cached directory with b s data separately a hosted cache that authorizes only misses can return an already cached block after a grant is revoked the bundle does not establish that such a cache is deployed fix bind every read to a recording artifact generation or strong content identity enforce conditional range reads and invalidate on generation mismatch for hosted reuse authorize the requesting principal before serving hits as well as misses do not persist bearer credentials in source url
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: high a remote cache hit lacks a specified object version and authorization check ctfs binary format md 4 4 seek based ctfs reader md 5 6 3 problem the described ctp records source url and block presence a hit is served locally metadata indexes binaries and symbols can be retained permanently the supplied contract does not bind those bytes to an immutable remote version or define the access check for a shared hosted cache trigger a url is repointed from recording a to b between two range reads the result can combine a s cached directory with b s data separately a hosted cache that authorizes only misses can return an already cached block after a grant is revoked the bundle does not establish that such a cache is deployed fix bind every read to a recording artifact generation or strong content identity enforce conditional range reads and invalidate on generation mismatch for hosted reuse authorize the requesting principal before serving hits as well as misses do not persist bearer credentials in source url
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: high bounded lru caches do not bound startup memory decode memory or hosted worker memory seek based ctfs reader md 0 5 1 7 1 11 12 problem startup eagerly loads all four interning tables a path map every chunk offset and all spans these are outside the decoded chunk lru a variable record can also be very large before it can be admitted to or evicted from that cache the migration s o 1 startup claim does not follow trigger a valid trace has millions of distinct generated types or request spans alternatively one value chunk inflates beyond the worker budget opening several such recordings multiplies the cost before the first viewport is returned fix page interners chunk directories and spans specify maximum decoded bytes and nesting before allocation use separately pageable oversized values budget resident pinned transient and concurrent request bytes together measure cold open and peak worker memory with high cardinality and oversized record fixtures
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/high bounded lru caches do not bound startup memory decode memory or hosted worker memory seek based ctfs reader md 0 5 1 7 1 11 12 problem startup eagerly loads all four interning tables a path map every chunk offset and all spans these are outside the decoded chunk lru a variable record can also be very large before it can be admitted to or evicted from that cache the migration s o 1 startup claim does not follow trigger a valid trace has millions of distinct generated types or request spans alternatively one value chunk inflates beyond the worker budget opening several such recordings multiplies the cost before the first viewport is returned fix page interners chunk directories and spans specify maximum decoded bytes and nesting before allocation use separately pageable oversized values budget resident pinned transient and concurrent request bytes together measure cold open and peak worker memory with high cardinality and oversized record fixtures
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: high bounded lru caches do not bound startup memory decode memory or hosted worker memory seek based ctfs reader md 0 5 1 7 1 11 12 problem startup eagerly loads all four interning tables a path map every chunk offset and all spans these are outside the decoded chunk lru a variable record can also be very large before it can be admitted to or evicted from that cache the migration s o 1 startup claim does not follow trigger a valid trace has millions of distinct generated types or request spans alternatively one value chunk inflates beyond the worker budget opening several such recordings multiplies the cost before the first viewport is returned fix page interners chunk directories and spans specify maximum decoded bytes and nesting before allocation use separately pageable oversized values budget resident pinned transient and concurrent request bytes together measure cold open and peak worker memory with high cardinality and oversized record fixtures
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: high event pagination uses conflicting chunk sizes and overruns a valid short tail seek based ctfs reader md 2 1 2 4 9 8 problem the wire layout section specifies 64 events per chunk the sizing section and pager use 1 024 independently the loop indexes up to k events not the actual decoded count and never terminates at committed eof trigger write 65 events using the specified geometry and request start 64 count 50 the correct answer is one event the example selects the wrong chunk merely correcting the constant still leaves it reading past the one record final chunk fix derive and validate geometry from the selected format version intersect the request with the committed event count using checked arithmetic and each chunk s actual length test 0 63 64 and 65 events starts at and past eof and a live head that advances between requests
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/high event pagination uses conflicting chunk sizes and overruns a valid short tail seek based ctfs reader md 2 1 2 4 9 8 problem the wire layout section specifies 64 events per chunk the sizing section and pager use 1 024 independently the loop indexes up to k events not the actual decoded count and never terminates at committed eof trigger write 65 events using the specified geometry and request start 64 count 50 the correct answer is one event the example selects the wrong chunk merely correcting the constant still leaves it reading past the one record final chunk fix derive and validate geometry from the selected format version intersect the request with the committed event count using checked arithmetic and each chunk s actual length test 0 63 64 and 65 events starts at and past eof and a live head that advances between requests
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: high event pagination uses conflicting chunk sizes and overruns a valid short tail seek based ctfs reader md 2 1 2 4 9 8 problem the wire layout section specifies 64 events per chunk the sizing section and pager use 1 024 independently the loop indexes up to k events not the actual decoded count and never terminates at committed eof trigger write 65 events using the specified geometry and request start 64 count 50 the correct answer is one event the example selects the wrong chunk merely correcting the constant still leaves it reading past the one record final chunk fix derive and validate geometry from the selected format version intersect the request with the committed event count using checked arithmetic and each chunk s actual length test 0 63 64 and 65 events starts at and past eof and a live head that advances between requests
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: high filtered pages and call tree viewports still require whole recording work ui data loading guidelines md event pagination seek based ctfs reader md 3 8 9 4 9 8 problem one event algorithm pages before filtering which returns the wrong page and cannot establish recordsfiltered the other filters correctly but caches every event and creates a second collection of matches changing the active call can likewise rebuild a flattened index by iterating every call trigger only the last 50 of ten million events match the first algorithm misses them the second materializes the corpus to show one screen moving between calls repeatedly can trigger the corresponding full tree cost fix define filtering before pagination use a bounded streaming cursor or persisted match index and explicitly price or defer exact totals for call viewports use subtree counts and skip indexes to locate visible rows without flattening the tree test peak bytes and records visited not just response length
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/high filtered pages and call tree viewports still require whole recording work ui data loading guidelines md event pagination seek based ctfs reader md 3 8 9 4 9 8 problem one event algorithm pages before filtering which returns the wrong page and cannot establish recordsfiltered the other filters correctly but caches every event and creates a second collection of matches changing the active call can likewise rebuild a flattened index by iterating every call trigger only the last 50 of ten million events match the first algorithm misses them the second materializes the corpus to show one screen moving between calls repeatedly can trigger the corresponding full tree cost fix define filtering before pagination use a bounded streaming cursor or persisted match index and explicitly price or defer exact totals for call viewports use subtree counts and skip indexes to locate visible rows without flattening the tree test peak bytes and records visited not just response length
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: high filtered pages and call tree viewports still require whole recording work ui data loading guidelines md event pagination seek based ctfs reader md 3 8 9 4 9 8 problem one event algorithm pages before filtering which returns the wrong page and cannot establish recordsfiltered the other filters correctly but caches every event and creates a second collection of matches changing the active call can likewise rebuild a flattened index by iterating every call trigger only the last 50 of ten million events match the first algorithm misses them the second materializes the corpus to show one screen moving between calls repeatedly can trigger the corresponding full tree cost fix define filtering before pagination use a bounded streaming cursor or persisted match index and explicitly price or defer exact totals for call viewports use subtree counts and skip indexes to locate visible rows without flattening the tree test peak bytes and records visited not just response length
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: high physical execution record ordinals are treated as navigable source steps seek based ctfs reader md 0 6 3 9 1 9 5 ctfs binary format md 4 8 problem stepid is defined as a source line execution but every raise catch and threadswitch also occupies a steps dat index even when it has no position navigation increments the index and dereferences path id its clamp to step count 1 also has no valid result for a zero step recording a supported case with explicit behavior elsewhere in the bundle trigger step forward onto a thread switch step backward over an exception or open an unmaterialized js boundary recording fix separate physical ordinal from navigable position specify directional skipping or typed positionless stops per thread restart state and nocurrentstep for empty traces test controls at chunk boundaries in both directions
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/high physical execution record ordinals are treated as navigable source steps seek based ctfs reader md 0 6 3 9 1 9 5 ctfs binary format md 4 8 problem stepid is defined as a source line execution but every raise catch and threadswitch also occupies a steps dat index even when it has no position navigation increments the index and dereferences path id its clamp to step count 1 also has no valid result for a zero step recording a supported case with explicit behavior elsewhere in the bundle trigger step forward onto a thread switch step backward over an exception or open an unmaterialized js boundary recording fix separate physical ordinal from navigable position specify directional skipping or typed positionless stops per thread restart state and nocurrentstep for empty traces test controls at chunk boundaries in both directions
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: high physical execution record ordinals are treated as navigable source steps seek based ctfs reader md 0 6 3 9 1 9 5 ctfs binary format md 4 8 problem stepid is defined as a source line execution but every raise catch and threadswitch also occupies a steps dat index even when it has no position navigation increments the index and dereferences path id its clamp to step count 1 also has no valid result for a zero step recording a supported case with explicit behavior elsewhere in the bundle trigger step forward onto a thread switch step backward over an exception or open an unmaterialized js boundary recording fix separate physical ordinal from navigable position specify directional skipping or typed positionless stops per thread restart state and nocurrentstep for empty traces test controls at chunk boundaries in both directions
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: high the call containing a step is neither uniquely identified by the proposed search nor consistently encoded seek based ctfs reader md 2 2 6 1 9 1 9 3 problem the layout omits call key and interpolates over calls sorted by entry step to find a containing interval nested intervals have multiple matches later algorithms read step call key directly uniformity of call entries would improve neither correctness nor uniqueness trigger parent p covers 0 100 child c covers 10 20 both contain step 15 at step 21 the most recent entry is still c but p owns the step the wrong answer changes the stack function name and scope for locals fix choose one wire contract encode the active call at restart points and on changes or index disjoint execution segments by stream and start step specify how returns unwinds and thread switches restore ownership test recursion a long lived parent with short children and highly skewed call density
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/high the call containing a step is neither uniquely identified by the proposed search nor consistently encoded seek based ctfs reader md 2 2 6 1 9 1 9 3 problem the layout omits call key and interpolates over calls sorted by entry step to find a containing interval nested intervals have multiple matches later algorithms read step call key directly uniformity of call entries would improve neither correctness nor uniqueness trigger parent p covers 0 100 child c covers 10 20 both contain step 15 at step 21 the most recent entry is still c but p owns the step the wrong answer changes the stack function name and scope for locals fix choose one wire contract encode the active call at restart points and on changes or index disjoint execution segments by stream and start step specify how returns unwinds and thread switches restore ownership test recursion a long lived parent with short children and highly skewed call density
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: high the call containing a step is neither uniquely identified by the proposed search nor consistently encoded seek based ctfs reader md 2 2 6 1 9 1 9 3 problem the layout omits call key and interpolates over calls sorted by entry step to find a containing interval nested intervals have multiple matches later algorithms read step call key directly uniformity of call entries would improve neither correctness nor uniqueness trigger parent p covers 0 100 child c covers 10 20 both contain step 15 at step 21 the most recent entry is still c but p owns the step the wrong answer changes the stack function name and scope for locals fix choose one wire contract encode the active call at restart points and on changes or index disjoint execution segments by stream and start step specify how returns unwinds and thread switches restore ownership test recursion a long lived parent with short children and highly skewed call density
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: high the on disk thread descriptor does not establish its claimed prefix valid write order ctfs binary format md 2 3 record and in place words and the page problem the live mirror deliberately publishes map before size the file layout puts size first and writes all four words with one 32 byte write a short write is not covered by the argument given for prefix validity trigger a stream changes map representation the write persists the first eight bytes then fails for lack of space a file only reader sees the new size with the old map this counterexample does not require assuming a power failure fix specify a recoverable descriptor update ordered writes compatible with both old and new views or alternating checked descriptors with a final generation marker inject short writes after 8 16 and 24 bytes the previous committed prefix must remain readable and the new one must never be overclaimed
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/high the on disk thread descriptor does not establish its claimed prefix valid write order ctfs binary format md 2 3 record and in place words and the page problem the live mirror deliberately publishes map before size the file layout puts size first and writes all four words with one 32 byte write a short write is not covered by the argument given for prefix validity trigger a stream changes map representation the write persists the first eight bytes then fails for lack of space a file only reader sees the new size with the old map this counterexample does not require assuming a power failure fix specify a recoverable descriptor update ordered writes compatible with both old and new views or alternating checked descriptors with a final generation marker inject short writes after 8 16 and 24 bytes the previous committed prefix must remain readable and the new one must never be overclaimed
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: high the on disk thread descriptor does not establish its claimed prefix valid write order ctfs binary format md 2 3 record and in place words and the page problem the live mirror deliberately publishes map before size the file layout puts size first and writes all four words with one 32 byte write a short write is not covered by the argument given for prefix validity trigger a stream changes map representation the write persists the first eight bytes then fails for lack of space a file only reader sees the new size with the old map this counterexample does not require assuming a power failure fix specify a recoverable descriptor update ordered writes compatible with both old and new views or alternating checked descriptors with a final generation marker inject short writes after 8 16 and 24 bytes the previous committed prefix must remain readable and the new one must never be overclaimed
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: high the page cas lookup authenticates the index record not the recovered page ctfs binary format md 2 6 2 15 problem lookup compares the requested digest with the candidate record s full digest then trusts heap offset and returns the inflated bytes the recovery harness separately checks that the actual page bytes hash to that digest the production lookup algorithm does not specify this check trigger a corrupt or deliberately altered offset points at another valid page of the same size index lookup and decompression both succeed but replay consumes the wrong memory fix bounds check the full page extent and verify the digest of the returned bytes before use or establish equivalent authenticated coverage on first read of a pinned generation test swapping two valid page offsets not only damaging compressed frames
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/high the page cas lookup authenticates the index record not the recovered page ctfs binary format md 2 6 2 15 problem lookup compares the requested digest with the candidate record s full digest then trusts heap offset and returns the inflated bytes the recovery harness separately checks that the actual page bytes hash to that digest the production lookup algorithm does not specify this check trigger a corrupt or deliberately altered offset points at another valid page of the same size index lookup and decompression both succeed but replay consumes the wrong memory fix bounds check the full page extent and verify the digest of the returned bytes before use or establish equivalent authenticated coverage on first read of a pinned generation test swapping two valid page offsets not only damaging compressed frames
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: high the page cas lookup authenticates the index record not the recovered page ctfs binary format md 2 6 2 15 problem lookup compares the requested digest with the candidate record s full digest then trusts heap offset and returns the inflated bytes the recovery harness separately checks that the actual page bytes hash to that digest the production lookup algorithm does not specify this check trigger a corrupt or deliberately altered offset points at another valid page of the same size index lookup and decompression both succeed but replay consumes the wrong memory fix bounds check the full page extent and verify the digest of the returned bytes before use or establish equivalent authenticated coverage on first read of a pinned generation test swapping two valid page offsets not only damaging compressed frames
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: image thread coarse event and tick unit select admissible checkpoints using per thread positions return the achievable precision rather than synthesizing an instruction exact or globally consistent result
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/image thread coarse event and tick unit select admissible checkpoints using per thread positions return the achievable precision rather than synthesizing an instruction exact or globally consistent result
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: image thread coarse event and tick unit select admissible checkpoints using per thread positions return the achievable precision rather than synthesizing an instruction exact or globally consistent result
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: lifetime identity through lookup specify ordering for multiple mutations to one place within a step test equal typed cells address reuse and same step repeated writes
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/lifetime identity through lookup specify ordering for multiple mutations to one place within a step test equal typed cells address reuse and same step repeated writes
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: lifetime identity through lookup specify ordering for multiple mutations to one place within a step test equal typed cells address reuse and same step repeated writes
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: medium the partial cache presence index destroys its own sort invariant ctfs binary format md 4 4 problem presence idx is declared sorted and binary searched but every fetched remote block number is appended there is also no local recovery rule here for interrupted insertion or eviction trigger random seeking fetches blocks 90 3 and 40 in that order the resulting array is not sorted binary search can report block 90 missing although it is cached fix use a keyed block map bitmap or sorted immutable runs define whether local placement is sparse at remote offset or explicitly mapped publish presence only after the local data is available clear it safely on eviction and test interrupted and concurrent fills
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/medium the partial cache presence index destroys its own sort invariant ctfs binary format md 4 4 problem presence idx is declared sorted and binary searched but every fetched remote block number is appended there is also no local recovery rule here for interrupted insertion or eviction trigger random seeking fetches blocks 90 3 and 40 in that order the resulting array is not sorted binary search can report block 90 missing although it is cached fix use a keyed block map bitmap or sorted immutable runs define whether local placement is sparse at remote offset or explicitly mapped publish presence only after the local data is available clear it safely on eviction and test interrupted and concurrent fills
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: medium the partial cache presence index destroys its own sort invariant ctfs binary format md 4 4 problem presence idx is declared sorted and binary searched but every fetched remote block number is appended there is also no local recovery rule here for interrupted insertion or eviction trigger random seeking fetches blocks 90 3 and 40 in that order the resulting array is not sorted binary search can report block 90 missing although it is cached fix use a keyed block map bitmap or sorted immutable runs define whether local placement is sparse at remote offset or explicitly mapped publish presence only after the local data is available clear it safely on eviction and test interrupted and concurrent fills
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: medium the ui count budget example can exceed the budget and underflow ui data loading guidelines md recursive calltrace loading problem the routine counts the current node then recurses with count limit count before testing exhaustion trigger with a budget of 1 and a root that has a child the child receives zero but still emits itself if it has a child the next unsigned subtraction is 0 1 fix check and consume a shared remaining budget before admitting each node do not recurse at zero return an explicit truncated indication pin budgets 0 1 and 2 against both wide and deep trees
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/medium the ui count budget example can exceed the budget and underflow ui data loading guidelines md recursive calltrace loading problem the routine counts the current node then recurses with count limit count before testing exhaustion trigger with a budget of 1 and a root that has a child the child receives zero but still emits itself if it has a child the next unsigned subtraction is 0 1 fix check and consume a shared remaining budget before admitting each node do not recurse at zero return an explicit truncated indication pin budgets 0 1 and 2 against both wide and deep trees
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: medium the ui count budget example can exceed the budget and underflow ui data loading guidelines md recursive calltrace loading problem the routine counts the current node then recurses with count limit count before testing exhaustion trigger with a budget of 1 and a root that has a child the child receives zero but still emits itself if it has a child the next unsigned subtraction is 0 1 fix check and consume a shared remaining budget before admitting each node do not recurse at zero return an explicit truncated indication pin budgets 0 1 and 2 against both wide and deep trees
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: predecessor semantics persist delta coded postings with seek anchors and bounded writer spill or mark the index as bounds only and require an exact bounded or cancellable scan never present a bounds only answer as exact
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/predecessor semantics persist delta coded postings with seek anchors and bounded writer spill or mark the index as bounds only and require an exact bounded or cancellable scan never present a bounds only answer as exact
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: predecessor semantics persist delta coded postings with seek anchors and bounded writer spill or mark the index as bounds only and require an exact bounded or cancellable scan never present a bounds only answer as exact
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: rebuild versus append as distinct move operations add per event chunk step bounds and an output cursor or snapshots support multiple chunks sharing one step and bounded output pagination
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/rebuild versus append as distinct move operations add per event chunk step bounds and an output cursor or snapshots support multiple chunks sharing one step and bounded output pagination
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: rebuild versus append as distinct move operations add per event chunk step bounds and an output cursor or snapshots support multiple chunks sharing one step and bounded output pagination
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: stream scoped segments or explicit record membership apply it to every scoped query and export where membership is unavailable offer a clearly labeled time window view not a span only view
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/stream scoped segments or explicit record membership apply it to every scoped query and export where membership is unavailable offer a clearly labeled time window view not a span only view
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: stream scoped segments or explicit record membership apply it to every scoped query and export where membership is unavailable offer a clearly labeled time window view not a span only view
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: unwound and truncated states test a killed recording whose root never returned but whose children did
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/unwound and truncated states test a killed recording whose root never returned but whose children did
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: unwound and truncated states test a killed recording whose root never returned but whose children did
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* ctfs-seek-reader-and-format-evolution: w1g until the frontier is normative and tests create threads before death during the detection interval and after detection
+:PROPERTIES:
+:ID: r12/ctfs-seek-reader-and-format-evolution/w1g until the frontier is normative and tests create threads before death during the detection interval and after detection
+:ROUND: r12
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: w1g until the frontier is normative and tests create threads before death during the detection interval and after detection
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: runquota admission throughput md regression gates
+:PROPERTIES:
+:ID: r12/runquota-protocol-and-admission/runquota admission throughput md regression gates
+:ROUND: r12
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota admission throughput md regression gates
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild-pm 44772633 (spec/RunQuota-Protocol-And-Client-Libraries.md § Session Groups); gap: none, a false sentence removed
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* runquota-protocol-and-admission: runquota basic acquire md failure semantics
+:PROPERTIES:
+:ID: r12/runquota-protocol-and-admission/runquota basic acquire md failure semantics
+:ROUND: r12
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota basic acquire md failure semantics
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: runquota process execution throughput md regression gates
+:PROPERTIES:
+:ID: r12/runquota-protocol-and-admission/runquota process execution throughput md regression gates
+:ROUND: r12
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota process execution throughput md regression gates
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: already specified: reviewer miss (both M1 reports list what is missing; spec/RunQuota-Shared-Memory-Decision.md names reopen triggers)
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* runquota-protocol-and-admission: runquota protocol and client libraries md c abi client estimate and learned estimate
+:PROPERTIES:
+:ID: r12/runquota-protocol-and-admission/runquota protocol and client libraries md c abi client estimate and learned estimate
+:ROUND: r12
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota protocol and client libraries md c abi client estimate and learned estimate
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild-pm 6f590457 (spec/RunQuota-Protocol-And-Client-Libraries.md § C ABI); gap record: issues/2026-11-16-runquota-effective-memory-details-and-the-c-abi-client-estimate-are-undecided.md item 6 and its d102 entry (fc6eeeeb, 7cdd38d2)
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* runquota-protocol-and-admission: runquota protocol and client libraries md client estimate and learned estimate learned estimate store
+:PROPERTIES:
+:ID: r12/runquota-protocol-and-admission/runquota protocol and client libraries md client estimate and learned estimate learned estimate store
+:ROUND: r12
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota protocol and client libraries md client estimate and learned estimate learned estimate store
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: runquota protocol and client libraries md daemon retirement supervisor lost orphan policy
+:PROPERTIES:
+:ID: r12/runquota-protocol-and-admission/runquota protocol and client libraries md daemon retirement supervisor lost orphan policy
+:ROUND: r12
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota protocol and client libraries md daemon retirement supervisor lost orphan policy
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: runquota protocol and client libraries md encoding handshake
+:PROPERTIES:
+:ID: r12/runquota-protocol-and-admission/runquota protocol and client libraries md encoding handshake
+:ROUND: r12
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota protocol and client libraries md encoding handshake
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: runquota protocol and client libraries md encoding pipelining and flow control handshake
+:PROPERTIES:
+:ID: r12/runquota-protocol-and-admission/runquota protocol and client libraries md encoding pipelining and flow control handshake
+:ROUND: r12
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota protocol and client libraries md encoding pipelining and flow control handshake
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: Q-d102-3 (issue issues/2026-11-30-thirty-two-silent-connections-stop-runquotad-serving-anyone-because-each-holds-a-worker-and-reads-with-no-deadline.md filed open at 109e9bfa; the limits part of the spec landed at 37d71446)
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* runquota-protocol-and-admission: runquota protocol and client libraries md nested bridges parent termination
+:PROPERTIES:
+:ID: r12/runquota-protocol-and-admission/runquota protocol and client libraries md nested bridges parent termination
+:ROUND: r12
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota protocol and client libraries md nested bridges parent termination
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: runquota protocol and client libraries md ownership querysizing querypressure security and trust
+:PROPERTIES:
+:ID: r12/runquota-protocol-and-admission/runquota protocol and client libraries md ownership querysizing querypressure security and trust
+:ROUND: r12
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota protocol and client libraries md ownership querysizing querypressure security and trust
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: runquota protocol and client libraries md pipelining and flow control lease messages ownership across a batched client launch
+:PROPERTIES:
+:ID: r12/runquota-protocol-and-admission/runquota protocol and client libraries md pipelining and flow control lease messages ownership across a batched client launch
+:ROUND: r12
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota protocol and client libraries md pipelining and flow control lease messages ownership across a batched client launch
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: runquota protocol and client libraries md session groups classes security and trust
+:PROPERTIES:
+:ID: r12/runquota-protocol-and-admission/runquota protocol and client libraries md session groups classes security and trust
+:ROUND: r12
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota protocol and client libraries md session groups classes security and trust
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: runquota protocol and client libraries md supervisor lost orphan policy foreign pid namespace
+:PROPERTIES:
+:ID: r12/runquota-protocol-and-admission/runquota protocol and client libraries md supervisor lost orphan policy foreign pid namespace
+:ROUND: r12
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota protocol and client libraries md supervisor lost orphan policy foreign pid namespace
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* runquota-protocol-and-admission: runquota protocol and client libraries md supervisor lost orphan policy process identity virtual machines and the host link
+:PROPERTIES:
+:ID: r12/runquota-protocol-and-admission/runquota protocol and client libraries md supervisor lost orphan policy process identity virtual machines and the host link
+:ROUND: r12
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota protocol and client libraries md supervisor lost orphan policy process identity virtual machines and the host link
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: verdict: already specified: reviewer miss
+:UPDATED: 2026-11-30T19:26:09
+:END:
+* runquota-protocol-and-admission: runquota protocol and client libraries md virtual machines and the host link charge security and trust
+:PROPERTIES:
+:ID: r12/runquota-protocol-and-admission/runquota protocol and client libraries md virtual machines and the host link charge security and trust
+:ROUND: r12
+:CLUSTER: runquota-protocol-and-admission
+:KEY: runquota protocol and client libraries md virtual machines and the host link charge security and trust
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:

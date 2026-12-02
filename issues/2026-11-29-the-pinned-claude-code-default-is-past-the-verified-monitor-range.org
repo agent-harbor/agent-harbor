@@ -1,0 +1,54 @@
+#+TITLE: Why the real-Claude bootstrap harness test fails: the pinned Claude Code default is past the verified Monitor range
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor =c3fc1d175b= (=origin/agents= at the time), Linux; the test run with Claude Code 2.1.322 (the default pin) on =PATH=
+  :area: =ah-agents= =notification_capability= (=VERIFIED_STREAM_WATCH_TOOLS=), =nix/agent-versions.nix=, =ah-cli= =tests/monitor_bootstrap_harness.rs=
+  :END:
+
+* Relation to the earlier issue
+
+  The failing test is listed in
+  =issues/2026-11-17-140-ah-cli-tests-fail-on-a-clean-agents-tree-on-nixos-ci-bare-002.org=
+  (=ah-cli::monitor_bootstrap_harness test_real_claude_code_runs_the_bootstrapped_monitor=),
+  among the failures that issue lists without a cause. This issue records the
+  cause of that one entry and does not track the failure a second time: it
+  closes when that entry passes.
+
+* Expected
+
+  =test_real_claude_code_runs_the_bootstrapped_monitor= runs the monitor
+  bootstrap against the Claude Code version the dev shell pins
+  (=claude-code-default= in =nix/agent-versions.nix=). It expects that
+  version's =Monitor= tool to be in the verified range of
+  =VERIFIED_STREAM_WATCH_TOOLS= (=crates/ah-agents/src/notification_capability/capability.rs=),
+  so that =monitor_bootstrap_spec= arms it. The pin and the verified range are
+  expected to agree.
+
+* Observed
+
+  =cargo test -p ah-cli --test monitor_bootstrap_harness=: 3 passed, 1 failed.
+
+  #+begin_example
+  thread 'test_real_claude_code_runs_the_bootstrapped_monitor' panicked at
+  crates/ah-cli/tests/monitor_bootstrap_harness.rs:827:6:
+  the pinned claude-code's Monitor tool is verified
+  #+end_example
+
+  =claude-code-default= is ="2.1.322"=, and the verified range of the
+  =Monitor= contract is =first: "2.1.140"=, =last: "2.1.312"=, so
+  =monitor_bootstrap_spec= returns =None= for the pinned version. The same
+  range bounds =VERIFIED_TUI_INJECTION=.
+
+  The failure involves neither the relaunch change that found it
+  (=issues/2026-11-25-a-relaunch-after-a-server-restart-starts-a-new-claude-conversation.org=)
+  nor any file that change touches: its diff changes neither the capability
+  table nor the pin.
+
+* Not decided here
+
+  Either the range is extended once the =Monitor= tool of the newer versions
+  has been verified (the contract records the evidence it was verified on),
+  or the pin stays inside the range. Which one is a product decision.

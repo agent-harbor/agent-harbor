@@ -575,10 +575,10 @@ pub(crate) async fn audit_session(
     // Phase 4: index text (§4), from the same timeline the AHR holds.
     let (title, turns) = index_turns(job.agent, &version, &session.timeline);
     let index = measure_index(&title, &turns);
-    if index.turns > 0 && index.tokens == 0 {
+    if index.turns > 0 && index.distinct_words == 0 {
         phase_failures.push(PhaseFailure {
             phase: "index".to_string(),
-            class: "text-without-tokens".to_string(),
+            class: "text-without-words".to_string(),
         });
     }
 
