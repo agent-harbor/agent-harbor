@@ -15,6 +15,48 @@ this design and complete all milestones with their associated automated tests.
 | Authentication | Google Account                      |
 | Guest Access   | Limited (sign-in prompt in sidebar) |
 
+## Live UI state (observed 2026-12-02)
+
+Probed with profile `profile-1` (personal account A, "Google membership") through
+`ah browser run-script`.
+
+| Element        | 2026-12-02 DOM                                                                                                                                                               |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Mode picker    | `[data-test-id="bard-mode-menu-button"]` ("Open mode picker, currently Carbon")                                                                                              |
+| Picker rows    | `gem-menu-item[role=menuitemradio][data-mode-id]`: "Auto — Adapts to your needs", "Everyday help — 4 Hydrogen", "Deeper analysis — 4 Neon", "Code & complex work — 4 Carbon" |
+| Thinking level | `gem-menu-item[value="thinking_level"][aria-haspopup]` › submenu `menuitemradio` Low ("Fast and efficient") · Medium ("Balanced depth") · High ("Extra thorough")            |
+| Deep Think     | **not offered** (no row anywhere in the picker)                                                                                                                              |
+| Deep research  | `button[aria-label="Upload & tools"]` › `menuitem` "More tools" › `menuitemcheckbox` "Deep research" (beside Canvas, Guided learning)                                        |
+
+**Deep Think.** Sources, with dates: Gemini release notes 2026-02-12 (Deep Think for
+Google AI Ultra, chosen from the prompt bar); 9to5Google 2026-10-03 (coming to AI Pro;
+Low/Medium/High effort levels arriving in October); 9to5Google 2026-10-22 (Ultra users told
+Argon will "replace Deep Think soon"); 9to5Google 2026-11-18 and blog.google 2026-11-18
+(the Gemini 4 picker above; Neon replaces Argon; 3.1 Pro leaves the picker). No source
+says "Deep Think removed" explicitly; its absence from the picker is observed. `--deep-think`
+now selects **Deeper analysis (4 Neon) + Thinking level High** ("Code & complex work" when
+Deeper analysis is absent) and reports a `superseded` notice. A picker that still shows a
+"Deep Think" row (the 2026-07..11 flat menu) is still used directly. Other levels:
+`instant` → Low, `think` → Medium, `xthink` → High.
+
+**Deep research.** The "Tools" button the adapter looked for is gone; it is now reached
+through "Upload & tools" › "More tools". After the submit Gemini proposes a research plan and
+waits for "Start research", which the adapter now presses (the plan-then-start flow is
+Gemini's documented behaviour; it was not exercised live on 2026-12-02).
+
+**Live checks (2026-12-02, development build, `ah ask --incognito` from the checkout).**
+`--instant` (no picker interaction): "PONG" in 9.3 s. **Open:** after the picker is used
+(`--think`, `--xthink`, `--deep-think`), the prompt is accepted into the transcript but no
+reply turn ever opens (repeatable between 14:00 and 14:31; the picker label confirmed the
+selection, e.g. "currently Neon Medium"). It does not depend on the model switch, a stray
+Escape, or reloading the page after the selection (the thinking level is **not** kept across
+a reload: the label falls back to "currently Neon"). The same selection made through DOM clicks
+on a probe page, then sent, was answered ("PONG" with Neon + High). A probe page open on the
+same profile at the same time also broke Gemini (it was signed out), so concurrent use of one
+profile must be avoided while investigating. The adapter now fails such a request after
+120 s ("accepted the prompt but opened no reply turn") instead of waiting out the timeout, and
+never returns an empty answer silently. Deep research was not run live.
+
 ## Supported Features
 
 | Feature                | Supported | Tier Required  | Notes                            |

@@ -3410,16 +3410,17 @@ test.describe('ChatGptAdapter - Deep Research Mode (M-ChatGPT-9)', () => {
     expect(await adapter.isDeepResearchEnabled(page.mainFrame())).toBe(true);
   });
 
-  test('setDeepResearch throws error when not logged in (no toggle button)', async () => {
+  test('setDeepResearch reports a typed CapabilityUnavailable when no toggle exists', async () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=false`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new ChatGptAdapter();
 
-    // Should throw because research toggle button is not present
-    await expect(adapter.setDeepResearch(page.mainFrame(), true)).rejects.toThrow(
-      /Research toggle button/,
-    );
+    // No Deep research option anywhere is a typed outcome, not a missing element.
+    await expect(adapter.setDeepResearch(page.mainFrame(), true)).rejects.toMatchObject({
+      code: 'CapabilityUnavailable',
+      message: expect.stringMatching(/no Deep research option/),
+    });
   });
 
   test('deep research menu item has correct aria-checked attribute when enabled', async () => {

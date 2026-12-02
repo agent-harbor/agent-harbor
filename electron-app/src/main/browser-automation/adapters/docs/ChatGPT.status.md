@@ -15,6 +15,61 @@ this design and complete all milestones with their associated automated tests.
 | Authentication | Email, Google, Microsoft, Apple SSO |
 | Guest Access   | Yes (limited)                       |
 
+## Live UI state (observed 2026-12-02)
+
+Probed with the managed profiles through `ah browser run-script`. The account behind each
+profile, from `/api/auth/session` (`user.email`, `account.planType`):
+
+| Profile                                        | Account            | Plan   |
+| ---------------------------------------------- | ------------------ | ------ |
+| `chatgpt-01-…`                                 | personal account A | pro    |
+| `chatgpt-02-06-…` (named after a work account) | personal account A | pro    |
+| `chatgpt-02-19-…` (named after work account E) | personal account A | pro    |
+| `chatgpt-03-21-…`                              | personal account A | pro    |
+| `chatgpt-04-09-…`                              | work account C     | free   |
+| `chatgpt-04-20-…`                              | personal account B | pro    |
+| `chatgpt-07-08-…`                              | work account D     | free   |
+| two further profiles                           | work account E     | promax |
+
+Profile names do not reliably name the account: profiles named after other addresses are
+signed in to personal account A. None of the nine profiles checked is signed in to the work account that the "account lacks
+Pro" report named, so that report could not be reproduced (the other profiles that list
+ChatGPT were not checked). On personal account A (plan `pro`) the power slider reached
+"Pro, 5 of 5."
+
+| Element           | 2026-12-02 DOM                                                                                                                                                                                                                |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Reasoning control | `button[aria-label="Select ChatGPT model"]` (text = current level, e.g. "Extra High") opens a menu with `[role=menuitem][data-reasoning-slider]` (aria-label "Power")                                                         |
+| Slider            | `[data-model-picker-power-slider]` › `[role=slider]` `aria-valuemin=0 aria-valuemax=4 aria-valuenow=…`; label in the row's `aria-describedby` live status ("Extra High, 4 of 5.", "Pro, 5 of 5.") and in `[data-effort-only]` |
+| Composer "+"      | `button[aria-label="Add files and more"]` (no test id, no `aria-haspopup`); its list is `[data-mention-section-items]` / `[data-mention-list-scroll-area]` of plain `<button>`s                                               |
+| Deep research     | "Deep research — Get a detailed report" in that list in a **normal** chat; **absent in a temporary chat** (`/?temporary-chat=true`)                                                                                           |
+| Menus             | native `popover="auto"` menus (`commandfor`/`command="toggle-popover"`) beside Radix ones                                                                                                                                     |
+
+**Why `--deep-think` failed.** The slider was found and clicked, but its label was read
+from `[class*="ViewToggleEffortLabel"]`, which no longer exists, so no label matched
+"Pro Extended | Pro". The label is now read by `chatgpt/intelligence.ts`.
+
+**Why `--deep-research` failed.** The "+" button lost `data-testid="composer-plus-btn"`
+and `aria-haspopup`, and its list is no longer `.popover .__menu-item`. Under
+`--incognito` (the default inside an agent shell) there is also no Deep research to find:
+ChatGPT does not offer it in temporary chats. That case is now a typed
+`CapabilityUnavailable` ("run without --incognito"), not a selector failure.
+
+**Pro availability.** OpenAI's help center ("GPT-6 and other models in ChatGPT", read
+2026-12-02) lists the Pro models for the Pro, Business and Enterprise plans, not for
+Free, Go or Plus. When the allowance is used up the model "may be temporarily
+unavailable until the allowance resets". So a missing Pro step is read as `not_offered`
+on a free/go/plus plan and as `quota_exhausted` otherwise. Either way the adapter now
+answers at the highest step offered, says so in the result header
+(`Extra High (Pro unavailable: quota_exhausted)`), and records the cooldown in the
+profile's `capabilities.json`.
+
+**Live checks (2026-12-02, development build of the automation host, `ah ask --incognito`
+from the checkout).** `--instant`: "PONG" in 14.4 s. `--deep-think`: "PONG" in 52.5 s with no
+fallback notice, i.e. on the Pro step (the same request failed before the fix). Deep research
+was not run live: under `--incognito` it is now the typed "not offered in a temporary chat"
+outcome by design, and a non-temporary run was not attempted.
+
 ## Supported Features
 
 | Feature            | Supported | Tier Required | Notes                       |

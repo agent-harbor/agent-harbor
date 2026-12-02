@@ -23,6 +23,7 @@ import type { Selector } from '../selector.js';
 import {
   ChatFeature,
   type ModelInfo,
+  type CapabilityNotice,
   type ChatMessage,
   type ChatStreamEvent,
   type SubmitOptions,
@@ -40,6 +41,7 @@ import {
   chatGptFeatureSelectors,
 } from './selectors.js';
 import { ChatError } from '../errors.js';
+import { readChatGptPowerSlider, chatGptLevelFallbackNotice } from './intelligence.js';
 import { voiceModeControlsFor } from '../../voice/providers.js';
 import {
   PageVoiceSession,
@@ -671,8 +673,10 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
     // ChatGPT remembers the last-used intelligence/reasoning mode across sessions,
     // so the requested mode must be selected explicitly on every submit. Without
     // this the query silently runs in whatever mode was last active.
+    const notices: CapabilityNotice[] = [];
     if (options?.mode) {
-      await this.selectIntelligenceMode(frame, options.mode);
+      const notice = await this.selectIntelligenceMode(frame, options.mode);
+      if (notice) notices.push(notice);
     }
 
     // Step 1: Put the prompt into the composer. A very large prompt won't fit in
@@ -851,7 +855,12 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
       } as ChatStreamEvent;
     }
     const durationMs = Date.now() - startTime;
-    yield { event: 'completed', durationMs, content: finalContent } as ChatStreamEvent;
+    yield {
+      event: 'completed',
+      durationMs,
+      content: finalContent,
+      ...(notices.length > 0 ? { notices } : {}),
+    } as ChatStreamEvent;
   }
 
   /**
@@ -1509,11 +1518,29 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
    * raises a clear "not authenticated" error (a logged-out page is the most common
    * cause) before falling back to a generic element-not-found.
    *
+   * - **Variant C — 5-step power slider (observed 2026-12-02).** The
+   *   `button[aria-label="Select ChatGPT model"]` menu holds a
+   *   `[data-reasoning-slider]` row whose `[data-model-picker-power-slider]`
+   *   has a `role="slider"` (`aria-valuemax="4"`). The current step's label is
+   *   the `aria-live` status the row names in `aria-describedby`
+   *   ("Extra High, 4 of 5.", "Pro, 5 of 5.") and the `[data-effort-only]`
+   *   span; the `ViewToggleEffortLabel` class read before no longer exists,
+   *   which is why `--deep-think` failed on 2026-12-02 although the slider
+   *   reached "Pro".
+   *
+   * When the requested level is not on the slider (no "Pro" step, or a locked
+   * one), the highest offered step is used and a {@link CapabilityNotice} is
+   * returned instead of failing: ChatGPT documents Pro as plan-restricted (not
+   * on Free/Go/Plus) and quota-limited on the plans that include it (OpenAI
+   * help center, "GPT-6 and other models in ChatGPT", read 2026-12-02), so the
+   * notice says which, from the account's plan.
+   *
    * @param frame - the Playwright frame hosting the ChatGPT UI
    * @param level - the `ah ask` thinking level (`instant`|`think`|`xthink`|`deep-think`)
    *                or a literal menu label (e.g. `"Pro Extended"`).
+   * @returns a notice when the requested level was unavailable, else null
    */
-  async selectIntelligenceMode(frame: Frame, level: string): Promise<void> {
+  async selectIntelligenceMode(frame: Frame, level: string): Promise<CapabilityNotice | null> {
     const candidates = ChatGptAdapter.INTELLIGENCE_MODE_LABELS[level] ?? [level];
     const allKnownLabels = ['Instant', 'Medium', 'High', 'Extra High', 'Pro Extended', 'Pro'];
 
@@ -1578,7 +1605,7 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
       .replace(/^Thinking effort\s*/i, '')
       .trim();
     if (candidates.some(c => currentText === c || currentText.startsWith(c))) {
-      return;
+      return null;
     }
 
     // 3. Open the menu and either adjust the 5-step Power slider (GPT-6 UI) or click
@@ -1613,13 +1640,7 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
         for (const frac of fracs) {
           await frame.page().mouse.click(box.x + box.width * frac, box.y + box.height / 2);
           await new Promise(r => setTimeout(r, 350));
-          const labelNow = await frame
-            .evaluate(() =>
-              (
-                document.querySelector('[class*="ViewToggleEffortLabel"]')?.textContent || ''
-              ).trim(),
-            )
-            .catch(() => '');
+          const labelNow = (await frame.evaluate(readChatGptPowerSlider).catch(() => null))?.label;
           if (labelNow && candidates.some(c => labelNow === c || c.startsWith(labelNow))) {
             selectedLabel = labelNow;
             break;
@@ -1628,10 +1649,24 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
             selectedLabel = labelNow;
           }
         }
+        const state = await frame.evaluate(readChatGptPowerSlider).catch(() => null);
         await frame
           .page()
           .keyboard.press('Escape')
           .catch(() => {});
+        // The slider moved, but not to the requested level: the account does
+        // not offer it right now. Keep the step reached (the highest offered
+        // when the top was requested) and report it.
+        if (
+          selectedLabel &&
+          !candidates.some(c => selectedLabel === c || c.startsWith(selectedLabel as string))
+        ) {
+          const account = await this.detectAccount(frame);
+          return chatGptLevelFallbackNotice(level, candidates[0], selectedLabel, {
+            plan: account?.plan,
+            locked: state?.locked === true,
+          });
+        }
       }
     }
 
@@ -1655,6 +1690,40 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
       }, candidates);
     }
 
+    if (!selectedLabel && !sliderTrack) {
+      // Radio-menu UI without the requested level: take the highest level
+      // offered below it and report the fallback, rather than failing.
+      const lower = ['Pro Extended', 'Pro', 'Extra High', 'High', 'Medium', 'Instant'];
+      const from = Math.max(
+        0,
+        lower.findIndex(l => candidates.includes(l)),
+      );
+      const fallback = await frame.evaluate(
+        (labels: string[]) => {
+          const items = Array.from(
+            document.querySelectorAll('[role="menuitemradio"]'),
+          ) as HTMLElement[];
+          for (const label of labels) {
+            const item = items.find(
+              el => (el.textContent || '').replace(/\s+/g, ' ').trim() === label,
+            );
+            if (item && item.getAttribute('aria-disabled') !== 'true') {
+              item.click();
+              return label;
+            }
+          }
+          return null;
+        },
+        lower.slice(from + 1),
+      );
+      if (fallback) {
+        const account = await this.detectAccount(frame);
+        return chatGptLevelFallbackNotice(level, candidates[0], fallback, {
+          plan: account?.plan,
+        });
+      }
+    }
+
     if (!selectedLabel) {
       await frame
         .page()
@@ -1667,6 +1736,9 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
     }
 
     // 4. Confirm the button now reflects the selected mode (best-effort).
+    if (sliderTrack) {
+      return null;
+    }
     await new Promise(r => setTimeout(r, 600));
     const after = ((await buttonEl.textContent().catch(() => '')) || '')
       .replace(/\s+/g, ' ')
@@ -1679,6 +1751,29 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
         `[chatgpt] selectIntelligenceMode: requested "${selectedLabel}" but button shows "${after}"`,
       );
     }
+    return null;
+  }
+
+  /**
+   * The signed-in account's e-mail and plan (`account.planType`: `free`,
+   * `plus`, `pro`, `promax`, …) from chatgpt.com's `/api/auth/session`.
+   * Observed 2026-12-02: profiles named after one account were signed in to
+   * another, so the plan is read from the page, never inferred from the name.
+   */
+  override async detectAccount(frame: Frame): Promise<{ email?: string; plan?: string } | null> {
+    return frame
+      .evaluate(async () => {
+        const res = await fetch('/api/auth/session', { credentials: 'include' });
+        if (!res.ok) return null;
+        const session = (await res.json()) as {
+          user?: { email?: string };
+          account?: { planType?: string };
+        };
+        const email = session.user?.email;
+        const plan = session.account?.planType;
+        return email || plan ? { email, plan } : null;
+      })
+      .catch(() => null);
   }
 
   /**
@@ -2148,18 +2243,29 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
       await composerBtn.click();
       await page.waitForTimeout(1000);
 
-      // The popup is a .popover container with __menu-item children.
-      // Find "Deep research" inside the popover, not in the sidebar.
+      // The popup (2026-03) is a .popover container with __menu-item children;
+      // since 2026-12-02 it is a mention-style list
+      // (`[data-mention-section-items]` / `[data-mention-list-scroll-area]`) of
+      // plain `<button>`s whose text is "<name><description>", e.g. "Deep
+      // research" + "Get a detailed report". Buttons embed <style> blocks, so
+      // match on innerText (rendered text), never textContent.
       const found = await frame.evaluate(() => {
-        const popover = document.querySelector(
-          '.popover[data-state="open"], [data-radix-popper-content-wrapper] .popover',
+        const roots = Array.from(
+          document.querySelectorAll(
+            '.popover[data-state="open"], [data-radix-popper-content-wrapper] .popover, ' +
+              '[data-mention-section-items], [data-mention-list-scroll-area]',
+          ),
         );
-        if (!popover) return false;
-        const items = popover.querySelectorAll('.__menu-item, [class*="menu-item"]');
-        for (const item of items) {
-          if (item.textContent?.trim().toLowerCase().startsWith('deep research')) {
-            (item as HTMLElement).click();
-            return true;
+        for (const root of roots) {
+          const items = root.querySelectorAll(
+            '.__menu-item, [class*="menu-item"], button, [role^="menuitem"]',
+          );
+          for (const item of Array.from(items) as HTMLElement[]) {
+            const text = (item.innerText || '').trim().toLowerCase();
+            if (text.startsWith('deep research')) {
+              item.click();
+              return true;
+            }
           }
         }
         return false;
@@ -2206,10 +2312,32 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
       await page.keyboard.press('Escape');
     }
 
-    throw ChatError.elementNotFound(
-      'Research toggle button',
-      'Could not find Deep Research in toggle, composer menu, or model selector',
-    );
+    // A temporary chat (`--incognito`) does not offer Deep research at all
+    // (observed 2026-12-02: the "+" menu of `/?temporary-chat=true` lists
+    // Web search and the apps but no "Deep research", while the same
+    // account's normal chat lists it). That is a typed outcome, not a
+    // selector failure, and it is not silently worked around by leaving the
+    // temporary chat the user asked for.
+    if (/[?&]temporary-chat=true/.test(frame.url())) {
+      throw ChatError.capabilityUnavailable({
+        capability: 'deep-research',
+        requested: 'Deep research',
+        reason: 'not_offered',
+        message:
+          'ChatGPT does not offer Deep research in a temporary chat; run without ' +
+          '--incognito (--incognito=no) to use it',
+      });
+    }
+    const account = await this.detectAccount(frame);
+    throw ChatError.capabilityUnavailable({
+      capability: 'deep-research',
+      requested: 'Deep research',
+      reason: account?.plan === 'free' ? 'not_offered' : 'quota_exhausted',
+      message:
+        `ChatGPT offers no Deep research option on this account right now` +
+        (account?.plan ? ` (plan ${account.plan})` : '') +
+        ' (checked the composer "+" menu and the model selector)',
+    });
   }
 
   /**

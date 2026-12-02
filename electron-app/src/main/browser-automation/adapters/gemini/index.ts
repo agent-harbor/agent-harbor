@@ -58,7 +58,11 @@ import {
   type LoginStatus,
   type VerifyLoginOptions,
   type DeepResearchOptions,
+  type CapabilityNotice,
 } from '../types.js';
+import { planGeminiThinking } from './thinking.js';
+import { describeComposerState } from '../composer-state.js';
+import { adapterTrace } from '../trace.js';
 import {
   geminiSelectors,
   geminiAuthSelectors,
@@ -583,138 +587,223 @@ export class GeminiAdapter
   private static readonly MODE_SELECTION_TIMEOUT_MS = 8000;
 
   /**
-   * Select the Gemini reasoning "thinking level" before submitting. The mode
-   * picker button (showing the current model, e.g. "Pro") opens a menu whose
-   * bottom row, "Thinking level", opens a submenu of `<gem-menu-item>` options:
-   * Standard, Extended, Deep Think. Gemini persists the last-used level, so the
-   * requested one is selected explicitly on every submit.
+   * Select the Gemini reasoning level before submitting (Gemini persists the
+   * last-used one, so it is set on every submit). The mapping of `ah ask`
+   * levels onto the picker, for both the legacy flat menu and the Gemini 4
+   * picker (models + "Thinking level" submenu, observed 2026-12-02), is
+   * {@link planGeminiThinking}.
    *
    * @param frame - The Playwright Frame containing the Gemini UI
    * @param level - `ah ask` thinking level (`instant`|`think`|`xthink`|`deep-think`)
-   *   or a literal submenu label ("Standard"|"Extended"|"Deep Think").
+   *   or a literal row label
+   * @returns a notice when the request was mapped onto something else
+   *   (e.g. Deep Think → Deeper analysis + High), otherwise null
+   * @throws ChatError 'CapabilityUnavailable' when the required option is
+   *   shown as limited ("Limit resets …") or disabled
    */
-  async selectThinkingLevel(frame: Frame, level: string): Promise<void> {
-    const target = GeminiAdapter.THINKING_LEVEL_LABELS[level] ?? level;
-
-    // 1. Open the mode picker menu. The composer can take a few seconds to render
-    // after navigation/upload under load, so wait for the button rather than probing
-    // once (a single `frame.$` races the page and intermittently throws not-found).
-    await frame
-      .waitForSelector(
-        `${geminiModeSelectors.modeButton}, ${geminiModeSelectors.modeButtonFallback}`,
-        { state: 'visible', timeout: GeminiAdapter.MODE_SELECTION_TIMEOUT_MS * 2 },
-      )
-      .catch(() => undefined);
-    const modeButton =
-      (await frame.$(geminiModeSelectors.modeButton)) ??
-      (await frame.$(geminiModeSelectors.modeButtonFallback));
-    if (!modeButton) {
-      throw ChatError.elementNotFound('Gemini mode picker button', geminiModeSelectors.modeButton);
-    }
-    await modeButton.click();
-
-    // 2. Select the thinking level. The current Gemini mode menu is FLAT: the models
-    // (3.x Flash-Lite / Flash / Pro) and the thinking modes ("Extended thinking",
-    // "Deep Think") are sibling `<gem-menu-item role="menuitem">` rows in one menu —
-    // there is no longer a separate "Thinking level" submenu to open first, and
-    // Deep Think is offered directly (no Pro-model pre-selection step). So click the
-    // target row directly. The menu can render lazily under load, so poll for a few
-    // seconds rather than probing once.
-    await frame
-      .waitForSelector(geminiModeSelectors.menuItemRole, {
-        state: 'visible',
-        timeout: GeminiAdapter.MODE_SELECTION_TIMEOUT_MS,
-      })
-      .catch(() => undefined);
-
-    // "Standard"/instant is not a menu row in the flat UI — it is simply the absence
-    // of an elevated thinking mode. If that is the target, close the menu and return.
-    if (/^standard$/i.test(target)) {
+  async selectThinkingLevel(frame: Frame, level: string): Promise<CapabilityNotice | null> {
+    const page = frame.page();
+    // Close an open menu, and only an open one: a stray Escape reaching the
+    // page after the menu has closed itself is not harmless here.
+    const close = async () => {
+      for (let i = 0; i < 3; i++) {
+        const open = await frame
+          .evaluate(() =>
+            Array.from(
+              document.querySelectorAll('gem-menu[data-visible="true"], [role="menu"]'),
+            ).some(el => el.getClientRects().length > 0),
+          )
+          .catch(() => false);
+        if (!open) return;
+        await page.keyboard.press('Escape').catch(() => undefined);
+        await new Promise(r => setTimeout(r, 300));
+      }
+    };
+    const openMenu = async () => {
+      adapterTrace('gemini', 'opening the mode picker');
+      // The composer can take a few seconds to render after navigation under
+      // load, so wait for the button rather than probing once.
       await frame
-        .page()
-        .keyboard.press('Escape')
+        .waitForSelector(
+          `${geminiModeSelectors.modeButton}, ${geminiModeSelectors.modeButtonFallback}`,
+          { state: 'visible', timeout: GeminiAdapter.MODE_SELECTION_TIMEOUT_MS * 2 },
+        )
         .catch(() => undefined);
-      await new Promise(r => setTimeout(r, 300));
-      return;
-    }
-
-    let clicked = false;
-    let optionDisabled = false;
-    const optDeadline = Date.now() + GeminiAdapter.MODE_SELECTION_TIMEOUT_MS;
-    while (Date.now() < optDeadline && !clicked && !optionDisabled) {
-      const result = await frame.evaluate(
-        ({ sel, label }) => {
-          const items = Array.from(document.querySelectorAll(sel)) as HTMLElement[];
-          const norm = (el: Element) => (el.textContent || '').replace(/\s+/g, ' ').trim();
-          // Match the row whose text STARTS WITH the target label ("Deep Think",
-          // "Extended…"), tolerant of the trailing descriptor (e.g. "Deep Think Max
-          // parallel reasoning", "Extended thinking Complex problem solving").
-          const row = items.find(el => norm(el).toLowerCase().startsWith(label.toLowerCase()));
-          if (!row) return 'missing';
-          const el = (row.closest('[role="menuitem"],button') ?? row) as HTMLElement;
-          if (el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('disabled')) {
-            return 'disabled';
-          }
-          el.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-          return 'clicked';
-        },
-        { sel: geminiModeSelectors.menuItemRole, label: target },
-      );
-      if (result === 'clicked') clicked = true;
-      else if (result === 'disabled') optionDisabled = true;
-      else await new Promise(r => setTimeout(r, 400));
-    }
-    if (!clicked) {
-      // Distinguish a genuine usage-quota condition (the required model shows a
-      // "Limit resets …" label, or the Deep Think row is disabled) from a real
-      // selector/timing bug. Dump the visible menu labels for diagnosis either way.
-      const diag = await frame
-        .evaluate(sel => {
-          const items = Array.from(document.querySelectorAll(sel)) as HTMLElement[];
-          const norm = (e: Element) => (e.textContent || '').replace(/\s+/g, ' ').trim();
-          const labels = items.map(norm).filter(Boolean);
-          return { limited: labels.some(t => /limit resets/i.test(t)), labels };
-        }, geminiModeSelectors.menuItemRole)
-        .catch(() => ({ limited: false, labels: [] as string[] }));
-      await frame
-        .page()
-        .keyboard.press('Escape')
-        .catch(() => undefined);
-      if (optionDisabled || diag.limited) {
-        throw new ChatError(
-          'ServiceError',
-          `Gemini "${target}" thinking level is currently unavailable — the account has ` +
-            `hit its usage limit for the required model (the mode menu shows "Limit ` +
-            `resets …"). Retry after the limit resets, or use a lower thinking level.`,
-          { level, target },
+      const modeButton =
+        (await frame.$(geminiModeSelectors.modeButton)) ??
+        (await frame.$(geminiModeSelectors.modeButtonFallback));
+      if (!modeButton) {
+        throw ChatError.elementNotFound(
+          'Gemini mode picker button',
+          geminiModeSelectors.modeButton,
         );
       }
-      throw ChatError.elementNotFound(
-        `Gemini thinking-level option for "${level}"`,
-        `menuitem text^="${target}" (visible items: ${JSON.stringify(diag.labels)})`,
-      );
-    }
-    // Close the menu so it doesn't overlap the composer.
-    await frame
-      .page()
-      .keyboard.press('Escape')
-      .catch(() => undefined);
-    await new Promise(r => setTimeout(r, 400));
-  }
+      adapterTrace('gemini', 'clicking the mode picker');
+      await modeButton.click({ timeout: GeminiAdapter.MODE_SELECTION_TIMEOUT_MS });
+      adapterTrace('gemini', 'mode picker clicked');
+      await frame
+        .waitForSelector(geminiModeSelectors.menuItemRole, {
+          state: 'visible',
+          timeout: GeminiAdapter.MODE_SELECTION_TIMEOUT_MS,
+        })
+        .catch(() => undefined);
+    };
+    // Visible rows of the open menus, with their state.
+    const readRows = () =>
+      frame.evaluate((sel: string) => {
+        const rows = Array.from(document.querySelectorAll(sel)) as HTMLElement[];
+        return rows
+          .filter(el => el.getClientRects().length > 0)
+          .map(el => ({
+            text: (el.textContent || '').replace(/\s+/g, ' ').trim(),
+            disabled: el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('disabled'),
+          }));
+      }, geminiModeSelectors.menuItemRole);
+    // Click the visible row whose text starts with `label` (rows carry a
+    // trailing descriptor, e.g. "Deeper analysis 4 Neon", "High Extra thorough").
+    const clickRow = async (label: string): Promise<'clicked' | 'disabled' | 'missing'> => {
+      const deadline = Date.now() + GeminiAdapter.MODE_SELECTION_TIMEOUT_MS;
+      while (Date.now() < deadline) {
+        const result = await frame.evaluate(
+          ({ sel, label }) => {
+            const rows = (Array.from(document.querySelectorAll(sel)) as HTMLElement[]).filter(
+              el => el.getClientRects().length > 0,
+            );
+            const norm = (el: Element) => (el.textContent || '').replace(/\s+/g, ' ').trim();
+            const row = rows.find(el => norm(el).toLowerCase().startsWith(label.toLowerCase()));
+            if (!row) return 'missing';
+            if (row.getAttribute('aria-disabled') === 'true' || row.hasAttribute('disabled')) {
+              return 'disabled';
+            }
+            row.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+            return 'clicked';
+          },
+          { sel: geminiModeSelectors.menuItemRole, label },
+        );
+        if (result !== 'missing') return result;
+        await new Promise(r => setTimeout(r, 400));
+      }
+      return 'missing';
+    };
+    const unavailable = (requested: string, labels: string[]) =>
+      ChatError.capabilityUnavailable({
+        capability: level,
+        requested,
+        reason: labels.some(t => /limit resets/i.test(t)) ? 'quota_exhausted' : 'not_offered',
+        message:
+          `Gemini "${requested}" is not selectable right now` +
+          (labels.some(t => /limit resets/i.test(t))
+            ? ' (the mode menu shows "Limit resets …")'
+            : ` (menu: ${labels.join(' | ')})`),
+      });
 
-  /**
-   * Maps `ah ask` thinking levels to the text-prefix of the corresponding row in
-   * Gemini's flat mode menu. `deep-think`/`xthink` → "Deep Think" (max parallel
-   * reasoning, requires an eligible subscription); `think` → "Extended" (matches
-   * "Extended thinking"); `instant` → "Standard", which has no menu row in the flat
-   * UI and is handled as a no-op (default model, no elevated thinking).
-   */
-  private static readonly THINKING_LEVEL_LABELS: Record<string, string> = {
-    'deep-think': 'Deep Think',
-    xthink: 'Deep Think',
-    think: 'Extended',
-    instant: 'Standard',
-  };
+    await openMenu();
+    const rows = await readRows().catch(() => [] as { text: string; disabled: boolean }[]);
+    const plan = planGeminiThinking(
+      level,
+      rows.map(r => r.text),
+    );
+    adapterTrace(
+      'gemini',
+      `thinking level "${level}": rows=${JSON.stringify(rows.map(r => r.text))} plan=${JSON.stringify(
+        { ...plan, notice: plan.notice?.reason },
+      )}`,
+    );
+
+    if (plan.noop) {
+      await close();
+      return plan.notice ?? null;
+    }
+
+    if (plan.legacyRow) {
+      const result = await clickRow(plan.legacyRow);
+      if (result !== 'clicked') {
+        const labels = (await readRows().catch(() => [])).map(r => r.text);
+        await close();
+        throw unavailable(plan.legacyRow, labels);
+      }
+      await close();
+      return plan.notice ?? null;
+    }
+
+    if (plan.model) {
+      const result = await clickRow(plan.model);
+      if (result !== 'clicked') {
+        const labels = (await readRows().catch(() => [])).map(r => r.text);
+        await close();
+        throw unavailable(plan.model, labels);
+      }
+      await new Promise(r => setTimeout(r, 600));
+      // Selecting a model closes the menu; reopen it for the thinking level.
+      const stillOpen = (await readRows().catch(() => [])).some(r =>
+        /^thinking level/i.test(r.text),
+      );
+      if (!stillOpen) await openMenu();
+    }
+
+    if (plan.thinking) {
+      adapterTrace('gemini', `opening "Thinking level" for "${plan.thinking}"`);
+      const opened = await clickRow('Thinking level');
+      if (opened !== 'clicked') {
+        await close();
+        return plan.notice ?? null;
+      }
+      await new Promise(r => setTimeout(r, 500));
+      const result = await clickRow(plan.thinking);
+      if (result !== 'clicked') {
+        const labels = (await readRows().catch(() => [])).map(r => r.text);
+        await close();
+        throw unavailable(`Thinking level ${plan.thinking}`, labels);
+      }
+    }
+    await close();
+    // Gemini applies a mode change asynchronously: the picker button's label
+    // ("Open mode picker, currently Neon High") updates once it has. A prompt
+    // sent before that is accepted into the transcript but never answered
+    // (observed 2026-12-02), so wait for the label, then let it settle.
+    const expected = plan.thinking ? [plan.thinking] : [];
+    const deadline = Date.now() + 8000;
+    let label = '';
+    while (Date.now() < deadline) {
+      label =
+        (await frame
+          .$eval(geminiModeSelectors.modeButton, el => el.getAttribute('aria-label') || '')
+          .catch(() => '')) || '';
+      if (expected.every(e => label.toLowerCase().includes(e.toLowerCase()))) break;
+      await new Promise(r => setTimeout(r, 250));
+    }
+    // A prompt sent from the page the menu was operated on is accepted into
+    // the transcript but never answered (observed 2026-12-02, repeatably,
+    // while the same prompt without touching the menu is answered). Gemini
+    // keeps the selected mode server-side, so reload and send from a fresh
+    // page, on which the selection is already applied.
+    const url = page.url();
+    await page.goto(url, { waitUntil: 'load', timeout: 45000 }).catch(() => undefined);
+    // Wait until the fresh page's picker shows the selection (it renders a
+    // few seconds after `load`), so nothing navigates under the typed prompt.
+    let applied = '';
+    const appliedDeadline = Date.now() + 20000;
+    while (Date.now() < appliedDeadline) {
+      applied =
+        (await frame
+          .$eval(geminiModeSelectors.modeButton, el => el.getAttribute('aria-label') || '')
+          .catch(() => '')) || '';
+      if (applied && expected.every(e => applied.toLowerCase().includes(e.toLowerCase()))) break;
+      await new Promise(r => setTimeout(r, 500));
+    }
+    await frame
+      .waitForSelector(geminiSelectors.input.primary, {
+        state: 'visible',
+        timeout: GeminiAdapter.MODE_SELECTION_TIMEOUT_MS * 2,
+      })
+      .catch(() => undefined);
+    await new Promise(r => setTimeout(r, 2000));
+    adapterTrace(
+      'gemini',
+      `thinking level selected (picker: ${JSON.stringify(label)}; after reload: ${JSON.stringify(applied)})`,
+    );
+    return plan.notice ?? null;
+  }
 
   /**
    * Upload a large buffer to Gemini as a real file attachment. Gemini does not
@@ -911,9 +1000,20 @@ export class GeminiAdapter
     // Step 0: Select the reasoning mode (thinking level). Gemini persists the
     // last-used thinking level, so the requested one (e.g. `deep-think` →
     // "Deep Think") must be selected explicitly on every submit.
+    const notices: CapabilityNotice[] = [];
+    adapterTrace(
+      'gemini',
+      `submitPrompt mode=${options?.mode ?? '-'} deepResearch=${options?.deepResearch === true}`,
+    );
     if (options?.mode) {
-      await this.selectThinkingLevel(frame, options.mode);
+      const notice = await this.selectThinkingLevel(frame, options.mode);
+      if (notice) notices.push(notice);
     }
+    const countUserTurns = () =>
+      frame
+        .evaluate(() => document.querySelectorAll('user-query, .user-query').length)
+        .catch(() => 0);
+    const baselineUserTurns = await countUserTurns();
 
     // Step 1: Put the prompt into the composer. A very large prompt won't fit in
     // the composer (and would blow the model context), so upload it as a real
@@ -940,12 +1040,14 @@ export class GeminiAdapter
       await this.typeIntoInput(frame, prompt);
     }
 
+    adapterTrace('gemini', 'prompt typed; submitting');
     // Step 2: Click the send button, fall back to pressing Enter.
     try {
       await this.clickSubmit(frame);
     } catch {
       await frame.page().keyboard.press('Enter');
     }
+    adapterTrace('gemini', 'submitted; polling for the reply');
 
     // Step 3: Yield 'started' event
     yield { event: 'started', timestamp: new Date() } as ChatStreamEvent;
@@ -970,8 +1072,79 @@ export class GeminiAdapter
     const stabilityThresholdMs = patient ? 30000 : 2000;
     const maxWaitForResponseMs = patient ? timeout : Math.min(timeout, 30000);
 
+    let researchStarted = false;
+    let lastTraceAt = 0;
+    let submitLanded = false;
+    const submitDeadline = Date.now() + 60000;
     while (Date.now() - startTime < timeout) {
+      // The prompt must land (a new user turn) within a minute, whatever the
+      // mode, or a patient wait becomes a silent hang until the timeout.
+      if (!submitLanded) {
+        submitLanded = (await countUserTurns()) > baselineUserTurns;
+        if (!submitLanded && Date.now() > submitDeadline) {
+          throw ChatError.streamingError(
+            `Gemini did not accept the prompt within 60s (no new turn). Page state: ${await describeComposerState(frame)}`,
+          );
+        }
+      }
+      // Deep research first answers with a research plan and waits for the
+      // user to press "Start research"; until then nothing runs. Press it once
+      // (the plan text is not the answer, so the poll resets after it).
+      if (options?.deepResearch === true && !researchStarted) {
+        researchStarted = await frame
+          .evaluate(() => {
+            const buttons = Array.from(document.querySelectorAll('button')) as HTMLElement[];
+            const start = buttons.find(
+              b =>
+                b.getClientRects().length > 0 &&
+                /^start research$/i.test((b.innerText || b.textContent || '').trim()),
+            );
+            if (!start) return false;
+            start.click();
+            return true;
+          })
+          .catch(() => false);
+        if (researchStarted) {
+          lastContent = '';
+          responseAppeared = false;
+          lastChangeTime = Date.now();
+          await new Promise(r => setTimeout(r, 2000));
+          continue;
+        }
+      }
       const content = await this.extractLastResponseContent(frame);
+      if (Date.now() - lastTraceAt > 10000) {
+        lastTraceAt = Date.now();
+        // Counts and timings only: never page text in a trace.
+        const dom = await frame
+          .evaluate(() => {
+            const turns = document.querySelectorAll('model-response, .model-response');
+            const last = turns[turns.length - 1] as HTMLElement | undefined;
+            const net = (performance.getEntriesByType('resource') as PerformanceResourceTiming[])
+              .filter(e => /StreamGenerate|batchexecute/.test(e.name))
+              .slice(-3)
+              .map(
+                e =>
+                  `${e.name.split('?')[0].split('/').pop()}:${Math.round(e.startTime)}+${Math.round(e.duration)}ms`,
+              );
+            const dialogs = Array.from(
+              document.querySelectorAll(
+                '[role="dialog"], [role="alertdialog"], mat-dialog-container',
+              ),
+            ).filter(e => e.getClientRects().length > 0).length;
+            return (
+              `turns=${turns.length} uq=${document.querySelectorAll('user-query').length} ` +
+              `lastChars=${(last?.innerText || '').trim().length} url=${location.pathname} ` +
+              `net=${JSON.stringify(net)} dialogs=${dialogs}`
+            );
+          })
+          .catch(e => String(e));
+        adapterTrace(
+          'gemini',
+          `poll: chars=${content.length} appeared=${responseAppeared} landed=${submitLanded} ` +
+            `sinceChange=${Date.now() - lastChangeTime}ms ${dom}`,
+        );
+      }
 
       // Deep Think runs asynchronously: Gemini parks a placeholder ("I'm on it.
       // Responses with Deep Think can take some time… Generating your response…
@@ -1008,8 +1181,30 @@ export class GeminiAdapter
           break;
         }
       } else if (!responseAppeared && Date.now() - startTime > maxWaitForResponseMs) {
-        // No response appeared within the grace period — give up
-        break;
+        // No response appeared within the grace period. That is an error, not
+        // an empty answer (an empty `completed` printed as a blank reply).
+        throw ChatError.streamingError(
+          `Gemini started no reply within ${Math.round(maxWaitForResponseMs / 1000)}s of accepting the prompt. ` +
+            `Page state: ${await describeComposerState(frame)}`,
+          true,
+        );
+      }
+
+      // Every mode, Deep Think and Deep research included, opens a reply turn
+      // (`<model-response>`, with a plan or a "thinking" header) within
+      // seconds. None after two minutes means the prompt was accepted into
+      // the transcript but never answered (observed 2026-12-02 after the mode
+      // picker was used): fail then instead of waiting out a patient timeout.
+      if (submitLanded && !responseAppeared && Date.now() - startTime > 120000) {
+        const turns = await frame
+          .evaluate(() => document.querySelectorAll('model-response, .model-response').length)
+          .catch(() => 0);
+        if (turns === 0) {
+          throw ChatError.streamingError(
+            `Gemini accepted the prompt but opened no reply turn within 120s. Page state: ${await describeComposerState(frame)}`,
+            true,
+          );
+        }
       }
 
       if (responseAppeared) {
@@ -1032,7 +1227,12 @@ export class GeminiAdapter
     // chips get inserted — so accumulating the deltas duplicates the whole answer.
     // The consumer prefers `content` over the accumulated deltas (matches the
     // ChatGPT adapter). Without this, `--no-stream` reviews came out 2-3× repeated.
-    yield { event: 'completed', durationMs, content: lastContent } as ChatStreamEvent;
+    yield {
+      event: 'completed',
+      durationMs,
+      content: lastContent,
+      ...(notices.length > 0 ? { notices } : {}),
+    } as ChatStreamEvent;
   }
 
   /**
@@ -2019,6 +2219,11 @@ export class GeminiAdapter
     const page = frame.page();
     let toggled = false;
 
+    // Strategy 0 (observed 2026-12-02): the composer's "Upload & tools"
+    // button opens a menu whose "More tools" row opens a submenu of
+    // `menuitemcheckbox` rows: Canvas, "Deep research", Guided learning.
+    toggled = await this.enableDeepResearchViaMoreTools(frame);
+
     // Strategy 1: Click "Tools" button then "Deep Research" menu item
     const toolsSelectors = [
       'button:has-text("Tools")',
@@ -2026,7 +2231,7 @@ export class GeminiAdapter
       '[role="button"]:has-text("Tools")',
     ];
 
-    for (const toolsSel of toolsSelectors) {
+    for (const toolsSel of toggled ? [] : toolsSelectors) {
       const toolsBtn = await frame.$(toolsSel);
       if (toolsBtn) {
         await toolsBtn.click();
@@ -2118,10 +2323,14 @@ export class GeminiAdapter
           });
         })
         .catch(() => [] as string[]);
-      throw ChatError.elementNotFound(
-        'Deep Research toggle',
-        `Tried Tools → Deep Research menu and direct selectors. Elements: ${JSON.stringify(diagElements)}`,
-      );
+      throw ChatError.capabilityUnavailable({
+        capability: 'deep-research',
+        requested: 'Deep research',
+        reason: 'not_offered',
+        message:
+          'Gemini offers no Deep research option on this account (tried Upload & tools → ' +
+          `More tools, Tools, and direct toggles; elements: ${JSON.stringify(diagElements)})`,
+      });
     }
 
     // Take a screenshot to verify deep research mode is active
@@ -2151,6 +2360,39 @@ export class GeminiAdapter
     // Delegate to standard submitPrompt for streaming
     for await (const event of this.submitPrompt(frame, query, { timeout, deepResearch: true })) {
       yield event;
+    }
+  }
+
+  /**
+   * Turn on Deep research through "Upload & tools" → "More tools" →
+   * `menuitemcheckbox` "Deep research" (2026-12-02 UI). Leaves it on when it
+   * already is.
+   *
+   * @returns true when Deep research is now on
+   */
+  private async enableDeepResearchViaMoreTools(frame: Frame): Promise<boolean> {
+    const page = frame.page();
+    try {
+      const tools = frame.locator('button[aria-label="Upload & tools"]').first();
+      await tools.waitFor({ state: 'visible', timeout: 15000 });
+      await tools.click();
+      const more = frame.locator('[role="menuitem"]', { hasText: /^\s*More tools/ }).first();
+      await more.waitFor({ state: 'visible', timeout: 5000 });
+      await more.click();
+      const research = frame
+        .locator('[role="menuitemcheckbox"]', { hasText: /^\s*Deep research/i })
+        .first();
+      await research.waitFor({ state: 'visible', timeout: 5000 });
+      if ((await research.getAttribute('aria-checked')) !== 'true') {
+        await research.click();
+      }
+      await page.waitForTimeout(500);
+      await page.keyboard.press('Escape').catch(() => undefined);
+      return true;
+    } catch {
+      await page.keyboard.press('Escape').catch(() => undefined);
+      await page.keyboard.press('Escape').catch(() => undefined);
+      return false;
     }
   }
 

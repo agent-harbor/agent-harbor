@@ -105,7 +105,18 @@ DESCRIPTION
     3. Stdin (piped): auto-detected when stdin is not a TTY
 
   Default selection: picks the first service in the configured preference
-  list that has an authenticated browser profile.
+  list that has an authenticated browser profile. Among several profiles for
+  one service, the choice follows Agent-Browser-Profiles.md § "Profile Naming
+  and Resolution", including its account-capability cooldowns.
+
+  Missing capabilities: when the signed-in account does not offer the
+  requested level or mode right now (ChatGPT's Pro step, Gemini's retired Deep
+  Think, Grok's DeepSearch), the answer is produced at the highest level
+  offered and the result header names the substitution, e.g.
+  `[Chatgpt] (Extra High (Pro unavailable: quota_exhausted), 41.2s)`. With
+  nothing to fall back to (a usage limit; Deep research in a ChatGPT temporary
+  chat, which does not offer it) the provider fails with a message naming the
+  profile, and the other providers of an `--all` fan-out still answer.
 
   Answer format: the answer (stdout, `-o`, and `content` in `--json`) is the
   service's reply as GitHub-flavoured Markdown, keeping headings, lists,
