@@ -251,7 +251,6 @@ function OptionList(props: {
                 data-option={o}
                 aria-disabled={available() ? undefined : 'true'}
                 aria-describedby={available() ? undefined : `${id()}-reason`}
-                class="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
                 classList={{ 'opacity-50': !available() }}
                 onClick={event => {
                   // The selection decides what is checked: an unavailable
@@ -297,7 +296,7 @@ function OptionList(props: {
                   {reference => (
                     <button
                       type="button"
-                      class="cursor-pointer border-0 bg-transparent p-0 text-xs text-brand underline hover:no-underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                      class="cursor-pointer border-0 bg-transparent p-0 text-xs text-brand underline hover:no-underline focus-ring"
                       data-testid="related-choose-requirement"
                       onClick={() => props.onChooseRequirement(reference)}
                     >
@@ -415,7 +414,7 @@ function Matrix(props: {
                         title={column().description}
                         data-testid="related-matrix-cell"
                         data-available={can() ? 'true' : 'false'}
-                        class="flex min-h-8 w-full items-center justify-center rounded border text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                        class="flex min-h-8 w-full items-center justify-center rounded border text-xs focus-ring"
                         classList={{
                           'cursor-pointer border-bdr-interactive bg-surface-input text-primary hover:bg-surface-hover':
                             can() && !chosen(),
