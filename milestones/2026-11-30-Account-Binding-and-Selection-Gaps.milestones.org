@@ -5,7 +5,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: ABG-M1 is done. Each milestone brings code that diverges from an account-selection or session-binding spec into line with it; take them in any order, each beginning with its failing test.
+  :next_steps: ABG-M1: the launched fork and the switch ordering are done; the process, --btw and ACP fork forms remain untested. Each milestone brings code that diverges from an account-selection or session-binding spec into line with it; take them in any order, each beginning with its failing test.
   :last_updated: 2026-12-01
   :executive_summary: Planned: gaps between the account-selection and session-binding specs and the code (ABG-M1).
   :current_milestone: ABG-M1
@@ -23,7 +23,7 @@
 
 ** ABG-M1: A fork follows its parent's current account, and a switch writes the affinity record first
    :PROPERTIES:
-   :status: done
+   :status: in_progress
    :depends_on:
    :executor: arch:hub-ha-proxy@hub-ha (branch abg-m1; taken 2026-12-01 at hub-ha's request, approved by selection-and-accounts, because FHA-M12 depends on it)
    :END:
@@ -35,16 +35,27 @@
    step 3; no selection or admission semantics change.
 
 *** Deliverables
-    - [X] The capture-session opening carries =forked_from= (the parent's AH session id) for a process fork, an in-place =--btw= fork and an ACP =session/fork=, and the proxy answers it from the parent's affinity record at step 2, after the session's own record and the conversation record ([[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]] § Which account a session gets, § Affinity, § The capture-session request).
+    - The capture-session opening carries =forked_from= (the parent's AH session id), and the proxy answers it from the parent's affinity record at step 2, after the session's own record and the conversation record ([[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]] § Which account a session gets, § Affinity, § The capture-session request):
+      - [X] a fork launched as its own session (a =SessionForker= fork: its session row's =forked_from_session_id=, sent by =crates/ah-cli/src/agent/start.rs=); tested end to end at the proxy and on the device.
+      - [ ] a process fork (=claude -p --resume --fork-session=, =codex exec fork=, =crates/ah-agents/src/agent_fork/process.rs=): it spawns the agent CLI with the environment its caller supplies; whether it opens a capture session of its own, and so sends =forked_from=, is not tested.
+      - [ ] an in-place =--btw= fork: not tested; it runs inside the parent's agent, behind its relay.
+      - [ ] an ACP =session/fork=: not tested; it runs inside the parent's agent process.
     - [X] A runtime switch writes the =session-affinity= record before it rewrites =session.json= (today =rebind= in =crates/llm-api-proxy/src/remote/injection.rs= calls =CaptureSession::rebind= and then =record_affinity=), and a capture session reloaded with a =session.json= account that differs from its affinity record is bound to the affinity record's account (§ Affinity).
 
-   Scope of the first deliverable as built: every launch that opens its own
-   capture session sends =forked_from= from its session row's
-   =forked_from_session_id= (=crates/ah-cli/src/agent/start.rs=), and the
-   proxy answers it at step 2. The in-place =--btw= fork and an ACP
-   =session/fork= run inside the parent's agent, behind its relay and
-   capture session, so they open no capture session of their own and are on
-   the parent's current account already; that was not tested separately.
+   A deliberate tightening the operator sees: a fork of a parent whose
+   account is at its concurrency bound, or refused by the 5-hour or weekly
+   gate, does not continue on the parent's account. It spills to the scored
+   selection and starts without the parent's prompt cache. As step 4's live
+   window lengthens (MAS-AREQ10, EWS14), more accounts sit at their bound,
+   and such spills grow more frequent.
+
+   Mixed rollout degrades to today's behaviour, with no error: a device
+   older than ABG-M1 sends no =forked_from= and its fork is answered by the
+   device hint, as before (every existing selection test opens without the
+   field); a proxy older than ABG-M1 refuses the field as unknown, and the
+   device opens once more without it, as for =continues_native_session=
+   (=a_fork_child_names_its_parent= tests that retry decision). A launch
+   with no parent omits the field (=skip_serializing_if=), never =null=.
 
 *** Verification
     - test_name: a_fork_after_a_switch_starts_on_the_parents_current_account

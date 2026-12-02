@@ -138,7 +138,16 @@ In order; the first that applies wins:
    rather than starting one (the new capture session still counts as live
    load while it is used). Only the opening AH session's own record continues
    a session: the parent's record that a fork child names in `forked_from`
-   starts a new session on its account, however live the parent is. A hint
+   starts a new session on its account, however live the parent is. This is
+   a deliberate tightening the operator sees: a fork of a parent whose
+   account is at its bound, or refused by the 5-hour or weekly gate, does not
+   continue on the parent's account, but spills to the scored selection and
+   starts without the parent's prompt cache, and as step 4's live window
+   lengthens (MAS-AREQ10) such spills grow more frequent. A device or proxy
+   older than `forked_from` degrades to the behaviour before it, with no
+   error: an older device sends no `forked_from` (its fork is answered by the
+   device hint), and an older proxy refuses the field as unknown, so the
+   device opens once more without it, as for `continues_native_session`. A hint
    that starts a new session is honoured only when its
    account is below its concurrency bound (the bound of
    [Credentials-Management.md § Five-hour admission](Credentials-Management.md#mas-admission),
