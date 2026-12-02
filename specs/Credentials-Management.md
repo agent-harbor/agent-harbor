@@ -6774,8 +6774,9 @@ A session's account association is persisted in:
   `SessionAccountSwitched` events with secret-redacted account labels/fingerprints so replaying an
   `.ahr` archive reconstructs the full account lineage). A seed from a parent on another server
   takes the parent's history exposure from the server's account handoff (the one a leadership
-  migration carries), not from the `.ahr`; pending operator approval (FM2 Spec Changes record 17,
-  [Persistent-Agents.md](Persistent-Agents.md#seeding-a-session));
+  migration carries), not from the `.ahr` (☐ not built yet; FM2 Spec Changes record 17,
+  [Persistent-Agents.md](Persistent-Agents.md#seeding-a-session); _Approved 2026-12-01 by ZK
+  (record 17)._);
 - The live daemon session registry, which queries active (`Live` / `Resuming`) sessions per account
   to populate `ah_credentials::selection::AccountCandidate.concurrent_sessions` with real live
   counts.

@@ -237,15 +237,14 @@ path.
 starts with the parent's persisted account affinity, and the launch re-binds it
 within its own repository policy as a continuation's launch does, but no test
 seeds into a repository whose policy is disjoint from the parent's); a parent on
-another server hands over no history exposure (the first pending block below
-proposes that it does, through the account handoff of a leadership migration); and
+another server hands over no history exposure (the block below
+says it does, through the account handoff of a leadership migration); and
 a seeded launch with a server target (`--server`, `--api-base-url`)
 or `--acp` is refused, because the seed is written and carried only by a launch
 on this machine.
 
-**Pending operator approval (FM2 slice S3, 2026-11-29; rewritten 2026-12-01).** FM2
-Spec Changes record 17 proposes this reading of "It inherits the parent's repository
-history"; it is not built, and an operator ruling replaces it. A parent's history
+**A seeded parent's history exposure.** ☐ Not built yet. This is the reading of "It
+inherits the parent's repository history" (FM2 Spec Changes record 17). A parent's history
 exposure is the set of repositories whose history its context saw
 (`history_exposed_repositories` of its account affinity). A seed takes it, with the
 parent's account, from the same account handoff that
@@ -280,6 +279,8 @@ that was parked or removed, or whose history came from the parent's own parent, 
 no trace in it). The current build hands over no history exposure for a parent on
 another server: it inherits that parent's account when permitted, from
 `accountAffinity`, and nothing else of its affinity.
+
+_Approved 2026-12-01 by ZK (record 17)._
 
 **Where `--json` reports the coverage.** A seeded launch's `--json` output is the
 launcher's usual single JSON object, which gains two fields: `seededFrom`, the
