@@ -401,6 +401,10 @@ test-mock = []
 
 [dependencies]
 
+# SDS-AREQ15: `ah server export-key` writes the daemon key as an age secret
+# (agenix), to X25519 or SSH recipients.
+age = { version = "0.11", features = ["ssh"] }
+
 # AH core dependencies
 agent-browser-profiles = { workspace = true }
 agent-browser-profiles-utils = { workspace = true }
@@ -425,7 +429,6 @@ ah-activation-store = { workspace = true }
 # tool call's arguments (`ah_active_proxy::shield::contains_token`). Default
 # features only; `llm-api-proxy`, which ah-cli already links, links it too.
 ah-active-proxy = { workspace = true }
-ah-memory-guard = { workspace = true }
 
 # UI and TUI dependencies
 ah-agent-activity = { workspace = true }
@@ -541,6 +544,7 @@ ah-macos-install-check = { workspace = true }
 # chat-completions answers with the helper `HttpManagerLlm` uses
 # (`ah_manager_agent::openai_chat`); already linked through ah-rest-server.
 ah-manager-agent = { workspace = true }
+ah-memory-guard = { workspace = true }
 ah-mux = { workspace = true, features = ["ah-native"] }
 ah-mux-core = { workspace = true }
 ah-named-starting-points = { workspace = true }
@@ -571,13 +575,6 @@ ah-project-materializer = { workspace = true }
 # Session prompt assembly (base prompt, role prompt, `[[prompt_fragments]]`),
 # shared with the REST server (Enabled-Practices EP2).
 ah-prompt-assembly = { workspace = true }
-# WA3b: `ah agent workspace finish-subset` carries out a session subset's
-# finishing plan inside its branch (`ah_session_subset::finish_subset`).
-ah-session-subset = { workspace = true }
-# Agent Session Supervision §3.3: the daemon reads the `[supervision]` keys
-# and hands them to the runners it starts (`daemon::supervision_settings`).
-ah-session-supervision = { workspace = true }
-ah-unix-image = { workspace = true }
 
 # HTTP client
 ah-proxy-ca-custody = { workspace = true }
@@ -612,6 +609,12 @@ ah-screen-activity = { workspace = true }
 ah-secret-prompt = { workspace = true }
 ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
 ah-server = { workspace = true }
+# WA3b: `ah agent workspace finish-subset` carries out a session subset's
+# finishing plan inside its branch (`ah_session_subset::finish_subset`).
+ah-session-subset = { workspace = true }
+# Agent Session Supervision §3.3: the daemon reads the `[supervision]` keys
+# and hands them to the runners it starts (`daemon::supervision_settings`).
+ah-session-supervision = { workspace = true }
 ah-snapshot-service = { workspace = true }
 ah-ssh-bridge = { workspace = true, features = ["real-ssh"] }
 ah-starting-point = { workspace = true }
@@ -621,6 +624,7 @@ ah-static-inject = { workspace = true }
 ah-sudo-broker = { workspace = true }
 ah-tui = { workspace = true }
 ah-tui-multiplexer = { workspace = true }
+ah-unix-image = { workspace = true }
 # M2 `ah logout` locks the local vault via ah-vault's session lock; `ah login`
 # checks vault presence to decide whether there is anything to lock.
 ah-vault = { workspace = true }
