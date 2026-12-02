@@ -713,6 +713,16 @@ slow-timeout = { period = "60s", terminate-after = 2, grace-period = "10s" }
 filter = 'package(=ah-cli) & binary(=idle_wrapper_wakeups)'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
+# SDS3's keying end-to-end test starts a real daemon, launches an agent
+# directly and one in the sandbox, and runs an offline command, all on one
+# keyed `daemon.sqlite`. It ran 43-50 s on gpu-server-002 at load 17-24 and
+# exceeded the default 2 × 30 s cut at load ~45 (hub-perf-roster, 2026-12-02):
+# its time is process start-up under load, not a hang. 60 s × 3 keeps a hang
+# caught.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=sds3_keying_end_to_end)'
+slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
+
 # RA-M3's `fifty_wrappers_make_one_hub_connection` holds fifty wrapper feeds
 # idle for 5 minutes by design (the plan's verification counts the hub
 # requests over that window), after starting a hub and a workstation daemon:
