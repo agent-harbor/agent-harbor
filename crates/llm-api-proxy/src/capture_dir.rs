@@ -14,6 +14,11 @@
 //! tightens the existing ones of this user from `request-capture/` down to
 //! the session's. `agent-harbor/` itself is left as it is: other features keep
 //! their own directories under it, and listing it shows only their names.
+//!
+//! The launch's long-lived process holds its directory with a BSD lock for
+//! the session's whole life ([`hold_launch_dir`]), so the `/tmp` cleaner,
+//! which ages files at ten days, does not delete the CA copy the agent's
+//! trust variables name while the session still runs.
 
 use std::io;
 use std::path::Path;
@@ -66,6 +71,84 @@ pub fn create_private_dir_all_under(dir: &Path, root: &Path) -> io::Result<()> {
 #[cfg(not(unix))]
 pub fn create_private_dir_all_under(dir: &Path, _root: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)
+}
+
+/// A launch's hold on its directory: while it lives, the age-based cleaners
+/// that honour BSD locks leave the directory and everything in it alone.
+///
+/// The launch's directory is under `$TMPDIR` by default, and the session
+/// reads files from it long after the launch wrote them: the agent's trust
+/// variables name the CA copy in it (`remote-proxy-ca.pem`, `ca.pem`), and
+/// Node reads `NODE_EXTRA_CA_CERTS` each time a process starts. systemd's
+/// `tmp.conf` ages `/tmp` at ten days, so an untouched file there is deleted
+/// while a long session still needs it.
+///
+/// `systemd-tmpfiles` takes an exclusive BSD lock (`flock(2)`) on each
+/// directory before it removes anything in it. If any other process holds a
+/// lock on that directory, it skips the directory and everything below it.
+/// `tmpfiles.d(5)` documents this for exactly this use: "Applications may use
+/// this to temporarily exclude certain directory subtrees from the aging
+/// algorithm"
+/// (<https://www.freedesktop.org/software/systemd/man/latest/tmpfiles.d.html>).
+/// The hold is that lock, shared, on a descriptor that is not inherited
+/// (`O_CLOEXEC`). The kernel releases it when the process exits, so after
+/// the session the directory ages as before.
+#[derive(Debug)]
+pub struct LaunchDirHold {
+    /// The locked directory. Closing it releases the lock.
+    #[cfg(unix)]
+    _dir: std::fs::File,
+}
+
+/// Hold `dir` for as long as the returned value lives ([`LaunchDirHold`]).
+/// The launch's long-lived process calls it once it has created `dir`, and
+/// keeps the value until the agent has exited: the device relay in remote
+/// mode, the capture wrapper in local mode.
+///
+/// A lock that cannot be taken is returned as an error. The launch logs it
+/// and goes on, since the session works without the hold until a cleaner
+/// runs. The lock is taken without waiting: the cleaner holds its exclusive
+/// lock only while it removes entries, and a directory it is removing is not
+/// one this launch can use anyway. On a platform without BSD locks this does
+/// nothing.
+pub fn hold_launch_dir(dir: &Path) -> io::Result<LaunchDirHold> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::io::AsRawFd as _;
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(dir)?;
+        // SAFETY: `flock` on a descriptor this function owns, which stays
+        // open for the call.
+        if unsafe { libc::flock(opened.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(LaunchDirHold { _dir: opened })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(LaunchDirHold {})
+    }
+}
+
+/// [`hold_launch_dir`], logging a lock that cannot be taken instead of
+/// failing the launch. `None` then: the launch runs without the hold.
+pub fn hold_launch_dir_or_warn(dir: &Path) -> Option<LaunchDirHold> {
+    match hold_launch_dir(dir) {
+        Ok(hold) => Some(hold),
+        Err(error) => {
+            tracing::warn!(
+                dir = %dir.display(),
+                %error,
+                "cannot lock the launch's directory; a /tmp cleaner may delete its files \
+                 (the CA copy among them) while the session runs"
+            );
+            None
+        }
+    }
 }
 
 /// Make `dir` owner-only when it is a directory of this user (not a link)
@@ -187,5 +270,136 @@ mod tests {
             0o755,
             "a linked launch directory is not changed"
         );
+    }
+
+    /// Whether another open of `dir` can take the exclusive BSD lock that
+    /// `systemd-tmpfiles` takes before it removes anything in a directory.
+    /// A separate open is a separate lock holder, even in this process.
+    fn cleaner_could_lock(dir: &Path) -> bool {
+        use std::os::unix::io::AsRawFd as _;
+        let opened = std::fs::File::open(dir).expect("open the directory");
+        // SAFETY: `flock` on a descriptor owned by this function.
+        let locked = unsafe { libc::flock(opened.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+        if !locked {
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EWOULDBLOCK),
+                "the lock is refused because it is held, not for another reason"
+            );
+        }
+        locked
+    }
+
+    /// While a launch holds its directory, the cleaner's exclusive lock is
+    /// refused; a second launch hold is shared and allowed. Once every hold is
+    /// dropped the cleaner can lock it again, so the directory ages after the
+    /// session.
+    #[test]
+    fn a_held_launch_directory_refuses_the_cleaners_lock_until_released() {
+        let temp = tempfile::tempdir().expect("dir");
+        let dir = temp.path().join("claude").join("s1");
+        create_private_dir_all_under(&dir, temp.path()).expect("create");
+        assert!(
+            cleaner_could_lock(&dir),
+            "control: an unheld directory can be locked"
+        );
+
+        let hold = hold_launch_dir(&dir).expect("hold");
+        assert!(
+            !cleaner_could_lock(&dir),
+            "a held directory refuses the cleaner"
+        );
+        let second = hold_launch_dir(&dir).expect("a second, shared hold");
+        drop(hold);
+        assert!(
+            !cleaner_could_lock(&dir),
+            "the remaining hold still keeps it"
+        );
+        drop(second);
+        assert!(cleaner_could_lock(&dir), "released with the last hold");
+    }
+
+    /// A launch directory that does not exist cannot be held, and says so
+    /// (the launch logs it and goes on).
+    #[test]
+    fn a_missing_launch_directory_is_an_error() {
+        let temp = tempfile::tempdir().expect("dir");
+        let error = hold_launch_dir(&temp.path().join("absent")).expect_err("absent");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(hold_launch_dir_or_warn(&temp.path().join("absent")).is_none());
+    }
+
+    /// The real cleaner. `systemd-tmpfiles --clean`, with a rule that ages
+    /// the scratch root at ten days by modification time, removes the
+    /// 30-day-old CA copy of a launch nobody holds. It leaves the one a
+    /// launch holds, and removes that one too once the hold is dropped.
+    /// `--clean` with a rule file needs no privileges for the user's own
+    /// directories. Where the binary is absent (a host without systemd) the
+    /// lock contract above is what holds.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn systemd_tmpfiles_spares_a_held_launch_directory_and_cleans_it_once_released() {
+        let Some(tmpfiles) = systemd_tmpfiles() else {
+            tracing::warn!(
+                "systemd-tmpfiles is not installed here; the lock contract test covers this"
+            );
+            return;
+        };
+        let temp = tempfile::tempdir().expect("dir");
+        let root = temp.path().join("request-capture");
+        let held = root.join("claude").join("held");
+        let free = root.join("claude").join("free");
+        let month_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86_400);
+        for dir in [&held, &free] {
+            create_private_dir_all_under(dir, &root).expect("create");
+            std::fs::write(dir.join("remote-proxy-ca.pem"), "CA").expect("write");
+            for path in [dir.join("remote-proxy-ca.pem"), dir.to_path_buf()] {
+                std::fs::File::open(&path).expect("open").set_modified(month_ago).expect("age");
+            }
+        }
+        // `m`/`M`: age files and directories by their modification time
+        // alone; this test cannot set a change time back.
+        let rules = temp.path().join("rules.conf");
+        std::fs::write(&rules, format!("d {} - - - mM:10d\n", root.display())).expect("rules");
+        let clean = || {
+            let status = std::process::Command::new(&tmpfiles)
+                .arg("--clean")
+                .arg(&rules)
+                .status()
+                .expect("run systemd-tmpfiles");
+            assert!(status.success(), "systemd-tmpfiles --clean: {status}");
+        };
+
+        let hold = hold_launch_dir(&held).expect("hold");
+        clean();
+        assert!(
+            !free.join("remote-proxy-ca.pem").exists(),
+            "control: the cleaner removed the unheld launch's CA copy"
+        );
+        assert!(
+            held.join("remote-proxy-ca.pem").exists(),
+            "the held launch keeps its CA copy"
+        );
+
+        drop(hold);
+        clean();
+        assert!(
+            !held.join("remote-proxy-ca.pem").exists(),
+            "once released, the launch's directory ages as before"
+        );
+    }
+
+    /// `systemd-tmpfiles` on `PATH`, else where NixOS and other distributions
+    /// install it.
+    #[cfg(target_os = "linux")]
+    fn systemd_tmpfiles() -> Option<std::path::PathBuf> {
+        let on_path = std::env::var_os("PATH")
+            .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+            .unwrap_or_default();
+        on_path
+            .into_iter()
+            .chain(["/run/current-system/sw/bin", "/usr/bin", "/bin"].map(Into::into))
+            .map(|dir: std::path::PathBuf| dir.join("systemd-tmpfiles"))
+            .find(|candidate| candidate.is_file())
     }
 }
