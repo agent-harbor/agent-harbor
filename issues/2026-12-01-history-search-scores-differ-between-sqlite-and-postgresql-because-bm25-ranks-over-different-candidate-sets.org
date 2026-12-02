@@ -1,0 +1,80 @@
+#+TITLE: History search scores differ between SQLite and PostgreSQL because bm25 ranks over different candidate sets
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor @ 89f9aa0b22 (hub-ha-history, on agents e9202e85d5)
+  :area: crates/ah-local-db/src/history.rs (rank_with_fts5), crates/ah-local-db/src/history/fts_store.rs (admissible_ids), crates/ah-local-db/src/history/fts_segments.rs (conversation_candidates), crates/ah-local-db/src/history/pg_store.rs, crates/ah-local-db/src/history/query.rs (postgres_terms), crates/ah-local-db/migrations/postgres/20261120000100_history_content_store.up.sql
+  :kind: divergence
+  :severity: low
+  :owner: fsa-mgr (FSA12 PgContentStore, SDS3 segment index); session-search-mgr (Hub-Synced-Session-Search ranking)
+  :milestone: FHA-M3 (found by), not FHA work
+  :source: FHA-M3 (milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org), test history_store_conformance_on_both_backends
+  :END:
+
+* Observed
+
+  The same corpus written to the SQLite history store (=Fts5HistoryStore=) and
+  to the PostgreSQL content store (=PgContentStore=) gives the same hits, the
+  same snippets and the same order, but different scores:
+
+  - On the conversation seam (=/api/v1/history/search=), 20 of 174 searches
+    differ, e.g. =herons=: "Quarterly heron census" scores 1.556 on SQLite and
+    0.0000017 on PostgreSQL. Also =go= and =14=.
+  - On the chat-session seam (=/api/v1/chat-history/sessions?q==), most
+    searches differ, e.g. =tokio=: 2.49 on SQLite, 4.97 on PostgreSQL.
+
+  The order agreed everywhere on that corpus, so FHA-M3's tolerance compares
+  the order and not the score values. With a larger corpus, or queries of
+  several terms with different rarities, the order can differ too.
+
+* Cause
+
+  Both stores rank with FTS5's =bm25= in an in-memory table
+  (=rank_with_fts5=), but each over its own candidate set, and bm25's
+  statistics (document count, term document frequencies, average length) are
+  computed over that set:
+
+  - SQLite admits conversations through the segment index's =history_words=,
+    tokenized =porter unicode61=: Porter-stemmed, so =herons= admits every
+    =heron= conversation. The ranker's own table is unstemmed =unicode61=,
+    so it keeps only the literal matches, but its IDF is computed over the
+    wider set. Chat sessions are ranked from the corpus-wide segment index
+    (=fts_lookup=), not from the candidates.
+  - PostgreSQL admits candidates through =search_vector= under the =simple=
+    configuration (unstemmed) or =pg_trgm= =LIKE=: only conversations that
+    hold the literal term. When every candidate holds the term, FTS5 clamps
+    its IDF to 1e-6, so single-term scores collapse towards zero and the
+    terms of a multi-term query are no longer weighted by rarity.
+
+* Expected
+
+  FHA-M3's deliverable asks that results and ranking match "within a stated
+  tolerance"; the order matches today. A score that means the same on both
+  backends would let a hub move from SQLite to PostgreSQL (FHA-M5's copy)
+  with no visible change in ranking, and would keep multi-term ranking on
+  PostgreSQL weighted by term rarity.
+
+* Options
+
+  1. A stemmed vector on PostgreSQL: a second stored =tsvector= under the
+     =english= configuration with its GIN index (an expand-only migration),
+     used for the word terms, so PostgreSQL admits the stemmed superset
+     SQLite admits. Snowball's English stemmer is close to, not the same as,
+     FTS5's Porter, so rare words still differ.
+  2. Ranking statistics independent of the candidate superset: the ranker
+     takes the corpus-wide document count and term frequencies from the store
+     (FTS5 =fts5vocab= on SQLite, =ts_stat= or a counts query on PostgreSQL)
+     and computes bm25 itself instead of FTS5's =bm25()= over the
+     candidates. This changes SQLite's scores too, and the chat seam would
+     have to rank the same way.
+  3. Keep the order-only guarantee and document that scores are
+     backend-relative (today's state).
+
+* Evidence
+
+  =crates/ah-local-db/tests/history_store_conformance.rs= (commit
+  =89f9aa0b22=) records every divergence; with the score comparison put back
+  into =assert_same_hits= it reports the cases above (run on 2026-12-01 against
+  the ephemeral PostgreSQL of =scripts/with-ephemeral-postgres.sh=).

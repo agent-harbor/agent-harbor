@@ -753,6 +753,13 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 timestamp: 1023,
             }),
         ),
+        (
+            "RunnerReport",
+            SessionEvent::RunnerReport(SessionRunnerReportEvent {
+                report_json: b"report_json".to_vec(),
+                timestamp: 1024,
+            }),
+        ),
     ]
 }
 

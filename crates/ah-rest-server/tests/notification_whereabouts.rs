@@ -10,6 +10,10 @@
 //!   1. presence_device_at_screen_follows_reports
 //!   2. presence_state_filter_matches_active_and_idle
 //!
+//! and from § A.12 (lock and idle from ah-background):
+//!
+//!   3. background_lock_applies_only_to_same_session_clients
+//!
 //! **The one substituted component.** In test 2 the route the filter picks
 //! delivers to a webhook whose receiver is a loopback `wiremock` server, used
 //! only to see which route fired; webhook delivery itself is A.7's and tested
@@ -321,4 +325,74 @@ async fn presence_state_filter_matches_active_and_idle() {
     .await;
     publish().await;
     assert_eq!(receiver.received_requests().await.unwrap().len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 3. background_lock_applies_only_to_same_session_clients
+// ---------------------------------------------------------------------------
+/// ah-background's report (`surface: "background"`) applies only to the
+/// clients that echo its OS login session id (Notification-Routing.md
+/// § Whereabouts, "Lock and idle from ah-background"): its lock makes them
+/// away, and input anywhere in that session keeps them at the screen. A client
+/// outside the session (a TUI over SSH) keeps its own signals, and the
+/// background report is never a screen itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn background_lock_applies_only_to_same_session_clients() {
+    let boot = boot().await;
+    let http = reqwest::Client::new();
+    const SESSION: &str = "login-session-7";
+    let linked = |input_secs_ago: i64| {
+        let mut r = report("laptop-browser", true, input_secs_ago, None);
+        r["os_session_id"] = json!(SESSION);
+        r
+    };
+    let ssh_tui = |input_secs_ago: i64| {
+        let mut r = report("laptop-tui", true, input_secs_ago, None);
+        r["surface"] = json!("tui");
+        r["front_end_id"] = json!("ah-tui");
+        r
+    };
+    let background = |locked: Option<bool>, idle_secs: i64| {
+        let mut r = report("laptop-background", true, idle_secs, locked);
+        r["surface"] = json!("background");
+        r["front_end_id"] = json!("ah-gui");
+        r["os_session_id"] = json!(SESSION);
+        r
+    };
+    for (client, body) in [
+        ("tab", linked(5)),
+        ("tui-ssh", ssh_tui(5)),
+        ("bg", background(Some(false), 5)),
+    ] {
+        assert_eq!(put(&http, &boot.addr, client, &body).await.status(), 200);
+    }
+    let mut at = present(&boot, 120);
+    at.sort();
+    assert_eq!(
+        at,
+        vec!["tab".to_string(), "tui-ssh".to_string()],
+        "the background report is never a screen"
+    );
+
+    // The session locks: the linked tab is away, the SSH TUI is not.
+    put(&http, &boot.addr, "bg", &background(Some(true), 5)).await;
+    assert_eq!(present(&boot, 120), vec!["tui-ssh".to_string()]);
+
+    // It unlocks: the tab is back.
+    put(&http, &boot.addr, "bg", &background(Some(false), 5)).await;
+    let mut at = present(&boot, 120);
+    at.sort();
+    assert_eq!(at, vec!["tab".to_string(), "tui-ssh".to_string()]);
+
+    // Nobody touched either client for 10 minutes, but the user typed in
+    // another application 5 s ago: the linked tab is at the screen, the
+    // SSH TUI is idle.
+    put(&http, &boot.addr, "tab", &linked(600)).await;
+    put(&http, &boot.addr, "tui-ssh", &ssh_tui(600)).await;
+    put(&http, &boot.addr, "bg", &background(Some(false), 5)).await;
+    assert_eq!(present(&boot, 120), vec!["tab".to_string()]);
+
+    // A background report that cannot tell the lock (`null`) locks nobody.
+    put(&http, &boot.addr, "bg", &background(None, 5)).await;
+    assert_eq!(present(&boot, 120), vec!["tab".to_string()]);
 }

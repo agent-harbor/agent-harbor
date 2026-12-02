@@ -65,6 +65,35 @@ impl BackupDatabaseArgs {
     }
 }
 
+/// A read-only connection to the daemon database at `database` (an absolute
+/// path to an existing file), keyed as the file needs: the path is declared
+/// a daemon's database, whatever this process's own default is, so its key
+/// is loaded for it — read-only, as an opener never creates or replaces a
+/// key. Shared by `backup-database` and `import-census`, the two commands
+/// that read a daemon's database they do not own.
+///
+/// # Errors
+///
+/// When the file is encrypted and no daemon key can be loaded for it, or the
+/// connection fails.
+pub(crate) async fn connect_daemon_database_read_only(
+    database: &std::path::Path,
+) -> Result<sqlx::SqliteConnection> {
+    use sqlx::Connection as _;
+    ah_local_db::daemon_db_key::declare_daemon_database(database);
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(database)
+        .read_only(true)
+        .create_if_missing(false)
+        .busy_timeout(std::time::Duration::from_secs(30));
+    let options = ah_local_db::daemon_db_key::keyed_sqlite_connect_options(database, options)
+        .await
+        .with_context(|| format!("opening {}", database.display()))?;
+    sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .with_context(|| format!("connecting to {}", database.display()))
+}
+
 /// Copy `database` to `output` with `VACUUM INTO` on a connection keyed as
 /// the file needs, and check the copy is encrypted exactly when the source
 /// is.
@@ -95,20 +124,8 @@ pub async fn backup_database(
         .to_string();
     let source_plaintext = ah_local_db::sqlite_file_is_plaintext(&database)
         .with_context(|| format!("reading the header of {}", database.display()))?;
-    // The file named here is a daemon's database, whatever this process's own
-    // default is: its key is loaded for it (read-only: an opener never
-    // creates or replaces a key).
-    ah_local_db::daemon_db_key::declare_daemon_database(&database);
-    let options = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(&database)
-        .read_only(true)
-        .create_if_missing(false)
-        .busy_timeout(std::time::Duration::from_secs(30));
-    let options = ah_local_db::daemon_db_key::keyed_sqlite_connect_options(&database, options)
-        .await
-        .with_context(|| format!("opening {}", database.display()))?;
+    let mut connection = connect_daemon_database_read_only(&database).await?;
     let copied = async {
-        let mut connection = sqlx::SqliteConnection::connect_with(&options).await?;
         sqlx::query("VACUUM INTO ?").bind(&output_text).execute(&mut connection).await?;
         connection.close().await
     }
