@@ -335,3 +335,6 @@ turns the new files into review bundles afterwards.
 - 2026-12-02 — Q-1109: the Windows ARM64 leg requires a native ARM64 Bash; emulated AMD64 Bash does not count (not the recommendation).
 - 2026-12-02 — Q-1110: root workspace verification is optional; by default the user's URL over HTTPS or SSH is trusted, with `--trust` or a managed layer as the opt-in.
 - 2026-12-02 — Q-1111: a freshly cloned `.envrc` is auto-trusted only for allow-listed URL prefixes.
+- 2026-12-02 — Q-1112: the bootstrap trusted base is accounted for now.
+- 2026-12-02 — Q-1114: when two voice triggers fire, the earliest verified onset wins.
+- 2026-12-02 — Campaign commits carry only files under milestones/2026-11-25-Spec-Review-Campaign.data and the broker's brief; never repro.lock (coordinator). The stray repro.lock re-pin of d476d67261 is reverted.
