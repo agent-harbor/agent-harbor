@@ -6,6 +6,7 @@
   :last_updated: 2026-11-02
   :current_milestone: H5
   :executive_summary: Implement [[file:../specs/Halt-Discovery.md][Halt-Discovery.md]]: the proxy absorbs Codex's "model is at capacity" overload (HD-AREQ1), a cause-agnostic detector notices sessions that stop sending LLM requests (HD-AREQ2), an opt-in investigator session explains each one and files novel halting mechanisms as issues (HD-AREQ3, HD-AREQ4), and the full LLM traffic can be kept in the session's AHR file (HD-AREQ5).
+  :manager: @anti-halting-mgr
   :END:
 
 * Introduction
@@ -25,6 +26,7 @@
   |-----------+------+--------+-----------+-------|
   | H1-H4 | =gpu-server-001= | =halt-discovery@anti-halting-mgr= | =~/ah/halt-discovery/agent-harbor= | planned |
   | H5 (macOS) | =m4= | =halt-discovery-macos@anti-halting-mgr= | =~/ah/anti-halting-channel/agent-harbor= | completed |
+  | H6 | =gpu-server-002= | =overload-resume@anti-halting-mgr= | =~/ah/overload-resume/agent-harbor= | planned |
 
 * Milestones
 
@@ -642,3 +644,50 @@
       no sweep, and the literal =just test-rust-package= run that verifies it
       was taken at 38-43 GiB free with =CARGO_INCREMENTAL=0=, without lowering
       =AH_TEST_MIN_FREE_DISK_GB= and without faking =AH_TEST_RESOURCE_GUARD=.
+
+** H6: A session stopped by a provider overload resumes on its own
+   :PROPERTIES:
+   :status: planned
+   :depends_on: H1
+   :complexity: medium
+   :END:
+
+*** Goal
+    HD-AREQ6, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § Resuming after an overload the proxy could not absorb]].
+
+*** Deliverables
+    - [ ] Measured with the real Codex binary (the dev shell's pinned version
+      and the newest installed): its request and stream-idle timeouts and
+      retry counts, and whether a request it re-sends after its own timeout
+      opens a fresh proxy budget. Recorded in the spec with the versions.
+    - [ ] The proxy's overload hold ends before the agent's timeout, with a
+      margin, and hands back the retryable error the spec names.
+    - [ ] The proxy publishes the delivered hand-off; the recorder opens an
+      overload-resume episode when the turn then ends.
+    - [ ] The schedule (doubling from =first_interval= to =max_interval=), the
+      provider probe before each prompt, the prompt typed as Agent Harbor
+      input, and the four stop conditions.
+    - [ ] =[anti_halting.overload_resume]= with the spec's keys and defaults;
+      =max_attempts = 0= disables it; durations refuse a bare number.
+    - [ ] A resumed session counted once as a prevented halt (new source in
+      Prevented-Halts-Metric.md's table); exhaustion published as a Class 1
+      line; an open episode suppresses a second silence alarm.
+
+*** Verification
+    Test-first: each test is shown failing on the code before the change.
+    Durations are scaled down through configuration, not by mocking the
+    clock in production code.
+    - The real Codex, recorded by =ah agent record= through the proxy, against
+      the scenario LLM server returning overloads until a set time: the turn
+      ends, the recorder probes, sends the prompt once the server recovers,
+      Codex continues, and the AHR file holds one resume episode counted once.
+    - The same with =max_attempts = 0=: no probe, no prompt, the turn stays
+      ended.
+    - A human keystroke during the wait ends the episode with no prompt sent.
+    - Exhaustion: the server never recovers; exactly =max_attempts= wakes, no
+      prompt, one Class 1 line.
+    - The schedule: wake times follow the doubling and stay at the cap.
+    - The proxy deadline: with the hold longer than the measured agent
+      timeout, the agent sees a timeout (red); with the deadline, it sees the
+      retryable hand-off (green).
+    - Every test proven by a falsifying mutation of the code it guards.

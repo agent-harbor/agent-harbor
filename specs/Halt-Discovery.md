@@ -16,7 +16,7 @@ confirmations, stalls the command-trace shim can see. Sessions still halt for
 reasons none of those detectors cover, and we usually learn about each new one
 only when someone notices a fleet session sitting idle.
 
-This spec adds three things:
+This spec adds four things:
 
 1. The LLM proxy absorbs a provider overload that would otherwise make Codex
    end its turn with "Selected model is at capacity".
@@ -28,6 +28,9 @@ This spec adds three things:
    and files a bug report when the cause is a halting mechanism we have no
    coverage for yet. Optional full capture of the session's LLM traffic in its
    AHR file gives the investigator the evidence it needs.
+4. When the proxy cannot absorb an overload in time and the agent ends its
+   turn on it, Agent Harbor resumes the session by itself once the provider
+   answers again, retrying at growing intervals.
 
 Together these turn halts we have never seen into issue files, so coverage
 grows from what actually happens on real machines.
@@ -68,6 +71,17 @@ It does not file one for a mechanism that is already covered.
 With a configuration option enabled, the session's AHR file holds the full LLM
 proxy traffic: every request and every response the agent exchanged through
 the proxy.
+
+### HD-AREQ6: A session stopped by a provider overload resumes on its own
+
+(operator, 2026-12-02) When the proxy's retries cannot get past a provider
+overload, the proxy gives up before the agent's own timeout would end the
+request, and Agent Harbor later resumes the stopped session by itself with a
+prompt such as "The session was interrupted due to Codex server overload.
+Please resume all work". It retries at growing intervals up to a cap (on the
+order of 15 minutes). A maximum number of resume attempts bounds it: `0`
+disables the feature, and the default is very high, so it is on unless
+switched off.
 
 ## Agent-proposed additions (pending operator confirmation)
 
@@ -202,6 +216,74 @@ it. Both versions re-send a retryable server error (`code: server_error`), and
   inside a real agent **only** on macOS, because on Linux the preload cannot
   take — so macOS coverage of this path is a superset of Linux's rather than
   a gap in it.
+
+## Resuming after an overload the proxy could not absorb
+
+Serves: HD-AREQ6. Codex first; the mechanism is not specific to one agent.
+
+### The proxy gives up before the agent does
+
+The overload hold has a fixed budget today (`OverloadPolicy`, 300 s in
+`crates/llm-api-proxy/src/overload.rs`), set without reference to the
+agent's own limits. Codex has its own request and stream-idle timeouts and
+retry counts (`stream_idle_timeout_ms`, `request_max_retries`,
+`stream_max_retries` in its provider configuration). When Codex's timer fires
+first, Codex sees a timeout instead of the proxy's retryable hand-off.
+
+- **Measure, then set.** The timeouts and retry counts of the Codex versions
+  Agent Harbor supports are measured with the real binary, not taken from
+  documentation, and recorded here with the version. Whether a request Codex
+  re-sends after its own timeout opens a fresh proxy budget is measured too.
+- **The hold ends before the agent's timeout,** with a margin, and the proxy
+  then hands the overload back exactly as § Provider overload absorption
+  says: a retryable `server_error` with a retry-after delay, never a bare
+  `server_is_overloaded`.
+
+### The recorder resumes the session
+
+- **Trigger.** The proxy publishes, on its notification socket, that a
+  session's turn reached the agent as an overload: the budget ran out and the
+  hand-off was delivered. When the agent's turn then ends without further
+  successful LLM traffic, the recorder opens one overload-resume episode for
+  the session.
+- **Schedule.** The recorder waits `first_interval`, then doubles the wait
+  after each attempt up to `max_interval`, and keeps retrying at
+  `max_interval`. Every scheduled wake is one attempt; `max_attempts` bounds
+  them, so it also bounds how long the session is retried.
+- **Probe before prompting.** At each wake, the proxy first checks that the
+  provider answers (one minimal request with the session's own credentials
+  and model). While it is still overloaded, the wake counts as an attempt and
+  no prompt is sent: a resume prompt re-sends the conversation, and one that
+  fails at once wastes it.
+- **Resume.** When the probe succeeds, the recorder types `prompt` into the
+  session as input, the way Agent Harbor's own input replay does (it does not
+  count as a human keystroke for the attendance rule).
+- **Stop.** The episode ends when the agent's LLM traffic succeeds again (a
+  resumed session, counted as below), when a human types into the session,
+  when the session ends, or when `max_attempts` is reached. In the last case
+  a Class 1 line is published on the
+  [notification channel](Agent-Notification-Channel.md) and the session is
+  left as it is.
+- **Count it.** A resumed session is a prevented halt
+  ([Prevented-Halts-Metric.md](Prevented-Halts-Metric.md), source "Resumed
+  after an overload"), one count per episode.
+- **The silence detector.** A silence incident raised while an episode is
+  open links to the episode instead of raising a second alarm.
+
+### Configuration
+
+```toml
+[anti_halting.overload_resume]
+max_attempts = 1000        # 0 disables; at the cap this is about 10 days
+first_interval = "2m"      # humantime; a bare number is refused
+max_interval = "15m"
+prompt = "The session was interrupted due to Codex server overload. Please resume all work. (Sent automatically by Agent Harbor.)"
+```
+
+The defaults are agent-proposed apart from those HD-AREQ6 states (a very
+high `max_attempts`, a cap of about 15 minutes). It applies to every session
+whose LLM traffic goes through the proxy, attended or not: a human who types
+ends the episode.
 
 ## Session silence detection
 
