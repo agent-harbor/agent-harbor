@@ -47,16 +47,17 @@ import {
 } from '@agent-harbor/webui-shared/viewmodel/related-options';
 import type { LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
 
-import type { DescriptionSegment } from '../../lib/description-links';
-import { LinkedDescription } from './LinkedDescription';
+import { LinkifiedText } from '@agent-harbor/webui-shared/components/task-details/LinkifiedText';
+
+import { createDescriptionLinks, type DescriptionLinker } from '../../lib/description-links';
 
 export interface RelatedOptionsFormProps {
   feedbackId: string;
   related: RelatedOptions;
   selection: RelatedSelection;
   onChange: (next: RelatedSelection) => void;
-  /** Cuts an option's description into text and links (`lib/description-links`). */
-  linkify?: ((text: string) => Promise<DescriptionSegment[]>) | undefined;
+  /** Finds the links in an option's description (`lib/description-links`). */
+  linkify?: DescriptionLinker | undefined;
   /** Opens a linked file in the files sidebar. */
   onOpenFile?: ((target: LinkTarget) => void) | undefined;
 }
@@ -215,7 +216,7 @@ function OptionList(props: {
   chosen: ReadonlySet<string>;
   onToggle: (o: number) => void;
   onChooseRequirement: (reference: string) => void;
-  linkify?: ((text: string) => Promise<DescriptionSegment[]>) | undefined;
+  linkify?: DescriptionLinker | undefined;
   onOpenFile?: ((target: LinkTarget) => void) | undefined;
 }): JSX.Element {
   const question = () => props.related.questions[props.q]!;
@@ -273,13 +274,15 @@ function OptionList(props: {
               {option().label}
             </label>
             <Show when={option().description}>
-              <p class="mb-0 ml-6 mt-0.5 max-w-[72ch] text-[13px] text-secondary">
-                <LinkedDescription
-                  text={option().description!}
-                  linkify={props.linkify}
-                  onOpenFile={props.onOpenFile}
-                />
-              </p>
+              {description => (
+                <p class="mb-0 ml-6 mt-0.5 max-w-[72ch] text-[13px] text-secondary">
+                  <Description
+                    text={description()}
+                    linkify={props.linkify}
+                    onOpenFile={props.onOpenFile}
+                  />
+                </p>
+              )}
             </Show>
             <Show when={!available()}>
               <p
@@ -322,7 +325,7 @@ function Matrix(props: {
   pair: MatrixPair;
   selection: RelatedSelection;
   onChoose: (r: number, c: number) => void;
-  linkify?: ((text: string) => Promise<DescriptionSegment[]>) | undefined;
+  linkify?: DescriptionLinker | undefined;
   onOpenFile?: ((target: LinkTarget) => void) | undefined;
 }): JSX.Element {
   const rows = () => props.related.questions[props.pair.row]!;
@@ -382,13 +385,15 @@ function Matrix(props: {
               <th scope="row" class="p-1 text-left align-top font-normal text-primary">
                 {row().label}
                 <Show when={row().description}>
-                  <span class="block text-[13px] text-secondary">
-                    <LinkedDescription
-                      text={row().description!}
-                      linkify={props.linkify}
-                      onOpenFile={props.onOpenFile}
-                    />
-                  </span>
+                  {description => (
+                    <span class="block text-[13px] text-secondary">
+                      <Description
+                        text={description()}
+                        linkify={props.linkify}
+                        onOpenFile={props.onOpenFile}
+                      />
+                    </span>
+                  )}
                 </Show>
               </th>
               <Index each={columns().options}>
@@ -435,5 +440,29 @@ function Matrix(props: {
         </Index>
       </tbody>
     </table>
+  );
+}
+
+/**
+ * An option's description, drawn by the activity feed's renderer once its
+ * links are resolved (plain text until then), so a path with several
+ * candidates asks which one to open, as it does in the feed.
+ */
+export function Description(props: {
+  text: string;
+  linkify?: DescriptionLinker | undefined;
+  onOpenFile?: ((target: LinkTarget) => void) | undefined;
+}): JSX.Element {
+  const links = createDescriptionLinks(
+    () => props.text,
+    () => props.linkify,
+  );
+  return (
+    <LinkifiedText
+      text={props.text}
+      spans={links().spans}
+      urls={links().urls}
+      {...(props.onOpenFile ? { onOpenFileLink: props.onOpenFile } : {})}
+    />
   );
 }

@@ -447,9 +447,9 @@ export const ReframedQuestionWithLinks: Story = {
   },
   play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
     const canvas = within(canvasElement);
-    const file = await canvas.findByTestId('description-file-link');
+    const file = await canvas.findByTestId('activity-file-link');
     await expect(file).toHaveTextContent(`${CITED_SPEC_PATH}:12`);
-    const url = await canvas.findByTestId('description-url-link');
+    const url = await canvas.findByTestId('activity-url-link');
     await expect(url.getAttribute('target')).toBe('_blank');
     await expect(url.getAttribute('rel')).toBe('noopener noreferrer');
     await expect(canvas.queryByRole('button', { name: 'docs/sessions-ttl.md' })).toBeNull();

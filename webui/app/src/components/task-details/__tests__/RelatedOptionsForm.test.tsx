@@ -217,6 +217,12 @@ describe('links in an option description', () => {
       lookupSession: async () => null,
       resolvePath: async (sessionId, request) => {
         asked.push(`${sessionId}:${request.token}`);
+        if (request.token === 'Config.md') {
+          return [
+            { path: 'docs/Config.md', exists: true },
+            { path: 'crates/core/Config.md', exists: true },
+          ];
+        }
         return request.token === 'specs/Auth.md'
           ? [
               {
@@ -231,7 +237,7 @@ describe('links in an option description', () => {
     });
     const item = tree();
     item.questions![0]!.options[0]!.description =
-      'Cites specs/Auth.md:12 and https://example.com/rfc, not docs/missing.md.';
+      'Cites specs/Auth.md:12, Config.md and https://example.com/rfc, not docs/missing.md.';
     const onOpenFileLink = vi.fn();
     render(() => (
       <FeedbackResponse
@@ -247,26 +253,51 @@ describe('links in an option description', () => {
     return { onOpenFileLink, asked };
   }
 
+  /** The file links once the resolver has answered: the unique one, then the ambiguous one. */
+  async function fileLinks() {
+    await screen.findAllByTestId('activity-file-link');
+    return screen.getAllByTestId('activity-file-link');
+  }
+
   it('opens a resolved workspace path in the files sidebar', async () => {
     const { onOpenFileLink, asked } = renderWithLinks();
-    const link = await screen.findByTestId('description-file-link');
-    expect(link.textContent).toBe('specs/Auth.md:12');
-    fireEvent.click(link);
+    const [link] = await fileLinks();
+    expect(link!.textContent).toBe('specs/Auth.md:12');
+    fireEvent.click(link!);
     expect(onOpenFileLink).toHaveBeenCalledWith({ path: 'specs/Auth.md', exists: true, line: 12 });
     // Resolved in the asking session's workspace.
     expect(asked).toContain('asker:specs/Auth.md');
   });
 
+  it('asks which file to open when a path has several candidates, as the feed does', async () => {
+    const { onOpenFileLink } = renderWithLinks();
+    const ambiguous = (await fileLinks()).find(link => link.textContent === 'Config.md')!;
+    expect(ambiguous.getAttribute('data-ambiguous')).toBe('true');
+    fireEvent.click(ambiguous);
+    // Nothing opens until a candidate is chosen from the shared popover.
+    expect(onOpenFileLink).not.toHaveBeenCalled();
+    const popover = screen.getByTestId('activity-file-link-popover');
+    const candidates = within(popover).getAllByTestId('activity-file-link-candidate');
+    expect(candidates.map(candidate => candidate.textContent)).toEqual([
+      'docs/Config.md',
+      'crates/core/Config.md',
+    ]);
+    fireEvent.click(candidates[1]!);
+    expect(onOpenFileLink).toHaveBeenCalledWith({ path: 'crates/core/Config.md', exists: true });
+  });
+
   it('leaves a path that does not resolve as plain text', async () => {
     renderWithLinks();
-    await screen.findByTestId('description-file-link');
-    expect(screen.getAllByTestId('description-file-link')).toHaveLength(1);
+    expect((await fileLinks()).map(link => link.textContent)).toEqual([
+      'specs/Auth.md:12',
+      'Config.md',
+    ]);
     expect(screen.getByText(/not docs\/missing\.md\./)).toBeTruthy();
   });
 
   it('opens a URL in a new tab', async () => {
     renderWithLinks();
-    const url = (await screen.findByTestId('description-url-link')) as HTMLAnchorElement;
+    const url = (await screen.findByTestId('activity-url-link')) as HTMLAnchorElement;
     expect(url.getAttribute('href')).toBe('https://example.com/rfc');
     expect(url.target).toBe('_blank');
     expect(url.rel).toBe('noopener noreferrer');

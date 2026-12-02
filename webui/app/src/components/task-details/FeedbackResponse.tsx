@@ -36,9 +36,8 @@ import {
 } from '@agent-harbor/webui-shared/viewmodel/related-options';
 import { FeedbackFormFrame } from './FeedbackFormFrame';
 import { FeedbackFullScreen } from './FeedbackFullScreen';
-import { RelatedOptionsForm } from './RelatedOptionsForm';
-import { LinkedDescription } from './LinkedDescription';
-import type { DescriptionSegment } from '../../lib/description-links';
+import { Description, RelatedOptionsForm } from './RelatedOptionsForm';
+import type { DescriptionLinker } from '../../lib/description-links';
 import type { LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
 
 interface FeedbackResponseProps {
@@ -58,10 +57,10 @@ interface FeedbackResponseProps {
   /** The agent's page cancelled (`ah.feedback.cancel`): close the form, the request stays open. */
   onCancel?: () => void;
   /**
-   * Cuts an option's description into text and links, its paths resolved in
-   * the asking session's workspace (`lib/description-links`); absent: plain.
+   * Finds the links in an option's description, its paths resolved in the
+   * asking session's workspace (`lib/description-links`); absent: plain.
    */
-  linkify?: ((text: string) => Promise<DescriptionSegment[]>) | undefined;
+  linkify?: DescriptionLinker | undefined;
   /** Opens a linked file in the files sidebar (TLINK-AREQ3). */
   onOpenFileLink?: ((target: LinkTarget) => void) | undefined;
 }
@@ -512,13 +511,15 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
                     {opt.label}
                   </label>
                   <Show when={opt.description}>
-                    <p class="mb-0 ml-6 mt-0.5 max-w-[72ch] text-[13px] text-secondary">
-                      <LinkedDescription
-                        text={opt.description!}
-                        linkify={props.linkify}
-                        onOpenFile={props.onOpenFileLink}
-                      />
-                    </p>
+                    {description => (
+                      <p class="mb-0 ml-6 mt-0.5 max-w-[72ch] text-[13px] text-secondary">
+                        <Description
+                          text={description()}
+                          linkify={props.linkify}
+                          onOpenFile={props.onOpenFileLink}
+                        />
+                      </p>
+                    )}
                   </Show>
                   <div class="ml-6">
                     <AttachmentList
