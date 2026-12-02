@@ -1742,7 +1742,7 @@ The payload is a `QueueWriteRequest` (`ah-notification-routing`'s
 operation: `append`, `supersede`, `retract` (the three mutations of
 `AgentEventQueue`), or `mirror_to_feed` (the workspace-feed entry that mirrors a
 `session.*` event); the readers' cursor operations (`drain`, `claim`,
-`advance_cursor`); and the monitor's presence operations (`heartbeat`,
+`advance_cursor`); the forwarded read (`read`, next paragraph); and the monitor's presence operations (`heartbeat`,
 `record_delivery`, `withdraw`). The answer is a `QueueWriteReply` or a refusal with a kind.
 The control socket is the route because it already attests its peer: the daemon
 refuses the request to any peer the kernel does not attest unsandboxed, since the
@@ -1759,6 +1759,35 @@ can check without a peer identity (database, version, admission, reserved
 source). On Windows the sandbox attestation is not available and the gate
 admits the peer (`authorize_session_steering`); the named pipe's access control
 is the only boundary there.
+
+**The forwarded read** (`read`; amended 2026-12-01 for FHA-M4, following
+from FHA-AREQ3 (operator, 2026-12-01)). On a hub whose queue is in
+PostgreSQL an unsandboxed reader holds no connection to the queue, and the
+session-queue route answers only a session's own reader. `read` is how such a
+reader reads any session's queue through the daemon: it names the
+organization, the session, the position to read after (`after`) and an
+optional wait, and is answered with the events after that position, in id
+order, and the session's lifecycle (live or ended), read in the same order the
+database route reads them, the lifecycle first.
+
+- _Who may read._ Exactly the peers that can open `daemon.sqlite` today: the
+  control socket's existing gate, the one the forwarded drain, claim and cursor
+  operations pass (unsandboxed processes of the daemon's own user), refuses a
+  sandboxed peer with kind `failed`. No reader gains through it a read it
+  lacks on SQLite.
+- _No side effects._ It never claims, advances a cursor or touches presence.
+- _Bounded._ One answer holds at most 200 events and 256 KiB of them; the
+  reader pages by asking again after the last id it was handed.
+- _Long-poll._ With a wait (at most 30 s), the daemon answers at once when
+  events past `after` exist, and otherwise holds the request on its change
+  signals until one does, or the wait ends, and then answers, with the
+  lifecycle either way. A reader that follows a session therefore reads only
+  when the queue changes, as RA-M7a's held waits do. At most 4 waits per peer
+  process are held at once; a fifth is answered at once.
+- _Version skew._ An older daemon answers `unsupported`. On a SQLite host the
+  reader then reads the file, as before. On a hub whose queue is in
+  PostgreSQL (by its queue-location marker) it retries and says why once, and
+  never reads the file.
 
 **What the daemon checks.** It performs the write only on the database it owns
 (`wrong_database` otherwise), only at the protocol version it speaks, and it
@@ -1844,7 +1873,10 @@ PostgreSQL, with the same cursor semantics as on SQLite (one drain hands an
 event out once; a claim is a compare-and-set on the reader's position). A
 reader in the daemon's process uses the notification store's queue pool; a
 process that holds no connection to the hub's database reaches the same
-queue through the daemon (its session-queue route). None of them opens
+queue through the daemon: through its session-queue route for a session's own
+sandboxed reader, and through its control socket for an unsandboxed one (a
+supervisor's monitor of another session, the drain endpoints a launcher binds),
+with the forwarded read below. None of them opens
 `daemon.sqlite` for the queue: a monitor that waited on the daemon's change
 signals and read the file would never be handed an event. Monitors and
 viewers on such a hub are supported, not forbidden: the queue is the
