@@ -332,6 +332,8 @@ import type { SidebarTabId } from '../../components/changes-sidebar/changes-vm';
  * look the way the page they leave does): the Activity or Terminal view they picked and
  * whether the sessions sidebar is open. Pages kept side by side share one of these.
  */
+import type { TaskPagePanel } from './task-page-panel';
+
 export interface TaskDetailsViewerState {
   centerViewChoice: [Accessor<CenterView | null>, Setter<CenterView | null>];
   taskListVisible: [Accessor<boolean>, Setter<boolean>];
@@ -396,7 +398,7 @@ export interface TaskDetailsPageOptions {
   /** The model dialog opens with the page, at a step (a story's). */
   modelDialog?: ModelSwitchVMOptions;
   /** The centre group's spend or context popup opens with the page (a story's). */
-  usagePopup?: 'cost' | 'context';
+  usagePopup?: TaskPagePanel;
   /**
    * Whether this is the page on screen (TDP-AREQ1). A warm page, kept mounted
    * off-screen so that Next is a visibility swap, answers no window shortcut

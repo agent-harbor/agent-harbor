@@ -1670,11 +1670,30 @@ fn open_declared_secret(vault: &mut Vault, name: &str, service: Option<&str>) ->
     );
     let value: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|e| anyhow!("parsing vault service credential '{service}:{name}': {e}"))?;
+    refuse_non_injectable_kind(&value, &format!("{service}:{name}"))?;
     value
         .get("secret")
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .ok_or_else(|| anyhow!("vault service credential '{service}:{name}' has no 'secret' field"))
+}
+
+/// Refuse to inject a vault service credential whose kind is for the minting
+/// process alone (an `aws-provisioner`: the long-lived AWS key or certificate
+/// key is never handed to a sandbox or a guest, AWC-AREQ2).
+fn refuse_non_injectable_kind(value: &serde_json::Value, what: &str) -> Result<()> {
+    let kind = value
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .and_then(ah_vault::ServiceCredentialKind::parse);
+    if kind.is_some_and(|k| !k.is_injectable()) {
+        bail!(
+            "vault service credential '{what}' is an {} credential: its secret is used only to \
+             mint short-lived sessions and is never injected into a sandbox or guest",
+            kind.map_or("restricted", |k| k.as_str())
+        );
+    }
+    Ok(())
 }
 
 /// Open the single vault service credential whose payload `name` matches, and
@@ -1694,6 +1713,7 @@ fn open_service_secret_by_name(vault: &mut Vault, name: &str) -> Result<String> 
         let value: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|e| anyhow!("parsing vault service credential '{id}': {e}"))?;
         if value.get("name").and_then(|v| v.as_str()) == Some(name) {
+            refuse_non_injectable_kind(&value, name)?;
             let secret = value.get("secret").and_then(|v| v.as_str()).ok_or_else(|| {
                 anyhow!("vault service credential '{name}' has no 'secret' field")
             })?;
@@ -2580,6 +2600,41 @@ mod tests {
             .filter(|(_, v)| v.starts_with(EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX))
             .count();
         assert_eq!(placeholders, 0);
+    }
+
+    /// An `aws-provisioner` credential is never injected into a sandbox or a
+    /// guest (AWC-AREQ2): both ways of naming a declared credential refuse it,
+    /// and the refusal does not quote the secret. A credential of another kind
+    /// under the same name is still returned by the same readers.
+    #[test]
+    fn an_aws_provisioner_secret_is_refused_by_the_injector_readers() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut vault = Vault::open(temp.path().join("vault"));
+        vault.create("injector-refusal-passphrase").unwrap();
+        let aws = serde_json::to_vec(&serde_json::json!({
+            "name": "prov", "service": "aws", "kind": "aws_provisioner",
+            "secret": "AWS-LONG-LIVED-SECRET-HALF",
+        }))
+        .unwrap();
+        vault.seal_service_credential("prov", "aws", &aws).unwrap();
+        let plain = serde_json::to_vec(&serde_json::json!({
+            "name": "pat", "service": "figma", "kind": "bearer_token", "secret": "FIGMA-TOKEN",
+        }))
+        .unwrap();
+        vault.seal_service_credential("pat", "figma", &plain).unwrap();
+
+        for service in [Some("aws"), None] {
+            let err = open_declared_secret(&mut vault, "prov", service)
+                .expect_err("the provisioner secret must not be injectable");
+            let message = format!("{err:#}");
+            assert!(message.contains("never injected"), "{message}");
+            assert!(!message.contains("AWS-LONG-LIVED-SECRET-HALF"), "{message}");
+        }
+        assert_eq!(
+            open_declared_secret(&mut vault, "pat", Some("figma")).unwrap(),
+            "FIGMA-TOKEN",
+            "negative control: an injectable kind is still returned"
+        );
     }
 
     /// The launch resolver fails closed when the monotonic policy floor withholds

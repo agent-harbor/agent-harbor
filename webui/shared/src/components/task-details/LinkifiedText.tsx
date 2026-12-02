@@ -83,7 +83,7 @@ function FileLink(props: {
         class={`
           cursor-pointer break-all rounded-sm px-0.5 font-medium text-brand underline
           decoration-brand/40 underline-offset-2
-          hover:decoration-brand focus:outline-none focus-visible:ring-1 focus-visible:ring-brand/60
+          hover:decoration-brand focus:outline-none focus-ring
         `}
         data-testid="activity-file-link"
         data-file-path={props.span.targets[0]?.path ?? ''}

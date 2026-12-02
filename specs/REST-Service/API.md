@@ -3906,6 +3906,30 @@ Notes:
 - This endpoint is transport-parity with ACP `session/prompt`; IDE/TUI clients can use REST when ACP is unavailable.
 - Binary payloads are not supported; attach files via existing workspace/upload APIs and reference them from the text prompt.
 
+_Proposed amendment 2026-12-02 (Notes 743, 757, 764; finding (2) of a
+client's session-driving findings): a follow-up prompt to a session whose
+turn has ended._ A session created through `POST /api/v1/tasks` runs its
+agent for one turn (the one-turn launcher), so a later prompt resumes it.
+That failed in two ways. Its outcome was `accepted: false` with
+`stopReason: delivery_uncertain`, though nothing was uncertain:
+
+- **A finished launch still listed as running.** After the launcher exits,
+  the executor keeps the launch listed until a sweep that runs once a
+  second removes it, and the session already reads its end. A prompt in
+  that window was refused as "already running". From now on a resume waits
+  for a finished launch to be removed, for at most 10 s, and only a launch
+  that still runs refuses it.
+- **A generic ACP agent cannot be resumed.** The resume rebuilds the
+  agent's own session file from the recording, which only the agents with
+  a known session format have (`Unsupported agent type: Unknown("acp")`).
+  From now on, a session whose agent is a generic ACP agent is resumed with
+  ACP `session/load` of the agent's own session id, when the agent
+  advertised `loadSession` when the session started. The session records
+  both facts then. Otherwise the prompt is refused with
+  `stopReason: resume_unsupported`, and a `stopDetail` naming the agent and
+  the reason. It is never `delivery_uncertain`, which is kept for outcomes
+  that really are unknown.
+
 #### Read One Delivery
 
 - `GET /api/v1/sessions/{id}/delivery-operations/{operation_id}`
