@@ -1262,7 +1262,7 @@ llm-api-proxy serve-remote --state-dir DIR --public-name NAME... \
     [--capture-session-idle-ttl SECONDS] [--capture-session-max-age SECONDS] \
     [--capture-sessions-per-device COUNT] \
     [--admin-auth disabled|none|token-file:FILE|token-hashes:FILE | --admin-token-file FILE] \
-    [--admin-listen ADDR]
+    [--admin-listen ADDR] [--stateless]
 llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
 ```
 
@@ -1303,6 +1303,17 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   take the proxy's usage posts, `usage-backlog.json`, the usage records it
   has not delivered yet ([LRC-AREQ1](#lrc-areq1), "Remote proxy"); no other
   file is needed.
+- `--stateless` (FHA-AREQ9 of
+  [Durable-Execution-State-and-HA.md § 10](Durable-Execution-State-and-HA.md#10-hub-high-availability-on-postgresql))
+  keeps the proxy's state in RAM only: the state directory must be on a
+  RAM-backed filesystem (tmpfs or ramfs). Before reading or writing anything
+  there, a start with `--stateless` creates the directory if it is missing
+  and refuses one on any other filesystem, naming the directory and what it
+  is on; nothing is written to it. A unit gives such a proxy a tmpfs
+  directory (its `RuntimeDirectory=`, or a `StateDirectory=` on a tmpfs
+  mount). The mode is Linux-only. Its CA key comes from the unit's
+  credential (`$CREDENTIALS_DIRECTORY`) into RAM; it is never copied from
+  another proxy, each of which has its own CA.
 - `serve-remote rotate-ca` replaces the key, certificate and metadata, each
   written to a temporary file at its final mode and renamed into place
   (`ca.json` last). With the OS store the new key is stored (and read back)

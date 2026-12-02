@@ -300,6 +300,10 @@ pub struct RemoteProxyConfig {
     /// A separate plain-HTTP socket serving only the admin surface (a
     /// local collector scrapes it). Needs an enabled [`Self::admin`].
     pub admin_listen: Option<SocketAddr>,
+    /// The stateless mode (`--stateless`, FHA-AREQ9): the state directory
+    /// must be on a RAM-backed filesystem, or [`RemoteProxyServer::bind`]
+    /// refuses to start ([`super::stateless`]).
+    pub stateless: bool,
 }
 
 /// Errors starting a remote proxy.
@@ -308,6 +312,27 @@ pub enum RemoteProxyError {
     /// No `--public-name` was given.
     #[error("serve-remote needs at least one --public-name for its listener certificate")]
     NoPublicNames,
+    /// `--stateless` with a state directory that is not RAM-backed (FHA-AREQ9).
+    #[error(
+        "serve-remote --stateless keeps its state in RAM only, but the state directory {} is on \
+         {filesystem}: put it on a tmpfs (for example the unit's RuntimeDirectory, or \
+         StateDirectory on a tmpfs mount)",
+        path.display()
+    )]
+    StatelessStateDirOnDisk {
+        /// The state directory.
+        path: PathBuf,
+        /// What it is on.
+        filesystem: String,
+    },
+    /// `--stateless` and the state directory's filesystem cannot be told.
+    #[error("serve-remote --stateless cannot check the state directory {}: {error}", path.display())]
+    StatelessStateDirUnchecked {
+        /// The state directory.
+        path: PathBuf,
+        /// Why.
+        error: std::io::Error,
+    },
     /// A `--route` value is malformed.
     #[error("invalid --route {route:?}: {reason}")]
     InvalidRoute {
@@ -561,6 +586,25 @@ use crate::cold_cache_loss::COLD_CACHE_LEDGER_FILE;
 /// runs in memory, the file is left exactly as it is for an operator to
 /// inspect, and the failure is logged as an error. The counters restart from
 /// zero in that case, which a Prometheus counter reset represents correctly.
+/// The stateless mode's refusal (FHA-AREQ9): `state_dir`, created when
+/// missing, must be on tmpfs or ramfs before anything is written into it.
+pub fn require_ram_state_dir(state_dir: &Path) -> Result<(), RemoteProxyError> {
+    let unchecked = |error| RemoteProxyError::StatelessStateDirUnchecked {
+        path: state_dir.to_path_buf(),
+        error,
+    };
+    std::fs::create_dir_all(state_dir).map_err(unchecked)?;
+    let filesystem = super::stateless::state_filesystem(state_dir).map_err(unchecked)?;
+    if filesystem.is_ram() {
+        Ok(())
+    } else {
+        Err(RemoteProxyError::StatelessStateDirOnDisk {
+            path: state_dir.to_path_buf(),
+            filesystem: filesystem.to_string(),
+        })
+    }
+}
+
 fn open_cold_cache_feed(state_dir: &Path) -> Arc<crate::cold_cache_loss::ColdCacheFeed> {
     let path = state_dir.join(COLD_CACHE_LEDGER_FILE);
     match crate::cold_cache_loss::ColdCacheFeed::open(
@@ -781,6 +825,9 @@ impl RemoteProxyServer {
     pub async fn bind(config: RemoteProxyConfig) -> Result<Self, RemoteProxyError> {
         if config.public_names.is_empty() {
             return Err(RemoteProxyError::NoPublicNames);
+        }
+        if config.stateless {
+            require_ram_state_dir(&config.state_dir)?;
         }
         if config.admin_listen.is_some() && !config.admin.is_enabled() {
             return Err(RemoteProxyError::AdminListenWithoutAuth);

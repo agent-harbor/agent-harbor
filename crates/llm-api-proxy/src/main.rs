@@ -2022,6 +2022,12 @@ struct ServeRemoteArgs {
     #[arg(long = "state-dir", required = true)]
     state_dir: Option<PathBuf>,
 
+    /// Run stateless (FHA-AREQ9): the state directory must be on a
+    /// RAM-backed filesystem (tmpfs or ramfs), and startup refuses a disk
+    /// path, so the proxy writes nothing to its host's disk. Linux only.
+    #[arg(long)]
+    stateless: bool,
+
     /// A DNS name or IP address the listener is reachable under. Its
     /// certificate covers these names and the CA permits them. Repeatable.
     #[arg(long = "public-name", required = true, action = clap::ArgAction::Append)]
@@ -2332,6 +2338,14 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
     };
 
     let state_dir = args.state_dir.ok_or("serve-remote requires --state-dir")?;
+    // FHA-AREQ9: a stateless proxy refuses a disk state directory before
+    // anything is read from or written to it.
+    if args.stateless {
+        // Its sentence, not its `Debug` form: `main` prints a returned error
+        // with `{:?}`, and the operator must read which directory and why.
+        llm_api_proxy::remote::server::require_ram_state_dir(&state_dir)
+            .map_err(|error| error.to_string())?;
+    }
     // Before anything else is read: an admin file that does not load is a
     // start failure, never an open or silently disabled surface.
     let admin_auth = load_admin_auth(
@@ -2466,6 +2480,7 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         token_revalidate_interval: optional_interval(args.token_revalidate_interval),
         admin: admin_auth,
         admin_listen: args.admin.admin_listen,
+        stateless: args.stateless,
     })
     .await?;
     let addr = server.local_addr()?;

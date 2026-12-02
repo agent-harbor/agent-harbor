@@ -694,7 +694,7 @@
     - [ ] The proxy registration (both URLs, both CA fingerprints) cached on each device with its expiry, so launches work while the hub is down.
     - [ ] Each proxy publishes its live load per account to the hub, and reads the other's through the view.
     - [ ] A stateless proxy mode: =StateDirectory= must be tmpfs (startup refuses a disk path); credentials and token answers come from the hub or the vault at start into RAM, so a fallback must be warm /before/ the hub goes down; TLS accepts ChaCha20 for hosts without AES-NI. (FHA-AREQ9)
-    - [ ] =rotate-ca= issues a proxy CA covering several proxy names, and clients accept the pin list.
+    - [ ] One CA per proxy (hub-ha's decision, 2026-12-01): each proxy's CA key stays on its own host (a stateless proxy gets it into RAM at start, never copied between hosts); the hub keeps one registration per proxy, keyed by proxy name; clients hold a pin list, one fingerprint per proxy.
 
 *** Verification
     - test_name: fallback_proxy_adopts_the_bound_account

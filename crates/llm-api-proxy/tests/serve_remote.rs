@@ -1416,3 +1416,139 @@ async fn e2e_remote_proxy_reports_limit_headers_to_server() {
         );
     }
 }
+
+/// FHA-AREQ9 (`specs/Durable-Execution-State-and-HA.md` § 10; FHA-M12): a
+/// proxy started with `--stateless` keeps its state in RAM only. With its
+/// state directory on a disk filesystem it refuses to start, names the
+/// directory and what it is on, and writes nothing there (no CA, no
+/// records). Control: the same setup with its state directory on a tmpfs
+/// starts and serves.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stateless_proxy_refuses_a_disk_state_dir() {
+    use llm_api_proxy::remote::stateless::state_filesystem;
+    let mut log = TestLog::new("stateless_proxy_refuses_a_disk_state_dir");
+
+    // A disk directory: Cargo's per-target temporary directory, under the
+    // target directory. /tmp is not used, since it may itself be a tmpfs.
+    let disk = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("disk tempdir");
+    let on_disk = state_filesystem(disk.path()).expect("statfs");
+    log.check(
+        !on_disk.is_ram(),
+        format!("vacuity: the disk directory is not RAM-backed ({on_disk})"),
+    );
+    let mut setup = ProxySetup::bare(disk.path());
+    setup.extra_args.push("--stateless".to_string());
+    let output = setup.run_to_exit(STEP_TIMEOUT);
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    log.line(format!("disk: {} {stderr}", output.status));
+    log.check(
+        !output.status.success(),
+        "the stateless proxy refuses to start",
+    );
+    log.check(
+        stderr.contains("--stateless")
+            && stderr.contains(&setup.state_dir.display().to_string())
+            && stderr.contains("tmpfs"),
+        "the refusal names the mode, the directory and what it needs",
+    );
+    let written: Vec<_> = std::fs::read_dir(&setup.state_dir)
+        .map(|entries| entries.filter_map(Result::ok).map(|entry| entry.file_name()).collect())
+        .unwrap_or_default();
+    log.check(
+        written.is_empty(),
+        format!("nothing was written to the disk state directory: {written:?}"),
+    );
+
+    // Control: a tmpfs state directory (/dev/shm is one on Linux).
+    let ram = tempfile::tempdir_in("/dev/shm").expect("tmpfs tempdir");
+    let on_ram = state_filesystem(ram.path()).expect("statfs");
+    log.check(
+        on_ram.is_ram(),
+        format!("vacuity: /dev/shm is RAM-backed ({on_ram})"),
+    );
+    let mut setup = ProxySetup::bare(disk.path());
+    setup.state_dir = ram.path().join("state");
+    setup.extra_args.push("--stateless".to_string());
+    let proxy = setup.start(&mut log, "stateless-tmpfs").await;
+    log.check(
+        setup.state_dir.join("ca.pem").exists(),
+        "on a tmpfs the stateless proxy starts and keeps its CA there",
+    );
+    drop(proxy);
+}
+
+/// FHA-AREQ9 (FHA-M12): a proxy host without AES-NI serves its clients with
+/// ChaCha20-Poly1305. A client that offers only the ChaCha20 suites, in TLS
+/// 1.3 and in TLS 1.2, completes its handshake with the listener and
+/// negotiates ChaCha20. Control: the same client offering only AES-GCM
+/// negotiates AES-GCM, so the assertion names what the client chose.
+#[tokio::test]
+async fn the_listener_accepts_a_chacha20_only_client() {
+    use tokio_rustls::rustls::{self, CipherSuite, crypto::aws_lc_rs::cipher_suite as suites};
+    let mut log = TestLog::new("the_listener_accepts_a_chacha20_only_client");
+    let work = tempfile::tempdir().expect("tempdir");
+    let setup = ProxySetup::bare(work.path());
+    let proxy = setup.start(&mut log, "chacha").await;
+    let ca_pem = setup.ca_pem();
+    let cases = [
+        (
+            "TLS 1.3 ChaCha20",
+            &rustls::version::TLS13,
+            vec![suites::TLS13_CHACHA20_POLY1305_SHA256],
+            CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+        ),
+        (
+            "TLS 1.2 ChaCha20",
+            &rustls::version::TLS12,
+            vec![
+                suites::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                suites::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+            ],
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        ),
+        (
+            "control: TLS 1.3 AES-GCM",
+            &rustls::version::TLS13,
+            vec![suites::TLS13_AES_128_GCM_SHA256],
+            CipherSuite::TLS13_AES_128_GCM_SHA256,
+        ),
+    ];
+    for (label, version, offered, expected) in cases {
+        let mut roots = RootCertStore::empty();
+        for cert in rustls_pemfile::certs(&mut ca_pem.as_bytes()) {
+            roots.add(cert.expect("CA PEM")).expect("add root");
+        }
+        let provider = rustls::crypto::CryptoProvider {
+            cipher_suites: offered,
+            ..aws_lc_rs::default_provider()
+        };
+        let config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[version])
+            .expect("client TLS version")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let tcp = TcpStream::connect(proxy.addr()).await.expect("connect");
+        let tls = TlsConnector::from(Arc::new(config))
+            .connect(ServerName::try_from(PUBLIC_NAME).expect("server name"), tcp)
+            .await;
+        let negotiated = tls
+            .as_ref()
+            .ok()
+            .and_then(|stream| stream.get_ref().1.negotiated_cipher_suite())
+            .map(|suite| suite.suite());
+        log.line(format!("{label}: {negotiated:?} {:?}", tls.as_ref().err()));
+        // The TLS 1.2 ECDSA and RSA suites differ only by the CA key type.
+        let accepted = match expected {
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 => matches!(
+                negotiated,
+                Some(
+                    CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+                        | CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+                )
+            ),
+            other => negotiated == Some(other),
+        };
+        log.check(accepted, format!("{label}: negotiated {negotiated:?}"));
+    }
+}

@@ -62,6 +62,7 @@ pub mod server;
 pub mod server_verifier;
 pub mod shim_link;
 pub mod state;
+pub mod stateless;
 pub mod switch_asks;
 pub(crate) mod switch_coordinator;
 #[cfg(all(test, unix))]

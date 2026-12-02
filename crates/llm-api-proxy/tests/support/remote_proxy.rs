@@ -10,7 +10,7 @@
 // Each test binary uses a different subset of the fixtures.
 #![allow(dead_code)]
 
-use ah_process_output::ReliableOutput;
+use ah_process_output::{ReliableOutput, ReliableWaitWithOutput};
 pub use std::net::SocketAddr;
 pub use std::path::{Path, PathBuf};
 pub use std::process::{Child, Command, Stdio};
@@ -716,9 +716,8 @@ impl ProxySetup {
         std::fs::read_to_string(self.state_dir.join("ca-key.pem")).expect("read ca-key.pem")
     }
 
-    pub async fn start(&self, log: &mut TestLog, run: &str) -> ProxyProcess {
-        let stdout_path = self.work.join(format!("proxy-{run}.stdout"));
-        let stderr_path = self.work.join(format!("proxy-{run}.stderr"));
+    /// The `serve-remote` command of this setup, without its output files.
+    fn serve_command(&self) -> Command {
         let mut command = Command::new(proxy_binary());
         command
             .arg("serve-remote")
@@ -762,6 +761,35 @@ impl ProxySetup {
                 command.env_remove(ah_proxy_ca_custody::CREDENTIALS_DIRECTORY_ENV);
             }
         }
+        command
+    }
+
+    /// Run `serve-remote` for a start that must fail: its output once it
+    /// exits, which must be within `within` (a proxy that starts instead
+    /// is killed and the test fails).
+    pub fn run_to_exit(&self, within: Duration) -> std::process::Output {
+        let mut command = self.serve_command();
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().expect("spawn serve-remote");
+        let deadline = std::time::Instant::now() + within;
+        while child.try_wait().expect("poll serve-remote").is_none() {
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                let output = child.reliable_wait_with_output().expect("collect serve-remote");
+                panic!(
+                    "serve-remote did not exit within {within:?}: it started\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        child.reliable_wait_with_output().expect("collect serve-remote")
+    }
+
+    pub async fn start(&self, log: &mut TestLog, run: &str) -> ProxyProcess {
+        let stdout_path = self.work.join(format!("proxy-{run}.stdout"));
+        let stderr_path = self.work.join(format!("proxy-{run}.stderr"));
+        let mut command = self.serve_command();
         // Maximum verbosity, so the key-material scan covers every log line.
         command
             .env("RUST_LOG", "trace")
