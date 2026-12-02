@@ -13,7 +13,7 @@ Executor table (old-school tmux fleet campaign, manager =session-search-mgr= on 
 
 | Host            | Queue                  | Notes                                                              |
 |-----------------+------------------------+--------------------------------------------------------------------|
-| gpu-server-002  | HSS2 HSS3 HSS4 HSS5    | platform-neutral Rust and WebUI; same host as the FSA driver       |
+| gpu-server-002  | HSS2 HSS3 HSS4 HSS8 HSS5 | platform-neutral Rust and WebUI; same host as the FSA driver       |
 | m4              | HSS1 HSS6              | rollout, macOS stores, browser-automation chats; verifies on a Mac |
 | high-mem-server | HSS7                   | acceptance runbook against the live hub                            |
 
@@ -23,7 +23,7 @@ Executor table (old-school tmux fleet campaign, manager =session-search-mgr= on 
 :related_specs: Fleet-Session-Archive.md, Federated-Session-Search.md, CLI/search.md, Encrypted-Chat-History-Database.md, Design-System/WebUI/dashboard.md, Design-System/WebUI/task-details.md, WebUI-PRD.md (WHOME-AREQ9)
 :END:
 
-The governing requirements are HSS-AREQ1 to HSS-AREQ6 in
+The governing requirements are HSS-AREQ1 to HSS-AREQ9 in
 [[file:../specs/Hub-Synced-Session-Search.md][Hub-Synced-Session-Search.md]]; the
 decisions below are recorded there.
 
@@ -36,6 +36,17 @@ decisions below are recorded there.
   history) belong to the FSA campaign. HSS1 waits on FSA13 being deployed.
 - =ah search --sessions= takes free text, =--agent=, =--server=, =--format=.
   It has no query operators.
+
+** Ordering with SDS30 (fsa-mgr, operator decision 2026-12-01)
+SDS30 "Drop the blind indices; search from FTS5 inside the encrypted
+databases" (driver nixos-ci-bare-002:sds-blind-drop@fsa-mgr) lands before the
+backend work of HSS2, HSS3, HSS4 and HSS8. Those milestones query only the
+FTS5 store interfaces (=SessionIndexStore=, =ChatSessionStore= on
+=Fts5HistoryStore=), never the blind-index tables. The filter-language parser,
+the key catalogue and the WebUI box with its =?= menu do not touch storage and
+start in parallel. HSS drivers leave =build_session_blind_index=, the blind-index
+tables, the BM25 ranker, the encrypted FTS snapshot and =ah chat-history search=
+to SDS30, and merge =origin/agents= before starting backend work.
 
 ** Operator decisions (to be recorded in the governing spec as authoritative)
 1. Scope: OSS hub first, commercial tenants later. Per-tenant database and
@@ -85,12 +96,21 @@ grammar for CLI and WebUI; this milestone extends it, it does not fork it.
 *** Deliverables
 - [ ] Read the amendment's current key set and sigil meanings; list the gaps
   for session search.
+- [ ] Add the scope keys of HSS-AREQ7: =title:=, =session:=, =content:=,
+  =issue:=, =milestone:=; a query with no scope searches every kind.
 - [ ] Add keys: =agent:=, =host:=, =repo:=, =branch:=, =cwd:=, =model:=,
   =tool:=, =file:=, =url:=, =pr:=, =role:=, =source:= (native, imported, chat,
   browser), =has:=; time keys =after:=, =before:=, =since:= with relative
   forms (=7d=). Keys already in the language keep their meaning.
-- [ ] Add phrases, =OR=, grouping, wildcards and regular expressions
-  (=pg_trgm=-backed) where the language lacks them.
+- [ ] The text operators are those the FTS5 store supports (SDS30,
+  Encrypted-Chat-History-Database.md): phrases, =prefix*=, and substring
+  match through trigrams. There is NO regular-expression operator; the
+  grammar does not define one, and a query that uses one gets the HSS2
+  error naming the operator. Typo tolerance appears only as suggestions
+  ("did you mean"), never as matches. Boolean =OR=, =-term= negation and
+  grouping are kept only if the store runs them natively; SDS30's spec
+  decides, and this plan follows it. PostgreSQL with =pg_trgm= is the hosted
+  platform's direction (FSA12), not today's hub.
 - [ ] One parser, shared by the hub, the CLI and the WebUI (a Rust crate
   compiled to WASM for completion, or a served key catalogue); the key
   catalogue also feeds the =?= menu so help and completion cannot drift.
@@ -130,6 +150,11 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
 *** Deliverables
 - [ ] Search box on the dashboard and on task details at the position drawn
   in the storybook (the sidebar filter box).
+- [ ] The box is the upper-right search box and searches everything
+  (HSS-AREQ7); typing =?= proposes the scope keys first (HSS-AREQ8).
+- [ ] Global shortcuts (HSS-AREQ9): Ctrl/Cmd+K focuses the box with no
+  scope, Ctrl/Cmd+Shift+K with =title:= entered; the other scopes only
+  through the =?= completion. Listed in the Keyboard Shortcuts settings table.
 - [ ] Typing =?= opens the completion menu of keys (=agent:=, =host:=, ...)
   from the HSS2 catalogue; choosing one inserts =key:= without the question
   mark; =?key:= typed by hand is accepted as an alias and collapses to =key:=.
@@ -181,6 +206,18 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
 - [ ] Chats Agent Harbor creates through its own browser automation are
   indexed on the hub at creation.
 - [ ] Source labels so the search can restrict to =source:chat=.
+- [ ] The sync works on a hub backed by PostgreSQL too (hub HA, FHA-M3, on
+  nixos-ci-bare-003). Today =PgContentStore=
+  (=crates/ah-local-db/src/history/pg_store.rs=) answers InvalidArgument to
+  bundle import (=import_target=, =upsert_imported_session=,
+  =bundle_session_ids=) and to the backfill sync state (=sync_state=,
+  =apply_envelope_page=, =store_sync_read=); add them there, with the same
+  tests as the SQLite store. The hourly =ah session import --upload= is not
+  affected: it goes through the session index, which PostgreSQL serves.
+- [ ] Read issues/2026-12-01-history-search-scores-differ-between-sqlite-and-postgresql-because-bm25-ranks-over-different-candidate-sets.org:
+  the hits and their order agree across the two stores but the bm25 scores
+  differ; the HSS3 JSON output must not promise a score that is comparable
+  across hubs unless that issue is fixed.
 *** Verification
 - test_name: chat sync idempotence
   description: Two runs of the sync over the same export produce one hub entry per chat; an automated browser chat is searchable without running the sync.
@@ -189,7 +226,7 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
 ** HSS7: Acceptance runbook on the hub
 :PROPERTIES:
 :status: planned
-:depends_on: HSS1 HSS3 HSS4 HSS5 HSS6
+:depends_on: HSS1 HSS3 HSS4 HSS5 HSS6 HSS8
 :complexity: medium
 :END:
 *** Deliverables
@@ -200,4 +237,24 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
 *** Verification
 - test_name: a session found from a second device
   description: From a second device, the CLI and the WebUI find a session that ran on another host, with the same hits. (Restated from the first deliverable on 2026-11-29 so the milestone lint passes; the manager may replace it.)
+  status: pending
+
+** HSS8: Issues and milestones in the search
+:PROPERTIES:
+:status: planned
+:depends_on: HSS2
+:complexity: medium
+:END:
+*** Deliverables
+- [ ] The =issue:= and =milestone:= scopes (HSS-AREQ7) are served from the
+  daemon's workspace index: its in-memory issue index and the milestone
+  files it already reads (Agentic-Issue-Tracking.md).
+- [ ] The search box merges their hits with the session hits when no scope is
+  given, labelled by kind, and links each to its page.
+- [ ] A scope-only query (=issue:= alone) lists the newest items.
+- [ ] Hosted tenants see only their own checkout's items (tenant scoping as in
+  FSA11).
+*** Verification
+- test_name: non-session scopes e2e
+  description: Against a seeded workspace, =issue:= and =milestone:= find the seeded items, an unscoped query finds sessions and items together, and another tenant's items never appear.
   status: pending
