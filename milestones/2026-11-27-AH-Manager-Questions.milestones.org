@@ -196,7 +196,7 @@
    :END:
 
 *** Deliverables
-    - [ ] The task page holds a terminal model and an LLM-traffic model per
+    - [x] The task page holds a terminal model and an LLM-traffic model per
           session, not only for the focused one, so the column can show the
           Manager's TUI and LLM views while the asker's viewer is in the
           reframed question (TDP-AREQ26), in place of "Open the Manager".
