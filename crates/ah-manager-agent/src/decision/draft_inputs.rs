@@ -285,6 +285,7 @@ mod tests {
                     timeout: None,
                     expires_at: None,
                     origin: None,
+                    questions: None,
                 })
                 .await
                 .expect("create a request");

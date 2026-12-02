@@ -129,6 +129,7 @@ async fn newest_answered_first(log: &mut TestLog, db: &Database, is_postgres: bo
                 timeout: None,
                 expires_at: None,
                 origin: None,
+                questions: None,
             })
             .await
             .expect("create a request");
