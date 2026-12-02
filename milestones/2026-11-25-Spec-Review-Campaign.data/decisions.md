@@ -342,3 +342,8 @@ turns the new files into review bundles afterwards.
 - 2026-12-02 — Q-1117: a prevented halt counts only when the stalled command or its exact re-run exits 0 (not the recommendation).
 - 2026-12-02 — Q-1118: a branch stays active in the AREQ ledger until it has landed.
 - 2026-12-02 — Q-1119: AREQ card numbers are allocated workspace-wide, and colliding cards are flagged.
+- 2026-12-02 — Q-1113: a Jules `--parallel N` submission returns every session id.
+- 2026-12-02 — Q-1115: after an idle checkpoint upgrade, the resume summary is sent at once when a schedule or watcher would not be re-armed; this amends OD-17's "never starts a turn".
+- 2026-12-02 — Q-1120: a capped full listing resumes from its continuation to reach the tail.
+- 2026-12-02 — Q-1121: the chat-history blob AAD moves to v2 and binds `session_kind`.
+- 2026-12-02 — The campaign branch keeps its repro.lock (it pins the same reprobuild-packages commit as agents); the guard refuses any campaign commit that changes repro.lock, and the operator's sibling checkout is not moved again (coordinator, option 1).
