@@ -227,13 +227,15 @@ the application's `write` from inside the participant's image. A stack walk
 on every call costs too much.
 
 The end state is a monitor that participates through this ABI and runs above
-the other participants in the chain. Until then, version 1 defines one
-per-thread depth that every participant raises around its own work, and
-lowers to zero across each forward. While the depth is non-zero, the thread
-is doing a participant's own work.
+the other participants in the chain. Until then, version 1 gives **each participant its own** per-thread
+depth, which it raises around its own work and lowers to zero across each
+forward. While a participant's depth is non-zero, the thread is doing that
+participant's own work. A monitor reads the depths of exactly the
+participants it trusts, so a depth answers "is _this_ participant busy", not
+only "is some participant busy".
 
-**The depth (shared).** Every participant exports a data symbol named
-`__STACKABLE_BUSY`, laid out as:
+**The depth (one per participant).** Every participant exports a data
+symbol named `__STACKABLE_BUSY`, laid out as:
 
 ```c
 typedef struct {
@@ -242,16 +244,29 @@ typedef struct {
 } StackableBusy;
 ```
 
-- **The canonical instance** is the one `dlsym(RTLD_DEFAULT, …)` returns, as in
-  § 1. All participants and monitors use its `key` after
-  `pthread_once(&busy->once, create_key)`, which creates the key with no
-  destructor.
+- **Each participant has its own instance and its own key.** Unlike the
+  registries (§ 1, § 5), there is **no canonical instance**: a participant
+  never looks this symbol up with `dlsym(RTLD_DEFAULT, …)`, and never raises
+  another participant's depth.
+- **A participant reaches its own instance without interposition.** On
+  Linux, a reference from a library to its own exported symbol can bind to
+  an earlier-loaded definition of the same name. So a participant accesses
+  its instance through a non-interposable path: a hidden alias of the same
+  storage, a symbol bound locally (`-Bsymbolic` for this symbol only, or
+  protected visibility), or a pointer it captures at initialisation from its
+  own handle (`dlsym` on `dlopen(<its own path>, RTLD_NOLOAD)`, as in § 7).
+  On macOS, the two-level namespace already binds a participant to its own
+  definition.
 - **The depth** of the current thread is
-  `(uintptr_t) pthread_getspecific(key)`.
-- **Why not a plain exported thread-local variable:** on Linux every reference
-  to one would bind to the first-loaded participant's copy, while each
-  participant's own code may write its own. On macOS, `dlsym` of a
-  thread-local returns its descriptor, not an address.
+  `(uintptr_t) pthread_getspecific(busy->key)`, after
+  `pthread_once(&busy->once, create_key)` has created the key, with no
+  destructor.
+- **Why not a plain exported thread-local variable:** on macOS, `dlsym` of a
+  thread-local returns its descriptor, not an address. A key behind a plain
+  data symbol reads the same way on both platforms.
+- **Copies of one library** each have their own instance. Each raises only
+  its own. A monitor that trusts a library's path trusts every loaded copy
+  of that file.
 
 **Where a participant raises the depth by one,** and lowers it again on
 every exit path:
@@ -288,9 +303,11 @@ belong to the participant are listed as `client` paths in the blessing below.
 Each raises and lowers it once. Only a forward sets it to zero.
 
 **Signals.** An application signal handler can run while a participant is
-busy. Its calls are the application's, so the participant that hooks
-`sigaction` and `signal` installs each application handler behind a wrapper
-that:
+busy. Its calls are the application's, so **every participant that raises
+a depth** hooks `sigaction` and `signal` and installs each application handler
+behind a wrapper of its own. The participants' `sigaction` hooks run in chain
+order, so the wrappers nest, and each one zeroes only its own participant's
+depth. Each wrapper:
 
 1. saves the depth;
 2. sets the depth to zero;
@@ -314,10 +331,25 @@ in the blessing ("Interaction with build-tool monitors") and those
 libraries' `DT_NEEDED` (Linux) or `LC_LOAD_DYLIB` (macOS) dependencies, not
 through the depth.
 
-**For monitors.** An event raised while the depth is non-zero belongs to
-whichever participant is busy. A monitor that needs to know which one
-compares the call's target with the blessing's `client` paths and endpoint.
-The depth only answers whether the call is the application's.
+**For monitors.** A monitor reads the depth of each participant it trusts,
+and only those. For Agent Harbor's participants, those are the `client`
+images of the blessing ("Interaction with build-tool monitors"). For each
+such image, the monitor:
+
+1. opens a handle with `dlopen(<path>, RTLD_NOLOAD)`;
+2. reads that image's own `__STACKABLE_BUSY` with `dlsym(handle, …)`, which
+   returns the image's definition, not the first-loaded one;
+3. caches the instance's address and key.
+
+On each hooked call, it reads those keys' values with `pthread_getspecific`,
+which is one call per trusted image. An event raised while a trusted
+participant's depth is non-zero is that participant's own work. Every other
+event is the application's, including an event raised while an untrusted
+participant is busy: what such a participant does is attributed to the
+application, which is the conservative side for a monitor that records the
+application's inputs. A trusted image that exports no `__STACKABLE_BUSY`
+(older than version 1) has no depth to read, and the monitor treats its
+calls as the application's. This is the same refusal § 7 makes.
 
 ## 4. Resolving the real function
 
@@ -573,7 +605,7 @@ per check per load order.
 | C10 threads               | eight threads calling the set while a `LUT` is loaded with `dlopen`: no lost node and no crash, and each hook runs once per call after it is linked                                                 |
 | C11 version               | `ref-v2` beside `ref-a`, in both orders: `ref-v2` refuses (one diagnostic line, none of its hooks runs) and `ref-a`'s hooks still run once per call                                                 |
 
-| C12 busy depth | the `LUT` reads the shared depth in its hooks. While `ref-a` is doing its own work (a hook's internal `open`, its constructor's `getenv`, a thread it starts), the `LUT` sees a non-zero depth. When `ref-a` forwards the application's `write` or `open`, including a rewritten `execve`, it sees zero. An application signal handler that runs while `ref-a` is busy sees zero, and after the handler returns `ref-a`'s depth is what it was. `vfork` + `execve` leaves the parent's depth at zero |
+| C12 busy depth | the `LUT` reads `ref-a`'s own depth (through `ref-a`'s handle, § 3a "For monitors") in its hooks, and `ref-a`'s depth stays zero while the `LUT` itself is busy. While `ref-a` is doing its own work (a hook's internal `open`, its constructor's `getenv`, a thread it starts), the `LUT` sees a non-zero depth. When `ref-a` forwards the application's `write` or `open`, including a rewritten `execve`, it sees zero. An application signal handler that runs while `ref-a` is busy sees zero, and after the handler returns `ref-a`'s depth is what it was. `vfork` + `execve` leaves the parent's depth at zero |
 
 **Expected results today.** C4 (macOS), C7, C11 and C12 fail on today's crate. C10
 may fail on aarch64. Each check fails on a participant that breaks the rule it
