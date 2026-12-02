@@ -1,0 +1,51 @@
+#+TITLE: Auto snapshot selection picks AgentHarborFS when its own probe says its host cannot be brought up, and fails the launch instead of falling back
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: nixos-ci-bare-002, a fresh worktree of agent-harbor (step-1 RunQuota work, rq-ahsbx) built from agents ~c0f7e52609, running crates/ah-cli/tests/sandbox_runquota_linux.rs; the same launches on nixos-ci-bare-001 fell back to an in-place workspace
+  :area: crates/ah-fs-snapshots (provider detection and scoring for --fs-snapshots auto; the AgentHarborFS provider's capability probe)
+  :END:
+
+* Observed
+
+  A REST sandbox job (and a plain ~ah sandbox~) with the default
+  ~--fs-snapshots auto~ on a ZFS host where this checkout's snapshots daemon
+  is not running fails:
+
+  #+begin_example
+  Error: Failed to prepare writable workspace with any provider
+  0: --fs-snapshots auto selected agentharborfs through the shared selection, and it failed;
+     probed providers: Zfs (score 0): ... ZFS snapshots daemon is not available ...
+     | Btrfs (score 0) ... | AgentHarborFs (score 5): AgentHarborFS control-plane integration
+     available on this platform; AgentHarborFS FUSE mount unavailable for /tmp/... and the
+     ah-fs-snapshots daemon is not running ... | Git (score 0): Path is not a Git repository
+  2: Provider error: AgentHarborFS FUSE mode failed (explicitly requested): ... FUSE host
+     unavailable: the ah-fs-snapshots daemon is not running ...
+  #+end_example
+
+  The AgentHarborFS probe itself reports that the FUSE mount is unavailable
+  and the daemon is not running, yet scores the provider 5, above every other
+  (all 0), so auto selects it and the launch then fails as if it had been
+  named explicitly ("explicitly requested"). On nixos-ci-bare-001, where the
+  probe scores it 0, the same launch falls back to no snapshots with an
+  in-place workspace and succeeds.
+
+* Expected
+
+  ~specs/FS-Snapshots/FS-Snapshots-Overview.md~ § "Provider Selection
+  (Auto)": AgentHarborFS "scores as preferred when its host can be brought up
+  for the path, and below Git otherwise". A provider whose probe has found
+  that its host cannot be brought up is not a candidate auto may select; with
+  no capable provider, auto falls back the way it does on bare-001 (no
+  snapshots, in-place), and the error "explicitly requested" never applies to
+  an auto choice.
+
+* Test (fails today)
+
+  A provider-selection unit test: probe results where AgentHarborFS reports
+  the FUSE host unavailable and every other provider scores 0 must select no
+  provider (disabled / in-place), not AgentHarborFS; and an ah-cli test that
+  ~ah sandbox -- true~ in a temporary non-Git directory with no snapshots
+  daemon reachable succeeds.
