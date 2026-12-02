@@ -149,7 +149,7 @@
 
 .af-pipe-close:focus-visible,
 .af-pipe-link:focus-visible {
-  outline: 2px solid var(--af-d-focus, var(--brand-primary));
+  outline: var(--focus-ring-width) solid var(--border-active);
   outline-offset: 1px;
 }
 

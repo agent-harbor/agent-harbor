@@ -12,7 +12,7 @@ use ah_sandbox_macos::{SbplBuilder, apply_builder, apply_profile};
 use anyhow::Context;
 use anyhow::{Result, bail};
 #[cfg(target_os = "macos")]
-use libc::{chdir, chroot, execv};
+use libc::{chdir, chroot, execve};
 #[cfg(target_os = "macos")]
 use std::ffi::CString;
 #[cfg(target_os = "macos")]
@@ -21,6 +21,13 @@ use std::fs;
 use std::io;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
+
+/// The agent-sandbox marker this launcher sets in every workload it starts,
+/// on both launch paths ([`launch_in_sandbox`], [`stand_in_command`]), after
+/// the caller's environment, so neither an inherited value nor a cleared
+/// environment removes it (`specs/Encrypted-Chat-History-Database.md` § "The
+/// sandbox marker"; the Linux setup helper does the same).
+pub use ah_domain_types::agent_harbor_state::{AGENT_SANDBOX_ENV, AGENT_SANDBOX_ENV_VALUE};
 
 /// Executable mmap policy
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,12 +273,43 @@ pub fn launch_in_sandbox(config: LauncherConfig) -> Result<()> {
     // Build argv pointer array
     let mut ptrs: Vec<*const i8> = c_args.iter().map(|c| c.as_ptr()).collect();
     ptrs.push(std::ptr::null());
-    let rc = unsafe { execv(prog_c.as_ptr(), ptrs.as_ptr()) };
+    let c_env = workload_environment()?;
+    let mut env_ptrs: Vec<*const i8> = c_env.iter().map(|c| c.as_ptr()).collect();
+    env_ptrs.push(std::ptr::null());
+    // SAFETY: `prog_c`, every argument and every `NAME=value` entry are
+    // NUL-terminated strings alive until `execve` returns (it returns only on
+    // failure), and both pointer arrays end with a null pointer.
+    let rc = unsafe { execve(prog_c.as_ptr(), ptrs.as_ptr(), env_ptrs.as_ptr()) };
     if rc != 0 {
         let err = io::Error::last_os_error();
         bail!("execv returned unexpectedly with rc={} ({})", rc, err);
     }
     bail!("execv returned unexpectedly")
+}
+
+/// The environment [`launch_in_sandbox`] hands its workload: this process's,
+/// without any [`AGENT_SANDBOX_ENV`], then the marker, as `NAME=value`
+/// strings for `execve(2)`.
+#[cfg(target_os = "macos")]
+fn workload_environment() -> Result<Vec<CString>> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut entries = Vec::new();
+    for (name, value) in std::env::vars_os() {
+        if name == AGENT_SANDBOX_ENV {
+            continue;
+        }
+        let mut entry = name.as_bytes().to_vec();
+        entry.push(b'=');
+        entry.extend_from_slice(value.as_bytes());
+        // A NUL inside a variable cannot be passed to `execve`; the process
+        // could not have received one either, so this is unreachable in
+        // practice, and refusing is safer than dropping the variable.
+        entries.push(CString::new(entry).context("an environment variable holds a NUL byte")?);
+    }
+    entries.push(CString::new(format!(
+        "{AGENT_SANDBOX_ENV}={AGENT_SANDBOX_ENV_VALUE}"
+    ))?);
+    Ok(entries)
 }
 
 /// Apple's `sandbox-exec(1)`: applies an SBPL profile to itself and `exec`s
@@ -309,6 +347,10 @@ pub fn stand_in_command(config: LauncherConfig) -> Result<std::process::Command>
     if let Some(workdir) = config.workdir.as_deref() {
         command.current_dir(workdir);
     }
+    // Over the environment the child inherits from the caller; `sandbox-exec`
+    // passes it on to the workload unchanged. A caller that edits the
+    // returned command's environment afterwards must keep the marker.
+    command.env(AGENT_SANDBOX_ENV, AGENT_SANDBOX_ENV_VALUE);
     Ok(command)
 }
 

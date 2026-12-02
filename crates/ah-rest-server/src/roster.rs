@@ -373,6 +373,8 @@ pub fn session_written(
     manager: ManagerWrite<'_>,
 ) {
     topics.roster.note_write(&session.id);
+    // HF4: an id found unknown is not answered from memory once written.
+    crate::unknown_sessions::forget(&session.id);
     // A cached ended card of the session is dropped when the write changes
     // what it shows (HHP-M3; a resume writes the row back to an active
     // status).
@@ -455,6 +457,10 @@ pub fn recording_folded(
     session_id: &str,
     row: Option<&RecordingSummaryRecord>,
 ) {
+    // HF4: a recording of the id (legacy material) ends its 404 from memory.
+    if row.is_some() {
+        crate::unknown_sessions::forget(session_id);
+    }
     // A cached ended card of the session is dropped when its usage fold,
     // and so its cost, changed (HHP-M3). Whether or not the store keeps
     // topics.

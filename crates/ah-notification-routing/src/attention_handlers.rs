@@ -153,15 +153,11 @@ async fn report(
     // A client clock running ahead must not keep a device "present" into the
     // future; input is never later than now.
     let last_input_at = body.last_input_at.min(now);
-    let _ = (
-        &body.device_label,
-        &body.push_subscription_id,
-        &body.os_session_id,
-        body.focused,
-    );
-    // ah-background is never itself a screen (A.12 applies its lock and idle
-    // device-wide; until then its report counts as not visible).
-    let visible = body.visible && !matches!(body.surface, Surface::Background);
+    let _ = (&body.device_label, &body.push_subscription_id, body.focused);
+    // ah-background is never itself a screen; its lock and input apply to the
+    // clients of its OS login session (A.12, `InMemoryScreens::present_at`).
+    let background = matches!(body.surface, Surface::Background);
+    let visible = body.visible && !background;
     state.screens.report(
         &tenant.0,
         &user,
@@ -173,6 +169,8 @@ async fn report(
             last_input_at,
             locked: body.locked,
             lease_until: now + chrono::Duration::seconds(ATTENTION_LEASE_SECS),
+            os_session_id: body.os_session_id.filter(|s| short_id(s)),
+            background,
         },
     );
     Json(json!({ "lease_secs": ATTENTION_LEASE_SECS, "report_every_secs": ATTENTION_REPORT_EVERY_SECS }))
