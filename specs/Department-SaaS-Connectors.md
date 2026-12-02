@@ -3661,10 +3661,14 @@ L, innermost first:
 3. an entry that step 2 finds and whose `admitted` lacks L does not decide
    alone: L takes the stricter of that entry's effect and the effect L would
    have without it (the walk continued above it, then APR-AREQ7's rules 2 to
-   5). When the effects tie, L takes the limits and the cancel window of the
-   entry the walk continued to, not those of the entry that did not admit
-   it; when that walk ends in rules 2 to 5, which carry no limits, the
-   entry step 2 found supplies them;
+   5). When the effects tie, the stricter of the two entries decides, with
+   its limits and cancel window: an entry is at least as strict as another
+   when each of its limits is within the other's (an absent limit is
+   unbounded) and its cancel window is at least as long. When both are as
+   strict as each other, the entry the walk continued to decides (the entry
+   step 2 found, when the walk ended in rules 2 to 5, which carry no
+   limits); when neither is, because each is stricter in some limit, the
+   step is `approval` and goes to a person;
    _(The tie sentence, and the rule below for a webhook dispatch, are
    agent-proposed 2026-12-01, approval pending: the slice 7 review found
    that "stricter" did not say whose limits a tie keeps, and that a
