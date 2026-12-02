@@ -666,6 +666,46 @@ async fn a_granted_intent_about_a_session_another_daemon_runs_reaches_the_viewer
         log.context()
     );
 
+    // Case 1b: two viewers show the session. The most recently focused takes the
+    // intent (Intents.md, Delivery; Handling-AH-URL-Scheme.md, Delivery), and the
+    // other viewer's channel stays empty.
+    viewer.report_focus().await.map_err(anyhow::Error::msg)?;
+    let second = ah_cli::dashboard_lease::register_viewer(&host.daemon_socket(), &session_id)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let mut second_intents = second.take_intents().context("the second viewer's intent channel")?;
+    second.report_focus().await.map_err(anyhow::Error::msg)?;
+    let (status, body) = hub_request(
+        &hub,
+        reqwest::Method::POST,
+        "/api/v1/plugin/events",
+        Some(&click(&session_id)),
+    )
+    .await?;
+    log.record(format!(
+        "click {session_id} with two viewers -> {status} {body}"
+    ));
+    ensure!(status.is_success(), "the click: {body}");
+    let most_recent = tokio::time::timeout(Duration::from_secs(20), second_intents.recv())
+        .await
+        .context("the most recently focused viewer receives the intent in time")?
+        .context("the second viewer's intent channel closed")?;
+    ensure!(
+        most_recent
+            == ViewerIntent::Popup {
+                popup: ViewerPopup::Cost
+            },
+        "the most recently focused viewer receives the cost popup, not {most_recent:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    ensure!(
+        intents.try_recv().is_err(),
+        "the less recently focused viewer must receive no intent; {}",
+        log.context()
+    );
+    second.show_session(ELSEWHERE).await.map_err(anyhow::Error::msg)?;
+    second.report_focus().await.map_err(anyhow::Error::msg)?;
+
     // Case 2: the viewer moves on, so no viewer shows the session. The same
     // click is answered `unavailable` and reaches no viewer.
     viewer.show_session(ELSEWHERE).await.map_err(anyhow::Error::msg)?;
