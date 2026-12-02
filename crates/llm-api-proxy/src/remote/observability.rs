@@ -723,7 +723,17 @@ impl RemoteStatus {
             },
             ingest: accounts.book.ingest_snapshot(),
             verifier: sources.verifier.clone(),
-            cold_cache_loss: accounts.cold_cache.snapshot(),
+            cold_cache_loss: {
+                // LOSS-AREQ3/AREQ7: every served account's cold-cache series
+                // exist at 0 from the first scrape, for the fixed cause set.
+                accounts.cold_cache.declare(served.iter().map(|(agent, name)| {
+                    crate::cold_cache_loss::ColdCacheLabels {
+                        agent: agent.cli_arg().to_string(),
+                        account: name.clone(),
+                    }
+                }));
+                accounts.cold_cache.snapshot()
+            },
             loss,
             usage: accounts.usage_metrics.snapshot(),
             selection: SelectionSnapshot {

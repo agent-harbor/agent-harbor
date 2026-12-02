@@ -141,6 +141,9 @@ struct ManifestModel {
     digest: String,
     revision: String,
     license: String,
+    public_hosting_allowed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attribution: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -162,6 +165,7 @@ struct ManifestCapability {
 struct Manifest {
     schema: &'static str,
     version: &'static str,
+    exposure: &'static str,
     capabilities: Vec<ManifestCapability>,
 }
 
@@ -179,6 +183,7 @@ fn protocol_of(capability: &str) -> (&'static str, &'static str) {
 
 async fn manifest(State(state): State<AppState>) -> Json<Manifest> {
     let statuses = state.statuses.read().await;
+    let now = chrono::Utc::now();
     let capabilities = state
         .node
         .engines
@@ -186,6 +191,7 @@ async fn manifest(State(state): State<AppState>) -> Json<Manifest> {
         .filter_map(|cfg| {
             let status = statuses.get(&crate::supervisor::engine_name(cfg))?;
             let model = state.catalog.get(&cfg.model)?;
+            let verdict = state.node.evaluate_license_gate(model, now);
             let (protocol, path) = protocol_of(cfg.capability.as_str());
             let mut limits = serde_json::Map::new();
             for (k, v) in &cfg.args {
@@ -206,6 +212,8 @@ async fn manifest(State(state): State<AppState>) -> Json<Manifest> {
                     digest: status.model_digest.clone(),
                     revision: model.revision.clone(),
                     license: model.license.clone(),
+                    public_hosting_allowed: verdict.public_hosting_allowed(),
+                    attribution: model.attribution.clone(),
                 },
                 settings_digest: status.settings_digest.clone(),
                 limits: serde_json::Value::Object(limits),
@@ -215,6 +223,7 @@ async fn manifest(State(state): State<AppState>) -> Json<Manifest> {
     Json(Manifest {
         schema: MANIFEST_SCHEMA,
         version: env!("CARGO_PKG_VERSION"),
+        exposure: state.node.exposure.as_str(),
         capabilities,
     })
 }

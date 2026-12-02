@@ -244,10 +244,10 @@
    :END:
 
 *** Deliverables
-    - [ ] The call panel (WCALL-AREQ4): state, microphone, activation mode, brief, transcript apart from the assistant's activity, read-back and decisions, Hang up. Done over the call's ViewModel (=lib/voice/calls/call.ts=): all but the activation mode, which comes with the media socket
+    - [X] The call panel (WCALL-AREQ4): state, microphone, activation mode, brief, transcript apart from the assistant's activity, read-back and decisions, Hang up. Over the call's ViewModel (=lib/voice/calls/call.ts=); the activation mode (open microphone, click-to-talk, hold-to-talk, Voice-Activation.md's names; remembered per browser) in =lib/voice/calls/activation.ts=
     - [ ] The product =CallPanel= in =components/calls/=, its props a superset of the labs component's. Built over the call ViewModel rather than the labs component's flat props; the labs page reaches it in VCP-M1h by feeding the same ViewModel from its conductor socket
     - [ ] Storybook stories first: the call bar above the status bar and the call panel in each call state, in the TaskDetails page stories, before any app code. The panel's states and the bar are in =Calls/Call panel=; the bar in the TaskDetails page's bottom band follows with the shell's placement
-    - [ ] The call bar: the call continues across in-app navigation. The shell holds the answered call (=ActiveCall=), its panel at the right and its bar, so a page change keeps it; the bar's place in the bottom band above the status bar (TDP-AREQ21) is still to do: it is fixed at the window's bottom for now
+    - [X] The call bar: the call continues across in-app navigation. The shell holds the answered call (=ActiveCall=), its panel at the right and its bar, so a page change keeps it; the bar is a row of the shell's bottom band above the status bar (=AppFrame='s band). The panel is an overlay of the sidebar's width; taking the right sidebar's place on pages that have one is still to do
     - [X] The call's media on the surface that answered: the microphone up as 16 kHz PCM16 frames and the talker's 24 kHz audio down, over =GET …/media?surface==; muting; the answer's microphone released once the media has its own; the media closed when the call ends (=lib/voice/calls/media.ts=, =answered.ts=; =media.test.ts=, =answered.test.ts=, =active-call.test.tsx=)
     - [X] The developer view of per-turn timings, off by default (=showTimings=)
 

@@ -216,6 +216,7 @@ pub mod services;
 pub mod session_credentials;
 pub mod session_deletion;
 pub mod session_delivery;
+pub(crate) mod session_event_cache;
 pub mod session_git;
 pub mod session_handles;
 pub mod session_index;
