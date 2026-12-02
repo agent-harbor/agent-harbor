@@ -251,7 +251,7 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 54] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 55] = [
     "agents",
     "runtimes",
     "operations",
@@ -306,7 +306,16 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 54] = [
     "vcs_author_features",
     "vcs_forge_lookups",
     "extension_owner_grants",
+    "chat_project_bindings",
 ];
+
+/// Product relations with no tenant column that no hosted serving path reads
+/// or writes (`UNSERVED_TENANTLESS_TABLES` in `crates/ah-migrate/src/lib.rs`):
+/// no role but the owner may hold any table or column privilege on them
+/// ([`validate_real_hosted_unserved_tenantless_relation`]). The GitHub-Channel
+/// webhook delivery claims (FHA-M4) are claimed before any organization is
+/// known, so they have no tenant column to floor.
+const REAL_HOSTED_UNSERVED_TENANTLESS_TABLES: [&str; 1] = ["chat_webhook_deliveries"];
 
 /// Exact effective request privileges on `share_grants`, sorted and
 /// comma-separated. The owner's mint/list/revoke run in the signed tenant
@@ -2449,6 +2458,12 @@ async fn validate_real_hosted_session_delivery_posture(
         .await?;
     }
 
+    // Tenant-less relations no hosted path reads or writes: any grant back to
+    // a serving role (or PUBLIC) would expose every organization's rows.
+    for unserved_table in REAL_HOSTED_UNSERVED_TENANTLESS_TABLES {
+        validate_real_hosted_unserved_tenantless_relation(pool, unserved_table).await?;
+    }
+
     // `share_grants` holds live permalink capability tokens. The same forced
     // floor, plus the SELECT-only policy and SELECT grant through which the
     // resolver's NOLOGIN owner reads it, and the resolver's own hardening.
@@ -3862,6 +3877,55 @@ const LOGIN_REQUESTS_OWNER_ACCESS: OwnerAccess<'static> = OwnerAccess {
 /// column ACL is precisely those entries, each held directly and without
 /// grant option by the request role, and no other role holds any column
 /// privilege.
+/// Assert that no role but `table`'s owner holds any table or column
+/// privilege on it: the posture `ah-migrate` converges for the
+/// [`REAL_HOSTED_UNSERVED_TENANTLESS_TABLES`]. A relation without a tenant
+/// column has no row floor, so any grant would expose every organization's
+/// rows; a missing relation is refused too, since the migrations create it.
+async fn validate_real_hosted_unserved_tenantless_relation(
+    pool: &sqlx::AnyPool,
+    table: &str,
+) -> Result<()> {
+    let refuse = |detail: String| -> anyhow::Error {
+        anyhow::anyhow!(
+            "real-hosted `{table}` posture is unsafe ({detail}); refusing production startup"
+        )
+    };
+    let grantees: Option<String> = sqlx::query_scalar(
+        "SELECT COALESCE(string_agg(DISTINCT grantee.name, ',' ORDER BY grantee.name), '') \
+         FROM pg_catalog.pg_class relation \
+         LEFT JOIN LATERAL ( \
+           SELECT CASE WHEN privilege.grantee = 0 THEN 'PUBLIC' \
+                       ELSE pg_catalog.pg_get_userbyid(privilege.grantee)::text END AS name \
+           FROM aclexplode(COALESCE(relation.relacl, \
+                                    acldefault('r', relation.relowner))) privilege \
+           WHERE privilege.grantee <> relation.relowner \
+           UNION \
+           SELECT CASE WHEN privilege.grantee = 0 THEN 'PUBLIC' \
+                       ELSE pg_catalog.pg_get_userbyid(privilege.grantee)::text END \
+           FROM pg_catalog.pg_attribute attribute \
+           CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
+           WHERE attribute.attrelid = relation.oid \
+             AND privilege.grantee <> relation.relowner \
+         ) grantee ON true \
+         WHERE relation.oid = to_regclass('public.' || quote_ident($1)) \
+         GROUP BY relation.oid",
+    )
+    .bind(table)
+    .fetch_optional(pool)
+    .await
+    .with_context(|| format!("inspect the grants on {table}"))?;
+    let Some(grantees) = grantees else {
+        return Err(refuse("the relation does not exist".to_string()));
+    };
+    if !grantees.is_empty() {
+        return Err(refuse(format!(
+            "[{grantees}] hold privileges on it, expected none but the owner"
+        )));
+    }
+    Ok(())
+}
+
 async fn validate_real_hosted_signed_request_tenant_relation(
     pool: &sqlx::AnyPool,
     names: &ah_platform_api::schema::PgNames,
