@@ -869,8 +869,19 @@ Configuration keys:
   (never from a repository, workspace or database layer)
   - **Sources**: Configuration.md §"`[llm-proxy]` Section (server)", Remote-LLM-Proxy-Trust.md
     §"Device authentication" (decision Q29), REST-Service/API.md §"Remote LLM Proxy"
+- `llm-proxy.persist-usage` (boolean, default `false`) - Commit each usage record the remote
+  proxy posts as a database row before answering the post, so a hub restart loses none; off,
+  the records are kept in memory only. A highly available hub needs it on. Read from the same
+  layers as `llm-proxy.allow-plain-http`
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section (server)", LLM-Request-Capture.md
+    LRC-AREQ7, REST-Service/API.md §"Remote LLM Proxy" (`POST /api/v1/llm-proxy/usage`)
+- `llm-proxy.usage-retention-days` (integer ≥ 1, default 30) - With `persist-usage` on, the days
+  a stored usage record is kept after it was written
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section (server)", LLM-Request-Capture.md
+    LRC-AREQ7
 
-**Subsystem Config Type**: `TomlLlmProxyConfig` → `ServerConfig::llm_proxy_allow_plain_http`
+**Subsystem Config Type**: `TomlLlmProxyConfig` → `ServerConfig::llm_proxy_allow_plain_http`,
+`ServerConfig::llm_proxy_persist_usage`, `ServerConfig::llm_proxy_usage_retention_days`
 
 - `usage-summary.keep-alive-millis` (integer, default `15000`, positive) - Retained for existing
   configuration files; it has no effect since the usage-summary stream was removed.
