@@ -34,6 +34,7 @@ import {
   createRoot,
   createSignal,
   getOwner,
+  on,
   onCleanup,
   untrack,
   type Accessor,
@@ -42,10 +43,17 @@ import {
 import type { LlmTrafficServices } from '../../components/llm-traffic/llm-traffic-services';
 import {
   createLlmTrafficPageVM,
+  createMemoryTrafficStateStore,
   type LlmTrafficPageVM,
   type TrafficStateStore,
 } from '../../viewmodel/llm-traffic-page-vm';
 import type { SessionViewKind } from '../../viewmodel/reframed-question-vm';
+
+/** A session's LLM query and selection in memory, and whether it has any of its own. */
+interface LlmMemory {
+  store: TrafficStateStore;
+  written: boolean;
+}
 
 /** One session's terminal and LLM-traffic models. */
 export interface SessionViewModel {
@@ -92,8 +100,10 @@ export interface SessionViewModelsDeps {
   /** The recorded terminal's stream URL. */
   recordingUrl: (sessionId: string) => string;
   llmTraffic: LlmTrafficServices;
-  /** Where the session's LLM query and selection are kept. */
-  llmState: (sessionId: string) => TrafficStateStore;
+  /** The focused session: its LLM query and selection are the page URL's. */
+  focusedSessionId: Accessor<string | undefined>;
+  /** The page URL's LLM query and selection (LTV-AREQ7). */
+  urlLlmState: TrafficStateStore;
 }
 
 export interface SessionViewModels {
@@ -112,10 +122,28 @@ export function createSessionViewModels(deps: SessionViewModelsDeps): SessionVie
   // stays in the set, not as long as the computation that first asked. The
   // page's owner is kept as the roots' context.
   const owner = getOwner();
-  const entries = new Map<string, { model: SessionViewModel; dispose: () => void }>();
+  const entries = new Map<
+    string,
+    { model: SessionViewModel; dispose: () => void; llmMemory: LlmMemory }
+  >();
   const inSet = (sessionId: string) => deps.sessionIds().includes(sessionId);
 
-  const create = (sessionId: string): SessionViewModel => {
+  // Each session's LLM query and selection: the focused session's are the
+  // page URL's (LTV-AREQ7), any other's its own, in memory. Every write goes
+  // to memory too, so a session leaving the focus keeps what it had. The
+  // URL is handed over only once the focus effect below has moved the new
+  // session's state into it, so a view never reads another session's.
+  const [urlOwner, setUrlOwner] = createSignal(untrack(deps.focusedSessionId));
+  const llmStateOf = (sessionId: string, memory: LlmMemory): TrafficStateStore => ({
+    read: () => (urlOwner() === sessionId ? deps.urlLlmState.read() : memory.store.read()),
+    write: (next, options) => {
+      memory.store.write(next);
+      memory.written = true;
+      if (untrack(urlOwner) === sessionId) deps.urlLlmState.write(next, options);
+    },
+  });
+
+  const create = (sessionId: string, llmMemory: LlmMemory): SessionViewModel => {
     const [terminalOpened, setTerminalOpened] = createSignal(false);
     const [llmOpened, setLlmOpened] = createSignal(false);
     const terminalEnded = createMemo(() => deps.ended(sessionId));
@@ -134,7 +162,7 @@ export function createSessionViewModels(deps: SessionViewModelsDeps): SessionVie
     const llm = createLlmTrafficPageVM(
       deps.llmTraffic,
       () => (llmOpened() ? sessionId : ''),
-      deps.llmState(sessionId),
+      llmStateOf(sessionId, llmMemory),
     );
     return {
       sessionId,
@@ -158,7 +186,10 @@ export function createSessionViewModels(deps: SessionViewModelsDeps): SessionVie
     if (!sessionId || !inSet(sessionId)) return undefined;
     let entry = entries.get(sessionId);
     if (!entry) {
-      entry = createRoot(dispose => ({ model: create(sessionId), dispose }), owner ?? undefined);
+      entry = createRoot(dispose => {
+        const llmMemory: LlmMemory = { store: createMemoryTrafficStateStore(), written: false };
+        return { model: create(sessionId, llmMemory), dispose, llmMemory };
+      }, owner ?? undefined);
       entries.set(sessionId, entry);
     }
     return entry.model;
@@ -177,6 +208,38 @@ export function createSessionViewModels(deps: SessionViewModelsDeps): SessionVie
     disposeWhere(sessionId => !kept.has(sessionId));
   });
   onCleanup(() => disposeWhere(() => true));
+
+  // The focus moves: the session leaving it keeps the URL's query and
+  // selection in memory, and the one taking it brings its own into the URL
+  // (the Manager's, focused beside its reframed question). A session with
+  // none of its own starts on its own newest exchange, the filters kept: a
+  // selected exchange belongs to its session.
+  createEffect(
+    on(
+      deps.focusedSessionId,
+      next => {
+        const previous = untrack(urlOwner);
+        if (next === previous) return;
+        // The page's first session: the URL is its own (a link to an exchange).
+        if (previous === undefined) {
+          setUrlOwner(next);
+          return;
+        }
+        const url = untrack(() => deps.urlLlmState.read());
+        const leaving = entries.get(previous)?.llmMemory;
+        if (leaving) {
+          leaving.store.write(url);
+          leaving.written = true;
+        }
+        const own = next ? entries.get(next)?.llmMemory : undefined;
+        deps.urlLlmState.write(
+          own?.written ? own.store.read() : { query: url.query, selected: undefined },
+        );
+        setUrlOwner(next);
+      },
+      { defer: true },
+    ),
+  );
 
   return { of, held: () => [...entries.keys()] };
 }

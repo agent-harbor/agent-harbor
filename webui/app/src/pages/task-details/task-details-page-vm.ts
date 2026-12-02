@@ -112,10 +112,7 @@ import type { StatusFilter } from '@agent-harbor/webui-shared/viewmodel/modified
 import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
 import { centerViewFor, sessionHasTerminal, type CenterView } from '../../viewmodel/center-view-vm';
 import { createApiLlmTrafficServices } from '../../components/llm-traffic/llm-traffic-services';
-import {
-  createMemoryTrafficStateStore,
-  type TrafficStateStore,
-} from '../../viewmodel/llm-traffic-page-vm';
+import type { TrafficStateStore } from '../../viewmodel/llm-traffic-page-vm';
 import { createSessionViewModels } from './session-view-models';
 import type { DiffSummaryStats } from '@agent-harbor/webui-shared/viewmodel/task-diff-summary-vm';
 import { MilestoneProgressVM } from '@agent-harbor/webui-shared/viewmodel/milestone-progress-vm';
@@ -1105,15 +1102,6 @@ export function createTaskDetailsPageVM(
         { replace: options?.replace ?? false },
       ),
   };
-  // A selected exchange belongs to its session: another focused session
-  // starts on its own newest exchange, its filters kept.
-  createEffect(
-    on(
-      focusedSessionId,
-      () => rawLlmState.write({ query: rawLlmState.read().query, selected: undefined }),
-      { defer: true },
-    ),
-  );
 
   const taskDetailsResolving = createMemo(() =>
     isTaskDetailsRouteResolving({
@@ -1181,14 +1169,8 @@ export function createTaskDetailsPageVM(
     llmTraffic,
     // The focused session's LLM query and exchange are the page URL's
     // (LTV-AREQ7); another session's are kept in memory, its own.
-    llmState: sessionId => {
-      const memory = createMemoryTrafficStateStore();
-      const store = () => (sessionId === focusedSessionId() ? rawLlmState : memory);
-      return {
-        read: () => store().read(),
-        write: (next, options) => store().write(next, options),
-      };
-    },
+    focusedSessionId,
+    urlLlmState: rawLlmState,
   });
   /** The focused session's models (the column's viewer, and the form's when it moves there). */
   const focusedViews = createMemo(() => sessionViews.of(focusedSessionId()));
