@@ -386,11 +386,23 @@ import type {
   SessionWatchDetailFrame,
   SessionWatchHandlers,
   SessionWatchLevel,
+  SessionLifecycleCaughtUp,
+  SessionLifecycleEvent,
+  SessionLifecycleFailure,
+  SessionLifecycleHandlers,
+  SessionLifecycleResync,
+  SessionLifecycleSubscription,
   ContextBreakdown,
   ContextBreakdownQuery,
   AccountPickerQuery,
 } from './types.js';
-import { SESSION_WATCH_CHANGE_EVENT, SESSION_WATCH_SNAPSHOT_EVENT } from './types.js';
+import {
+  SESSION_LIFECYCLE_CAUGHT_UP_EVENT,
+  SESSION_LIFECYCLE_EVENT,
+  SESSION_LIFECYCLE_RESYNC_EVENT,
+  SESSION_WATCH_CHANGE_EVENT,
+  SESSION_WATCH_SNAPSHOT_EVENT,
+} from './types.js';
 import { llmTrafficFilterQuery } from './llm-traffic.js';
 import type {
   LlmTrafficAvailability,
@@ -2058,6 +2070,116 @@ export class ApiClient {
       handlers.onError?.(eventSource.readyState === EventSource.CLOSED);
     };
     return eventSource;
+  }
+
+  /** The URL of the session lifecycle feed, resuming after `after` when given. */
+  getSessionLifecycleEventsUrl(after?: string): string {
+    const query = after === undefined ? '' : `?after=${encodeURIComponent(after)}`;
+    return this.activeTeamUrl(`${this.baseUrl}/session-lifecycle/events${query}`);
+  }
+
+  /**
+   * Follows the session lifecycle feed with the browser's EventSource
+   * (`GET /api/v1/session-lifecycle/events[?after=<cursor>]`, REST-Service/API.md
+   * § Session Lifecycle Feed), as the other streams of this client do; the
+   * session cookie authenticates it.
+   *
+   * Frames arrive typed: `lifecycle` with its cursor, `resync` (rebuild from
+   * `GET /api/v1/sessions` and keep reading) and `caught_up`. The cursor of the
+   * last frame is kept (`cursor()`).
+   *
+   * On any error the subscription closes and reports it once: the browser's
+   * own retry would resend the URL's `?after=`, which the server prefers to
+   * `Last-Event-ID`, so the caller reopens it with `after: cursor()` on its own
+   * backoff. EventSource does not expose the status of a refused connection,
+   * so one plain request to the same URL reads it (aborted once the headers
+   * arrive): 501 is `unavailable` (the server keeps no journal), another
+   * non-2xx is `refused`, and no answer is `network`. A stream that had opened
+   * and dropped is `closed`.
+   */
+  subscribeSessionLifecycle(
+    handlers: SessionLifecycleHandlers,
+    options: { after?: string } = {},
+  ): SessionLifecycleSubscription {
+    if (typeof EventSource === 'undefined') {
+      throw new Error(
+        'EventSource is not available. Use @agent-harbor/sse-client with getSessionLifecycleEventsUrl() outside the browser.',
+      );
+    }
+    const url = this.getSessionLifecycleEventsUrl(options.after);
+    const eventSource = new EventSource(url, { withCredentials: true });
+    let cursor = options.after;
+    let opened = false;
+    let done = false;
+    const parse = <T>(event: MessageEvent<string>): T | null => {
+      try {
+        return JSON.parse(event.data) as T;
+      } catch (error) {
+        console.error(`Failed to parse a session lifecycle ${event.type} frame:`, error);
+        return null;
+      }
+    };
+    eventSource.onopen = () => {
+      if (done) return;
+      opened = true;
+      handlers.onOpen?.();
+    };
+    eventSource.addEventListener(SESSION_LIFECYCLE_EVENT, (event: MessageEvent<string>) => {
+      if (done) return;
+      const frame = parse<SessionLifecycleEvent>(event);
+      if (!frame) return;
+      if (event.lastEventId) cursor = event.lastEventId;
+      handlers.onLifecycle(frame, event.lastEventId);
+    });
+    eventSource.addEventListener(SESSION_LIFECYCLE_RESYNC_EVENT, (event: MessageEvent<string>) => {
+      if (done) return;
+      const frame = parse<SessionLifecycleResync>(event);
+      if (!frame) return;
+      cursor = frame.cursor;
+      handlers.onResync(frame);
+    });
+    eventSource.addEventListener(
+      SESSION_LIFECYCLE_CAUGHT_UP_EVENT,
+      (event: MessageEvent<string>) => {
+        if (done) return;
+        const frame = parse<SessionLifecycleCaughtUp>(event);
+        if (!frame) return;
+        cursor = frame.cursor;
+        handlers.onCaughtUp?.(frame);
+      },
+    );
+    const fail = (failure: SessionLifecycleFailure) => {
+      if (done) return;
+      done = true;
+      handlers.onError(failure);
+    };
+    eventSource.onerror = () => {
+      if (done) return;
+      const neverOpened = !opened && eventSource.readyState === EventSource.CLOSED;
+      eventSource.close();
+      if (!neverOpened) {
+        fail(opened ? { kind: 'closed' } : { kind: 'network' });
+        return;
+      }
+      // Refused before it opened: read the status the browser does not expose.
+      const abort = typeof AbortController === 'undefined' ? undefined : new AbortController();
+      this.fetchUrl(url, abort ? { signal: abort.signal } : {}).then(
+        response => {
+          abort?.abort();
+          if (response.status === 501) fail({ kind: 'unavailable', status: 501 });
+          else if (!response.ok) fail({ kind: 'refused', status: response.status });
+          else fail({ kind: 'network' });
+        },
+        () => fail({ kind: 'network' }),
+      );
+    };
+    return {
+      close: () => {
+        done = true;
+        eventSource.close();
+      },
+      cursor: () => cursor,
+    };
   }
 
   /** One account's limits (`GET /api/v1/account-limits/{account_id}`). */
