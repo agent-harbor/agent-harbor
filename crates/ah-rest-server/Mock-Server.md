@@ -35,8 +35,13 @@ This matching strategy is shared with `llm-api-proxy` and is implemented in the
 3. A background Tokio task replays the scenario timeline, emitting
    `SessionEvent` values (status changes, tool use, logs, file edits, etc.)
    with the recorded inter-event timing scaled by `--scenario-speed`.
-4. SSE subscribers (`GET /api/v1/sessions/:id/events/stream`) receive events
-   in real time as they are emitted.
+4. Playback records each event in the session before publishing it, and SSE
+   subscribers (`GET /api/v1/sessions/:id/events/stream`) are served by the
+   production handler: the recorded events after their cursor, then the live
+   tail, with no gap at the handover
+   ([REST-Service/API.md § Hot-path performance architecture](../../specs/REST-Service/API.md#hot-path-performance-architecture)).
+   A client that subscribes after creating the session, even after the
+   timeline has finished, receives every event.
 5. After the timeline completes, the connection lingers for
    `--scenario-linger-secs` seconds (if set), then the session reaches its
    terminal status.
