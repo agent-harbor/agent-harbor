@@ -1,4 +1,4 @@
-<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage IIRC cachable implemened Decentralised ROSHM ROSMCAT ROSMOB chaind decentralised shuold thier -->
+<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage IIRC cachable implemened Decentralised ROSHM ROSMCAT ROSMOB chaind decentralised shuold thier superadmin superadmin's -->
 
 <!-- cspell:words omnibox -->
 
@@ -1998,3 +1998,148 @@ read` and the chrome title `No known input required`." For `control-center-error
   **Drafted wording** (Agent-Question-Automation.md, settings table and timeline):
 
   > `manager.time-to-answer`: duration, `off`, or `auto` (default `10m`). Under `auto`, a draft whose confidence is _settled by spec_, in a category `auto-answer` permits, is sent as soon as it is prepared; every other draft waits as for `10m`.
+
+### Q-1104 — licence keys: the window is `accepted_until` alone; `valid_from` is dropped (2026-12-01)
+
+- Decision: the operator's rule was "if `valid_from` adds a real option, keep it and extend the grammar". It adds none
+  (nothing parses or plans it; an issue-time check protects nothing, since the key holder picks the issue time), so it
+  is dropped. The four-field keyring grammar `key_id = hex [, status [, accepted_until ]]` stands; `bake.nim` learns the
+  keyring form; the Rust consumer already conforms.
+- Applies to: metacraft-dev-guidelines `policies/license-signing-operations.md` § The Verification Keyring (entry model,
+  lines 389-396) and § The Keyring File; `infra/scripts/metacraft-license-signing/bake.nim`; the metacraft-pm record
+  `issues/2026-11-30-the-licence-keyring-file-cannot-carry-the-valid-from-its-entry-model-says-verification-checks.md`.
+- Drafted wording: as in `Q-1104.md` § "Operator's answer (2026-12-01) and the facts".
+
+### Q-1105 — Agent-run renewal job (2026-12-01)
+
+- Decision: host-service certificates signed by the development root are renewed by a renewal job the agent runs.
+- Applies to: Inbox entry `re052/new:4` (`questions/inbox/re052-new.md`), and the batch entries it reconciles: `d077/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1105.md`:
+  - Drafted wording for (a), appended to § 4.1:
+
+  "A host-service leaf (§ 2.1) is renewed by infra's renewal job, not by a superadmin. The job holds a renewal key that can re-sign only the names and addresses infra's inventory already lists for that host. It re-mints the leaf once a third of its validity remains, lands and deploys it, and passes only when the host's handshake presents the new serial. Adding a name is still a superadmin's act."
+
+  The § 4 table row changes to: "| Minting authority | the org's superadmin group for new names; infra's renewal job for re-minting an existing host-service row |".
+
+### Q-1106 — Pinned Debian + apt snapshot (2026-12-01)
+
+- Decision: the shipping Linux x64 launcher is built from one immutable input, the digest-pinned Debian image with a pinned apt snapshot, as gated.
+- Applies to: Inbox entry `re052/new:5` (`questions/inbox/re052-new.md`), and the batch entries it reconciles: `d078/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1106.md`:
+  - **Drafted wording (option 1), § Declared Debian shipping container:** "The shipping Linux x64 toolchain is one immutable input: the digest-pinned Debian image with its apt sources fixed to one `snapshot.debian.org` timestamp, so every install resolves the same packages. The size gate and `release.yml` both build in that container, and each run records the resolved package manifest. Packaging jobs admit a preinstalled Nix only when its version is in the set the workflow declares; any other Nix fails the job."
+
+### Q-1107 — x86_64-darwin is withdrawn (2026-12-01)
+
+- Decision: option 3, not the recommendation. CodeTracer ships no x86_64-darwin build: the owning flake stops
+  advertising it, so three platforms have three gating CI legs, and the Marketing promotion's platform list and the
+  download pages drop Intel Macs. The README's "untested platform" disclosure goes.
+- **Scope check for the session:** the finding (`d078` #18) concerns the flake the Marketing build-test graph promotes
+  (`Marketing-Complete-Original-Build-Test-Graph.md`). The decision as relayed also covers CodeTracer's download
+  pages; confirm which flakes and pages advertise x86_64-darwin today and withdraw it from each.
+- Applies to: Inbox entry `re052/new:6` (`questions/inbox/re052-new.md`), and the batch entries it reconciles: `d078/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. The owning flake's `systems` list, its CI workflow legs, the README and the download pages.
+- Drafted wording (§ Platform and live qualification, replacing its first sentences):
+
+  > The owning flake advertises three platforms: x86_64-linux, aarch64-linux and aarch64-darwin. Each has a CI leg
+  > whose result gates merge. x86_64-darwin (Intel Macs) is not supported: no build is published for it, and no
+  > download page offers it.
+
+  The session confirms the three platform names against the flake before applying.
+
+### Q-1108 — CI App tokens are scoped per job; secret-receiving actions are pinned by SHA (2026-12-02)
+
+- Decision: both rules. A job mints its App token (`actions/create-github-app-token`) with `repositories:` naming only
+  the repositories it reads, and every action that receives a secret is pinned to a full commit SHA. The operator's
+  question ("would this still work with a GitHub App, so PATs never have to be refreshed") was answered yes: the
+  token is already App-minted, so nothing needs refreshing.
+- Applies to: Inbox entry `re052/new:7` (`questions/inbox/re052-new.md`), and the batch entries it reconciles: `d078/Q3`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1108.md`:
+  - **Drafted wording (option 3), Cross-Repo-CI-Integration.md § GitHub App Token Provider:** "A job mints a token only for the repositories it reads: the mint passes `repositories:` naming them, and the token carries `contents:read` only. An action that receives the App's private key or any other secret is referenced by a full commit SHA with its version in a trailing comment (`actions/create-github-app-token@<sha> # v2.x.y`), and the reference changes only through dependency review." The launcher proposal then points to that section instead of restating the tag.
+
+### Q-1109 — the Windows ARM64 leg waits for a native ARM64 Bash (2026-12-02)
+
+- Decision: option 2, not the recommendation. The Windows ARM64 production leg runs a fully native ARM64 closure
+  (Python, Git, direnv, Bash and its MSYS utilities). Emulated AMD64 Bash does not satisfy it, so the leg is not added
+  until a native ARM64 Bash source exists; the plan records that as its external prerequisite.
+- Applies to: Inbox entry `re052/new:8` (`questions/inbox/re052-new.md`), and the batch entries it reconciles: `d078/Q4`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording (§ Native tools/environment, without Nix fallback, replacing the option-1 draft):
+
+  > On Windows ARM64 every tool in the manifest is an ARM64 image: Python, ctypes, the Python DLL, direnv, Git, and
+  > Bash with every MSYS utility it runs. A tool available only as an x64 image under emulation does not qualify.
+  > Until a native ARM64 Bash and its utilities have a source, the Windows ARM64 production leg is not added.
+
+### Q-1110 — root workspace verification is optional; HTTPS or SSH and the user's URL suffice by default (2026-12-02)
+
+- Decision (operator: "It's fine to have this source of security features, but they should be optional. Quite often, workspace init is used to close private or public Github repos and HTTPS and SSH are enough of a assurance that we are talking to the right servers. The user explicitly provided the URL, so some level of trust is implied"): by default `repro workspace init <url>` trusts the root repository at the URL the user
+  gave, authenticated only by its transport (HTTPS or SSH); nothing is pinned. Verification is an opt-in:
+  `init --trust <key-fingerprint>`, or an HL-1 user or system layer naming the anchor per root URL (for managed
+  machines). Once a root is pinned, any change to its signer list must be signed by the pinned set. Q-1202 is merged
+  here.
+- Applies to: Inbox entry `re052/new:9` (`questions/inbox/re052-new.md`), and the batch entries it reconciles: `d079/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. reprobuild-pm `spec/Workspace-Settings-Files.md` §7 ("Open design problem") and
+  `spec/Workspace-Manifests.md` § "Manifest Provenance and Verification"; WTA-M2.
+- Drafted wording (`Workspace-Settings-Files.md` §7, replacing "Open design problem…"):
+
+  > The root repository is trusted as the user named it: `repro workspace init <url>` relies on the transport
+  > (HTTPS or SSH) to reach the right server, and pins nothing. Verification of the root is an opt-in. With
+  > `repro workspace init <url> --trust <key-fingerprint>`, or with an HL-1 user or system layer that names an anchor
+  > for the root URL, the anchor is stored in `.repro/` and the root's `[verify]` signer list must be signed by it;
+  > from then on any change to that list must be signed by a key of the previously pinned set.
+
+### Q-1111 — Allow-listed orgs only (2026-12-02)
+
+- Decision: a freshly cloned `.envrc` is auto-trusted only for URL prefixes on a user-level allow-list; every other fresh clone needs explicit trust.
+- Applies to: Inbox entry `re052/new:10` (`questions/inbox/re052-new.md`), and the batch entries it reconciles: `d079/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1111.md`:
+
+  **Draft wording for (c):** "Auto-trust covers only a directory the same command created by cloning, and only when its `url_prefix` is in the user's `[foreign_env] auto_trust_prefixes` (HL-1 user or system layer; never the shared settings file). Every other `.envrc` stays blocked and is listed in the command's report."
+
+### Q-1112 — Account for it now (2026-12-02)
+
+- Decision: the bootstrap trusted base is accounted for now, in the spec and its plan, rather than deferred.
+- Applies to: Inbox entry `re052/new:11` (`questions/inbox/re052-new.md`), and the batch entries it reconciles: `d079/Q3`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1112.md`:
+
+  **Draft wording for (a)+(b)** (append to §"Trusted root"): "The bootstrap is executed by a host Reprobuild, so that executor, the compiler and runtime it was built with, and the kernel it runs on are part of the trusted base alongside `hex0-seed`. The seed-only property covers the binaries the chain produces. The executor leaves the trusted base only through diverse execution: the chain is run again by an executor built independently of the first, and every output must agree byte for byte."
+
+### Q-1114 — Earliest verified onset (2026-12-02)
+
+- Decision: when two voice triggers fire, the one with the earliest verified onset wins.
+- Applies to: Inbox entry `re053/new:2` (`questions/inbox/re053-new.md`), and the batch entries it reconciles: `d082/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1114.md`:
+
+  **Recommendation:** option 1. Drafted wording, appended to `specs/Voice-Apps.md` § Arbitration:
+
+  > Hits of different triggers within one utterance (one VAD segment) are one arbitration, and one utterance starts at most one session. The hub verifies the candidates in the order of their onsets; the first the verifier passes wins, and the others are dropped, their excerpts with them. A trigger word inside the winning excerpt is part of the request the winner receives.
+
+  Gap record once decided: ledger `L-F4` (an integration test of the hub's arbitration).
+
+### Q-1116 — `awaiting_first_request` (2026-12-02)
+
+- Decision: a session that hangs before its first request is detected by the proxy and reported as `awaiting_first_request`, whatever the agent kind.
+- Applies to: Inbox entry `re053/new:4` (`questions/inbox/re053-new.md`), and the batch entries it reconciles: `d084/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Recommendation and drafted wording, verbatim from `Q-1116.md`: Option 1. HD-AREQ2 asks for detection whatever the cause, and the proxy is the only detector that sees every agent kind. Drafted wording for the table, a new first row: "| `awaiting_first_request` | none: the capture session was opened and no request followed | the agent is stuck at startup (a prompt, a login, a crash loop) |". In the paragraph after the table: "`awaiting_first_request`, like `turn_ended`, is a halt only in an unattended session."
+
+### Q-1118 — Active until landed (2026-12-02)
+
+- Decision: a branch stays active in the AREQ ledger until it has landed, even when its milestones are complete.
+- Applies to: Inbox entry `re053/new:6` (`questions/inbox/re053-new.md`), and the batch entries it reconciles: `d084/Q3`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Recommendation and drafted wording, verbatim from `Q-1118.md`: Option 1. Drafted wording for FM-AREQ43: "A branch is **active** while at least one milestones file declares it and has a milestone that is not completed, while a live session works on it, or while it holds an approved AREQ card that its repository's agentic mainline does not, until it lands or the operator withdraws the card."
+
+### Q-1119 — Workspace-wide numbers, flag (2026-12-02)
+
+- Decision: a proposed AREQ card takes the next free number of its namespace across every branch the ledger reads, and colliding cards are flagged.
+- Applies to: Inbox entry `re053/new:7` (`questions/inbox/re053-new.md`), and the batch entries it reconciles: `d084/Q4`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Recommendation and drafted wording, verbatim from `Q-1119.md`: Option 1. Drafted wording: "A proposed card takes the next free number of its namespace across every branch the ledger reads, its pending writes included. Two different cards with one id on two branches are a collision: the ledger lists both, flagged, and an approval of either waits until the one that lands second is renumbered at its merge."
+
+### Q-1117 — a prevented halt counts only when the stalled command succeeds (2026-12-02)
+
+- Decision: option 1, not the recommendation. An anti-halting incident is confirmed only by the stalled command
+  exiting 0, or by a re-run of it (same executable and arguments) started after the conclusion exiting 0. Nothing
+  else counts as a prevented halt; there is no second "activity resumed" count in the metric.
+- Applies to: Inbox entry `re053/new:5` (`questions/inbox/re053-new.md`), and the batch entries it reconciles: `d084/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. `Agent-Anti-Halting.md` and `Prevented-Halts-Metric.md`.
+- Drafted wording (Agent-Anti-Halting.md):
+
+  > The incident is **confirmed** by the stalled command exiting 0, or by a command the agent started after the
+  > conclusion with the same executable and arguments exiting 0. Any other recovery, such as a different command
+  > exiting 0 or a file written, leaves the incident open and is not a prevented halt.
+
+  and Prevented-Halts-Metric.md: "Only `AntiHaltingResumeConfirmed` counts as a prevented halt."

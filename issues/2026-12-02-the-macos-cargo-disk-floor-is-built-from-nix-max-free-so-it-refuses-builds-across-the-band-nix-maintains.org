@@ -1,0 +1,78 @@
+#+TITLE: The macOS cargo disk floor is built from Nix's max-free, so it refuses builds across the band Nix is configured to maintain
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: ah 0.6.17 dev shell on m3 (macOS 26 aarch64, 1.9 TB volume, several concurrent agent sessions)
+  :area: scripts/hooks/cargo_disk_guard.py (:21-23 the docstring, :50 NIX_MIN_FREE_GIB), /etc/nix/nix.conf
+  :upstream: n/a
+  :END:
+
+* Observed
+
+  =cargo_disk_guard.py= computes the macOS floor as =NIX_MIN_FREE_GIB +
+  BUILD_HEADROOM_GIB= = *42 GiB*, and documents the first term as
+
+  #+begin_quote
+  macOS: Nix's =min-free= (32 GiB, the level below which the Nix daemon starts
+  collecting garbage and blocks) plus what the build itself writes
+  #+end_quote
+
+  On this host that is the wrong setting. =/etc/nix/nix.conf= has both:
+
+  #+begin_example
+  10:max-free = 34359738368     # 32 GiB
+  12:min-free = 17179869184     # 16 GiB
+  #+end_example
+
+  and =nix config show --json= confirms them as the effective values (neither
+  is a default; =documentDefault= is true for both, =min-free='s own default
+  is 0). So *32 GiB is =max-free=, not =min-free=*: it is the level the daemon
+  frees /up to/, and 16 GiB is the level at which it starts.
+
+* Why this matters, rather than being off by one constant
+
+  The two settings define a band. Under load the daemon lets free space fall to
+  =min-free= (16 GiB), collects until it has restored =max-free= (32 GiB), and
+  stops. *A busy host's designed steady state is therefore 16-32 GiB free* —
+  permanently below the guard's 42 GiB floor. In that band the guard refuses
+  every hook that starts cargo, and waiting cannot clear the refusal, because
+  Nix will never restore more than 32 GiB on its own. The session has to free
+  space by hand or set =AH_HOOK_MIN_FREE_DISK_GB=, which the docstring itself
+  notes "does not create space; it only moves the line".
+
+  The band is plainly visible on m3. Over 24 h to 2026-12-02 04:00, free space
+  crossed below 45 GB *nine times*, bottoming at *19 GB* at 21:31 and 24 GB at
+  00:02, and recovered to 35-43 GB each time — the =min-free= -> =max-free=
+  signature, not a leak. It is also not target-dir growth: through all of it
+  the whole =~/.cache/ah/cargo-target= root was 24 GB and the dir this session
+  owns held 1 GB.
+
+  (=docs/contributors/Cargo-Target-Disk-Policy.md= § 1 is right that free space
+  on the volume, not directory size, is the signal. The quarrel here is only
+  with which of Nix's two thresholds that signal is compared against.)
+
+* Proposed fix
+
+  1. Read =min-free= at run time — =nix config show min-free= gives bytes —
+     and keep the constant only as the fallback for when nix is absent or the
+     setting unreadable. The guard already shells out to =df=, so a second
+     subprocess is in keeping.
+  2. If a constant is preferred, make it *16* and name it so the confusion
+     cannot recur (=NIX_MIN_FREE_GIB= reading 32 is what invited it). Say in
+     the docstring that =max-free= is the /other/ setting and is 32 GiB, since
+     that is the number a reader will find in =nix.conf= next to it.
+  3. Either way the floor should sit below =max-free=, not above it: a floor a
+     correctly-functioning Nix daemon can never satisfy is a floor that stops
+     work rather than protecting it.
+
+* Verification
+
+  =default_floor_gib("Darwin")= is a pure function of the two constants, so the
+  minimized test is small: stub the nix-config lookup at 16 GiB and assert the
+  floor lands under =max-free=; stub it absent and assert the fallback. Prove
+  it by reverting the fix and watching the floor return to 42 GiB.
+
+  What a test cannot assert, and a reviewer should check by hand, is the claim
+  about this host: =grep -nE 'min-free|max-free' /etc/nix/nix.conf=.

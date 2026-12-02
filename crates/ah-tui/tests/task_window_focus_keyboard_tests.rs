@@ -95,6 +95,7 @@ fn enter_on_existing_task_focuses_task_window_like_open_button() {
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
     vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
         TaskExecutionViewModel {

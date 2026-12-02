@@ -1426,6 +1426,34 @@ export interface InboxItem {
   manager?: { autoAnswer: string[]; questionAutomation?: string; autoAnswerTiming?: string };
   /** The `ah.manager.role` label of a Manager's own session. */
   managerRole?: string;
+  /**
+   * What the Manager did with the item, present once a Manager acted on it
+   * (specs/REST-Service/API.md § Inbox; specs/Manager-Agent.md FM-AREQ55).
+   * An item the Manager owns is not listed; its reframed question is, with
+   * `reframes` naming it. Not sent by the server yet (API.md: not built);
+   * the WebUI's stand-ins send it.
+   */
+  managerDisposition?: InboxManagerDisposition;
+}
+
+/** What the Manager did with an inbox item (FM-AREQ55). */
+export type ManagerDispositionKind = 'answered' | 'reframed' | 'passed_on' | 'proposed';
+
+/** An inbox item's `managerDisposition`: the audit of the Manager's action on it. */
+export interface InboxManagerDisposition {
+  kind: ManagerDispositionKind;
+  /** When the Manager acted (ISO 8601). */
+  at: string;
+  /** The Manager's event fork that acted. */
+  forkSessionId: string;
+  /** The Manager's one-line reason. */
+  reason: string;
+  /** The spec references the Manager quoted (`path#heading` or `path:line`). */
+  specRefs: string[];
+  /** The online sources that informed it (URLs). */
+  sources: string[];
+  /** For `reframed`: the reframed feedback request's id. */
+  reframedRequestId?: string;
 }
 
 /** `GET /api/v1/inbox`. */
@@ -3642,6 +3670,44 @@ export interface FeedbackOption {
   description?: string;
   /** Optional attachments shown with this option */
   attachments?: FeedbackAttachment[];
+}
+
+/**
+ * The `requires` of a related option: one `"<header>: <label>"`, or a list of
+ * them of which any one will do (specs/Agent-Feedback.md § "Related options").
+ */
+export type FeedbackRequires = string | string[];
+
+/** One option of a related question. */
+export interface FeedbackQuestionOption {
+  /** The option's label, unique within its question */
+  label: string;
+  /** What choosing it implies */
+  description?: string;
+  /** The choices it needs (any one of a list) */
+  requires?: FeedbackRequires;
+}
+
+/**
+ * One of up to four related questions an `options` request asks together
+ * (specs/Agent-Feedback.md § "Related options").
+ */
+export interface FeedbackQuestion {
+  /** Short name, unique in the request; references and answers use it */
+  header: string;
+  /** The question text */
+  question: string;
+  /** Whether more than one option may be chosen */
+  multiSelect?: boolean;
+  /** The options, in the order they are shown */
+  options: FeedbackQuestionOption[];
+}
+
+/**
+ * The response to a related-options request: the chosen labels per header.
+ */
+export interface FeedbackAnswersResponse {
+  answers: Record<string, string[]>;
 }
 
 /**
@@ -6857,10 +6923,12 @@ export interface FeedbackLinks {
 export interface CreateFeedbackRequest {
   /** Type of feedback being requested */
   type?: FeedbackType;
-  /** The question or message */
-  question: string;
+  /** The question or message (optional when `questions` carries the text) */
+  question?: string;
   /** Options for multiple choice */
   options?: FeedbackOption[];
+  /** Related questions asked together, instead of `options` */
+  questions?: FeedbackQuestion[];
   /** Rich media or external resources */
   attachments?: FeedbackAttachment[];
   /** Agent-supplied structured context */
@@ -6994,6 +7062,8 @@ export interface FeedbackResponseItem {
   question: string;
   /** Options for multiple choice */
   options?: FeedbackOption[];
+  /** Related questions asked together (specs/Agent-Feedback.md § "Related options") */
+  questions?: FeedbackQuestion[];
   /** Rich media or external resources */
   attachments?: FeedbackAttachment[];
   /** Agent-supplied structured context */
@@ -7027,6 +7097,22 @@ export interface FeedbackResponseItem {
    * § "Speculative exploration").
    */
   exploration?: FeedbackExploration;
+  /**
+   * Set by the server on a request a Manager's event fork creates while it
+   * evaluates an inbox item: the item it reframes (specs/REST-Service/API.md
+   * § feedback requests; specs/Manager-Agent.md FM-AREQ55). Not sent by the
+   * server yet (API.md: not built); the WebUI's stand-ins send it.
+   */
+  reframes?: FeedbackReframes;
+}
+
+/** The original item a Manager's reframed question stands for. */
+export interface FeedbackReframes {
+  inboxItemId: string;
+  /** The session that asked the original question. */
+  sessionId: string;
+  /** The original feedback request, when the item had one. */
+  requestId?: string;
 }
 
 /** What became of one candidate answer's speculative exploration. */
@@ -11765,6 +11851,121 @@ export interface SessionWatchHandlers {
   onChange: (frame: SessionWatchCardFrame | SessionWatchDetailFrame) => void;
   /** The connection broke; the browser reconnects by itself unless the stream is closed. */
   onError?: (closed: boolean) => void;
+}
+
+// =============================================================================
+// Session lifecycle feed (specs/REST-Service/API.md § Session Lifecycle Feed,
+// Federated-Remote-Daemon M2; mirrors crates/ah-rest-api-contract/src/
+// session_lifecycle.rs). `GET /api/v1/session-lifecycle/events[?after=<cursor>]`
+// (SSE): `lifecycle` frames with the cursor as their `id`, `resync` when the
+// cursor cannot be replayed (rebuild from `GET /api/v1/sessions`, keep reading),
+// `caught_up` after the replay. A server with no journal answers 501.
+// =============================================================================
+
+/** The SSE event name of a lifecycle change. */
+export const SESSION_LIFECYCLE_EVENT = 'lifecycle';
+/** The SSE event name of a resync request. */
+export const SESSION_LIFECYCLE_RESYNC_EVENT = 'resync';
+/** The SSE event name of the end of a replay. */
+export const SESSION_LIFECYCLE_CAUGHT_UP_EVENT = 'caught_up';
+
+/** What happened to a session. `session_completed` covers every terminal status. */
+export type SessionLifecycleKind =
+  | 'session_created'
+  | 'session_status_changed'
+  | 'session_completed'
+  | 'session_removed';
+
+/**
+ * A `lifecycle` frame's `data`: the session's coarse state after the change.
+ * A `session_status_changed` whose `previousStatus` equals `status` is an
+ * executor change, not a status change.
+ */
+export interface SessionLifecycleEvent {
+  kind: SessionLifecycleKind;
+  sessionId: string;
+  /** The status after the change (for a removal, the last one known). */
+  status: SessionStatus;
+  /** Absent for a new session. */
+  previousStatus?: SessionStatus;
+  /** The agent software (`claude`, `codex`, ...). */
+  agent?: string;
+  /** The repository URL, without credentials. */
+  repo?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  endedAt?: string;
+  /** The enrolled executor the session runs on; absent when server-resident, unplaced or removed. */
+  executor?: string;
+  /** The front-end the session was started from; a server that predates it omits it (`unknown`). */
+  originFrontEnd?: OriginFrontEnd;
+  /** The machine the session runs on (FES-M2), when known. */
+  host?: string;
+  /** The prompt's first line, at most 160 characters (FES-M2); absent when withheld or empty. */
+  title?: string;
+  description?: string;
+  handle?: SessionHandle;
+  branch?: string;
+  /** The fields the session's machine withholds. */
+  withheld?: string[];
+  /** When the server recorded the change. */
+  at: string;
+}
+
+/** Why the server asks the follower to rebuild its view from the session list. */
+export type SessionLifecycleResyncReason =
+  | 'no_cursor'
+  | 'invalid_cursor'
+  | 'unknown_epoch'
+  | 'cursor_expired'
+  | 'lagged';
+
+/** `resync`: list the sessions, then continue with the changes after `cursor`. */
+export interface SessionLifecycleResync {
+  cursor: string;
+  reason: SessionLifecycleResyncReason;
+}
+
+/** `caught_up`: the replay after the follower's cursor is complete. */
+export interface SessionLifecycleCaughtUp {
+  cursor: string;
+  replayed: number;
+}
+
+/**
+ * Why a lifecycle subscription ended. The subscription is closed when it is
+ * reported; the caller reopens it with `after: subscription.cursor()`.
+ * - `unavailable`: the server keeps no journal (501); polling is the fallback.
+ * - `refused`: another non-2xx answer (401, 403, 404, 5xx).
+ * - `network`: the connection could not be made and no status could be read.
+ * - `closed`: an open stream dropped.
+ */
+export type SessionLifecycleFailure =
+  | { kind: 'unavailable'; status: 501 }
+  | { kind: 'refused'; status: number }
+  | { kind: 'network' }
+  | { kind: 'closed' };
+
+/** What a lifecycle subscription reports. */
+export interface SessionLifecycleHandlers {
+  /** The stream is open. */
+  onOpen?: () => void;
+  /** A change, with its cursor (the frame's `id`). */
+  onLifecycle: (event: SessionLifecycleEvent, cursor: string) => void;
+  /** The cursor could not be replayed: rebuild from `GET /api/v1/sessions`. */
+  onResync: (frame: SessionLifecycleResync) => void;
+  /** The replay is over; later frames are live. */
+  onCaughtUp?: (frame: SessionLifecycleCaughtUp) => void;
+  /** The subscription ended (it is closed); reported once. */
+  onError: (failure: SessionLifecycleFailure) => void;
+}
+
+/** An open lifecycle subscription. */
+export interface SessionLifecycleSubscription {
+  /** Stop reading; nothing is reported after it. */
+  close(): void;
+  /** The cursor to resume from: the last frame's id, or the last `resync`/`caught_up` cursor. */
+  cursor(): string | undefined;
 }
 
 // =============================================================================

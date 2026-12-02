@@ -1,0 +1,48 @@
+#+TITLE: =just test-devcontainer-agentharborfs-entrypoint= builds =.#checks..<test>=: the system it computes is lost before it is used
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: nixos-ci-bare-002, =agents= at =6fdddb0f5e=, while writing the FHA-M6 recipes (hub-ha-nixos)
+  :area: =Justfile=, recipe =test-devcontainer-agentharborfs-entrypoint=
+  :related: [[file:../specs/Nix-Devcontainer/Devcontainer-Test-Suite.md][Devcontainer-Test-Suite.md]] (SC28, the entrypoint test); just's line-per-shell recipe semantics, https://just.systems/man/en/shell.html
+  :END:
+
+* Observed
+
+  The recipe sets the system on one line and uses it on the next:
+
+  #+begin_example
+  test-devcontainer-agentharborfs-entrypoint:
+      system=$({{nix}} eval --impure --expr 'builtins.currentSystem' --raw)
+      {{nix}} build -L ".#checks.${system}.ah-devcontainer-agentharborfs-entrypoint-test"
+  #+end_example
+
+  =just= runs each recipe line in its own shell (the Justfile's
+  =set shell := ["./scripts/nix-env.sh", "-c"]=, and the recipe has no
+  shebang), so =system= is empty on the second line. =just -n= shows both
+  lines run separately, and the second line, run with =system= empty, fails
+  at evaluation:
+
+  #+begin_example
+  error: flake 'git+file://.../agent-harbor' does not provide attribute
+  'packages.x86_64-linux.checks..ah-devcontainer-agentharborfs-entrypoint-test',
+  'legacyPackages.x86_64-linux.checks..ah-devcontainer-agentharborfs-entrypoint-test'
+  or 'checks..ah-devcontainer-agentharborfs-entrypoint-test'
+  #+end_example
+
+* Expected
+
+  The recipe builds =checks.<current system>.ah-devcontainer-agentharborfs-entrypoint-test=,
+  as its comment says ("Exercise the exact SC28 devcontainer entrypoint in a
+  NixOS VM").
+
+* Remedy (not applied)
+
+  Compute and use the system in one shell line, for example
+  =system=$(...) && {{nix}} build -L ".#checks.${system}.<test>"= or
+  =".#checks.$({{nix}} eval --impure --expr builtins.currentSystem --raw).<test>"=,
+  as the FHA-M6 recipes (=test-nixos-hub-pg-failover= and its siblings) do. A
+  check that every recipe line using =${...}= of a shell variable assigned
+  on an earlier line of the same recipe is refused would catch the class.

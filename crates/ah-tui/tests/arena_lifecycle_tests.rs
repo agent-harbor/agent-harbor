@@ -61,6 +61,7 @@ fn make_arena_card(
         activity: Vec::new(),
         delivery_status: Vec::new(),
         working_dir: None,
+        handle: None,
     };
 
     let mut card = TaskExecutionViewModel {
@@ -2217,6 +2218,7 @@ fn arena_scroll_output_noop_on_non_arena_card() {
         activity: Vec::new(),
         delivery_status: Vec::new(),
         working_dir: None,
+        handle: None,
     };
     let mut card = TaskExecutionViewModel {
         id: "non-arena".to_string(),

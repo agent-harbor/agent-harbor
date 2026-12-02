@@ -1,0 +1,131 @@
+#+TITLE: A landing-queue bounce delivered no notice, and its detail field held only warnings
+
+* Issue
+
+The landing queue bounced =anti-halting-channel= and recorded it correctly in
+the record store, but two things about the bounce made it undiscoverable and
+then unactionable:
+
+1. **No notice reached the registered session.** The branch is registered with
+   =session = "m4:anti-halting-channel@anti-halting-mgr"=, and the bounce record
+   names that session, yet the session was never told. The bounce was found only
+   because an operator read the queue's records directly and said so.
+2. **The bounce's =detail= field contains no error.** It holds a truncated tail
+   of =cargo clippy= *warnings* (vendored =crossterm= cfg warnings, then
+   =_FORTIFY_SOURCE= warnings from =ah-static-inject='s build script) and ends
+   mid-warning. The actual =error:= lines are absent, so the record cannot be
+   acted on without shell access to the gate host.
+
+AGENTS.md § "Landing on =agents=" names both shapes as pilot bugs to record: "a
+landing notice that never arrived", and treating odd behaviour as a possible
+queue bug rather than noise.
+
+* Observed
+
+The bounce record, =landing/agent-harbor/bounces/anti-halting-channel/980519b7307cbab90fbe4f36fd9b6ba47da93206.toml=
+in the record store (store commit =43c4b317=, "landing: agent-harbor bounced
+anti-halting-channel@980519b7307c (red)"):
+
+#+begin_example
+schema   = "agent-harbor.landing.bounce.v1"
+branch   = "anti-halting-channel"
+snapshot = "980519b7307cbab90fbe4f36fd9b6ba47da93206"
+reason   = "red"
+tried_against = "047b7328ce7bc327263b778ef276efcd4abd8e0d"
+session  = "m4:anti-halting-channel@anti-halting-mgr"
+log      = ".../agent-harbor-land-queue/logs/20261129T202214Z-86980cd89db8.log"
+at       = "2026-11-29T20:24:27Z"
+manager  = ""
+#+end_example
+
+The =detail= field (abbreviated) is entirely warnings:
+
+#+begin_example
+warning: excluded package(s) `agent-client-protocol` not found in workspace ...
+warning: unexpected `cfg` condition name: `winapi` --> vendor/crossterm/src/lib.rs:256:11
+...
+warning: ah-static-inject@0.6.17: /nix/store/.../features.h:435:4: warning:
+  #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+warning: ah-static-inject@0.6.17:       |    ^~~~~~~      <- ends here, mid-warning
+#+end_example
+
+The gate log on the queue host holds what the record omits. It is 121 lines; the
+four lines that matter:
+
+#+begin_example
+102:  error: unused import: `SbxHelperLauncher`
+111:  error: could not compile `ah-safety-harness` (lib) due to 1 previous error
+113:  error: could not compile `ah-safety-harness` (lib test) due to 1 previous error
+121: error: failed to push some refs to 'https://github.com/agent-harbor/agent-harbor'
+#+end_example
+
+* Why the detail field is the more useful of the two to fix
+
+=detail= appears to capture the *tail* of the gate's output. Under
+=-D warnings= a failing clippy run emits the error early and then continues
+compiling other crates, so the tail is reliably the least informative part of
+the run: the warnings of whatever finished last. A bounce whose reason is
+=red= wants the =error:= lines, which are deterministic to extract (=^error=,
+=error[E....]:=, =could not compile=, =test result: FAILED=).
+
+As it stands, a bounced session that cannot ssh to the gate host has a record
+saying only "red" plus unrelated vendored-dependency warnings, which invites
+exactly the wrong conclusion -- that the bounce was caused by the warnings in
+it, or by someone else's change.
+
+* Expected
+
+- The registered session receives a bounce notice naming the snapshot, the
+  reason and the gate log, as the landing path does for a success.
+- =detail= carries the error lines from the gate run, not its trailing
+  warnings. If it must stay size-bounded, prefer the first error and the
+  =could not compile= lines over the tail.
+
+* Not a queue misjudgement
+
+The gate was right to bounce: the tree genuinely failed a whole-workspace Linux
+clippy, on an unused import that macOS never compiles (the pre-commit clippy
+hook is scoped and ran on macOS, where the =#[cfg(target_os = "linux")]= line
+is not compiled at all). That defect is being fixed separately on the branch.
+Only the reporting of the bounce is at issue here.
+
+* Reproduction
+
+1. Register a branch with the queue and push a tip whose Linux
+   whole-workspace clippy fails while macOS clippy passes.
+2. Observe the queue bounce it: =just land-status --branch <b>= and the record
+   under =landing/agent-harbor/bounces/<b>/<sha>.toml=.
+3. Observe that no notice arrives in the registered session, and that =detail=
+   holds the run's trailing warnings rather than its =error:= lines.
+
+* A local clippy run flags a line the gate accepts
+
+Recorded 2026-12-01, while fixing the bounce above, because it briefly led me
+to conclude that =agents= itself was red. It is not.
+
+A Linux clippy run over the three packages the S5 milestone touched
+(=cargo clippy -p <pkg> --all-targets -- -D warnings=, inside the dev shell)
+reported an error in code this branch does not change:
+
+: error: unnecessary closure used with `bool::then`
+:   --> crates/ah-notification-routing/src/sinks/push/mod.rs:273:5
+: error: could not compile `ah-notification-routing` (lib) due to 1 previous error
+
+That file is byte-identical to =origin/agents= (sha256 =e0454ad176ec10f6= on
+both sides), =git diff origin/agents...HEAD= for the crate is empty, the module
+is not =cfg=-gated and the crate has no =[features]= section, so no feature
+combination can account for it. The line arrived on =agents= in =01defe5ff5=.
+
+The landing queue'"'"'s gate does **not** fail on it: at least eight landings
+passed after that commit, the latest being =mq6-reframed-question-ui= as
+=0b63538687e=. So the two lint configurations differ; =agents= is not red.
+
+The likely mechanism: =scripts/nix-env.sh= exports =RUSTC_WORKSPACE_WRAPPER=,
+which makes clippy lint every workspace member in the dependency graph of
+whatever =-p= names, not just that package. A local =cargo clippy -p <crate>=
+inside the dev shell therefore lints strictly more than the gate'"'"'s own
+invocation does, and can fail on a sibling crate the change never touches.
+
+Worth settling, because the asymmetry costs time in both directions: a local
+run that fails where the gate passes invites exactly the wrong conclusion, and
+a gate that lints less than the dev shell can let a lint regression land.

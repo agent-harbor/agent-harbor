@@ -326,3 +326,19 @@ turns the new files into review bundles afterwards.
 - 2026-12-01 — Q-1098: the certifying run refreshes the lock first; the existing before-and-after checks then cover the run.
 - 2026-12-01 — Q-1103: `time-to-answer` accepts `auto`.
 - 2026-12-01 — The operator approved reading their ChatGPT research on VPNs and metadata-resistant messaging read-only through a browser profile ("Read via a browser profile"); the manager retrieves it for VPN-12.
+- 2026-12-01 — Q-1104: licence verification checks status and `accepted_until` only; `valid_from` is dropped from the keyring entry model because it adds no real option (operator: keep it only "If so").
+- 2026-12-01 — Q-1105: host-service certificates from the development root are renewed by an agent-run renewal job.
+- 2026-12-01 — Q-1106: the shipping Linux x64 launcher is built from the digest-pinned Debian image with a pinned apt snapshot.
+- 2026-12-01 — Q-1107: x86_64-darwin is withdrawn; no Intel Mac build, and the Marketing promotion and download pages drop it (not the recommendation).
+- 2026-12-01 — VPN-12 input: the manager retrieved one ChatGPT conversation, "E2E Messengers P2P VPNs" (gmail profile), to private storage; a title-based search may miss others, and the operator was told.
+- 2026-12-02 — Q-1108: CI App tokens are scoped per job with `repositories:`, and secret-receiving actions are pinned by commit SHA.
+- 2026-12-02 — Q-1109: the Windows ARM64 leg requires a native ARM64 Bash; emulated AMD64 Bash does not count (not the recommendation).
+- 2026-12-02 — Q-1110: root workspace verification is optional; by default the user's URL over HTTPS or SSH is trusted, with `--trust` or a managed layer as the opt-in.
+- 2026-12-02 — Q-1111: a freshly cloned `.envrc` is auto-trusted only for allow-listed URL prefixes.
+- 2026-12-02 — Q-1112: the bootstrap trusted base is accounted for now.
+- 2026-12-02 — Q-1114: when two voice triggers fire, the earliest verified onset wins.
+- 2026-12-02 — Campaign commits carry only files under milestones/2026-11-25-Spec-Review-Campaign.data and the broker's brief; never repro.lock (coordinator). The stray repro.lock re-pin of d476d67261 is reverted.
+- 2026-12-02 — Q-1116: a session that hangs before its first request is reported as `awaiting_first_request` by the proxy.
+- 2026-12-02 — Q-1117: a prevented halt counts only when the stalled command or its exact re-run exits 0 (not the recommendation).
+- 2026-12-02 — Q-1118: a branch stays active in the AREQ ledger until it has landed.
+- 2026-12-02 — Q-1119: AREQ card numbers are allocated workspace-wide, and colliding cards are flagged.

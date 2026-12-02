@@ -231,7 +231,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                     id="category"
                     value={category()}
                     onChange={e => setCategory(e.currentTarget.value as SupportTicketCategory)}
-                    class="appearance-none cursor-pointer mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 pr-8 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                    class="appearance-none cursor-pointer mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 pr-8 shadow-sm focus:border-brand/50 focus-ring focus:outline-none"
                   >
                     <For each={CATEGORY_OPTIONS}>
                       {option => <option value={option.value}>{option.label}</option>}
@@ -264,7 +264,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                     id="priority"
                     value={priority()}
                     onChange={e => setPriority(e.currentTarget.value as SupportTicketPriority)}
-                    class="appearance-none cursor-pointer mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 pr-8 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                    class="appearance-none cursor-pointer mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 pr-8 shadow-sm focus:border-brand/50 focus-ring focus:outline-none"
                   >
                     <For each={PRIORITY_OPTIONS}>
                       {option => (
