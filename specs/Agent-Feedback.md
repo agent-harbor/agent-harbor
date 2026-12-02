@@ -88,7 +88,7 @@ controls. `custom_form` REQUIRES a content directory with at minimum an
 
 ☐ Approved 2026-11-27 by ZK (ah-manager-questions q2); built for the server, the WebUI and the
 CLI, not yet for the TUI, chat or voice. The 2026-12-02 amendments (the headline, the option
-limit, partial answers, the matrix rule, `show`) are proposed.
+limit, partial answers, the matrix rule, `show`): _Approved 2026-12-02 by ZK (ah-manager-questions q4)._
 [milestones/2026-11-27-AH-Manager-Questions.milestones.org](../milestones/2026-11-27-AH-Manager-Questions.milestones.org)
 MQ5. The operator: "how the manager prenents a tree or matrix of interconnected options. Our
 own UI may be more sophisticated to what is currently being implemneted in the terminal agent
@@ -161,7 +161,11 @@ Everything else happens behind that surface:
     ([Design-System.md → Motion](Design-System/Design-System.md#motion)).
   - Each option's description (its implications) and its links show beside it. A
     workspace path opens in the files sidebar
-    ([WebUI-Terminal-Links.md → TLINK-AREQ3](WebUI-Terminal-Links.md)).
+    ([WebUI-Terminal-Links.md → TLINK-AREQ3](WebUI-Terminal-Links.md)). A description is not
+    session activity, so the server sends no link spans for it: the WebUI resolves its paths
+    with the terminal's resolver and draws them with the activity feed's link renderer. This is
+    the one place the WebUI finds paths in text itself
+    ([Clickable-Identifiers.md → CLK-AREQ9](Clickable-Identifiers.md)).
 - **The CLI, the TUI, chat channels and voice** ask the questions in order as numbered
   questions with lettered options. An option's requirement is read as part of its
   description, and a question with no option available is skipped. `ah feedback show`,
