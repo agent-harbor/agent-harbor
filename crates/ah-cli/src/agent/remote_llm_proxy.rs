@@ -101,6 +101,10 @@ pub struct RemoteLlmProxyLaunch {
     /// keeps the conversation on the account that holds its prompt cache
     /// (RAR-AREQ6, decision Q119).
     continues_native_session: Option<String>,
+    /// The parent's AH session id when the launched session is a fork child
+    /// (its row's `forked_from_session_id`), sent as `forked_from` so the
+    /// proxy starts it on the parent's current account (ABG-M1).
+    forked_from: Option<String>,
     /// The Manager's feed stage for this launch (`ah agent start
     /// --manager-feed`), sent as `manager_feed`.
     manager_feed: Option<ah_domain_types::manager_feed::ManagerFeedSpec>,
@@ -147,6 +151,14 @@ impl RemoteLlmProxyLaunch {
     /// ([`continued_native_session`]).
     pub fn with_continued_native_session(mut self, conversation: Option<String>) -> Self {
         self.continues_native_session = conversation;
+        self
+    }
+
+    /// Name the parent of a fork child (its session row's
+    /// `forked_from_session_id`), sent as `forked_from` (ABG-M1). Blank is
+    /// none.
+    pub fn with_forked_from(mut self, parent: Option<String>) -> Self {
+        self.forked_from = parent.filter(|parent| !parent.trim().is_empty());
         self
     }
 
@@ -755,6 +767,7 @@ pub fn resolve_for_launch(
         llm_policy: None,
         associated_account: None,
         continues_native_session: None,
+        forked_from: None,
         manager_feed: None,
         selection_strategy: None,
         prefix_normalization: None,
@@ -870,10 +883,12 @@ pub async fn open_capture_session(
             return Err(unserved_strategy_error(strategy, launch.proxy.url.origin()));
         }
     }
-    // Decision Q119: a proxy host that predates `continues_native_session`
-    // refuses it as an unknown field, and opened nothing. The continuation
-    // is then opened without it, on whatever account that proxy selects:
-    // the launch loses the conversation's prompt cache, not its start.
+    // Decision Q119 and ABG-M1: a proxy host that predates
+    // `continues_native_session` or `forked_from` refuses it as an unknown
+    // field, and opened nothing. The session is then opened without them, on
+    // whatever account that proxy selects (a fork child still sends the
+    // device's inherited hint): the launch loses the prompt cache, not its
+    // start.
     if prepared
         .as_ref()
         .is_err_and(|error| retries_without_continuation(&params, error))
@@ -882,16 +897,21 @@ pub async fn open_capture_session(
             component = "ah-cli",
             operation = "remote_llm_proxy_capture_session",
             proxy = %launch.proxy.url.origin(),
+            continues_native_session = params.continues_native_session.as_deref().unwrap_or(""),
+            forked_from = params.forked_from.as_deref().unwrap_or(""),
             "the remote LLM proxy refused the capture-session request as invalid; it may \
-             predate decision Q119 and not take the conversation this launch continues, so the \
-             request is sent once more without it, and the launch may get another account \
-             than the one that holds the conversation's prompt cache"
+             predate decision Q119 or ABG-M1 and not take the conversation this launch \
+             continues or the parent it was forked from, so the request is sent once more \
+             without them, and the launch may get another account than the one that holds the \
+             prompt cache"
         );
         params.continues_native_session = None;
+        params.forked_from = None;
         // The relay's capture-session request (`prepare_relay`, its
         // re-registration) is built from the launch again: it must be the
         // request this proxy accepted.
         launch.continues_native_session = None;
+        launch.forked_from = None;
         prepared = client.prepare(&params).await;
     }
     match prepared {
@@ -1568,6 +1588,7 @@ fn capture_params(
 ) -> CaptureSessionParams {
     CaptureSessionParams {
         continues_native_session: launch.continues_native_session.clone(),
+        forked_from: launch.forked_from.clone(),
         manager_feed: launch.manager_feed.clone(),
         selection_strategy: launch.selection_strategy.clone(),
         prefix_normalization: launch.prefix_normalization.clone(),
@@ -1622,8 +1643,9 @@ fn joined_session_carries<T: serde::de::DeserializeOwned + PartialEq>(
 }
 
 /// Whether the capture-session request is sent once more without the
-/// conversation it continues, after the proxy refused it as invalid
-/// (decision Q119). Never for a launch that carries the Manager's feed spec:
+/// conversation it continues and the parent it was forked from, after the
+/// proxy refused it as invalid (decision Q119, ABG-M1). Never for a launch
+/// that carries the Manager's feed spec:
 /// a fork opened on another account than its baseline's loses the cache the
 /// stage keeps, and a proxy that does not take the spec must fail the launch,
 /// not run a baseline that makes model turns.
@@ -1631,7 +1653,7 @@ fn retries_without_continuation(
     params: &CaptureSessionParams,
     error: &crate::llm_proxy_client::RemoteProxyClientError,
 ) -> bool {
-    params.continues_native_session.is_some()
+    (params.continues_native_session.is_some() || params.forked_from.is_some())
         && params.manager_feed.is_none()
         && params.prefix_normalization.is_none()
         && refused_as_invalid_request(error)
@@ -1667,6 +1689,7 @@ fn session_params(
         llm_policy: llm_policy.filter(|policy| policy.restricts()).cloned(),
         // Set by [`capture_params`] from the launch's arguments.
         continues_native_session: None,
+        forked_from: None,
         manager_feed: None,
         selection_strategy: None,
         prefix_normalization: None,
@@ -4106,6 +4129,50 @@ mod tests {
     /// no conversation header for, sends no field (the request an older
     /// proxy accepts). Only the proxy's invalid-request refusal is taken for
     /// an older proxy.
+    /// ABG-M1: a fork child's opening names its parent's AH session id as
+    /// `forked_from` (never sent without one, so a request without it is the
+    /// one an older proxy accepts), and a proxy that refuses the field as
+    /// invalid is asked once more without it, as for a continuation.
+    #[test]
+    fn a_fork_child_names_its_parent() {
+        use crate::llm_proxy_client::RemoteProxyClientError;
+        let params = |parent: Option<&str>| CaptureSessionParams {
+            forked_from: parent.map(str::to_string),
+            ..session_params(AgentSoftware::Claude, "child", None, Some("alpha"), None)
+        };
+        let body = serde_json::to_value(params(Some("parent-1"))).expect("json");
+        assert_eq!(body["forked_from"], "parent-1");
+        assert_eq!(
+            body["associated_account"], "alpha",
+            "the inherited hint still goes"
+        );
+        let plain = serde_json::to_value(params(None)).expect("json");
+        assert!(plain.get("forked_from").is_none(), "{plain}");
+
+        let invalid = RemoteProxyClientError::ProxyRefused {
+            status: 400,
+            code: INVALID_CAPTURE_SESSION_REQUEST_CODE.to_string(),
+            message: None,
+        };
+        assert!(retries_without_continuation(
+            &params(Some("parent-1")),
+            &invalid
+        ));
+        assert!(
+            !retries_without_continuation(&params(None), &invalid),
+            "nothing to drop: the refusal stands"
+        );
+        let other = RemoteProxyClientError::ProxyRefused {
+            status: 502,
+            code: "remote_proxy_no_account".to_string(),
+            message: None,
+        };
+        assert!(!retries_without_continuation(
+            &params(Some("parent-1")),
+            &other
+        ));
+    }
+
     #[test]
     fn a_continuation_names_its_native_conversation() {
         use crate::llm_proxy_client::RemoteProxyClientError;

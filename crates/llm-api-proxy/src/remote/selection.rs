@@ -833,6 +833,12 @@ pub struct OrderInputs<'a> {
     pub session_affinity_live: bool,
     /// The proxy's record of the agent conversation the session continues.
     pub native_session_affinity: Option<&'a str>,
+    /// The affinity record of the parent a fork child names in
+    /// `forked_from` (ABG-M1, step 2 after the conversation record): bound
+    /// with reason `session_affinity`, but a new session on its account,
+    /// held to the bound and the admission stage like the other hints;
+    /// [`Self::session_affinity_live`] never applies to it.
+    pub forked_from_affinity: Option<&'a str>,
     /// The device's `associated_account` hint.
     pub associated_account: Option<&'a str>,
     /// Accounts never to return (a runtime switch's current account).
@@ -1718,24 +1724,37 @@ fn rank_candidates(
     // below (a last resort). With no free account, they still lead.
     let any_free = permitted.iter().any(|c| !inputs.limited.contains(&c.account.name));
     let hint_applies = |name: &str| !(any_free && inputs.limited.contains(name));
-    let hints: Vec<(&str, SelectionReason)> = if inputs.alternates_only {
+    // Each hint with its reason and whether it is the AH session's own
+    // record, the only one that can continue a live session (`MAS-INV5`).
+    let hints: Vec<(&str, SelectionReason, bool)> = if inputs.alternates_only {
         Vec::new()
     } else {
         [
-            (inputs.session_affinity, SelectionReason::SessionAffinity),
+            (
+                inputs.session_affinity,
+                SelectionReason::SessionAffinity,
+                true,
+            ),
             (
                 inputs.native_session_affinity,
                 SelectionReason::NativeSessionAffinity,
+                false,
+            ),
+            (
+                inputs.forked_from_affinity,
+                SelectionReason::SessionAffinity,
+                false,
             ),
             (
                 inputs.associated_account,
                 SelectionReason::AssociatedAccount,
+                false,
             ),
         ]
         .into_iter()
-        .filter_map(|(hint, reason)| {
+        .filter_map(|(hint, reason, own)| {
             hint.filter(|name| is_permitted(name) && hint_applies(name))
-                .map(|name| (name, reason))
+                .map(|name| (name, reason, own))
         })
         .collect()
     };
@@ -1783,10 +1802,8 @@ fn rank_candidates(
     // accounts stage 2 refused: the AH session's own continuing affinity
     // always (it is no new session, `MAS-INV5`); any other hint only below
     // its account's bound and when stage 2 did not refuse it.
-    let honoured = |name: &str, reason: SelectionReason, denied: &HashSet<String>| -> bool {
-        if new_binding.is_none()
-            || (reason == SelectionReason::SessionAffinity && inputs.session_affinity_live)
-        {
+    let honoured = |name: &str, own: bool, denied: &HashSet<String>| -> bool {
+        if new_binding.is_none() || (own && inputs.session_affinity_live) {
             return true;
         }
         !denied.contains(name)
@@ -1800,8 +1817,8 @@ fn rank_candidates(
     // accounts stage 2 refused.
     let mut hints_placed = false;
     let place_hints = |order: &mut Vec<(String, SelectionReason)>, denied: &HashSet<String>| {
-        for (name, reason) in &hints {
-            if honoured(name, *reason, denied) {
+        for (name, reason, own) in &hints {
+            if honoured(name, *own, denied) {
                 push(order, name, *reason);
             } else {
                 tracing::info!(
@@ -2197,6 +2214,7 @@ mod tests {
                 session_affinity: None,
                 session_affinity_live: false,
                 native_session_affinity: None,
+                forked_from_affinity: None,
                 associated_account: None,
                 exclude: &[],
                 alternates_only: false,

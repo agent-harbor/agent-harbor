@@ -136,7 +136,10 @@ In order; the first that applies wins:
    on that account (open and used within the last 30 minutes: a relay that
    reopens it, crash restore, `switch-os`), which continues that session
    rather than starting one (the new capture session still counts as live
-   load while it is used). A hint that starts a new session is honoured only when its
+   load while it is used). Only the opening AH session's own record continues
+   a session: the parent's record that a fork child names in `forked_from`
+   starts a new session on its account, however live the parent is. A hint
+   that starts a new session is honoured only when its
    account is below its concurrency bound (the bound of
    [Credentials-Management.md § Five-hour admission](Credentials-Management.md#mas-admission),
    "Every binding path": the configured `max-concurrent-per-account` while the

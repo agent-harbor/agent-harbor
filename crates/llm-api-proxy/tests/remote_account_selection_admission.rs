@@ -143,6 +143,7 @@ impl Fleet {
             session_affinity,
             session_affinity_live: false,
             native_session_affinity: None,
+            forked_from_affinity: None,
             associated_account: None,
             exclude: &[],
             alternates_only: false,
@@ -1161,6 +1162,7 @@ struct Opening<'a> {
     session_affinity: Option<&'a str>,
     session_affinity_live: bool,
     native_session_affinity: Option<&'a str>,
+    forked_from_affinity: Option<&'a str>,
     associated_account: Option<&'a str>,
     limited: &'a [&'a str],
 }
@@ -1174,6 +1176,7 @@ fn open(fleet: &Fleet, class: LaunchClass, opening: Opening<'_>) -> AdmittedOrde
         session_affinity: opening.session_affinity,
         session_affinity_live: opening.session_affinity_live,
         native_session_affinity: opening.native_session_affinity,
+        forked_from_affinity: opening.forked_from_affinity,
         associated_account: opening.associated_account,
         ..fleet.inputs(&weights, &rotation, &limited, &snapshots, None)
     };
@@ -1412,6 +1415,40 @@ fn test_failsafe_cap_holds_at_the_native_session_affinity() {
         never_bound_except_by_the_override(&order, target, "native session affinity");
         assert_eq!(order.ranked[0].name, "free", "{:?}", order.ranked);
     }
+}
+
+/// The parent's affinity record a fork child's `forked_from` names (step 2,
+/// ABG-M1) is a new session on its account: never above its bound, never on
+/// a refused account, though its reason is `session_affinity` and the
+/// child's own AH session is live. Only the AH session's own record is ever
+/// continuing.
+#[test]
+fn test_failsafe_cap_holds_at_the_fork_parents_affinity() {
+    let fleet = Fleet::record(&[capped(), refused(), free()]);
+    for target in ["capped", "refused"] {
+        let order = open(
+            &fleet,
+            LaunchClass::Scheduled,
+            Opening {
+                forked_from_affinity: Some(target),
+                session_affinity_live: true,
+                ..Opening::default()
+            },
+        );
+        never_bound_except_by_the_override(&order, target, "fork parent's affinity");
+        assert_eq!(order.ranked[0].name, "free", "{:?}", order.ranked);
+    }
+    // Below its bound the parent's account binds the child, by step 2.
+    let order = open(
+        &fleet,
+        LaunchClass::Scheduled,
+        Opening {
+            forked_from_affinity: Some("free"),
+            ..Opening::default()
+        },
+    );
+    assert_eq!(order.ranked[0].name, "free");
+    assert_eq!(order.ranked[0].reason, SelectionReason::SessionAffinity);
 }
 
 /// The device's `associated_account` hint (step 3) is a new session on its

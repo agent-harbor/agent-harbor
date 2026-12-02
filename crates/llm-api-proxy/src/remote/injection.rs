@@ -1375,6 +1375,10 @@ pub struct SelectionRequest {
     /// The proxy's record of the agent conversation the session continues
     /// (`continues_native_session`, decision Q119).
     pub native_session_affinity: Option<String>,
+    /// The affinity record of the parent a fork child names in
+    /// `forked_from` (ABG-M1): a new session on that account, never a
+    /// continuing one.
+    pub forked_from_affinity: Option<String>,
     /// The device's `associated_account` hint.
     pub associated_account: Option<String>,
     /// The session's portable repository LLM policy.
@@ -1412,6 +1416,7 @@ impl SelectionRequest {
             session_affinity: None,
             session_affinity_live: false,
             native_session_affinity: None,
+            forked_from_affinity: None,
             associated_account: None,
             policy: None,
             live: super::selection::LiveBindings::new(),
@@ -2095,6 +2100,7 @@ impl RegistryCredentialSource {
             session_affinity: request.session_affinity.as_deref(),
             session_affinity_live: request.session_affinity_live,
             native_session_affinity: request.native_session_affinity.as_deref(),
+            forked_from_affinity: request.forked_from_affinity.as_deref(),
             associated_account: request.associated_account.as_deref(),
             exclude: &exclude,
             alternates_only: request.alternates_only,
@@ -3181,9 +3187,10 @@ pub(crate) struct RemoteAccounts {
 
 impl RemoteAccounts {
     /// Choose the account of a new capture session for `request` (decision
-    /// Q34's order, amended by Q119: named, the proxy's affinity record for
-    /// the AH session, its record of the agent conversation the launch
-    /// continues, the device's hint, selection).
+    /// Q34's order, amended by Q119 and ABG-M1: named, the proxy's affinity
+    /// record for the AH session, its record of the agent conversation the
+    /// launch continues, the affinity record of the parent a fork child
+    /// names in `forked_from`, the device's hint, selection).
     pub(crate) async fn select_for(
         &self,
         request: &CaptureSessionRequest,
@@ -3206,6 +3213,10 @@ impl RemoteAccounts {
                 .continues_native_session
                 .as_deref()
                 .and_then(|conversation| self.sessions.native_affinity(agent, conversation)),
+            forked_from_affinity: request
+                .forked_from
+                .as_deref()
+                .and_then(|parent| self.sessions.affinity(agent, parent)),
             associated_account: request.associated_account.clone(),
             policy: request.llm_policy.clone(),
             live: self.sessions.live_bindings(now),
@@ -3410,8 +3421,7 @@ impl RemoteAccounts {
             )
             .await?;
         let account = selected.credential.account_name().to_string();
-        session.rebind(&account, selected.reason);
-        self.sessions.record_affinity(agent, session.ah_session_id(), &account);
+        self.sessions.rebind_session(session, &account, selected.reason);
         Ok(selected.credential)
     }
 
@@ -3510,8 +3520,8 @@ impl RemoteAccounts {
     /// Q37), counted by the switch coordinator (`specs/Remote-LLM-Proxy.md`
     /// § Switching counters).
     fn rebind(&self, session: &CaptureSession, to: &str, from: &str, reason: SwitchReason) {
-        session.rebind(to, SelectionReason::Switched);
-        self.sessions.record_affinity(session.agent(), session.ah_session_id(), to);
+        // The affinity record first, `session.json` after (ABG-M1).
+        self.sessions.rebind_session(session, to, SelectionReason::Switched);
         self.coordinator.record_switch(session.agent(), reason);
         session.record_event(&AccountEventLine {
             at: chrono::Utc::now(),
@@ -6501,6 +6511,64 @@ mod tests {
             let again = accounts.credential_for(&session).await.expect("served again");
             assert_eq!(again.account_name(), "account-b");
             assert_eq!(accounts.coordinator.counts().switches[0].2, 1, "moved once");
+        }
+    }
+
+    /// ABG-M1 (`specs/Remote-LLM-Proxy-Account-Selection.md` § Affinity):
+    /// the AH session's affinity record is the binding's authority. A switch
+    /// from `account-a` to `account-b` (here: `account-a` was removed) is
+    /// interrupted after its first durable write; the restarted proxy
+    /// reloads the capture session, and a reopened capture session of the
+    /// same AH session is answered from the affinity record (step 2): both
+    /// are on one account. Control: the uninterrupted switch reloads
+    /// `account-b` both ways.
+    #[tokio::test]
+    async fn a_crash_between_the_binding_writes_reloads_the_affinity_records_account() {
+        use super::super::capture::simulated_crash;
+        use crate::remote::auth::{AuthenticatedDevice, DeviceIdentity};
+        for interrupted in [true, false] {
+            let state = tempfile::tempdir().expect("state");
+            let source = table(None, Ok(vec!["account-a".into(), "account-b".into()]));
+            let (session, accounts) =
+                session_bound_to_a(state.path(), SelectionReason::Policy, source);
+            if interrupted {
+                simulated_crash::after_binding_writes(1);
+            }
+            let served =
+                accounts.credential_for(&session).await.map(|c| c.account_name().to_string());
+            simulated_crash::restart();
+            assert_eq!(
+                served.as_deref().ok(),
+                Some("account-b"),
+                "the switch served"
+            );
+            let id = session.id().to_string();
+            drop(session);
+            drop(accounts);
+
+            let restarted = CaptureSessions::open(
+                state.path(),
+                super::super::capture::CaptureSessionLimits::default(),
+            )
+            .expect("sessions");
+            let device = AuthenticatedDevice {
+                identity: DeviceIdentity {
+                    device_id: "device-a".to_string(),
+                },
+                token_sha256: "aa".to_string(),
+                capture_session_id: None,
+            };
+            let reloaded = restarted.bind(&id, &device).expect("reloaded").binding().account;
+            // What step 2 answers a new capture session of the AH session.
+            let reopened = restarted.affinity(AgentSoftware::Claude, "01J-q118");
+            assert_eq!(
+                reloaded, reopened,
+                "interrupted={interrupted}: the reloaded capture session and a reopened one \
+                 are on one account"
+            );
+            if !interrupted {
+                assert_eq!(reloaded.as_deref(), Some("account-b"));
+            }
         }
     }
 

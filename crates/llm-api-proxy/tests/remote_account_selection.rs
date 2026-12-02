@@ -611,6 +611,101 @@ async fn a_continued_native_conversation_keeps_the_account_that_served_it() {
     );
 }
 
+/// The opening of a fork child: its own AH session id, the parent's in
+/// `forked_from`, and the device row's inherited `associated_account`.
+fn fork_of(id: &str, parent: &str, hint: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ah_session_id": id, "agent": "claude", "associated_account": hint,
+        "forked_from": parent
+    })
+}
+
+/// ABG-M1 (spec § Which account a session gets, step 2; § Affinity): a fork
+/// child follows its parent's *current* account. A parent bound to `alpha`
+/// is switched to `beta` by a far usage limit; a fork of it, whose device
+/// row still names `alpha` (the row does not follow proxy-side switches),
+/// names the parent in `forked_from` and is bound to `beta` with reason
+/// `session_affinity`, and is served there. Control: a fork of a parent that
+/// never switched lands on that parent's `gamma`, by the same step. (The
+/// control has its own account: with no limit data the gate is unavailable,
+/// so a hint is honoured only below min(cap, 2) live sessions, and the
+/// control's two sessions would otherwise fill `alpha`.)
+#[tokio::test]
+async fn a_fork_after_a_switch_starts_on_the_parents_current_account() {
+    let mut log = TestLog::new("a_fork_after_a_switch_starts_on_the_parents_current_account");
+    let work = tempfile::tempdir().expect("tempdir");
+    let script = Arc::new(Mutex::new(LimitScript::default()));
+    let mut provider =
+        ProviderSim::start_with(work.path(), limited_provider_responder(script.clone())).await;
+    // Each scenario binds at most two sessions to one account, so no hint
+    // here meets its bound (min(cap, 2) while the gate has no limit data).
+    let setup = setup_with(
+        work.path(),
+        &provider,
+        &["alpha", "beta", "gamma"],
+        "[credentials.selection]\nmax-concurrent-per-account = 10\n\
+         [credentials.switching]\nwait-out-session-limit-up-to = \"15m\"\n",
+    )
+    .await;
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+
+    // ---- control: the parent never switched ----
+    let steady = open(&proxy, &ca_pem, hinted_session("fork-steady", "gamma")).await;
+    log.check(
+        steady.account() == "gamma",
+        format!("the steady parent is bound to gamma: {}", steady.json),
+    );
+    let steady_child = open(
+        &proxy,
+        &ca_pem,
+        fork_of("fork-steady-child", "fork-steady", "gamma"),
+    )
+    .await;
+    log.check(
+        steady_child.status == 201
+            && steady_child.account() == "gamma"
+            && steady_child.reason() == "session_affinity",
+        format!(
+            "a fork of a parent that never switched lands on gamma from the parent's record: {} {}",
+            steady_child.status, steady_child.json
+        ),
+    );
+
+    // ---- the parent is switched from alpha to beta ----
+    let parent = open(&proxy, &ca_pem, hinted_session("fork-parent", "alpha")).await;
+    log.check(
+        parent.account() == "alpha",
+        format!("the parent is bound to alpha: {}", parent.json),
+    );
+    script.lock().expect("script").limits.insert(key_of("alpha"), (1, 7200));
+    log.check(
+        call(&proxy, &ca_pem, &parent.auth()).await.status == 200
+            && served_accounts(&mut provider) == vec!["alpha".to_string(), "beta".to_string()],
+        "the parent's far limit on alpha switched it to beta",
+    );
+
+    let child = open(
+        &proxy,
+        &ca_pem,
+        fork_of("fork-parent-child", "fork-parent", "alpha"),
+    )
+    .await;
+    log.check(
+        child.status == 201 && child.account() == "beta" && child.reason() == "session_affinity",
+        format!(
+            "the fork starts on the parent's current account beta, not the device hint's alpha: \
+             {} {}",
+            child.status, child.json
+        ),
+    );
+    log.check(
+        call(&proxy, &ca_pem, &child.auth()).await.status == 200
+            && served_accounts(&mut provider) == vec!["beta".to_string()],
+        "the fork is served on beta",
+    );
+}
+
 /// A base-URL Messages request of the conversation `conversation` whose
 /// body is `body`.
 async fn call_in_conversation_with(

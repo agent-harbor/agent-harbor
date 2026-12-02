@@ -207,6 +207,7 @@ fn order_inputs<'a>(
         session_affinity: affinity,
         session_affinity_live: false,
         native_session_affinity: None,
+        forked_from_affinity: None,
         associated_account: hint,
         exclude: &inputs.exclude,
         alternates_only: view.alternates_only(),

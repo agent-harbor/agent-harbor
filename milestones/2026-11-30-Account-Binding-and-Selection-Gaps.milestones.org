@@ -5,8 +5,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Nothing is started. Each milestone brings code that diverges from an account-selection or session-binding spec into line with it; take them in any order, each beginning with its failing test.
-  :last_updated: 2026-11-30
+  :next_steps: ABG-M1 is done. Each milestone brings code that diverges from an account-selection or session-binding spec into line with it; take them in any order, each beginning with its failing test.
+  :last_updated: 2026-12-01
   :executive_summary: Planned: gaps between the account-selection and session-binding specs and the code (ABG-M1).
   :current_milestone: ABG-M1
   :END:
@@ -23,21 +23,40 @@
 
 ** ABG-M1: A fork follows its parent's current account, and a switch writes the affinity record first
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on:
+   :executor: arch:hub-ha-proxy@hub-ha (branch abg-m1; taken 2026-12-01 at hub-ha's request, approved by selection-and-accounts, because FHA-M12 depends on it)
    :END:
 
+   The parent's record is a step-2 hint for a /new/ session: it passes the
+   same concurrency bound and admission stage as the conversation record,
+   and the live-continuation exemption (=MAS-INV5=) stays with the AH
+   session's own record. The spec says so in § Which account a session gets
+   step 3; no selection or admission semantics change.
+
 *** Deliverables
-    - [ ] The capture-session opening carries =forked_from= (the parent's AH session id) for a process fork, an in-place =--btw= fork and an ACP =session/fork=, and the proxy answers it from the parent's affinity record at step 2, after the session's own record and the conversation record ([[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]] § Which account a session gets, § Affinity, § The capture-session request).
-    - [ ] A runtime switch writes the =session-affinity= record before it rewrites =session.json= (today =rebind= in =crates/llm-api-proxy/src/remote/injection.rs= calls =CaptureSession::rebind= and then =record_affinity=), and a capture session reloaded with a =session.json= account that differs from its affinity record is bound to the affinity record's account (§ Affinity).
+    - [X] The capture-session opening carries =forked_from= (the parent's AH session id) for a process fork, an in-place =--btw= fork and an ACP =session/fork=, and the proxy answers it from the parent's affinity record at step 2, after the session's own record and the conversation record ([[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]] § Which account a session gets, § Affinity, § The capture-session request).
+    - [X] A runtime switch writes the =session-affinity= record before it rewrites =session.json= (today =rebind= in =crates/llm-api-proxy/src/remote/injection.rs= calls =CaptureSession::rebind= and then =record_affinity=), and a capture session reloaded with a =session.json= account that differs from its affinity record is bound to the affinity record's account (§ Affinity).
+
+   Scope of the first deliverable as built: every launch that opens its own
+   capture session sends =forked_from= from its session row's
+   =forked_from_session_id= (=crates/ah-cli/src/agent/start.rs=), and the
+   proxy answers it at step 2. The in-place =--btw= fork and an ACP
+   =session/fork= run inside the parent's agent, behind its relay and
+   capture session, so they open no capture session of their own and are on
+   the parent's current account already; that was not tested separately.
 
 *** Verification
     - test_name: a_fork_after_a_switch_starts_on_the_parents_current_account
       description: A parent bound to A is switched to B; a SessionForker fork of it opens a capture session and is bound to B with reason session_affinity, while its device hint still names A. Control: a fork of a parent that never switched lands on A.
-      status: pending
+      file: crates/llm-api-proxy/tests/remote_account_selection.rs (the real serve-remote binary, given the device's opening: forked_from plus the inherited associated_account); device side crates/ah-cli/src/agent/remote_llm_proxy.rs a_fork_child_names_its_parent
+      status: passing
+      falsifying_mutation: red on 1776fba383, before the change: the proxy refused forked_from as an unknown field
     - test_name: a_crash_between_the_binding_writes_reloads_the_affinity_records_account
       description: A switch from A to B is interrupted after its first write; the restarted proxy reloads the capture session and a reopened capture session of the same AH session, and both are bound to the same account. Control: an uninterrupted switch reloads B.
-      status: pending
+      file: crates/llm-api-proxy/src/remote/injection.rs (tests; a test-only crash point loses the binding writes after the first)
+      status: passing
+      falsifying_mutation: red on 1776fba383 (reload B, reopening A); with the write order alone it still fails (reload A, reopening B), so the reload must follow the affinity record too
 
 *** Key Source Files
     - crates/llm-api-proxy/src/remote/injection.rs - =rebind=, the switch path.
