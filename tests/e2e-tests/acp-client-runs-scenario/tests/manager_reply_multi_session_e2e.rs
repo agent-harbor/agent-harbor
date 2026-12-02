@@ -374,6 +374,7 @@ async fn run_manager_leg(liveness: SessionStatus) -> Result<()> {
         let fstore = FeedbackRequestStore::new(db.pool(), &tenant);
         fstore
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: session_id.clone(),
                 feedback_type: FeedbackType::Question,
                 question: PARKED_QUESTION.into(),

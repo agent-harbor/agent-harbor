@@ -3748,6 +3748,7 @@ impl TaskManager for GenericLocalTaskManager {
                     activity: Vec::new(),
                     delivery_status: Vec::new(),
                     working_dir: None,
+                    handle: None,
                 })
                 .collect()
         };
