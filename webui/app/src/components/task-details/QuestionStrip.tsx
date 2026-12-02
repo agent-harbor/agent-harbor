@@ -519,6 +519,9 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
         role="group"
         data-testid="feedback-requests"
         aria-label="Questions"
+        // On a touch screen the rows and their forms' controls are 44 px
+        // targets (WebUI-PRD.md WUI-PHONE-AREQ1; the rule is in app.css).
+        data-touch-targets=""
       >
         <Show when={paged()}>
           <div

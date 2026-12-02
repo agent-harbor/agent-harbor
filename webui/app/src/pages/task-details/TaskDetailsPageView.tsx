@@ -1199,8 +1199,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               <div class="flex min-w-0 flex-1 items-center gap-1">
                 {/* Title › pie › priority (operator, 2026-11-24: "We can also
                     move the title before the progress bar circle and the
-                    priority setter"; TOP-63). */}
-                <div class="min-w-0">
+                    priority setter"; TOP-63). On a touch screen the title
+                    keeps its 44 px target, so it does not run under the pie
+                    and the priority (WebUI-PRD.md WUI-PHONE-AREQ1). */}
+                <div class="min-w-0 pointer-coarse:min-w-[var(--touch-target)]">
                   <SessionBreadcrumbs
                     sessionPath={[
                       {
