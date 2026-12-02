@@ -205,6 +205,12 @@ pub struct SchemaRoot {
     #[serde(default)]
     pub import: Option<ah_config_types::import::ImportConfig>,
 
+    /// How a device's daemon rides out its hub's planned stops (`[hub]`:
+    /// `cutover-buffer`). See `specs/Configuration.md` § "`[hub]` Section"
+    /// and `specs/Durable-Execution-State-and-HA.md` § 10 (FHA-AREQ5).
+    #[serde(default)]
+    pub hub: Option<ah_config_types::hub::HubConfig>,
+
     /// `[data-sources.<kind>[:<partition>]]`: a sensitive data source's policy
     /// for agents (`agent-access`, `allowed-providers`, `allowed-accounts`) and
     /// human UIs (`human-access`, `masking`, `read-budget`), and a directory

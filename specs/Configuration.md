@@ -1655,6 +1655,32 @@ low-priority = true                    # default
 Typed as `ah_config_types::import::ImportConfig`; `ah session import` reads
 it on each run.
 
+### `[hub]` Section
+
+How a device's daemon rides out its hub's planned stops: a cutover from
+SQLite to PostgreSQL, an upgrade
+([Durable-Execution-State-and-HA.md § 10](Durable-Execution-State-and-HA.md#10-hub-high-availability-on-postgresql),
+FHA-AREQ5).
+
+```toml
+[hub]
+cutover-buffer = "30m"   # default; 1 minute to 24 hours (s, m or h)
+```
+
+- `cutover-buffer`: the longest stop of the hub a cutover or an upgrade may
+  take. The recording uploader retries the hub's `401`, `403` and `404`
+  answers this long, each retry logged at warn level with the session and the
+  status, because a hub answers them for a while after a cutover that has not
+  yet brought over an API key or a session row. Past it, the session's upload
+  stops visibly: an error log, and an `upload-stopped` marker beside the
+  session's recording (`<events.ahr>.upload-stopped`, with the status, the
+  reason, the time and the last acknowledged sequence number); the frames
+  stay in `events.ahr`. Other `4xx` answers stop the upload at once, and
+  network errors and `5xx` are retried without a limit. A deployment sets the
+  value from its rehearsal's measured stop-to-healthy time, with a margin
+  ([docs/PostgreSQL-Deployment.md](../docs/PostgreSQL-Deployment.md)). A
+  value refused keeps the default and is logged as an error.
+
 ### `[screen-activity]` Section
 
 What the screen capture building blocks never capture

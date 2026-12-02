@@ -31,6 +31,7 @@ pub mod extensions;
 pub mod fleetctl;
 pub mod history;
 pub mod host_section;
+pub mod hub;
 pub mod import;
 pub mod inbound_email;
 pub mod inbox;

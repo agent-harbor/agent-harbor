@@ -984,6 +984,23 @@
         "null"
       ]
     },
+    "hub": {
+      "additionalProperties": false,
+      "description": "Minimal hub section for schema generation (mirrors `ah_config_types::hub::HubConfig`).",
+      "properties": {
+        "cutover-buffer": {
+          "description": "How long a hub stop may last without losing data: a number with s, m or h (default 30m; 1 minute to 24 hours). The recording uploader retries 401, 403 and 404 for this long.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "import": {
       "additionalProperties": false,
       "description": "Minimal import section for schema generation (mirrors `ah_config_types::import::ImportConfig`).",

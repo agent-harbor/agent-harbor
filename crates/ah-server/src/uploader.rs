@@ -12,8 +12,23 @@
 //! daemon can resume from the last acknowledged offset on restart.
 //!
 //! Backoff: network/5xx errors retry with `1s, 2s, 5s, 10s, 30s, 60s`
-//! (capped). 4xx responses are treated as terminal — log and stop
-//! upstreaming for that session.
+//! (capped), without a limit.
+//!
+//! Refusals (FHA-M5, plan `milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org`):
+//! `401`, `403` and `404` are what a hub answers for a while after a cutover
+//! that has not yet brought over the API key or the session row the upload
+//! names, so they are retried with the same backoff for the cutover window
+//! ([`DEFAULT_CUTOVER_BUFFER`], `[hub] cutover-buffer`), each retry logged at
+//! warn level with the session and the status. A refusal that outlasts the
+//! window, any other `4xx` (`400`, `413`, `422`, ...: the request itself is
+//! wrong) and a credential that cannot be had at all stop the session's upload
+//! for good, visibly: an error log, and an [`UploadStopped`] marker beside the
+//! session's recording (`<events.ahr>.upload-stopped`, [`upload_stopped`]) for
+//! whatever shows the session's state. The frames stay in `events.ahr`.
+//! During the shutdown flush ([`AhrUploader::flush_all_for_shutdown`]) a
+//! refusal ends the upload at once, the same visible way: that flush has a
+//! short deadline of its own, and retrying would hold a finished session's
+//! result past it (Self-Hosted-Fleet M4).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -47,6 +62,36 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 const DEFAULT_BATCH_SIZE: usize = 32;
+
+/// How long `401`, `403` and `404` are retried before a session's upload
+/// stops: the default of `[hub] cutover-buffer`, the longest hub stop a
+/// deployment's cutover may take (FHA-AREQ5).
+pub const DEFAULT_CUTOVER_BUFFER: Duration = Duration::from_secs(30 * 60);
+
+/// Why and when a session's upload stopped for good: written beside the
+/// session's recording as `<events.ahr>.upload-stopped`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct UploadStopped {
+    /// The HTTP status of the last refusal, when the hub answered one.
+    pub status: Option<u16>,
+    /// What stopped it, in words.
+    pub reason: String,
+    /// When it stopped (RFC 3339).
+    pub stopped_at: String,
+    /// The last sequence number the hub acknowledged.
+    pub acknowledged_seq: u64,
+}
+
+/// What a failed append means for the session's upload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    /// Retry with backoff, without a limit (network, `5xx`).
+    Transient,
+    /// Retry with backoff for the cutover window (`401`, `403`, `404`).
+    RefusedForNow(u16),
+    /// Stop at once (any other `4xx`, or no credential can be had).
+    Final(Option<u16>),
+}
 /// How long a woken driver lingers before it flushes, to gather more frames
 /// (`AhrUploader::with_batch_params`). None by default: a frame queued to an
 /// idle uploader is sent at once, and frames that arrive while a send is in
@@ -86,6 +131,9 @@ struct SessionUploadState {
     acknowledged_seq: u64,
     backoff_step: usize,
     aborted: bool,
+    /// When the current run of `401`/`403`/`404` answers began; cleared by
+    /// any accepted append.
+    refused_since: Option<std::time::Instant>,
     upload_task: Option<JoinHandle<()>>,
     /// Wakes the session's driver when frames are queued: one driver per
     /// session, so `notify_one` keeps the wake for a driver that is not
@@ -116,6 +164,14 @@ struct UploaderInner {
     batch_size: usize,
     /// The linger before a flush ([`DEFAULT_BATCH_INTERVAL`]).
     batch_interval: Duration,
+    /// How long refusals are retried ([`DEFAULT_CUTOVER_BUFFER`]).
+    cutover_buffer: Duration,
+    /// Set by [`AhrUploader::flush_all_for_shutdown`]: a refusal then ends the
+    /// session's upload at once instead of being retried for the cutover
+    /// window, because the shutdown flush has a short deadline of its own and
+    /// retrying would hold a finished session's result past it
+    /// (Self-Hosted-Fleet M4, `tests/uploader_flush_block.rs`).
+    shutting_down: std::sync::atomic::AtomicBool,
 }
 
 impl AhrUploader {
@@ -161,8 +217,19 @@ impl AhrUploader {
                 senders: std::sync::Mutex::new(HashMap::new()),
                 batch_size: DEFAULT_BATCH_SIZE,
                 batch_interval: DEFAULT_BATCH_INTERVAL,
+                cutover_buffer: DEFAULT_CUTOVER_BUFFER,
+                shutting_down: std::sync::atomic::AtomicBool::new(false),
             }),
         }
+    }
+
+    /// How long `401`, `403` and `404` answers are retried before a session's
+    /// upload stops (`[hub] cutover-buffer`; [`DEFAULT_CUTOVER_BUFFER`]).
+    pub fn with_cutover_buffer(mut self, window: Duration) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.cutover_buffer = window;
+        }
+        self
     }
 
     /// Test/dev helper: override the batch knobs: at most `size` frames per
@@ -253,6 +320,7 @@ impl AhrUploader {
                         acknowledged_seq: acked,
                         backoff_step: 0,
                         aborted: false,
+                        refused_since: None,
                         upload_task: None,
                         wake: Arc::new(tokio::sync::Notify::new()),
                         marker_path,
@@ -331,6 +399,12 @@ impl AhrUploader {
                 if let Some(entry) = guard.get_mut(session_id) {
                     entry.acknowledged_seq = entry.acknowledged_seq.max(acknowledged_seq);
                     entry.backoff_step = 0;
+                    if entry.refused_since.take().is_some() {
+                        info!(
+                            session_id,
+                            "uploader: the hub accepts the session's upload again"
+                        );
+                    }
                     // Re-queue any frame the server did not acknowledge (a
                     // server may ack less than it was sent), preserving order,
                     // so the tail is retried rather than dropped. With a server
@@ -350,15 +424,73 @@ impl AhrUploader {
                 true
             }
             Err(err) => {
-                let terminal = is_terminal_error(&err);
+                let failure = classify_failure(&err);
                 let mut guard = self.inner.state.lock().await;
                 if let Some(entry) = guard.get_mut(session_id) {
                     // Push the batch back to the front in original order.
                     for frame in batch.into_iter().rev() {
                         entry.pending.push_front(frame);
                     }
-                    if terminal {
-                        warn!(session_id, error = %err, "uploader: terminal error, aborting session upstream");
+                    let stop = match failure {
+                        Failure::Transient => None,
+                        Failure::Final(status) => {
+                            Some((status, format!("the hub refused the upload: {err}")))
+                        }
+                        Failure::RefusedForNow(status)
+                            if self
+                                .inner
+                                .shutting_down
+                                .load(std::sync::atomic::Ordering::SeqCst) =>
+                        {
+                            Some((
+                                Some(status),
+                                format!(
+                                    "the hub answered {status} while the daemon was shutting down: {err}"
+                                ),
+                            ))
+                        }
+                        Failure::RefusedForNow(status) => {
+                            let since =
+                                *entry.refused_since.get_or_insert_with(std::time::Instant::now);
+                            let refused_for = since.elapsed();
+                            if refused_for > self.inner.cutover_buffer {
+                                Some((
+                                    Some(status),
+                                    format!(
+                                        "the hub answered {status} for {}s, longer than the cutover window of {}s: {err}",
+                                        refused_for.as_secs(),
+                                        self.inner.cutover_buffer.as_secs()
+                                    ),
+                                ))
+                            } else {
+                                warn!(
+                                    session_id,
+                                    status,
+                                    refused_for_secs = refused_for.as_secs(),
+                                    window_secs = self.inner.cutover_buffer.as_secs(),
+                                    "uploader: the hub refuses the session's upload; retrying for the cutover window"
+                                );
+                                None
+                            }
+                        }
+                    };
+                    if let Some((status, reason)) = stop {
+                        tracing::error!(
+                            session_id,
+                            status,
+                            reason = %reason,
+                            "uploader: the session's upload has stopped; its frames stay in events.ahr"
+                        );
+                        let marker = UploadStopped {
+                            status,
+                            reason,
+                            stopped_at: chrono::Utc::now().to_rfc3339(),
+                            acknowledged_seq: entry.acknowledged_seq,
+                        };
+                        let path = stopped_path_for(&self.inner.recordings_dir, session_id);
+                        if let Err(e) = write_json_atomic(&path, &marker) {
+                            warn!(session_id, error = %e, "uploader: failed to write the .upload-stopped marker");
+                        }
                         entry.aborted = true;
                         entry.pending.clear();
                         return false;
@@ -379,6 +511,7 @@ impl AhrUploader {
     /// Best-effort flush all pending frames within `deadline`. Used on
     /// graceful shutdown.
     pub async fn flush_all_for_shutdown(&self, deadline: Duration) {
+        self.inner.shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
         let start = std::time::Instant::now();
         loop {
             let session_ids: Vec<String> = {
@@ -577,7 +710,9 @@ impl AhrUploader {
                 for frame in batch.into_iter().rev() {
                     entry.pending.push_front(frame);
                 }
-                if is_terminal_error(&err) {
+                // A cutover's refusal is retried until the caller's own
+                // deadline; only a final one ends the flush at once.
+                if matches!(classify_failure(&err), Failure::Final(_)) {
                     entry.aborted = true;
                     entry.pending.clear();
                     anyhow::bail!(
@@ -689,18 +824,26 @@ fn backoff_ms(step: usize) -> u64 {
     }
 }
 
-fn is_terminal_error(err: &RestClientError) -> bool {
+fn classify_failure(err: &RestClientError) -> Failure {
     match err {
-        // 4xx is terminal (auth, not-found, etc). 5xx and network are
-        // retryable.
-        RestClientError::ServerError { status, .. } => status.is_client_error(),
+        // A cutover's transient refusals (see the module documentation).
+        RestClientError::ServerError { status, .. }
+            if matches!(status.as_u16(), 401 | 403 | 404) =>
+        {
+            Failure::RefusedForNow(status.as_u16())
+        }
+        // Any other 4xx: the request itself is wrong; retrying cannot help.
+        RestClientError::ServerError { status, .. } if status.is_client_error() => {
+            Failure::Final(Some(status.as_u16()))
+        }
         // No credential can be had: a refused renewal (the hub issued no
         // recording-upload token) or an unencodable credential. Retrying
         // cannot change either, and retrying until the shutdown deadline is
         // what held a finished session's result past its dispatch window
         // (Self-Hosted-Fleet M4).
-        RestClientError::Auth(_) => true,
-        _ => false,
+        RestClientError::Auth(_) => Failure::Final(None),
+        // 5xx and network: retried without a limit.
+        _ => Failure::Transient,
     }
 }
 
@@ -709,6 +852,38 @@ fn marker_path_for(recordings_dir: &std::path::Path, session_id: &str) -> PathBu
     let mut s = events.into_os_string();
     s.push(".uploaded");
     PathBuf::from(s)
+}
+
+fn stopped_path_for(recordings_dir: &std::path::Path, session_id: &str) -> PathBuf {
+    let events = recordings_dir.join(session_id).join("events.ahr");
+    let mut s = events.into_os_string();
+    s.push(".upload-stopped");
+    PathBuf::from(s)
+}
+
+/// Why a session's upload stopped for good, if it did: the
+/// `<events.ahr>.upload-stopped` marker the uploader writes (see the module
+/// documentation). For whatever shows a session's state.
+pub fn upload_stopped(recordings_dir: &std::path::Path, session_id: &str) -> Option<UploadStopped> {
+    if !ah_rest_server::ahr_events::is_safe_session_id_component(session_id) {
+        return None;
+    }
+    let raw = std::fs::read_to_string(stopped_path_for(recordings_dir, session_id)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_json_atomic<T: Serialize>(path: &std::path::Path, value: &T) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let body = serde_json::to_string(value)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 fn read_marker(path: &std::path::Path) -> Option<u64> {
@@ -767,6 +942,7 @@ pub async fn ensure_session_loaded(uploader: &AhrUploader, session_id: &str) {
             acknowledged_seq: acked,
             backoff_step: 0,
             aborted: false,
+            refused_since: None,
             upload_task: None,
             wake: Arc::new(tokio::sync::Notify::new()),
             marker_path,
@@ -822,6 +998,41 @@ mod tests {
         let len2 = u32::from_le_bytes(body.frames[after_first..after_first + 4].try_into().unwrap())
             as usize;
         assert_eq!(len2, f2.record_bytes.len());
+    }
+
+    #[test]
+    fn a_cutovers_refusals_are_retried_and_a_bad_request_is_final() {
+        let server = |code: u16| RestClientError::ServerError {
+            status: reqwest::StatusCode::from_u16(code).unwrap(),
+            details: Box::new(ah_rest_api_contract::ProblemDetails {
+                problem_type: "about:blank".into(),
+                title: "refused".into(),
+                status: Some(code),
+                detail: String::new(),
+                errors: Default::default(),
+            }),
+        };
+        for code in [401, 403, 404] {
+            assert_eq!(
+                classify_failure(&server(code)),
+                Failure::RefusedForNow(code),
+                "{code}"
+            );
+        }
+        for code in [400, 409, 413, 422] {
+            assert_eq!(
+                classify_failure(&server(code)),
+                Failure::Final(Some(code)),
+                "{code}"
+            );
+        }
+        for code in [500, 502, 503] {
+            assert_eq!(
+                classify_failure(&server(code)),
+                Failure::Transient,
+                "{code}"
+            );
+        }
     }
 
     #[test]

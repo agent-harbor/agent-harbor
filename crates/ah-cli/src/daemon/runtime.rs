@@ -4059,8 +4059,15 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 };
                 match uploader_res {
                     Ok(u) => {
-                        info!(remote = %url, "daemon AHR upstream uploader configured");
-                        Some(u)
+                        // FHA-M5: how long the hub's refusals are retried
+                        // across a cutover (`[hub] cutover-buffer`).
+                        let window = configured_cutover_buffer();
+                        info!(
+                            remote = %url,
+                            cutover_buffer_secs = window.as_secs(),
+                            "daemon AHR upstream uploader configured"
+                        );
+                        Some(u.with_cutover_buffer(window))
                     }
                     Err(err) => {
                         warn!(remote = %url, error = %err, "failed to construct AHR uploader; running without upstream");
@@ -5165,6 +5172,31 @@ fn self_heal_spec(spec: ah_core::resident::AutostartSpec) -> ah_core::resident::
 /// rewrites a registration the user asked for. Split out so the gate is
 /// testable without a daemon: the self-heal resolves the *real* user's login
 /// items, which no test may touch.
+/// `[hub] cutover-buffer` of the host configuration loaded now
+/// (`ah_config_types::hub::HubConfig`): how long the recording uploader
+/// retries a hub's `401`/`403`/`404` before a session's upload stops. A
+/// configuration that does not load, or a value refused, keeps the default and
+/// says so: the daemon still uploads, and the error names the setting.
+fn configured_cutover_buffer() -> std::time::Duration {
+    let default = ah_config_types::hub::DEFAULT_CUTOVER_BUFFER;
+    let config = match crate::config::load_host_config() {
+        Ok(config) => config,
+        Err(error) => {
+            warn!(error = %format!("{error:#}"), "the configuration did not load; [hub] cutover-buffer keeps its default");
+            return default;
+        }
+    };
+    match ah_config_types::hub::HubConfig::from_resolved(&config.resolved_json)
+        .and_then(|hub| hub.cutover_buffer())
+    {
+        Ok(window) => window,
+        Err(error) => {
+            tracing::error!(%error, "[hub] cutover-buffer is refused; the default of 30 minutes applies");
+            default
+        }
+    }
+}
+
 pub(crate) fn run_at_startup_configured(resolved_json: &serde_json::Value) -> bool {
     const AUTOSTART_POINTER: &str = "/daemon/autostart";
     resolved_json

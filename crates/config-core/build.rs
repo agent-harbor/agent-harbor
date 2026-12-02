@@ -596,6 +596,17 @@ mod schema {
         FullTrigrams,
     }
 
+    /// Minimal hub section for schema generation
+    /// (mirrors `ah_config_types::hub::HubConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct Hub {
+        /// How long a hub stop may last without losing data: a number with
+        /// s, m or h (default 30m; 1 minute to 24 hours). The recording
+        /// uploader retries 401, 403 and 404 for this long.
+        pub cutover_buffer: Option<String>,
+    }
+
     /// Minimal import section for schema generation
     /// (mirrors `ah_config_types::import::ImportConfig`).
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
@@ -1297,6 +1308,7 @@ mod schema {
         #[serde(rename = "inbound-email")]
         pub inbound_email: Option<InboundEmail>,
         pub history: Option<History>,
+        pub hub: Option<Hub>,
         pub import: Option<Import>,
         #[serde(rename = "data-sources")]
         pub data_sources: Option<std::collections::BTreeMap<String, DataSourceAccess>>,
