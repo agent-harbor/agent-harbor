@@ -432,7 +432,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     taskDetailsLayout,
     taskDetailsResolving,
     taskId,
-    terminalEnded,
     terminalGrid,
     terminalLinkSpans,
     terminalOpened,
@@ -440,6 +439,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     setPageRoot,
     terminalViewLayout,
     terminalWatchOnly,
+    columnTerminalEnded,
     timelineFocusMoment,
     scrubMode,
     setScrubMode,
@@ -625,6 +625,12 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     ...(createTerminalEventSource ? { createEventSource: createTerminalEventSource } : {}),
     ...(createTerminalSocket ? { createSocket: createTerminalSocket } : {}),
   });
+  // The strip above a terminal the operator watches only (its own session's
+  // choice, TDP-AREQ26), explaining why what they type is not sent.
+  const watchOnlyReason = (views: SessionViewModel) =>
+    views.watchOnly() && !views.terminalEnded()
+      ? { readOnlyReason: 'Watching only: what you type is not sent to the session.' }
+      : {};
   // A session that is not on this page (an asker the page has no viewer of):
   // a way to its own page, where it is (TDP-AREQ26).
   // A real link (the router's `A`: a click routes in the page, and it opens
@@ -801,7 +807,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   // 2026-11-19: "The 'watch only' button can be placed in the place of the
   // instruction card buttons in TUI mode").
   const watchOnlyToggle = () => (
-    <Show when={centerView() === 'terminal' && !terminalEnded()}>
+    <Show when={centerView() === 'terminal' && !columnTerminalEnded()}>
       {/* A state with its switch (CARD-25, VIEW-8): the label names the mode,
           the shared Switch shows whether it is on, and the strip above the
           terminal explains it while it is. */}
@@ -1522,6 +1528,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                                 <Show when={terminalMode(views)} keyed>
                                   <TerminalPanel
                                     {...sessionTerminalProps(views)}
+                                    {...watchOnlyReason(views)}
                                     inputEnabled={active()}
                                     // The form beside it holds the focus.
                                     autoFocus={false}
@@ -1656,12 +1663,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                                 <Show when={terminalMode(views)} keyed>
                                   <TerminalPanel
                                     {...sessionTerminalProps(views)}
-                                    {...(terminalWatchOnly() && !terminalEnded()
-                                      ? {
-                                          readOnlyReason:
-                                            'Watching only: what you type is not sent to the session.',
-                                        }
-                                      : {})}
+                                    {...watchOnlyReason(views)}
                                     initialCols={terminalGrid().cols}
                                     initialRows={terminalGrid().rows}
                                     onGrid={grid => setTerminalGrid(grid)}

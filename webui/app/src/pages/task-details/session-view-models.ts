@@ -35,6 +35,7 @@ import {
   createSignal,
   getOwner,
   onCleanup,
+  untrack,
   type Accessor,
 } from 'solid-js';
 
@@ -57,6 +58,13 @@ export interface SessionViewModel {
   open: (view: SessionViewKind) => void;
   /** The session has no live agent: its terminal is read-only. */
   terminalEnded: Accessor<boolean>;
+  /**
+   * Whether the operator watches this session's terminal without typing. Kept
+   * per session: the column's watch-only box shows and changes the value of
+   * the session whose terminal the column shows.
+   */
+  watchOnly: Accessor<boolean>;
+  setWatchOnly: (on: boolean) => void;
   /** What the viewer types is not sent (ended, or the operator watches only). */
   terminalReadOnly: Accessor<boolean>;
   /** The live terminal's WebSocket URL; empty until the TUI view is opened, or when recorded. */
@@ -74,8 +82,11 @@ export interface SessionViewModelsDeps {
   ended: (sessionId: string) => boolean;
   /** Whether its terminal is the recording (its live stream ended). */
   recorded: (sessionId: string) => boolean;
-  /** Whether the operator chose to watch the session's terminal without typing. */
-  watchOnly: (sessionId: string) => boolean;
+  /**
+   * Whether the session's terminal starts watch-only. Read once, when its
+   * model is created; the operator's choice is the model's from then on.
+   */
+  watchOnlyDefault: (sessionId: string) => boolean;
   /** The live terminal's socket URL; empty when the client cannot build one. */
   terminalWsUrl: (sessionId: string, options: { observer: boolean }) => string;
   /** The recorded terminal's stream URL. */
@@ -108,7 +119,8 @@ export function createSessionViewModels(deps: SessionViewModelsDeps): SessionVie
     const [terminalOpened, setTerminalOpened] = createSignal(false);
     const [llmOpened, setLlmOpened] = createSignal(false);
     const terminalEnded = createMemo(() => deps.ended(sessionId));
-    const terminalReadOnly = createMemo(() => terminalEnded() || deps.watchOnly(sessionId));
+    const [watchOnly, setWatchOnly] = createSignal(untrack(() => deps.watchOnlyDefault(sessionId)));
+    const terminalReadOnly = createMemo(() => terminalEnded() || watchOnly());
     // Built only once the TUI view is shown: a session never inspected opens
     // no socket (TDP-AREQ11).
     const terminalWsUrl = createMemo(() =>
@@ -133,6 +145,8 @@ export function createSessionViewModels(deps: SessionViewModelsDeps): SessionVie
         else if (view === 'raw-llm') setLlmOpened(true);
       },
       terminalEnded,
+      watchOnly,
+      setWatchOnly,
       terminalReadOnly,
       terminalWsUrl,
       terminalRecordingUrl,

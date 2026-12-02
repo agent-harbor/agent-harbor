@@ -834,7 +834,10 @@ export function createTaskDetailsPageVM(
   // The viewer's own choice to watch a live session's terminal without typing
   // (the WebSocket's `mode=observer`, enforced by the server and, for a fleet
   // session, by the daemon and the server it runs on; Self-Hosted-Fleet M15).
-  const [terminalWatchOnly, setTerminalWatchOnly] = createSignal(false);
+  // Each session's value is its model's (`sessionViews`); this is the choice
+  // a newly focused session starts with: the last one made for a focused
+  // session, off at first.
+  const [focusedWatchOnlyChoice, setFocusedWatchOnlyChoice] = createSignal(false);
   // A session whose work ended has no live agent, so its terminal must be
   // read-only: opening an interactive socket to it addresses a process that is
   // gone. The focused session's status as its detail was last read, against
@@ -1164,8 +1167,11 @@ export function createTaskDetailsPageVM(
       sessionId === focusedSessionId()
         ? focusedSessionIsTerminal()
         : isTerminalStatus(statusOfSession(sessionId) ?? ''),
-    // The watch-only box is the focused terminal's (the column's bottom row).
-    watchOnly: sessionId => sessionId === focusedSessionId() && terminalWatchOnly(),
+    // The Manager's terminal starts watch-only: the operator is answering the
+    // asker's question beside it, and a stray keystroke into the Manager's
+    // terminal mid-composition is the failure to avoid. A focused session
+    // starts with the last choice made for one.
+    watchOnlyDefault: sessionId => sessionId === managerViewSession()() || focusedWatchOnlyChoice(),
     terminalWsUrl: (sessionId, options) => {
       const build = services.api.getSessionTerminalWsUrl?.bind(services.api);
       return build ? build(sessionId, options) : '';
@@ -1193,7 +1199,6 @@ export function createTaskDetailsPageVM(
   createEffect(() => focusedViews()?.open(centerView()));
   const terminalOpened = () => focusedViews()?.terminalOpened() ?? false;
   const rawLlmOpened = () => focusedViews()?.llmOpened() ?? false;
-  const terminalEnded = () => focusedViews()?.terminalEnded() ?? focusedSessionEnded();
   const terminalReadOnly = () => focusedViews()?.terminalReadOnly() ?? focusedSessionEnded();
   const terminalWsUrl = () => focusedViews()?.terminalWsUrl() ?? '';
   const terminalRecordingUrl = () => focusedViews()?.terminalRecordingUrl() ?? '';
@@ -2747,6 +2752,22 @@ export function createTaskDetailsPageVM(
   });
   bindManagerViewSession(() => reframed.managerSessionId);
 
+  // The terminal the column shows: the Manager's beside its reframed
+  // question, else the focused session's. The column's watch-only box shows
+  // and changes that session's own value.
+  const columnViews = () =>
+    reframed.managerTranscriptShown()
+      ? sessionViews.of(reframed.managerSessionId())
+      : focusedViews();
+  const terminalWatchOnly = () => columnViews()?.watchOnly() ?? focusedWatchOnlyChoice();
+  const setTerminalWatchOnly = (on: boolean) => {
+    const views = columnViews();
+    views?.setWatchOnly(on);
+    if (!views || views.sessionId === focusedSessionId()) setFocusedWatchOnlyChoice(on);
+  };
+  /** Whether the column's terminal has no live agent (no watch-only box then). */
+  const columnTerminalEnded = () => columnViews()?.terminalEnded() ?? focusedSessionEnded();
+
   return {
     composerAutocomplete,
     managerAutocomplete,
@@ -2874,6 +2895,7 @@ export function createTaskDetailsPageVM(
     setStreamTerminalSessionId,
     setTaskListVisible,
     setTerminalGrid,
+    /** Changes watch-only for the session whose terminal the column shows. */
     setTerminalWatchOnly,
     sharingPolicy,
     openFeedbackId,
@@ -2903,7 +2925,6 @@ export function createTaskDetailsPageVM(
     taskDetailsLayout,
     taskDetailsResolving,
     taskId,
-    terminalEnded,
     terminalGrid,
     terminalLinkSpans,
     terminalOpened,
@@ -2932,7 +2953,9 @@ export function createTaskDetailsPageVM(
       ? (url: string) => services.terminal!.createSocket!(url)
       : undefined,
     terminalViewLayout,
+    /** Watch-only of the session whose terminal the column shows. */
     terminalWatchOnly,
+    columnTerminalEnded,
     terminalWsUrl,
     timelineBusyMoment,
     timelineFocusMoment,

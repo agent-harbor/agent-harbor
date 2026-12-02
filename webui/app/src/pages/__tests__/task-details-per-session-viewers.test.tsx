@@ -291,3 +291,48 @@ describe("the column's Manager views beside the asker's viewer in the form (TDP-
     expect(document.querySelectorAll('[data-testid="terminal-panel"]')).toHaveLength(1);
   });
 });
+
+/** A session's terminal panel, wherever it is on the page. */
+const panelOf = (sessionId: string) =>
+  document.querySelector(`[data-testid="terminal-panel"][data-session-id="${sessionId}"]`);
+/** The column's watch-only box. */
+const watchOnlyBox = () => screen.getByTestId('terminal-watch-only-toggle');
+
+describe('watch only is kept per session (TDP-AREQ26)', () => {
+  it("starts the Manager's terminal watch-only; the column's box is the shown session's", async () => {
+    const fixture = reframedFixture();
+    const asker = fixture.session.id;
+    renderPage(fixture, { openFeedbackId: REFRAMED }, inboxFor(fixture));
+    await waitFor(() => expect(managerShown()).toBe(true));
+    await waitFor(() => expect(panelOf(MANAGER)).not.toBeNull(), XTERM_WAIT);
+
+    // The Manager's terminal starts watch-only, and the box shows its value.
+    expect(panelOf(MANAGER)!.getAttribute('data-readonly')).toBe('true');
+    expect(watchOnlyBox().getAttribute('aria-checked')).toBe('true');
+    // Unticking it applies to the Manager's terminal, the one shown.
+    fireEvent.click(watchOnlyBox());
+    await waitFor(() => expect(panelOf(MANAGER)?.getAttribute('data-readonly')).toBe('false'));
+    expect(watchOnlyBox().getAttribute('aria-checked')).toBe('false');
+
+    // The column shows the asker: the box shows and changes the asker's value.
+    fireEvent.click(screen.getByTestId('manager-asker-pair-asker'));
+    await waitFor(() => expect(managerShown()).toBe(false));
+    await waitFor(() => expect(panelOf(asker)).not.toBeNull(), XTERM_WAIT);
+    expect(panelOf(asker)!.getAttribute('data-readonly')).toBe('false');
+    expect(watchOnlyBox().getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(watchOnlyBox());
+    await waitFor(() => expect(panelOf(asker)?.getAttribute('data-readonly')).toBe('true'));
+    expect(watchOnlyBox().getAttribute('aria-checked')).toBe('true');
+    expect(panelOf(MANAGER)!.getAttribute('data-readonly')).toBe('false');
+
+    // Each value survives switching back and forth.
+    fireEvent.click(screen.getByRole('button', { name: "Show the Manager's transcript" }));
+    await waitFor(() => expect(managerShown()).toBe(true));
+    expect(watchOnlyBox().getAttribute('aria-checked')).toBe('false');
+    expect(panelOf(MANAGER)!.getAttribute('data-readonly')).toBe('false');
+    expect(panelOf(asker)!.getAttribute('data-readonly')).toBe('true');
+    fireEvent.click(screen.getByTestId('manager-asker-pair-asker'));
+    await waitFor(() => expect(managerShown()).toBe(false));
+    expect(watchOnlyBox().getAttribute('aria-checked')).toBe('true');
+  });
+});
