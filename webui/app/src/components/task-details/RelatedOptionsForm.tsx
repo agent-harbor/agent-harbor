@@ -373,7 +373,14 @@ function Matrix(props: {
   };
 
   return (
-    <table role="grid" class="w-full border-collapse text-sm" data-testid="related-matrix">
+    // No cell has a border (the operator's rule of fewer high-contrast
+    // borders): the cells are fills, separated by the table's gap, and the
+    // focus ring alone shows focus.
+    <table
+      role="grid"
+      class="w-full border-separate border-spacing-1 text-sm"
+      data-testid="related-matrix"
+    >
       <thead>
         <tr>
           <th scope="col" class="w-40 p-1 text-left text-xs font-medium text-secondary">
@@ -424,12 +431,12 @@ function Matrix(props: {
                       title={column().description}
                       data-testid="related-matrix-cell"
                       data-available={can() ? 'true' : 'false'}
-                      class="h-8 rounded border text-center text-xs focus-ring"
+                      class="h-8 rounded text-center text-xs focus-ring"
                       classList={{
-                        'cursor-pointer border-bdr-interactive bg-surface-input text-primary hover:bg-surface-hover':
+                        'cursor-pointer bg-surface-input text-primary hover:bg-surface-hover':
                           can() && !chosen(),
-                        'border-brand bg-brand text-on-brand': chosen(),
-                        'cursor-not-allowed border-bdr-subtle bg-surface-inset text-muted': !can(),
+                        'cursor-pointer bg-brand text-on-brand': chosen(),
+                        'cursor-not-allowed bg-surface-inset text-muted': !can(),
                       }}
                       onFocus={() => setFocus([r, c])}
                       onKeyDown={event => onKeyDown(event, r, c)}
@@ -437,7 +444,7 @@ function Matrix(props: {
                         if (can()) props.onChoose(r, c);
                       }}
                     >
-                      <span aria-hidden="true">{chosen() ? '●' : can() ? '○' : '—'}</span>
+                      <span aria-hidden="true">{chosen() ? '●' : can() ? '' : '—'}</span>
                     </td>
                   );
                 }}
