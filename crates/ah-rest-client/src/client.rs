@@ -2501,6 +2501,25 @@ impl RestClient {
         let url = format!("/api/v1/sessions/{}", session_id);
         let request = UpdateSessionRequest {
             priority: Some(priority),
+            ..UpdateSessionRequest::default()
+        };
+        self.patch(&url, &request).await
+    }
+
+    /// Rename a live session (`PATCH /api/v1/sessions/{id}` with `name`,
+    /// `specs/Session-Handles.md` SH-AREQ8). The server refuses a name that
+    /// breaks SH-AREQ2's grammar (`400`) or that a live session of the same
+    /// scope holds (`409`, naming it). Returns the session as the server now
+    /// has it, its handle history included.
+    pub async fn rename_session(
+        &self,
+        session_id: &str,
+        name: &str,
+    ) -> RestClientResult<SessionView> {
+        let url = format!("/api/v1/sessions/{}", session_id);
+        let request = UpdateSessionRequest {
+            name: Some(name.to_string()),
+            ..UpdateSessionRequest::default()
         };
         self.patch(&url, &request).await
     }

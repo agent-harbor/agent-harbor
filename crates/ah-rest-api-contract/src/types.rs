@@ -3957,7 +3957,7 @@ pub struct InboxDegradedServer {
 }
 
 /// Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may
-/// change. Today that is only the priority.
+/// change, its priority and its name.
 ///
 /// Unknown fields are refused rather than ignored, so a client that believes
 /// it changed something the server does not support is told so.
@@ -3969,6 +3969,13 @@ pub struct UpdateSessionRequest {
     /// broadcast over SSE when it differs from the current level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<ah_domain_types::SessionPriority>,
+    /// The session's new name (`specs/Session-Handles.md` SH-AREQ8), a slug
+    /// under SH-AREQ2's grammar, which the server checks and never rewrites.
+    /// It is taken in the scope of the session's handle, and refused (`409`,
+    /// naming the holder) when a live session of that scope holds it. The
+    /// old name stays in the session's handle history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// A [`Session`] enriched with its authoritative [`SessionLiveness`] for the
@@ -4015,6 +4022,17 @@ pub struct SessionView {
     /// resolve route) fills it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub responsibilities: Vec<String>,
+    /// Every name the session has held, oldest first, with when it took each
+    /// and why it gave each up (`specs/Session-Handles.md` SH-AREQ5,
+    /// SH-AREQ8). Empty, and omitted, for a session that never held a name
+    /// of its own, and on a store that keeps none. Only
+    /// `GET /api/v1/sessions/{id}` and the rename's answer fill it.
+    #[serde(
+        default,
+        rename = "handleHistory",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub handle_history: Vec<crate::SessionHandleHistoryEntry>,
 }
 
 /// What a server knows of the machine that registered a direct session
@@ -4100,6 +4118,7 @@ impl SessionView {
             origin: None,
             terminal_status_persisted: false,
             responsibilities: Vec::new(),
+            handle_history: Vec::new(),
         }
     }
 
