@@ -1462,6 +1462,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   retrying={feedbackRetrying()}
                   onRetry={retryFeedbackRespond}
                   onRespond={handleFeedbackRespond}
+                  linkResolver={terminalLinkResolver}
+                  onOpenFileLink={handleOpenTerminalFileLink}
                 />
                 <Show
                   when={

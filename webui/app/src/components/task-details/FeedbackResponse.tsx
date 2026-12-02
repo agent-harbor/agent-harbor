@@ -37,6 +37,9 @@ import {
 import { FeedbackFormFrame } from './FeedbackFormFrame';
 import { FeedbackFullScreen } from './FeedbackFullScreen';
 import { RelatedOptionsForm } from './RelatedOptionsForm';
+import { LinkedDescription } from './LinkedDescription';
+import type { DescriptionSegment } from '../../lib/description-links';
+import type { LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
 
 interface FeedbackResponseProps {
   feedbackId: string;
@@ -54,6 +57,13 @@ interface FeedbackResponseProps {
   onRespond: (feedbackId: string, response: unknown) => void;
   /** The agent's page cancelled (`ah.feedback.cancel`): close the form, the request stays open. */
   onCancel?: () => void;
+  /**
+   * Cuts an option's description into text and links, its paths resolved in
+   * the asking session's workspace (`lib/description-links`); absent: plain.
+   */
+  linkify?: ((text: string) => Promise<DescriptionSegment[]>) | undefined;
+  /** Opens a linked file in the files sidebar (TLINK-AREQ3). */
+  onOpenFileLink?: ((target: LinkTarget) => void) | undefined;
 }
 
 /** Tool picker plus the list of marks with their anchored comments. */
@@ -468,6 +478,8 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
                   related={resolved()}
                   selection={relatedSelection()}
                   onChange={setRelatedSelection}
+                  linkify={props.linkify}
+                  onOpenFile={props.onOpenFileLink}
                 />
               )}
             </Show>
@@ -501,7 +513,11 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
                   </label>
                   <Show when={opt.description}>
                     <p class="mb-0 ml-6 mt-0.5 max-w-[72ch] text-[13px] text-secondary">
-                      {opt.description}
+                      <LinkedDescription
+                        text={opt.description!}
+                        linkify={props.linkify}
+                        onOpenFile={props.onOpenFileLink}
+                      />
                     </p>
                   </Show>
                   <div class="ml-6">

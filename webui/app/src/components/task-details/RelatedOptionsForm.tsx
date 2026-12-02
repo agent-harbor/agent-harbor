@@ -45,12 +45,20 @@ import {
   type RelatedOptions,
   type RelatedSelection,
 } from '@agent-harbor/webui-shared/viewmodel/related-options';
+import type { LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
+
+import type { DescriptionSegment } from '../../lib/description-links';
+import { LinkedDescription } from './LinkedDescription';
 
 export interface RelatedOptionsFormProps {
   feedbackId: string;
   related: RelatedOptions;
   selection: RelatedSelection;
   onChange: (next: RelatedSelection) => void;
+  /** Cuts an option's description into text and links (`lib/description-links`). */
+  linkify?: ((text: string) => Promise<DescriptionSegment[]>) | undefined;
+  /** Opens a linked file in the files sidebar. */
+  onOpenFile?: ((target: LinkTarget) => void) | undefined;
 }
 
 /** The window's width, followed while the form is open. */
@@ -167,11 +175,15 @@ export function RelatedOptionsForm(props: RelatedOptionsFormProps): JSX.Element 
                         props.onChange(toggleChoice(props.related, props.selection, { q, o }))
                       }
                       onChooseRequirement={choose}
+                      linkify={props.linkify}
+                      onOpenFile={props.onOpenFile}
                     />
                   }
                 >
                   {pair => (
                     <Matrix
+                      linkify={props.linkify}
+                      onOpenFile={props.onOpenFile}
                       related={props.related}
                       pair={pair()}
                       selection={props.selection}
@@ -203,6 +215,8 @@ function OptionList(props: {
   chosen: ReadonlySet<string>;
   onToggle: (o: number) => void;
   onChooseRequirement: (reference: string) => void;
+  linkify?: ((text: string) => Promise<DescriptionSegment[]>) | undefined;
+  onOpenFile?: ((target: LinkTarget) => void) | undefined;
 }): JSX.Element {
   const question = () => props.related.questions[props.q]!;
   return (
@@ -260,7 +274,11 @@ function OptionList(props: {
             </label>
             <Show when={option().description}>
               <p class="mb-0 ml-6 mt-0.5 max-w-[72ch] text-[13px] text-secondary">
-                {option().description}
+                <LinkedDescription
+                  text={option().description!}
+                  linkify={props.linkify}
+                  onOpenFile={props.onOpenFile}
+                />
               </p>
             </Show>
             <Show when={!available()}>
@@ -304,6 +322,8 @@ function Matrix(props: {
   pair: MatrixPair;
   selection: RelatedSelection;
   onChoose: (r: number, c: number) => void;
+  linkify?: ((text: string) => Promise<DescriptionSegment[]>) | undefined;
+  onOpenFile?: ((target: LinkTarget) => void) | undefined;
 }): JSX.Element {
   const rows = () => props.related.questions[props.pair.row]!;
   const columns = () => props.related.questions[props.pair.column]!;
@@ -362,7 +382,13 @@ function Matrix(props: {
               <th scope="row" class="p-1 text-left align-top font-normal text-primary">
                 {row().label}
                 <Show when={row().description}>
-                  <span class="block text-[13px] text-secondary">{row().description}</span>
+                  <span class="block text-[13px] text-secondary">
+                    <LinkedDescription
+                      text={row().description!}
+                      linkify={props.linkify}
+                      onOpenFile={props.onOpenFile}
+                    />
+                  </span>
                 </Show>
               </th>
               <Index each={columns().options}>

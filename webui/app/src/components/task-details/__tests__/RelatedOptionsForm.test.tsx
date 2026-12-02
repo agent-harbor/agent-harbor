@@ -14,6 +14,12 @@
  * `getBoundingClientRect` and set the window's width, which is exactly the
  * input the "drawn only when it fits" rule reads; everything else is the real
  * component over the real rules.
+ *
+ * The description links run the page's real terminal-link resolver; only its
+ * network lookups (`resolve-path`, file metadata, the session list) are
+ * injected functions answering from a two-file workspace, because the test
+ * has no server and these calls are the resolver's documented seam
+ * (TerminalLinkResolverDeps).
  */
 
 import { cleanup, fireEvent, render, screen, within } from '@solidjs/testing-library';
@@ -21,6 +27,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { FeedbackResponseItem } from '@agent-harbor/rest-client';
 
 import { relatedOptionsExample } from '../../../stories/fixtures/feedback';
+import { linkDescription } from '../../../lib/description-links';
+import { TerminalLinkResolver } from '../../../lib/terminal-smart-links';
 import { FeedbackResponse } from '../FeedbackResponse';
 
 afterEach(() => {
@@ -193,5 +201,74 @@ describe('a matrix of two questions', () => {
     layout(300, 1280);
     renderRequest(matrix());
     expect(screen.queryByTestId('related-matrix')).toBeNull();
+  });
+});
+
+describe('links in an option description', () => {
+  /** The real resolver over a workspace holding `specs/Auth.md`, asked as session `asker`. */
+  function renderWithLinks() {
+    const asked: string[] = [];
+    const resolver = new TerminalLinkResolver({
+      viewedSessionId: () => 'viewed',
+      canResolvePaths: () => true,
+      snapshotId: () => undefined,
+      directory: () => undefined,
+      refreshDirectory: async () => undefined,
+      lookupSession: async () => null,
+      resolvePath: async (sessionId, request) => {
+        asked.push(`${sessionId}:${request.token}`);
+        return request.token === 'specs/Auth.md'
+          ? [
+              {
+                path: 'specs/Auth.md',
+                exists: true,
+                ...(request.line ? { line: request.line } : {}),
+              },
+            ]
+          : [];
+      },
+      fileExists: async () => false,
+    });
+    const item = tree();
+    item.questions![0]!.options[0]!.description =
+      'Cites specs/Auth.md:12 and https://example.com/rfc, not docs/missing.md.';
+    const onOpenFileLink = vi.fn();
+    render(() => (
+      <FeedbackResponse
+        feedbackId={item.id}
+        feedbackType={item.type}
+        question={item.question}
+        questions={item.questions!}
+        onRespond={vi.fn()}
+        linkify={text => linkDescription(resolver, 'asker', text)}
+        onOpenFileLink={onOpenFileLink}
+      />
+    ));
+    return { onOpenFileLink, asked };
+  }
+
+  it('opens a resolved workspace path in the files sidebar', async () => {
+    const { onOpenFileLink, asked } = renderWithLinks();
+    const link = await screen.findByTestId('description-file-link');
+    expect(link.textContent).toBe('specs/Auth.md:12');
+    fireEvent.click(link);
+    expect(onOpenFileLink).toHaveBeenCalledWith({ path: 'specs/Auth.md', exists: true, line: 12 });
+    // Resolved in the asking session's workspace.
+    expect(asked).toContain('asker:specs/Auth.md');
+  });
+
+  it('leaves a path that does not resolve as plain text', async () => {
+    renderWithLinks();
+    await screen.findByTestId('description-file-link');
+    expect(screen.getAllByTestId('description-file-link')).toHaveLength(1);
+    expect(screen.getByText(/not docs\/missing\.md\./)).toBeTruthy();
+  });
+
+  it('opens a URL in a new tab', async () => {
+    renderWithLinks();
+    const url = (await screen.findByTestId('description-url-link')) as HTMLAnchorElement;
+    expect(url.getAttribute('href')).toBe('https://example.com/rfc');
+    expect(url.target).toBe('_blank');
+    expect(url.rel).toBe('noopener noreferrer');
   });
 });

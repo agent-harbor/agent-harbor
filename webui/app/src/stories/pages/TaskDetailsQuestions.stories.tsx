@@ -13,10 +13,13 @@ import { expect, userEvent, within } from 'storybook/test';
 import type { FeedbackResponseItem, InboxItem } from '@agent-harbor/rest-client';
 
 import {
+  CITED_SPEC_DIFF,
+  CITED_SPEC_PATH,
   STAND_IN_MANAGER_SESSION,
   manyFeedbackRequests,
   passedOnQuestionExample,
   reframedQuestionExamples,
+  reframedQuestionWithLinksExample,
   relatedOptionsExample,
   richQuestionExamples,
 } from '../fixtures/feedback';
@@ -422,4 +425,33 @@ export const RelatedOptionsPhoneWidth: Story = {
   parameters: { viewport: { defaultViewport: 'mobile1' } },
   globals: { viewport: { value: 'mobile1' } },
   render: () => relatedPage('matrix'),
+};
+
+/**
+ * A reframed question with links and citations: each option's description
+ * shows its links beside it. `specs/Auth.md:12` resolves in the asking
+ * session's workspace and opens in the files sidebar, the RFC opens in a new
+ * tab, and `docs/sessions-ttl.md`, which the workspace does not hold, stays
+ * plain text. The path lookups are the stand-in's (see
+ * `reframedQuestionWithLinksExample`).
+ */
+export const ReframedQuestionWithLinks: Story = {
+  render: () => {
+    const base = agentsTaskDetailsFixture(2);
+    const fixture: TaskDetailsFixture = {
+      ...base,
+      fileDiffs: { ...base.fileDiffs, [CITED_SPEC_PATH]: CITED_SPEC_DIFF },
+      feedback: reframedQuestionWithLinksExample(base.session.id),
+    };
+    return page(fixture, { openFeedbackId: REFRAMED }, reframedInbox(fixture, 'blocked_question'));
+  },
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const file = await canvas.findByTestId('description-file-link');
+    await expect(file).toHaveTextContent(`${CITED_SPEC_PATH}:12`);
+    const url = await canvas.findByTestId('description-url-link');
+    await expect(url.getAttribute('target')).toBe('_blank');
+    await expect(url.getAttribute('rel')).toBe('noopener noreferrer');
+    await expect(canvas.queryByRole('button', { name: 'docs/sessions-ttl.md' })).toBeNull();
+  },
 };
