@@ -18,7 +18,7 @@ use ah_extensions::install::{FileFragmentStore, FragmentStore, InstallRequest};
 use ah_extensions::update_policy::{CheckStatus, HardCheck};
 use ah_extensions::{
     GrantLayer, PartGrant, PublisherIdentity, Registry, RepositoryNarrowing, RuntimeSupport,
-    TrustedGrants, TrustedScope, forget_installed, install_verified_extra, load_extra,
+    TrustedGrants, TrustedScope, forget_installed, install_verified_extension, load_extension,
     ui_plugin_link,
 };
 
@@ -62,7 +62,9 @@ fn the_install_record_links_each_ui_plugin_by_its_manifest_id() {
             );
             let registry = Registry::new(tmp.path().join("registry"));
             let publisher = PublisherIdentity::from_seed("acme", [3; 32]);
-            registry.publish(&load_extra(&source).unwrap(), &source, &publisher).unwrap();
+            registry
+                .publish(&load_extension(&source).unwrap(), &source, &publisher)
+                .unwrap();
             let artifact = registry.verify("ci", "1.0.0").unwrap();
             assert_eq!(
                 artifact.ui_plugin_ids().get("ci-status").map(String::as_str),
@@ -87,7 +89,7 @@ fn the_install_record_links_each_ui_plugin_by_its_manifest_id() {
             }
             let fragment = FileFragmentStore::new(tmp.path().join("owner-record.json"));
             let admin = TrustedGrants::empty(TrustedScope::of(config_core::Scope::DbOrg).unwrap());
-            install_verified_extra(InstallRequest {
+            install_verified_extension(InstallRequest {
                 artifact: &artifact,
                 store_root: &tmp.path().join("store"),
                 fragment: &fragment,
@@ -153,7 +155,7 @@ fn two_ui_plugins_of_one_extension_cannot_share_a_manifest_id() {
         |log| {
             let tmp = tempfile::tempdir().unwrap();
             let source = extension(tmp.path(), "dup", &[("a", "same"), ("b", "same")]);
-            let error = load_extra(&source).expect_err("duplicate ids refuse the Extension");
+            let error = load_extension(&source).expect_err("duplicate ids refuse the Extension");
             assert!(
                 format!("{error:#}").contains("both declare ah-plugin.json id 'same'"),
                 "{error:#}"

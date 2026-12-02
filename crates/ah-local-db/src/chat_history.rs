@@ -1,8 +1,8 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Persistent encrypted and `zstd`-compressed chat history database, keyed
-//! HMAC-SHA-256 blind-index search, and email-client-style background LLM chat
+//! Persistent encrypted and `zstd`-compressed chat history database, search
+//! over its decrypted payloads, and email-client-style background LLM chat
 //! backfill state machine.
 //!
 //! See [`specs/Encrypted-Chat-History-Database.md`](../../../specs/Encrypted-Chat-History-Database.md)
@@ -14,33 +14,34 @@
 //!      via [`keyring_core`] (or derived from the unlocked [`ah_vault::Vault`]
 //!      User Master Key) and held in memory inside [`SymmetricKey`] (`Zeroize` +
 //!      `ZeroizeOnDrop`).
-//!    - Three domain-separated subkeys are derived via HKDF-SHA-256 salted with
+//!    - Domain-separated subkeys are derived via HKDF-SHA-256 salted with
 //!      the per-database 32-byte salt (`db_salt`):
 //!      - `K_aead` (`"AH/chat-history/payload-aead/v1"`), from which each
 //!        conversation derives its own `K_conv` (`"AH/chat-history/conv-dek/v1"`,
 //!        salted with `session_id`);
-//!      - `K_idx` (`"AH/chat-history/blind-index/v1"`), used exclusively for
-//!        HMAC-SHA-256 blind-index token hashing;
-//!      - `K_fts` (`"AH/chat-history/fts-snapshot/v1"`), used to seal warm
-//!        in-memory BM25 inverted-index snapshots.
+//!      - `K_idx` (`"AH/chat-history/blind-index/v1"`), which keys no index
+//!        (SDS30): it mints the history adapters' conversation ids and keys
+//!        the model facet cache's store identity;
+//!      - `K_ahr` (`"AH/chat-history/ahr-archive/v1"`), the root of the
+//!        per-session `.ahr` archive keys.
 //!
 //! 2. **Compression-before-Encryption Envelope (`AHZ1` + Key-Committing AEAD):**
-//!    - Every conversation summary, turn transcript, and FTS snapshot is first
+//!    - Every conversation summary and turn transcript is first
 //!      compressed with `zstd` (framed with `b"AHZ1"` + 32-bit little-endian
 //!      uncompressed byte length) and then encrypted using
 //!      [`ah_vault_crypto::aead::seal`] (`AES-256-GCM` or `XChaCha20-Poly1305`)
 //!      with canonical session metadata bound into the AEAD Additional
 //!      Authenticated Data (AAD).
 //!
-//! 3. **Two-Tier Search over Encrypted Data:**
-//!    - **Tier 1 (Cold-start / Disk-resident):** Keyed 128-bit truncated
-//!      HMAC-SHA-256 blind index (`chat_blind_index`) over normalized words and
-//!      character trigrams, deduplicated per conversation.
-//!    - **Tier 2 (Post-decryption BM25 & Warm Daemon Snapshot):** Candidate
-//!      conversations returned by the blind index are decrypted and decompressed
-//!      in memory, verified for exact token/phrase matches, scored with BM25
-//!      (including a $3\times$ title boost), and summarized with contextual
-//!      snippets.
+//! 3. **Search over Encrypted Data:**
+//!    - File-backed history is searched by SQLite FTS5 inside the
+//!      page-encrypted `history.sqlite` (`crate::history::Fts5HistoryStore`).
+//!      This store keeps no index (SDS30, SDS-AREQ13): it serves in-memory
+//!      databases only, so a search takes the newest sessions as candidates
+//!      (at most [`crate::history::MAX_SEARCH_CANDIDATES`]), decrypts and
+//!      decompresses them in memory, verifies exact token/phrase matches,
+//!      scores them with BM25 (including a $3\times$ title boost), and
+//!      summarizes them with contextual snippets.
 //!
 //! 4. **Strict `ChatOrigin` Discrimination (`Human` vs. `AgentAsk`):**
 //!    - Distinguishes human-initiated chats (`SlintUi`, `Tui`, `Webui`, `Cli`,
@@ -49,7 +50,7 @@
 //!    - Preserves `ChatOrigin::AgentAsk` monotonically if background backfill
 //!      later encounters a non-incognito `ah ask` thread in a provider sidebar.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use ah_vault_crypto::CryptoError;
 use ah_vault_crypto::aead::{AeadAlg, open, seal};
@@ -87,15 +88,10 @@ pub const DEFAULT_ZSTD_COMPRESSION_LEVEL: i32 = 3;
 /// against decompression bombs if a corrupted frame is ever encountered.
 pub const MAX_UNCOMPRESSED_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
-/// Maximum number of character trigrams indexed per conversation so massive
-/// code dumps cannot bloat `chat_blind_index`.
-pub const MAX_TRIGRAMS_PER_SESSION: usize = 4_096;
-
-/// Maximum number of whole-word tokens indexed per conversation.
+/// The number of distinct words per conversation the retired blind index
+/// held (SDS30). Search is no longer bounded by it; it stays as the boundary
+/// the regression tests of SDS-AREQ13 search past.
 pub const MAX_WORDS_PER_SESSION: usize = 4_096;
-
-/// Truncated HMAC-SHA-256 byte length (128 bits) stored in `chat_blind_index`.
-pub const BLIND_TOKEN_HMAC_LEN: usize = 16;
 
 /// HKDF `info` label for deriving the master key from an unlocked Vault UMK.
 pub const INFO_MASTER_FROM_UMK: &[u8] = b"AH/chat-history/master-from-umk/v1";
@@ -106,11 +102,11 @@ pub const INFO_PAYLOAD_AEAD: &[u8] = b"AH/chat-history/payload-aead/v1";
 /// HKDF `info` label for deriving a per-conversation DEK (`K_conv`) from `K_aead`.
 pub const INFO_CONVERSATION_DEK: &[u8] = b"AH/chat-history/conv-dek/v1";
 
-/// HKDF `info` label for deriving the blind-index HMAC subkey (`K_idx`).
+/// HKDF `info` label for deriving `K_idx`, the key that mints the history
+/// adapters' conversation ids ([`ChatHistoryKeyHierarchy::blind_index_key`]).
+/// It keys no index (SDS30); the label keeps its historical name so the ids
+/// it mints stay stable.
 pub const INFO_BLIND_INDEX: &[u8] = b"AH/chat-history/blind-index/v1";
-
-/// HKDF `info` label for deriving the encrypted FTS snapshot subkey (`K_fts`).
-pub const INFO_FTS_SNAPSHOT: &[u8] = b"AH/chat-history/fts-snapshot/v1";
 
 /// HKDF `info` label for deriving the `.ahr` archive encryption root subkey (`K_ahr`).
 pub const INFO_AHR_ARCHIVE: &[u8] = b"AH/chat-history/ahr-archive/v1";
@@ -227,7 +223,6 @@ pub struct ChatHistoryKeyHierarchy {
     db_salt: [u8; KEY_LEN],
     payload_aead_key: SymmetricKey,
     blind_index_key: SymmetricKey,
-    fts_snapshot_key: SymmetricKey,
     ahr_archive_key: SymmetricKey,
 }
 
@@ -240,7 +235,7 @@ impl core::fmt::Debug for ChatHistoryKeyHierarchy {
 }
 
 impl ChatHistoryKeyHierarchy {
-    /// Derive all domain-separated subkeys (`K_aead`, `K_idx`, `K_fts`, `K_ahr`) from a
+    /// Derive all domain-separated subkeys (`K_aead`, `K_idx`, `K_ahr`) from a
     /// 256-bit `master_key` and the database's 32-byte `db_salt`.
     pub fn from_master_key(master_key: SymmetricKey, db_salt: [u8; KEY_LEN]) -> Self {
         let payload_aead_bytes =
@@ -248,9 +243,6 @@ impl ChatHistoryKeyHierarchy {
                 .expect("32-byte HKDF with non-empty info label cannot fail");
         let blind_index_bytes =
             hkdf_sha256::<KEY_LEN>(&db_salt, master_key.as_bytes(), INFO_BLIND_INDEX)
-                .expect("32-byte HKDF with non-empty info label cannot fail");
-        let fts_snapshot_bytes =
-            hkdf_sha256::<KEY_LEN>(&db_salt, master_key.as_bytes(), INFO_FTS_SNAPSHOT)
                 .expect("32-byte HKDF with non-empty info label cannot fail");
         let ahr_archive_bytes =
             hkdf_sha256::<KEY_LEN>(&db_salt, master_key.as_bytes(), INFO_AHR_ARCHIVE)
@@ -261,7 +253,6 @@ impl ChatHistoryKeyHierarchy {
             db_salt,
             payload_aead_key: SymmetricKey::from_bytes(payload_aead_bytes),
             blind_index_key: SymmetricKey::from_bytes(blind_index_bytes),
-            fts_snapshot_key: SymmetricKey::from_bytes(fts_snapshot_bytes),
             ahr_archive_key: SymmetricKey::from_bytes(ahr_archive_bytes),
         }
     }
@@ -305,14 +296,15 @@ impl ChatHistoryKeyHierarchy {
         &self.ahr_archive_key
     }
 
-    /// Borrow the blind-index HMAC subkey (`K_idx`).
+    /// Borrow `K_idx`, the HMAC key that mints the history adapters'
+    /// conversation ids (`crate::history::adapter_store`, and
+    /// `Fts5HistoryStore::adopt_adapter_id_key` for migrated stores), so a
+    /// conversation keeps its id across stores; it also keys the store
+    /// identity of the model facet cache (`EncryptedChatHistoryStore::facets`).
+    /// It keys no index (SDS30): the
+    /// blind index it was named for is gone.
     pub fn blind_index_key(&self) -> &SymmetricKey {
         &self.blind_index_key
-    }
-
-    /// Borrow the encrypted FTS snapshot subkey (`K_fts`).
-    pub fn fts_snapshot_key(&self) -> &SymmetricKey {
-        &self.fts_snapshot_key
     }
 
     /// Borrow the payload root subkey (`K_aead`).
@@ -355,7 +347,7 @@ pub fn load_or_provision_keychain_master_key(
 }
 
 // ===========================================================================
-// 2. RFC 2104 Keyed HMAC-SHA-256 & Blind-Index Tokenizer
+// 2. RFC 2104 Keyed HMAC-SHA-256 & Search Tokenizer
 // ===========================================================================
 
 /// Compute standard RFC 2104 `HMAC-SHA-256(key, message)`.
@@ -395,44 +387,8 @@ pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Granularity of a blind-index token in `chat_blind_index`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[repr(i32)]
-pub enum BlindTokenKind {
-    /// Whole normalized word token from conversation turns (`token_kind = 1`).
-    Word = 1,
-    /// Character 3-gram from conversation title or turns (`token_kind = 2`).
-    Trigram = 2,
-    /// Whole normalized word token appearing in the conversation title (`token_kind = 3`).
-    TitleWord = 3,
-}
-
-impl BlindTokenKind {
-    pub const fn as_i32(self) -> i32 {
-        self as i32
-    }
-}
-
-/// Compute the 128-bit truncated keyed HMAC-SHA-256 blind token for a
-/// normalized token string under `blind_index_key` (`K_idx`).
-pub fn compute_blind_token(
-    blind_index_key: &SymmetricKey,
-    kind: BlindTokenKind,
-    normalized_token: &str,
-) -> [u8; BLIND_TOKEN_HMAC_LEN] {
-    let mut msg = Vec::with_capacity(20 + normalized_token.len());
-    msg.extend_from_slice(b"AH/blind-token/v1\0");
-    msg.push(kind as u8);
-    msg.extend_from_slice(normalized_token.as_bytes());
-
-    let full_mac = hmac_sha256(blind_index_key.as_bytes(), &msg);
-    let mut truncated = [0u8; BLIND_TOKEN_HMAC_LEN];
-    truncated.copy_from_slice(&full_mac[..BLIND_TOKEN_HMAC_LEN]);
-    truncated
-}
-
-/// Common English stop-words excluded from whole-word blind indexing to reduce
-/// index size and prevent trivial stop-word frequency leakage.
+/// Common English stop-words [`tokenize_words`] drops: they carry no meaning a
+/// search would rank by.
 const STOP_WORDS: &[&str] = &[
     "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "from", "has", "have", "in",
     "is", "it", "its", "of", "on", "or", "that", "the", "this", "to", "was", "were", "will",
@@ -443,8 +399,9 @@ pub(crate) fn is_stop_word(word: &str) -> bool {
     STOP_WORDS.binary_search(&word).is_ok()
 }
 
-/// Word-level heuristic to skip indexing secret-like tokens (raw API keys,
-/// hex hashes, base64 blobs) in the blind index. It runs on the lowercased
+/// Word-level heuristic that keeps secret-like tokens (raw API keys, hex
+/// hashes, base64 blobs) out of [`tokenize_words`]' output, which ranks and
+/// verifies search hits. It runs on the lowercased
 /// words that remain after [`tokenize_words`] has blanked every secret the
 /// shared detectors ([`ah_domain_types::secret_patterns`]) recognize in the
 /// text, and catches what is only recognizable as a single word.
@@ -476,7 +433,7 @@ pub(crate) fn looks_like_high_entropy_secret(word: &str) -> bool {
 /// Secrets are removed first: every span the shared detectors recognize
 /// (`sk-…`, `sk-ant-…`, `xai-…`, JWTs, PEM blocks) is blanked before the text
 /// is split, so neither a secret nor any fragment of it (a JWT segment, a
-/// line of a PEM body) becomes a blind-index token.
+/// line of a PEM body) becomes a word a search ranks or matches by.
 pub fn tokenize_words(text: &str) -> Vec<String> {
     let text = ah_domain_types::secret_patterns::blank_secrets(text);
     let mut words = Vec::new();
@@ -519,89 +476,6 @@ pub fn extract_word_trigrams(word: &str) -> Vec<String> {
         return Vec::new();
     }
     chars.windows(3).map(|w| w.iter().collect::<String>()).collect()
-}
-
-/// Build the deduplicated set of `(token_hmac, BlindTokenKind)` entries for a
-/// conversation's title and turns.
-pub fn build_session_blind_index(
-    blind_index_key: &SymmetricKey,
-    title: &str,
-    turns: &[ChatTurn],
-) -> Vec<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)> {
-    build_blind_index_over(
-        blind_index_key,
-        title,
-        turns.iter().map(|turn| turn.content.as_str()),
-    )
-}
-
-/// Build the deduplicated set of `(token_hmac, BlindTokenKind)` entries for a
-/// title and any sequence of body texts (SDS9: the history adapters' messages
-/// and the text extracted from their attachments), under the same caps and
-/// secret filtering as [`build_session_blind_index`].
-pub fn build_blind_index_over<'a>(
-    blind_index_key: &SymmetricKey,
-    title: &str,
-    bodies: impl IntoIterator<Item = &'a str>,
-) -> Vec<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)> {
-    let mut entries: BTreeSet<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)> = BTreeSet::new();
-    for_each_session_token(title, bodies, |kind, token| {
-        entries.insert((compute_blind_token(blind_index_key, kind, token), kind));
-    });
-    entries.into_iter().collect()
-}
-
-/// Visit every plaintext token the blind index of a title and its bodies is
-/// built from, in the order [`build_blind_index_over`] keys them, under the
-/// same caps ([`MAX_WORDS_PER_SESSION`], [`MAX_TRIGRAMS_PER_SESSION`]) and
-/// secret filtering ([`tokenize_words`]). A token may be visited more than
-/// once; the callers keep a set.
-///
-/// The SDS3 chat-session store (`crate::history::sessions`) keeps these
-/// tokens in the clear inside the page-encrypted `history.sqlite`, so its
-/// candidate rule is the blind index's, token for token
-/// (`specs/Encrypted-Chat-History-Database.md` § "Page-level encryption of
-/// the history database (SDS2, SDS3)", "The chat-session records").
-pub(crate) fn for_each_session_token<'a>(
-    title: &str,
-    bodies: impl IntoIterator<Item = &'a str>,
-    mut visit: impl FnMut(BlindTokenKind, &str),
-) {
-    let mut word_count = 0usize;
-    let mut trigram_count = 0usize;
-
-    // 1. Index title words (`TitleWord` and `Word`) + title trigrams.
-    for word in tokenize_words(title) {
-        if word_count < MAX_WORDS_PER_SESSION {
-            visit(BlindTokenKind::TitleWord, &word);
-            visit(BlindTokenKind::Word, &word);
-            word_count += 1;
-        }
-        for tri in extract_word_trigrams(&word) {
-            if trigram_count >= MAX_TRIGRAMS_PER_SESSION {
-                break;
-            }
-            visit(BlindTokenKind::Trigram, &tri);
-            trigram_count += 1;
-        }
-    }
-
-    // 2. Index body words + trigrams.
-    for body in bodies {
-        for word in tokenize_words(body) {
-            if word_count < MAX_WORDS_PER_SESSION {
-                visit(BlindTokenKind::Word, &word);
-                word_count += 1;
-            }
-            for tri in extract_word_trigrams(&word) {
-                if trigram_count >= MAX_TRIGRAMS_PER_SESSION {
-                    break;
-                }
-                visit(BlindTokenKind::Trigram, &tri);
-                trigram_count += 1;
-            }
-        }
-    }
 }
 
 // ===========================================================================
@@ -1310,32 +1184,7 @@ pub struct ChatSearchHit {
 }
 
 // ===========================================================================
-// 5. Encrypted FTS / BM25 Snapshot Types (Warm Daemon Cache)
-// ===========================================================================
-
-/// Compact per-document BM25 statistics sealed inside `chat_fts_snapshots`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EncryptedFtsDocEntry {
-    pub session_id: String,
-    pub provider: String,
-    pub origin_kind: String,
-    pub updated_at: String,
-    pub title: String,
-    pub total_terms: u32,
-    pub title_term_freqs: BTreeMap<String, u32>,
-    pub body_term_freqs: BTreeMap<String, u32>,
-}
-
-/// Warm in-memory BM25 segment snapshot that is `zstd`-compressed and sealed
-/// under `K_fts` before being persisted to `chat_fts_snapshots`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EncryptedFtsSnapshotPayload {
-    pub covered_up_to_updated_at: String,
-    pub documents: Vec<EncryptedFtsDocEntry>,
-}
-
-// ===========================================================================
-// 6. Email-Client-Style Background Backfill State Machine
+// 5. Email-Client-Style Background Backfill State Machine
 // ===========================================================================
 
 /// Lightweight thread summary returned by `listThreads` in `automation-rpc.ts`.
@@ -1507,12 +1356,16 @@ impl BackfillSyncPlanner {
 }
 
 // ===========================================================================
-// 7. Encrypted SQLite Chat History Store (`EncryptedChatHistoryStore`)
+// 6. Encrypted SQLite Chat History Store (`EncryptedChatHistoryStore`)
 // ===========================================================================
 
 /// SQLite-backed store for `zstd`-compressed, AEAD-encrypted chat and coding sessions,
-/// HMAC-SHA-256 blind-index search, encrypted FTS snapshots, `.ahr` archive encryption,
-/// and backfill cursors.
+/// search over their decrypted payloads, `.ahr` archive encryption, and backfill
+/// cursors.
+///
+/// It keeps no search index (SDS30): file-backed history is searched through
+/// FTS5 in `crate::history::Fts5HistoryStore`, and this store serves
+/// in-memory databases and the sync state.
 #[derive(Clone)]
 pub struct EncryptedChatHistoryStore {
     pool: AnyPool,
@@ -1747,27 +1600,6 @@ impl EncryptedChatHistoryStore {
             CREATE INDEX IF NOT EXISTS idx_chat_sessions_provider_updated
                 ON chat_sessions (provider, profile_name, updated_at DESC)
             "#,
-            r#"
-            CREATE TABLE IF NOT EXISTS chat_blind_index (
-                token_hmac   BLOB NOT NULL,
-                token_kind   INTEGER NOT NULL,
-                session_id   TEXT NOT NULL,
-                PRIMARY KEY (token_hmac, token_kind, session_id)
-            )
-            "#,
-            r#"
-            CREATE INDEX IF NOT EXISTS idx_chat_blind_index_session
-                ON chat_blind_index (session_id)
-            "#,
-            r#"
-            CREATE TABLE IF NOT EXISTS chat_fts_snapshots (
-                snapshot_id              TEXT PRIMARY KEY NOT NULL,
-                covered_up_to_updated_at TEXT NOT NULL,
-                session_count            INTEGER NOT NULL,
-                encrypted_snapshot_blob  BLOB NOT NULL,
-                created_at               TEXT NOT NULL
-            )
-            "#,
         ];
 
         for stmt in statements {
@@ -1806,9 +1638,7 @@ impl EncryptedChatHistoryStore {
             // store opened on an unmigrated pool gets them here.
             "ALTER TABLE chat_sessions ADD COLUMN org_id TEXT NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000'",
             "ALTER TABLE chat_sessions ADD COLUMN index_source_seq INTEGER",
-            "ALTER TABLE chat_blind_index ADD COLUMN org_id TEXT NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000'",
             "CREATE INDEX IF NOT EXISTS idx_chat_sessions_org_updated ON chat_sessions (org_id, updated_at DESC)",
-            "CREATE INDEX IF NOT EXISTS idx_chat_blind_index_org_token ON chat_blind_index (org_id, token_kind, token_hmac, session_id)",
         ] {
             let _ = sqlx::query(alter).execute(pool).await;
         }
@@ -1841,7 +1671,14 @@ impl EncryptedChatHistoryStore {
         for stmt in crate::history::HISTORY_SCHEMA_STATEMENTS {
             sqlx::query(stmt).execute(pool).await?;
         }
-        sync::run_open_maintenance(pool).await
+        let report = sync::run_open_maintenance(pool).await?;
+        // SDS30 (SDS-AREQ13): the blind-index tables an older build left are
+        // dropped when small, and reported for the offline step when not
+        // (SDS-AREQ14). PostgreSQL keeps its blind index until FSA12.
+        if !crate::db_time::backend_is_postgres(pool).await? {
+            retired_tables::drop_at_open(pool).await?;
+        }
+        Ok(report)
     }
 
     async fn load_or_create_db_salt(pool: &AnyPool) -> ChatHistoryResult<[u8; KEY_LEN]> {
@@ -1886,7 +1723,7 @@ impl EncryptedChatHistoryStore {
     /// Index an Agent Harbor coding session (`SessionKind::Coding`) into the
     /// unified encrypted store so that prompts, assistant turns, tool calls,
     /// and terminal commands from coding sessions are searchable alongside
-    /// human and backfilled chat sessions via the same blind index and BM25 ranker.
+    /// human and backfilled chat sessions by the same search and BM25 ranker.
     pub async fn index_coding_session(
         &self,
         input: &CodingSessionIndexInput,
@@ -1894,8 +1731,7 @@ impl EncryptedChatHistoryStore {
         self.upsert_session(&coding_session_request(input)).await
     }
 
-    /// Insert or update a conversation in the encrypted store and refresh its
-    /// HMAC-SHA-256 blind-index entries.
+    /// Insert or update a conversation in the encrypted store.
     ///
     /// **Which row is written** (`specs/Chat-History-Sync-State.md` §6.4): a
     /// chat session of a backfill provider (`chatgpt`, `claude`, `gemini`,
@@ -1925,8 +1761,8 @@ impl EncryptedChatHistoryStore {
     /// first written with the wrong times. Callers that have no authoritative
     /// time must pass the row's existing values instead of "now".
     ///
-    /// **One transaction** (invariant 4): the row, its source capture, its
-    /// blind-index tokens and its sync row are written in one `BEGIN
+    /// **One transaction** (invariant 4): the row, its source capture and its
+    /// sync row are written in one `BEGIN
     /// IMMEDIATE` transaction, so a crash never leaves a row without its
     /// capture. A chat session of a backfill provider that has no sync row
     /// gets one, as the seeding would give it.
@@ -1958,17 +1794,11 @@ impl EncryptedChatHistoryStore {
         // before the write lock is taken.
         let payload_json = serde_json::to_vec(&req.payload)?;
         let content_hash = hmac_sha256(self.keys.payload_aead_key().as_bytes(), &payload_json);
-        let blind_tokens = build_session_blind_index(
-            self.keys.blind_index_key(),
-            &req.payload.title,
-            &req.payload.turns,
-        );
         let prepared = PreparedUpsert {
             session_kind,
             account_email,
             payload_json,
             content_hash,
-            blind_tokens,
         };
 
         let mut tx = sync::ImmediateTx::begin(&self.pool).await?;
@@ -2196,25 +2026,6 @@ impl EncryptedChatHistoryStore {
                 req.cipher,
                 source,
             )
-            .await?;
-        }
-
-        // Refresh blind-index tokens for this session in the same
-        // transaction: a conversation yields thousands of tokens, and
-        // committing each insert on its own made a single upsert take
-        // seconds on a large database.
-        sqlx::query("DELETE FROM chat_blind_index WHERE session_id = ?")
-            .bind(&effective_session_id)
-            .execute(&mut *conn)
-            .await?;
-        for (token_hmac, kind) in &prepared.blind_tokens {
-            sqlx::query(
-                "INSERT OR IGNORE INTO chat_blind_index (token_hmac, token_kind, session_id) VALUES (?, ?, ?)",
-            )
-            .bind(&token_hmac[..])
-            .bind(kind.as_i32())
-            .bind(&effective_session_id)
-            .execute(&mut *conn)
             .await?;
         }
 
@@ -2492,23 +2303,21 @@ impl EncryptedChatHistoryStore {
         Ok((columns, summary, payload))
     }
 
-    /// Execute a two-tier encrypted search over the chat database:
+    /// Search the chat database: the candidates are the most recently
+    /// updated sessions (at most [`crate::history::MAX_SEARCH_CANDIDATES`]),
+    /// decrypted and `zstd`-decompressed in memory; exact token/substring
+    /// presence is verified on each, verified hits are scored with BM25 and a
+    /// $3\times$ title boost, and a contextual snippet is extracted.
     ///
-    /// 1. **Tier 1 (Cold-start SQLite Blind Index):** Computes HMAC-SHA-256
-    ///    tokens (whole words and 3-grams) for `query.query` under `K_idx` and
-    ///    intersects matching `session_id`s in `chat_blind_index` combined with
-    ///    the SQL `origin_kind` / `provider` / `profile_name` predicates.
-    /// 2. **Tier 2 (In-Memory Decryption, Exact Match Verification & BM25 Ranking):**
-    ///    Decrypts and `zstd`-decompresses only the candidate rows, verifies
-    ///    exact token/substring presence (eliminating trigram false positives),
-    ///    computes BM25 relevance scores with a $3\times$ title boost, and
-    ///    extracts a contextual snippet.
+    /// The store keeps no search index (SDS30, SDS-AREQ13): it serves
+    /// in-memory databases only, while file-backed history is searched by
+    /// FTS5 (`crate::history::Fts5HistoryStore`).
     pub async fn search(&self, query: &ChatSearchQuery) -> ChatHistoryResult<Vec<ChatSearchHit>> {
         self.search_unified(query, SessionKindFilter::All).await
     }
 
-    /// Execute a two-tier encrypted search across coding sessions, chat sessions,
-    /// or both, according to `kind_filter` ([`SessionKindFilter`]).
+    /// [`Self::search`] across coding sessions, chat sessions, or both,
+    /// according to `kind_filter` ([`SessionKindFilter`]).
     pub async fn search_unified(
         &self,
         query: &ChatSearchQuery,
@@ -2517,71 +2326,37 @@ impl EncryptedChatHistoryStore {
         let Some(probes) = SearchProbes::of(&query.query) else {
             return Ok(Vec::new());
         };
-        let hmacs = |kind: BlindTokenKind, tokens: &[String]| -> Vec<[u8; BLIND_TOKEN_HMAC_LEN]> {
-            tokens
-                .iter()
-                .map(|token| compute_blind_token(self.keys.blind_index_key(), kind, token))
-                .collect()
-        };
-        let word_hmacs = hmacs(BlindTokenKind::Word, &probes.word_tokens);
-        let trigram_hmacs = hmacs(BlindTokenKind::Trigram, &probes.trigram_tokens);
-
-        // Candidate discovery in `chat_blind_index`:
-        // Prefer intersecting `word_hmacs` first; union with `trigram_hmacs`
-        // intersection so partial-word / substring queries also find candidates.
-        let mut candidate_ids: BTreeSet<String> = BTreeSet::new();
-
-        if !word_hmacs.is_empty() {
-            let word_candidates =
-                self.intersect_blind_tokens(&word_hmacs, BlindTokenKind::Word).await?;
-            candidate_ids.extend(word_candidates);
-        }
-
-        if !trigram_hmacs.is_empty() {
-            let tri_candidates =
-                self.intersect_blind_tokens(&trigram_hmacs, BlindTokenKind::Trigram).await?;
-            candidate_ids.extend(tri_candidates);
-        }
-
-        if candidate_ids.is_empty() {
+        if !probes.has_terms() {
             return Ok(Vec::new());
         }
-
-        // Fetch the candidate rows from `chat_sessions`.
-        let mut candidates = Vec::new();
-        for session_id in &candidate_ids {
+        let mut session_ids = self.newest_session_ids().await?;
+        // `SearchProbes::rank` takes its candidates in session-id order.
+        session_ids.sort();
+        let mut candidates = Vec::with_capacity(session_ids.len());
+        for session_id in &session_ids {
             if let Some(session) = self.get_session(session_id).await? {
                 candidates.push(session);
             }
         }
-
-        // Tier 2: Post-decryption verification + BM25 scoring across candidate set.
+        // Verification on the decrypted payloads decides the hits.
         Ok(probes.rank(candidates, query, kind_filter))
     }
 
-    /// SDS8: the sessions whose blind index holds every character 3-gram of
-    /// every word in `words`, the candidate set the history search verifies
-    /// with FTS5 (`crate::history`); `None` when no word has a 3-gram, so the
-    /// index cannot narrow the search. The words are lowercased and never
-    /// leave the process; only their keyed HMACs reach the database.
-    pub(crate) async fn trigram_candidates(
-        &self,
-        words: &[String],
-    ) -> ChatHistoryResult<Option<BTreeSet<String>>> {
-        let hmacs: BTreeSet<[u8; BLIND_TOKEN_HMAC_LEN]> = words
-            .iter()
-            .flat_map(|word| extract_word_trigrams(word))
-            .map(|tri| {
-                compute_blind_token(self.keys.blind_index_key(), BlindTokenKind::Trigram, &tri)
-            })
-            .collect();
-        if hmacs.is_empty() {
-            return Ok(None);
-        }
-        let hmacs: Vec<_> = hmacs.into_iter().collect();
-        Ok(Some(
-            self.intersect_blind_tokens(&hmacs, BlindTokenKind::Trigram).await?,
-        ))
+    /// The ids of the most recently updated sessions, newest first (ties by
+    /// id), at most [`crate::history::MAX_SEARCH_CANDIDATES`]: the candidates
+    /// of a search over this index-free store.
+    pub(crate) async fn newest_session_ids(&self) -> ChatHistoryResult<Vec<String>> {
+        let limit = i64::try_from(crate::history::MAX_SEARCH_CANDIDATES).unwrap_or(i64::MAX);
+        let rows = sqlx::query(
+            "SELECT session_id FROM chat_sessions \
+             ORDER BY updated_at DESC, session_id ASC LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| row.try_get::<String, _>("session_id").map_err(ChatHistoryError::from))
+            .collect()
     }
 
     /// SDS8: the plaintext classification columns of every session (no
@@ -2618,154 +2393,13 @@ impl EncryptedChatHistoryStore {
         &self.pool
     }
 
-    async fn intersect_blind_tokens(
-        &self,
-        hmacs: &[[u8; BLIND_TOKEN_HMAC_LEN]],
-        kind: BlindTokenKind,
-    ) -> ChatHistoryResult<BTreeSet<String>> {
-        let mut intersection: Option<BTreeSet<String>> = None;
-
-        for hmac in hmacs {
-            let rows = sqlx::query(
-                "SELECT session_id FROM chat_blind_index WHERE token_hmac = ? AND token_kind = ?",
-            )
-            .bind(&hmac[..])
-            .bind(kind.as_i32())
-            .fetch_all(&self.pool)
+    /// The number of sessions a search covers. It writes nothing: this store
+    /// keeps no search snapshot (SDS30), and answers as the FTS5 store does.
+    pub async fn save_fts_snapshot(&self, _snapshot_id: &str) -> ChatHistoryResult<usize> {
+        let row = sqlx::query("SELECT COUNT(*) AS n FROM chat_sessions")
+            .fetch_one(&self.pool)
             .await?;
-
-            let set: BTreeSet<String> = rows
-                .into_iter()
-                .filter_map(|r| r.try_get::<String, _>("session_id").ok())
-                .collect();
-
-            intersection = Some(match intersection {
-                None => set,
-                Some(prev) => prev.intersection(&set).cloned().collect(),
-            });
-
-            if intersection.as_ref().is_some_and(BTreeSet::is_empty) {
-                break;
-            }
-        }
-
-        Ok(intersection.unwrap_or_default())
-    }
-
-    /// Checkpoint an encrypted, `zstd`-compressed BM25 segment snapshot into
-    /// `chat_fts_snapshots` under `K_fts` so the daemon can warm-start its
-    /// in-memory search index without decrypting individual conversation rows.
-    pub async fn save_fts_snapshot(&self, snapshot_id: &str) -> ChatHistoryResult<usize> {
-        let rows = sqlx::query(
-            r#"
-            SELECT session_id, session_kind, provider, profile_name, account_email, task_id,
-                   provider_conversation_id, origin_kind, surface, in_agent_shell, incognito,
-                   ahr_session_id, ahr_path, turn_count,
-                   uncompressed_bytes, compressed_bytes, aead_alg, schema_version,
-                   created_at, updated_at, account_key,
-                   encrypted_summary_blob, encrypted_payload_blob
-            FROM chat_sessions
-            ORDER BY updated_at ASC
-            "#,
-        )
-        .fetch_all(&self.pool)
-        .await?;
-
-        let mut docs = Vec::with_capacity(rows.len());
-        let mut max_updated_at = String::new();
-
-        for row in &rows {
-            let session = self.decrypt_session_row(row)?;
-            if session.updated_at > max_updated_at {
-                max_updated_at = session.updated_at.clone();
-            }
-
-            let mut title_freqs = BTreeMap::new();
-            for w in tokenize_words(&session.payload.title) {
-                *title_freqs.entry(w).or_insert(0) += 1;
-            }
-
-            let mut body_freqs = BTreeMap::new();
-            let mut total_terms = 0u32;
-            for turn in &session.payload.turns {
-                for w in tokenize_words(&turn.content) {
-                    *body_freqs.entry(w).or_insert(0) += 1;
-                    total_terms += 1;
-                }
-            }
-
-            docs.push(EncryptedFtsDocEntry {
-                session_id: session.session_id,
-                provider: session.provider,
-                origin_kind: session.origin.origin_kind_str().to_string(),
-                updated_at: session.updated_at,
-                title: session.payload.title,
-                total_terms,
-                title_term_freqs: title_freqs,
-                body_term_freqs: body_freqs,
-            });
-        }
-
-        let payload = EncryptedFtsSnapshotPayload {
-            covered_up_to_updated_at: max_updated_at.clone(),
-            documents: docs,
-        };
-        let raw_json = serde_json::to_vec(&payload)?;
-        let aad = format!("AH/chat-history/fts-snapshot/v1|{snapshot_id}").into_bytes();
-        let (sealed_blob, _) = compress_and_encrypt_bytes(
-            ChatAeadCipher::Aes256Gcm,
-            self.keys.fts_snapshot_key(),
-            &raw_json,
-            &aad,
-        )?;
-
-        let now = Utc::now().to_rfc3339();
-        let doc_count = payload.documents.len();
-        sqlx::query(
-            r#"
-            INSERT INTO chat_fts_snapshots (
-                snapshot_id, covered_up_to_updated_at, session_count, encrypted_snapshot_blob, created_at
-            ) VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(snapshot_id) DO UPDATE SET
-                covered_up_to_updated_at = excluded.covered_up_to_updated_at,
-                session_count            = excluded.session_count,
-                encrypted_snapshot_blob  = excluded.encrypted_snapshot_blob,
-                created_at               = excluded.created_at
-            "#,
-        )
-        .bind(snapshot_id)
-        .bind(&max_updated_at)
-        .bind(doc_count as i64)
-        .bind(&sealed_blob)
-        .bind(&now)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(doc_count)
-    }
-
-    /// Load and decrypt an encrypted FTS/BM25 segment snapshot by `snapshot_id`.
-    pub async fn load_fts_snapshot(
-        &self,
-        snapshot_id: &str,
-    ) -> ChatHistoryResult<Option<EncryptedFtsSnapshotPayload>> {
-        let row = sqlx::query(
-            "SELECT encrypted_snapshot_blob FROM chat_fts_snapshots WHERE snapshot_id = ?",
-        )
-        .bind(snapshot_id)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        let Some(row) = row else {
-            return Ok(None);
-        };
-
-        let sealed_blob: Vec<u8> = row.try_get("encrypted_snapshot_blob")?;
-        let aad = format!("AH/chat-history/fts-snapshot/v1|{snapshot_id}").into_bytes();
-        let json_bytes =
-            decrypt_and_decompress_bytes(self.keys.fts_snapshot_key(), &sealed_blob, &aad)?;
-        let payload: EncryptedFtsSnapshotPayload = serde_json::from_slice(&json_bytes)?;
-        Ok(Some(payload))
+        Ok(usize::try_from(row.try_get::<i64, _>("n")?).unwrap_or(0))
     }
 
     // =======================================================================
@@ -3155,7 +2789,7 @@ fn rank_decrypted_candidates(
                     (weighted_tf * (K1 + 1.0)) / (weighted_tf + K1 * (1.0 - B + B * (dl / avg_dl)));
                 score += idf * tf_norm;
             } else {
-                // Substring match inside a larger token (matched via trigram index).
+                // Substring match inside a larger token.
                 score += idf * 0.5;
             }
         }
@@ -3513,8 +3147,9 @@ pub(crate) fn select_listed(
 /// What a chat-history search looks up: the query's words and its lowercased
 /// text, and the tokens whose sessions are its candidates (the words, and the
 /// character 3-grams of each word, or of the whole query when it has no
-/// word). Both chat-session stores find the sessions holding every word
-/// token, and those holding every 3-gram token, and rank their union.
+/// word). The FTS5 store finds the sessions holding every word token, and
+/// those holding every 3-gram token, and ranks their union; the index-free
+/// SDS8 store ranks its newest sessions, and verification decides the hits.
 pub(crate) struct SearchProbes {
     pub(crate) query_words: Vec<String>,
     pub(crate) query_lower: String,
@@ -3531,10 +3166,11 @@ impl SearchProbes {
         }
         let query_words = tokenize_words(trimmed_query);
         let query_lower = trimmed_query.to_lowercase();
-        // Build required blind-index token probes:
-        // - For each tokenized word of length >= 2, probe `BlindTokenKind::Word`.
-        // - Also collect character trigrams so substring queries (or single
-        //   3+ char fragments) can use `BlindTokenKind::Trigram`.
+        // The candidate probes:
+        // - every tokenized word of length >= 2;
+        // - the character trigrams of those words, or of the whole query when
+        //   it has no word, so substring queries (or single 3+ char
+        //   fragments) find candidates too.
         let word_tokens = query_words.clone();
         let mut trigram_tokens: Vec<String> =
             query_words.iter().flat_map(|w| extract_word_trigrams(w)).collect();
@@ -3547,6 +3183,13 @@ impl SearchProbes {
             word_tokens,
             trigram_tokens,
         })
+    }
+
+    /// Whether the query has a word or a 3-gram to look up. A query without
+    /// either (one or two characters, or stop words of under three) finds
+    /// nothing.
+    pub(crate) fn has_terms(&self) -> bool {
+        !self.word_tokens.is_empty() || !self.trigram_tokens.is_empty()
     }
 
     /// The hits among `candidates` (the candidate sessions, in session-id
@@ -3741,7 +3384,6 @@ struct PreparedUpsert {
     account_email: Option<String>,
     payload_json: Vec<u8>,
     content_hash: [u8; 32],
-    blind_tokens: Vec<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)>,
 }
 
 // The tenant and member of the sync state (FSA12), kept in its own file.
@@ -3793,6 +3435,13 @@ pub use backfill_scheduler::{
 // The server's index of recorded sessions (FSA5), kept in its own file.
 pub mod session_index;
 
+// The blind-index tables SDS30 retired, and how an open drops them, kept in
+// their own file.
+pub mod retired_tables;
+pub use retired_tables::{
+    RETIRED_BLIND_INDEX_TABLES, RetiredBlindIndexTables, drop_retired_blind_index_tables,
+};
+
 // `AHH1` export/import bundles (HBR4), kept in their own file.
 pub(crate) mod bundle;
 pub use bundle::{
@@ -3804,7 +3453,7 @@ pub use bundle::{
 };
 
 // ===========================================================================
-// 8. Unit Tests
+// 7. Unit Tests
 // ===========================================================================
 
 #[cfg(test)]
@@ -3873,11 +3522,12 @@ mod tests {
         );
     }
 
-    /// SDS1: the blind-index tokenizer drops `sk-…`, `sk-ant-…`, `xai-…`
-    /// keys, JWTs and PEM blocks (including every body line and JWT segment),
-    /// while ordinary hyphenated words stay searchable.
+    /// SDS1: the search tokenizer ([`tokenize_words`]) yields no word of an
+    /// `sk-…`, `sk-ant-…` or `xai-…` key, a JWT or a PEM block (including
+    /// every body line and JWT segment), while ordinary hyphenated words stay
+    /// searchable.
     #[test]
-    fn test_tokenizer_never_indexes_recognized_secrets() {
+    fn test_tokenizer_never_yields_recognized_secrets() {
         // Invented fixtures in the documented shapes.
         let anthropic = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWx0123";
         let openai = "sk-proj-Ab3dEf6hIj9kLmN0pQrStUvWxYz";
@@ -3902,7 +3552,7 @@ mod tests {
         ] {
             assert!(
                 !words.iter().any(|w| w.contains(fragment)),
-                "{fragment} leaked into the index: {words:?}"
+                "{fragment} leaked into the words: {words:?}"
             );
         }
         for kept in ["use", "token", "key", "then", "run", "sk-learn"] {
@@ -3943,12 +3593,12 @@ mod tests {
         assert_ne!(
             hierarchy.payload_aead_key().as_bytes(),
             hierarchy.blind_index_key().as_bytes(),
-            "payload AEAD key and blind-index HMAC key must be domain-separated"
+            "payload AEAD key and adapter-id HMAC key must be domain-separated"
         );
         assert_ne!(
-            hierarchy.payload_aead_key().as_bytes(),
-            hierarchy.fts_snapshot_key().as_bytes(),
-            "payload AEAD key and FTS snapshot key must be domain-separated"
+            hierarchy.blind_index_key().as_bytes(),
+            hierarchy.ahr_archive_key().as_bytes(),
+            "adapter-id HMAC key and AHR archive key must be domain-separated"
         );
         assert_ne!(
             hierarchy.payload_aead_key().as_bytes(),
@@ -4117,7 +3767,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_encrypted_store_blind_index_search_and_origin_preservation() {
+    async fn test_encrypted_store_search_and_origin_preservation() {
         let db = Database::open_in_memory().await.unwrap();
         let master_key = SymmetricKey::generate();
         let store =
@@ -4212,7 +3862,7 @@ mod tests {
         assert_eq!(human_hits[0].session_id, "sess-human-1");
         assert!(human_hits[0].snippet.contains("XChaCha20"));
 
-        // 4. Trigram substring search (e.g. "chacha" inside "xchacha20") works via blind trigram index!
+        // 4. Substring search ("chacha" inside "xchacha20") finds both sessions.
         let trigram_hits = store
             .search(&ChatSearchQuery {
                 query: "chacha".to_string(),
@@ -4270,12 +3920,6 @@ mod tests {
                 ahr_path: Some("/var/ah/sessions/ahr-run-77/events.ahr".to_string()),
             }
         );
-
-        // 6. Test encrypted FTS snapshot save + load roundtrip.
-        let count = store.save_fts_snapshot("latest").await.unwrap();
-        assert_eq!(count, 2);
-        let snap = store.load_fts_snapshot("latest").await.unwrap().expect("snapshot exists");
-        assert_eq!(snap.documents.len(), 2);
     }
 
     #[tokio::test]

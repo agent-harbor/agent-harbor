@@ -1,0 +1,23 @@
+#+TITLE: Live event fan-out is in-process, so a subscriber on one replica misses events appended on the other
+
+* Issue
+  :PROPERTIES:
+  :status: planned
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor @ b085e3cb023
+  :area: crates/ah-rest-server (active_session.rs, roster.rs, session_lifecycle.rs, account_limits/relay.rs, proxy_usage.rs, executor.rs, plugin_frames.rs)
+  :planned_in: milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org (FHA-M10)
+  :END:
+
+* Observed
+
+  Session topics, the roster, the inbox set, the lifecycle journal, account-limits SSE, the =llm_usage= bus, PTY/terminal WebSockets and plugin frames fan out from in-process channels. Nothing uses LISTEN/NOTIFY.
+
+* Expected
+
+  Events appended through either replica reach subscribers on both, in order, exactly once. A database change channel carries topic and sequence, and events are published after the append's own commit (FHA-AREQ3, FHA-AREQ7).
+
+* Plan
+
+  [[file:../milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org][Hub-HA-On-PostgreSQL]], FHA-M10; requirements in
+  =specs/Durable-Execution-State-and-HA.md= § 10.

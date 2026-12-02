@@ -1,0 +1,67 @@
+#+TITLE: On a loaded gate host the landing queue's watchdog kills every gate, and nothing lands for hours
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: landing queue on nixos-ci-bare-004, user unit =agent-harbor-land-queue.service=, 2026-11-27 (last landing 13:07Z; still none at 19:33Z); queue code at agents =bd7c8d8948=
+  :area: =scripts/land_queue.py= (=_run_gate='s loop: lease renewal and hold renewal), =scripts/land-queue.service= (=WatchdogSec=)
+  :END:
+
+* Observed
+
+  - =land_queue.py status= at 19:33Z: heartbeat 35 min old (STALE), 31
+    ready candidates, last landing =vuc-plan-d2@8d1ee6326d93= at 13:07:28Z.
+  - =journalctl --user -u agent-harbor-land-queue=: six =Failed with
+    result 'watchdog'= in the last 12 hours. In the last one, the queue
+    restarted, took over its lease, started gating four candidates on
+    =bd7c8d894811=, and then logged only network timeouts:
+
+    #+begin_example
+    land-queue: hold: push of bd7c8d8...:refs/landing/hold/... failed: Command '['git', 'push', '-- ...
+    land-queue: hold: cannot list the holds: git ls-remote origin refs/landing/hold/nixos-ci-bare-004/* timed out after 30 s
+    land-queue: lease renewal failed: git ls-remote -- origin refs/landing/agent-harbor/lease timed out after 120 s
+    (the same three lines again)
+    agent-harbor-land-queue.service: Watchdog timeout (limit 15min)!
+    #+end_example
+
+    systemd then SIGKILLed the gate (cargo-clippy and clippy-drivers at a
+    10.7 GB peak) and restarted the queue, which gated again from scratch.
+  - The host at 19:32Z: load average 94 / 114 / 119 on 32 CPUs; PSI
+    memory =full= avg300 44.7%; ZFS =arc_prune= and =arc_evict= at 86% and
+    39% CPU. Outbound git calls that take a second on an idle host time
+    out.
+
+* Expected
+
+  The queue pings the watchdog "every second while idle and while a gate
+  runs" (=land-queue.service=). A gate on a slow host either finishes or
+  meets the queue's own 45-minute gate timeout. The watchdog exists for a
+  hung queue, not for a slow network.
+
+* Why
+
+  =_run_gate='s loop pings the watchdog once per iteration, but inside the
+  same iteration it renews the lease (=acquire_lease=: =git ls-remote=,
+  120 s timeout, then a push) and the hold (=renew_hold= and its release
+  path: a push with its own timeout, an =ls-remote= of 30 s, a second
+  push). Every one of these runs synchronously. Under the host's load each
+  one ran to its timeout, and in sequence they kept the loop from pinging
+  for longer than =WatchdogSec=15min=.
+
+* Suggested direction
+
+  - Do the lease and hold renewals off the watchdog loop (a worker thread
+    with its own deadline), or ping the watchdog between the calls and from
+    inside their waits, so a slow remote can never outlast the watchdog.
+  - Then decide what a failing renewal should do (the lease goes stale after
+    =lease_stale_seconds=, the hold lapses at its TTL): keep gating, and let
+    the gate's own timeout and the stale-lease takeover rule decide.
+  - A test: a remote whose =ls-remote= and push hang (a stand-in
+    =GIT_SSH= / =pre-receive=) while a gate runs, with a short watchdog
+    interval; the queue keeps pinging within the interval.
+
+  The host load itself is RunQuota's to bound: reprobuild-pm RQE-M25 puts
+  the gate under a lease (agent-harbor branch =rq-heavy-work-gate-lease=,
+  waiting in this queue) and records why a lease alone does not yet protect
+  this host.

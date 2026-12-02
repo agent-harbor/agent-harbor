@@ -7,7 +7,7 @@
 //! Seatbelt profiles, chroot, and exec.
 
 #[cfg(target_os = "macos")]
-use ah_sandbox_macos::{SbplBuilder, apply_builder};
+use ah_sandbox_macos::{SbplBuilder, apply_builder, apply_profile};
 #[cfg(target_os = "macos")]
 use anyhow::Context;
 use anyhow::{Result, bail};
@@ -72,6 +72,25 @@ pub struct LauncherConfig {
     pub mmap_exec_allowlist: Vec<String>,
     /// Command to exec (first is program)
     pub command: Vec<String>,
+    /// A complete SBPL profile to apply **verbatim**, in place of the one
+    /// [`LauncherConfig`]'s allow/deny fields describe.
+    ///
+    /// The fields above build a profile out of a vocabulary of allowances,
+    /// which is the right shape for launching an agent: the caller names what
+    /// the workload needs and the builder fills in the rest. A caller whose
+    /// requirement is the *whole* profile — every rule it carries and, more
+    /// importantly, every rule it does not — cannot express that as a set of
+    /// allowances, because it is asserting something about the complement.
+    /// `tests/safety-harness` is such a caller: its layer 2 says "nothing
+    /// outside one directory is writable", it proves that claim by probing
+    /// it, and the profile it proves is the artifact its evidence log
+    /// records. So it hands the text over and this launcher applies exactly
+    /// that, with `sandbox_init(3)`, before `exec`ing the workload.
+    ///
+    /// When it is `Some`, every allow/deny field above is ignored (`root`,
+    /// `workdir` and `command` still apply); `sandbox_init` rejects a
+    /// malformed profile, so a typo is a refusal rather than a hole.
+    pub profile: Option<String>,
 }
 
 impl LauncherConfig {
@@ -94,7 +113,15 @@ impl LauncherConfig {
             mmap_exec_policy: MmapExecPolicy::Allow,
             mmap_exec_allowlist: Vec::new(),
             command,
+            profile: None,
         }
+    }
+
+    /// Apply `profile` verbatim instead of building one from the allow/deny
+    /// fields. See [`LauncherConfig::profile`].
+    pub fn profile(mut self, profile: impl Into<String>) -> Self {
+        self.profile = Some(profile.into());
+        self
     }
 
     /// Set the root directory
@@ -221,7 +248,15 @@ pub fn launch_in_sandbox(config: LauncherConfig) -> Result<()> {
         }
     }
 
-    apply_builder(seatbelt_profile(&config)).context("applying seatbelt profile failed")?;
+    match config.profile.as_deref() {
+        // A profile the caller owns end to end, applied exactly as given.
+        Some(profile) => {
+            apply_profile(profile).context("applying the caller's seatbelt profile failed")?
+        }
+        None => {
+            apply_builder(seatbelt_profile(&config)).context("applying seatbelt profile failed")?
+        }
+    }
 
     let path = resolve_program(&config)?;
     let prog_c: CString = CString::new(path.to_string_lossy().into_owned())?;
@@ -268,7 +303,7 @@ pub fn stand_in_command(config: LauncherConfig) -> Result<std::process::Command>
         );
     }
     let program = resolve_program(&config)?;
-    let profile = seatbelt_profile(&config).build();
+    let profile = config.profile.clone().unwrap_or_else(|| seatbelt_profile(&config).build());
     let mut command = std::process::Command::new(SANDBOX_EXEC);
     command.arg("-p").arg(profile).arg(program).args(&config.command[1..]);
     if let Some(workdir) = config.workdir.as_deref() {

@@ -129,6 +129,12 @@ Each test writes an evidence directory containing:
 
 Console output should stay small and point to this directory on failure.
 
+Evidence holds no inherited secret. A probe that inspects a process
+environment, such as a package scriptlet environment probe, records the name
+of every variable and the value of only the variables the proof is about (its
+fault variables); the value of any other variable is never written, so a
+proxy URL or token the runtime injects cannot reach an exported bundle.
+
 ## Core Scenarios
 
 ### Multi-Session Daemon Handoff
@@ -284,6 +290,14 @@ body. They start from prepared guest artifacts:
   additions, package-manager tooling, compiler/runtime dependencies,
   code-signing or installer prerequisites where applicable, and enough cached
   dependencies to build or install the package artifacts under test.
+
+A recipe that downloads distribution packages into a local repository for a
+guest verifies each one on the host against the distribution's signing keys,
+pinned in the recipe, before it enters the repository, and records the
+verified package names, versions and digests in its preparation evidence. A
+package that fails verification fails the preparation. The local repository's
+own index may be unsigned, since only verified packages enter it; the Agent
+Harbor packages under test are the only unsigned packages a guest installs.
 
 The host-side controller follows this lifecycle for every prepared guest run:
 

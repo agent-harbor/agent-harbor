@@ -46,6 +46,6 @@ echo "start-work installed to $BIN_DIR/start-work"
 # EX4/D6: materialize any delivered Extra set into the agent HOME on this
 # remote executor. No-op when AH_EXTRAS_BUNDLE_BASE64 is unset. The helper was
 # relocated alongside this script into $TEMP_AGENTS_DIR by the move above.
-if [ -f "$TEMP_AGENTS_DIR/common-materialize-extras" ]; then
-  . "$TEMP_AGENTS_DIR/common-materialize-extras"
+if [ -f "$TEMP_AGENTS_DIR/common-materialize-extensions" ]; then
+  . "$TEMP_AGENTS_DIR/common-materialize-extensions"
 fi

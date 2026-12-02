@@ -54,6 +54,13 @@ pub type OwnerId = String;
 // ============================================================================
 
 /// Routing target for a [`Notification`].
+///
+/// Adjacently tagged on the wire: `{"kind": "<variant>", "id": <content>}`.
+/// A session recipient is therefore
+/// `{"kind": "session", "id": {"reference": "responsibility:main-manager"}}`,
+/// the same envelope every other recipient uses; the spec's sketch
+/// `{ session: { reference } }` names the same variant and field
+/// (`specs/Notification-Routing.md` § Publish from outside the substrate).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
 pub enum NotificationRecipient {
@@ -63,6 +70,18 @@ pub enum NotificationRecipient {
     Role { org_id: String, role: String },
     /// Programmatic recipient (e.g. webhook-only).
     Service { service_id: String },
+    /// An agent session named by a reference (`specs/Session-Handles.md`
+    /// SH-AREQ7, SH-AREQ9): `responsibility:<label>`, a handle or an id.
+    ///
+    /// The reference is resolved once, at publish, in the publishing token's
+    /// tenant; the session it named then is `session_id`, stored beside the
+    /// reference. `session_id` is the hub's to set: the publish route refuses
+    /// a body that supplies one.
+    Session {
+        reference: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
 }
 
 impl NotificationRecipient {
@@ -73,6 +92,7 @@ impl NotificationRecipient {
             Self::User(_) => "user",
             Self::Role { .. } => "role",
             Self::Service { .. } => "service",
+            Self::Session { .. } => "session",
         }
     }
 
@@ -83,6 +103,13 @@ impl NotificationRecipient {
             Self::User(id) => id.clone(),
             Self::Role { org_id, role } => format!("{org_id}/{role}"),
             Self::Service { service_id } => service_id.clone(),
+            // `<session id>/<reference>`: a session id never holds a `/` (it
+            // is a path segment of every `/api/v1/sessions/{id}` route), so
+            // the first `/` splits the two whatever the reference holds.
+            Self::Session {
+                reference,
+                session_id,
+            } => format!("{}/{reference}", session_id.as_deref().unwrap_or_default()),
         }
     }
 }
@@ -152,9 +179,39 @@ pub enum NotificationKind {
     /// (`specs/Inbox-Prioritization.md` § "Notifications"), so the operator
     /// can be told on another channel while answering still saves the cache.
     SessionCacheExpiring,
+
+    // Voice
+    /// An urgent call the Manager places (`specs/Voice-Channel.md` § Urgent
+    /// Calls): rung through the presence-aware reach order, one target at a
+    /// time; responses `answer`, `decline`, `later(time)`, `text_me`.
+    UrgentCall,
+
+    // Operator-assigned duties (Agent-Notification-Channel.md ANC-AREQ3)
+    /// A digest of new actionable alerts, built outside Agent Harbor, for the
+    /// session holding the responsibility it is addressed to. Its agent
+    /// channel kind is `alerts.digest`
+    /// ([`crate::sinks::agent_session::event_kind_for`]). It is published by
+    /// a source token only (`specs/Notification-Routing.md` § Publish from
+    /// outside the substrate), never pages a person, and expires
+    /// ([`Self::default_expiry`]).
+    AlertsDigest,
 }
 
 impl NotificationKind {
+    /// How long a notification of this kind lives at most when it is
+    /// published from outside the substrate: the default `expires_at` when
+    /// the body has none, and the latest one the route accepts. `None` for a
+    /// kind with no such bound. 72 hours for [`Self::AlertsDigest`]
+    /// (`specs/Notification-Routing.md` § Publish from outside the
+    /// substrate).
+    #[must_use]
+    pub fn default_expiry(&self) -> Option<chrono::Duration> {
+        match self {
+            Self::AlertsDigest => Some(chrono::Duration::hours(72)),
+            _ => None,
+        }
+    }
+
     /// Whether this kind is **level-triggered** (condition-mirrored): the
     /// item is a live mirror of a standing condition, published under a
     /// stable `correlation_id`, updated in place each evaluation pass, and
@@ -164,6 +221,12 @@ impl NotificationKind {
     /// persist the item as the live mirror of the *remaining* condition
     /// rather than driving it to [`NotificationState::Completed`].  See
     /// [`crate::router::record_level_triggered_response`].
+    ///
+    /// [`Self::AlertsDigest`] is not: each digest is a notification of its
+    /// own, read and acknowledged one by one (`ah notify show --ack`). The
+    /// standing entry that counts the unacknowledged digests lives in the
+    /// holder's agent queue (Agent-Notification-Channel.md ANC-AREQ3), not
+    /// in the inbox.
     #[must_use]
     pub fn is_level_triggered(&self) -> bool {
         matches!(self, Self::ResourceCleanupSuggested)
@@ -206,6 +269,14 @@ pub enum NotificationSource {
     Infrastructure {
         component: String,
     },
+    /// A process outside every Agent Harbor session, authenticated by the
+    /// source token named `token_name`. Set by the server from the token
+    /// that authenticated the publish, never from the body
+    /// (`specs/Notification-Routing.md` § Publish from outside the
+    /// substrate).
+    ExternalService {
+        token_name: String,
+    },
 }
 
 impl NotificationSource {
@@ -218,6 +289,7 @@ impl NotificationSource {
             Self::DelegatedAgent { .. } => "delegated_agent",
             Self::AmpaAdapter { .. } => "ampa_adapter",
             Self::Infrastructure { .. } => "infrastructure",
+            Self::ExternalService { .. } => "external_service",
         }
     }
 
@@ -233,6 +305,7 @@ impl NotificationSource {
             } => Some(delegated_agent_id.clone()),
             Self::AmpaAdapter { install_id, .. } => Some(install_id.clone()),
             Self::Infrastructure { component } => Some(component.clone()),
+            Self::ExternalService { token_name } => Some(token_name.clone()),
         }
     }
 }
@@ -729,8 +802,11 @@ pub enum SinkKind {
     AgentSession,
     Webhook,
     Mqtt,
-    /// Generic mobile push (APNs/FCM).
+    /// The user's subscribed devices: Web Push now, APNs/FCM later (A.10c).
     Push,
+    /// The one live client the user is at, over its notification stream
+    /// (A.10d). Only the presence-aware resolver targets it.
+    Screen,
     Sms,
     /// Meta-sink that resolves at delivery time.
     PresenceAware,
@@ -751,6 +827,7 @@ impl SinkKind {
             Self::Webhook => "webhook".to_string(),
             Self::Mqtt => "mqtt".to_string(),
             Self::Push => "push".to_string(),
+            Self::Screen => "screen".to_string(),
             Self::Sms => "sms".to_string(),
             Self::PresenceAware => "presence_aware".to_string(),
             Self::Custom(name) => format!("custom:{name}"),
@@ -780,6 +857,9 @@ impl SinkKind {
         }
         if s == "push" {
             return Some(Self::Push);
+        }
+        if s == "screen" {
+            return Some(Self::Screen);
         }
         if s == "sms" {
             return Some(Self::Sms);
@@ -1001,6 +1081,8 @@ mod tests {
             QuotaExceeded,
             ResourceCleanupSuggested,
             SessionCacheExpiring,
+            UrgentCall,
+            AlertsDigest,
         ]
     }
 
@@ -1083,6 +1165,7 @@ mod tests {
             SinkKind::Webhook,
             SinkKind::Mqtt,
             SinkKind::Push,
+            SinkKind::Screen,
             SinkKind::Sms,
             SinkKind::PresenceAware,
             SinkKind::CommunicationChannel("telegram:bot1".to_string()),

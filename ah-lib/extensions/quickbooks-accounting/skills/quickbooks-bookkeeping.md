@@ -11,13 +11,16 @@ server is `quickbooks`; every call goes through the Connector Tool Gateway.
 
 **Every QuickBooks call is a proposal, reads included.** Intuit has no
 read-only scope, so your session holds no QuickBooks credential: each call
-is held as a `spend.approve` proposal and the server runs it only after a
-person approves it. Ask for exactly what the task needs, in as few calls as
+is a `spend.approve` proposal that the server runs once it is approved.
+Under the default `standard` policy a person approves each one; a workspace
+policy that lets reads run unattended (`unattended-reads`) settles a read
+itself, and the read returns its records at once. Ask for exactly what the task needs, in as few calls as
 you can, and say in your reply which approvals you are waiting on.
 
 Every tool takes `realm_id`, the QuickBooks company id. Use the one the
-workspace's books configuration or the task names, or ask the operator;
-never guess one.
+entity's books configuration names (accounting-operations, "Authority and
+boundaries"); when it names none, or a task names a different company, ask
+the operator. Never guess one.
 
 ## Acquire
 
@@ -30,25 +33,32 @@ never guess one.
 | General ledger for a period    | `quickbooks.reports.general_ledger`  |
 | Trial balance for a period     | `quickbooks.reports.trial_balance`   |
 
-A read answers `{"status": "proposal_queued", "proposal_id": ..., "artifact_path": ...}`
+A held read answers `{"status": "proposal_queued", "proposal_id": ..., "artifact_path": ...}`
 at once. Once it is approved and run, its result is in the proposal's
 execution receipt: `ah proposals show <proposal_id> --json` prints it whole
 (`execution.receipt.response.result.structuredContent`, while
 `execution.state` is `executed`), and the `## Execution receipt` section of
 the file at `artifact_path` (under `departments/finance/inbox/quickbooks/reads/`)
 carries it too, cut at 16 KiB. A proposal still `pending` has not run; a
-`rejected` one never will.
+`rejected` one never will. One whose `execution.state` is `failed` or
+`ambiguous` returned no data: report that source as not read (propose the read again
+when the failure says it can be retried), never as empty. A pull that needs several
+reads is complete only when every one of them is `executed`.
 
 Lists page with `start_position` and `max_results`; continue from
 `page.next_start_position` while `page.has_more` is true. Reports come back
 flattened: `columns`, and `rows` that each carry their `section` path, a
 `type` (`data` or `summary`) and `cells` (an account cell carries its `id`).
+Take figures from `data` rows; a `summary` row is the subtotal of its section, used to check
+the sum of that section's `data` rows and never added to them. Cite a report figure by its pull
+file, `section` path, row (the account `id` of a `data` row, or `summary`) and column title.
 
 Save what you ingest (the `structuredContent` of each executed read) as JSON under `${options.artifact_inbox_dir}/` (one file
-per pull, named by report and period, for example
-`balance-sheet-2026-10-31.json`) exactly as returned, and post the reconciled
-figures to `departments/finance/ledgers/`, each citing its `source_id` or
-report cell id.
+per pull, named by `realm_id`, report, period and the pull's UTC time, for example
+`9130-balance-sheet-2026-10-31-20261101T0900Z.json`) exactly as returned, never
+replacing an earlier pull, and post the reconciled
+figures to `departments/finance/ledgers/`, each citing its `source_id` or,
+for a report figure, its citation as above.
 
 ## Reconcile
 

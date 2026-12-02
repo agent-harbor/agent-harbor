@@ -461,15 +461,15 @@ function createStandInCommercialMarketplaceApi(): CommercialMarketplaceApi {
     },
   ];
   return {
-    listExtraCatalog: async () => skus,
+    listExtensionCatalog: async () => skus,
     getEntitlement: async (_orgId, sku) =>
       sku === 'sku-security-review'
         ? { sku, entitled: true, state: 'active' }
         : { sku, entitled: false, state: 'none', reason: 'Contact sales' },
-    createExtraCheckout: async () => ({ url: '#stripe-checkout', sessionId: 'cs_extra' }),
+    createExtensionCheckout: async () => ({ url: '#stripe-checkout', sessionId: 'cs_extra' }),
     browseMarketplace: async () => ({
       registry: 'https://extras.agent-harbor.test',
-      extras: [
+      extensions: [
         {
           name: 'release-checks',
           latestVersion: '1.4.0',

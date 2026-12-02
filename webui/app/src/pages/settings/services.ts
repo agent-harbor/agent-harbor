@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * What the Settings page reaches (specs/WebUI-Testing-Architecture.md,
- * WTA-AREQ3 and WTA-AREQ10): the API calls of its voice and extras panels,
+ * WTA-AREQ3 and WTA-AREQ10): the API calls of its voice and Extensions panels,
  * and the browser's voice capture and assistant audio. The route supplies the
  * live set, the stories and tests a stand-in (`stand-ins/settings.ts`).
  */
@@ -12,6 +12,7 @@ import type { TelemetryBadgeClient } from '@agent-harbor/webui-shared/services/t
 import type { TelemetryHealthClient } from '@agent-harbor/webui-shared/services/telemetry-health-client';
 
 import type { BadgeClipboard } from '../../components/telemetry/TelemetryBadgeSettings';
+import type { ThisDeviceDeps } from '../../lib/push/push-devices';
 import type { apiClient } from '../../lib/api';
 import type { startBrowserVoiceCapture } from '../../lib/voice/audio-capture';
 import type { createAssistantAudioPlayback } from '../../lib/voice/assistant-audio-playback';
@@ -26,11 +27,11 @@ export type SettingsApi = Pick<
   | 'startVoiceCall'
   | 'pushVoiceCallChunk'
   | 'finalizeVoiceCall'
-  | 'listExtras'
+  | 'listExtensions'
   | 'addExtra'
   | 'removeExtra'
-  | 'getExtraDefaults'
-  | 'setExtraDefaults'
+  | 'getExtensionDefaults'
+  | 'setExtensionDefaults'
   | 'getCapabilityPolicy'
   | 'listCapabilities'
   | 'listPolicyPresets'
@@ -48,6 +49,8 @@ export interface SettingsServices {
   telemetryBadge: Pick<TelemetryBadgeClient, 'getConfig' | 'putConfig'>;
   /** The badge snippet's clipboard; absent: the browser's (`navigator.clipboard`). */
   clipboard?: BadgeClipboard | null;
+  /** The Notifications tab's Web Push: the hub's routes, the browser, this device. */
+  push: ThisDeviceDeps;
   voice: {
     /** Starts capturing the microphone for a call. */
     startCapture: typeof startBrowserVoiceCapture;

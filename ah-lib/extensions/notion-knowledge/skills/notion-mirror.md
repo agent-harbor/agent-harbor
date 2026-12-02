@@ -27,8 +27,13 @@ Property values come back flattened (a select as its name, a date as
 
 Save each mirrored page as Markdown under `${options.artifact_inbox_dir}/`
 and each database as JSON rows beside it, with the page or database id and
-the newest `last_edited_at` you saw, so the next mirror can ask only for
-rows with `edited_after` that instant. If `blocks_truncated` is true, say so
+the newest `last_edited_at` among the rows saved. Write that checkpoint only
+once every row up to it is saved. The next mirror asks for rows with
+`edited_after` that instant, which includes rows edited at it, and skips a
+row whose id and `last_edited_at` it already holds. A page or row that can
+no longer be read, or that a full mirror no longer lists (deleted, archived
+or no longer shared with the integration), is marked withdrawn at the top of
+its file rather than left looking current. If `blocks_truncated` is true, say so
 in the file.
 
 ## Propose

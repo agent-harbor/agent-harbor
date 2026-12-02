@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * EX17 — the OSS Marketplace FRAMEWORK (browse / install / manage). This is the
- * always-rendered, OSS-available surface of the unified Extras model: it browses
- * the offered catalog (`GET /api/v1/marketplace/extras`), reloads it through the
+ * always-rendered, OSS-available surface of the unified Extensions model: it browses
+ * the offered catalog (`GET /api/v1/marketplace/extensions`), reloads it through the
  * admin-gated general config reload (`POST /api/v1/config/reload` with the
  * `marketplace` subsystem, EX15), and installs an Extension in-product over the
  * ONE install path: Install fetches what each part requests
@@ -13,13 +13,13 @@
  * (`POST /api/v1/extensions/install`) verifies the Extension, records its
  * install and the approvals in the organization's owner grants record and
  * stages its `[[ui_plugins]]` into the plugin host; then
- * `PUT /api/v1/extras/defaults` records enablement at the chosen scope. An
+ * `PUT /api/v1/extensions/defaults` records enablement at the chosen scope. An
  * installed Extension's Grants button opens the same screen over its grants
  * (`/api/v1/extensions/{name}/grants`): approve, deny, revoke one grant.
  *
  * Only the paid-purchase / entitlement flow and multi-tenant admin are commercial
  * (rendered by the `MarketplacePage` behind `PlatformOnly`); everything here is
- * OSS. See `specs/Extras-Marketplace-WebUI.md`.
+ * OSS. See `specs/Extensions-Marketplace-WebUI.md`.
  */
 
 import { createResource, createSignal, For, Show } from 'solid-js';
@@ -30,17 +30,17 @@ import {
   type ExtensionInstallPlanResponse,
   type ExtensionPartApproval,
   type ExtensionPartType,
-  type MarketplaceExtraSummary,
-  type ExtrasListResponse,
-  type ExtraOptionsScope,
+  type MarketplaceExtensionSummary,
+  type ExtensionsListResponse,
+  type ExtensionOptionsScope,
 } from '~/lib/api';
 import { ExtensionGrants } from './ExtensionGrants';
 
 /** The scopes an install can record enablement at (EX11 fragment tiers). */
-const INSTALL_SCOPES: ExtraOptionsScope[] = ['org', 'team', 'workspace', 'repo'];
+const INSTALL_SCOPES: ExtensionOptionsScope[] = ['org', 'team', 'workspace', 'repo'];
 
-/** A one-line summary of the Extra's landed pieces, split agent vs UI. */
-function pieceSummary(extra: MarketplaceExtraSummary): {
+/** A one-line summary of the Extension's landed pieces, split agent vs UI. */
+function pieceSummary(extra: MarketplaceExtensionSummary): {
   agent: string[];
   ui: string[];
 } {
@@ -56,8 +56,8 @@ function pieceSummary(extra: MarketplaceExtraSummary): {
 export type MarketplaceApi = Pick<
   typeof apiClient,
   | 'browseMarketplace'
-  | 'listExtras'
-  | 'setExtraDefaults'
+  | 'listExtensions'
+  | 'setExtensionDefaults'
   | 'reloadConfig'
   | 'planExtensionInstall'
   | 'installExtension'
@@ -71,10 +71,10 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
   const [catalog, { mutate: mutateCatalog, refetch: refetchCatalog }] = createResource(() =>
     api.browseMarketplace(),
   );
-  const [effective, { refetch: refetchEffective }] = createResource<ExtrasListResponse>(() =>
-    api.listExtras(),
+  const [effective, { refetch: refetchEffective }] = createResource<ExtensionsListResponse>(() =>
+    api.listExtensions(),
   );
-  const [scope, setScope] = createSignal<ExtraOptionsScope>('org');
+  const [scope, setScope] = createSignal<ExtensionOptionsScope>('org');
   const [busy, setBusy] = createSignal<string | null>(null);
   const [reloading, setReloading] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
@@ -92,7 +92,7 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
     err instanceof Error ? err.message : fallback;
 
   /** Install, first step: what each part requests, for the approval screen. */
-  const handleInstall = async (extra: MarketplaceExtraSummary) => {
+  const handleInstall = async (extra: MarketplaceExtensionSummary) => {
     if (busy()) return;
     setBusy(extra.name);
     setError(null);
@@ -124,7 +124,7 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
         marketplace: catalog()?.registry ?? '',
         approvals,
       });
-      await api.setExtraDefaults({ scope: scope(), add: [{ name: pending.extension }] });
+      await api.setExtensionDefaults({ scope: scope(), add: [{ name: pending.extension }] });
       setInstalled(prev =>
         prev.includes(pending.extension) ? prev : [...prev, pending.extension],
       );
@@ -179,8 +179,8 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
         // surface reflects a config reload's marketplace subsystem).
         mutateCatalog(prev => ({
           registry: prev?.registry ?? '',
-          extras: market.catalog.map(entry => {
-            const existing = prev?.extras?.find(e => e.name === entry.name);
+          extensions: market.catalog.map(entry => {
+            const existing = prev?.extensions?.find(e => e.name === entry.name);
             return (
               existing ?? {
                 name: entry.name,
@@ -262,8 +262,8 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
         <div>
           <h1 class="text-xl font-semibold text-heading">Marketplace</h1>
           <p class="mt-1 text-sm text-secondary">
-            Browse the offered catalog and install an Extra in-product. Installing lands the Extra's
-            agent pieces and its workspace UI surfaces under the one install path.
+            Browse the offered catalog and install an Extension in-product. Installing lands the
+            Extension's agent pieces and its workspace UI surfaces under the one install path.
           </p>
         </div>
         <div class="flex items-center gap-2">
@@ -274,7 +274,7 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
             id="mp-scope"
             aria-label="Install scope"
             value={scope()}
-            onChange={event => setScope(event.currentTarget.value as ExtraOptionsScope)}
+            onChange={event => setScope(event.currentTarget.value as ExtensionOptionsScope)}
             class="rounded-lg border border-bdr bg-surface-hover px-2 py-1.5 text-sm text-primary"
           >
             <For each={INSTALL_SCOPES}>{s => <option value={s}>{s}</option>}</For>
@@ -326,11 +326,11 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
           }
         >
           <Show
-            when={(catalog()?.extras?.length ?? 0) > 0}
-            fallback={<p class="text-sm text-secondary">No Extras offered.</p>}
+            when={(catalog()?.extensions?.length ?? 0) > 0}
+            fallback={<p class="text-sm text-secondary">No Extensions offered.</p>}
           >
             <div class="space-y-3" data-testid="marketplace-catalog">
-              <For each={catalog()?.extras ?? []}>
+              <For each={catalog()?.extensions ?? []}>
                 {extra => {
                   const pieces = pieceSummary(extra);
                   return (
@@ -419,7 +419,7 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
       </Show>
 
       <div class="rounded-xl border border-default bg-surface-overlay p-4">
-        <h2 class="text-sm font-semibold text-heading">Effective default Extras</h2>
+        <h2 class="text-sm font-semibold text-heading">Effective default Extensions</h2>
         <p class="mt-1 text-xs text-secondary">The layered enabled set installs reflect into.</p>
         <div class="mt-2 flex flex-wrap gap-1.5" data-testid="effective-set">
           <For

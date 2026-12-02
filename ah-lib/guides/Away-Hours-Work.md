@@ -77,7 +77,7 @@ say so.
 
 The hub raises it while the operator is away and capacity is spare, and
 clears it when the operator returns (`clear_reason: operator_returned`) or
-the capacity is used or gone. Its payload names the away window, the
+the capacity is gone. Away work that fills the capacity does not clear it. Its payload names the away window, the
 expected return, the spare sessions by pool and account, the perishable
 quota, the ready work, and the away work already running
 ([Away-Hours.md → The away condition](../../specs/Fleet-Balance/Away-Hours.md#the-away-condition-fleetaway_spare)).

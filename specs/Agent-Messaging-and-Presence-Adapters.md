@@ -376,6 +376,8 @@ Hosts MUST authorize every adapter request against the session's install scope. 
 
 Per §3.5 O4, `state/save` for the same install MUST be ordered: a later `state/save` overwrites the earlier. The adapter SHOULD include a monotonic `epoch` to detect out-of-order persistence.
 
+A checkpoint covers the inbound events the adapter emitted before it. The adapter MUST emit every event a cursor passes before the `state/save` that stores that cursor, and the host MUST answer a `state/save` only after it has durably accepted every inbound event of that install it received before the save (by O1, all of those events). A crash on either side then never loses an event the saved cursor has passed; it can only replay events after the last saved cursor, which `delivery_id` deduplicates (§10.5).
+
 ### 5.7 tool/\* — agentic-tool invocation
 
 | Method        | Dir   | Kind  | Purpose                                                                                                                                                                                                |
@@ -633,7 +635,7 @@ No per-adapter REST handler is needed. The form schema is the contract.
 
 ### 8.4 Per-install vs. shared sessions
 
-Some adapters (Slack, GitHub) hold one connection per install and benefit from a per-install process. Others (a stateless REST-only adapter) can multiplex many installs through one process. The manifest's `process_lifecycle` declares which mode the adapter prefers. The host MAY override based on operational policy (e.g., always isolate untrusted adapters one-per-install).
+Some adapters (Slack, GitHub) hold one connection per install and benefit from a per-install process. Others (a stateless REST-only adapter) can multiplex many installs through one process, within the tenant bound of §10.4. The manifest's `process_lifecycle` declares which mode the adapter prefers. The host MAY override based on operational policy (e.g., always isolate untrusted adapters one-per-install).
 
 ### 8.5 UI-automation manifest example (v1.1)
 
@@ -749,7 +751,7 @@ A binding documents how the abstract message envelope, message kinds, and stream
 
 **Stream contract:** WebSocket's ordered + reliable delivery satisfies S1-S4. Close frames realize S5/S8. WS application-level keepalives realize S6 indirectly.
 
-**Use cases:** Adapters that survive host restarts; multi-tenant adapter processes that handle many installs concurrently; remote adapter deployments (the adapter runs on a separate host).
+**Use cases:** Adapters that survive host restarts; adapter processes that handle many installs concurrently (of one tenant unless first-party, §10.4); remote adapter deployments (the adapter runs on a separate host).
 
 ### 9.3 Binding: SSZ over WebSocket (OPTIONAL, for typed-binary high-throughput)
 
@@ -817,11 +819,13 @@ The manifest declares one of:
 | `landlock` | Adapter runs under Linux LSM Landlock with file system access restricted to the declared `filesystem_access` paths.                             |
 | `wasmtime` | Adapter is a WebAssembly component the host runs in an in-process Wasmtime sandbox. Most isolated; requires the adapter to be compiled to WASI. |
 
-The wasmtime mode is the recommended trust posture for _untrusted third-party adapters_ a future ecosystem marketplace would distribute. v1 hosts MUST implement at least `none`; they SHOULD implement `seccomp` or `landlock`; they MAY implement `wasmtime`.
+The wasmtime mode is the recommended trust posture for _untrusted third-party adapters_ a future ecosystem marketplace would distribute. v1 hosts MUST implement at least `none`; they SHOULD implement `seccomp` or `landlock`; they MAY implement `wasmtime`. A host runs an adapter under `none` only when it is a first-party in-tree adapter, and refuses to start any other adapter whose manifest declares `none`.
 
 ### 10.4 Per-tenant isolation
 
-The host MAY require per-install adapter processes (one OS process per install) to bound the blast radius of a compromised adapter. The manifest's `per_install_session: true` requests this; operators MAY override.
+An adapter process holds the plaintext credentials of every install it serves (§10.2), and nothing inside the process keeps one install's memory from another's. A process that is not a first-party in-tree adapter therefore serves the installs of one tenant only: the host never binds installs of two tenants to it, whatever the manifest's `process_lifecycle` or the operator's policy says.
+
+Within one tenant, the host MAY require per-install adapter processes (one OS process per install) to bound the blast radius of a compromised adapter further. The manifest's `per_install_session: true` requests this; operators MAY override.
 
 ### 10.5 Replay and idempotency
 

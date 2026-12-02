@@ -310,3 +310,90 @@ export function richQuestionExamples(
     },
   ] as unknown as FeedbackResponseItem[];
 }
+
+/** The Manager's session in the stand-in task (`agentsTaskDetailsFixture`). */
+export const STAND_IN_MANAGER_SESSION = 'mgr-1';
+
+/**
+ * A Manager's reframed question and the original it stands for
+ * (specs/WebUI-Task-Details-Page.md TDP-AREQ26; specs/Manager-Agent.md
+ * FM-AREQ55): the implementation agent asked where to keep refresh tokens; the
+ * Manager's fork found the specs silent on it and asks the operator in the
+ * specs' terms, each option's implications in its description. The original
+ * stays open (the Manager owns it) and its row says "Reframed by the Manager".
+ */
+export function reframedQuestionExamples(
+  sessionId: string,
+  managerSessionId = STAND_IN_MANAGER_SESSION,
+  taskId = 'task-oauth2',
+): FeedbackResponseItem[] {
+  const original: FeedbackResponseItem = {
+    id: 'fb-original-token-store',
+    taskId,
+    sessionId,
+    type: 'options',
+    question: 'Should I store the refresh tokens in Postgres or in Redis?',
+    options: [
+      { id: 'postgres', label: 'Postgres' },
+      { id: 'redis', label: 'Redis' },
+    ],
+    status: 'pending',
+    createdAt: STAMP,
+    updatedAt: STAMP,
+    links: { self: '', respond: '' },
+  };
+  const reframed: FeedbackResponseItem = {
+    id: 'fb-reframed-token-store',
+    taskId,
+    sessionId: managerSessionId,
+    type: 'options',
+    question:
+      'specs/Auth.md § Token storage settles the access tokens but not the refresh tokens: must a refresh token survive a cache flush?',
+    options: [
+      {
+        id: 'durable',
+        label: 'Durable (Postgres)',
+        description:
+          'Refresh tokens survive restarts and flushes; adds a table and a schema change (AUTH-AREQ7). Reversible later. Recommended: the spec already requires sign-ins to last 30 days.',
+      },
+      {
+        id: 'cache',
+        label: 'Cache only (Redis)',
+        description:
+          'A flush signs every user out; no schema change. Commits the product to short sessions.',
+      },
+    ],
+    status: 'pending',
+    createdAt: '2026-01-26T10:31:00Z',
+    updatedAt: '2026-01-26T10:31:00Z',
+    links: { self: '', respond: '' },
+    reframes: {
+      inboxItemId: 'inbox-token-store',
+      sessionId,
+      requestId: original.id,
+    },
+  };
+  return [original, reframed];
+}
+
+/**
+ * A question the Manager passed on with a proposal (FM-AREQ55 "Pass on"): it
+ * is about the asking session's own context, so the Manager left it to the
+ * operator with a one-line note and a draft answer (**Send draft**).
+ */
+export function passedOnQuestionExample(
+  sessionId: string,
+  taskId = 'task-oauth2',
+): FeedbackResponseItem {
+  return {
+    id: 'fb-passed-on-port',
+    taskId,
+    sessionId,
+    type: 'question',
+    question: 'The dev server on 3000 is taken by something else here. Which port should I use?',
+    status: 'pending',
+    createdAt: STAMP,
+    updatedAt: STAMP,
+    links: { self: '', respond: '' },
+  };
+}

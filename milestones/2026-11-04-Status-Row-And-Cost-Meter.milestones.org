@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M4 landed on agents at b925790842e (2026-11-14). M13 landed at 6736447b24a (2026-11-14), so M7's Switch Account dependency is met. M11 (per-agent side-call catalogue) landed on agents on 2026-11-15. Queue on nixos-ci-bare-001: M6 (in progress on a separate worktree), then M7. M1, M2, M3 and M5 are reviewed and landed on agents. M2 still needs its deploy: the proxy host's llm-api-proxy and the hub's server go out together, and the proxy's service token is re-minted with scope llm-usage:write (and account-limits:write as before). M5 rides that deploy: its llm-api-proxy (the first-usage stamp in the remote record) and hub changes go out with M2's pair under the same token; either side alone only loses the spending rate's first-usage time. On nixos-ci-bare-003, M9 and M10 (leader key, LRK-AREQ2, approved by the operator 2026-11-11) are reviewed and landed, M15a (the shared status-row popup, SVSB-AREQ11) and M15 (the version item and version popup, SVSB-AREQ12, approved by the operator 2026-11-15) are reviewed and landed through the landing queue. On nixos-ci-bare-003, M2d (the usage feed's reconnect loop) and M2c (the remote proxy's usage posts that timed out at the pin 22 hub) are reviewed and landed through the landing queue. M2d needs a new =agent-harbor= pin and a restart of m4's recorders to take effect; M2c NEEDS-DEPLOY: the hub's server and the proxy host's llm-api-proxy. On nixos-ci-bare-003, M2e (the remote proxy keeps the usage records the hub does not take in a backlog bounded by size, kept in its state directory during an outage, instead of giving up after five posts) is reviewed and lands through the landing queue, owned by this campaign at the request of agent-upgrades and proxy-age-mgr; it needs only the proxy host's llm-api-proxy deployed, and M9b follows it. On nixos-ci-bare-003, M15b (the =.ahr= replay viewer's leader, ah-agent-record.md §6.0.5 LRK-AREQ9, with its leader-mode row, the version popup in a replay and the attach viewer's version popup, Session-Viewer-Status-Bar.md SVSB-AREQ12) is reviewed and lands through the landing queue; the operator decides whether the replay viewer should open with its instruction overlay closed (issues/2026-11-17-the-replay-viewer-opens-with-its-instruction-overlay-focused-so-its-leader-does-nothing-until-esc.org). M9b and M9c (the intents layer, =404a80ea99a4=) are landed on nixos-ci-bare-003 (per-viewer widget content; =ah config= warns of an undeclared contributed widget; the intents layer approved by the operator on 2026-11-25), and M10's =a= follower is wired by M7 with the account popup. On nixos-ci-bare-003, M6b (the operator's decisions of 2026-11-23: a subscription request's real cost is its plan cost, shown as =≈$=, with the estimate's state and interval in the cost popup and a =planEstimate= basis in the usage summary; the plan-worth listing covers every plan, model class and mode with observations or a prior; plan tiers mapped by evidence, assumed until the operator confirms them; no WebUI plans view) is reviewed and lands through the landing queue, with its review's fixes (one shared =AppState= in the router's middleware; read-then-write SQLite transactions that take the writer first); it NEEDS-DEPLOY: the hub's server and the =ah= binary (the viewer) go out together. On nixos-ci-bare-003, M6c (the window meter's weight per token kind fitted from fleet data, then the prior rescaled to each account's cache mix) lands through the landing queue after M6b; its first part is reviewed (2026-11-28), and its second part, the operator's answer of 2026-11-29, reviewed on 2026-11-29, fits every hypothesis of how a provider meters its accounts (H1 a scale per account, H2 a scale per plan, H3 weights per account, H3c weights per plan cohort, H4 a scale per account and day), compares them by BIC with a held-out guard and records weights only under the hypothesis the evidence supports. It NEEDS-DEPLOY the proxy host's =llm-api-proxy= (=ah_llm_proxy_account_tokens_total= with its =plan= label); once Prometheus holds several days of that counter, the manager exports a fixture and runs the comparison (=cargo run -p ah-credentials --features test-support --example meter_weights=), and a reviewed change records weights only if the verdict supports a hypothesis under which the provider's accounts share them. Until then every prior stays =unrescaled=, and the 2026-11-15 issue stays open.
-  :last_updated: 2026-11-29
+  :next_steps: M4 landed on agents at b925790842e (2026-11-14). M13 landed at 6736447b24a (2026-11-14), so M7's Switch Account dependency is met. M11 (per-agent side-call catalogue) landed on agents on 2026-11-15. Queue on nixos-ci-bare-001: M6 (in progress on a separate worktree), then M7. M1, M2, M3 and M5 are reviewed and landed on agents. M2 still needs its deploy: the proxy host's llm-api-proxy and the hub's server go out together, and the proxy's service token is re-minted with scope llm-usage:write (and account-limits:write as before). M5 rides that deploy: its llm-api-proxy (the first-usage stamp in the remote record) and hub changes go out with M2's pair under the same token; either side alone only loses the spending rate's first-usage time. On nixos-ci-bare-003, M9 and M10 (leader key, LRK-AREQ2, approved by the operator 2026-11-11) are reviewed and landed, M15a (the shared status-row popup, SVSB-AREQ11) and M15 (the version item and version popup, SVSB-AREQ12, approved by the operator 2026-11-15) are reviewed and landed through the landing queue. On nixos-ci-bare-003, M2d (the usage feed's reconnect loop) and M2c (the remote proxy's usage posts that timed out at the pin 22 hub) are reviewed and landed through the landing queue. M2d needs a new =agent-harbor= pin and a restart of m4's recorders to take effect; M2c NEEDS-DEPLOY: the hub's server and the proxy host's llm-api-proxy. On nixos-ci-bare-003, M2e (the remote proxy keeps the usage records the hub does not take in a backlog bounded by size, kept in its state directory during an outage, instead of giving up after five posts) is reviewed and lands through the landing queue, owned by this campaign at the request of agent-upgrades and proxy-age-mgr; it needs only the proxy host's llm-api-proxy deployed, and M9b follows it. On nixos-ci-bare-003, M15b (the =.ahr= replay viewer's leader, ah-agent-record.md §6.0.5 LRK-AREQ9, with its leader-mode row, the version popup in a replay and the attach viewer's version popup, Session-Viewer-Status-Bar.md SVSB-AREQ12) is reviewed and lands through the landing queue; the operator decides whether the replay viewer should open with its instruction overlay closed (issues/2026-11-17-the-replay-viewer-opens-with-its-instruction-overlay-focused-so-its-leader-does-nothing-until-esc.org). M9b and M9c (the intents layer, =404a80ea99a4=) are landed on nixos-ci-bare-003 (per-viewer widget content; =ah config= warns of an undeclared contributed widget; the intents layer approved by the operator on 2026-11-25), and M10's =a= follower is wired by M7 with the account popup. On nixos-ci-bare-003, M6b (the operator's decisions of 2026-11-23: a subscription request's real cost is its plan cost, shown as =≈$=, with the estimate's state and interval in the cost popup and a =planEstimate= basis in the usage summary; the plan-worth listing covers every plan, model class and mode with observations or a prior; plan tiers mapped by evidence, assumed until the operator confirms them; no WebUI plans view) is reviewed and landed on agents in a5baec93b77f (2026-11-29), with its review's fixes (one shared =AppState= in the router's middleware; read-then-write SQLite transactions that take the writer first); it NEEDS-DEPLOY: the hub's server and the =ah= binary (the viewer) go out together. On nixos-ci-bare-003, M6c (the window meter's weight per token kind fitted from fleet data, then the prior rescaled to each account's cache mix) is landed on agents with M6b in a5baec93b77f (2026-11-29); its first part was reviewed on 2026-11-28, and its second part, the operator's answer of 2026-11-29, reviewed on 2026-11-29, fits every hypothesis of how a provider meters its accounts (H1 a scale per account, H2 a scale per plan, H3 weights per account, H3c weights per plan cohort, H4 a scale per account and day), compares them by BIC with a held-out guard and records weights only under the hypothesis the evidence supports. It NEEDS-DEPLOY the proxy host's =llm-api-proxy= (=ah_llm_proxy_account_tokens_total= with its =plan= label); what is left of M6c is, in order: deploy that proxy; collect several days of that counter in Prometheus; export a fixture and run the comparison, which fits every hypothesis (=cargo run -p ah-credentials --features test-support --example meter_weights=), and a reviewed change records weights only if the verdict supports a hypothesis under which the provider's accounts share them. Until then every prior stays =unrescaled=, and the 2026-11-15 issue stays open.
+  :last_updated: 2026-12-01
   :current_milestone: M6c
   :executive_summary: Proposed: clean up the live recorder's status row (snapshot-aware changes segment, no scroll position, true and clickable N% ctx, no switch affordance, agent-matched gutter, a shift-free leader), feed per-request provider usage to the live view in every proxy mode, and add a session cost meter aggregated across resets, a subscription plan-cost oracle, a context breakdown, and an account runway with Switch Account, a shared TUI picker and account picker, and WebUI parity for the cost, context and runway features.
   :manager: @ah-status-row
@@ -95,6 +95,10 @@
    2026-11-23 (manager): M2e, approved by the operator, is this host's top priority: during the hub outage of 2026-11-22 (22:38 to 22:44) the remote proxy on macbook-2012 gave up on 24 usage batches, 395 records, after five refused posts each (issues/2026-11-23-the-remote-proxy-drops-usage-records-when-the-hub-is-down-for-longer-than-its-fifteen-second-re-post-window.org). agent-upgrades and proxy-age-mgr asked this campaign to own it.
 
    2026-11-27 (manager): M6c starts on nixos-ci-bare-003 in a fresh worktree from =origin/agents= with M6b merged, before M6b lands. Its prerequisite, =ah_llm_proxy_account_tokens_total=, is not on agents (EWS12's usage families count upstream exchanges with a model label, not the served requests per account), so M6c adds it first, then the regression of =utilization_ratio= movement on served tokens by kind across accounts and the prior's rescale. Heavy steps run one at a time on arch, under its lock.
+
+   2026-12-01 (manager): M9g's deliverables 1 and 2 are done and its verification passes; it stays in progress only for deliverable 3, removing the temporary =/api/v1/marketplace/extras= alias and the browse response's old =extras= field, which waits on the agent-harbor.com website being redeployed. Its parts landed as =a19f9e27a731=, =b2b6e6c83eb8= and =0c71efd6e45f= (=status-bar-m9g2=: the "no extras surface is left" check, seen failing first; the website on the new route; =ExtraSku= and =ExtraCta= renamed; the browse response sending both field names), and =status-bar-m9g3= renames the remaining WebUI and website identifiers and copy.
+
+   2026-11-29 (manager): M9f and M9d are completed: status-bar-m9b landed on =agents= in the consolidated landing as =b19904bcb527= (18:34 UTC). M9d's end-to-end popup test went to M9e and is now M9h's. M9g is in progress on status-bar-m9g, merged with =agents= and pushed for the landing queue.
 
    2026-11-29 (manager): M6c scope changes with the operator's answer on the per-account scale: "I can't rule out that the providers are treating individual accounts differently. We should have all hypotheses in place until we have evidence to rule them out." Every hypothesis stays open (H1 a scale per account, H2 a scale per plan, H3 weights per account or per cohort) and is made testable: the plan tier becomes a label of =ah_llm_proxy_account_tokens_total=, the per-account series stay, the =meter_weights= example fits and compares them all, and no weights are recorded until a reviewed change names the hypothesis the evidence supports, with the numbers. The review's smaller flaws are fixed with it: non-convergence reported apart from non-separability, whole-percent readings without dropping still increments, separation checked per bootstrap refit.
 
@@ -355,6 +359,65 @@
     - Fixed in review: the unit tests' posters panic past 10,000 posts (=POSTS_MAX= in =usage_feed.rs=), so a forwarder that re-posts forever fails them within seconds instead of hanging to nextest's limit; the "Diagnostics" paragraph of REST-Service/API.md is rewrapped.
     - Negative controls re-run by the reviewer, each restored with its sha256 checked: a taken post kept in the backlog (now failing 11 of the 16 unit tests in under 10 s), the give-up after five posts (6 unit tests and the real-hub outage test), dropping the newest on overflow (both bound tests), and no draining while a post is in flight (the draining test).
     - Deploy: the proxy host's =llm-api-proxy= only; the hub is unchanged.
+
+** M2f: A reader sees every lost usage record, wherever it was lost (LRC-AREQ1)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2e
+   :END:
+
+   LLM-Request-Capture.md LRC-AREQ1, "Remote proxy": the proxy numbers each capture session's records (=seq=), so a record dropped by the bounded queue or the backlog, or held by a hub that restarted, is a missing =seq= the reader marks partial. Today the gap marker covers only a stream that fell behind and a backlog cut at the hub; a drop at the proxy (=UsageForwarder::backlog_dropped=, the full queue) or a hub restart reaches the reader as nothing.
+
+*** Deliverables
+    - [ ] The proxy stamps a per-capture-session =seq= on each usage record from 1, kept with the backlog across a restart (=usage-backlog.json=).
+    - [ ] The hub stores and forwards =seq= and keeps no state for it beyond the record.
+    - [ ] The recorder marks its figures partial (=source: gap=) from the first missing =seq= on, and records the hole.
+    - [ ] The session event route serves the live tail without first loading the whole history: a device recorder's =GET /api/v1/sessions/{id}/events= stalled while the hub loaded the session's history (main-manager, 2026-12-01; =issues/2026-12-01-proxy-usage-records-are-lost-on-a-hub-restart-or-when-no-recorder-reads-them.org=, "Separate bugs on the read path" 1; the same pattern as =issues/2026-11-26-the-cache-warmth-tracker-reads-a-sessions-whole-history-on-its-first-live-event.org=). Needed whichever way the hub keeps records: a record a recorder cannot read is late, or lost at the next restart.
+    - [ ] Recorders stop looping on =404= from the same route: a session the hub does not serve is retried on LRC-AREQ1's refusal backoff (the step grows to 5 minutes), and the hub answers =404= only for a session it will not serve, not for one whose stream it has not yet set up (same issue, item 2).
+
+*** Verification
+    - test_name: a_record_dropped_at_the_proxy_reaches_the_reader_as_a_gap
+      description: with a backlog of three items, five records of one capture session during a hub outage drop the two oldest; after the hub returns the reader's stream carries seq 3-5 and a gap marker for 1-2, and the session's figures are partial. Variant: the hub restarts holding records it took; the reader sees the hole. Control: with no drop the stream has seq 1-5 and no gap.
+      status: pending
+    - test_name: the_event_stream_serves_the_live_tail_before_the_history_loads
+      description: a session with a large stored history (thousands of events) and a live record posted while its stream opens; the record reaches the reader within a second of the post, before the history load finishes. Control: the same session with a small history.
+      status: pending
+    - test_name: a_recorder_refused_with_404_backs_off_and_does_not_loop
+      description: against a hub that answers =404= for a session, a recorder's feed makes at most the backoff's attempts in ten minutes (steps growing to 5 minutes), and connects within one wait once the hub serves the session. Control: a feed that loops shows one attempt per second.
+      status: pending
+
+** M2g: Optional durable usage records at the hub (LRC-AREQ7)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2f
+   :END:
+
+   LLM-Request-Capture.md LRC-AREQ7 (operator decision, 2026-12-01: "persistence should be optional and disabled by default"; =issues/2026-12-01-proxy-usage-records-are-lost-on-a-hub-restart-or-when-no-recorder-reads-them.org=). With =llm-proxy.persist-usage= on, the hub commits each post's usage records as database rows before it answers, so a hub restart, or a session no recorder reads, loses none; off (the default), today's behaviour stands and M2f's =seq= gap is the only trace. FHA-M10 (Hub HA on PostgreSQL) defers its cross-replica fan-out of usage records to this milestone, and an HA hub turns the setting on. The proxy side does not change: selection-and-accounts own =crates/llm-api-proxy/src/remote/usage_feed.rs= and test the real hub in both modes on their side; their LSM8-D16 splits a batch refused with =400 llm_usage_item_invalid=.
+
+   Governing text: LLM-Request-Capture.md LRC-AREQ7 and LRC-AREQ1 ("Remote proxy"); REST-Service/API.md § Remote LLM Proxy, =POST /api/v1/llm-proxy/usage= ("Stored records"); Configuration.md § =[llm-proxy]= Section (server).
+
+*** Deliverables
+    - [ ] The server settings =llm-proxy.persist-usage= (boolean, off) and =llm-proxy.usage-retention-days= (integer, 30), read by =ah-rest-server= and =ah server start= through =ServerConfig::apply_llm_proxy_section=, from the layers =allow-plain-http= is read from.
+    - [ ] A migration adding =llm_proxy_usage_records=: organization, session, =requestId=, =seq=, capture session, owner, the record as posted and its write time; unique on (organization, session, =requestId=), indexed for a session's rows in (capture session, =seq=) order and for the retention sweep.
+    - [ ] With the setting on, =POST /api/v1/llm-proxy/usage= writes its records with one batched =INSERT … ON CONFLICT DO NOTHING= in one transaction and answers after the commit; the answer covers the whole post or none; a re-posted record is counted in =accepted= ("taken") and not forwarded again; a capture session's notice is not stored as a usage row.
+    - [ ] The commit is bounded at 5 seconds: past it the hub answers =503= with =Retry-After=; a saturated writer answers =429= with =Retry-After= without trying; a busy hub never answers a final =4xx=.
+    - [ ] A malformed item refuses its post with =400= and the stable code =llm_usage_item_invalid= naming the item and field, in either mode.
+    - [ ] After a restart, =GET /api/v1/sessions/{id}/events= serves the session's stored rows in (capture session, =seq=) order before the live records; the device recorder and the WebUI receive them and count each request id once.
+    - [ ] A retention sweep deletes rows older than =usage-retention-days= days, and a session's rows go with the session.
+
+*** Verification
+    - test_name: a_hub_restart_between_post_and_read_loses_no_usage_record
+      file: an =ah-rest-server= integration test with a real database, restarting the hub
+      description: written first and seen failing. With =persist-usage= on, the proxy's client posts five records of one capture session (=seq= 1-5) and the hub answers =200=; the hub restarts before any reader connects; a reader then opening the session's event stream receives all five in =seq= order, and no gap marker. Control: the same run with the setting off reads no records and a gap for =seq= 1-5 when the next record (=seq= 6) arrives.
+      status: pending
+      vacuity_guard: the control with the setting off shows the gap, so the test can fail.
+      negative_control: a re-post of the same five records after the restart is answered =200= with =accepted= 5, stores no new row and forwards nothing again.
+    - test_name: a_busy_hub_answers_transiently_and_never_acknowledges_an_uncommitted_post
+      description: with the write lock held past 5 seconds, a post is answered =503= with =Retry-After= and no row of it is visible; once the lock is released the re-post is answered =200= and all of its rows are committed. A malformed record refuses the post with =400 llm_usage_item_invalid= naming its index.
+      status: pending
+    - test_name: stored_usage_records_expire_after_the_retention_bound
+      description: with =usage-retention-days= 1, a row written two days ago (clock-controlled) is deleted by the sweep and a row written today is kept; deleting the session deletes its rows.
+      status: pending
 
 ** M3: True and clickable N% ctx, context breakdown overlay (LRC-AREQ3, SVSB-AREQ3)
    :PROPERTIES:
@@ -809,7 +872,7 @@
     - [X] Testability and recording: =scripts/ews-proxy-series-fixture.py= keeps =plan= (refusing any value but a priced plan of the priors file or =unmapped=, and a =plan= on any other series), =ah_credentials::replay= reads it (=SeriesKey::plan=), =ah_credentials::meter_fit= sums an account's plans and gives each increment the plan whose counters moved (an increment in which two plans' counters moved is dropped and counted; a series is 0 before its first sample), and =cargo run -p ah-credentials --features test-support --example meter_weights -- <fixture>= prints every hypothesis' fit (weights with spread, separation, residual, BIC, held-out error, bootstrap counts) or refusal, its standing, the rule and the verdict, and a draft entry only for a supported hypothesis whose weights the provider's accounts share. It records nothing. Each =[[meter_weights]]= entry of the priors file names its =hypothesis= (H1, H2 or H4) and =evidence=, and =ah_llm_cost::plan_priors= refuses an entry without them or naming H3 or H3c, so no weights reach the rescale without a recorded hypothesis. The priors file records none.
     - [X] The rescale (part 1): =ah_llm_cost::mix_rescale=, applied in =ah_rest_server::account_limits::plan_worth::plan_worth_rows= when weights are in force for the plan's provider and window, the row has a =cache_share= and the account was served the series; a rescaled =prior= row is not =unrescaled=. Each priors row has =cache_share= from its =cache_mix= (0.92 Claude, 0.96 ChatGPT, 0.75 Google as assumed; SuperGrok none).
     - [X] Specs: Credentials-Management.md § Plan cost ("Mix rescale": the operator's answer of 2026-11-29, the model, the hypotheses and what rules each out, the fit, whole-percent readings, minimum data, spread, comparison and verdict with the choice of the BIC, where the fit runs, versioning with the hypothesis and evidence, until the first fit; P10's row), Remote-LLM-Proxy.md § Metrics (the =plan= label), Account-Limits-Dashboard.md AL-AREQ12 and its design paragraph (weights recorded only under a supported hypothesis). The 2026-11-15 issue is updated and stays open.
-    - [ ] The first real weights: after the proxy host's deploy and several days of data within Prometheus's 15-day retention, export a fixture, run the =meter_weights= example and, only if its verdict supports a hypothesis under which the provider's accounts share the weights, record that pool's entry with its hypothesis and evidence in =plan-capacity-priors.toml= through a reviewed change; that commit resolves the 2026-11-15 issue and changes =no_meter_weights_are_recorded_before_the_fleet_fit=. A verdict for H3 or H3c needs a spec change first (a rescale by account or plan), and a 5-hour pool's entry states the pool's movement per window, since whole-percent readings of a window that starts at 0 and moves only a few quanta can bias its weights (§ Plan cost, "Mix rescale, whole-percent readings"). Manager's step, NEEDS-DEPLOY and data.
+    - [ ] The first real weights, the one step left: deploy the proxy host's =llm-api-proxy= with the counter; collect several days of data within Prometheus's 15-day retention; export a fixture and run the =meter_weights= example, which fits every hypothesis; then, only if its verdict supports a hypothesis under which the provider's accounts share the weights, record that pool's entry with its hypothesis and evidence in =plan-capacity-priors.toml= through a reviewed change; that commit resolves the 2026-11-15 issue and changes =no_meter_weights_are_recorded_before_the_fleet_fit=. A verdict for H3 or H3c needs a spec change first (a rescale by account or plan), and a 5-hour pool's entry states the pool's movement per window, since whole-percent readings of a window that starts at 0 and moves only a few quanta can bias its weights (§ Plan cost, "Mix rescale, whole-percent readings"). Manager's step, NEEDS-DEPLOY and data.
 
     Deploy: the proxy host's =llm-api-proxy= (the counter and its =plan= label) first; the hub's server carries the rescale and the hypothesis-checking loader but rescales nothing until an entry is recorded, so it can go out with M6b's pair. The CLI and the viewer are unchanged.
 
@@ -1083,7 +1146,7 @@
 
 ** M9f: One install path: Extensions installed through the verified transaction, =ah-extra.json= retired
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M9c
    :executor: nixos-ci-bare-002 (status-bar-m9b@ah-status-row; locked steps on arch)
    :END:
@@ -1093,16 +1156,18 @@
    Governing text: Extensions.md § Capability-bearing parts and grants and § Per-plugin update authorization (EX18); Plugin-Framework.md § Packaging: Plugins and Extensions (the =ah-extra.json= envelope retired into =extension.toml='s =[[ui_plugins]]=); REST-Service/API.md § Extensions.
 
 *** Deliverables
-    - [ ] A. The install path. =POST /api/v1/extensions/install= installs an Extension from a signed registry through =install_verified_extra= into the installing organization's owner grants record (a new table, =extension_owner_grants=), recording =extensions.<name>.installed=, =.parts= and =.grants= from the request's approvals, with the org's =extensions= fragment as the administrator ceiling; =POST /api/v1/extensions/install/plan= lists what each part requests first. Each =[[ui_plugins]]= part is staged into the plugin host's directory under its =ah-plugin.json= id and the host reloads; the install record keeps each plugin's manifest id with its part (=installed.ui-plugins=), beside the publisher. Agent skills ship as the Extension's =[[skills]]= and reach agents through the launch path's delivery, which replaces the X7d landing at install. =POST /api/v1/extensions/uninstall= removes the organization's record and unstages the plugins once no organization has it installed.
-    - [ ] B. =ah-extra.json= retired. =ExtraBundle=, =plugin_install.rs='s =install_extra=, =POST /api/v1/plugin/extras/{install,disable}=, =ah-agents='s =extras_install.rs= and the plugin host's =ah-extra.json= reader are removed; their tests move to the Extension install.
+    - [X] A. The install path. =POST /api/v1/extensions/install= installs an Extension from a signed registry through =install_verified_extra= into the installing organization's owner grants record (a new table, =extension_owner_grants=), recording =extensions.<name>.installed=, =.parts= and =.grants= from the request's approvals, with the org's =extensions= fragment as the administrator ceiling; =POST /api/v1/extensions/install/plan= lists what each part requests first. Each =[[ui_plugins]]= part is staged into the plugin host's directory under its =ah-plugin.json= id and the host reloads; the install record keeps each plugin's manifest id with its part (=installed.ui-plugins=), beside the publisher. Agent skills ship as the Extension's =[[skills]]= and reach agents through the launch path's delivery, which replaces the X7d landing at install. =POST /api/v1/extensions/uninstall= removes the organization's record and unstages the plugins once no organization has it installed.
+    - [X] B. =ah-extra.json= retired. =ExtraBundle=, =plugin_install.rs='s =install_extra=, =POST /api/v1/plugin/extras/{install,disable}=, =ah-agents='s =extras_install.rs= and the plugin host's =ah-extra.json= reader are removed; their tests move to the Extension install.
 
 *** Verification
     - test_name: an Extension installed through the one path
       file: =crates/ah-rest-server= tests with a real plugin host and a fixture Extension
       description: A signed fixture Extension with a =[[ui_plugins]]= part and an agent skill, installed through =POST /api/v1/extensions/install=, has its install, parts and grants records written in the organization's owner grants record, its plugin running under its manifest id, and its link resolved for that organization and no other; removing it stops the plugin and drops the link.
-      status: pending
+      status: passing (=extension_install_activation.rs= =an_extension_installed_through_the_one_path_runs_its_plugin_and_links_it=, landed in b19904bcb527)
       vacuity_guard: The running plugin is asserted through the host's plugin list, not the staging directory.
       negative_control: An artifact signed without an authenticated publisher account is refused =UnauthenticatedPublisher= and stages nothing.
+
+    - Landed: status-bar-m9b landed on =agents= in the consolidated landing as =b19904bcb527= (2026-11-29 18:34 UTC), with M9d.
 
     Notes for the reviewer (2026-11-27, status-bar-m9b):
     - =crates/ah-rest-server/src/extension_install.rs= (plan, install, update, uninstall, the grants view and changes), =handlers/extension_install.rs= (the routes), =crates/ah-local-db/src/extension_owner_grants.rs= and migration =20261127000300_extension_owner_grants= (SQLite and PostgreSQL; unserved on hosted PostgreSQL like the other single-tenant tables). =ah_extensions::GrantLayer::OrgOwnerRecord= classifies the record as an owner layer outside the =config-core= scopes, so no configuration layering changes.
@@ -1111,7 +1176,7 @@
     - Tests run on arch: =ah-extensions= (=ui_plugin_link=, =intent_capabilities=, =capability_grants=, =runtime_grant_projection=, =installed_update=), =ah-local-db= (=extension_owner_grants= on SQLite and PostgreSQL, =migration_policy=), =ah-plugin-protocol=, =ah-migrate=, =ah-rest-server= (=extension_install_activation= with the real supervised host, =extras_rest_lifecycle=, =plugin_tenancy_isolation=, =plugin_options_projection=).
 ** M9d: Server-hosted plugins linked to their installed Extensions and intent grants (INT-AREQ3, INT-AREQ5)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M9c, M9f
    :executor: nixos-ci-bare-002 (status-bar-m9b@ah-status-row; locked steps on arch)
    :END:
@@ -1121,32 +1186,35 @@
    Governing text: Intents.md § Capabilities ("Whose grant", "Approving", "Updating", "Revocation"); Extensions.md § Capability-bearing parts and grants and § Per-plugin update authorization (EX18); Plugin-Framework.md § Plugin Protocol (protocol 1.5).
 
 *** Deliverables
-    - [ ] 1. The link. Every plugin the server's plugin host runs is tied, through M9f's install record, to the installed Extension it belongs to: its name, publisher identity and =ui_plugin= part (manifest id → Extension, part path, publisher). A plugin with no installed Extension has no link.
-    - [ ] 2. The tenant's owner layer. A per-org owner grants record in the server's database, written only by the approve and revoke routes and authorized as an org admin, read through a new =TrustedScope= classified as Owner; the org's =DbOrg= fragment stays the administrator ceiling. Extensions.md § Capability-bearing parts and grants is amended to say so.
-    - [ ] 3. Install approval lists the intent forms. Installing an Extension shows its UI plugins' =capabilities.intents= requests with its other capability requests and records the approval, approved, narrowed or denied per request, in the org's owner grants record; a required form denied leaves the part =grant-blocked=. REST routes and =ah extensions= verbs list a plugin's requests and grants, approve, narrow, deny, and revoke one grant.
-    - [ ] 4. The WebUI approval screen. Install shows each plugin's requested capabilities, intent forms included, with approve, narrow, deny and revoke-one-grant. Its TaskDetails/Portal Storybook stories are written first.
-    - [ ] 5. The core's grant check. The supervisor's =intent/run= arm resolves the plugin's link and authorizes the intent's =intent.<form>= atom through =RuntimeGrantBroker= over the owner and administrator layers, for the scope the intent needs (a =viewed= session against the session the named viewer shows); an unlinked plugin, a missing or revoked grant, or a scope the grant does not cover is =not-granted=.
-    - [ ] 6. Updates and revocation. An update that widens a plugin's intent requests stays pending under =only-manual-update= and =auto-update-only-with-the-same-capabilities= until approved; revoking one grant refuses that form's next intent.
+    - [X] 1. The link. Every plugin the server's plugin host runs is tied, through M9f's install record, to the installed Extension it belongs to: its name, publisher identity and =ui_plugin= part (manifest id → Extension, part path, publisher). A plugin with no installed Extension has no link.
+    - [X] 2. The tenant's owner layer. A per-org owner grants record in the server's database, written only by the approve and revoke routes and authorized as an org admin, read through a new =TrustedScope= classified as Owner; the org's =DbOrg= fragment stays the administrator ceiling. Extensions.md § Capability-bearing parts and grants is amended to say so.
+    - [X] 3. Install approval lists the intent forms. Installing an Extension shows its UI plugins' =capabilities.intents= requests with its other capability requests and records the approval, approved, narrowed or denied per request, in the org's owner grants record; a required form denied leaves the part =grant-blocked=. REST routes and =ah extensions= verbs list a plugin's requests and grants, approve, narrow, deny, and revoke one grant.
+    - [X] 4. The WebUI approval screen. Install shows each plugin's requested capabilities, intent forms included, with approve, narrow, deny and revoke-one-grant. Its TaskDetails/Portal Storybook stories are written first.
+    - [X] 5. The core's grant check. The supervisor's =intent/run= arm resolves the plugin's link and authorizes the intent's =intent.<form>= atom through =RuntimeGrantBroker= over the owner and administrator layers, for the scope the intent needs (a =viewed= session against the session the named viewer shows); an unlinked plugin, a missing or revoked grant, or a scope the grant does not cover is =not-granted=.
+    - [X] 6. Updates and revocation. An update that widens a plugin's intent requests stays pending under =only-manual-update= and =auto-update-only-with-the-same-capabilities= until approved; revoking one grant refuses that form's next intent.
 
 *** Verification
     - test_name: the link and the grant check
       file: =crates/ah-rest-server= tests with a real plugin host and a fixture Extension
       description: A fixture Extension installed through the one install path, granted =intent.session.open-popup= for =viewed=, has its plugin's popup intent run for the viewer's session and refused for another session; the same plugin staged without an installed Extension is refused =not-granted=; revoking the grant refuses the next intent.
-      status: pending
+      status: passing (=plugin_intent_grants.rs=, landed in b19904bcb527)
       vacuity_guard: The granted intent is observed reaching its surface.
       negative_control: The manifest declaring the form without an approved grant is refused.
     - test_name: install approval and updates
       file: =crates/ah-extensions= tests (=intent_capabilities=, =installed_update=) and =crates/ah-rest-server/tests/extension_grants_routes.rs= (=an_update_that_widens_the_intents_waits_unless_the_policy_extends_grants=)
       description: Install lists the intent forms and records the approval; a denied optional form is not granted; an update widening the forms stays pending under the two policies and installs under =auto-update-always= within the ceiling.
-      status: pending
+      status: passing (=extension_grants_routes.rs= =an_update_that_widens_the_intents_waits_unless_the_policy_extends_grants= and the =ah-extensions= tests, landed in b19904bcb527)
       vacuity_guard: The recorded grant names exactly the approved atoms.
       negative_control: An approval recorded for another part grants nothing.
     - test_name: the tenant's owner layer and the approval screen
       file: =crates/ah-rest-server/tests/extension_grants_routes.rs= (=an_owners_approval_is_the_owner_layer_within_the_org_ceiling=); the screen's stories (=ExtensionGrants.stories.tsx=) and =webui/app/src/routes/(app)/__tests__/marketplace.install.test.tsx=
       description: An org admin's approval through the route is the owner layer the broker reads; a non-admin's approval is refused and writes nothing; an approval wider than the org's =DbOrg= ceiling grants only the ceiling. The screen lists a fixture plugin's requests with its intent forms, and approve, narrow, deny and revoke-one-grant each change the record the routes return.
-      status: pending
+      status: passing (=extension_grants_routes.rs= =an_owners_approval_is_the_owner_layer_within_the_org_ceiling=, =ExtensionGrants.stories.tsx= and =marketplace.install.test.tsx=, landed in b19904bcb527)
       vacuity_guard: The approved grant is observed through the broker, not only the record.
       negative_control: Another org's approval grants nothing to this org's plugin.
+
+    - Landed: status-bar-m9b landed on =agents= in the consolidated landing as =b19904bcb527= (2026-11-29 18:34 UTC), with M9f.
+    - Moved: the end-to-end popup test (a granted Extension's widget click opens the cost popup of the session's viewer) moved to M9e (manager, 2026-11-27), since opening the popup needs M9e's delivery to the session viewer, and from M9e to M9h by the operator's decision of 2026-11-29; it is M9h's "end to end from an Extension (M9d's verification, moved from M9e)".
 
     Notes for the reviewer (2026-11-27, status-bar-m9b):
     - Done in this change: the link (deliverable 1), the owner layer (2), install approval and the grants routes and =ah extensions grants= verbs (3), the WebUI approval screen with its stories (4), the core's grant check (5), and updates and per-grant revocation (6: =POST /api/v1/extensions/update=, =PUT /api/v1/extensions/{name}/grants=, =POST .../grants/revoke=, re-resolved by =ah_extensions::regrant_installed=).
@@ -1154,7 +1222,7 @@
 
 ** M9g: Extras renamed Extensions in the routes, the CLI, the code and the specs
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M9f
    :executor: nixos-ci-bare-002 (status-bar-m9b@ah-status-row; locked steps on arch)
    :END:
@@ -1164,14 +1232,15 @@
    Governing text: REST-Service/API.md § Extensions; CLI/extensions.md; the open items of =2026-09-25-Extensions.milestones.org= M3 to M6.
 
 *** Deliverables
-    - [ ] 1. The routes and the CLI. =/api/v1/extras*= is =/api/v1/extensions*= and =/api/v1/marketplace/extras= is =/api/v1/marketplace/extensions=, with =js-libs/rest-client= and the WebUI following; =ah extras= is no longer an alias of =ah extensions=. An alias is kept only for a client that cannot change with this repository, and the manager is told which.
-    - [ ] 2. The code and the specs. The remaining items of the Extensions rebranding plan's M3 to M6 (the =Extra*= types, the =extras_*= files, =RoleExtras.extras=, the =.ah/extras/= and =.ah/org/extras/= paths, help and UI text), checked off there as they land; the specs say Extensions throughout except where they record history.
+    - [x] 1. The routes and the CLI. =/api/v1/extras*= is =/api/v1/extensions*= and =/api/v1/marketplace/extras= is =/api/v1/marketplace/extensions=, with =js-libs/rest-client= and the WebUI following; =ah extras= is no longer an alias of =ah extensions=. An alias is kept only for a client that cannot change with this repository, and the manager is told which.
+    - [x] 2. The code and the specs. The remaining items of the Extensions rebranding plan's M3 to M6 (the =Extra*= types, the =extras_*= files, =RoleExtras.extras=, the =.ah/extras/= and =.ah/org/extras/= paths, help and UI text), checked off there as they land; the specs say Extensions throughout except where they record history. Done (2026-12-01): the last surfaces went with =status-bar-m9g2= (the website's browse call, =ExtraSku=, =ExtraCta=) and =status-bar-m9g3= (=listExtras=, the WebUI's =extras= tab ids, services, test ids and launch-options props, and the website's "Extras Marketplace" copy). Uses of the word left in the code mean something else (a notification's =payload.extras=, the migrations that read a retired =extras= key) or are local names (the TUI settings dialog's =extras= state); the platform repository's copy of the Marketplace view model keeps its names until =issues/2026-11-28-rename-the-platform-catalog-extras-route-once-its-clients-move.org= is done.
+    - [ ] 3. The temporary aliases go once the website is redeployed. The agent-harbor.com website's source calls =GET /api/v1/marketplace/extensions= and reads the browse response's =extensions= field; until the build that does is deployed, the server keeps =/api/v1/marketplace/extras= as an alias and sends the browse response's catalog under both =extensions= and the old =extras= (manager, 2026-12-01; REST-Service/API.md § Extensions; =issues/2026-11-28-drop-the-marketplace-extras-alias-once-the-website-calls-the-extensions-route.org=). Once it is deployed, the alias, the old field and their =ALLOWED= entry in the check are removed.
 
 *** Verification
     - test_name: no extras surface is left
-      file: a repository check run by the test suite
+      file: =crates/ah-extensions/tests/no_extras_surface.rs=
       description: No =ah-extra.json= reader, =/api/v1/extras= or =/api/v1/plugin/extras= route, =ah extras= alias or =Extra*= public type remains outside recorded history and the aliases the manager approved.
-      status: pending
+      status: passing (2026-12-01, =status-bar-m9g2=): written first and seen failing on agents (the website's =/marketplace/extras= call, =ExtraSku= twice, =ExtraCta=), passing after the rename; =ALLOWED= holds only the temporary =/api/v1/marketplace/extras= alias and its spec line (deliverable 3).
       vacuity_guard: The check finds a planted =/api/v1/extras= route.
       negative_control: History notes in milestones and dated spec notes are not reported.
 
@@ -1191,6 +1260,17 @@
     - [ ] 2. Delivery. A decided session popup or account switch is delivered to the live viewers of its session, the most recently focused first (=delivered= or =no-viewer=); the viewer opens the popup, or its account popup with Switch Account's confirmation and =to= preselected, and its window is brought forward as a dashboard's is.
     - [ ] 3. The app's fallback. With =no-viewer=, the app opens the session's task page at the matching panel through a new task-page parameter (=/tasks/<id>?panel=cost|context|account|version=).
     - [ ] 4. Confirmations from =os=. A popup (with =intents.from-links.session-popup = "ask"=) or an account switch from a link asks in the viewer that will run it, or in the app with none, before anything is delivered (the 500 ms arming, the 60 s timeout, one open at a time); the Electron app and =ah open= decide with =ah-intents= (and its Electron mirror) and hand the intent on.
+
+    Status note (2026-11-29): M9e is in progress, not completed. Its code is on
+    =agents=, and its verification is partly evidenced: the daemon, lease and
+    registry tests cover delivery, but the two-viewer test with the other
+    viewer's screen asserted unchanged is not written; the Electron route, policy
+    and timing tests cover the fallback and confirmations, but the task page's
+    =?panel=<cost|context|account>= parameter is not on =agents= (the
+    =m9e-webui= commit =27f64f06fa= is unverified), so the no-viewer fallback has
+    no page to open; the real URL handler test from =os= is not written. The
+    end-to-end test from an Extension moved to M9h, and the granted-popup path it
+    needs is M9h's first two deliverables.
 
 *** Verification
     - test_name: delivery to a viewer
@@ -1221,9 +1301,41 @@
     - test_name: end to end from an Extension (M9d's verification, moved here)
       file: an =ah-tui= test with the real plugin host and server, and a fixture Extension
       description: A granted Extension's widget click opens the cost popup of the session's viewer, and a refused intent changes nothing. Written once M9d and M9f have landed, with no stub and no skip.
-      status: waiting on M9d (its deliverables 1 and 5, and M9f part A, the install record it links through)
+      status: pending
       vacuity_guard: The granted click asserts the popup that opened.
       negative_control: Revoking the grant makes the next click refused.
+
+** M9h: Granted Extension intents reach the viewer, and M9d's end-to-end popup test
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M9d, M9e, M9f
+   :executor: status-bar-q2 (ah-status-row)
+   :END:
+
+   Split out of M9e by the operator's decision of 2026-11-29: a granted intent from an Extension reaches the viewer on the real path, and M9d's end-to-end popup test runs against it.
+
+   Governing text: Intents.md § Where the layer runs ("Dispatch", authoritative 2026-11-29); Plugin-Framework.md § Per-viewer slot content (protocol 1.4); Handling-AH-URL-Scheme.md § Intent delivery to session viewers.
+
+   Status (2026-12-01): in_progress. Landed: the viewed path (deliverable 1), as 6320f24a00f9 on agents. Its evidence: plugin_intent_grants 4/4 and ah-tui account_switch_picker 9/9, both on the merged base ce965cf7cf. Deliverable 2 (the any path) is built on the existing daemon channel (REST-Service/API.md, kind =viewerIntent=; Intents.md § Where the layer runs), and its unit tests pass. Open: the M9d end-to-end test (=plugin_intent_end_to_end=) runs the real host and the HTTP routes, including the grant revocation through =POST /extensions/{name}/grants/revoke=; its result is recorded in the verification items below.
+
+*** Deliverables
+    - [X] 1. The viewed path (landed as 6320f24a00f9 on agents, 2026-12-01; commit 2562558657). The core sends a decided intent for scope =viewed= back to the requesting viewer over its per-viewer plugin-frame stream, which the viewer already reads. The TUI takes it and applies it the way M9e's viewer intent does: the cost, context or account popup, or Switch Account's confirmation with =to= preselected. No new connection.
+    - [ ] 2. The any path. A decided intent for scope =any= (another session of the tenant) goes from the server to the user's daemon, which delivers it to that session's live viewer (=delivered=) or answers =no-viewer= so the app opens the task page at its panel. The spec does not yet say how the server reaches the daemon: that channel is specified first, in Intents.md, before it is built.
+    - [ ] 3. The core's answer. Until deliverables 1 and 2 land, a granted popup stays =unavailable= with the reason stated in Intents.md; after them, a granted popup in a live viewer is =run= and delivered, and a refused one changes nothing.
+
+*** Verification
+    - test_name: end to end from an Extension (M9d's verification, moved from M9e)
+      file: =crates/ah-rest-server/tests/plugin_intent_end_to_end.rs= with the fixture =crates/ah-rest-server/tests/fixtures/extension-intent=: the real plugin host and server, and the Extension installed through the one install path (M9f). The viewer is read from its per-viewer stream, as the TUI reads it; the TUI's own decoding of the event is tested by =account_switch_picker=.
+      description: A fixture Extension granted =intent.session.open-popup= for =viewed= has its widget click run the cost popup in the viewer that shows the session, through the real grant, delivery and viewer, with no stub and no skip. A refused intent changes nothing, and revoking the grant makes the next click refused.
+      status: pending
+      vacuity_guard: The granted click asserts the popup that opened.
+      negative_control: Revoking the grant makes the next click refused.
+    - test_name: the any path to a viewer
+      file: =crates/ah-server= tests of the daemon's own viewer registry (=dashboards::a_session_intent_reaches_the_viewer_that_shows_that_session_only=) and the =viewerIntent= answer in =crates/ah-rest-server= (=viewer_intent_wire_tests=, =session_answer_tests=). Not yet a daemon process with a real viewer attached.
+      description: A granted intent for another session is delivered to that session's viewer only; with no live viewer the answer is =no-viewer= and the task page opens at its panel.
+      status: pending
+      vacuity_guard: The other session's viewer is asserted unchanged.
+      negative_control: A grant for a session the plugin's viewer does not show is refused.
 
 ** M10: Leader key (LRK-AREQ2)
    :PROPERTIES:

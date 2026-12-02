@@ -670,7 +670,7 @@ fn clean_store_reports_every_format_and_no_failures() {
     assert_eq!(report["classes"], json!([]), "a clean store has no classes");
     assert_eq!(report["excluded"], json!([]));
     assert!(
-        totals["index_tokens"].as_u64().is_some_and(|tokens| tokens > 0),
+        totals["index_distinct_words"].as_u64().is_some_and(|words| words > 0),
         "the index-text phase ran"
     );
     // Every store's files are counted by extension, sessions or not.

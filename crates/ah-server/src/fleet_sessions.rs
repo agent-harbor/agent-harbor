@@ -18,8 +18,8 @@
 use ah_domain_types::SessionPriority;
 use ah_rest_api_contract::{ProblemDetails, Session};
 use ah_rest_server::fleet_upstream::{
-    FleetPtyFrame, FleetSession, FleetSessionChange, FleetTerminal, FleetTerminalOptions,
-    FleetUpstreamError,
+    FleetEventFrame, FleetPtyFrame, FleetSession, FleetSessionChange, FleetTerminal,
+    FleetTerminalOptions, FleetUpstreamError,
 };
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
@@ -177,6 +177,59 @@ impl UpstreamBroker {
             .get_json::<serde_json::Value>(&path)
             .await
             .map_err(|error| upstream_error(server, error))
+    }
+
+    /// `server`'s own event stream of `session_id`
+    /// (`GET /api/v1/sessions/{id}/events?{query}`, with `Last-Event-ID`
+    /// when given), over the pooled connection, frame by frame as the server
+    /// sends them. A session id a path segment would need escaped is refused
+    /// as unknown, as [`Self::fleet_session_history_page`] refuses it.
+    pub async fn fleet_session_events(
+        &self,
+        server: &str,
+        session_id: &str,
+        query: Option<&str>,
+        last_event_id: Option<&str>,
+    ) -> Result<futures_util::stream::BoxStream<'static, FleetEventFrame>, FleetUpstreamError> {
+        if session_id.is_empty()
+            || !session_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return Err(FleetUpstreamError::UnknownServer(server.to_string()));
+        }
+        let client = self.fleet_client(server)?;
+        let path = match query.filter(|query| !query.is_empty()) {
+            Some(query) => format!("/api/v1/sessions/{session_id}/events?{query}"),
+            None => format!("/api/v1/sessions/{session_id}/events"),
+        };
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(value) =
+            last_event_id.and_then(|id| reqwest::header::HeaderValue::from_str(id).ok())
+        {
+            headers.insert("last-event-id", value);
+        }
+        let stream = client
+            .open_event_stream_with_headers(&path, headers)
+            .await
+            .map_err(|error| upstream_error(server, error))?;
+        let frames = futures_util::stream::unfold(stream, |mut stream| async move {
+            loop {
+                match stream.next().await? {
+                    Ok(ah_rest_client::event_stream::SseItem::Event(event)) => {
+                        let frame = FleetEventFrame {
+                            event: event.event,
+                            id: event.id,
+                            data: event.data,
+                        };
+                        return Some((frame, stream));
+                    }
+                    Ok(ah_rest_client::event_stream::SseItem::Comment(_)) => continue,
+                    Err(_) => return None,
+                }
+            }
+        });
+        Ok(Box::pin(frames))
     }
 
     /// Claim `item_id` on `server` for `claimant` (its

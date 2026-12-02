@@ -62,8 +62,10 @@ use ah_connectivity::control_messages::{AttachErr, AttachOk, ControlMessage};
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_recorder::format::Record;
 
+use crate::dashboards::DashboardRefusal;
 use crate::recording_tail::RecordingTail;
 use crate::session_adoption::RecordedLifecycle;
+use ah_core::dashboard_wire::{DeliverOutcome, ViewerIntent};
 use ah_domain_types::session_handle::SessionName;
 use ah_rest_api_contract::{
     DAEMON_ATTACH_STREAM_CONTENT_TYPE, DAEMON_CHANNEL_HELLO_EVENT, DAEMON_CHANNEL_PATH,
@@ -141,6 +143,13 @@ pub trait LocalSessions: Send + Sync {
         _session_id: &str,
         _request: ah_rest_api_contract::ManagerDecisionDelivery,
     ) -> DaemonDiffAnswer {
+        not_served()
+    }
+
+    /// Deliver the decided `intent` to the live viewers of the session through
+    /// this machine's viewer registry, a delivery a server relays (the
+    /// `viewerIntent` request). The default serves none.
+    async fn viewer_intent(&self, _session_id: &str, _intent: ViewerIntent) -> DaemonDiffAnswer {
         not_served()
     }
 
@@ -2461,6 +2470,22 @@ fn handle_request(
                 .await
             });
         }
+        DaemonChannelRequest::ViewerIntent {
+            id,
+            session_id,
+            intent,
+        } => {
+            // A delivery to this machine's own viewers, only for a session this
+            // machine sends to this server, as for a manager decision.
+            let local = local.clone();
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
+            answer_json(client, device_id, id, "viewer intent", async move {
+                prompt_for_server(sent_there, async move {
+                    local.viewer_intent(&session_id, intent).await
+                })
+                .await
+            });
+        }
         DaemonChannelRequest::ClaimItem {
             id,
             session_id,
@@ -2503,6 +2528,26 @@ fn handle_request(
                 delete_for_server(local.as_ref(), &server, &session_id, sent_there).await
             });
         }
+    }
+}
+
+/// The status and body a `viewerIntent` answer carries: `delivered` or
+/// `no-viewer` (`specs/REST-Service/API.md`, daemon-channel kind
+/// `viewerIntent`), or the registry's refusal as a `400` with its code.
+fn viewer_intent_answer(outcome: Result<DeliverOutcome, DashboardRefusal>) -> DaemonDiffAnswer {
+    match outcome {
+        Ok(DeliverOutcome::Delivered { .. }) => DaemonDiffAnswer {
+            status: 200,
+            body: serde_json::json!({ "outcome": "delivered" }),
+        },
+        Ok(DeliverOutcome::NoViewer) => DaemonDiffAnswer {
+            status: 200,
+            body: serde_json::json!({ "outcome": "no-viewer" }),
+        },
+        Err(refusal) => DaemonDiffAnswer {
+            status: 400,
+            body: serde_json::json!({ "code": refusal.code, "message": refusal.message }),
+        },
     }
 }
 
@@ -2842,9 +2887,19 @@ pub struct AppStateLocalSessions {
     state: ah_rest_server::state::AppState,
     /// This machine's name, as every registration names it.
     host: Option<String>,
+    /// The viewer registry the dashboard socket serves, which the `viewerIntent`
+    /// request delivers into; `None` when the daemon has none, so no viewer is reached.
+    dashboards: Option<Arc<crate::dashboards::DashboardService>>,
 }
 
 impl AppStateLocalSessions {
+    /// Delivers `viewerIntent` requests through `dashboards`, the registry the
+    /// daemon's dashboard socket serves, so a viewer that socket registered is reached.
+    pub fn with_dashboards(mut self, dashboards: Arc<crate::dashboards::DashboardService>) -> Self {
+        self.dashboards = Some(dashboards);
+        self
+    }
+
     /// Over `state`, naming this machine by its device name
     /// ([`ah_device_id::reported_device_name`]: `AH_DEVICE_NAME`, else the
     /// host name), resolved once.
@@ -2858,7 +2913,11 @@ impl AppStateLocalSessions {
                  connected servers without a host; set AH_DEVICE_NAME"
             );
         }
-        Self { state, host }
+        Self {
+            state,
+            host,
+            dashboards: None,
+        }
     }
 }
 
@@ -2994,6 +3053,14 @@ async fn own_handle(
 
 #[async_trait::async_trait]
 impl LocalSessions for AppStateLocalSessions {
+    async fn viewer_intent(&self, session_id: &str, intent: ViewerIntent) -> DaemonDiffAnswer {
+        let Some(dashboards) = &self.dashboards else {
+            // No registry means no viewer of this machine's to reach.
+            return viewer_intent_answer(Ok(DeliverOutcome::NoViewer));
+        };
+        viewer_intent_answer(dashboards.deliver_to_session(session_id, &intent))
+    }
+
     async fn delete_session(&self, session_id: &str) -> Result<(), String> {
         ah_rest_server::handlers::sessions::delete_session_deleted_upstream(
             &self.state,
@@ -3744,6 +3811,7 @@ mod tests {
         let sessions = AppStateLocalSessions {
             state: local.clone(),
             host: None,
+            dashboards: None,
         };
 
         sessions
@@ -3825,6 +3893,7 @@ mod tests {
         let sessions = AppStateLocalSessions {
             state: local.clone(),
             host: Some("build-07".to_string()),
+            dashboards: None,
         };
         let described = sessions.describe("s-long").await.expect("the session is described");
         assert_eq!(described.status, SessionStatus::Running);
@@ -3874,6 +3943,7 @@ mod tests {
         let sessions = AppStateLocalSessions {
             state: local,
             host: Some("build-07".to_string()),
+            dashboards: None,
         };
 
         let named = sessions.describe("s-named").await.expect("the session is described");
@@ -4060,6 +4130,7 @@ mod tests {
         let sessions = AppStateLocalSessions {
             state: local.clone(),
             host: Some("Build-07".to_string()),
+            dashboards: None,
         };
 
         // Another host's scope, or a name a session here holds: kept.
@@ -4140,6 +4211,7 @@ mod tests {
         let sessions = AppStateLocalSessions {
             state: local,
             host: Some("build-07".to_string()),
+            dashboards: None,
         };
         for (id, name, replace) in [
             ("s-parent", Some("review-2"), false),

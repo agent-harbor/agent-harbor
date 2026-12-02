@@ -1,0 +1,67 @@
+#+TITLE: The session-supervision single-source checks fail on ZCode's resume literals and on the MiniMax Code / ZCode writer maps
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor =c3fc1d175b= (clean tree; =origin/agents= at the time), Linux, =CARGO_BUILD_JOBS=2=
+  :area: =ah-cli= =tests/session_supervision_registry_single_source.rs=, ZCode and MiniMax Code adapters
+  :END:
+
+* Expected
+
+  =specs/Agent-Session-Supervision.md= makes the recovery capability
+  registry (=ah_recovery_capability=) the single source of every agent's
+  resume spelling and of which agents have a session writer. The two checks
+  that hold the tree to that are expected to pass on a clean =agents= tree:
+
+  - =test_session_supervision_no_resume_flag_literal_outside_the_registry=:
+    no production source outside the registry hard-codes a resume flag.
+  - =test_session_supervision_registry_writer_maps_agree=: the agents with a
+    session-file reader, the agents with a forker writer and the registry
+    agree, apart from the excused ones.
+
+* Observed
+
+  =cargo test -p ah-cli --test session_supervision_registry_single_source=
+  on the clean tree: 4 passed, 2 failed.
+
+  - =test_session_supervision_no_resume_flag_literal_outside_the_registry=
+    reports five literals, all in ZCode, which landed after the check
+    (=35222f5063=, "ZCode session writer, forking and snapshot hooks"):
+
+    #+begin_example
+    crates/ah-agents/src/zcode.rs:629: cmd.arg("--resume").arg(id);
+    crates/ah-agents/src/zcode.rs:649: cmd.arg("--resume").arg(id);
+    crates/ah-agents/src/zcode.rs:1347: value_after(&argv, "--resume") == Some("sess_abc"),
+    crates/ah-agents/src/zcode.rs:1378: value_after(&args(&headless_resume), "--resume") == Some("sess_abc"),
+    crates/ah-agents/src/zcode_session/schema_template.rs:69: .args(["--resume", ABSENT_SESSION_ID, "--prompt", "schema template"])
+    #+end_example
+
+    The last three lines are test code. =zcode.rs= keeps its tests inline,
+    which the check's "production part" does not tell apart.
+
+  - =test_session_supervision_registry_writer_maps_agree=: "the writer maps
+    disagree: session-file only [MinimaxCode], forker only [Zcode]". MiniMax
+    Code has a session-file reader but no forker writer, and ZCode has a
+    forker writer that the session-file map does not list:
+
+    #+begin_example
+    session_file={"AntiGravity", "ClaudeCode", "Codex", "Gemini", "Goose", "Grok", "MinimaxCode", "OpenCode", "Qwen"}
+    forker={"AntiGravity", "ClaudeCode", "Codex", "Gemini", "Goose", "Grok", "OpenCode", "Qwen", "Zcode"}
+    ahr_import={"ClaudeCode", "Codex", "Gemini", "Goose", "Grok", "OpenCode", "Qwen"}
+    excused={"AntiGravity"}
+    #+end_example
+
+  The first check also appears in the larger list of
+  =issues/2026-11-17-140-ah-cli-tests-fail-on-a-clean-agents-tree-on-nixos-ci-bare-002.org=,
+  with no cause. Since then nothing on =origin/agents= has touched =zcode.rs=,
+  the check or =session_writer_registry.rs=.
+
+* Not the cause
+
+  Found while checking a change to the dormant-session relaunch
+  (=issues/2026-11-25-a-relaunch-after-a-server-restart-starts-a-new-claude-conversation.org=).
+  That change first added a sixth literal, in =passthrough_args.rs=; it now
+  renders the resume through the registry. With it the check reports the
+  same five ZCode lines, and the writer maps check fails the same way.

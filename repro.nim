@@ -593,7 +593,7 @@ package agentHarbor:
     ## koffi's `cnoke --prebuild` configures a CMake build whenever it finds no
     ## prebuilt binary. Those are the runtime fetches this pin exists to
     ## prevent. `appium`'s own postinstall,
-    ## `scripts/autoinstall-extensions.js`, is NOT among them, despite being
+    ## `scripts/autoinstall-extras.js`, is NOT among them, despite being
     ## the obvious suspect: read from the pinned tarball, it installs
     ## extensions only when npm is given `--drivers=`/`--plugins=`, and with
     ## neither set it prints "No drivers or plugins to automatically install"

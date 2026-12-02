@@ -92,7 +92,7 @@ const createViewProps = (overrides?: Partial<DraftCardViewProps>): DraftCardView
     onAgentSelectionsChange: overrides?.onAgentSelectionsChange ?? (() => {}),
     onSubmit: overrides?.onSubmit ?? (() => {}),
     onRemove: overrides?.onRemove ?? (() => {}),
-    launchExtras: overrides?.launchExtras ?? [],
+    launchExtensions: overrides?.launchExtensions ?? [],
     onApplyLaunchOptions: overrides?.onApplyLaunchOptions ?? (() => {}),
     specSuggestions: overrides?.specSuggestions ?? defaultSpecSuggestions,
   };
@@ -351,5 +351,58 @@ export const SaveStatusError: Story = {
     selectedBranch: 'main',
     canSubmit: true,
     saveStatus: 'error',
+  }),
+};
+
+/**
+ * A draft whose required fields are missing: the validation errors under
+ * the prompt, Go disabled.
+ */
+export const WithValidationErrors: Story = {
+  args: createViewProps({
+    draftId: 'draft-invalid-1',
+    prompt: '',
+    agentSelections: [],
+    selectedRepository: null,
+    selectedBranch: '',
+    canSubmit: false,
+    saveStatus: 'saved',
+    validationErrors: ['Prompt is required', 'Select at least one model', 'Select a repository'],
+  }),
+};
+
+/** A long prompt: the text area grows and wraps it. */
+export const LongPrompt: Story = {
+  args: createViewProps({
+    draftId: 'draft-long-1',
+    prompt:
+      'Implement a comprehensive authentication system with OAuth2, JWT tokens, refresh token rotation, rate limiting, brute force protection, and integration with multiple identity providers including Google, GitHub, and Microsoft. Also add audit logging for all authentication events and implement a session management dashboard.',
+    agentSelections: [{ model: 'Claude 3.5 Sonnet', instances: 1 }],
+    selectedRepository: {
+      id: '1',
+      name: 'agent-harbor',
+      url: 'https://github.com/agent-harbor/agent-harbor.git',
+    },
+    selectedBranch: 'main',
+    canSubmit: true,
+    saveStatus: 'saved',
+  }),
+};
+
+/** The keyboard-selected draft in the task feed: its selection border. */
+export const Selected: Story = {
+  args: createViewProps({
+    draftId: 'draft-selected-1',
+    prompt: 'Update documentation for API endpoints',
+    agentSelections: [{ model: 'Claude 3 Haiku', instances: 1 }],
+    selectedRepository: {
+      id: '1',
+      name: 'agent-harbor',
+      url: 'https://github.com/agent-harbor/agent-harbor.git',
+    },
+    selectedBranch: 'main',
+    canSubmit: true,
+    isSelected: true,
+    saveStatus: 'saved',
   }),
 };

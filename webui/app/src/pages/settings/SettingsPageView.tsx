@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The Settings page's View: the tab row and each tab's panel (general and
- * the theme chooser, voice, keyboard, agents, active agents, extras and their
+ * the theme chooser, voice, keyboard, agents, active agents, Extensions and their
  * per-scope defaults, telemetry, the badge), drawn from its ViewModel. Every
  * read and write goes through the ViewModel's services
  * (`pages/settings/services.ts`): the live API in the route, the stand-ins
@@ -17,10 +17,11 @@ import {
   createResource,
   createSignal,
   For,
+  type JSX,
   onCleanup,
+  onMount,
   Show,
   useContext,
-  type JSX,
 } from 'solid-js';
 import { buildDisabledCard } from '@agent-harbor/rest-client';
 import { ThemeList } from '~/components/common/ThemeList';
@@ -41,10 +42,10 @@ import { TelemetryBadgeSettings } from '~/components/telemetry/TelemetryBadgeSet
 import { TelemetryHealthSettings } from '~/components/telemetry/TelemetryHealthSettings';
 import { CapabilityPolicySettings } from '~/components/settings/CapabilityPolicySettings';
 import type {
-  ExtrasListResponse,
-  ExtraDefaultsResponse,
-  ExtraEnablementEntry,
-  ExtraOptionsScope,
+  ExtensionsListResponse,
+  ExtensionDefaultsResponse,
+  ExtensionEnablementEntry,
+  ExtensionOptionsScope,
   VoiceCallChunkResponse,
   VoiceCallEventResponse,
   UserVoicePreferences,
@@ -69,6 +70,8 @@ import type {
 } from '@agent-harbor/webui-shared/viewmodel/voice-vm';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
+import { ThisDeviceNotifications } from '../../components/settings/ThisDeviceNotifications';
+import { createThisDeviceVM } from '../../lib/push/push-devices';
 import { SETTINGS_TABS as TABS, type SettingsPageVM } from './settings-page-vm';
 import type { SettingsServices } from './services';
 
@@ -260,6 +263,9 @@ export function SettingsPageView(props: { vm: SettingsPageVM }): JSX.Element {
           <Show when={activeTab() === 'voice'}>
             <VoiceSettings />
           </Show>
+          <Show when={activeTab() === 'notifications'}>
+            <NotificationsSettings />
+          </Show>
           <Show when={activeTab() === 'keyboard'}>
             <KeyboardSettings />
           </Show>
@@ -269,10 +275,10 @@ export function SettingsPageView(props: { vm: SettingsPageVM }): JSX.Element {
           <Show when={activeTab() === 'active'}>
             <ActiveAgentsSettings />
           </Show>
-          <Show when={activeTab() === 'extras'}>
+          <Show when={activeTab() === 'extensions'}>
             <div class="space-y-10">
-              <ExtrasSettings />
-              <ExtrasDefaultEditors />
+              <ExtensionsSettings />
+              <ExtensionsDefaultEditors />
             </div>
           </Show>
           <Show when={activeTab() === 'capability-policy'}>
@@ -293,6 +299,16 @@ export function SettingsPageView(props: { vm: SettingsPageVM }): JSX.Element {
       </div>
     </SettingsServicesContext.Provider>
   );
+}
+
+/**
+ * The Notifications tab (specs/Phone-PWA.md § Push): this device's Web Push,
+ * loaded when the tab opens. Permission is asked only from its Turn on button.
+ */
+function NotificationsSettings() {
+  const vm = createThisDeviceVM(services().push);
+  onMount(() => void vm.load());
+  return <ThisDeviceNotifications vm={vm} />;
 }
 
 function VoiceSettings() {
@@ -1140,23 +1156,25 @@ function ActiveAgentsSettings() {
 }
 
 /**
- * Extras settings panel (EX5 / D9).
+ * Extensions settings panel (EX5 / D9).
  *
- * Views and edits the effective default Extras set via the `/api/v1/extras`
+ * Views and edits the effective default Extensions set via the `/api/v1/extensions`
  * REST endpoints (list / add / remove). The `installed` and `clamped` diagnostics
  * from the list response are surfaced as badges so the operator can see which
  * defaults are backed by the local store and which the monotonic policy floor
- * clamped. See `specs/Extras.md`.
+ * clamped. See `specs/Extensions.md`.
  */
-function ExtrasSettings() {
+function ExtensionsSettings() {
   const svc = services();
-  const [extras, { refetch }] = createResource<ExtrasListResponse>(() => svc.api.listExtras());
+  const [extensions, { refetch }] = createResource<ExtensionsListResponse>(() =>
+    svc.api.listExtensions(),
+  );
   const [newExtra, setNewExtra] = createSignal('');
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
 
   /** The list, or nothing while the read failed (a failed resource throws when read). */
-  const list = () => (extras.error ? undefined : extras());
+  const list = () => (extensions.error ? undefined : extensions());
   const installedSet = createMemo(() => new Set(list()?.installed ?? []));
   const clampedSet = createMemo(() => new Set(list()?.clamped ?? []));
 
@@ -1171,7 +1189,7 @@ function ExtrasSettings() {
       setNewExtra('');
       await refetch();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to add Extra');
+      setError(err instanceof Error ? err.message : 'Failed to add Extension');
     } finally {
       setBusy(false);
     }
@@ -1185,7 +1203,7 @@ function ExtrasSettings() {
       await svc.api.removeExtra(name);
       await refetch();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to remove Extra');
+      setError(err instanceof Error ? err.message : 'Failed to remove Extension');
     } finally {
       setBusy(false);
     }
@@ -1194,9 +1212,9 @@ function ExtrasSettings() {
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-base font-semibold text-heading">Extras</h2>
+        <h2 class="text-base font-semibold text-heading">Extensions</h2>
         <p class="mt-1 text-sm text-secondary">
-          Manage the default Extras applied to new tasks. Adds and removes edit the user-scoped{' '}
+          Manage the default Extensions applied to new tasks. Adds and removes edit the user-scoped{' '}
           <code>[extensions] default</code> set.
         </p>
       </div>
@@ -1216,7 +1234,7 @@ function ExtrasSettings() {
           value={newExtra()}
           onInput={event => setNewExtra(event.currentTarget.value)}
           placeholder="extra-name[@version]"
-          aria-label="Extra name to add"
+          aria-label="Extension name to add"
           class="input flex-1"
         />
         <button
@@ -1228,18 +1246,23 @@ function ExtrasSettings() {
         </button>
       </form>
 
-      <Show when={!extras.loading} fallback={<p class="text-sm text-secondary">Loading Extras…</p>}>
+      <Show
+        when={!extensions.loading}
+        fallback={<p class="text-sm text-secondary">Loading Extensions…</p>}
+      >
         <Show
-          when={!extras.error}
+          when={!extensions.error}
           fallback={
             <div
               role="alert"
               class="flex items-center gap-3 text-sm text-status-error-text"
-              data-testid="extras-list-error"
+              data-testid="extensions-list-error"
             >
               <span>
-                The Extras could not be read:{' '}
-                {extras.error instanceof Error ? extras.error.message : String(extras.error)}
+                The Extensions could not be read:{' '}
+                {extensions.error instanceof Error
+                  ? extensions.error.message
+                  : String(extensions.error)}
               </span>
               <button type="button" class="btn btn-secondary btn-sm" onClick={() => void refetch()}>
                 Retry
@@ -1250,7 +1273,7 @@ function ExtrasSettings() {
           <div class="space-y-3">
             <Show
               when={(list()?.default.length ?? 0) > 0}
-              fallback={<p class="text-sm text-secondary">No default Extras configured.</p>}
+              fallback={<p class="text-sm text-secondary">No default Extensions configured.</p>}
             >
               <For each={list()?.default ?? []}>
                 {name => (
@@ -1290,7 +1313,7 @@ function ExtrasSettings() {
   );
 }
 
-const DEFAULT_SCOPES: ExtraOptionsScope[] = ['org', 'team', 'workspace', 'repo'];
+const DEFAULT_SCOPES: ExtensionOptionsScope[] = ['org', 'team', 'workspace', 'repo'];
 
 /** Parse a `key=value,key2=value2` options string into an option map. */
 function parseOptionsInput(raw: string): Record<string, string> {
@@ -1309,25 +1332,25 @@ function parseOptionsInput(raw: string): Record<string, string> {
  * Per-scope default editors (EX17 / EX16 disabled card).
  *
  * A scope picker (`org` / `team` / `workspace` / `repo`) selects the target; the
- * editor reads that scope's enabled set (`GET /api/v1/extras/defaults`) and edits
- * it (`PUT /api/v1/extras/defaults`), writing the `extensions.<name>.enabled` (and any
+ * editor reads that scope's enabled set (`GET /api/v1/extensions/defaults`) and edits
+ * it (`PUT /api/v1/extensions/defaults`), writing the `extensions.<name>.enabled` (and any
  * `extensions.<name>.options.<key>`) keys of the `extensions` fragment at that scope. A
- * disabled Extra in the set renders its EX16 remediation card in place of the row.
- * See `specs/Extras-Marketplace-WebUI.md` §"Per-Workspace / Per-Repository
+ * disabled Extension in the set renders its EX16 remediation card in place of the row.
+ * See `specs/Extensions-Marketplace-WebUI.md` §"Per-Workspace / Per-Repository
  * Default Editors".
  */
 /**
- * The per-scope Extras default editors (EX17 / EX16), a panel of the Extras
+ * The per-scope Extensions default editors (EX17 / EX16), a panel of the Extensions
  * tab. On its own (a component story) it takes its services as a prop.
  */
-export function ExtrasDefaultEditors(props: { services?: SettingsServices } = {}) {
+export function ExtensionsDefaultEditors(props: { services?: SettingsServices } = {}) {
   const svc = props.services ?? services();
-  const [scope, setScope] = createSignal<ExtraOptionsScope>('org');
-  const [defaults, { refetch }] = createResource<ExtraDefaultsResponse, ExtraOptionsScope>(
+  const [scope, setScope] = createSignal<ExtensionOptionsScope>('org');
+  const [defaults, { refetch }] = createResource<ExtensionDefaultsResponse, ExtensionOptionsScope>(
     scope,
     async currentScope => {
       try {
-        return await svc.api.getExtraDefaults(currentScope);
+        return await svc.api.getExtensionDefaults(currentScope);
       } catch {
         // Keep the editor usable even when the scope cannot be read.
         return { scope: currentScope, enabled: [] };
@@ -1348,12 +1371,12 @@ export function ExtrasDefaultEditors(props: { services?: SettingsServices } = {}
     try {
       const options = parseOptionsInput(newOptions());
       const entry = Object.keys(options).length > 0 ? { name, options } : { name };
-      await svc.api.setExtraDefaults({ scope: scope(), add: [entry] });
+      await svc.api.setExtensionDefaults({ scope: scope(), add: [entry] });
       setNewName('');
       setNewOptions('');
       await refetch();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to enable Extra');
+      setError(err instanceof Error ? err.message : 'Failed to enable Extension');
     } finally {
       setBusy(false);
     }
@@ -1364,23 +1387,23 @@ export function ExtrasDefaultEditors(props: { services?: SettingsServices } = {}
     setBusy(true);
     setError(null);
     try {
-      await svc.api.setExtraDefaults({ scope: scope(), remove: [name] });
+      await svc.api.setExtensionDefaults({ scope: scope(), remove: [name] });
       await refetch();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to disable Extra');
+      setError(err instanceof Error ? err.message : 'Failed to disable Extension');
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div class="max-w-2xl space-y-6" data-testid="extras-default-editors">
+    <div class="max-w-2xl space-y-6" data-testid="extensions-default-editors">
       <div>
         <h2 class="text-base font-semibold text-heading">Default editors</h2>
         <p class="mt-1 text-sm text-secondary">
-          Toggle Extras into a scope's enabled set with per-scope option overrides. Edits write the{' '}
-          <code>extensions.&lt;name&gt;.enabled</code> keys of the <code>extensions</code> fragment
-          at the chosen scope.
+          Toggle Extensions into a scope's enabled set with per-scope option overrides. Edits write
+          the <code>extensions.&lt;name&gt;.enabled</code> keys of the <code>extensions</code>{' '}
+          fragment at the chosen scope.
         </p>
       </div>
 
@@ -1392,7 +1415,7 @@ export function ExtrasDefaultEditors(props: { services?: SettingsServices } = {}
           id="defaults-scope"
           aria-label="Default editor scope"
           value={scope()}
-          onChange={event => setScope(event.currentTarget.value as ExtraOptionsScope)}
+          onChange={event => setScope(event.currentTarget.value as ExtensionOptionsScope)}
         >
           <For each={DEFAULT_SCOPES}>{s => <option value={s}>{s}</option>}</For>
         </select>
@@ -1413,7 +1436,7 @@ export function ExtrasDefaultEditors(props: { services?: SettingsServices } = {}
           value={newName()}
           onInput={event => setNewName(event.currentTarget.value)}
           placeholder="extra-name[@version]"
-          aria-label="Extra name to enable"
+          aria-label="Extension name to enable"
           class="input flex-1"
         />
         <input
@@ -1443,7 +1466,7 @@ export function ExtrasDefaultEditors(props: { services?: SettingsServices } = {}
             fallback={<p class="text-sm text-secondary">No defaults at this scope.</p>}
           >
             <For each={defaults()?.enabled ?? []}>
-              {(entry: ExtraEnablementEntry) => {
+              {(entry: ExtensionEnablementEntry) => {
                 const card = buildDisabledCard(entry);
                 return (
                   <Show

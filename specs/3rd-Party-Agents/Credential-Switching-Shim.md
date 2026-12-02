@@ -102,9 +102,13 @@ One JSON object per line. The proxy sends:
 and the shim answers with `{"type": "switched", "session", "generation",
 "written": [{"path", "sha256"}]}` once every file is in place, or
 `{"type": "failed", "session", "generation", "reason"}`. `generation`
-increases with every order of the session; the shim refuses an order that is
+increases with every order on the channel; the shim refuses an order that is
 not newer than the newest it applied (`stale_generation`), so a delayed order
-never undoes a newer switch. `path` is relative to the agent's configuration
+never undoes a newer switch. A channel's orders are applied one at a time,
+each finished before the next is read, and a new channel of the session is
+opened only after the old one has ended
+([§ Remote-mode link](#remote-mode-link)), so no order of an old channel is
+still being written when a newer channel's first order arrives. `path` is relative to the agent's configuration
 root the launch chose (the session home, `CODEX_HOME`, `GROK_HOME`,
 `GOOSE_PATH_ROOT`); the shim refuses an absolute path, a `.` or `..`
 component, and a path with a symbolic link among its existing directories
@@ -131,10 +135,14 @@ not a plain name or not a regular file is refused before anything is
 written. A shim that predates `lock` refuses such an order (`bad_message`),
 so it is substituted. `reason` starts with a stable code
 (`wrong_session`, `bad_key`, `stale_generation`, `unsupported_method`,
-`no_files`, `invalid_path`, `path_escapes_root`, `not_a_regular_file`,
+`no_files`, `several_files`, `invalid_path`, `path_escapes_root`, `not_a_regular_file`,
 `invalid_mode`, `not_an_object`, `io`, `bad_message`) and names paths only.
 Every check runs before any file is written or any directory created, so a
-refused order changes nothing.
+refused order changes nothing. An order names exactly one file, because one
+rename is the only write that is atomic: a shim refuses an order with more
+than one (`several_files`), so a failure can never leave a login half
+replaced. A login that spans several files needs a protocol that stages and
+publishes them as one generation before any writer sends such an order.
 
 ## Sequence
 

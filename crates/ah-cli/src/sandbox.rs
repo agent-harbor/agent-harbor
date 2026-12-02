@@ -1824,7 +1824,7 @@ impl SandboxRunArgs {
         // -- ah agent start`) whose `$AH_HOME` this sandbox makes read-only:
         // write the built-in Extensions' on-disk copies from this side first
         // (`specs/Extensions.md` § "Built-in Extensions").
-        crate::extras_resolve::prewarm_builtin_extensions();
+        crate::extensions_resolve::prewarm_builtin_extensions();
 
         let SandboxRunArgs {
             sandbox_type,
@@ -7266,6 +7266,8 @@ fn external_pty_relay_recorder_config(
         // A relay serves no agent upgrade: it has no runner to fence.
         input_gate: None,
         handover: None,
+        // A relay spawns no agent, so there is no session cgroup to join.
+        session_cgroup_join: None,
         // Best-effort finalization, the value every other production
         // construction site takes via `Default`; the one exception is ACP
         // `terminal/create` in `ah-agents`, which spawns and owns its command

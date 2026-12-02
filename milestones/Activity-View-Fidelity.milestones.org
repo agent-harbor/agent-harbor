@@ -99,8 +99,9 @@
    :END:
 *** Deliverables
     - Session header (model, plan, cwd, version), status line (elapsed, tokens, interrupt hint), permission mode, effort; event-time timestamps instead of the literal =14:22=/=14:30=; unknown context/cost shown as unknown; user prompt and final reply attributed correctly.
+    - A turn that ends with stop reason =tool_use= is a turn boundary with its token counts, not a completed card ([[file:../specs/Activity-View-Fidelity.md][Activity-View-Fidelity.md]] § Native States, =idle=); =convertTurnCompleteEvent= in =webui/shared/src/hooks/useActivityTimeline.ts= today gives every turn end a =completed= card.
 *** Verification
-    - =timestamps_come_from_events= (controlled clock), =unknown_context_not_zero_percent=, =finished_command_not_running=, =user_prompt_stays_in_timeline=, =final_reply_not_thought=, plus the AF-M1 moment tests turning green.
+    - =timestamps_come_from_events= (controlled clock), =unknown_context_not_zero_percent=, =finished_command_not_running=, =user_prompt_stays_in_timeline=, =final_reply_not_thought=, =test_tool_use_turn_end_is_not_a_completion= (=webui/app/src/hooks/__tests__/useActivityTimeline.test.ts=, committed as =it.fails=; the fix flips it), plus the AF-M1 moment tests turning green.
 
 ** AF-M6: Edits and diffs, plan mode, todos, errors, compaction, idle, resume
    :PROPERTIES:

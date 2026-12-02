@@ -732,27 +732,38 @@ bounded per session, and refused for third-party grants.
 ### Preflight token-budget gate and exactly-once egress accounting
 
 Before an inference request is forwarded upstream, the proxy runs a **preflight
-budget gate**:
+budget gate**. An inference request here is each generation the provider can
+bill: an HTTP inference request, and each generation a recognized long-lived
+transport carries (each `response.create` message on a Responses WebSocket), so
+a socket admitted once cannot start further generations unreserved. A WebSocket
+upgrade by itself reserves nothing.
 
 1. **Estimate** the maximum tokens the call can consume (prompt tokens already
    present plus the request's `max_tokens`/output cap).
 2. **Reserve** that maximum against the authoritative usage ledger (the
    `usage_ledger` in
-   [Platform-Commercial.md](../platform/specs/Platform-Commercial.md#5-standalone-billing-service-ah-billing),
-   keyed by the **proxy-minted logical-call id** — the same stable id the retry
-   lineage and the reconcile step (4) use — **not** by the client-supplied
-   idempotency key, which agents may omit. Keying on the logical-call id makes a
-   keyless retry reserve **once** (a client-key-only reservation would double-reserve
-   when the agent sends no key); the client idempotency key, when present, is recorded
-   alongside for cross-checking but is not the reservation key). If the reservation
-   would exceed the session/grant budget, the request is **blocked** with a typed
-   `budget_exceeded` error before any bytes egress.
+   [Platform-Commercial.md](../platform/specs/Platform-Commercial.md#5-standalone-billing-service-ah-billing)),
+   once per **attempt**, keyed by the **proxy-minted logical-call id** and the
+   attempt number — the retry lineage the reconcile step (4) uses — **not** by the
+   client-supplied idempotency key, which agents may omit. A logical call is one
+   request the agent sent: the proxy mints its id when the request arrives and keeps
+   it for every attempt the proxy itself makes of that request (a replay after a
+   `429` or a lost connection, a move to another account). A request the agent sends
+   again is a new logical call unless it carries the client idempotency key of an
+   open one; the proxy never infers a retry from an equal body, which would merge
+   two deliberate identical calls. Each attempt reserves on its own because the
+   provider may bill every attempt that reached it: an attempt refused before any
+   byte reached the provider releases its reservation, and one whose response was
+   lost stays reserved as `outcome_unknown` until its usage is known. If a
+   reservation would exceed the session/grant budget, the attempt is **blocked**
+   with a typed `budget_exceeded` error before any bytes egress.
 3. **Stream-enforce output caps** while relaying the response, aborting the upstream
    stream if the output exceeds the reserved cap.
-4. **Reconcile on completion:** replace the reservation with the provider's
-   authoritative usage from the response, keyed by `(logical-call id, provider
-request id, idempotency key)` so a retry or duplicate reconciles the same ledger
-   row exactly once rather than double-counting.
+4. **Reconcile on completion:** replace each attempt's reservation with that
+   attempt's authoritative usage from the provider, keyed by `(logical-call id,
+attempt, provider request id)`, so a repeated observation of one attempt
+   reconciles its ledger row exactly once, while two attempts the provider billed
+   are two charges of the same logical call.
 
 Persisting the provider request id, client idempotency key, and retry lineage on the
 `LlmRequest` (above) is what makes reconciliation exactly-once across retries and
@@ -1435,7 +1446,11 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
     answered revoked, expired or unknown, or the expiry passed) is written
     at once, before the refusal is answered, so a rejected token is never
     in the file a later start loads. A write that fails is logged at `warn`
-    and tried again with the next change. A crash can lose at most the
+    and tried again with the next change, except that a removal that cannot
+    be written deletes the file instead (an unlink needs no free space): a
+    later start then loads no last good answers rather than one the proxy
+    knows to be revoked, and the next write that succeeds recreates the
+    file from memory. A crash can lose at most the
     additions of the last 5 seconds; each lost token is asked about again
     at its next use, and is refused `503` only if the server is also
     unreachable then.
@@ -2556,8 +2571,11 @@ compaction delivers each record once, live.
     so without the stored binding a restarted hub refused the stream of every
     idle session until its agent's next request. A binding still lasts its
     day after the device token or user it came from is revoked, across a
-    restart as in memory. Only the bindings are stored: a restart still loses
-    the records the hub held, which the device's recording keeps.
+    restart as in memory. Without [LRC-AREQ7](#lrc-areq7)'s
+    `llm-proxy.persist-usage` (off by default), only the bindings are stored: a
+    restart still loses the records the hub held, which the device's
+    recording keeps. With it on, the hub also commits each usage record as a
+    database row before it answers the post, and a restart loses none.
   - Each owner has its own quota of sessions and bytes per organization (its
     records and the live channel's buffered copies of them). An owner over it
     drops only its own least recently used session, so no owner's traffic
@@ -2578,7 +2596,12 @@ compaction delivers each record once, live.
   refused. A reader
   whose stream fell behind, or whose session's backlog was cut, gets a gap
   marker (`source: gap`, which marks its figures partial), then the backlog
-  again. A recorded remote-mode launch
+  again. A loss before the hub can see it gets the same marker: the proxy
+  numbers each capture session's records (`seq`, from 1, kept across a proxy
+  restart with the backlog), so a record dropped by the queue or the backlog, or
+  held by a hub that restarted without [LRC-AREQ7](#lrc-areq7)'s persistence, leaves a hole the reader sees as a missing
+  `seq`, and the reader marks its figures partial from that record on. A
+  recorded remote-mode launch
   reads that stream with its own credential for the hub, reconnecting as the
   next item says, and passes only `remote-proxy` records on: a direct launcher
   (`ah <agent>`) hands its in-process recorder the feed, and `ah agent record` (the
@@ -2663,6 +2686,89 @@ compaction delivers each record once, live.
   and takes as output the larger of its output count and ⌈characters / 4⌉ of the
   text, thinking and tool input it streamed (the tokenizers of LRC-AREQ4 count
   the prompt on demand and are not used here); it is marked `estimated`.
+
+<a id="lrc-areq7"></a>
+
+#### LRC-AREQ7: The hub can keep the proxy's usage records in its database, off by default `[status:approved]`
+
+Operator decision of 2026-12-01: "persistence should be optional and disabled
+by default". It settles the open question of
+`issues/2026-12-01-proxy-usage-records-are-lost-on-a-hub-restart-or-when-no-recorder-reads-them.org`
+(a variant of its option 1).
+
+**Outcome.** With the hub setting `llm-proxy.persist-usage` on
+([Configuration.md § `[llm-proxy]` Section (server)](Configuration.md#llm-proxy-section-server)),
+a usage record the hub has answered for is never lost: neither a hub
+restart nor a session that no recorder reads loses it. With the setting off,
+which is the default, nothing changes from [LRC-AREQ1](#lrc-areq1): a
+restart loses the records no reader has taken, and the reader sees the loss as
+a `seq` gap and marks its figures partial.
+
+With the setting on:
+
+- **Committed before the answer, all or nothing.** The hub writes the
+  records of each post `POST /api/v1/llm-proxy/usage` as rows of its database
+  (`llm_proxy_usage_records`) with one batched
+  `INSERT … ON CONFLICT DO NOTHING` in one transaction, and answers only after
+  that transaction commits. The answer covers every record of the post or
+  none: the hub never answers `200` for a post part of which is not
+  committed. A post it did not answer `200` is re-posted from the proxy's
+  backlog, as today.
+- **One row per request.** A row is unique on (organization, session,
+  `requestId`) and keeps the proxy's `seq`, the capture session, the owner and
+  the record as posted. A record whose row already exists is a re-post: it is
+  answered `200` and counted in `accepted` (taken), and is neither stored nor
+  forwarded again, as the in-memory de-duplication does today. The proxy drops
+  a batch on any final `4xx`, so a duplicate is never refused.
+- **The hub answers before the proxy gives up.** The hub gives the commit at
+  most 5 seconds, half of the proxy's 10-second post limit, and answers `503`
+  with `Retry-After` when it cannot commit within it (the write lock not taken
+  in time, the database failing); it answers `429` with `Retry-After` when its
+  writer is saturated and it does not try. Both are transient to the proxy,
+  which keeps the items at the front of its backlog and posts them again. A
+  busy hub never answers a final `4xx`, which would drop the batch. No commit
+  the hub waits for outlasts the proxy's limit, so the proxy never re-posts a
+  batch the hub is still committing.
+- **A refused record has a stable code.** A record the hub refuses for what
+  it is (a malformed item, as REST-Service/API.md lists) refuses its post with
+  `400` and the code `llm_usage_item_invalid`, naming the item's index, in
+  either mode. The proxy splits such a batch in halves and posts them again,
+  to isolate the record and keep the others, and logs the code and message.
+- **Notices are not rows.** A capture session's opening notice (an item
+  without `record`) makes or refreshes the session's binding, which the hub
+  already stores (LRC-AREQ1, "A binding outlasts a hub restart"); it is not
+  written as a usage row.
+- **A retention bound.** A row is deleted `llm-proxy.usage-retention-days`
+  days after it was written (default 30), and with its session. The in-memory bounds of LRC-AREQ1 still bound the live channel;
+  they no longer drop what is stored.
+- **Readers resume from the rows.** After a restart the hub serves a session's
+  stored rows on `GET /api/v1/sessions/{id}/events`, ordered by capture
+  session and `seq`, before the live records, so the device recorder and the
+  WebUI receive what the hub took before it restarted. Readers count each
+  request id once, as they do for a replay today, so a resumed stream adds
+  nothing twice. A record the proxy never delivered is still a `seq` gap.
+
+The proxy side does not change in either mode: it posts, re-posts and numbers
+records as LRC-AREQ1 says. With the setting off, the `seq` gap is the only
+trace of a record the hub lost.
+
+A highly available hub needs the setting on. Its replicas hold no state outside
+the database (FHA-AREQ3 of
+[Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md), "The
+hub holds no state outside its database"), and FHA-M10's cross-replica fan-out
+of usage records defers to this requirement, so an HA deployment turns
+`llm-proxy.persist-usage` on.
+
+**Rationale.** About six hub restarts on 2026-11-30 left the hub and the
+WebUI with 12 of about 5,650 exchanges the proxy served in one hour: the hub
+kept the records only in memory (`ProxyUsageBus`), and a record became durable
+only when a device recorder read it. Persistence costs a database write per
+post, so a hub whose sessions all have recorders can leave it off.
+
+**Observation.** The hub's integration test posts records with the setting on,
+restarts the hub between the post and the read, and reads every record back
+on the session's event stream; the same test with the setting off reads a
+`seq` gap marker instead.
 
 <a id="lrc-areq2"></a>
 

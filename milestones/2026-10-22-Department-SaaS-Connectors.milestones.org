@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Operator decisions of 2026-11-15 (relayed by fm-mgr) recorded: M7a is completed (both Spec Changes approved). Unblocked now, in this order: M7f (decision E: shielding in the session's LLM proxy), then the M4-M6 parts decided by Q (WebUI credentials decide proposals on single-user servers, with a no-sandbox-reach test; M6) and R (credential status API and the role spend envelope; M6). Operator decisions of 2026-11-19 (relayed by fm-mgr) recorded: H (a connector credential declares its vault service, which its placeholder names; built 2026-11-19 with M7c's vault binding load, M7c's text approved 2026-11-21), write scopes (a second, write-scoped credential only the executor receives; M7e) and cookie stores (masked in the Linux sandbox; built 2026-11-20 with decision Q's cookie half, M6; text approval pending). Next in order: M7d (brokered launch), then M7e (fresh-sandbox executor, I, with the executor-only write credential), then M4's approved-call execution, which waits on M7e. Decision J approved 2026-11-27 by operator (relayed by fm-mgr), option (a): M7b built the chat-binding fallback for proposal decisions 2026-11-27 through the function the grantee resolver uses, stated as not reachable today (its spec text approved 2026-11-28 by operator, relayed by fm-mgr). P and O (M5 staging drafts, M6's eight write tools) are blocked pending approval of the capability-model proposal, written 2026-11-16 in Department-SaaS-Connectors.md § Capabilities and Grant Bundles for Connector Tool Calls and Organizational-Context.md § Capabilities and grant bundles (Spec Changes in M5 and M6, approval pending; eight open questions listed there). The M4-M6 webhook and polling triggers are decided (L, N) and wait on GW8 of the Graph-Workflows-and-Triggers plan (:external_prereqs:). Decision X: the broker only, no sandbox allowlist from allowed_egress_hosts. M8: the out-of-uid TPWI broker extended to connector hosts with a tenant-vault handoff, a platform spec change outside M7; its spec is approved (2026-11-29 by operator (relayed by fm-mgr)) and implementation is starting. Decision S is implemented (2026-11-17, M4): a built-in connector's ah-mcp-connector is started only from beside ah, and every distribution ships it there (spec text approved 2026-11-21; no Nix or platform package was built to check it). Decision K is implemented (2026-11-17, M4 and M5): the accounting-operations and marketing-operations practice Extensions, in Enabled-Practices.md, and the finance-suite (with xero-accounting) and marketing-suite presets. Operator approvals of 2026-11-21 (relayed by fm-mgr) recorded: every Spec Changes entry of M7c, M7d and M7e (all three completed), and M4's and M5's entries other than the approved-execution entries (digest group 8, `268832785c`) and the capability-model proposal (group 11, `57323a2887`); the group 9 scope cuts were approved as the current scope with their gaps filed as issues. Operator rulings of 2026-11-23 (relayed by fm-mgr) recorded: group 8 (the M4/M5 approved-execution entry, `268832785c` with its option-4 rewrite, and the approved text it edits) is approved; decision R's credential status is to report executor credentials with a `role` field (`session` / `executor`), a versioned REST contract change specified and built test-first in M6; WordPress.com takes option 2 (no session credential; `wordpress.posts.list` and the scheduled-queue read run through the executor as approved calls), built test-first in M5; and decision N's QuickBooks poll got a design directive instead of an option: every connector operation, reads and writes, interactive or scheduled, maps to a granular capability whose admin policy (unattended / approval / denied) decides, to be written into a revision of the capability-model proposal (group 11), which stays pending, and the poll is not built until it is approved. M4 and M5 stay `partially_completed` (open deliverables and Outstanding Tasks). The capability-model proposal was approved 2026-11-28 by operator (relayed by fm-mgr), as a whole with the four rulings of that day (its entries in M4, M5, M6 and M7). Still `approval: pending`: every M7f entry, the other M6 entries and M5's WordPress.com entry. A live check of the seven OAuth providers needs registered OAuth applications (human step).
-  :last_updated: 2026-11-27
+  :next_steps: Operator decisions of 2026-11-15 (relayed by fm-mgr) recorded: M7a is completed (both Spec Changes approved). Unblocked now, in this order: M7f (decision E: shielding in the session's LLM proxy), then the M4-M6 parts decided by Q (WebUI credentials decide proposals on single-user servers, with a no-sandbox-reach test; M6) and R (credential status API and the role spend envelope; M6). Operator decisions of 2026-11-19 (relayed by fm-mgr) recorded: H (a connector credential declares its vault service, which its placeholder names; built 2026-11-19 with M7c's vault binding load, M7c's text approved 2026-11-21), write scopes (a second, write-scoped credential only the executor receives; M7e) and cookie stores (masked in the Linux sandbox; built 2026-11-20 with decision Q's cookie half, M6; text approval pending). Next in order: M7d (brokered launch), then M7e (fresh-sandbox executor, I, with the executor-only write credential), then M4's approved-call execution, which waits on M7e. Decision J approved 2026-11-27 by operator (relayed by fm-mgr), option (a): M7b built the chat-binding fallback for proposal decisions 2026-11-27 through the function the grantee resolver uses, stated as not reachable today (its spec text approved 2026-11-28 by operator, relayed by fm-mgr); M7b is completed (landed 2026-11-29, `be610611c7`). P and O (M5 staging drafts, M6's eight write tools) are blocked pending approval of the capability-model proposal, written 2026-11-16 in Department-SaaS-Connectors.md § Capabilities and Grant Bundles for Connector Tool Calls and Organizational-Context.md § Capabilities and grant bundles (Spec Changes in M5 and M6, approval pending; eight open questions listed there). The M4-M6 webhook and polling triggers are decided (L, N) and wait on GW8 of the Graph-Workflows-and-Triggers plan (:external_prereqs:). Decision X: the broker only, no sandbox allowlist from allowed_egress_hosts. M8: the out-of-uid TPWI broker extended to connector hosts with a tenant-vault handoff, a platform spec change outside M7; its spec is approved (2026-11-29 by operator (relayed by fm-mgr)) and implementation is starting. Decision S is implemented (2026-11-17, M4): a built-in connector's ah-mcp-connector is started only from beside ah, and every distribution ships it there (spec text approved 2026-11-21; no Nix or platform package was built to check it). Decision K is implemented (2026-11-17, M4 and M5): the accounting-operations and marketing-operations practice Extensions, in Enabled-Practices.md, and the finance-suite (with xero-accounting) and marketing-suite presets. Operator approvals of 2026-11-21 (relayed by fm-mgr) recorded: every Spec Changes entry of M7c, M7d and M7e (all three completed), and M4's and M5's entries other than the approved-execution entries (digest group 8, `268832785c`) and the capability-model proposal (group 11, `57323a2887`); the group 9 scope cuts were approved as the current scope with their gaps filed as issues. Operator rulings of 2026-11-23 (relayed by fm-mgr) recorded: group 8 (the M4/M5 approved-execution entry, `268832785c` with its option-4 rewrite, and the approved text it edits) is approved; decision R's credential status is to report executor credentials with a `role` field (`session` / `executor`), a versioned REST contract change specified and built test-first in M6; WordPress.com takes option 2 (no session credential; `wordpress.posts.list` and the scheduled-queue read run through the executor as approved calls), built test-first in M5; and decision N's QuickBooks poll got a design directive instead of an option: every connector operation, reads and writes, interactive or scheduled, maps to a granular capability whose admin policy (unattended / approval / denied) decides, to be written into a revision of the capability-model proposal (group 11), which stays pending, and the poll is not built until it is approved. M4 and M5 stay `partially_completed` (open deliverables and Outstanding Tasks). The capability-model proposal was approved 2026-11-28 by operator (relayed by fm-mgr), as a whole with the four rulings of that day (its entries in M4, M5, M6 and M7). Still `approval: pending`: every M7f entry, the other M6 entries and M5's WordPress.com entry. A live check of the seven OAuth providers needs registered OAuth applications (human step).
+  :last_updated: 2026-11-29
   :current_milestone: M7f
   :executive_summary: Turnkey SaaS connectors and extension presets (--with <connector>) for Finance & Billing (Stripe, QuickBooks, Xero, Mercury/Brex), Marketing & CRM (HubSpot, Salesforce, GA4/Search Console, CMS/Social), and Legal & Knowledge (Google Workspace, Notion, DocuSign/PandaDoc), with vault OAuth/credential brokering, outbound secret shielding, write-gated tool approval proposals, and webhook triggers.
   :status: active
@@ -1053,7 +1053,7 @@
 
 ** M7b: Proposal Decisions Resolve Principals Through the Org Identity Chain
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M3
    :complexity: small
    :END:
@@ -1066,8 +1066,9 @@
    proposal route, and a single-user server's decisions carry no JWT
    principal (see Notes under M7). Built 2026-11-27; every deliverable and
    Verification entry is done. Its Spec Changes text was approved
-   2026-11-28 by operator (relayed by fm-mgr); the milestone is completed
-   once its commits are on `origin/agents`.
+   2026-11-28 by operator (relayed by fm-mgr), and its commits reached
+   `origin/agents` 2026-11-29 in the consolidated landing `be610611c7`, so
+   the milestone is completed.
 
 *** Deliverables
     - [x] (Decision J (a).) In `crates/ah-rest-server/src/handlers/proposals.rs` `approver_for`, map an authenticated principal to an org person by the identity chain of Organizational-Context.md § Identity-resolution chain: `person_for_account(sub)` first, then the principal's active chat bindings in the caller's tenant (`ChatBindingStore::list_for_user`) through `OrgContext::person_for_bindings`. Use one shared function with `DefaultGranteeResolver` (`crates/ah-rest-server/src/grantee_resolver.rs`) instead of a second copy, so the two resolvers cannot drift.
@@ -2138,7 +2139,7 @@
 
 *** Deliverables
     - [x] Filter `tools/list` (M7a, completed 2026-11-15).
-    - [ ] The chat-binding fallback for proposal decisions (M7b; decision J taken 2026-11-27, option (a)). Built 2026-11-27 through the function `DefaultGranteeResolver` uses; its spec text approved 2026-11-28 by operator (relayed by fm-mgr).
+    - [x] The chat-binding fallback for proposal decisions (M7b, completed 2026-11-29; decision J taken 2026-11-27, option (a)). Built 2026-11-27 through the function `DefaultGranteeResolver` uses; its spec text approved 2026-11-28 by operator (relayed by fm-mgr).
     - [x] The SaaS egress broker (M7c) and brokered launch materialization, lifting operator decision C (M7d); decisions F and G taken 2026-11-15, H 2026-11-19. M7c and M7d completed 2026-11-21 (spec text approved 2026-11-21 by operator, relayed by fm-mgr).
     - [x] Approved-call execution against stdio connectors in a fresh sandbox, `http`/`sse` connector servers staying refused (M7e; decision I taken 2026-11-15, the executor-only write credential 2026-11-19). Built 2026-11-20 with the executor-only write credential; M7e completed 2026-11-21 (spec text approved 2026-11-21 by operator, relayed by fm-mgr).
     - [ ] Live shielding of connector data in the LLM proxy (M7f; decision E taken 2026-11-15; unblocked).
@@ -3170,6 +3171,7 @@
     - [x] Package `google-workspace-docs`, `notion-knowledge`, `docusign-pandadoc-legal` and the `legal-suite` preset under `ah-lib/extensions/` (manifest, skill and README each; the preset a manifest and README), as built-in Extensions, without the tools that wait on decision O (next item). `legal-suite` depends on exactly the three connectors; it names no practice, so decision K does not govern it.
     - [ ] (Was blocked on decision O. The capability model, approved 2026-11-28 by operator (relayed by fm-mgr), names each tool's capability. Since 2026-11-27 the tools wait on the approval of their own spec text: § Legal and knowledge connector handlers, "Write tools", agent-proposed, `approval: pending`, Spec Changes below. `gdocs.suggestions.create` also waits on the operator question "What `gdocs.suggestions.create` sends", Outstanding Tasks. The text gives seven tools their rule, arguments, request, result and executor credential, and gives the three connectors an `access_mode` option, default `write-gated`. The build is test-first, Verification below.) Every write tool, each of whose approval category is conditional, two-category or unstated: `gdocs.comments.reply` and `gdocs.suggestions.create` ("`legal.approve` for legal folders"); `pandadoc.documents.create_from_template`, `docusign.envelopes.create_draft`, `pandadoc.documents.send` and `docusign.envelopes.send` (the row's column "`legal.approve` / `publication.approve`" covers the drafts as well as the sends); and `notion.pages.update` and `notion.databases.create_row` (the column offers both categories and the row states none). Until O is decided no manifest tier names them (the gateway refuses them as unclassified), no handler lists them in any mode (the server answers `-32602`) and no function sends one.
     - [x] Implement the Legal & Knowledge MCP connector handlers (`google-workspace`, `notion`, `docusign-pandadoc`): Drive folder listings, Google Docs as Markdown with suggested edits inline and comment threads, Sheets ranges; Notion search, page properties, database rows with an edited-after filter and a one-way Markdown mirror (bidirectional mirroring's write half is decision O, above); the PandaDoc intake queue and document details; the clause diff against `ah-lib/templates/Commercial-Terms-Quote-And-SLA.md` as pure functions (`split_clauses`, `clause_diff`, `line_diff`). The skills direct the agent to file contracts under `departments/legal/msas/` and Notion mirrors under `departments/ops/inbox/notion/`; the server writes no file (as M4 and M5 resolved).
+    - [ ] `notion.databases.query` includes rows edited at the `edited_after` instant (§ Legal and knowledge connector handlers): send Notion's `on_or_after`, not `after`, in `query_database`'s `last_edited_time` filter, and describe the argument as "rows edited at or after this instant", so a mirror resuming from its checkpoint does not skip rows that share it; extend `notion_pages_mirror_to_markdown_and_database_rows_flatten` to assert the filter.
     - [ ] (Blocked on approval of the per-tenant host template, § Manifest Validation Rules.) DocuSign's per-account base URI host as an egress host and an API base the handler can reach; until then `docusign-pandadoc-legal` declares only `account.docusign.com` and the DocuSign tools send nothing. Its listing function is tested in process.
     - [ ] (Unspecified; Outstanding Tasks.) Downloading counterparty PDFs into `departments/legal/msas/`.
     - [ ] (Waits on the approval of § Legal and knowledge connector handlers, "Write tools", Spec Changes below. M7e is completed. Partly built 2026-11-29, test-first ahead of approval at the coordinating manager's direction: slice S1, Notion. `notion-knowledge` has its `access_mode` option, its two `knowledge.write` rules and `notion-write-token`; the `notion` handler lists `notion.pages.update` and `notion.databases.create_row` in `write-gated` mode only and runs them, through `update_page_properties` and `create_database_row`, only as an approved execution; Verification below. Slice S2, PandaDoc, built the same way 2026-11-30: `docusign-pandadoc-legal` has its `access_mode` option, the `contracts.draft` rule of `pandadoc.documents.create_from_template`, the `contracts.send` rule of `pandadoc.documents.send` and `pandadoc-write-oauth`; the `docusign-pandadoc` handler lists both in `write-gated` mode only and runs them, through `create_document_from_template` and `send_document`, only as an approved execution. Not built: the Google Workspace slice (`gdocs.comments.reply` and its ancestor walk) and the DocuSign slice (S3), which extend the same tests.) Write functions for the legal writes and executing an approved one, with each connector's `[[executor_credentials]]`: `google-workspace-write-oauth` (`drive`), `notion-write-token`, `pandadoc-write-oauth` (`read`, `write`) and `docusign-write-oauth` (`signature`). The DocuSign functions are tested in process only, and an approved DocuSign call sends nothing until the per-tenant host template exists.
@@ -4138,11 +4140,13 @@
      the driver's slice I3) waits on the platform's TPWI M31 (ledger part 9).
    - The launcher's application of the third-party confinement profile, and
      the credential-broker hand-off to the session's LLM proxy, wait on
-     Sandbox-Profiles SBP-M10 (lift condition 2). *Open item, not assigned:*
-     SBP-M10 lists the profile application but not the credential-broker
+     Sandbox-Profiles SBP-M10 (lift condition 2). The credential-broker
      hand-off to the session's LLM proxy (TPWI rule 11, last paragraph: no
-     launcher passes a credential broker to that proxy today), so which
-     milestone owns that hand-off is an open question with fm-mgr.
+     launcher passes a credential broker to that proxy today) belongs to
+     SBP-M10 by operator ruling 2026-11-29 (relayed by fm-mgr), and the sbp
+     driver builds it; the SBP-M10 deliverable and verification row for it
+     are being added in the Sandbox-Profiles plan on branch `sbp` (commit sha
+     to follow). M8 does not build it.
 
 *** Deliverables
     - [X] Propose the platform spec change (Third-Party-Web-Integration.md: the out-of-uid broker serves the hosts of a session's connector bindings, and how the tenant vault hands their credentials to it) and the matching amendments of `specs/Department-SaaS-Connectors.md` § Credential Vault Acquisition and Egress Brokering and § `--with` Selection; get a human's approval before any implementation (Spec Changes entries below). Drafted 2026-11-27 (agent-proposed, with nine open questions in the platform text); revised 2026-11-28 to the operator's answers to all nine (operator, 2026-11-27 (relayed by fm-mgr)), with the matching amendments of `specs/Sandbox-Profiles.md` (the profile's second port) and of the platform text's consent and egress-class sections (the four Spec Changes entries below); revised again 2026-11-28 to the operator's rulings on the four drafter's proposals (operator, 2026-11-28 (relayed by fm-mgr): the reverse direction not adopted, sole holding withdraws the members' decrypt access, the widened profile is `third_party_native_minimal_v2`, the dropped Extension selection is M8's); revised a third time 2026-11-28 to the operator's ruling on the one point that revision left open (operator, 2026-11-28 (relayed by fm-mgr): under a third-party grant the session's own `[[credentials]]` are bound nowhere, so connector access goes only through approved calls, which alone use `_v2`'s second port; the forward check protects against the agent and prompt injection and is advisory against a determined first-party user); no question is open, and one consequence the drafter derived from decisions 2 and 14 was flagged for the operator's confirmation (under a third-party grant the frozen binding list is kept with the session's record on the REST server that runs its approved calls, not in a platform-signed record). Done 2026-11-29: the proposal as a whole, that consequence included, approved 2026-11-29 by operator (relayed by fm-mgr) (platform 62b9fb3, 59ee20c and ccef306; agent-harbor b0c0e103dc, c2a72e1eaf and e2c7d11ef1); every Spec Changes entry below is approved.
@@ -4184,6 +4188,37 @@
       description: Slice A, remote-executor route of the real ah binary: under a third-party grant the built-in quickbooks-accounting is refused as a credentialed connector on both remote executor kinds (vm, devcontainer), before the shield-pattern refusal
       status: passing
       negative_control: Without the grant the same launch is refused only by the shield-pattern check, not as a third_party_no_store session
+    - test_name: a_third_party_grant_refuses_an_unattended_connector_read
+      file: crates/ah-cli/src/extras/gateway.rs
+      description: Slice C. Under a third-party grant (trust class third-party-no-store) a read-tier connector call that the policy makes unattended (standard preset) is refused with a tool error naming the grant, rule 10 and the capability, through the production proxy in front of a real stub connector process; nothing reaches the connector or the proposal store, with a session id and without one (TPWI connector hosts rule 10; DSC M8 item 7)
+      status: passing
+      negative_control: a_trusted_local_session_keeps_unattended_connector_calls_as_before, the same read in a trusted-local session, is forwarded and answered by the connector
+    - test_name: a_third_party_grant_refuses_a_connector_read_that_needs_approval
+      file: crates/ah-cli/src/extras/gateway.rs
+      description: Slice C. Under a third-party grant a read whose policy effect is approval is refused by the same rule, not forwarded and not held, because a held read cannot be executed yet
+      status: passing
+    - test_name: a_third_party_grant_holds_an_unattended_connector_write_for_approval
+      file: crates/ah-cli/src/extras/gateway.rs
+      description: Slice C. Under a third-party grant a write-gated call whose policy effect is unattended (tier:write_gated = unattended) is held as a proposal (proposal_queued) and never reaches the connector. It passed before slice C too, because the gateway holds every write-gated call and the server's policy settlement of an unattended write is not built; it guards the rule when that settlement lands
+      status: passing
+    - test_name: a_third_party_grant_keeps_a_denied_connector_call_denied
+      file: crates/ah-cli/src/extras/gateway.rs
+      description: Slice C. Under a third-party grant a denied read and a denied write keep the capability policy's refusal (naming the capability); nothing is held or forwarded
+      status: passing
+    - test_name: a_trusted_local_session_keeps_unattended_connector_calls_as_before
+      file: crates/ah-cli/src/extras/gateway.rs
+      description: Slice C negative control. In a trusted-local session an unattended read is forwarded to the connector and its answer reaches the agent, and a write-gated call under tier:write_gated = unattended is held as a proposal and never forwarded, as before slice C
+      status: passing
+    - test_name: a_third_party_grant_makes_an_unattended_connector_effect_approval
+      file: crates/ah-extensions/src/connector_capability.rs
+      description: Slice C. connector_call_effect turns unattended into approval under a third-party grant and keeps approval and denied
+      status: passing
+      negative_control: For a trusted-local session every effect is returned unchanged
+    - test_name: e2e_a_third_party_grant_refuses_connector_reads_and_holds_writes
+      file: crates/ah-cli/tests/connector_gateway_cli.rs
+      description: Slice C end to end, through the ah binary and the real REST server under the standard preset. With AH_THIRD_PARTY_GRANT in the gateway's environment a read is refused naming rule 10 and a write is held by the server as a proposal; with the launcher's --session-trust-class third-party-no-store and no marker the read is refused the same way; no call under the grant reaches the stub connector's server
+      status: passing
+      negative_control: The same read through a gateway with neither the marker nor the flag (trusted-local) runs on the stub connector's server, and it is the only tools/call that server receives
 
 *** Spec Changes
     - spec: platform/specs/Third-Party-Web-Integration.md
@@ -4300,6 +4335,442 @@
           accepted: the key is at rest on the host under the broker account,
           so its rotation procedure is part of the custody work (slice H2).
           Governs deliverable 2's tenant-vault handoff.
+    - Slice C (2026-11-29): the connector tool gateway's hold under a
+      third-party grant (TPWI § Department SaaS connector hosts through the
+      out-of-uid broker, rule 10, first bullet, and "What the hold protects";
+      DSC M8 item 7). `connector_capability::connector_call_effect` gives a
+      connector call's effective effect from the policy's effect and the
+      session's trust class: under `third-party-no-store` `unattended`
+      becomes `approval`, and `approval` and `denied` are kept. The gateway's
+      `Interceptor::on_read` decides through it, so under the grant a
+      read-tier call is never forwarded: a `denied` one keeps its refusal,
+      and any other (and a gateway with no session id, hence no copy) gets a
+      tool error naming the grant and rule 10, because a held read cannot be
+      executed yet. M7f's `a_tokenized_argument_is_refused_in_a_third_party_no_store_session`
+      is amended to match: its untokenized read controls now reach the
+      connector only in a trusted-local session, and under the grant they
+      are refused by rule 10, not by the token check. Write-gated calls are unchanged: the gateway sends every
+      one to `POST /api/v1/proposals`, which holds it, since the server's
+      policy settlement of an `unattended` write is not built. Trusted-local
+      sessions are unchanged.
+    - Where the grant signal comes from, and what it does not protect
+      against. The gateway's class is `--session-trust-class`, which the
+      launch writes into the agent's MCP configuration
+      (`gateway_launch::wrap_connector_servers`, from the launcher's own
+      `AH_THIRD_PARTY_GRANT`), over the marker in the gateway's own
+      environment as a floor. Both reach the gateway through the agent,
+      which starts it as an MCP server, so a compromised agent process can
+      start the gateway without them, or the connector's server without the
+      gateway. The hold is therefore the agent's MCP route, not a boundary
+      against such a process; against it the binding enforcement is the
+      credential's absence (F3 refuses every credentialed connector under a
+      grant, so a connector that launches there holds none) and the server's
+      own hold of write-gated calls. The platform text says the hold is
+      enforced "outside the agent: the connector tool gateway and the
+      approval proposals"; the gateway half runs as the agent's child, under
+      its uid. Recorded as the platform issue
+      `platform/issues/2026-11-29-the-connector-hold-is-said-to-run-outside-the-agent-but-the-gateway-is-the-agents-own-child.md`;
+      the existing
+      `issues/2026-11-21-the-connector-broker-proxy-secret-does-not-separate-the-agent-from-its-own-connector-servers.org`
+      is the same separation gap for the M7d broker's proxy secret.
 
 *** Outstanding Tasks
     - [X] Slice A: the F3 launch refusal counts `[[executor_credentials]]`, so an executor-only connector (`quickbooks-accounting`) is refused under a third-party grant on every launch path (Implementation Details). Done 2026-11-29. This fixes `issues/2026-11-27-a-third-party-session-launches-a-connector-that-declares-only-executor-credentials.org`, whose file is deleted with the fix (metacraft-dev-guidelines recording-issues policy: closing an issue is deleting its file); the regression test it asked for beside `a_third_party_no_store_session_follows_the_decided_broker_rule` is `an_executor_only_connector_is_refused_in_a_third_party_no_store_session` (Verification).
+    - [X] Slice C: under a third-party grant the connector tool gateway never runs a connector call unattended: a read-tier call is refused naming rule 10 (a held read cannot run yet) and a write-gated call is held (Implementation Details, Verification). Done 2026-11-29.
+    - [ ] Server half of rule 10: when `POST /api/v1/proposals` gains policy settlement (`proposal_executed`, DSC § "What each effect does to a connector call"), it must settle no call of a session under a third-party grant, deciding the grant from its own record of the session (DSC M8 item 3, decision D6, not built), never from the gateway; and when held reads become executable, the gateway holds a read under the grant instead of refusing it.
+
+** M9: Gated-Executor Manifest and Wrapped Upstream stdio MCP
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7e
+   :complexity: medium
+   :END:
+
+   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approved 2026-12-01 by ZK (drop-in package); DI1 to DI8 are settled.
+   First because the existing machinery nearly supports it (decision DI3): the unclassified-tool rule, the gateway and the M7e executor already gate a connector's stdio MCP server. Estimate 2.5 to 3.5 engineer-weeks with the schema.
+
+
+*** Deliverables
+    - [ ] Validation rules 8 and 9 (risk tags agree with tiers; no `resource` template over a multipart body) and the risk tag in the `gate.operations` envelope.
+    - [ ] The `gate_schema = 1` tables (`[[gate_routes]]`, `[[gate_graphql]]`, `[[gate_batches]]`, `[[gate_clis]]`, `[[gate_commands]]`, `[[gate_mcp_tools]]`), `auth` and `placeholder_shape` on credentials, and their validation rules, in `crates/ah-extensions/src/schema.rs`, with the capability requests the part adapters derive.
+    - [ ] `[[gate_mcp_tools]]`: the gateway maps an upstream tool to an operation, hides and refuses unmapped upstream tools, pins `tools_digest` and reports drift once.
+    - [ ] The wrapped stdio server's `env` for proxy use and a digest-pinned command inside the Extension payload, run by the M7e executor with the executor credential.
+    - [ ] A built-in Extension of one service wrapping that vendor's own MCP server, as the proof.
+
+*** Verification
+    - test_name: test_gate_manifest_validation_refuses_each_rule
+      file: crates/ah-extensions/tests/gate_manifest.rs
+      description: One manifest per validation rule 1 to 7 of the section: each refused with the entry named; a valid manifest of every surface accepted.
+      status: pending, not written yet
+    - test_name: test_wrapped_stdio_mcp_hides_unmapped_tools_and_holds_writes
+      file: crates/ah-cli/tests/gate_wrapped_mcp.rs
+      description: A real vendor-shaped stdio MCP fixture behind the real gateway: unmapped tools absent from tools/list and refused, a write held as a proposal, an approval executing it in the call's sandbox with the executor credential only.
+      status: pending, not written yet
+    - test_name: test_wrapped_stdio_mcp_digest_drift_is_unmapped
+      file: crates/ah-cli/tests/gate_wrapped_mcp.rs
+      description: The fixture adds a tool and changes a schema after install: both are unmapped, the drift is reported once, an Extension update re-pins.
+      status: pending, not written yet
+
+*** Spec Changes
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Drop-In Gated Executors (The manifest; Surface 3); Manifest Validation Rules
+      summary: Adds the `gate_*` manifest tables, the wrapped-upstream-MCP rules and their validation.
+      commits: none yet (proposed 2026-12-01 on branch gated-dropin)
+      approval: _Approved 2026-12-01 by ZK (drop-in package)._
+
+** M10: HTTP Gate for REST APIs in the Egress Broker
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9, M7d
+   :complexity: large
+   :END:
+
+   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approved 2026-12-01 by ZK (drop-in package); DI1 to DI8 are settled.
+   Largest piece (5 to 7 engineer-weeks). Coordinates with M8, which moves a third-party session's approved calls out of the launcher's uid: the gate stage is part of the broker core both share, so M10 builds on M8's core when it lands. Resolver steering with the in-netns relay is in this milestone (steering approved 2026-12-01 by ZK (DI2); the relay design agent-proposed, approval pending), which raises its estimate to 7.5 to 10.5 engineer-weeks. It also fixes the connector servers' secret being readable by the agent.
+
+
+*** Deliverables
+    - [ ] The gate listener: agent access to the session's broker through its own proxy secret, proxy environment and CA variables on a trusted-local session (decision DI2, approved 2026-12-01 by ZK), no gate listener, proxy or placeholder in a `third_party_no_store` session, and the three listener roles (the gate stage on the gate listener only).
+    - [ ] Resolver steering on a restricted Linux session (approved 2026-12-01 by ZK (DI2) and with the package): the filtering resolver answers gated hosts with the netns loopback, `ah-gate-relay` reads the server name, connects through the broker with the gate secret and holds it out of the agent's reach, and closes connections with no or an unlisted server name.
+    - [ ] The gate stage after the destination lock: route matching, the fail-closed rules 1 to 5 with the strict framing, header allowlist and duplicate-key refusals, canonical re-serialization, argument normalization, the `[AH_TKN_...]` refusal, the decision through `POST /api/v1/proposals`.
+    - [ ] `action` and `resource` templates on routes, so a request reduces to an action, a risk tag and a resource (used by M15's scope check).
+    - [ ] The replayable call in the proposal record, the request fingerprint, `428` pending responses, the bounded `hold_wait_seconds`, replay of the recorded response, and the table of states.
+    - [ ] The `http-replay` executor dispatch with the route's idempotency header, the receipt body limit and the existing outcome table.
+    - [ ] Bearer, named-header and Basic placeholder substitution and `placeholder_shape`.
+    - [ ] The proof: a real vendor SDK call and `curl` against a fixture API, held, approved and collected.
+
+*** Verification
+    - test_name: test_gate_holds_a_write_and_replays_the_approved_response
+      file: crates/llm-api-proxy/tests/http_gate.rs
+      description: A real client sends a write: `428`, no vendor request; approval runs the recorded request once with the executor credential and the idempotency key; the identical retry gets the recorded response and the vendor sees one request.
+      status: pending, not written yet
+    - test_name: test_gate_fails_closed_on_unmapped_malformed_and_smuggled_requests
+      file: crates/llm-api-proxy/tests/http_gate.rs
+      description: Unmapped route, dot segment, encoded slash, double framing, method override, upgrade, oversize body: each a local refusal with an id and nothing sent upstream.
+      status: pending, not written yet
+    - test_name: test_gate_session_never_holds_a_write_credential
+      file: crates/ah-cli/tests/http_gate_launch.rs
+      description: In the real sandbox the agent's environment holds placeholders only; a direct call to the fixture carries the placeholder and a write through the gate is held.
+      status: pending, not written yet
+    - test_name: test_gate_resolver_steering_reaches_a_client_that_ignores_the_proxy
+      file: crates/ah-cli/tests/http_gate_launch.rs
+      description: A restricted Linux session: a client with no proxy setting reaches the gated host through the relay and the broker; another name does not resolve; the gated host's real address by IP is dropped.
+      status: pending, not written yet
+    - test_name: test_gate_connector_listener_secret_is_not_readable_by_the_agent
+      file: crates/ah-cli/tests/http_gate_launch.rs
+      description: The connector servers start non-dumpable with no secret in a readable `environ`; the agent cannot obtain the connector listener's secret and so cannot reach a bound host around the gate stage.
+      status: pending, not written yet
+    - test_name: test_gate_relay_survives_split_hellos_and_fails_closed
+      file: crates/ah-cli/tests/http_gate_launch.rs
+      description: A ClientHello split across records and segments is reassembled; slow clients and connection floods hit the deadline and the cap; AAAA, HTTPS-RR and UDP/443 get no data; the relay killed mid-session aborts the session and a failed start aborts the launch; SNI against Host mismatch is refused.
+      status: pending, not written yet
+    - test_name: test_gate_uplink_is_admitted_only_for_the_relays_marked_socket
+      file: crates/ah-cli/tests/http_gate_launch.rs
+      description: The agent's own connection to the uplink host address and the broker port is dropped by the mark rule; the relay's marked connection passes; a netns with no uplink leaves gated hosts unreachable.
+      status: pending, not written yet
+    - test_name: test_gate_relay_holds_the_secret_out_of_the_agents_reach
+      file: crates/ah-cli/tests/http_gate_launch.rs
+      description: The agent cannot signal, trace or read the relay or find the gate secret in its own environment or files; a connection with no, an IP-literal or an unlisted server name is closed; a request to the broker's port without the secret gets 407.
+      status: pending, not written yet
+    - test_name: test_gate_pending_response_and_bounded_wait
+      file: crates/llm-api-proxy/tests/http_gate.rs
+      description: A held write answers 428 with the proposal id and the vendor-shaped body; `hold_wait_seconds` releases a request approved inside the wait and never exceeds its limit; more than 20 pending proposals are refused.
+      status: pending, not written yet
+    - test_name: test_gate_fingerprint_states_and_isolation
+      file: crates/llm-api-proxy/tests/http_gate.rs
+      description: Pending, executed, rejected, retryable, scheduled and expired fingerprints answer as the table says; a request differing in a forwarded header or Content-Type is a new proposal; another session never gets the answer; an unattended read is never replayed.
+      status: pending, not written yet
+    - test_name: test_gate_refuses_duplicates_head_method_override_and_header_tricks
+      file: crates/llm-api-proxy/tests/http_gate.rs
+      description: Duplicate JSON, form and query keys, a BOM, a header containing `method`, a body on GET, HEAD against a route that does not list it, obsolete line folds, and a Transfer-Encoding other than chunked are refused; what is sent is the canonical re-serialization.
+      status: pending, not written yet
+    - test_name: test_gate_basic_auth_and_placeholder_shape
+      file: crates/llm-api-proxy/tests/http_gate.rs
+      description: A Basic placeholder with an empty password is substituted; extra bytes, bad base64 or a non-empty password are refused; a shaped placeholder in a URL or a body is refused by the lock's scan.
+      status: pending, not written yet
+    - test_name: test_gate_stage_runs_on_the_gate_listener_only
+      file: crates/llm-api-proxy/tests/http_gate.rs
+      description: A connector server's own POST read through its listener is unaffected; the call's broker replays without holding itself; the read runner's broker refuses a route of a write operation.
+      status: pending, not written yet
+    - test_name: test_gate_is_refused_in_a_third_party_session_and_on_tokens
+      file: crates/ah-cli/tests/http_gate_launch.rs
+      description: A `third_party_no_store` launch gives the agent no proxy, CA, placeholder or gate listener; an `[AH_TKN_...]` token in a path, query, body or argv refuses the call.
+      status: pending, not written yet
+    - test_name: test_http_replay_refuses_a_redirect_and_honours_failure_when
+      file: crates/ah-rest-server/tests/http_replay.rs
+      description: The executor's broker follows no redirect; a 200 answer matching `failure_when` is `execution_failed`; a lost answer is re-sent only for an idempotent rule with an idempotency header.
+      status: pending, not written yet
+
+*** Spec Changes
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Drop-In Gated Executors (Surface 1); Delivered by M2 item 2
+      summary: The broker serves the agent's traffic through a gate stage; held writes answer 428 and are collected by retry.
+      commits: none yet (proposed 2026-12-01 on branch gated-dropin)
+      approval: _Approved 2026-12-01 by ZK (drop-in package)._
+
+** M11: GraphQL and Batch Classification
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M10
+   :complexity: medium
+   :END:
+
+   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approved 2026-12-01 by ZK (drop-in package); DI1 to DI8 are settled.
+   2 to 3 engineer-weeks, on the HTTP gate's hold and replay.
+
+
+*** Deliverables
+    - [ ] `[[gate_graphql]]`: parsing, operation selection, fragment expansion, root-field classification, persisted queries, refusal of subscriptions and unmapped directives.
+    - [ ] `[[gate_batches]]`: item classification, the strictest tier, one proposal listing the items, the 100-item limit.
+
+*** Verification
+    - test_name: test_gate_graphql_classifies_root_fields_through_aliases_and_fragments
+      file: crates/llm-api-proxy/tests/http_gate_graphql.rs
+      description: A mutation hidden behind an alias and a fragment is held; an unmapped root field, a subscription and an unlisted persisted hash are refused.
+      status: pending, not written yet
+    - test_name: test_gate_batch_takes_the_strictest_tier_of_its_items
+      file: crates/llm-api-proxy/tests/http_gate_graphql.rs
+      description: A batch of three reads and one write is held as one proposal; a batch over the limit is refused; the replay sends the original body.
+      status: pending, not written yet
+
+*** Spec Changes
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Drop-In Gated Executors (GraphQL; Batch endpoints)
+      summary: GraphQL and batch endpoints classify by root field and item, strictest tier wins.
+      commits: none yet (proposed 2026-12-01 on branch gated-dropin)
+      approval: _Approved 2026-12-01 by ZK (drop-in package)._
+
+** M12: CLI Drop-Ins: Proxied Real CLIs and Shims
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M10
+   :complexity: large
+   :END:
+
+   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approved 2026-12-01 by ZK (drop-in package); DI1 to DI8 are settled.
+   Mode P (the real CLI under the HTTP gate) is 1 engineer-week plus 0.5 per CLI; mode S (shim, gate service, runners) is 4 to 5 (decision DI4).
+
+
+*** Deliverables
+    - [ ] Mode P: `[[gate_clis]]` declaration, the placeholder and trust-store variables, and a conformance table of tools (which honour a proxy and a CA bundle).
+    - [ ] Mode S: `ah-gate-shim`, the gate service socket, the command map matching and its fail-closed rules, file copies, the read runner and the `cli-exec` dispatch, and shim installation under `<isolated home>/.ah/gate-bin`.
+
+*** Verification
+    - test_name: test_proxied_real_cli_is_gated_by_the_http_gate
+      file: crates/ah-cli/tests/gate_cli_proxied.rs
+      description: A real CLI of the conformance table runs in the sandbox against the fixture API: a read runs, a write is held, the retry collects the result.
+      status: pending, not written yet
+    - test_name: test_shim_classifies_argv_and_fails_closed
+      file: crates/ah-cli/tests/gate_cli_shim.rs
+      description: Unmapped subcommand, undeclared flag, a forbidden global flag, an alias: exit 77; `--help` answered locally; a held command exits 75 and the identical rerun prints the recorded output.
+      status: pending, not written yet
+    - test_name: test_shim_reads_files_in_the_agents_view_only
+      file: crates/ah-cli/tests/gate_cli_shim.rs
+      description: A file the agent cannot read, a symbolic link out of the workspace and a path under /proc are refused by the shim; the gate service opens no path named by the agent.
+      status: pending, not written yet
+    - test_name: test_shim_runs_the_approved_command_with_copied_files_only
+      file: crates/ah-cli/tests/gate_cli_shim.rs
+      description: A file changed after the hold is not what the approval runs; the runner sees the copy and no workspace.
+      status: pending, not written yet
+
+*** Spec Changes
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Drop-In Gated Executors (Surface 2)
+      summary: CLI drop-ins in two modes, with the shim, its command map and installation.
+      commits: none yet (proposed 2026-12-01 on branch gated-dropin)
+      approval: _Approved 2026-12-01 by ZK (drop-in package)._
+
+** M13: Remote Upstream MCP Servers
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9, M10
+   :complexity: medium
+   :END:
+
+   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approved 2026-12-01 by ZK (drop-in package); DI1 to DI8 are settled.
+   2 to 3 engineer-weeks. Lifts the refusal of `http` and `sse` connector servers for a wrapped server that has a tool map.
+
+
+*** Deliverables
+    - [ ] The gateway's streamable-HTTP bridge through the session's broker, with the credential bound by the broker.
+    - [ ] The replay dispatch for a recorded JSON-RPC `tools/call` with the executor credential.
+
+*** Verification
+    - test_name: test_remote_upstream_mcp_holds_writes_and_replays_on_approval
+      file: crates/ah-cli/tests/gate_remote_mcp.rs
+      description: A fixture streamable-HTTP MCP server: reads forwarded, a write held, approval replays it with the executor credential, an unmapped tool is hidden.
+      status: pending, not written yet
+
+*** Spec Changes
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Drop-In Gated Executors (Surface 3); The interceptor
+      summary: A wrapped remote upstream server may be declared and is bridged and gated.
+      commits: none yet (proposed 2026-12-01 on branch gated-dropin)
+      approval: _Approved 2026-12-01 by ZK (drop-in package)._
+
+** M14: Distribution of Gated Executors as Extensions
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9, M10
+   :complexity: medium
+   :END:
+
+   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approved 2026-12-01 by ZK (drop-in package); DI1 to DI8 are settled.
+   2 to 3 engineer-weeks. Needs the Marketplace's audit view and per-plugin update authorization of Extensions.md.
+
+
+*** Deliverables
+    - [ ] The Marketplace and install views of reads, held writes and forbidden operations, hosts, credentials and `read_via_post` and `process.execute` marks.
+    - [ ] Widening updates (a new host, a more permissive tier, a new credential scope or binary digest) ask the owner again.
+    - [ ] The family namespace rule (decision DI5).
+    - [ ] A route-only third-party Extension installed, granted, used and updated end to end.
+
+*** Verification
+    - test_name: test_route_only_extension_installs_and_gates_a_new_service
+      file: crates/ah-cli/tests/gate_distribution.rs
+      description: An Extension with only a route map and a fixture host: installed with grants, an unlisted operation refused, a write held; no compiled connector is involved.
+      status: pending, not written yet
+    - test_name: test_widening_update_requires_a_new_grant
+      file: crates/ah-extensions/tests/gate_update_authorization.rs
+      description: A route moved from held to read, and a new host, each require approval; a narrowing update does not.
+      status: pending, not written yet
+    - test_name: test_update_policy_reviews_a_changed_gate_operations_envelope
+      file: crates/ah-extensions/tests/gate_update_authorization.rs
+      description: Under `auto-update-only-with-the-same-capabilities` any change of the `gate.operations` scope, narrowing included, stays pending; the install view lists each operation's capability and its effect under each preset.
+      status: pending, not written yet
+    - test_name: test_a_third_party_cannot_register_a_built_in_family
+      file: crates/ah-extensions/tests/gate_namespace.rs
+      description: An Extension declaring a `stripe.*` operation from another publisher is refused at install.
+      status: pending, not written yet
+
+*** Spec Changes
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Drop-In Gated Executors (Distributing; manifest)
+      summary: Third parties ship gated executors through the Marketplace with maps as the audit surface.
+      commits: none yet (proposed 2026-12-01 on branch gated-dropin)
+      approval: _Approved 2026-12-01 by ZK (drop-in package)._
+
+** M15: Broker-Issued Scoped Credentials and Access Requests (Path B)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M10
+   :complexity: large
+   :END:
+
+   Proposed 2026-12-01 from the operator's directions of that day: the broker implements granular credentials for a service that does not offer them, the agent uses the stock tool with that credential, and a request for more access is approved like Agent Harbor's sudo gating. Spec: specs/Negotiated-Access-Standard.md and specs/Department-SaaS-Connectors.md § Credential strategy and dynamic gating. approval: pending. Estimate 6 to 8 engineer-weeks, reusing the Sudo Broker's policy engine, approval bus and audit log, and the proposal store.
+
+*** Deliverables
+    - [ ] The scope entry (actions, resources, limits, mode) and the broker-issued credential (an attenuable Biscuit-style token, decision NS2, approved) placed in the stock tool's variable or file in the shape the service's profile declares, expiring, revoked at session end.
+    - [ ] `action` (the service's own name), a required `risk` tag (`read`, `write`, `money`, `send`, `publish`, `delete`, `admin`; a missing one is a load error, decision NS4) and `resource` on routes, commands and tool entries, and the gate's check of a request against the credential's scope entries: in scope runs with the full credential, in mode `hold` is held, outside every entry is `403` with an `insufficient_scope` challenge.
+    - [ ] The session grant at launch (`--allow-access`) from the capabilities that are `unattended` for the session, and `--allow-dynamic-access`.
+    - [ ] `ah agent request-access` and the standard's request endpoint: blocks to a bound, answers allow, deny or held, re-issues the credential with the wider scope on approval and puts the superseded token on the revocation list, with the Sudo Broker's decision values, approval bus, prompt augmentation and audit.
+    - [ ] Ceilings: the vendor credential's authority, the organization's and the standing deny list; a request beyond one is denied unasked.
+
+    - [ ] The explicit per-scope `approval` value (decision DI7, approved), whose default for a new setting follows the action's risk tag: per scope for `read` and `write`, per call for `money`, `send`, `publish`, `delete` and `admin`; an existing `approval` setting keeps its per-call meaning.
+    - [ ] Token lifetimes, re-issue on widening, the revocation list the gate checks on every request, and revocation of every token of a session at its end.
+    - [ ] The approver chooses the scope (decision DI9, _Approved 2026-12-01 by ZK (DI9)._): Approve, Approve during session and an Always dropdown that edits the execution profile or the workspace policy under the right it needs; `approvalCeiling` on an entry and in the organization cap; Always not offered for the high-risk tags, the classes `outward`, `spend` and `binding`, or `hold` entries, nor when any stored scope entry carries one. The profile route follows specs/Execution-Profiles.md § Standing approvals (_Approved 2026-12-01 by ZK (standing approvals, without expiry)._); a standing approval has no expiry.
+
+*** Verification
+    - test_name: test_broker_credential_allows_in_scope_holds_hold_mode_and_refuses_the_rest
+      file: crates/llm-api-proxy/tests/scoped_credential.rs
+      description: A stock HTTP client with the broker credential: a request inside an allow entry reaches the fixture vendor with the full credential and no hold; inside a hold entry it is held with 428; outside every entry, and an unmapped one, it gets 403 insufficient_scope naming the action and resource.
+      status: pending, not written yet
+    - test_name: test_access_request_reissues_the_credential_after_approval
+      file: crates/ah-cli/tests/request_access.rs
+      description: The agent asks for more scope; the request blocks to its bound and answers held; the operator approves; the same stock tool call now succeeds with the re-issued credential delivered where the tool reads it, and the superseded token is refused; a denial and an expiry leave the scope as it was.
+      status: pending, not written yet
+    - test_name: test_access_request_cannot_exceed_a_ceiling
+      file: crates/ah-cli/tests/request_access.rs
+      description: A request beyond the vendor credential's authority, the organization's ceiling or the deny list is denied without raising an approval.
+      status: pending, not written yet
+    - test_name: test_scope_check_refuses_extraction_differentials
+      file: crates/llm-api-proxy/tests/scoped_credential.rs
+      description: A resource named in the path and another in the body, an undeclared selecting parameter or header, an alias of a resource, an array that names one resource outside scope, a GraphQL document or batch with one field outside an allow entry, and a request no route matches are each refused (the last as unmapped, with no request-access hint); the 403 body names only what this request lacked.
+      status: pending, not written yet
+    - test_name: test_in_scope_write_settles_as_unattended_with_the_executor_credential
+      file: crates/ah-rest-server/tests/scoped_credential_settlement.rs
+      description: An in-scope write is recorded as a proposal settled by policy, runs with the executor credential, waits the capability's cancel window answering 428 with runs_at (a read is forwarded and logged at once), re-checks policy and limits when the window ends and sends a call the policy no longer settles to a person, runs at once when connectors.cancel_windows is off (except under an organization cap's minimum cancel window, which still applies), and never makes a write in the session credential.
+      status: pending, not written yet
+    - test_name: test_access_request_identity_and_approval_rules
+      file: crates/ah-cli/tests/request_access.rs
+      description: A connector or tool process cannot obtain a wider credential than the agent or reach the decision channel; the same request id with another body is refused; an approval after cancel, expiry or session end is void; the approver must hold the decide right for every reached operation; AllowPersist{User} is not offered for money, send, publish, delete, admin or hold entries; existing approval settings stay per call.
+      status: pending, not written yet
+    - test_name: test_risk_tags_are_required_and_drive_the_default_approval
+      file: crates/ah-extensions/tests/gate_map_risk.rs
+      description: A route, command or tool entry of a Path B service without a risk tag, or with an unknown one, is a load error; the default approval of a new setting is per scope for read and write and per call for money, send, publish, delete and admin; an existing approval setting still means per call.
+      status: pending, not written yet
+    - test_name: test_reissue_revokes_the_superseded_token_and_a_tool_cannot_widen_one
+      file: crates/llm-api-proxy/tests/scoped_credential.rs
+      description: After a widening the previous token is on the revocation list and refused; a token a tool has narrowed offline is honoured only at the narrower scope; a token with a caveat removed or a forged block is refused; every token of a session is refused after it ends.
+      status: pending, not written yet
+    - test_name: test_token_rules_bound_attenuation_and_fail_closed
+      file: crates/llm-api-proxy/tests/scoped_credential.rs
+      description: An appended block that tries to remove or shadow a hold entry, a ninth block, an oversized token and a third-party block are each refused; a revocation of the token id refuses its narrowed copies; the revocation list survives a broker restart and an unreadable list refuses every token; an expired or revoked token gets 401 invalid_token with no request-access hint; a retired key is refused after one token lifetime.
+      status: pending, not written yet
+    - test_name: test_in_scope_write_retry_does_not_run_twice
+      file: crates/ah-rest-server/tests/scoped_credential_settlement.rs
+      description: An identical in-scope write repeated while its record is kept returns the recorded result and sends no second request, and the vendor idempotency key is the same; a changed body runs as a new request.
+      status: pending, not written yet
+    - test_name: test_access_request_mode_follows_capability_policy
+      file: crates/ah-cli/tests/request_access.rs
+      description: Approving a request on a per-call capability yields hold entries; on a per-scope capability, allow; an approvalScope of grant yields allow entries from the session grant and call yields hold entries; the default is the more restrictive of the tag's and the class's; a mixed-tag family is split per action; a request-supplied mode is ignored; the approver can tighten and cannot loosen.
+      status: pending, not written yet
+    - test_name: test_amounts_in_minor_units_and_currency_conversion_setting
+      file: crates/ah-rest-server/tests/scoped_credential_settlement.rs
+      description: A minor-unit amount with a currency field is turned into ISO 4217 minor units; a non-USD call is outside USD limits and goes to the last chain level; with currency_conversion on and a fresh rate it converts upward and records the rate, source and time; with a stale or missing rate, or with the setting off, it stays unconverted; a rate source named in a workspace layer is refused; a converted step debits the envelope at its converted amount.
+      status: pending, not written yet
+    - test_name: test_third_party_session_gets_no_credential_on_either_path
+      file: crates/ah-cli/tests/scoped_credential_launch.rs
+      description: A third_party_no_store launch gives the agent no token and no minted credential and holds its gated calls as before.
+      status: pending, not written yet
+    - test_name: test_broker_credential_is_useless_outside_the_broker_and_revoked_at_session_end
+      file: crates/ah-cli/tests/scoped_credential_launch.rs
+      description: The token sent directly to the fixture vendor is rejected; it works only on its session's listener, never in a URL or body, never in a log, proposal or model request; an expiry or revocation wins over a request in flight; after the session ends it is refused at once.
+      status: pending, not written yet
+
+*** Spec Changes
+    - spec: specs/Negotiated-Access-Standard.md
+      sections: the whole document
+      summary: New vendor-neutral standard: granular scopes at the service, attenuation by a broker negotiated like sudo, the hold, approve and resume exchange as the transition and the per-call path.
+      commits: none yet (proposed 2026-12-01 on branch gated-dropin)
+      approval: _Approved 2026-12-01 by ZK (drop-in package)._
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Drop-In Gated Executors (Credential strategy and dynamic gating; the route map's action and resource)
+      summary: The gate becomes the broker's enforcement engine for Path B; the session grant and access request follow the Sudo Broker; approval gains a per-scope and a per-call granularity (DI7).
+      commits: none yet (proposed 2026-12-01 on branch gated-dropin)
+      approval: _Approved 2026-12-01 by ZK (drop-in package)._
+    - spec: specs/Connector-Credential-Matrix.md
+      sections: the whole document
+      summary: Research document: each vendor's scopes, minting, TTL, pinning, caps and revocation, its distance from the standard and its path, and what still needs dynamic gating.
+      commits: none yet (proposed 2026-12-01 on branch gated-dropin)
+      approval: _Approved 2026-12-01 by ZK (drop-in package)._
+
+** M16: Vendor-Narrowed Credentials (Path V)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M15
+   :complexity: medium
+   :END:
+
+   Approved 2026-12-01 by ZK (drop-in package). Estimate 3 to 4 engineer-weeks. For the services at the standard's level N3 the broker mints a narrowed vendor credential instead of issuing its own.
+
+*** Deliverables
+    - [ ] The minter interface and minters for GitHub (installation tokens), AWS (session policy) and Google (`generateAccessToken`), selected by `[[credential_tiers]]`, with the session's mint, refresh, placement and revocation of the lineage at session end.
+    - [ ] Re-verification, against each vendor's own page, of the matrix cells these minters depend on, and of each service's level.
+
+*** Verification
+    - test_name: test_vendor_narrowed_credential_is_a_subset_short_lived_and_revoked
+      file: crates/ah-cli/tests/vendor_narrowed_credential.rs
+      description: Against fixture vendors, the workspace holds only a credential for the session's scope and resource with the shortest lifetime, never a refresh credential; an access request mints a wider one; the lineage is revoked at the end.
+      status: pending, not written yet
+    - test_name: test_path_is_chosen_by_the_vendors_level
+      file: crates/ah-extensions/tests/credential_tiers.rs
+      description: A service with a minter takes Path V, one without takes Path B, a service that moves up a level changes path with no change to the agent's tool call.
+      status: pending, not written yet
+
+*** Spec Changes
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Drop-In Gated Executors (Credential strategy and dynamic gating, `[[credential_tiers]]`)
+      summary: Path V, the minter interface and the declaration of which path a service takes.
+      commits: none yet (proposed 2026-12-01 on branch gated-dropin)
+      approval: _Approved 2026-12-01 by ZK (drop-in package)._

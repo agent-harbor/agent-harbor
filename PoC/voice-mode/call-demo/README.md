@@ -137,6 +137,23 @@ approved 2026-11-28):
   item's opening is still asked for at the switch, since its "so far"
   stitch depends on how the item before it ended.
 
+**The call engine for the hub** (VCP-1b): `./run.sh serve --engine` also
+serves `/engine/calls/{call_id}` and `/engine/talkers`, the WebSocket the
+product's hub drives a call through (the frames are in
+`conductor/call_server.py`'s module doc). The hub must present the bearer
+token from the dev-credentials set `agent-harbor-voice`, file
+`call-engine-token`; without the file the server refuses `--engine` and names
+the path. The labs page is unchanged, and its endpoints answer on the loopback
+only.
+
+**The inference node's key** (IN4): once STT (8771) and TTS (8772) on
+gpu-server-002 move behind inference-node's node, every request to that host,
+health probes included, carries `Authorization: Bearer` with the key from the
+same set, file `inference-node-gpu-server-002-key`
+(`conductor/node_auth.py`). No other host ever gets it. Until the file is
+there no header is sent, so nothing changes before the cut-over; a node that
+answers 401 is reported as a refused or missing key, naming the file.
+
 The page shows, per turn, the time from the end of speech to the first
 audible reply, and to the thinking assistant's finding. The transcript sits
 beside the brief, so each answer can be checked against its facts.

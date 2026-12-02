@@ -90,7 +90,8 @@ pub fn raising_session(source: &NotificationSource) -> Option<&str> {
         NotificationSource::DelegatedAgent { session_id, .. } => session_id.as_deref(),
         NotificationSource::ManagerAgent { .. }
         | NotificationSource::AmpaAdapter { .. }
-        | NotificationSource::Infrastructure { .. } => None,
+        | NotificationSource::Infrastructure { .. }
+        | NotificationSource::ExternalService { .. } => None,
     }?;
     let session = session.trim();
     (!session.is_empty()).then_some(session)

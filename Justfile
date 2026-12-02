@@ -232,7 +232,7 @@ CARGO_BUILD_MOCK_AGENT := "-p mock-agent"
 # `target/debug`; nextest builds the test harness under `target/debug/deps`
 # but does not materialize the standalone binary at the path the E2E cells use.
 CARGO_BUILD_AGENT_MATRIX_SANDBOX_MODES := "-p agent-matrix-sandbox-modes"
-# The Extras E2E tests spawn `extras_fixture_mcp` from the `ah-agents` package.
+# The Extras E2E tests spawn `extensions_fixture_mcp` from the `ah-agents` package.
 # Build it before nextest starts so no test launches Cargo while the workspace
 # is already saturated by concurrent test processes.
 CARGO_BUILD_AH_AGENTS := "-p ah-agents"
@@ -647,6 +647,22 @@ test-nixos-fleet-hub-volume:
 test-nixos-oss-hub-appliance:
     {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh appliance
 
+# The hub's PostgreSQL pair (FHA-M6): Patroni with etcd, synchronous
+# replication and the router; the primary is powered off (t_hub_pg_failover).
+test-nixos-hub-pg-failover:
+    {{nix}} build -L ".#checks.$({{nix}} eval --impure --expr builtins.currentSystem --raw).ah-hub-pg-failover-test"
+
+# The hub database's backups (FHA-M6): LUKS volumes, an encrypted SFTP
+# repository, the restore drill, and a point-in-time restore behind the
+# restore-barrier hook (t_hub_pg_backup_restore).
+test-nixos-hub-pg-backup-restore:
+    {{nix}} build -L ".#checks.$({{nix}} eval --impure --expr builtins.currentSystem --raw).ah-hub-pg-backup-restore-test"
+
+# The hub database modules without a VM: their evaluation and refusals, and
+# the alert rules' promtool unit tests (FHA-M6).
+test-hub-database-modules-nix:
+    system=$({{nix}} eval --impure --expr builtins.currentSystem --raw) && {{nix}} build -L ".#checks.${system}.ah-hub-database-eval-test" ".#checks.${system}.ah-hub-database-alerts-test"
+
 # Exercise the exact SC28 devcontainer entrypoint in a NixOS VM, including
 # AgentHarborFS socket permissions, readiness failures, and process cleanup.
 test-devcontainer-agentharborfs-entrypoint:
@@ -667,6 +683,18 @@ test-devcontainer-entrypoint-docker:
     target="${CARGO_TARGET_DIR:-{{root-dir}}/target}/debug"
     bash {{root-dir}}/packaging/devcontainers/tests/ah-container-entrypoint-docker-test.sh \
       --image-tar "$image" --bin-dir "$target"
+
+# The hub's container form (M7) against a real Docker daemon: a stock Debian
+# container as uid 65532 with one volume, the health check, the token by
+# `docker exec`, `ah login` over the published HTTPS port, a restart of a
+# claimed hub, and the refusal of all interfaces without TLS. The tests are
+# `#[ignore]`d in the ordinary suite because they need Docker; this recipe runs
+# only them (`--run-ignored only`) and FAILS, never passes, when the daemon or
+# the `debian:bookworm` image is missing.
+test-server-container-form-docker:
+    @docker version --format '{{ "{{.Server.Version}}" }}' >/dev/null 2>&1 || { echo "test-server-container-form-docker: no reachable Docker daemon; this test cannot be skipped" >&2; exit 1; }
+    @docker image inspect debian:bookworm >/dev/null 2>&1 || { echo "test-server-container-form-docker: debian:bookworm is not present locally (docker pull debian:bookworm)" >&2; exit 1; }
+    "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --locked -p ah-cli --test server_container_form --run-ignored only
 
 # Run the nix-darwin N -> N+1 switch-flow integration test on a prepared
 # macOS guest over SSH, or on an explicitly approved dedicated local Darwin host.
@@ -5523,8 +5551,9 @@ test-private-submodule-checkout-contract:
 test-workflow-reprobuild-paths-contract:
     @bash "{{root-dir}}/tests/workflow-reprobuild-paths-contract-test"
 
-# Validate that every workflow runs metacraft-github-actions at a full commit
-# SHA, and that setup-dev-env's pin names the ref it was taken from.
+# Validate that every workflow runs metacraft-github-actions' setup-reprobuild
+# and setup-dev-env from a checkout at the `mga-ref` dispatch input (default
+# `dev`), so a failed run can be replayed at the revision it used.
 test-workflow-action-pins-contract:
     @python3 "{{root-dir}}/tests/workflow_action_pins_contract.py"
 
@@ -5688,7 +5717,7 @@ test-milestone-hook-target-contract:
 
 # Keep public-library Extras integration tests inside required Unix CI.
 test-extras-ci-coverage-contract:
-    @bash "{{root-dir}}/tests/extras-ci-coverage-contract-test" "{{just_executable()}}"
+    @bash "{{root-dir}}/tests/extensions-ci-coverage-contract-test" "{{just_executable()}}"
 
 # CI runs on `agents`, and the Linux integration suites run where their
 # capabilities are (ci.yml `test` and `sandbox-isolation`).
@@ -7465,6 +7494,13 @@ smoke-hosted-local-with-negative-control:
     @echo "=== positive arm: dev services UP, the check must report UP ==="
     @just hosted-local-bootstrap
     @bash "{{root-dir}}/scripts/hosted-local-smoke.sh" --expect-up
+
+# The hosted-local smoke check asserts a `tracing::info!` line, so it must force
+# the log level of the server it launches instead of inheriting the caller's; the
+# serve script must NOT, so an operator running it in the foreground keeps their
+# own RUST_LOG. Proves itself by mutation on every run.
+test-hosted-local-smoke-log-level-contract:
+    @python3 -I "{{root-dir}}/tests/hosted_local_smoke_log_level_contract.py"
 
 # ----------------------------------------------------------------------------
 # Local TPWI THIRD-PARTY lane (TPWI M30 D5)

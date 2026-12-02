@@ -1,4 +1,4 @@
-<!-- cspell:words arenamodepicker drafttaskcardview instructionscard modelsdropdown uncoloured -->
+<!-- cspell:words drafttaskcardview instructionscard modelsdropdown uncoloured -->
 
 # Arena, Leaderboard and the arena-mode picker (ARENA)
 
@@ -10,12 +10,12 @@ Prefix `ARENA`. Review groups: `secondary-pages`, `states-arena`,
 
 Surfaces (code checked 2026-11-21):
 
-| Surface                              | Route / component                                                                    | Storybook title                                         |
-| ------------------------------------ | ------------------------------------------------------------------------------------ | ------------------------------------------------------- |
-| Chat/Research Arena                  | `/arena`, `routes/(app)/arena.tsx`                                                   | `Pages/Arena`                                           |
-| Leaderboard                          | `/leaderboard`, `routes/(app)/leaderboard.tsx`                                       | `Pages/Leaderboard`                                     |
-| Arena-mode picker and badge          | `ArenaModePicker`, `ArenaModeBadge` (`webui/shared/src/components/task-feed/draft/`) | `Components/ArenaModePicker`                            |
-| Arena options in the models dropdown | `ModelsDropdown`                                                                     | `Common/ModelsDropdown` (`arena-mode`, `compact-arena`) |
+| Surface                              | Route / component                                                                                                                         | Storybook title                                         |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| Chat/Research Arena                  | `/arena`, `routes/(app)/arena.tsx`                                                                                                        | `Pages/Arena`                                           |
+| Leaderboard                          | `/leaderboard`, `routes/(app)/leaderboard.tsx`                                                                                            | `Pages/Leaderboard`                                     |
+| Arena modes                          | the `⚔` options of `ModelsDropdown` (the separate `ArenaModePicker` and `ArenaModeBadge` were removed 2026-11-26: nothing rendered them) | `Common/ModelsDropdown` (`arena-mode`)                  |
+| Arena options in the models dropdown | `ModelsDropdown`                                                                                                                          | `Common/ModelsDropdown` (`arena-mode`, `compact-arena`) |
 
 Both pages render under the global `Navbar` (SET-1). Each page is a View
 driven by a page ViewModel over its services (WTA-AREQ3):
@@ -96,7 +96,11 @@ Users: power users comparing models blind, and anyone reading the rankings.
   "A is better" and "B is better" are the two primary choices, visually equal
   and placed under their own pane's centre or as a symmetric group; Tie and
   Both bad secondary (SET-20). Keyboard shortcuts 1 / 2 / 3 / 4 shown as key
-  caps in the buttons' tooltips. 36 px tall.
+  caps in the buttons' tooltips. 36 px tall. When a side fails, times out or
+  the battle is cancelled, the vote row does not appear: that side's pane
+  shows the reason in `--status-error` in place of its answer, and the row
+  under the panes offers New battle and, unless cancelled, Retry
+  ([ArenaMode.md → When an answer does not complete](../../ArenaMode.md#when-an-answer-does-not-complete)).
 - **ARENA-8 Reveal.** After the vote, each pane header shows the model name
   (a model mark + friendly name, the same avatar-like mark the feed uses), the
   provider, and the ELO delta with sign and arrow (▲ +12 green, ▼ −12 red, –
@@ -114,13 +118,13 @@ Users: power users comparing models blind, and anyone reading the rankings.
 
 - **ARENA-20 Header.** Title "Leaderboard" and category tabs (Coding / Chat /
   Deep Thinking / Research per spec) per SET-34.
-- **ARENA-21 Filters row.** Language (coding only), task type (coding, per
-  spec; missing today), time range; selects at 32 px (SET-15) with visible or
+- **ARENA-21 Filters row.** Language (coding only), task type (coding),
+  time range; selects at 32 px (SET-15) with visible or
   leading labels; the row is a toolbar above the table, 48–56 px, sharing the
   left edge.
 - **ARENA-22 Table.** Columns Rank, Model, Provider, ELO, Battles, Win rate,
-  Trend; headers per SET-30 and sortable (spec: "clickable column headers",
-  `aria-sort`, ELO descending by default; not sortable today); rows per
+  Trend; headers per SET-30 and sortable (clickable column headers,
+  `aria-sort`, ELO descending by default; ties keep rank order); rows per
   SET-31 at 40–44 px with 12–16 px cell padding; numbers right-aligned,
   tabular. No rule between the filter row and the table (the space
   separates them); the footer's rule is as wide as the table, so the rules'
@@ -142,11 +146,21 @@ Users: power users comparing models blind, and anyone reading the rankings.
 - **ARENA-27 Footer.** "N total battles · Last updated 3 m ago" (12–13 px
   `--text-secondary`), relative time with the absolute on hover.
 - **ARENA-28 Empty.** "No battles yet" per SET-6 with a primary "Start a
-  battle" linking to `/arena`; the filters stay visible.
-- **ARENA-29 Loading and error** (not built): skeleton rows; an error banner
-  with Retry (SET-8).
+  battle" linking to `/arena`; the filters stay visible. Shown only when a
+  read succeeded and returned no ratings.
+- **ARENA-29 Loading and error:** skeleton rows while the first read of a
+  filter runs; a failed read shows an error banner with Retry (SET-8), never
+  the empty state, and rows from an earlier read stay under the banner
+  marked stale with their "Last updated" time.
 
 ### 2.3 Arena-mode picker and badge
+
+The picker is the models dropdown's arena section and the badge the
+dropdown's selected arena chip (`ModelsDropdown`, `Common/ModelsDropdown`
+`arena-mode`); there is no other picker component (the unrendered
+`ArenaModePicker` / `ArenaModeBadge` were removed 2026-11-26). Today the
+dropdown lists the arena options (`⚔`) among the models without a section of
+their own: ARENA-40 to ARENA-43 are not met yet.
 
 Spec: [ArenaMode.md → arena options in the model picker](../../ArenaMode.md#arena-options-in-the-model-picker),
 [behaviour](../../ArenaMode.md#behavior).
@@ -266,8 +280,6 @@ Sizes 900, 1280, 1600, 1920 (height 1000); themes dark and light.
 | `pages-leaderboard--chat-leaderboard`                 | 1280                  |                             |
 | `pages-leaderboard--deep-thinking-leaderboard`        | 1280                  |                             |
 | `pages-leaderboard--empty-leaderboard`                | 1280                  |                             |
-| `components-arenamodepicker--default`                 | 1280                  |                             |
-| `components-arenamodepicker--balanced-selected`       | 1280                  |                             |
 | `common-modelsdropdown--arena-mode`                   | 1280                  | picker in context           |
 | `common-modelsdropdown--compact-arena`                | 1280                  |                             |
 | `components-drafttaskcardview--arena-mode`            | 1280                  | the badge on the draft card |

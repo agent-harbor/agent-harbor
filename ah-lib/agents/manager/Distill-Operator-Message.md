@@ -46,14 +46,18 @@ Check the developer's message against these three destinations **in strict order
      (`[approved-by:<person>/<role>]`, or `[approved-by:policy:<value>]`). When a later message
      comes from a person who outranks the approver for that AREQ (their role holds
      `requirements.change` for its project and the approver's did not, or both hold it and the
-     expertise profile shows them more expert in its domain), edit the card: the new text, their
+     expertise profile shows them more expert in its domain; a `policy:<value>` approver holds
+     no role), edit the card, whatever its origin: the new text, their
      `[approved-by:<person>/<role>]`, and one line `Overridden: <person>/<role> over
-<person>/<role>, <YYYY-MM-DD>: <message>`, oldest first. An override by someone who does not
+<approver as in its approved-by>, <YYYY-MM-DD>: <message>`, oldest first. An override by someone who does not
      outrank the approver is not applied: propose it as a `requirements.change` decision instead.
-   - **Never change an operator-stated card (`[origin:developer]`)**: propose the change as a
+   - **Never change an operator-stated card (`[origin:developer]`) of your own accord** (an
+     override above is the overriding person's change): propose the change as a
      `requirements.change` decision. An agent-added card (`[origin:agent]`) may be revised when
      evidence shows it is wrong or incomplete: write the reason into the card, and the revision
-     passes the approval policy again like a new AREQ.
+     passes the approval policy again like a new AREQ. A revision that lands proposed is a new
+     card naming the one it revises; the approved card stays as it is until the revision is
+     approved (`FM-AREQ50`, change rules).
 2. **Manager & Workspace Behavior Files**
    - **When it applies**: The developer stated or corrected _how_ the Manager Agent or
      workspace agents should coordinate, triage, review, communicate, escalate, or calibrate
@@ -81,6 +85,9 @@ Check the developer's message against these three destinations **in strict order
    Output `NO_DISTILLATION_NEEDED` and exit immediately.
 2. **Read before editing (`FM-AREQ26`)**: Before modifying any spec or behavior file, read the
    relevant section of that file to preserve its structure, numbering, and surrounding context.
+   Other distillation sessions may edit the same file at the same time: land each edit as its
+   own commit on the current head, and if the file changed after you read it, read it again and
+   redo the edit on the new text; never write back a copy older than the head.
 3. **Respect the distillation governance policy (`DISTILLATION_APPROVAL_MODE`)** for edits to
    Manager and workspace behavior files and host memory (Destinations 2 and 3); an AREQ follows
    the approval policy above instead:
@@ -97,6 +104,8 @@ Check the developer's message against these three destinations **in strict order
 ## Injected Context
 
 - Developer message just received: {{OPERATOR_MESSAGE}}
+- Its author (`<person>/<role>`, the role's grants per governed project) and conversation id: {{MESSAGE_AUTHOR}} / {{CONVERSATION_ID}}
+- Developer expertise profile path: {{EXPERTISE_PROFILE_PATH}}
 - Recent conversation turns: {{RECENT_CONVERSATION_TURNS}}
 - Governed repositories and spec roots: {{GOVERNED_REPOS}} / {{SPEC_ROOT}}
 - Manager Journal directory (default `.ah/manager-journal` in the workspace root repository): {{MANAGER_JOURNAL_DIR}}

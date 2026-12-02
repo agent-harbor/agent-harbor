@@ -1905,11 +1905,11 @@ pub async fn sync_account_limit_windows(
     State(state): State<AppState>,
     Query(query): Query<ah_rest_api_contract::AccountLimitsSyncWindowsQuery>,
 ) -> ServerResult<Json<ah_rest_api_contract::AccountLimitsSyncWindows>> {
-    // Read the clock first: a row written while the rows are read is newer
-    // than `now_ms` and is served again by the next pull.
-    let now = now_ms();
-    let rows = AccountLimitStore::new(state.db.pool())
-        .pulled_windows(tenant.org_id().as_str(), query.changed_since)
+    // From the per-organization windows held in memory (production 0.6.18
+    // HF3): `now` is the clock read before the held read, so a row written
+    // after it is newer than the device's next cursor and served again.
+    let (now, rows) = crate::account_limits::sync_windows::SyncWindows::of(&state)
+        .pulled(&state, tenant.org_id().as_str(), query.changed_since)
         .await?;
     let windows = rows
         .into_iter()
@@ -2667,6 +2667,110 @@ mod tests {
         assert_eq!(
             split_account_id("orphan"),
             (String::new(), "orphan".to_string())
+        );
+    }
+
+    /// A five-hour reading of `used_percent` for `claude:work-a`, written
+    /// for `org_id` through `store`.
+    async fn record_five_hour(store: &AccountLimitStore<'_>, org_id: &str, used_percent: f64) {
+        let at = now_ms();
+        let observation = ah_account_limits::WindowObservation {
+            values: WindowValues {
+                account_id: "claude:work-a".to_string(),
+                agent: "claude".to_string(),
+                limit_provider: LimitProvider::Anthropic,
+                window_kind: WindowKind::Rolling5h,
+                scope: String::new(),
+                label: None,
+                used_percent: Some(used_percent),
+                used: None,
+                limit_value: None,
+                unit: None,
+                status: WindowStatus::Ok,
+                reset_at_ms: Some(at + 3_600_000),
+                window_seconds: Some(18_000),
+                observed_at_ms: at,
+                source: ah_account_limits::LimitSource::ProxyHeader,
+                source_detail: None,
+                device_id: "dev-two-orgs".to_string(),
+                observation_id: ah_account_limits::ObservationId::generate(at),
+            },
+            observed_at_raw_ms: at,
+            reset_basis: ah_account_limits::ResetBasis::Absolute,
+        };
+        store
+            .record_observation(org_id, &observation, None, at)
+            .await
+            .expect("record a reading");
+    }
+
+    /// Whether `accounts` holds a window reading `used_percent`.
+    fn holds(accounts: &BTreeMap<String, AccountRows>, used_percent: f64) -> bool {
+        accounts.values().any(|account| {
+            account
+                .windows
+                .iter()
+                .any(|window| window.values.used_percent == Some(used_percent))
+        })
+    }
+
+    /// Production hotfix 191b9fa4d5's guarantee (4), kept against the R4
+    /// view that replaced its read cache: two organizations never share an
+    /// answer, and a write announced for one rebuilds only that one, the
+    /// other is served from memory.
+    ///
+    /// Revert check: drop the organization from the view's key (one view for
+    /// every org) and "ours" reads 90.0 or 95.0; rebuild every organization
+    /// on a write and the targeted count moves on "ours".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::parallel(env)]
+    async fn two_organizations_never_share_the_view() {
+        const OTHER_ORG: &str = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+        let ours = ah_local_db::DEFAULT_TENANT_ID;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = crate::ServerConfig {
+            database_path: temp.path().join("daemon.sqlite").to_string_lossy().to_string(),
+            ..crate::ServerConfig::default()
+        };
+        let deps = Box::pin(crate::dependencies::DefaultServerDependencies::new_read_only(config))
+            .await
+            .expect("dependencies");
+        let (state, _aborts) = deps.into_state_with_abort_handles();
+        let store = AccountLimitStore::for_database(&state.db);
+        record_five_hour(&store, ours, 20.0).await;
+        record_five_hour(&store, OTHER_ORG, 90.0).await;
+
+        let our_rows = read_accounts(&state, ours).await.expect("ours");
+        let their_rows = read_accounts(&state, OTHER_ORG).await.expect("theirs");
+        assert!(
+            holds(&our_rows, 20.0) && !holds(&our_rows, 90.0),
+            "ours: {our_rows:?}"
+        );
+        assert!(
+            holds(&their_rows, 90.0) && !holds(&their_rows, 20.0),
+            "theirs: {their_rows:?}"
+        );
+
+        let view = crate::account_limits::view::AccountLimitsView::of(&state);
+        let (full, targeted) = (view.full_rebuilds(), view.targeted_rebuilds());
+        record_five_hour(&store, OTHER_ORG, 95.0).await;
+        let our_rows = read_accounts(&state, ours).await.expect("ours");
+        assert!(
+            holds(&our_rows, 20.0) && !holds(&our_rows, 95.0),
+            "ours, from memory"
+        );
+        assert_eq!(
+            (view.full_rebuilds(), view.targeted_rebuilds()),
+            (full, targeted),
+            "the other organization's write rebuilds nothing of ours"
+        );
+        let their_rows = read_accounts(&state, OTHER_ORG).await.expect("theirs");
+        assert!(holds(&their_rows, 95.0), "theirs, rebuilt: {their_rows:?}");
+        assert_eq!(view.full_rebuilds(), full, "no full rebuild for it");
+        assert_eq!(
+            view.targeted_rebuilds(),
+            targeted + 1,
+            "one targeted rebuild, theirs"
         );
     }
 }

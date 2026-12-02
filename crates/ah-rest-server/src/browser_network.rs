@@ -9,7 +9,7 @@
 //! `sandbox` request allows (`crate::browser_hosts::session_browser_network`).
 //! The `ah agent start` the executor launches can narrow the sandbox further
 //! than the request says: a third-party Extra set clamps the network off
-//! (`ExtrasSandboxPosture::clamp_network`), or, on Linux, restricts it to a
+//! (`ExtensionsSandboxPosture::clamp_network`), or, on Linux, restricts it to a
 //! host allowlist (EX8b), which the browser's `public`-or-`none` network
 //! cannot express, so it is `none` for the browser. Neither is written back
 //! to the stored request, so without this the browser of such a session

@@ -84,23 +84,23 @@ name = "live_tools"
 path = "tests/live_tools.rs"
 
 [[test]]
-name = "extras_proxy_surface"
-path = "tests/extras_proxy_surface.rs"
+name = "extensions_proxy_surface"
+path = "tests/extensions_proxy_surface.rs"
 harness = true
 
 [[test]]
-name = "extras_live_launch"
-path = "tests/extras_live_launch.rs"
+name = "extensions_live_launch"
+path = "tests/extensions_live_launch.rs"
 harness = true
 
 [[test]]
-name = "extras_cli_add_from_file"
-path = "tests/extras_cli_add_from_file.rs"
+name = "extensions_cli_add_from_file"
+path = "tests/extensions_cli_add_from_file.rs"
 harness = true
 
 [[test]]
-name = "extras_marketplace_roundtrip"
-path = "tests/extras_marketplace_roundtrip.rs"
+name = "extensions_marketplace_roundtrip"
+path = "tests/extensions_marketplace_roundtrip.rs"
 harness = true
 
 [[test]]
@@ -419,7 +419,7 @@ ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
 # Extras model (EX0) — consumed by the EX2b proxy-surface e2e to build the
 # hermetic fixture Extra it materializes for each agent.
-ah-extras = { workspace = true }
+ah-extensions = { workspace = true }
 ah-ipc = { workspace = true }
 # Manager-Decision-Making M1: the decision framework (driven by a production
 # HTTP LLM against the proxy) and the delivery layer under test.
