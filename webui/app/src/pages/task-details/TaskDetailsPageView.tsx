@@ -1540,6 +1540,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                             </Show>
                           }
                           llmOpened={sessionViews(managerSessionId)?.llmOpened() ?? false}
+                          // No `onGui` / `onTui`: the panel then hides its
+                          // "show in GUI / TUI" actions. They seek the focused
+                          // session's timeline, which is the asker's, not the
+                          // Manager's.
                           llm={
                             <Present when={sessionViews(managerSessionId)}>
                               {views => <LlmTrafficPanel vm={views().llm} />}
