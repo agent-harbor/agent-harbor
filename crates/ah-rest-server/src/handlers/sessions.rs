@@ -3719,7 +3719,7 @@ fn legacy_internal_session_from_summary_and_recorders(
     };
 
     let mut internal = InternalSession {
-        extras_request: None,
+        extensions_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
         session: Session {
@@ -4906,7 +4906,7 @@ pub(crate) async fn place_hosted_session(
             team: spec.team,
             executor_id,
             request: execute,
-            extras_request: None,
+            extensions_request: None,
             workspace_uid: None,
         },
     )
@@ -5216,7 +5216,7 @@ pub async fn create_session(
 
     let now = chrono::Utc::now();
     let internal_session = InternalSession {
-        extras_request: None,
+        extensions_request: None,
         // The consent the evaluation scheduler enforces, as for a task.
         manager_request: request.manager.clone(),
         provisioned_workspace_cleanup: None,
@@ -5492,7 +5492,7 @@ pub async fn list_sessions(
         )
         .await;
     }
-    apply_recording_reconciled_filters(&mut filtered_sessions, &filters);
+    filter_listed_off_worker(&mut filtered_sessions, &filters).await;
     let reconciled_store_candidate_count = filtered_sessions.len();
     let appended_legacy = append_legacy_recording_sessions(
         &state,
@@ -5534,7 +5534,7 @@ pub async fn list_sessions(
         &local_fleet_ids,
         &mut filtered_sessions,
     );
-    sort_sessions_newest_first(&mut filtered_sessions);
+    sort_listed_off_worker(&mut filtered_sessions).await;
 
     let removed_store_candidates =
         store_candidate_count.saturating_sub(reconciled_store_candidate_count);
@@ -5821,9 +5821,46 @@ fn session_list_next_page(
 /// that recorder reported its agent's end
 /// ([`reconcile_session_with_live_recorder_flag`]). So only those sessions'
 /// stored recording summaries are read (none, usually), never the page's.
+/// Run the session list's synchronous work over a whole store page on the
+/// blocking pool, not on an async worker (production 0.6.18, 2026-12-01: with
+/// tens of thousands of sessions, the list's per-row loops and its sort held
+/// a worker for hundreds of ms per poll, and with 2-3 workers two lists in
+/// flight stalled the whole hub; lists took 13 s at p50). A panic in `work`
+/// is raised again here, as if it ran inline.
+async fn off_worker<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(value) => value,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(error) => panic!("the session list's blocking section did not run: {error}"),
+    }
+}
+
+/// [`apply_recording_reconciled_filters`] over the whole list, off the async
+/// worker ([`off_worker`]).
+async fn filter_listed_off_worker(sessions: &mut Vec<Session>, filters: &FilterQuery) {
+    let mut owned = std::mem::take(sessions);
+    let filters = filters.clone();
+    *sessions = off_worker(move || {
+        apply_recording_reconciled_filters(&mut owned, &filters);
+        owned
+    })
+    .await;
+}
+
+/// [`sort_sessions_newest_first`] over the whole list, off the async worker
+/// ([`off_worker`]).
+async fn sort_listed_off_worker(sessions: &mut Vec<Session>) {
+    let mut owned = std::mem::take(sessions);
+    *sessions = off_worker(move || {
+        sort_sessions_newest_first(&mut owned);
+        owned
+    })
+    .await;
+}
+
 async fn reconcile_listed_sessions_with_live_recorder_processes(
     state: &AppState,
-    sessions: &mut [Session],
+    sessions: &mut Vec<Session>,
     live_recorder_session_ids: &HashSet<String>,
 ) {
     let interrupted: Vec<String> = sessions
@@ -5842,16 +5879,22 @@ async fn reconcile_listed_sessions_with_live_recorder_processes(
     } else {
         crate::recording_summaries::listed_summaries(state, &interrupted).await
     };
-    for session in sessions {
-        let execution_ended = summaries
-            .get(&session.id)
-            .is_some_and(LegacySessionEventSummary::recorder_ended_its_execution);
-        reconcile_session_with_live_recorder_flag(
-            session,
-            live_recorder_session_ids.contains(&session.id),
-            execution_ended,
-        );
-    }
+    let mut owned = std::mem::take(sessions);
+    let live = live_recorder_session_ids.clone();
+    *sessions = off_worker(move || {
+        for session in &mut owned {
+            let execution_ended = summaries
+                .get(&session.id)
+                .is_some_and(LegacySessionEventSummary::recorder_ended_its_execution);
+            reconcile_session_with_live_recorder_flag(
+                session,
+                live.contains(&session.id),
+                execution_ended,
+            );
+        }
+        owned
+    })
+    .await;
 }
 
 /// Reconcile a page of listed sessions with their recordings and with the
@@ -5863,7 +5906,7 @@ async fn reconcile_listed_sessions_with_legacy_recordings(
     state: &AppState,
     persisted_agent_config_states: &HashMap<String, PersistedAgentConfigState>,
     live_recorder_session_ids: &HashSet<String>,
-    sessions: &mut [Session],
+    sessions: &mut Vec<Session>,
 ) {
     if !allow_unscoped_sessions(state) || state.config.recordings_dir.is_none() {
         return;
@@ -5871,19 +5914,25 @@ async fn reconcile_listed_sessions_with_legacy_recordings(
     let session_ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
     let summaries = crate::recording_summaries::listed_summaries(state, &session_ids).await;
 
-    for session in sessions {
-        match summaries.get(&session.id) {
-            Some(summary) => reconcile_listed_session_with_summary(
-                session,
-                summary,
-                listed_agent_config_authority(
-                    persisted_agent_config_states.get(&session.id).copied(),
+    // Per row, over the whole page: off the async worker ([`off_worker`]).
+    let mut owned = std::mem::take(sessions);
+    let persisted = persisted_agent_config_states.clone();
+    let live = live_recorder_session_ids.clone();
+    *sessions = off_worker(move || {
+        for session in &mut owned {
+            match summaries.get(&session.id) {
+                Some(summary) => reconcile_listed_session_with_summary(
+                    session,
+                    summary,
+                    listed_agent_config_authority(persisted.get(&session.id).copied()),
+                    &live,
                 ),
-                live_recorder_session_ids,
-            ),
-            None => reconcile_with_live_recorder(session, live_recorder_session_ids, None),
+                None => reconcile_with_live_recorder(session, &live, None),
+            }
         }
-    }
+        owned
+    })
+    .await;
 }
 
 /// Reconcile one listed session with its recording's summary and the
@@ -6002,21 +6051,33 @@ async fn append_legacy_recording_sessions(
         .collect::<Vec<_>>();
     let mut summaries = crate::recording_summaries::listed_summaries(state, &unlisted).await;
 
-    for session_id in candidates {
-        if existing_ids.contains(session_id) {
-            continue;
+    // Per candidate: off the async worker ([`off_worker`]).
+    let mut owned = std::mem::take(sessions);
+    let candidates = candidates.to_vec();
+    let tenant_ctx = tenant_ctx.clone();
+    let filters = filters.clone();
+    let live = live_recorder_session_ids.clone();
+    *sessions = off_worker(move || {
+        for session_id in &candidates {
+            if existing_ids.contains(session_id) {
+                continue;
+            }
+            let Some(summary) = summaries.remove(session_id) else {
+                continue;
+            };
+            let Some(legacy) =
+                recording_only_session(&tenant_ctx, session_id, summary, &filters, |id| {
+                    live.contains(id)
+                })
+            else {
+                continue;
+            };
+            existing_ids.insert(session_id.clone());
+            owned.push(legacy);
         }
-        let Some(summary) = summaries.remove(session_id) else {
-            continue;
-        };
-        let Some(legacy) = recording_only_session(tenant_ctx, session_id, summary, filters, |id| {
-            live_recorder_session_ids.contains(id)
-        }) else {
-            continue;
-        };
-        existing_ids.insert(session_id.clone());
-        sessions.push(legacy);
-    }
+        owned
+    })
+    .await;
     sessions.len().saturating_sub(initial_len)
 }
 
@@ -7153,7 +7214,7 @@ async fn create_hosted_session_branch(
     let mut child_events = vec![status_event];
     child_events.extend(context_reconstruction_events);
     let child_internal = InternalSession {
-        extras_request: None,
+        extensions_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
         session: child_session,
@@ -7209,7 +7270,7 @@ async fn create_hosted_session_branch(
             team: parent_team,
             executor_id: workspace.executor_id().to_string(),
             request: execute,
-            extras_request: None,
+            extensions_request: None,
             workspace_uid: None,
         },
     )
@@ -7699,7 +7760,7 @@ async fn create_session_branch_from_request(
     let mut child_events = vec![status_event];
     child_events.extend(context_reconstruction_events);
     let child_internal = InternalSession {
-        extras_request: None,
+        extensions_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
         session: child_session,
@@ -9902,12 +9963,19 @@ pub async fn get_session_file_metadata(
     let diff = state
         .agentharborfs_snapshots
         .diff_snapshots(&context.snapshot.id, &context.base_snapshot.id)?;
-    let stat = find_session_diff_file(&diff.files, &requested_path).ok_or_else(|| {
-        ServerError::NotFound(format!(
-            "session '{}' file '{}' was not modified in snapshot '{}'",
-            session_id, requested_path, context.snapshot.id
-        ))
-    })?;
+    let unchanged;
+    let stat = match find_session_diff_file(&diff.files, &requested_path) {
+        Some(stat) => stat,
+        None => {
+            // A file unchanged between the base and the viewed snapshot is
+            // described from that snapshot; a path not in it stays 404.
+            unchanged = unchanged_session_file_stat(&requested_path)?;
+            state
+                .agentharborfs_snapshots
+                .read_snapshot_file(&context.snapshot.id, &unchanged.path)?;
+            &unchanged
+        }
+    };
 
     Ok(Json(session_file_metadata(&state, &context, stat)?).into_response())
 }
@@ -10632,13 +10700,26 @@ fn get_git_worktree_session_file_metadata(
     requested_path: &str,
 ) -> ServerResult<SessionFileMetadata> {
     let diff = git_worktree_session_diff(inspection, session)?;
-    let stat = find_session_diff_file(&diff.files, requested_path).ok_or_else(|| {
-        ServerError::NotFound(format!(
-            "session '{}' file '{}' was not modified in git worktree",
-            session.id, requested_path
-        ))
-    })?;
-    git_worktree_session_file_metadata(session, &diff, stat)
+    if let Some(stat) = find_session_diff_file(&diff.files, requested_path) {
+        return git_worktree_session_file_metadata(session, &diff, stat);
+    }
+    // A file the session did not change: read it strictly, so a missing file
+    // stays 404 and a symlink stays refused, then describe it as `unchanged`.
+    let stat = unchanged_session_file_stat(requested_path)?;
+    let bytes = read_git_worktree_unchanged_file(session, &diff, &stat.path)?;
+    Ok(SessionFileMetadata {
+        path: stat.path.clone(),
+        old_path: None,
+        status: stat.status.clone(),
+        lines_added: 0,
+        lines_removed: 0,
+        binary: std::str::from_utf8(&bytes).is_err(),
+        size_bytes: Some(bytes.len() as u64),
+        content_type: Some(content_type_for_bytes(&bytes)),
+        session_id: session.id.clone(),
+        base_snapshot: diff.base_snapshot.clone(),
+        snapshot: diff.snapshot.clone(),
+    })
 }
 
 fn read_git_worktree_session_file_content(
@@ -10649,27 +10730,34 @@ fn read_git_worktree_session_file_content(
     policy: RedactionPolicy,
 ) -> ServerResult<Response> {
     let diff = git_worktree_session_diff(inspection, session)?;
-    let stat = find_session_diff_file(&diff.files, requested_path).ok_or_else(|| {
-        ServerError::NotFound(format!(
-            "session '{}' file '{}' was not modified in git worktree",
-            session.id, requested_path
-        ))
-    })?;
-    if stat.status == "deleted" {
-        return Err(ServerError::NotFound(format!(
-            "session '{}' file '{}' was deleted in git worktree",
-            session.id, requested_path
-        )));
-    }
-
     let workspace = git_worktree_workspace(session)?;
-    let raw = if session.status.is_terminal() {
-        diff.inspection
-            .terminal_content(&stat.path)
-            .map_err(|error| ServerError::Internal(error.to_string()))?
-            .ok_or_else(|| ServerError::BadRequest("session file is not a regular file".into()))?
-    } else {
-        read_git_worktree_regular_file(session, &workspace, &stat.path)?
+    let (file_path, raw) = match find_session_diff_file(&diff.files, requested_path) {
+        Some(stat) => {
+            if stat.status == "deleted" {
+                return Err(ServerError::NotFound(format!(
+                    "session '{}' file '{}' was deleted in git worktree",
+                    session.id, requested_path
+                )));
+            }
+            let raw = if session.status.is_terminal() {
+                diff.inspection
+                    .terminal_content(&stat.path)
+                    .map_err(|error| ServerError::Internal(error.to_string()))?
+                    .ok_or_else(|| {
+                        ServerError::BadRequest("session file is not a regular file".into())
+                    })?
+            } else {
+                read_git_worktree_regular_file(session, &workspace, &stat.path)?
+            };
+            (stat.path.clone(), raw)
+        }
+        None => {
+            // Clickable-Identifiers.md § WebUI: an unmodified file is shown
+            // read-only, so its content is served from the workspace too.
+            let stat = unchanged_session_file_stat(requested_path)?;
+            let raw = read_git_worktree_unchanged_file(session, &diff, &stat.path)?;
+            (stat.path, raw)
+        }
     };
     // A5: never expose an un-redacted body to an external audience. `None`
     // (owner) is byte-identical; a redacting policy scrubs secrets / honors the
@@ -10684,7 +10772,7 @@ fn read_git_worktree_session_file_content(
         &[
             ("x-ah-session-id", session.id.clone()),
             ("x-ah-snapshot-id", diff.snapshot.id),
-            ("x-ah-file-path", stat.path.clone()),
+            ("x-ah-file-path", file_path),
         ],
     )
 }
@@ -11022,6 +11110,52 @@ fn session_file_metadata(
         base_snapshot: context.base_snapshot.clone(),
         snapshot: context.snapshot.clone(),
     })
+}
+
+/// The status the file routes give a file the session did not change.
+const UNCHANGED_FILE_STATUS: &str = "unchanged";
+
+/// The stat of a file the session did not change, opened by path
+/// (Clickable-Identifiers.md § WebUI: "if it is an unmodified file, its content
+/// is fetched and shown read-only"; § Transport: the content route resolves
+/// against the session's workspace). The path is checked for containment here
+/// (no absolute path, no `..`); the read that follows refuses symlinks, so a
+/// link out of the workspace is never followed.
+fn unchanged_session_file_stat(requested_path: &str) -> ServerResult<SnapshotDiffFileStat> {
+    let relative = safe_agentharborfs_snapshot_relative_path(requested_path)?;
+    Ok(SnapshotDiffFileStat {
+        path: relative.to_string_lossy().replace('\\', "/"),
+        old_path: None,
+        status: UNCHANGED_FILE_STATUS.to_string(),
+        lines_added: 0,
+        lines_removed: 0,
+        binary: false,
+    })
+}
+
+/// Read a file the session did not change from its git worktree: the frozen
+/// ending tree of a finished session, the live workspace otherwise. Both reads
+/// refuse a symlink; a path that is not a regular file there is 404. Like a
+/// changed file's read, it first requires the workspace to be available.
+fn read_git_worktree_unchanged_file(
+    session: &Session,
+    diff: &GitWorktreeDiff,
+    path: &str,
+) -> ServerResult<Vec<u8>> {
+    let workspace = git_worktree_workspace(session)?;
+    if session.status.is_terminal() {
+        diff.inspection
+            .terminal_content(path)
+            .map_err(|error| ServerError::Internal(error.to_string()))?
+            .ok_or_else(|| {
+                ServerError::NotFound(format!(
+                    "session '{}' file '{}' is not a regular file in the session's ending snapshot",
+                    session.id, path
+                ))
+            })
+    } else {
+        read_git_worktree_regular_file(session, &workspace, path)
+    }
 }
 
 fn find_session_diff_file<'a>(
@@ -18345,7 +18479,7 @@ mod tests {
         ));
 
         let parent = InternalSession {
-            extras_request: None,
+            extensions_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
             session: parent_session,
@@ -18437,7 +18571,11 @@ mod tests {
         }
     }
 
-    fn test_session(id: &str, status: SessionStatus, started_at: DateTime<Utc>) -> Session {
+    pub(super) fn test_session(
+        id: &str,
+        status: SessionStatus,
+        started_at: DateTime<Utc>,
+    ) -> Session {
         Session {
             cost: None,
             id: id.to_string(),
@@ -19973,6 +20111,13 @@ mod tests {
 
         let path = crate::ahr_events::events_ahr_path(&recordings_dir, "backfilled-0");
         let decoded = crate::ahr_events::session_info_decodes::count(&path);
+        // Aged behind the maintainer's back. That is safe here only because
+        // every write of a row goes through the maintainer, single-flight per
+        // session (a fold's row commits before its next fold reads it): were
+        // a writer outside the maintainer ever added, a fold in flight across
+        // its write could write over it, and the maintainer's row writer
+        // would need a compare-and-set on the row it read (version and
+        // position).
         sqlx::query("UPDATE recording_summaries SET fold_version = 0 WHERE session_id = ?")
             .bind("backfilled-0")
             .execute(pool)
@@ -19996,6 +20141,40 @@ mod tests {
         .expect("remove a recording");
         crate::recording_summaries::catch_up(&state).await.expect("catch up");
         assert_eq!(row("backfilled-1").await, None, "a gone recording's");
+    }
+
+    /// 0.6.18 on production (2026-11-30): a list's recording summaries were
+    /// parsed (each row's fold state) on the async worker that ran the list,
+    /// holding it 100-700 ms. They are parsed on the blocking pool: on a
+    /// runtime whose threads are named as the server's
+    /// (`ah_hub_metrics::runtime`), every parse runs on an `ah-blocking-`
+    /// thread, none on an `ah-worker-`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_lists_recording_summaries_are_parsed_off_the_async_workers() {
+        let runtime =
+            ah_hub_metrics::runtime::multi_thread_builder(Some(1)).build().expect("runtime");
+        runtime.block_on(async {
+            let temp = tempfile::TempDir::new().expect("recordings tempdir");
+            let recordings_dir = temp.path().join("recordings");
+            let state = recordings_state(&recordings_dir).await;
+            let ids = ["parsed-0", "parsed-1"].map(str::to_string);
+            for id in &ids {
+                record_status(&state_registry(&state), id, SessionStatus::Running, 0);
+            }
+            summary_maintainer(&state).settle().await;
+            crate::recording_summaries::PARSE_THREADS.lock().unwrap().clear();
+            let summaries = crate::recording_summaries::listed_summaries(&state, &ids).await;
+            assert_eq!(summaries.len(), 2, "both recordings are listed");
+            let threads = crate::recording_summaries::PARSE_THREADS.lock().unwrap().clone();
+            assert!(!threads.is_empty(), "the list parsed its rows");
+            assert!(
+                threads
+                    .iter()
+                    .all(|thread| thread.starts_with(ah_hub_metrics::runtime::BLOCKING_PREFIX)),
+                "parsed on the blocking pool only: {threads:?}"
+            );
+        });
     }
 
     /// Deleting a session removes its recording summary at once, so neither
@@ -20096,7 +20275,7 @@ mod tests {
         session.ended_at = Some(completed_at);
         session.updated_at = completed_at;
         let internal = InternalSession {
-            extras_request: None,
+            extensions_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
             session,
@@ -20249,7 +20428,7 @@ mod tests {
         session.ended_at = Some(stopped_at);
         session.updated_at = stopped_at;
         let internal = InternalSession {
-            extras_request: None,
+            extensions_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
             session,
@@ -21418,7 +21597,7 @@ mod tests {
         let event_timestamp = started_at.timestamp() as u64;
         let event = SessionEvent::status(SessionStatus::Running, event_timestamp);
         let internal_session = InternalSession {
-            extras_request: None,
+            extensions_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
             session: test_session(
@@ -24446,6 +24625,100 @@ mod recorder_table_tests {
         assert!(
             u128::from(walks) <= windows,
             "{walks} walks in {elapsed:?} for 41 readers: they must share one per window"
+        );
+    }
+}
+
+#[cfg(test)]
+mod list_off_worker_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// Production 0.6.18 (2026-12-01): the session list's synchronous work
+    /// over a whole store page (the per-row reconciles, the legacy append,
+    /// the recording-reconciled filters and the sort) ran on the async
+    /// worker, so two lists in flight stalled a 2-3 worker hub. It now runs on
+    /// the blocking pool ([`off_worker`]).
+    ///
+    /// The premise is measured first: the list's filter and sort over the
+    /// page, inline, take at least 30 ms, else the page is too small to tell.
+    /// Then, on a 1-worker runtime, the same work runs spawned beside a probe
+    /// that sleeps 5 ms at a time, and the probe is never late by a third of
+    /// the work.
+    ///
+    /// Revert check: run [`off_worker`]'s work inline (on the worker), and the
+    /// probe is late by about the whole work.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_lists_whole_page_work_runs_off_the_async_worker() {
+        const SESSIONS: usize = 120_000;
+        let now = Utc::now();
+        let sessions = (0..SESSIONS)
+            .map(|index| {
+                let status = if index % 3 == 0 {
+                    SessionStatus::Completed
+                } else {
+                    SessionStatus::Running
+                };
+                let started = now - chrono::Duration::seconds(i64::try_from(index).expect("index"));
+                super::tests::test_session(&format!("off-worker-{index:06}"), status, started)
+            })
+            .collect::<Vec<_>>();
+        let filters = FilterQuery {
+            status: Some("running".to_string()),
+            ..FilterQuery::default()
+        };
+
+        let mut inline = sessions.clone();
+        let started = Instant::now();
+        apply_recording_reconciled_filters(&mut inline, &filters);
+        sort_sessions_newest_first(&mut inline);
+        let work = started.elapsed();
+        assert!(
+            work >= Duration::from_millis(30),
+            "premise: the filter and sort of {SESSIONS} sessions took {work:?}; too small to tell"
+        );
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let (worst, listed) = runtime.block_on(async move {
+            let stop = Arc::new(AtomicBool::new(false));
+            let probe = tokio::spawn({
+                let stop = Arc::clone(&stop);
+                async move {
+                    let mut worst = Duration::ZERO;
+                    while !stop.load(Ordering::Relaxed) {
+                        let asleep = Instant::now();
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        worst =
+                            worst.max(asleep.elapsed().saturating_sub(Duration::from_millis(5)));
+                    }
+                    worst
+                }
+            });
+            // Let the probe take its first tick before the work starts.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let listed = tokio::spawn(async move {
+                let mut sessions = sessions;
+                filter_listed_off_worker(&mut sessions, &filters).await;
+                sort_listed_off_worker(&mut sessions).await;
+                sessions
+            })
+            .await
+            .expect("the list's work");
+            stop.store(true, Ordering::Relaxed);
+            (probe.await.expect("the probe"), listed)
+        });
+        assert_eq!(listed, inline, "the same list, filtered and sorted");
+        assert!(
+            worst < work / 3,
+            "the async worker was held {worst:?} while the list's work ({work:?} inline) ran"
         );
     }
 }

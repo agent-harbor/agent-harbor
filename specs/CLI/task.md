@@ -477,8 +477,8 @@ OPTIONS
   --auto-answer <CATEGORIES>         Comma-separated set of interaction categories AH may
                                      answer automatically (via the Manager) instead of
                                      asking a human: questions, permissions, feedback,
-                                     product-decisions, plus `all` / `none`. Default is
-                                     engine-derived (see note). Maps to the Manager's
+                                     product-decisions, continue, plus `all` / `none`.
+                                     Default is engine-derived (see note). Maps to the Manager's
                                      ConsentBoundary; see Configuration.md and
                                      Agent-Question-Automation.md.
   --priority <LEVEL>                 Priority of the sessions this task creates: urgent,

@@ -1251,18 +1251,36 @@ static KEYED_DATABASES: std::sync::Mutex<KeyedDatabases> = std::sync::Mutex::new
 /// daemon key"): key `daemon.sqlite` before a caller outside the unified
 /// server opens it. The fleet hub's access point (`ah server start
 /// --fleet-listen --db-path`) opens the file for its fleet service before it
-/// runs the unified server; opened first, that pool would be "another
-/// process's" to the conversion, which would then never run. The unified
-/// server's own keying is the same call and does nothing a second time.
+/// runs the unified server; opened first, a new file would be created
+/// without the daemon key installed for it. The unified server's own keying
+/// is the same call and does nothing a second time. (Until 2026-12-01 this
+/// keying also converted a plaintext file; no start converts one now,
+/// SDS-AREQ14.)
 pub(crate) async fn key_daemon_database_before_opening() -> Result<()> {
     key_daemon_database().await
 }
 
 /// [`key_daemon_database`]'s one keying of `path`.
+///
+/// An existing plaintext file is left as it is, and the key is not loaded
+/// for it: no start converts an existing database, on any platform
+/// (SDS-AREQ14, `specs/Encrypted-Chat-History-Database.md` § "Converting an
+/// existing database is a gated step"). It is converted only by `ah server
+/// encrypt-database`, which an operator runs with a backup and a key escrow.
 async fn key_daemon_database_at(path: std::path::PathBuf) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating the directory of {}", path.display()))?;
+    }
+    if ah_local_db::sqlite_file_is_plaintext(&path)
+        .with_context(|| format!("reading the header of {}", path.display()))?
+    {
+        warn!(
+            path = %path.display(),
+            "daemon.sqlite is plaintext and stays plaintext: a start never converts an existing \
+             database; an operator converts it with `ah server encrypt-database` (SDS-AREQ14)"
+        );
+        return Ok(());
     }
     let loader = crate::chat_history_cmd::host_daemon_database_key_loader(&path);
     let loaded = tokio::task::spawn_blocking(move || loader.load_or_provision())
@@ -1298,12 +1316,14 @@ async fn key_daemon_database_at(path: std::path::PathBuf) -> Result<()> {
             info!(path = %path.display(), "daemon.sqlite is encrypted under the daemon key (SDS3)");
         }
         // Logged here as well as by `open_daemon_database`: the daemon's log
-        // filter need not include `ah_local_db`'s target.
+        // filter need not include `ah_local_db`'s target. Reached when the
+        // file became plaintext after the check above (another process
+        // created it meanwhile).
         ah_local_db::DaemonDatabaseKeying::LeftPlaintext(reason) => warn!(
             path = %path.display(),
             %reason,
-            "daemon.sqlite is open in another process and stays plaintext until a later daemon \
-             start finds it unused (SDS3)"
+            "daemon.sqlite is plaintext and stays plaintext: a start never converts an existing \
+             database; an operator converts it with `ah server encrypt-database` (SDS-AREQ14)"
         ),
     }
     Ok(())
@@ -1539,6 +1559,20 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         exec_in_place: _,
         metrics_listen,
     } = config;
+
+    // The sessions a previous run left in the recordings directory, taken
+    // before this start serves anything: its REST API answers well before the
+    // recording aggregator is built below, and a session launched in between
+    // (a task posted as soon as `/healthz` answers) is not a leftover for the
+    // startup grace to judge (`specs/Auto-Daemonization.md`, the start's
+    // recovery of sessions awaiting a recorder).
+    let startup_reconciliation_candidates = task_manager_sock_path.as_ref().map(|_| {
+        ah_server::recorder::capture_startup_reconciliation_candidates(
+            &recordings_dir
+                .clone()
+                .unwrap_or_else(ah_server::recorder::default_recordings_dir),
+        )
+    });
 
     // Account limits (AL11): the REST refresh routes run on the refresh
     // scheduler, which starts after the REST server; both hold this shared
@@ -3889,6 +3923,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // shared by every control connection (`specs/Handling-AH-URL-Scheme.md`
     // § "The primary dashboard", decision L6).
     let dashboards_for_loop = ah_server::dashboards::DashboardService::for_this_daemon();
+    // The control socket's closure moves `dashboards_for_loop`; the direct upstream
+    // delivers `viewerIntent` into the same registry through this clone.
+    let dashboards_for_upstream = dashboards_for_loop.clone();
     // SDS5: the handler is given the kernel's account of each peer, so the
     // control socket can mint UI credentials for attested peers only.
     handlers.push(
@@ -4083,9 +4120,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     crate::daemon::account_limits_import::daemon_device_id()
                         .map_err(|err| format!("{err:#}"))
                 },
-                Arc::new(ah_server::direct_upstream::AppStateLocalSessions::new(
-                    state,
-                )),
+                Arc::new(
+                    ah_server::direct_upstream::AppStateLocalSessions::new(state)
+                        .with_dashboards(dashboards_for_upstream),
+                ),
                 ah_server::direct_upstream::DirectUpstreamConfig {
                     reverse_stream,
                     daemon: registered_daemon(reverse_stream),
@@ -4117,6 +4155,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 Some(tray_metrics.clone()),
                 uploader,
                 recording_index_db.clone(),
+            )
+            .with_startup_reconciliation_candidates(
+                startup_reconciliation_candidates.unwrap_or_default(),
             )
             .with_prompt_subscriber_controller(prompt_subscriber_controller.clone())
             .with_direct_upstream(direct_upstream)

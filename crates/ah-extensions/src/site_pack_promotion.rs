@@ -15,7 +15,7 @@
 //!   when its content address differs (`Registry::publish`), so a file changed
 //!   after the approval check is never promoted or published.
 //! - [`OrgSitePackSet`]: the organization's set, the signed, versioned
-//!   registry at `.ah/org/extras/` (`<root>/<extension>/<version>/`, each
+//!   registry at `.ah/org/extensions/` (`<root>/<extension>/<version>/`, each
 //!   version immutable) plus, per Extension, the append-only version history
 //!   `<root>/<extension>/site-pack-history.jsonl`: one
 //!   [`SitePackVersionRecord`] per promoted pack version, naming its hash, the
@@ -37,9 +37,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::Extra;
+use crate::Extension;
 use crate::market::{PublisherIdentity, Registry};
-use crate::schema::{ExtraError, VersionIdentity};
+use crate::schema::{ExtensionError, VersionIdentity};
 use crate::site_pack::{SitePack, site_pack_hash};
 
 /// The basename of an Extension's site-pack version history in the
@@ -47,7 +47,7 @@ use crate::site_pack::{SitePack, site_pack_hash};
 pub const SITE_PACK_HISTORY_FILE: &str = "site-pack-history.jsonl";
 
 /// The organization's set, relative to the workspace root.
-pub const ORG_SET_DIR: &str = ".ah/org/extras";
+pub const ORG_SET_DIR: &str = ".ah/org/extensions";
 
 /// The most bytes a history file may hold before it is refused as damaged.
 const MAX_HISTORY_BYTES: u64 = 16 * 1024 * 1024;
@@ -96,7 +96,7 @@ pub struct CapturedPack {
 #[derive(Clone, Debug)]
 pub struct CapturedSitePacks {
     source_dir: PathBuf,
-    extension: Extra,
+    extension: Extension,
     files: BTreeMap<String, Vec<u8>>,
     packs: Vec<CapturedPack>,
 }
@@ -105,11 +105,11 @@ impl CapturedSitePacks {
     /// Capture the Extension at `dir` and hash each of its site packs. An
     /// Extension that declares no site pack is refused: this path promotes
     /// and publishes site packs only.
-    pub fn capture(dir: &Path) -> Result<Self, ExtraError> {
+    pub fn capture(dir: &Path) -> Result<Self, ExtensionError> {
         let (extension, files) = crate::load_extension_payload(dir)?;
         let manifest = &extension.manifest;
         if manifest.site_packs.is_empty() {
-            return Err(ExtraError::Validation(format!(
+            return Err(ExtensionError::Validation(format!(
                 "extension '{}' declares no site pack",
                 manifest.name
             )));
@@ -123,7 +123,7 @@ impl CapturedSitePacks {
                     pack: pack.clone(),
                 })
             })
-            .collect::<Result<Vec<_>, ExtraError>>()?;
+            .collect::<Result<Vec<_>, ExtensionError>>()?;
         Ok(Self {
             source_dir: dir.to_path_buf(),
             extension,
@@ -138,7 +138,7 @@ impl CapturedSitePacks {
     }
 
     /// The captured Extension.
-    pub fn extension(&self) -> &Extra {
+    pub fn extension(&self) -> &Extension {
         &self.extension
     }
 
@@ -248,12 +248,12 @@ pub struct OrgSitePackSet {
 }
 
 impl OrgSitePackSet {
-    /// The set rooted at `root` (normally `<workspace>/.ah/org/extras`).
+    /// The set rooted at `root` (normally `<workspace>/.ah/org/extensions`).
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
     }
 
-    /// The set of the workspace at `repo_root`: `<repo_root>/.ah/org/extras`,
+    /// The set of the workspace at `repo_root`: `<repo_root>/.ah/org/extensions`,
     /// the same directory `ah extensions install --marketplace` reads.
     pub fn for_workspace(repo_root: &Path) -> Self {
         Self::new(repo_root.join(ORG_SET_DIR))

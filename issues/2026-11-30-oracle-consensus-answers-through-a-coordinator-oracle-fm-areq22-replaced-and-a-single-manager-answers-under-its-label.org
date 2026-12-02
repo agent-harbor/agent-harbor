@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (awaiting decision)
+  :status: open (decided 2026-11-30: a configurable no-quorum strategy; the code still lets one Manager answer)
   :recorded: 2026-11-30
   :observed_in: agent-harbor @ 34606cce7
   :area: specs/Agent-Question-Automation.md (Question automation mode: who answers), specs/Manager-Agent.md (FM-AREQ22), specs/Superseded-Models.md (row 11), crates/ah-domain-types/src/task.rs (ORACLE_CONSENSUS_ORACLES)
@@ -41,8 +41,15 @@
 
   =FM-AREQ22= governs over the mode's design text: the consensus is formed
   by Manager sessions carrying the FM-AREQ22 context, on at least the
-  configured number of independent model families. What happens when that
-  quorum cannot be formed is the operator's choice (see * Decision needed).
+  configured number of independent model families. When that quorum cannot
+  be formed or does not agree, =question_automation.no_quorum= decides
+  (=specs/Agent-Question-Automation.md= § "Question automation mode: who
+  answers"): =retry= (the default) holds the question with the reason
+  =oracle_quorum_unavailable= or =oracle_disagreement= and retries
+  periodically, =alert= also notifies the operator, and =human= races the
+  operator through the human Inbox, withdrawing the item if the forks reach
+  a quorum before the operator has seen it. One Manager never answers under
+  the consensus label.
 
 * Evidence
 
@@ -87,23 +94,38 @@
   =oracle-consensus= with fewer model families available than the quorum
   asserts the chosen outcome.
 
-* Decision needed
+* Decision
 
-  Under =oracle-consensus=, what happens to a question when the quorum of
-  model families cannot be formed, or does not agree?
+  The operator decided on 2026-11-30 (question Q-807): the strategy is a
+  configuration knob, with keep retrying, alert and fall back to the human
+  as its values, and the human fallback is a race that the forks may still
+  win before the operator has seen the item. The knob's name
+  (=question_automation.no_quorum=, REST =manager.questionAutomationNoQuorum=)
+  and its default (=retry=) are proposals in the spec.
 
-  - *It stays held* (a blocked state that names the missing quorum,
-    retried when the quorum is available). Zero-human holds, and work
-    waits.
-  - *It goes to the human Inbox.* The work continues, and the mode is no
-    longer zero-human for that question.
-  - *One Manager answers, recorded as such* (=answeredBy: manager=, not
-    consensus, and an operator-visible notice). This is today's fallback,
-    made visible.
+* Fix
 
-  Proposed: it stays held. A mode chosen for its quorum guarantee should
-  not answer without one. The documents do not settle it: the mode's text
-  names no failure behaviour.
+  1. =crates/ah-domain-types/src/task.rs=: a =NoQuorumStrategy= enum
+     (=retry=, =alert=, =human=; default =retry=) beside
+     =QuestionAutomationMode=, and the per-task field in
+     =crates/ah-rest-api-contract= (=manager.questionAutomationNoQuorum=,
+     omitted when absent).
+  2. Workspace configuration: read =question_automation.no_quorum= where
+     =question_automation.mode= is read, and refuse an unknown value.
+  3. =crates/ah-cli/src/auto_answer.rs= =route_blocking_question=: under
+     =oracle-consensus= route to the Manager-fork consensus, never to a
+     single Manager; on no quorum return a held route carrying the
+     =blocked= reason, and under =human= also an Inbox route.
+  4. The Inbox: withdraw an item answered by the forks when no viewing
+     heartbeat for its session arrived after it entered the Inbox, and
+     stop the forks once one has.
+  5. Test: under =oracle-consensus= with fewer model families reachable
+     than =min_review_vendors=, assert per strategy: =retry= leaves the
+     session =blocked= with =oracle_quorum_unavailable= and no Inbox item;
+     =alert= also emits a notification; =human= adds an Inbox item that is
+     withdrawn when the quorum forms before a viewing heartbeat and kept
+     when the heartbeat came first. Control: a reachable quorum that agrees
+     answers without an Inbox item.
 
 * Update, 2026-11-30: the mode's definition is corrected
 

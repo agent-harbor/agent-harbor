@@ -8,7 +8,8 @@ Quick setup guide for Agent Harbor PostgreSQL backup and recovery system.
 2. [Local Development Setup](#local-development-setup)
 3. [Production Kubernetes Setup](#production-kubernetes-setup)
 4. [Docker Compose Setup](#docker-compose-setup)
-5. [Verification](#verification)
+5. [Base Backups and WAL](#base-backups-and-wal)
+6. [Verification](#verification)
 
 ---
 
@@ -448,6 +449,27 @@ sudo systemctl start postgres-backup.timer
 sudo systemctl status postgres-backup.timer
 sudo systemctl list-timers
 ```
+
+---
+
+## Base Backups and WAL
+
+☐ Not built: [record](../../issues/2026-11-30-postgresql-point-in-time-recovery-has-no-physical-base-backup-to-replay-archived-wal-onto.org).
+
+Point-in-time recovery starts from a physical base backup and replays archived
+WAL up to a recovery target. A base backup is taken with
+`pg_basebackup -D - -Ft -X none` daily, and its label, start and stop LSN and
+timeline are stored beside it. WAL is kept from the start LSN of the oldest
+retained base backup; deleting a base backup releases the WAL before the next
+one, never by age alone. SQL dumps (`pg-backup.sh --type=full|tenant`) are
+exports: they restore a database as of the dump and cannot be the base for WAL
+replay. A restore test unpacks the newest base backup into an empty data
+directory with `restore_command` and `recovery_target_time` set to a time after
+the base backup, and checks a row written after it.
+
+The bucket's age-based expiry ([step 4 of the Kubernetes setup](#4-create-s3-bucket))
+covers SQL dumps only. Base backups and WAL are retained by chain, as above, and
+the WAL archive is never pruned by age.
 
 ---
 

@@ -1424,9 +1424,14 @@ dependencies = [
 name = "ah-claude-cloud"
 version = "0.6.18"
 dependencies = [
+ "ah-domain-types",
+ "ah-process-output",
  "axum 0.7.9",
  "chrono",
  "dirs 5.0.1",
+ "fs2",
+ "libc",
+ "portable-pty",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -4352,6 +4357,7 @@ dependencies = [
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
+ "ah-git-remote-identity",
  "ah-history-adapters",
  "ah-hub-metrics",
  "ah-inbox",
@@ -4537,8 +4543,10 @@ dependencies = [
  "ah-command-trace-proto",
  "ah-command-trace-server",
  "ah-proc-contain",
+ "ah-process-output",
  "ah-recorder",
  "libc",
+ "nix 0.30.1",
  "sha2 0.10.9",
  "tempfile",
  "uuid",

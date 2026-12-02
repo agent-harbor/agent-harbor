@@ -84,6 +84,9 @@ pub struct StatusWidgetHost {
     pending_intents: HashMap<String, ah_intents::Form>,
     /// Notices for the status row, taken by [`Self::take_notices`].
     notices: Vec<String>,
+    /// Granted intents of this viewer's own session, taken by
+    /// [`Self::take_viewer_intents`] and applied by the session.
+    viewer_intents: Vec<ah_core::dashboard_wire::ViewerIntent>,
 }
 
 impl Default for StatusWidgetHost {
@@ -98,6 +101,7 @@ impl Default for StatusWidgetHost {
             link_opener: Box::new(open_link_with_platform),
             pending_intents: HashMap::new(),
             notices: Vec::new(),
+            viewer_intents: Vec::new(),
         }
     }
 }
@@ -166,6 +170,10 @@ impl StatusWidgetHost {
                 } => {
                     changed |= open_panel == Some(contribution_id.as_str());
                     self.panel_frames.insert(contribution_id, ansi);
+                }
+                StatusFeedEvent::ViewerIntent(intent) => {
+                    self.viewer_intents.push(intent);
+                    changed = true;
                 }
                 StatusFeedEvent::IntentResult {
                     contribution_id,
@@ -277,6 +285,12 @@ impl StatusWidgetHost {
     /// relay notice's place.
     pub fn take_notices(&mut self) -> Vec<String> {
         std::mem::take(&mut self.notices)
+    }
+
+    /// The granted intents of this viewer's own session received since the
+    /// last call, in the order they arrived.
+    pub fn take_viewer_intents(&mut self) -> Vec<ah_core::dashboard_wire::ViewerIntent> {
+        std::mem::take(&mut self.viewer_intents)
     }
 
     /// The panel popup of `contribution_id`, opened from the widget at

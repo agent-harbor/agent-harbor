@@ -322,6 +322,14 @@ pub struct SessionNewArgs {
     #[command(flatten)]
     pub detach: crate::common_agent_flags::DetachFlags,
 
+    /// Start with that session's history, imported: its recording up to its
+    /// latest completed turn, imported into the agent `--agent` names (which
+    /// may differ from the session's) through that agent's AHR import. Needs
+    /// a task (PROMPT or --prompt-file), which arrives as the first prompt.
+    /// The named session is not changed.
+    #[arg(long = "seed-from", value_name = "SESSION_ID")]
+    pub seed_from: Option<String>,
+
     /// Additional arguments passed directly to the agent CLI (after `--`).
     #[arg(last = true)]
     pub extra_args: Vec<String>,
@@ -1270,6 +1278,8 @@ pub async fn handle_session_command(
                 common: args.common,
                 detach: args.detach,
                 extra_args: args.extra_args,
+                seed_from: args.seed_from,
+                seed_plan: None,
                 // `ah session new` is two argv words, so the recorder's
                 // `--no-record` goes after `new` and not between `session` and
                 // `new`.
@@ -2161,8 +2171,14 @@ fn session_id_slots(
     }
     let mut slots: Vec<(RestTargetArgs, SessionIdSlot, &mut String)> = Vec::new();
     match cmd {
-        SessionCommands::New(_)
-        | SessionCommands::List(_)
+        // `--seed-from` names a session of the server the launch reads the
+        // parent's recording from: the ambient one.
+        SessionCommands::New(a) => {
+            if let Some(id) = a.seed_from.as_mut() {
+                slots.push((RestTargetArgs::default(), Rest { spawn: true }, id));
+            }
+        }
+        SessionCommands::List(_)
         | SessionCommands::Join(_)
         | SessionCommands::ViewerExited(_)
         | SessionCommands::Export(_)
@@ -7289,9 +7305,15 @@ pub(crate) mod tests {
             "`ah session new` is missing flags `ah claude` has: {missing:?}"
         );
         // The only flags it adds are its own, and they are named rather than
-        // counted, so a surprise third flag fails here.
+        // counted, so a surprise third flag fails here: `--agent`, and
+        // `--seed-from`, which `specs/CLI/session.md` gives to `ah session new`
+        // only (FM2 slice S3).
         let extra: Vec<String> = session_new.difference(&launcher).cloned().collect();
-        assert_eq!(extra, vec!["agent".to_string()], "and nothing else");
+        assert_eq!(
+            extra,
+            vec!["agent".to_string(), "seed-from".to_string()],
+            "and nothing else"
+        );
 
         // The flags it inherits really parse, end to end through the subcommand
         // path, and `--agent` is read off the same invocation.
@@ -9379,7 +9401,7 @@ mod approve_budget_tests {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None,
-            extras: None,
+            extensions: None,
             manager: None,
             labels: HashMap::new(),
             webhooks: Vec::new(),
@@ -10001,7 +10023,7 @@ mod attach_version_sources_tests {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None,
-            extras: None,
+            extensions: None,
             manager: None,
             labels: HashMap::new(),
             webhooks: Vec::new(),

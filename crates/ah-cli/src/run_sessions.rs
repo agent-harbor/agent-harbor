@@ -1482,6 +1482,89 @@ impl RunSessions {
         }
     }
 
+    /// [`Self::record_seed_direct`] through the daemon while one runs: a
+    /// handle whose daemon performs the writes has no pool of its own, so the
+    /// direct write cannot run in it.
+    pub async fn record_seed(
+        &self,
+        seed: &crate::session_seed::SeededFrom,
+        affinity: Option<ah_domain_types::SessionAccountAffinity>,
+    ) {
+        let op = SessionOp::RecordSeed {
+            seed: seed.clone(),
+            affinity: affinity.clone(),
+        };
+        match self.routed(op).await {
+            Some(reply) => Self::settle("record the session the run was seeded from", reply),
+            None => self.record_seed_direct(seed, affinity).await,
+        }
+    }
+
+    /// Record that this run's session was seeded from another
+    /// (`ah session new --seed-from`, `crate::session_seed`): its row names
+    /// the parent as `forkedFrom` (`forked_from_session_id`), keeps the
+    /// import record under `seededFrom` in `runtime_config` beside every key
+    /// the launch already wrote, and, when `affinity` is given and the row is
+    /// not yet bound to an account, starts from the parent's inherited
+    /// account affinity, which the launch then re-binds within its own
+    /// repository policy. Best-effort like the other row writes: a failure is
+    /// reported, never fatal to the launch.
+    pub(crate) async fn record_seed_direct(
+        &self,
+        seed: &crate::session_seed::SeededFrom,
+        affinity: Option<ah_domain_types::SessionAccountAffinity>,
+    ) {
+        if self.writes_suspended("recording the session the run was seeded from") {
+            return;
+        }
+        let tenant = TenantContext::default();
+        let sessions = ah_local_db::SessionStore::new(self.db().database().pool(), &tenant);
+        let mut record = match sessions.get(&self.run_id).await {
+            Ok(Some(record)) => record,
+            Ok(None) => {
+                Self::complain(format_args!(
+                    "the seeded session {} has no row to record its seed on",
+                    self.run_id
+                ));
+                return;
+            }
+            Err(error) => {
+                self.write_failed("read the seeded session's row", &format_args!("{error:#}"));
+                return;
+            }
+        };
+        record.forked_from_session_id = Some(seed.parent_session_id.clone());
+        let mut runtime = record
+            .runtime_config
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .filter(serde_json::Value::is_object)
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let (Some(map), Ok(value)) = (runtime.as_object_mut(), serde_json::to_value(seed)) {
+            map.insert(
+                crate::session_seed::SEEDED_FROM_RUNTIME_KEY.to_string(),
+                value,
+            );
+        }
+        record.runtime_config = Some(runtime.to_string());
+        let unbound = record.associated_account.is_none();
+        if let Err(error) = sessions.update(&record).await {
+            self.write_failed(
+                "record the session the run was seeded from",
+                &format_args!("{error:#}"),
+            );
+            return;
+        }
+        if let Some(affinity) = affinity.filter(|_| unbound) {
+            if let Err(error) = sessions.record_account_affinity(&self.run_id, &affinity).await {
+                self.write_failed(
+                    "record the account affinity the seeded session inherits",
+                    &format_args!("{error:#}"),
+                );
+            }
+        }
+    }
+
     /// [`Self::record_workspace_direct`] through the daemon while one runs.
     pub async fn record_workspace(
         &self,
@@ -2830,6 +2913,100 @@ mod tests {
         assert_eq!(bound.dataset, "zfs_root/root/home-ah_branch_branch-x");
         // The resolved working-copy mode is kept beside them.
         assert_eq!(cfg["workspace"]["workingCopy"], "cow-overlay", "{cfg}");
+    }
+
+    /// A seeded parent's affinity: bound to `work`, with a repository in its
+    /// history.
+    fn seed_parent_affinity() -> ah_domain_types::SessionAccountAffinity {
+        let mut parent = ah_domain_types::SessionAccountAffinity {
+            effective_allowed_accounts: Some(vec!["work".to_string()]),
+            history_exposed_repositories: vec!["repo-a".to_string()],
+            ..Default::default()
+        };
+        parent.bind(
+            "work",
+            None,
+            ah_domain_types::AccountLineageReason::Initial,
+            1,
+        );
+        parent
+    }
+
+    fn seed_record(parent: &str) -> crate::session_seed::SeededFrom {
+        crate::session_seed::SeededFrom {
+            parent_session_id: parent.to_string(),
+            mode: ah_domain_types::AhrImportMode::Native,
+            source_agent: Some("claude-code".to_string()),
+            target_agent: "codex".to_string(),
+            covered_event_seq: 6,
+            capability_revision: "rev-1".to_string(),
+            artifact_digest: Some("sha256:00".to_string()),
+            lossless: false,
+            native_session_id: Some("0199f1c2-0000-7000-8000-000000000002".to_string()),
+        }
+    }
+
+    /// `ah session new --seed-from` (`specs/Persistent-Agents.md` § Seeding a
+    /// session, "Where it runs and what is recorded"): the seeded row names
+    /// the parent as `forkedFrom`, keeps the import record under `seededFrom`
+    /// beside the keys the launch wrote, and starts with the parent's history
+    /// exposure and account, bound as `fork_inherited`. A row the launch has
+    /// already bound keeps its own affinity.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn record_seed_names_the_parent_and_inherits_its_affinity_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sqlite");
+        let tenant = TenantContext::default();
+
+        let run_id = "seeded-unbound";
+        let runs = RunSessions::with_database_path(&path, run_id).await.unwrap();
+        runs.register_run("seed test", dir.path(), AgentSoftware::Codex, &[]).await;
+        let affinity = crate::session_seed::seed_affinity(&seed_parent_affinity(), 42);
+        runs.record_seed(&seed_record("parent-1"), Some(affinity)).await;
+        let store = ah_local_db::SessionStore::new(runs.db().database().pool(), &tenant);
+        let row = store.get(run_id).await.unwrap().unwrap();
+        assert_eq!(row.forked_from_session_id.as_deref(), Some("parent-1"));
+        let cfg: serde_json::Value =
+            serde_json::from_str(row.runtime_config.as_deref().unwrap()).unwrap();
+        assert!(
+            cfg.get("unit").is_some(),
+            "the launch's keys are kept: {cfg}"
+        );
+        let back: crate::session_seed::SeededFrom =
+            serde_json::from_value(cfg["seededFrom"].clone()).unwrap();
+        assert_eq!(back, seed_record("parent-1"));
+        let inherited = store.account_affinity(run_id).await.unwrap().unwrap();
+        assert_eq!(inherited.associated_account.as_deref(), Some("work"));
+        assert_eq!(
+            inherited.history_exposed_repositories,
+            vec!["repo-a".to_string()]
+        );
+        assert_eq!(
+            inherited.account_lineage.last().map(|entry| entry.reason),
+            Some(ah_domain_types::AccountLineageReason::ForkInherited)
+        );
+
+        // Negative control: a row already bound to an account keeps it.
+        let run_id = "seeded-bound";
+        let runs = RunSessions::with_database_path(&path, run_id).await.unwrap();
+        runs.register_run("seed test", dir.path(), AgentSoftware::Codex, &[]).await;
+        let mut own = ah_domain_types::SessionAccountAffinity::default();
+        own.bind(
+            "personal",
+            None,
+            ah_domain_types::AccountLineageReason::Initial,
+            2,
+        );
+        let store = ah_local_db::SessionStore::new(runs.db().database().pool(), &tenant);
+        assert!(store.record_account_affinity(run_id, &own).await.unwrap());
+        let affinity = crate::session_seed::seed_affinity(&seed_parent_affinity(), 42);
+        runs.record_seed(&seed_record("parent-2"), Some(affinity)).await;
+        let row = store.get(run_id).await.unwrap().unwrap();
+        assert_eq!(row.forked_from_session_id.as_deref(), Some("parent-2"));
+        let kept = store.account_affinity(run_id).await.unwrap().unwrap();
+        assert_eq!(kept.associated_account.as_deref(), Some("personal"));
+        assert!(kept.history_exposed_repositories.is_empty(), "{kept:?}");
     }
 
     #[test]

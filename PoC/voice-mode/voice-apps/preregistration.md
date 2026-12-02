@@ -23,13 +23,13 @@ candidates, and cheaply enough to run on the endpoint?
 `~/.cache/agent-harbor/voice-poc/voice-apps/va-p1/`). All audio is macOS `say -o`, voice Daria
 (stock bg_BG, synthetic), 16 kHz mono PCM16, never played. Rates 160/190/220 wpm.
 
-| Set | Items | Word spoken | Starts the game now | Used for |
-| --- | --- | --- | --- | --- |
-| P | 40 | yes | yes | spotter recall; verifier positives (VA-P2) |
-| I | 16 | yes | no (later, a question, the past, a negation) | spotter recall; verifier negatives |
-| W | 20 | yes, as an ordinary noun (a guesthouse) | no | spotter recall; verifier negatives |
-| S | 20 | no: sound-alikes (пенсия, пенсионер, пасианс, павилион, …) | no | spotter false accepts |
-| U | 885, 49.4 min | no | no | false alarms per hour (normalised by U's measured duration) |
+| Set | Items         | Word spoken                                                | Starts the game now                          | Used for                                                    |
+| --- | ------------- | ---------------------------------------------------------- | -------------------------------------------- | ----------------------------------------------------------- |
+| P   | 40            | yes                                                        | yes                                          | spotter recall; verifier positives (VA-P2)                  |
+| I   | 16            | yes                                                        | no (later, a question, the past, a negation) | spotter recall; verifier negatives                          |
+| W   | 20            | yes, as an ordinary noun (a guesthouse)                    | no                                           | spotter recall; verifier negatives                          |
+| S   | 20            | no: sound-alikes (пенсия, пенсионер, пасианс, павилион, …) | no                                           | spotter false accepts                                       |
+| U   | 885, 49.4 min | no                                                         | no                                           | false alarms per hour (normalised by U's measured duration) |
 
 U is a seeded sample (seed 20261127) of Common Voice's CC0 Bulgarian sentences
 (`server/data/bg/more-sentences.txt` at commit `0962d724d8b5179ea3067fa9cb2f81b41c49a56f`, its
@@ -49,13 +49,13 @@ From the 2026-11-27 survey (no ready Bulgarian keyword spotter exists: Vosk, Por
 Moonshine and SenseVoice have no Bulgarian, and sherpa-onnx's spotters are English or
 Chinese/English):
 
-| # | Candidate | Where it could run | Licence |
-| --- | --- | --- | --- |
-| C1 | sherpa-onnx KWS `kws-zipformer-zh-en-3M-2025-12-20`, "пансион" spelled in its English phones (the four keyword lines fixed below) | the phone, a Pi | Apache-2.0 |
-| C2 | VAD (Silero, as the PoC) + sherpa-onnx `nemo-parakeet-tdt-0.6b-v3-int8` (Bulgarian FLEURS WER 12.64) + a text match on the stem `панси` | m1-mini, a recent phone | CC-BY-4.0 (to recheck against NVIDIA's page) |
-| C3 | VAD + whisper.cpp `small` (multilingual, `language=bg`) + the same text match | m1-mini | MIT |
-| C4 | VAD + voice-stt large-v3 `language=bg` on gpu-server-002 (under the gpu2 lock) + the text match: the **privacy-cost baseline**, since every VAD segment leaves the device | the hub | – |
-| C5 | openWakeWord, a custom model trained only on Piper `bg_BG-dimitar` synthetic clips (never Daria, so the test voice is unseen) | the phone, a Pi | Apache-2.0 code; the trained model is ours |
+| #   | Candidate                                                                                                                                                                 | Where it could run      | Licence                                      |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------- | -------------------------------------------- |
+| C1  | sherpa-onnx KWS `kws-zipformer-zh-en-3M-2025-12-20`, "пансион" spelled in its English phones (the four keyword lines fixed below)                                         | the phone, a Pi         | Apache-2.0                                   |
+| C2  | VAD (Silero, as the PoC) + sherpa-onnx `nemo-parakeet-tdt-0.6b-v3-int8` (Bulgarian FLEURS WER 12.64) + a text match on the stem `панси`                                   | m1-mini, a recent phone | CC-BY-4.0 (to recheck against NVIDIA's page) |
+| C3  | VAD + whisper.cpp `small` (multilingual, `language=bg`) + the same text match                                                                                             | m1-mini                 | MIT                                          |
+| C4  | VAD + voice-stt large-v3 `language=bg` on gpu-server-002 (under the gpu2 lock) + the text match: the **privacy-cost baseline**, since every VAD segment leaves the device | the hub                 | –                                            |
+| C5  | openWakeWord, a custom model trained only on Piper `bg_BG-dimitar` synthetic clips (never Daria, so the test voice is unseen)                                             | the phone, a Pi         | Apache-2.0 code; the trained model is ours   |
 
 C5 needs a training run and fits fixed phrases only. It is measured only if C1 fails its
 thresholds.
@@ -88,14 +88,14 @@ recomputed by `check_p1_results.py` from the stored per-item results.
 
 A candidate is **viable for an endpoint** when all of these hold:
 
-| Measure | Threshold |
-| --- | --- |
-| recall, clean | ≥ 0.90 |
-| recall at SNR 5 dB | ≥ 0.80 |
-| false accepts on S | ≤ 2 of 20 |
-| false alarms on U | ≤ 2 per hour (the verifier removes the rest) |
-| latency p90 | ≤ 1.5 s |
-| CPU on its target device | ≤ 25 % of one core |
+| Measure                  | Threshold                                    |
+| ------------------------ | -------------------------------------------- |
+| recall, clean            | ≥ 0.90                                       |
+| recall at SNR 5 dB       | ≥ 0.80                                       |
+| false accepts on S       | ≤ 2 of 20                                    |
+| false alarms on U        | ≤ 2 per hour (the verifier removes the rest) |
+| latency p90              | ≤ 1.5 s                                      |
+| CPU on its target device | ≤ 25 % of one core                           |
 
 C4 is a baseline and is not judged viable or not. Its figures set the bar for what an on-device
 detector loses against sending every segment to the hub.

@@ -78,7 +78,7 @@
 //! this API — the coarse flag has no representation here, so it cannot
 //! authorize a brokered call even by accident.
 //!
-//! See [Extras](https://github.com/agent-harbor/agent-harbor/blob/dev/specs/Public/Extras.md#capability-bearing-parts-and-grants).
+//! See [Extensions](https://github.com/agent-harbor/agent-harbor/blob/dev/specs/Public/Extensions.md#capability-bearing-parts-and-grants).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -97,7 +97,7 @@ use crate::grants::{
 };
 use crate::install::{FragmentStore, InstallError};
 use crate::update::{InstalledRecordError, installed_revision};
-use crate::update_policy::{ExtraRevision, PartKey};
+use crate::update_policy::{ExtensionRevision, PartKey};
 
 /// One installed part's authority as a runtime may actually exercise it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,11 +206,11 @@ impl RuntimeGrant {
     }
 }
 
-/// Every installed part of one Extra, projected for the runtimes.
+/// Every installed part of one Extension, projected for the runtimes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeGrantProjection {
     extra: String,
-    installed: ExtraRevision,
+    installed: ExtensionRevision,
     parts: BTreeMap<PartKey, RuntimeGrant>,
 }
 
@@ -303,14 +303,14 @@ impl RuntimeGrantProjection {
         })
     }
 
-    /// Extra this projection belongs to.
+    /// Extension this projection belongs to.
     pub fn extra(&self) -> &str {
         &self.extra
     }
 
     /// The installed artifact the projection is bound to, rebuilt from the same
     /// record the update planner reads.
-    pub fn installed(&self) -> &ExtraRevision {
+    pub fn installed(&self) -> &ExtensionRevision {
         &self.installed
     }
 
@@ -334,7 +334,7 @@ impl RuntimeGrantProjection {
         self.parts.values().filter(|grant| grant.is_loadable()).collect()
     }
 
-    /// A fingerprint of the whole projection: the Extra, its revision and every
+    /// A fingerprint of the whole projection: the Extension, its revision and every
     /// part's own fingerprint.
     pub fn fingerprint(&self) -> String {
         let canonical = serde_json::json!({
@@ -463,7 +463,7 @@ fn project_part(
     // because nothing was judged — while `required` still names what the
     // publisher made mandatory. For that row `required` is genuinely not a
     // subset of `effective ∪ missing-required`, and it is an honest record, not
-    // an edited one. Checking it here refused the whole Extra's projection, so
+    // an edited one. Checking it here refused the whole Extension's projection, so
     // deselecting one part made every OTHER part unauthorizable too.
     for scope in &required {
         let covered = base.iter().any(|held| held.covers(scope));
@@ -514,7 +514,7 @@ fn project_part(
 /// is recognizable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantReceipt {
-    /// Extra the part belongs to.
+    /// Extension the part belongs to.
     pub extra: String,
     /// Typed part identity.
     pub part: PartKey,
@@ -769,7 +769,7 @@ pub enum UseDecision {
 pub struct BrokeredUse {
     /// Allowed or denied.
     pub decision: UseDecision,
-    /// Extra the part belongs to.
+    /// Extension the part belongs to.
     pub extra: String,
     /// Typed part identity.
     pub part: PartKey,
@@ -847,7 +847,7 @@ pub enum RuntimeGrantError {
     /// The record does not contain this part at all.
     #[error("'{extra}' has no installed part {part:?}")]
     UnknownPart {
-        /// Extra that was projected.
+        /// Extension that was projected.
         extra: String,
         /// Part that was asked for.
         part: PartKey,
@@ -857,7 +857,7 @@ pub enum RuntimeGrantError {
         "part {part:?} of '{extra}' is {state:?} and may not run: missing required {missing:?}"
     )]
     NotLoadable {
-        /// Extra the part belongs to.
+        /// Extension the part belongs to.
         extra: String,
         /// Part that refused.
         part: PartKey,
@@ -872,7 +872,7 @@ pub enum RuntimeGrantError {
          ({cause})"
     )]
     NotGranted {
-        /// Extra the part belongs to.
+        /// Extension the part belongs to.
         extra: String,
         /// Part that attempted the use.
         part: PartKey,
@@ -974,7 +974,7 @@ struct PartStateRow {
 
 /// Read every `extensions.<extra>.parts` row, strictly.
 ///
-/// An Extra with an install record but no `parts` object has no capability-
+/// An Extension with an install record but no `parts` object has no capability-
 /// bearing parts; that is honest, and yields an empty projection rather than an
 /// error. A `parts` value that is not the two-level typed object the install
 /// transaction writes is refused.

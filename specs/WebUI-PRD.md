@@ -2,7 +2,7 @@
 
 ## WebUI — Product Requirements and UI Specification
 
-<!-- cspell:words underutilization PLCS cardless lightbox -->
+<!-- cspell:words underutilization PLCS cardless lightbox Autoplay -->
 
 ### Product Summary
 
@@ -156,6 +156,37 @@ services used by the ViewModels." The numbered requirements (`WTA-AREQ3` to
 [WebUI-Testing-Architecture.md § Page Views and ViewModels](WebUI-Testing-Architecture.md#page-views-and-viewmodels).
 The Storybook page designs are the target design of the dashboard and the task
 details page.
+
+### WUI-PHONE-AREQ1: The shell on a phone
+
+_☐ Proposed 2026-12-01 (Phone-PWA PHN-M1, "a narrow-screen layout of the
+shell's navigation"), approval pending._
+
+The shell's narrow widths are already specified: the sidebars show one at a
+time below 808 px and open as full-screen overlays below 584 px
+([top-bar.md](Design-System/WebUI/top-bar.md) TOP-69, WUI-SH-12), and the bar
+hides the workspace name and Open in IDE below 640 px (TOP-40). A phone, and
+the installed app of [Phone-PWA.md](Phone-PWA.md) in particular, adds:
+
+- **Safe areas.** The installed app runs edge to edge
+  (`<meta name="viewport" content="…, viewport-fit=cover">`), so the top bar
+  keeps clear of the notch and the status bar, and anything fixed to the bottom
+  (the status bar, the install banner, an overlay's last row) keeps clear of the
+  home indicator, by `env(safe-area-inset-*)` padding. In a browser tab the
+  insets are zero and nothing changes.
+- **Touch targets.** On a touch screen (`pointer: coarse`) every control in the
+  top bar, the status bar and a sidebar overlay has a hit area of at least
+  44 × 44 px, as Apple's Human Interface Guidelines and WCAG 2.5.5 ask; the
+  drawn icon keeps its size and the hit area grows around it. With a mouse,
+  nothing changes.
+- **No sideways scrolling.** At 360 px wide (the narrowest common phone) the
+  page never scrolls sideways; only content that is wide by nature (a diff, a
+  terminal) scrolls inside its own panel.
+- _Observed by:_ Playwright on the Pixel 7 and iPhone 13 profiles of the phone
+  suite: the document is no wider than the viewport on the home, task-details,
+  notes and settings pages; each top-bar control's box is at least 44 px; a
+  sidebar toggle opens its overlay and Escape closes it; the viewport meta has
+  `viewport-fit=cover`.
 
 <a id="home-the-conversation-page"></a>
 
@@ -1474,6 +1505,7 @@ in this section differs from them, they win.
       - ☐ Amended (operator, 2026-11-18): the active-agent icons sit right of the title, before the separator, smaller and simpler than below (TDP-AREQ18).
       - **Leaf avatars**: one icon per non-Manager active session, no larger than the header's other icons (default 16 px). Each is a plain glyph in the same role color palette as the [Session Graph](#session-data-model-for-navigation) (cyan implementation, green reviewer, orange coordinator, yellow supervisor, pink research, blue planning): a 2–3 character glyph (`</>`, `RV`, `CO`, `SV`, `RS`, `PL`), without a ring or a pulsing status dot. Clicking a leaf avatar re-points the bottom Instructions Card and the activity timeline at that session — the same effect users get from the Session Navigator, but one click away.
       - **Manager chip + chevron**: the Manager session is rendered last and wrapped in a purple bordered group containing the avatar (purple `MG` glyph) plus a small chevron-down. The chevron toggles a popup dedicated to sending follow-up instructions to the Manager.
+      - ☐ **The Manager paired with an asker** (approved 2026-11-27 by ZK (ah-manager-questions q2); not built): when the shown item is a Manager's reframed question, the Manager's event fork's glyph is drawn directly before the session it asks for, the two on one shared tinted fill with no border of their own, and either glyph, a toggle button, switches the transcript ([WebUI-Task-Details-Page.md → TDP-AREQ26](WebUI-Task-Details-Page.md#tdp-areq26-next-shows-the-questions-form-first-and-the-top-bar-pairs-the-manager-with-the-agent-it-asks-for)).
 
       The popup is anchored to the chevron and:
       - Has a purple-tinted strap with the Manager avatar, the label `Manager — {session label}`, and a right-aligned hint `⇧ Appends to .ah/instructions.md`. A close button (×) dismisses it.
@@ -1519,7 +1551,7 @@ in this section differs from them, they win.
     - ☐ **Active tree** (proposed 2026-10-23; amended 2026-11-18): the left sidebar is the tree of live work — managers, the fleet agents they started, their sub-sessions, and the sub-agents third-party agents started for themselves (shown as observed leaves; [CLI/session.md → Observed sub-agents](CLI/session.md#observed-sub-agents)). Each node shows its pie (state and progress), its title and, with more than one active session under it, their count, and no badge ([WHOME-AREQ8](#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count)); clicking opens its task-details page. The tree is ordered as [WHOME-AREQ2](#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-active-branches) and is no longer a toggle over the list above, which survives as the tree's **History** group.
   - **Center Column** (always visible): Agent activity timeline with chat interface (for coding sessions) or **Conversation History Viewer** (when a chat session is selected)
     - **The GUI view's feed** is the activity feed of [activity-feed-gui.md](Design-System/WebUI/activity-feed-gui.md) (2026-11-24: the former chat-style prototype, the one feed in the product): its rows, the GUI styles (Executive, Compact, Detailed, Full; the `[[E] GUI]` control in the view switch), group titles, times, avatars and the cards it keeps (questions, plans, sub-agents, delegations).
-    - **Conversation History Viewer (Chat Sessions)**: When the user selects a `session_kind = "chat"` session from the sidebar, the Task Details center panel renders the full decrypted **Conversation History** (`GET /api/v1/chat-history/sessions/{id}`), displaying the conversation title, provider pill (`ChatGPT`, `Claude`, `Gemini`, `Grok`), authenticated account email / browser profile name, model badge, turn count, timestamps, and all user/assistant turns in a clean chronological transcript view.
+    - **Conversation History Viewer (Chat Sessions)**: When the user selects a `session_kind = "chat"` session from the sidebar, the Task Details center panel renders the full decrypted **Conversation History** (`GET /api/v1/chat-history/sessions/{id}`), displaying the conversation title, provider pill (`ChatGPT`, `Claude`, `Gemini`, `Grok`), authenticated account email / browser profile name, model badge, turn count, timestamps, and all user/assistant turns in a clean chronological transcript view. The turns are drawn by the agent activity feed of a coding session, not by a viewer of their own (amended 2026-11-26, the operator: one agent activity interface): the user's turns are the feed's own bubbles, the assistant's its agent prose with the turn's model mark and citation chips, a system turn its system divider (`chatHistoryTurns` → `ConversationFeed` → `ActivityFeed`; [activity-feed.md → FEED-41](Design-System/WebUI/activity-feed.md)). An empty chat shows the feed's empty state.
     - **View switch (GUI ⇄ TUI ⇄ LLM, Coding Sessions)** (☐ amended 2026-11-18/19: a three-way switch labelled GUI, TUI and LLM at the bottom of the Instructions Card, [TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons); GUI was "Activity", TUI was "Terminal"): For coding sessions, the center panel has three switchable views — **TUI**, the live terminal panel showing the session's native TUI; **GUI**, the structured activity timeline; and **LLM**, the session's LLM traffic ([LLM Request Viewer](#llm-request-viewer)). The switch at the left of the Instructions Card's bottom row flips between them; in TUI and LLM the card collapses to that row. The GUI and TUI views mirror the terminal SessionViewer's runtime native-TUI ⇄ Agent-Activity switch (see [`ah-agent-record.md`](ah-agent-record.md) §6.0.2), giving the WebUI and TUI the same two-view model of one session.
       - **Default** (amended 2026-11-04, terminal bridge): the **TUI** view is the default for a session that has one — every coding session whose agent runs under a PTY, live or ended with a recording. The GUI view is the default for a session that has no terminal: an ACP launch (`agent.acpStdioLaunchCommand` set), and an ended session whose recording holds no terminal output (the panel switches to GUI when the playback ends without a byte). The operator's direction: the WebUI is usable today through the proven native-TUI capture path, before the Activity feed is mature.
       - **The knob is remembered.** A click on the switch is the viewer's choice and is kept per browser (`localStorage` key `ah.taskDetails.centerView`, value `terminal` or `activity`); it then wins over the default on every session page, except that a session with no terminal still shows GUI. Storage that is unavailable (private window, blocked) only loses the memory, never the page.
@@ -2925,8 +2957,14 @@ Design, data source and states:
 
 ### Account Menu
 
-The account menu appears in the upper-right corner of the header. Its structure
-adapts based on whether the app runs in local mode or platform mode.
+☐ To be built (amended 2026-11-26). There is no upper-right account menu
+([top-bar.md → TOP-36](Design-System/WebUI/top-bar.md)): the entries below
+are to be built into the top bar's hamburger menu. The earlier `AccountMenu`
+and `ChannelOnboardingWizard` components, which no route mounted, were
+removed; until the entries exist the WebUI shows the executors in the
+`Navbar`'s executor summary and has no UI for the Manager's chat presence or
+channel onboarding. The entries' structure adapts based on whether the app
+runs in local mode or platform mode.
 
 #### Local Mode (Single User)
 
@@ -3250,8 +3288,8 @@ The REST routes are in
 
 The surfaces were prototyped on the labs page `/labs/call-demo` (VUC-D1), where
 the operator took real calls; the product components replace that page's
-components. _Approved 2026-11-27 by Zahary Karadjov (call-demo question 10,
-decision 1; the text: call-surfaces question 1; relayed by voice-mgr)._
+components. _Approved 2026-11-27 by ZK (call-demo question 10,
+decision 1; the text: call-surfaces question 1)._
 
 ### WCALL-AREQ1: A call rings as a toast on every page `[status:proposed]`
 
@@ -3446,11 +3484,121 @@ call, it shows the call's state and offers no audio.
 
 Settings → **Calls**, a tab of its own
 ([SET-50](Design-System/WebUI/settings.md)), holds: Ring sound; Notify me of calls when this tab is in
-the background (WCALL-AREQ3); This device's name (WCALL-AREQ2); the activation
-mode; the TTS engine and voice
+the background (WCALL-AREQ3); This device's name and its surface (WCALL-AREQ2;
+[Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities));
+Large-screen mode (WCALL-AREQ9); the inbox voice mode's navigation, its three settings under
+one heading: who moves between items, when verdicts are reviewed, and when they are read back
+([Voice-Channel.md → Moving between items](Voice-Channel.md#moving-between-items),
+`[voice.inbox_mode]`); the activation mode; the TTS engine and voice
 ([Voice-Channel.md → WebUI And Desktop Voice Surfaces](Voice-Channel.md#webui-and-desktop-voice-surfaces));
 Show call timings; and the call settings of `[voice.call]` the user may change
 (`accept_call_requests`, `urgent_calls`).
+
+### WCALL-AREQ9: A large-screen mode, readable across the room `[status:proposed]`
+
+**Large-screen mode** lays the call out for a screen seen from across a room: a TV, or a monitor.
+It is turned on in Settings → Calls → **Large-screen mode** on that device, or by opening a call
+page with `?display=large`. A surface in it declares `screen = "large"`
+([Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities)).
+
+- **The call alone.** Large-screen mode shows the call alone: no top bar, no sidebars and no
+  bottom band (the status bar, the running-items line and the call bar; TDP-AREQ21). Back from
+  the call leaves the mode, unless the device opened the page with `?display=large`.
+- **Rings and toasts.** A ring or a toast in large-screen mode is a banner across the top of the
+  safe area, in large-screen type. It never covers the decision or the verdict buttons, and it
+  never moves the focus: the remote reaches it with Up. POP-27's placement stays as it is in
+  every other mode.
+
+- **Type and contrast:**
+  - body text at least 32 px and the decision at least 56 px, on a 1920 × 1080 CSS px viewport,
+    scaled with the viewport;
+  - contrast at least 7:1 ([WCAG 2.2, 1.4.6](https://www.w3.org/TR/WCAG22/#contrast-enhanced)):
+    text is drawn only in `--text-primary` on `--surface-*`, and status only with an icon and a
+    word. A theme whose primary text is below 7:1 on its surface is replaced, in this mode, by
+    the matching high-contrast theme. The theme test checks 7:1 for each theme's large-screen
+    pair;
+  - no text over images, and no meaning carried by colour alone.
+- **Layout:**
+  - one column of at most 40 characters per line;
+  - nothing within 5 % of the screen's edges, which a TV may crop;
+  - at most three buttons in a row.
+- **The call:** the state, the microphone state of the audio surface, the item ("Item 2 of 5:
+  <title>"), and the last two spoken turns in large type. The assistant's activity and the
+  timings are not shown.
+- **The verdict card** shows, in this order: the decision, largest; the conditions and
+  follow-ups, with who acts; the open items; a low confidence, as a line above the decision.
+  Below them: **Confirm**, **Change** and **Discard**.
+  - **Change** opens the verdict's text with the on-screen keyboard and also accepts a spoken
+    correction.
+  - A confirm or a discard shows "Done", with **Undo**, for 10 s.
+  - "Done" and its Undo, the card's change after a spoken answer, and the ring banner follow
+    `ui.motion` and `ui.motionSpeed` ([Design System → Motion](Design-System/Design-System.md#motion)). With motion
+    off, the 10 s countdown is shown as text, not as a shrinking bar.
+- **The read-back.** The verdict is also read back on the call's audio
+  ([Voice-Read-Back.md → What Is Read Back](Voice-Read-Back.md#what-is-read-back)). The first
+  answer, spoken or pressed, wins, and the card follows it.
+- **As a companion display**
+  ([Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities)), the page
+  shows the call held on another of the user's surfaces, with no audio of its own.
+  - **Show on…** in the call panel lists the user's online surfaces that have a screen, and
+    sends the call to the one chosen.
+  - That surface opens `/calls/{id}?display=large` (WCALL-AREQ7).
+- **Older TV browsers.** Large-screen mode is part of the ordinary WebUI and runs in any current
+  browser (a computer or a streaming box on the TV, or a cast tab). For a TV whose built-in
+  browser engine is too old for the WebUI's bundle, a **display-only page** shows the call and
+  the verdict card with D-pad input only. It is the same call and verdict components, built for
+  the oldest supported engine: a legacy build target of the WebUI's bundle, with its transforms
+  and polyfills, whose engine is a build setting, not a fixed device. It drops what that engine
+  cannot run: audio, live updates beyond polling, and motion. It is not a separately written
+  page.
+
+### WCALL-AREQ10: Every call surface works by keyboard and D-pad; the pointer is optional `[status:proposed]`
+
+Everything on the call surfaces works from a keyboard or a TV remote's D-pad alone: the ring, the
+call panel and bar, the verdict review and card, the inbox voice mode and the calls settings, in
+large-screen mode and in every other mode. Pointer and touch work too, but no action depends on
+them, on hover, on a drag or on a double click.
+
+- **Focus.**
+  - It moves in reading order: Tab and Shift+Tab, and the arrow keys between the controls of a
+    group and across groups, to the nearest control in that direction.
+  - Spatial arrow-key movement applies when the focused control does not use the arrows
+    itself. In a text field, a slider, a select, or a composite widget (a radio group, a
+    listbox, a grid), the arrows keep their role, and Back, or Tab, leaves the control. In
+    large-screen mode and on the display-only page it is always on; on other pages it is
+    limited to the call panel, the call bar and the verdict review.
+  - The focus is always visible: the Design System's focus ring (`--border-active`, at least
+    3:1; [Design System → Focus States](Design-System/Design-System.md#focus-states)), whose width is a token: 3 px normally, 6 px
+    in large-screen mode ([WCAG 2.2, 2.4.7](https://www.w3.org/TR/WCAG22/#focus-visible),
+    [2.4.13](https://www.w3.org/TR/WCAG22/#focus-appearance)). A wider ring for the whole
+    WebUI, if wanted, changes the token, not the call surfaces.
+  - Focus is never trapped. In large-screen mode and on the display-only page, the page always
+    has a focused control.
+- **Keys:**
+  - OK or Enter activates the focused control.
+  - **Back** goes back one level: it closes an open editor, then the panel. The Back key is
+    Escape, a remote's Back key, or the browser's back. For example, webOS reports a remote's
+    Back as `keyCode` 461 and its arrows and OK as 37–40 and 13
+    ([LG, Magic Remote](https://webostv.developer.lge.com/develop/guides/magic-remote)).
+  - Back never hangs up and never confirms.
+  - The inbox voice mode's next and back are the on-screen **Next** and **Back to item**
+    buttons, which the D-pad reaches, and Page Down/Up on a keyboard
+    ([Voice-Channel.md → Moving between items](Voice-Channel.md#moving-between-items)).
+  - A remote's channel keys are not used: TV platforms do not reliably give them to web apps
+    (for example webOS; LG, Magic Remote).
+- **Where focus starts.**
+  - On a verdict card it starts on **Confirm**, so OK confirms, with Undo for 10 s.
+  - On a ring it starts on Answer (Accept), unless a text field has the focus (WCALL-AREQ1). A
+    key press that began before the focus moved, or within 500 ms of the move, does not
+    activate Answer.
+- **The pointer.** A remote's pointer moves the focus to what it points at, and a click is OK on
+  it. Nothing appears only on hover. Where a platform hides the pointer on the first arrow key
+  and shows it again on a gesture (for example webOS's 5-way mode and `cursorStateChange`), the
+  page keeps a focused control in either mode.
+
+_WCALL-AREQ9, WCALL-AREQ10 and WCALL-AREQ8's additions: approved 2026-11-30 by ZK
+(call-surfaces q4); ux-home@agent-upgrades agreed 2026-11-30, with changes. ux-home's changes:
+approved 2026-11-30 by ZK (call-surfaces q5)._
 
 ### Real-Time Behavior
 
@@ -3649,7 +3797,7 @@ TODO: This has to be re-thought. How does it work in [Local-Mode](Local-Mode.md)
 | `/api/v1/tasks/{id}/review-record`          | GET    | ☐ Review sidebar: spec changes, tests, implementation details, code ([Review sidebar](#review-sidebar)) |
 | `/api/v1/sessions/{id}/status`              | GET    | ☐ Structured session status ([CLI/session.md](CLI/session.md#ah-session-status))                        |
 | `/api/v1/managers`                          | GET    | ☐ Live manager sessions for the [managers strip](#managers-strip)                                       |
-| `/api/v1/voice/rings`                       | GET    | ☐ The ringing call requests and urgent calls ([Incoming Calls](#incoming-calls))                       |
+| `/api/v1/voice/rings`                       | GET    | ☐ The ringing call requests and urgent calls ([Incoming Calls](#incoming-calls))                        |
 | `/api/v1/voice/rings/events`                | GET    | ☐ SSE: a ring starts or ends (WCALL-AREQ2)                                                              |
 | `/api/v1/voice/calls/{id}/events`           | GET    | ☐ SSE: the call's state, transcript, assistant activity, read-backs, decisions and verdicts             |
 | `/api/v1/voice/calls/{id}/media`            | GET    | ☐ WebSocket: the call's audio (WCALL-AREQ4)                                                             |

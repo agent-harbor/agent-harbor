@@ -57,7 +57,7 @@ pub(crate) const SITE_PACK_DISABLED: &str = "SITE_PACK_DISABLED";
 
 /// What a site-pack decision reads from the configuration: the Extension
 /// store, whose built-ins come from the ah-lib chain **trusted**
-/// configuration selects (`crate::extras_resolve::resolution_store`), and the
+/// configuration selects (`crate::extensions_resolve::resolution_store`), and the
 /// Extensions the configuration makes effective, the set `ah extensions
 /// list` reports as enabled (`configured_effective_names`). A bundled pack
 /// runs, and is health-checked, only while its Extension is in `enabled`.
@@ -82,8 +82,8 @@ pub(crate) fn pack_context() -> PackContext {
     };
     match loaded {
         Ok(config) => {
-            let store = crate::extras_resolve::resolution_store(&config);
-            let enabled = crate::extras_resolve::configured_effective_names(
+            let store = crate::extensions_resolve::resolution_store(&config);
+            let enabled = crate::extensions_resolve::configured_effective_names(
                 &config.resolved_json,
                 &config.provenance,
                 &store,
@@ -495,7 +495,7 @@ impl PackRulesChange {
 /// The site-mode rules each pack of `manifest` asks for: its source, its
 /// normalized domains and its declared default mode.
 pub(crate) fn manifest_pack_rules(
-    manifest: &ah_extensions::ExtraManifest,
+    manifest: &ah_extensions::ExtensionManifest,
 ) -> Vec<agent_browser_profiles::site_pack_rules::PackRules> {
     manifest
         .site_packs
@@ -524,7 +524,7 @@ pub(crate) fn manifest_pack_rules(
 /// profile that cannot be changed is reported with its error and the others
 /// are still changed.
 pub(crate) fn sync_extension_pack_rules(
-    manifest: &ah_extensions::ExtraManifest,
+    manifest: &ah_extensions::ExtensionManifest,
     enabled: bool,
 ) -> Result<Vec<PackRulesChange>> {
     use agent_browser_profiles::site_pack_rules::{

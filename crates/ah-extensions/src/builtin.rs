@@ -34,7 +34,7 @@
 //! # The embedded tier on disk
 //!
 //! The payload loader reads a real directory through held handles
-//! ([`crate::load_extra`]), so an embedded built-in is written once to a
+//! ([`crate::load_extension`]), so an embedded built-in is written once to a
 //! content-addressed cache directory (`$AH_HOME/cache/builtin-extensions/<hash>/<name>`)
 //! when something needs its payload. Its manifest alone is read straight from
 //! the embedded bytes, so computing the default-enablement layer — which every
@@ -50,7 +50,7 @@ use ah_lib_loader::{AhLib, AssetDir, AssetTier};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value as J};
 
-use crate::schema::{ExtraManifest, WORKSPACE_TEMPLATE_CATEGORY};
+use crate::schema::{ExtensionManifest, WORKSPACE_TEMPLATE_CATEGORY};
 use crate::store::ExtensionStore;
 
 /// The ah-lib category built-in Extensions live under.
@@ -82,7 +82,7 @@ pub struct BuiltinExtension {
     /// The overlay-chain tier it resolved from.
     pub tier: AssetTier,
     /// The parsed, validated manifest.
-    pub manifest: ExtraManifest,
+    pub manifest: ExtensionManifest,
     location: Location,
 }
 
@@ -98,7 +98,7 @@ impl BuiltinExtension {
     }
 
     /// A directory holding this built-in's manifest and payload, for
-    /// [`crate::load_extra`]: the overlay's or base's own directory, or — for
+    /// [`crate::load_extension`]: the overlay's or base's own directory, or — for
     /// an embedded built-in — its content-addressed copy under `cache_root`,
     /// written on first use.
     pub fn materialize(&self, cache_root: &Path) -> Result<PathBuf> {
@@ -325,7 +325,7 @@ pub struct CategorizedExtension {
     /// The Extension name.
     pub name: String,
     /// The parsed, validated manifest.
-    pub manifest: ExtraManifest,
+    pub manifest: ExtensionManifest,
     /// Whether it is installed or built in.
     pub source: ExtensionSource,
 }
@@ -398,7 +398,7 @@ impl LayeredExtensionStore<'_> {
     /// mistaken for the Extension it replaced. Unlike
     /// [`ExtensionStore::extension_dir`] this never writes an embedded
     /// built-in's payload to disk.
-    pub fn manifest(&self, name: &str) -> Result<Option<ExtraManifest>> {
+    pub fn manifest(&self, name: &str) -> Result<Option<ExtensionManifest>> {
         Ok(self.resolve(name)?.map(|(manifest, _)| manifest))
     }
 
@@ -409,7 +409,7 @@ impl LayeredExtensionStore<'_> {
     /// (`specs/Department-SaaS-Connectors.md` § The connector server,
     /// decision S), while an installed Extension's command is resolved as
     /// usual.
-    pub fn resolve(&self, name: &str) -> Result<Option<(ExtraManifest, ExtensionSource)>> {
+    pub fn resolve(&self, name: &str) -> Result<Option<(ExtensionManifest, ExtensionSource)>> {
         if let Some(dir) = self.installed.extension_dir(name) {
             return read_installed_manifest(&dir)
                 .map(|manifest| Some((manifest, ExtensionSource::Installed(dir.clone()))))
@@ -423,13 +423,13 @@ impl LayeredExtensionStore<'_> {
 }
 
 /// Read and validate an installed Extension's manifest.
-fn read_installed_manifest(dir: &Path) -> Result<ExtraManifest> {
+fn read_installed_manifest(dir: &Path) -> Result<ExtensionManifest> {
     let path = ah_config_types::extensions::discover_manifest_in(dir)
         .map_err(|error| anyhow::anyhow!("{error}"))?
         .with_context(|| format!("no manifest in {}", dir.display()))?;
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    let manifest: ExtraManifest = toml::from_str(&text).context("parse the manifest")?;
+    let manifest: ExtensionManifest = toml::from_str(&text).context("parse the manifest")?;
     manifest.validate()?;
     Ok(manifest)
 }
@@ -640,7 +640,8 @@ fn read_builtin(name: &str, dir: AssetDir) -> Result<BuiltinExtension> {
             (text, Location::Embedded(files))
         }
     };
-    let manifest: ExtraManifest = toml::from_str(&manifest_text).context("parse the manifest")?;
+    let manifest: ExtensionManifest =
+        toml::from_str(&manifest_text).context("parse the manifest")?;
     manifest.validate()?;
     if manifest.name != name {
         bail!(
@@ -950,7 +951,7 @@ mod tests {
             "figma-wireframing is not on by default"
         );
         let first = catalog.materialized_dir("figma-wireframing").unwrap().unwrap();
-        let loaded = crate::load_extra(&first).expect("the materialized copy loads");
+        let loaded = crate::load_extension(&first).expect("the materialized copy loads");
         assert_eq!(loaded.name(), "figma-wireframing");
         let second = catalog.materialized_dir("figma-wireframing").unwrap().unwrap();
         assert_eq!(first, second, "the copy is reused");
@@ -1077,7 +1078,7 @@ mod tests {
             );
             // The payload loader accepts the materialized copy and finds its README.
             let dir = catalog.materialized_dir(name).unwrap().unwrap();
-            let loaded = crate::load_extra(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let loaded = crate::load_extension(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(loaded.name(), name);
             assert!(
                 dir.join("README.md").is_file(),
@@ -1407,7 +1408,7 @@ mod department_practice_support {
         );
 
         let dir = catalog.materialized_dir(name).unwrap().unwrap();
-        let loaded = crate::load_extra(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let loaded = crate::load_extension(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(loaded.name(), name);
         assert!(dir.join("README.md").is_file(), "{name} ships its README");
 
@@ -1611,7 +1612,7 @@ mod finance_connector_tests {
             }
 
             let dir = catalog.materialized_dir(name).unwrap().unwrap();
-            let loaded = crate::load_extra(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let loaded = crate::load_extension(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(loaded.name(), name);
             assert!(dir.join("README.md").is_file(), "{name} ships its README");
             assert!(!manifest.skills.is_empty(), "{name} ships a skill");
@@ -1971,7 +1972,7 @@ mod finance_connector_tests {
             ]
         );
 
-        let stack: Vec<(&str, &ExtraManifest)> = members
+        let stack: Vec<(&str, &ExtensionManifest)> = members
             .iter()
             .map(|name| (*name, &catalog.get(name).unwrap().manifest))
             .collect();
@@ -2081,7 +2082,7 @@ mod marketing_connector_tests {
         (catalog, cache)
     }
 
-    fn manifest<'c>(catalog: &'c BuiltinCatalog, name: &str) -> &'c ExtraManifest {
+    fn manifest<'c>(catalog: &'c BuiltinCatalog, name: &str) -> &'c ExtensionManifest {
         &catalog.get(name).unwrap_or_else(|| panic!("{name} is a built-in")).manifest
     }
 
@@ -2148,7 +2149,7 @@ mod marketing_connector_tests {
             }
 
             let dir = catalog.materialized_dir(name).unwrap().unwrap();
-            let loaded = crate::load_extra(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let loaded = crate::load_extension(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(loaded.name(), name);
             assert!(dir.join("README.md").is_file(), "{name} ships its README");
             assert!(!manifest.skills.is_empty(), "{name} ships a skill");
@@ -2656,7 +2657,7 @@ mod marketing_connector_tests {
             ]
         );
 
-        let stack: Vec<(&str, &ExtraManifest)> =
+        let stack: Vec<(&str, &ExtensionManifest)> =
             members.iter().map(|name| (*name, manifest(&catalog, name))).collect();
         assert!(matches!(
             refuse_cleartext_write_gated_credentials(stack, ConnectorCredentialDelivery::Cleartext),
@@ -2830,7 +2831,7 @@ mod legal_connector_tests {
         (catalog, cache)
     }
 
-    fn manifest<'c>(catalog: &'c BuiltinCatalog, name: &str) -> &'c ExtraManifest {
+    fn manifest<'c>(catalog: &'c BuiltinCatalog, name: &str) -> &'c ExtensionManifest {
         &catalog.get(name).unwrap_or_else(|| panic!("{name} is a built-in")).manifest
     }
 
@@ -2897,7 +2898,7 @@ mod legal_connector_tests {
                 );
             }
             let dir = catalog.materialized_dir(name).unwrap().unwrap();
-            let loaded = crate::load_extra(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let loaded = crate::load_extension(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(loaded.name(), name);
             assert!(dir.join("README.md").is_file(), "{name} ships its README");
             assert!(!manifest.skills.is_empty(), "{name} ships a skill");
@@ -3351,7 +3352,7 @@ mod legal_connector_tests {
         // `legal-suite`: its stack is refused where it cannot be brokered,
         // naming the first member with a write tier, and launches brokered.
         let suite = manifest(&catalog, "legal-suite");
-        let members: Vec<(&str, &ExtraManifest)> = suite
+        let members: Vec<(&str, &ExtensionManifest)> = suite
             .depends_on
             .iter()
             .map(|member| (member.as_str(), manifest(&catalog, member)))
@@ -3643,7 +3644,7 @@ mod connector_capability_registry_tests {
 
     /// The manifests of every built-in connector, as the server's catalog
     /// lists them.
-    fn builtin_connectors(catalog: &BuiltinCatalog) -> Vec<&ExtraManifest> {
+    fn builtin_connectors(catalog: &BuiltinCatalog) -> Vec<&ExtensionManifest> {
         catalog
             .entries()
             .filter(|entry| entry.manifest.has_category(SAAS_CONNECTOR_CATEGORY))

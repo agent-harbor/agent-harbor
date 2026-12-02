@@ -371,7 +371,7 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
 - [-] =history.sqlite= with SQLCipher. Tables for sessions, turns and zstd payloads; FTS5 =unicode61= and =trigram= indexes; =bm25()= ranking with a title weight. Replaces =chat_blind_index=, =chat_fts_snapshots= and the per-row AEAD. — The store is implemented and tested on Linux as =ah_local_db::history::Fts5HistoryStore= (=crates/ah-local-db/src/history/fts_store.rs=): a SQLCipher-keyed =history.sqlite= (keyed per-connection in =after_connect= via =sqlcipher::key_connection= plus =SQLITE_RUNTIME_CONNECTION_PRAGMAS=), a =conversations= table carrying the zstd-framed transcript payload and the searchable columns, and two external-content FTS5 indexes (=conversations_words= =unicode61=, =conversations_subs= =trigram=) kept in step with explicit inserts and ='delete'= commands (no =contentless_delete= on SQLite 3.39.4). Ranking reuses the SDS8 =bm25(table, 3.0, 1.0)= title weight and recency. NOT YET WIRED: the daemon/REST/CLI still read through the SDS8 =EncryptedHistoryStore=; swapping the live seam is the remaining step (see Outstanding Tasks). macOS/Windows pending. 2026-11-17 (gpu-server-002): =Fts5HistoryStore= now implements the whole =HistoryStore= seam (sources, conversations, search, transcript, thread, sync cursors, write_sync_page with the shared page checks and the SDS9 adapter merge under the carried-over id key, reopen), and the SQLCipher key of =history.sqlite= is settled: HKDF-SHA-256 of the history master key under =AH/chat-history/history-sqlite-key/v1= (=history_database_key=); the file sits beside =daemon.sqlite= (=history_database_path_beside=). Still not wired: see the 2026-11-17 Implementation Details.
 - [-] Migration from the current tables in =daemon.sqlite=: decrypt with the old hierarchy, copy, drop, =VACUUM=. Idempotent and resumable. — Implemented and tested on Linux in =crates/ah-local-db/src/history/migration.rs= (=migrate_history=, =copy_conversations=, =drop_legacy_history_tables=, =backup_before_migration=). It reads every conversation through the SDS8 =HistoryStore= (chat sessions and SDS9 adapter sources alike), copies each not already present into =history.sqlite=, and drops the legacy tables and =VACUUM=s only after the copy completes. Idempotent (skip-by-id, upsert-by-id) and resumable (copy one at a time, drop last); a =*.pre-sds3.bak= snapshot of =daemon.sqlite= (and its =-wal=/=-shm=) is taken before any mutation. NOT YET WIRED: nothing invokes the migration at daemon startup/upgrade yet. macOS/Windows pending. 2026-11-17: the copy now reads every id without the =MAX_SCAN= cap and copies =MAX_SCAN= at a time (tested with 2,050 conversations), copies the sync cursors (an adapter cursor is matched to its partition by the legacy keyed tag; an unnameable one is reported as =cursors_dropped=), and adopts the SDS8 adapter-id key so migrated conversations keep their ids and later syncs merge into them.
 - [-] =daemon.sqlite= opened with a daemon key from the OS store. Existing plaintext databases are migrated with =sqlcipher_export=. — The plaintext→encrypted conversion is implemented and tested on Linux (=migration::encrypt_sqlite_in_place=, using =ATTACH ... KEY= + =sqlcipher_export=), and the daemon-key OS-store entry is declared (=DAEMON_DB_KEYCHAIN_SERVICE/ACCOUNT=, same storage policy as the SDS1 chat-history key). 2026-11-17: the keyed open is built: =Database::open_sqlite_path_keyed= keys every pool of the open path (currency probe, migration pool, runtime pool, read pool) with =sqlcipher::key_daemon_connection=, creates a new file encrypted, and converts a still-plaintext file once with =encrypt_sqlite_in_place= under the migration lock; the daemon key does not declare the history-key holder (spec amendment); =daemon_database_key_loader= loads the =agent-harbor.daemon-db= key with the SDS1 storage policy and its own =daemon-db.key= file. NOT SWITCHED ON: no production opener passes a key, because converting a file other processes hold open loses their writes, about fifty openers would each need the key, and test daemons would touch the real OS store (open questions in the spec, § "Encrypting =daemon.sqlite= (SDS3)"). macOS/Windows pending.
-- [-] =ah chat-history= CLI, REST and WebUI unchanged in behaviour; search uses FTS5. — NOT STARTED (blocked 2026-11-17; see Outstanding Tasks: the chat-history tree reads =chat_sessions= through =EncryptedChatHistoryStore=, not the seam, and the daemon process opens foreign databases). The live seam still uses the SDS8 blind-index store. Because =Fts5HistoryStore= implements the same search contract (verified equivalent for word/prefix/substring queries), swapping it behind =EncryptedHistoryStore='s callers is expected to be observably transparent, but that wiring and its REST/CLI/WebUI regression runs are not done. — 2026-11-30 (status update): the CLI and REST parts are done on Linux. Step 3 (2026-11-19) switched =ah chat-history= and the REST routes to =history.sqlite= through =history::open_history_backend=, and the REST and CLI chat-history suites passed against it (see the 2026-11-19 Implementation Details). Remaining: a WebUI regression run (the sidebar and history views over the REST routes) against =history.sqlite=; macOS and Windows under their own item.
+- [x] =ah chat-history= CLI, REST and WebUI unchanged in behaviour; search uses FTS5. — NOT STARTED (blocked 2026-11-17; see Outstanding Tasks: the chat-history tree reads =chat_sessions= through =EncryptedChatHistoryStore=, not the seam, and the daemon process opens foreign databases). The live seam still uses the SDS8 blind-index store. Because =Fts5HistoryStore= implements the same search contract (verified equivalent for word/prefix/substring queries), swapping it behind =EncryptedHistoryStore='s callers is expected to be observably transparent, but that wiring and its REST/CLI/WebUI regression runs are not done. — 2026-11-30 (status update): the CLI and REST parts are done on Linux. Step 3 (2026-11-19) switched =ah chat-history= and the REST routes to =history.sqlite= through =history::open_history_backend=, and the REST and CLI chat-history suites passed against it (see the 2026-11-19 Implementation Details). Remaining: a WebUI regression run (the sidebar and history views over the REST routes) against =history.sqlite=; macOS and Windows under their own item. — 2026-11-30: the WebUI run. The WebUI reaches the store only through the REST routes above, and its history tests stub them (=webui/e2e-tests/tests/history-sidebar-filters.spec.ts=: the harness server has no history key and cannot seed a store). The spec ran 12 tests, 11 passed; =history_advanced_panel_two_way_sync= failed once and passed 3/3 on rerun, recorded as flaky in =issues/2026-11-30-history-advanced-panel-two-way-sync-misses-the-typed-has-citations-check-once-in-four-runs.org=. Closed 2026-11-30 on this evidence (operator decision, relayed by fsa-mgr): the WebUI talks to the store only through REST, the REST and CLI runs cover the real =history.sqlite=, and the stubbed WebUI spec shows the UI unchanged; the flake is tracked by its issue. macOS and Windows are the platform item below.
 - [x] Bring the specs that describe history indexing up to the FTS5 design: =specs/WebUI-PRD.md=, =specs/Federated-Session-Search.md=, =specs/AHR-Event-Fusion.md=, =specs/Agent-Session-Supervision.md=, =specs/Local-Mode.md= and =specs/Native-Session-Migration.md= (no remaining blind-index or in-memory snapshot descriptions). — =specs/Federated-Session-Search.md= (the Local Node Provider search and the "Unified Encrypted Session & Chat History Index" section) and =specs/Local-Mode.md= (the =daemon.sqlite= table list) are rewritten to the FTS5-in-SQLCipher design. The other four were audited and contain no blind-index or in-memory-snapshot description: =specs/WebUI-PRD.md= already names only a generic "unified encrypted session & chat history index", and =AHR-Event-Fusion.md=, =Agent-Session-Supervision.md= and =Native-Session-Migration.md= do not describe the history index at all.
 
 *** Verification
@@ -2864,4 +2864,137 @@ browser cookie stores, including the WebUI's =ah_ui_session=.
   status: pending
 - test_name: the_sandbox_hides_personal_browser_profiles_on_windows
   description: The Windows counterpart, on the Windows fleet.
+  status: pending
+
+** SDS29: A governed source confines the session's egress
+:PROPERTIES:
+:status: planned
+:depends_on: SDS7
+:complexity: medium
+:END:
+
+Implements the egress half of SDS-AREQ4
+([[file:../specs/Sensitive-Data-Sources.md][Sensitive-Data-Sources.md]] § Session
+availability, "Egress of a governed source"; operator decision 2026-11-30,
+question Q-941). Today the grant is checked against the session's LLM account
+only (=session_affinity.rs=, =disjoint-data-source-policy=): a session granted a
+source restricted to =custom:home-llm= may still have open network egress and
+send the source's content anywhere over a shell or HTTP.
+
+*** Deliverables
+
+- [ ] The grant check (launch and sub-session, beside the
+  =disjoint-data-source-policy= check) compares a governed source's allowed
+  LLMs with the session's resolved sandbox egress
+  (=egress_allowlist_hosts=/=egress_allowlist_ips= and the network mode): egress
+  wider than those LLMs' endpoints plus the profile's explicit allowlist refuses
+  the grant, naming the source and the profile.
+- [ ] =accept-open-egress = true= on a grant (execution profile and launch
+  grant) admits it anyway; the flag is shown where the grant is shown
+  (=ah agent start= summary, the session's detail) and written to the data-access
+  audit with the grant.
+- [ ] The configuration reference and the =[data-sources]= example comment
+  name the confinement.
+
+*** Verification
+
+- test_name: a_governed_source_is_refused_to_a_session_with_open_egress
+  description: A session granted a directory source whose =allowed-accounts= is =["custom:home-llm"]= is refused at launch when its profile allows general network egress; the refusal names the source and the profile. Control: the same grant with egress confined to the custom provider's endpoint launches.
+  status: pending
+- test_name: accept_open_egress_admits_the_grant_and_is_audited
+  description: The refused launch above with =accept-open-egress = true= starts, and the data-access audit records the grant with the flag.
+  status: pending
+
+** SDS30: Drop the blind indices; gated at-rest conversion and key escrow
+:PROPERTIES:
+:status: in_progress
+:depends_on: SDS3
+:complexity: large
+:executor: nixos-ci-bare-002:sds-blind-drop@fsa-mgr
+:END:
+
+Implements SDS-AREQ13, SDS-AREQ14 and SDS-AREQ15
+([[file:../specs/Encrypted-Chat-History-Database.md][Encrypted-Chat-History-Database.md]]
+§ Authoritative Requirements; design in § "Dropping the blind indices
+(SDS30)" and § "Converting an existing database is a gated step"). Operator
+decisions of 2026-12-01, relayed by agent-upgrades. Since pin 25.3
+=history.sqlite= and =daemon.sqlite= are both page-encrypted with SQLCipher, so
+the blind indices protect nothing the page encryption does not; they are heavy
+and complicate the session import that Hub-Synced Session Search depends on.
+Pin 25.3 also converted the fleet hub's 42 GB =daemon.sqlite= at its first
+start with no switch, no backup and no escrow (53 minutes down, no rollback).
+
+Order (fsa-mgr, 2026-12-01): the gated conversion lands first, ahead of the
+blind-index removal; agent-upgrades holds the dotfiles pin bump, and the m3
+and eli-pc keying switches wait, until it is on =agents=. SDS30's blind-index
+removal lands before the backend queries of HSS2, HSS3, HSS4 and HSS8
+([[file:2026-11-23-Hub-Synced-Session-Search.milestones.org][Hub-Synced Session Search]]),
+which use only =SessionIndexStore= and =ChatSessionStore= on
+=Fts5HistoryStore=. The FTS5 segment index (=crates/ah-local-db/src/history/fts_*.rs=)
+and FSA8's import code are changed only after asking fsa-mgr.
+
+*** Deliverables
+
+- [ ] No implicit at-rest conversion (SDS-AREQ14): =Database::open_daemon_database=
+  and =Database::open_sqlite_path_keyed= never convert an existing plaintext
+  file, on any platform; the daemon start opens it plaintext and does not load
+  the key for it. New files may be created encrypted.
+- [ ] The gated conversion (SDS-AREQ14): =ah server encrypt-database --db-path
+  --backup --key-escrow=, over =ah_local_db::daemon_db_conversion::convert_database=.
+  It runs only with the database unused, writes the backup under the
+  exclusive lock and verifies it (=integrity_check=, row counts per table)
+  before it changes anything, checks the encrypted copy's row counts before
+  the rename, and logs each phase and the bytes written while it runs.
+- [ ] Key escrow checked (SDS-AREQ15): the conversion refuses an escrow that
+  is missing, inside the database's directory, or holding another key. The
+  infra side (agenix secret for the hub's =daemon-db.key=, the hub module
+  installing it) is agent-upgrades' deploy lane, not this milestone.
+- [ ] Remove =build_session_blind_index=, the HMAC blind-index tables
+  (=chat_blind_index=, =history_blind_index=), the BM25-over-blind-index
+  ranker and the encrypted FTS snapshot (=chat_fts_snapshots=), with a
+  migration that drops them (SQLite; PostgreSQL: see the open question).
+- [ ] Search served from FTS5 inside the encrypted databases: the segment
+  index, option (b) (=words= + =full-trigrams=) by default; the chat-history
+  candidate rule no longer checks blind-index tokens.
+- [ ] =ah chat-history search= moved onto the FTS5 store only.
+- [ ] The import path simplified: an imported or indexed session writes its
+  payload and segments only, no blind tokens.
+- [ ] The supported query operators written into the spec for HSS (phrases,
+  prefixes, substrings through trigrams, no regular expressions, typo
+  tolerance only as suggestions with =vocabulary-trigrams=). Done in the spec
+  2026-12-01.
+
+*** Open questions
+
+- PostgreSQL (decided 2026-12-01, fsa-mgr relaying the operator): out of
+  SDS30's scope. The PostgreSQL blind index (=chat_blind_index= in the
+  PostgreSQL schema) is dropped only with FSA12's per-tenant PostgreSQL
+  search design over =pg_trgm=; SDS30 depends on FSA12 for that part and
+  removes the SQLite side only.
+- Escrow for an OS-keystore key: a workstation whose daemon key is in the
+  Secret Service, the Keychain or the Windows credential store has no escrow
+  file. How the escrow is made there (an export command, a second keystore
+  entry, a remote holder) is open; until it is decided such a workstation's
+  plaintext =daemon.sqlite= is not converted.
+
+*** Verification
+
+- test_name: a_daemon_start_never_converts_an_existing_plaintext_database
+  file: crates/ah-local-db/tests/sds3_daemon_db_keying.rs
+  description: =open_daemon_database= with the key on an existing plaintext database returns =LeftPlaintext=, leaves the file plaintext and serves its rows; an explicitly keyed open of it fails with =PlaintextNotConverted= and leaves the file byte-identical. Control: a new file is created encrypted.
+  status: pending
+- test_name: the_gated_conversion_refuses_without_a_valid_escrow_or_a_new_backup_path
+  file: crates/ah-local-db/tests/sds30_gated_conversion.rs
+  description: The conversion refuses a missing escrow, an escrow inside the database's directory, an escrow holding another key, an existing backup path and a database another process holds open; each time the database is byte-identical afterwards and no backup is left.
+  status: pending
+- test_name: the_gated_conversion_writes_a_verified_backup_then_encrypts
+  file: crates/ah-local-db/tests/sds30_gated_conversion.rs
+  description: With a matching escrow outside the directory, the conversion writes a plaintext backup that passes =integrity_check= and holds every row, then the database is encrypted under the key, holds no plaintext, opens keyed and reads every row; progress reports name each phase in order.
+  status: pending
+- test_name: the_daemon_start_leaves_a_plaintext_database_and_encrypt_database_converts_it
+  file: crates/ah-cli/tests/sds3_daemon_db_keying.rs
+  description: =ah server start= with keying on leaves a plaintext =daemon.sqlite= plaintext and serves; =ah server encrypt-database= with the daemon stopped converts it, after which a start serves it keyed.
+  status: pending
+- test_name: dropped_blind_index_tables_are_gone_after_migration
+  description: A database migrated from one with the blind-index tables holds none of them, and searches through CLI, REST, MCP and =ah chat-history search= answer from FTS5.
   status: pending

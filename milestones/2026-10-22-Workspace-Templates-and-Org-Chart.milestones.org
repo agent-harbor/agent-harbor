@@ -226,6 +226,32 @@
     - specs/Organizational-Context.md - Request categories table and consent-boundary mapping
     - specs/Workspace-Templates.md - Templates rewritten onto the vocabulary
 
+** M1c: Session categories in the typed request-category vocabulary
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1b
+   :complexity: small
+   :END:
+
+   =specs/Organizational-Context.md= § Request categories tables
+   =session.observe= and =session.complete= (from =specs/Fleet-Monitoring.md=),
+   and § Implementation makes =RequestCategory= the typed spelling of every
+   tabled category, so an =org.toml= that grants =session.observe= (the
+   document's own =reviewer= example) is accepted. The enum has nine variants
+   today and lacks both.
+
+*** Deliverables
+    - [ ] Add =RequestCategory::SessionObserve= (=session.observe=) and
+      =RequestCategory::SessionComplete= (=session.complete=) to
+      =crates/ah-rest-api-contract/src/org.rs= (variant, =ALL=, =as_str=,
+      =parse=); =ah-org-context= accepts them in grants and escalation keys and
+      keeps rejecting unknown categories.
+
+*** Verification
+    - test_name: test_request_category_enum_spells_every_tabled_category
+      description: The category names parsed from the table of Organizational-Context.md § Request categories equal RequestCategory::ALL by as_str, so a tabled category the enum lacks (or the reverse) fails; an org.toml granting session.observe to a role loads.
+      status: pending
+
 ** M2: Six Built-In Workspace Templates in ah-lib
    :PROPERTIES:
    :status: completed

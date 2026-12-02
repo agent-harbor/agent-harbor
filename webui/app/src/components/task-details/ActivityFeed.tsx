@@ -167,6 +167,11 @@ export interface ActivityFeedProps {
   spacing?: FeedSpacing;
   /** The viewer: user inputs with this id or name are "you" (FST-1). */
   self?: { id?: string; name?: string };
+  /**
+   * The events are a conversation's turns (`lib/conversation-events.ts`): the
+   * last reply is not a completion summary (FEED-34).
+   */
+  conversation?: boolean;
 }
 
 function initialEventsFrom(props: ActivityFeedProps): SessionEvent[] {
@@ -617,6 +622,7 @@ export function ActivityFeed(props: ActivityFeedProps) {
     toFeedItems(presentedEvents(), ITEMS_VERBOSITY_FOR_STYLE[guiStyle()], {
       live: live(),
       ...(props.self ? { self: props.self } : {}),
+      ...(props.conversation ? { completion: false } : {}),
     }),
   );
   const source = createMemo(() => ({

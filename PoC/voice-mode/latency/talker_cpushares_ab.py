@@ -76,6 +76,9 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "keys"))
+from inference_node_key import auth_headers  # noqa: E402
+
 PREREG = HERE / "talker_cpushares_ab_prereg.json"
 PREREG_REL = "PoC/voice-mode/latency/talker_cpushares_ab_prereg.json"
 PREREG_FIRST_DELTA = HERE / "talker_first_delta_ab_prereg.json"
@@ -700,7 +703,8 @@ def lock_held_by_driver() -> tuple[bool, str]:
 
 
 def health(url: str) -> dict:
-    with urllib.request.urlopen(url, timeout=10) as r:
+    # The inference node's key, when this host has one (IN-AREQ9; keys/inference_node_key.py).
+    with urllib.request.urlopen(urllib.request.Request(url, headers=auth_headers(url)), timeout=10) as r:
         return json.loads(r.read())
 
 
@@ -774,7 +778,9 @@ async def run_block(args, plan: dict, prompts: list[str], instructions: str, war
     sampler = asyncio.create_task(sample_load(args.host, samples))
     await asyncio.sleep(0.5)
     blk["cgroup_start"] = probe(args.host)
-    async with websockets.connect(args.talker, max_size=32 * 1024 * 1024, open_timeout=30) as ws:
+    # The inference node's key on the upgrade, when this host has one (IN-AREQ9; keys/inference_node_key.py).
+    async with websockets.connect(args.talker, max_size=32 * 1024 * 1024, open_timeout=30,
+                                  additional_headers=auth_headers(args.talker)) as ws:
         events: asyncio.Queue = asyncio.Queue()
 
         async def read():

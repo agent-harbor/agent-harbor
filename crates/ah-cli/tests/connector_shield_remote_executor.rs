@@ -232,7 +232,7 @@ fn a_remote_executor_launch_with_a_shield_pattern_connector_is_refused() {
 /// `devcontainer` there is refused with `third_party_sandbox_profile_required`
 /// before the connector check, which is therefore unreachable on this route
 /// until SBP-M10 routes grant sessions (the check itself is unit-tested in
-/// `agent::extras_launch`). So the grant rows assert that refusal, for the
+/// `agent::extensions_launch`). So the grant rows assert that refusal, for the
 /// credentialed connector and for one without a credential alike; the control
 /// without the grant still passes the connector check and stops at argument
 /// validation.
@@ -299,7 +299,7 @@ fn a_remote_executor_launch_of_a_credentialed_connector_is_refused_in_a_third_pa
 /// (`third_party_sandbox_profile_required`) before the connector checks, as
 /// in `a_remote_executor_launch_of_a_credentialed_connector_is_refused_in_a_third_party_session`,
 /// so the executor-only credential refusal is unreachable on this route until
-/// SBP-M10 routes grant sessions; it is unit-tested in `agent::extras_launch`
+/// SBP-M10 routes grant sessions; it is unit-tested in `agent::extensions_launch`
 /// (`an_executor_only_connector_is_refused_in_a_third_party_no_store_session`).
 /// The grant row asserts the floor's refusal and that neither connector check
 /// fired. Control: without the grant the same launch is refused by the

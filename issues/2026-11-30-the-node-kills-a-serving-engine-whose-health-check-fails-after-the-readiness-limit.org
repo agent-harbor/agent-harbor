@@ -1,0 +1,64 @@
+#+TITLE: The node kills a serving engine as "never ready" when its health check fails after the readiness limit
+
+* Issue
+  :PROPERTIES:
+  :status: fixed
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 4e68bc2abf (ah-inference-node 0.6.17, crates/ah-inference-node/src/supervisor.rs)
+  :area: crates/ah-inference-node/src/supervisor.rs (Supervisor::watch)
+  :kind: defect
+  :severity: high
+  :source: IN11 window Q21 on the LLM executor, 2026-11-30 13:57–14:31 +02:00
+  :END:
+
+* Observed
+
+  SGLang (with the #52304 backport) became ready 1,396 s after the node
+  started it, and served the IN-AREQ12 benchmark's prefix and fan-out tests.
+  During the eviction test's long prefills, at 14:29:26, 31 minutes after the
+  start, the node sent it SIGTERM:
+
+  #+begin_example
+  ERROR ah_inference_node::supervisor: engine stopped; restarting after a pause
+    engine=llm reason=no healthy answer from http://127.0.0.1:18080/health within 1800s failures=1
+  #+end_example
+
+  SGLang's own log shows =/health= answering 200 at 14:28:48 and 14:29:05:
+  its health check runs a short generation, which queues behind a prefill of
+  34K tokens, so one check missed the supervisor's 5 s client timeout.
+
+* Cause
+
+  =Supervisor::watch= keeps one flag, =ready=. A failed check on a ready
+  engine sets it back to false and reports the engine as starting, which the
+  comment there intends ("A ready engine that stops answering is reported,
+  not killed"). But the next failed check then falls into the branch meant
+  for a first start, =started.elapsed() > READY_TIMEOUT=, where =started= is
+  the process's start. Any engine that has served for longer than the limit
+  is killed by its first two failed checks in a row.
+
+* Expected
+
+  The readiness limit covers only the first start. Once an engine has
+  answered, failed checks are reported, as the code's comment says, and
+  the engine is restarted only if it exits. This matters most for exactly
+  the engines IN-AREQ12 adds (SGLang, vLLM), whose health checks generate
+  and therefore wait behind long prefills.
+
+* Fix
+
+  =watch= tracks =ever_ready= and applies the limit only while it is false.
+  The limit becomes a field with =Supervisor::with_ready_timeout= (default
+  =READY_TIMEOUT=, 1800 s), so tests can use seconds. Regression tests in
+  =crates/ah-inference-node/tests/node.rs=:
+  - =a_ready_engine_whose_health_check_fails_later_is_reported_not_restarted=
+    fails without the fix (the engine is restarted) and passes with it;
+  - =an_engine_that_never_becomes_ready_is_stopped_after_the_limit= keeps
+    the first-start limit.
+
+* Follow-ups
+
+  - SGLang's =--enable-cache-report=, so the benchmark sees cached tokens
+    (they were null in this window).
+  - Repeat the eviction, long-session and isolation parts of IN-AREQ12's
+    benchmark for SGLang in the next window.

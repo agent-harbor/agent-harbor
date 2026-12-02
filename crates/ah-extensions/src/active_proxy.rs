@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 pub const PROTOCOL_VERSION: &str = "1.0.0";
 
 /// Blake3 digest spelling required for packaged executables and resources.
-/// This hashes bytes only; authentication still requires a verified whole Extra.
+/// This hashes bytes only; authentication still requires a verified whole Extension.
 pub fn payload_digest(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }

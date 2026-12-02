@@ -443,6 +443,16 @@ agent adds them; names proposed):
   `…--question-disclaimer-refused` — FB-12.
 - `pages-taskdetails-questions--question-annotated` — three marks with
   comments — FB-14.
+- The Manager's questions (TDP-AREQ26,
+  [Agent-Feedback.md → Related options](../../Agent-Feedback.md#related-options); names
+  proposed): `pages-taskdetails-questions--reframed-blocking-question`,
+  `…--reframed-async-request`, `…--passed-on-with-proposal`, `…--manager-composing`,
+  `…--related-options-tree`, `…--related-options-matrix`,
+  `…--related-options-cleared-undo`, `…--related-options-phone-width` (at 390 px), and
+  `…--reframed-question-session-view-{gui,tui,llm}` for the embedded session view (the TUI
+  story reuses the TaskDetails TUI stories' recorded terminal stand-in, with no live socket),
+  and `…--reframed-async-request-history`, the embedded view showing the history from the
+  request's creation.
 - `pages-taskdetails-questions--question-withdrawn-while-open` — FB-15.
 - `pages-taskdetails--feedback-answered-in-feed` — the "You" row of an
   answered question in the feed — FB-20/21.

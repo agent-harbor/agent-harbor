@@ -65,6 +65,7 @@ pub mod session_handoff;
 pub mod session_reader;
 pub mod sink;
 pub mod sinks;
+pub mod source_publish;
 pub mod state_machine;
 pub mod store;
 
@@ -211,6 +212,9 @@ pub use sinks::{
     WEBUI_INBOX_SINK_ID, WebUiInboxSink, WebhookBackoff, WebhookRetryPolicy, WebhookSink,
     WebhookSinkConfig, compose_sms_body, compute_signature, event_kind_for,
 };
+pub use source_publish::{
+    OperatorCredential, SOURCE_TOKEN_HEADER, SessionRecipientResolver, SessionRefusal,
+};
 pub use state_machine::{
     delivery_transition_allowed, is_terminal_delivery, is_terminal_notification,
     notification_transition_allowed,
@@ -220,3 +224,4 @@ pub use store::{
     MIGRATION_0002_SQL, NewPushSubscription, NotificationStore, PushRegistration, PushSubscription,
     StoreError,
 };
+pub use store::{NewSourceToken, SourceToken, SourceTokenCreation};

@@ -475,7 +475,7 @@ async fn run() -> Result<()> {
     // The built-in Extensions resolve through the ah-lib chain the global
     // `--ah-lib` / `--ah-lib-overlay` flags name, in every configuration
     // resolution this process makes (Enabled-Practices EP1).
-    ah_cli::extras_resolve::set_command_line_ah_lib(
+    ah_cli::extensions_resolve::set_command_line_ah_lib(
         cli.ah_lib.as_ref().map(std::path::PathBuf::from),
         cli.ah_lib_overlay.as_ref().map(std::path::PathBuf::from),
     );
@@ -1349,7 +1349,7 @@ async fn run() -> Result<()> {
             Ok(()) => Ok(()),
         },
         Some(Commands::Policy(args)) => args.run().await,
-        Some(Commands::Extras(args)) => args.run(&config_result).await,
+        Some(Commands::Extensions(args)) => args.run(&config_result).await,
         Some(Commands::BrowserProfiles(args)) => args.run().await,
         Some(Commands::Browser(args)) => args.run(cli.json).await,
         Some(Commands::Daemon(args)) => args.run(&config_result, cli.json).await,
@@ -1437,6 +1437,9 @@ async fn run() -> Result<()> {
         Some(Commands::Inbox { subcommand }) => {
             ah_cli::inbox_cmd::handle_inbox_command(subcommand, &config_result.config, cli.json)
                 .await
+        }
+        Some(Commands::Notify(args)) => {
+            ah_cli::notify_cmd::run(&config_result.config, cli.json, args).await
         }
         Some(Commands::Cloud { subcommand }) => ah_cli::cloud::commands::handle_cloud_command(
             subcommand,

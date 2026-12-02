@@ -209,6 +209,13 @@ pub enum SessionOp {
         /// `sha256:<hex>` of it.
         digest: String,
     },
+    /// `RunSessions::record_seed`: the parent and import record of a session
+    /// `ah session new --seed-from` seeded, and the account affinity it
+    /// inherits.
+    RecordSeed {
+        seed: crate::session_seed::SeededFrom,
+        affinity: Option<ah_domain_types::SessionAccountAffinity>,
+    },
     /// `RunSessions::refuse_a_held_name_for_launch`: the early name check of a
     /// launch (SH-AREQ5).
     RefuseAHeldName {

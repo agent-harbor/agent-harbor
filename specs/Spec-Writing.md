@@ -87,7 +87,8 @@ selects bundles by name.
   isolation modes (`--sandbox`, `--working-copy` — e.g. a `worktree` or
   `cow-overlay` working copy), so a long run never blocks the primary tree.
   Worktree isolation is one option, not a requirement; the loop is
-  isolation-agnostic. The agentic runtime supplies the relaunch watchdog and
+  isolation-agnostic. The agentic runtime supplies the
+  [relaunch watchdog](Long-Horizon-Task-Execution.md#relaunch-watchdog) and
   checkpoint discipline
   the [case study](Agentic-Loop-Case-Studies/2026-07-external-review-and-login-campaign.md)
   showed are mandatory.

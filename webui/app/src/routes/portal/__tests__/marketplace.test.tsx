@@ -10,7 +10,7 @@
  * `@agent-harbor/platform-contract/marketplace` seam (aliased to the platform
  * submodule in vitest.config.ts), like `settings.test.tsx`. The org id comes
  * from the platform context and both parts' live services are the `apiClient`;
- * here both are mocked, so the test pins the wiring (the framework's Extras
+ * here both are mocked, so the test pins the wiring (the framework's Extensions
  * calls, the org id reaching the entitlement reads, the billing gate) without a
  * backend.
  */
@@ -46,10 +46,10 @@ vi.mock('~/contexts/PlatformContext', () => ({
 
 const api = vi.hoisted(() => ({
   browseMarketplace: vi.fn(),
-  listExtras: vi.fn(),
+  listExtensions: vi.fn(),
   planExtensionInstall: vi.fn(),
   installExtension: vi.fn(),
-  setExtraDefaults: vi.fn(),
+  setExtensionDefaults: vi.fn(),
   reloadConfig: vi.fn(),
   listExtraCatalog: vi.fn(),
   getEntitlement: vi.fn(),
@@ -80,7 +80,7 @@ describe('PM2: /portal/marketplace route shell', () => {
       orgRole: 'owner',
     };
     api.browseMarketplace.mockResolvedValue(MARKETPLACE_CATALOG);
-    api.listExtras.mockResolvedValue({ default: [], installed: [], clamped: [] });
+    api.listExtensions.mockResolvedValue({ default: [], installed: [], clamped: [] });
     api.planExtensionInstall.mockImplementation(async ({ name }: { name: string }) => planOf(name));
     api.installExtension.mockResolvedValue({
       extension: 'repo-stats',
@@ -91,7 +91,7 @@ describe('PM2: /portal/marketplace route shell', () => {
       stagedPlugins: ['repo-stats-panel'],
       default: [],
     });
-    api.setExtraDefaults.mockResolvedValue({ scope: 'user', enabled: [] });
+    api.setExtensionDefaults.mockResolvedValue({ scope: 'user', enabled: [] });
     api.reloadConfig.mockResolvedValue({});
     api.listExtraCatalog.mockResolvedValue([PAID_SKU]);
     api.getEntitlement.mockResolvedValue({
@@ -106,12 +106,12 @@ describe('PM2: /portal/marketplace route shell', () => {
     vi.clearAllMocks();
   });
 
-  it('renders the OSS framework’s catalog from the live Extras calls', async () => {
+  it('renders the OSS framework’s catalog from the live Extensions calls', async () => {
     render(() => <MarketplaceRoute />);
     expect(await screen.findByTestId('marketplace-framework')).toBeTruthy();
     expect(await screen.findByText('Figma Wireframing')).toBeTruthy();
     expect(api.browseMarketplace).toHaveBeenCalled();
-    expect(api.listExtras).toHaveBeenCalled();
+    expect(api.listExtensions).toHaveBeenCalled();
   });
 
   it('installs an Extension through the framework and its approval screen', async () => {

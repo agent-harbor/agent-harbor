@@ -1,0 +1,131 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The call panel and the call bar (WebUI-PRD.md WCALL-AREQ4) in each call
+ * state, fed from the call's stand-in (stand-ins/calls.ts; never the network,
+ * never a microphone): a call in progress with the assistant's finding and a
+ * decision, connecting, the timings shown, a muted microphone, ended by a
+ * hang-up, a hang-up that failed, and the call bar.
+ */
+
+import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { expect, userEvent, within } from 'storybook/test';
+
+import { createCallVM } from '~/lib/voice/calls/call';
+import { STORY_ANSWERED_AT, createStandInCall, type StandInCallOptions } from '~/stand-ins/calls';
+import { CallBar, CallPanel, type CallMicrophoneState } from './CallPanel';
+
+const meta: Meta<typeof CallPanel> = {
+  title: 'Calls/Call panel',
+  component: CallPanel,
+  parameters: { layout: 'fullscreen' },
+};
+export default meta;
+
+type Story = StoryObj<typeof CallPanel>;
+
+const BRIEF =
+  'The fes-m13 landing failed twice on the same browser test. The session can retry once more or hold the branch until the test is fixed.';
+const FACTS = ['fes-m13', 'upload_dialog.spec.ts', 'dev'];
+
+function panel(
+  options: StandInCallOptions = {},
+  view: { microphone?: CallMicrophoneState; showTimings?: boolean } = {},
+) {
+  const call = createStandInCall(options);
+  const vm = createCallVM(call.services, {
+    callId: 'call-request-1',
+    title: 'The fes-m13 landing failed twice',
+    answeredAt: STORY_ANSWERED_AT,
+  });
+  return (
+    <div class="h-[640px] w-[380px] border border-default">
+      <CallPanel
+        vm={vm}
+        brief={BRIEF}
+        facts={FACTS}
+        microphone={view.microphone}
+        showTimings={view.showTimings}
+        onCollapse={() => {}}
+      />
+    </div>
+  );
+}
+
+/** A call in progress: the transcript, the assistant's finding apart from it, a decision. */
+export const InProgress: Story = {
+  render: () => panel(),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getByTestId('call-state')).toHaveTextContent('Listening · 4:07');
+    await expect(canvas.getAllByTestId('call-transcript-line')).toHaveLength(3);
+    await expect(canvas.getByTestId('call-assistant-row')).toHaveTextContent('Found (6.8 s)');
+    await expect(canvas.getByTestId('call-decision')).toHaveTextContent('Hold the branch');
+    await expect(canvas.queryByTestId('call-timings')).toBeNull();
+  },
+};
+
+/** Just answered: connecting, nothing said yet. */
+export const Connecting: Story = {
+  render: () => panel({ events: [], elapsedSecs: 0 }),
+};
+
+/** Settings → Calls → Show call timings: the per-turn latencies, the prepared opening's first audio. */
+export const WithTimings: Story = {
+  render: () => panel({}, { showTimings: true }),
+  play: async ({ canvasElement }) => {
+    await expect(within(canvasElement).getByTestId('call-timings')).toHaveTextContent(
+      'first audio: 0.42 s (prepared)',
+    );
+  },
+};
+
+/** The microphone muted: its state is always shown. */
+export const MicrophoneMuted: Story = {
+  render: () => panel({}, { microphone: 'muted' }),
+};
+
+/** Hang up: the call ends, and the panel says why. */
+export const HungUp: Story = {
+  render: () => panel(),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(canvas.getByTestId('call-hang-up'));
+    await expect(await canvas.findByTestId('call-ended')).toHaveTextContent('You hung up.');
+    await expect(canvas.getByTestId('call-hang-up')).toBeDisabled();
+  },
+};
+
+/** A hang-up the hub did not take: the call goes on, and the panel says so. */
+export const HangUpFailed: Story = {
+  render: () => panel({ hangUpFails: true }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(canvas.getByTestId('call-hang-up'));
+    await expect(await canvas.findByTestId('call-hang-up-error')).toBeVisible();
+    await expect(canvas.queryByTestId('call-ended')).toBeNull();
+  },
+};
+
+/** The call bar: the panel collapsed into a row of the shell's bottom band. */
+export const Bar: StoryObj<typeof CallBar> = {
+  render: () => {
+    const call = createStandInCall();
+    const vm = createCallVM(call.services, {
+      callId: 'call-request-1',
+      title: 'The fes-m13 landing failed twice',
+      answeredAt: STORY_ANSWERED_AT,
+    });
+    return (
+      <div class="flex h-[200px] flex-col justify-end bg-surface-page">
+        <CallBar vm={vm} onOpen={() => {}} />
+      </div>
+    );
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getByTestId('call-bar-elapsed')).toHaveTextContent('4:07');
+    await expect(canvas.getByTestId('call-bar-state')).toHaveTextContent('Listening');
+  },
+};

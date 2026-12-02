@@ -1,0 +1,188 @@
+#+TITLE: AH Manager Questions Milestones
+
+* Document
+  :PROPERTIES:
+  :manager: @voice-mgr
+  :next_steps: MQ0: the spec text is approved by the operator (questions 2 and 3, 2026-11-27) and pushed on the ah-manager-questions branch; it lands after fm-mgr's and ux-home's reviews
+  :last_updated: 2026-11-27
+  :current_milestone: MQ0
+  :executive_summary: When a session the Manager manages asks the operator a question, the Manager answers it from the specs, reframes it to only the specs' gaps (with options, implications, linked specs and research citations), or passes it on as the agent's own, as the session's answering modes allow; the WebUI shows the question's form first, pairs the Manager with the asking agent in the top bar, and renders interconnected options as a tree or matrix.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: The operator sees, for every question that reaches them, only what the specs leave open, phrased in the specs' terms, with each option's implications, links that open the governing text, and the research that informed it; the Manager settles the rest on its own within the answering modes.
+  :related_specs: [[file:../specs/Manager-Agent.md][Manager-Agent.md]] (FM-AREQ55, proposed), [[file:../specs/Manager-Agent-Invocations.md][Manager-Agent-Invocations.md]], [[file:../specs/Agent-Question-Automation.md][Agent-Question-Automation.md]], [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]], [[file:../specs/Agent-Feedback.md][Agent-Feedback.md]], [[file:../specs/WebUI-Task-Details-Page.md][WebUI-Task-Details-Page.md]] (TDP-AREQ26, proposed), [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]]
+  :END:
+
+  The specs define the behaviour; this file only plans the work.
+
+** Who owns what
+
+   | Part                                                                   | Owner                                                   |
+   |------------------------------------------------------------------------+---------------------------------------------------------|
+   | Manager-Agent*.md, Inbox-Prioritization.md, Agent-Question-Automation.md, the ah-lib Manager prompts | fm-mgr (edits sent to it before landing)  |
+   | Agent-Feedback.md: related options, =reframes=, =superseded=                       | :manager: @voice-mgr (main-manager, 2026-11-27: the spec had no owner) |
+   | The WebUI parts (TDP-AREQ26, the related-options rendering)              | reviewed by ux-home@agent-upgrades                        |
+
+** The operator's direction (2026-11-27)
+
+   1. The request: the Manager forks itself to read the governing specs and
+      research online, then answers, or reframes the question to the specs'
+      gaps in the specs' vocabulary, or lets it reach the inbox as the
+      sub-agent's own; the operator wants citations and each option's
+      implications on screen.
+   2. Question 1's answers: an item is hidden while the Manager owns it;
+      FM-AREQ55 follows the auto-answer and auto-drafting modes; async
+      feedback requests are collected and take the same path; Next shows the
+      question's form first and the top bar pairs the Manager with the asker;
+      an options tree or matrix is designed with prior art.
+   3. Question 2's answers: the text approved with fixes; a Manager may create
+      feedback requests, with a surface as simple as the agents' own question
+      tools (one optional =requires= field); ownership is not a claim; the
+      Manager's event fork drafts, and =manager.drafter= is removed.
+   4. Question 3's answers: spec links open read-only at the line (MQ1 first);
+      under the form the asking agent's transcript is shown, the Manager's for
+      an async request; every feedback request names its session.
+
+* Milestones
+
+** MQ0: The operator approves the specs
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] Question 2's text and Q7-Q13 answered by the operator.
+    - [ ] fm-mgr reviews the Manager, inbox and answering-mode text before it lands.
+    - [ ] ux-home@agent-upgrades reviews TDP-AREQ26 and the related-options rendering.
+
+*** Verification
+    - The operator's approval is recorded by name in each spec's status line;
+      fm-mgr's and ux-home's agreements are in voice-mgr's state directory.
+
+** MQ1: Spec links open unchanged files
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MQ0
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] issues/2026-11-05-session-file-content-refuses-unchanged-files.org fixed:
+          the session file routes serve any file of the session's workspace,
+          contained, read-only.
+
+*** Verification
+    - A REST test that an unchanged file's content is served and a path out of
+      the workspace is refused; the WebUI smart-links test opens an unchanged file.
+
+** MQ2: FM-AREQ55 and the reframed question in the Manager specs
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MQ0
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Manager-Agent.md, Manager-Agent-Invocations.md and
+          Agent-Question-Automation.md text, after fm-mgr's review, rebased on
+          manager-act's and mgr-substrate's latest.
+    - [ ] The ownership rewrite of § An evaluation that asks the operator, and
+          the disposition record on the item.
+
+*** Verification
+    - =just lint-specs= on the changed specs; fm-mgr's review.
+
+** MQ3: Async feedback requests are inbox items
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MQ0
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Inbox-Prioritization.md § How the server serves it, after
+          mgr-substrate's FM25 S1/S1b edits.
+    - [ ] Feedback create requires =sessionId=: the server, both SDK wrappers,
+          their callers and tests.
+    - [ ] =crates/ah-rest-server/src/inbox.rs= collects them; the evaluation
+          scheduler takes the kind; =ah inbox= lists them; tests on a real server.
+
+*** Verification
+    - A REST test that a pending feedback request is an =async_feedback= item
+      and leaves on answer, expiry and withdrawal; a scheduler test that it is
+      evaluated by its category's mode.
+
+** MQ4: The Manager prompts
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MQ2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] ah-lib: the shared prefix, Answer-Implementer-Question.md and
+          Draft-Answer.md (reframing is an outcome of both).
+    - [ ] =crates/ah-manager-agent/src/decision=: the DraftAnswer situation and
+          its placeholders; the Layer 4
+          Manager-reply scenarios gain one case per disposition (LLM mocked only).
+
+*** Verification
+    - The prompt assembly tests (no unfilled placeholder, a stable cache prefix)
+      and the Layer 4 scenarios: an answered, a reframed and a passed-on question.
+
+** MQ5: Related options in feedback requests
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MQ0
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Agent-Feedback.md § Related options.
+    - [ ] The server's =requires= check at create and at respond.
+    - [ ] The WebUI rendering (tree, matrix, disabled with the reason), its stories
+          and component tests; the CLI's numbered form.
+
+*** Verification
+    - Server tests of the impossible-option refusal and the response check;
+      component tests and stories of a tree and a matrix; a CLI test.
+
+** MQ6: The WebUI: the form first, the Manager beside the asker
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: MQ2, MQ3
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] TDP-AREQ26 in WebUI-Task-Details-Page.md and the live-agents pill
+          amendment in WebUI-PRD.md, after ux-home's review.
+    - [ ] Next lands on the expanded form; the paired glyphs switch the
+          transcript; async items show no session transcript; stories and
+          component tests.
+
+*** Verification
+    - Component tests that Next opens the form with focus in it and that the
+      paired glyphs switch the transcript; the stories of TDP-AREQ26.
+
+** MQ6b: One terminal and LLM model per session on the task page
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MQ6
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The task page holds a terminal model and an LLM-traffic model per
+          session, not only for the focused one, so the column can show the
+          Manager's TUI and LLM views while the asker's viewer is in the
+          reframed question (TDP-AREQ26), in place of "Open the Manager".
+
+*** Verification
+    - Component tests that the column's Manager TUI and LLM views show the
+      Manager's own terminal and traffic while the asker's viewer is in the
+      form, with one xterm and one socket per session (TDP-AREQ11).

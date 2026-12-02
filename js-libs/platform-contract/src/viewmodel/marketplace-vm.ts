@@ -9,8 +9,8 @@
  * live entitlement state (PM1's `GET /api/v1/orgs/:org/entitlements/:sku`), the
  * derived "Entitled" / "Purchase" / "Contact Sales" call-to-action, the paid
  * purchase action (a Stripe Checkout redirect via
- * `POST /api/v1/orgs/:org/extras/:sku/checkout`), and the published-registry
- * browse of free/community Extras (D10's `GET /api/v1/marketplace/extras`).
+ * `POST /api/v1/orgs/:org/extensions/:sku/checkout`), and the published-registry
+ * browse of free/community Extras (D10's `GET /api/v1/marketplace/extensions`).
  *
  * The SolidJS component (`platform/src/marketplace/MarketplacePage.tsx`) threads
  * these pure functions through signals; the VM unit tests
@@ -35,7 +35,7 @@
  * (camelCase serde). `id` is the stable `extra-*` SKU carried in the entitlement
  * check URL and the checkout body.
  */
-export interface ExtraSku {
+export interface ExtensionSku {
   /** The stable price-catalog SKU (e.g. `extra-figma-pro`). */
   id: string;
   /** Human-readable Extra name for the catalog UI. */
@@ -78,10 +78,10 @@ export interface CheckoutSession {
 /**
  * A single published Extra from the registry browse — the free/community catalog
  * counterpart to the paid SKU catalog. A structural subset of the rest-client
- * `MarketplaceExtraSummary` (only the display fields the marketplace card needs),
+ * `MarketplaceExtensionSummary` (only the display fields the marketplace card needs),
  * declared here so the VM never imports the rest-client type directly.
  */
-export interface PublishedExtraSummary {
+export interface PublishedExtensionSummary {
   /** The Extra name. */
   name: string;
   /** The highest published version. */
@@ -98,8 +98,16 @@ export interface PublishedExtraSummary {
 export interface MarketplaceBrowseResult {
   /** The registry root that was enumerated. */
   registry: string;
-  /** The published Extras (already filtered by any `q` term). */
-  extras?: PublishedExtraSummary[];
+  /** The published Extensions (already filtered by any `q` term). */
+  extensions?: PublishedExtensionSummary[];
+  /**
+   * The same catalog under its old name, sent only until the agent-harbor.com
+   * website build that reads `extensions` is deployed (REST-Service/API.md
+   * § Marketplace), and the name the platform's mirror of this module still
+   * uses. Read `extensions`.
+   * @deprecated
+   */
+  extras?: PublishedExtensionSummary[];
 }
 
 // =============================================================================
@@ -115,12 +123,12 @@ export interface MarketplaceBrowseResult {
  */
 export interface MarketplaceApi {
   /** Lists the paid Extra SKU catalog (`GET /api/v1/catalog/extras`). */
-  listExtraCatalog(): Promise<ExtraSku[]>;
+  listExtraCatalog(): Promise<ExtensionSku[]>;
   /** Checks the org's entitlement for a SKU (`GET /api/v1/orgs/:org/entitlements/:sku`). */
   getEntitlement(orgId: string, sku: string): Promise<EntitlementState>;
-  /** Creates a Stripe Checkout session for a paid Extra (`POST /api/v1/orgs/:org/extras/:sku/checkout`). */
+  /** Creates a Stripe Checkout session for a paid Extra (`POST /api/v1/orgs/:org/extensions/:sku/checkout`). */
   createExtraCheckout(orgId: string, sku: string): Promise<CheckoutSession>;
-  /** Browses the published registry catalog (`GET /api/v1/marketplace/extras`, D10). */
+  /** Browses the published registry catalog (`GET /api/v1/marketplace/extensions`, D10). */
   browseMarketplace(options?: { registry?: string; q?: string }): Promise<MarketplaceBrowseResult>;
 }
 
@@ -142,7 +150,7 @@ export function formatPriceCents(cents: number): string {
  * Formats a paid Extra's recurring price for a catalog card.
  * @example formatExtraPrice({ priceCents: 1500, unit: 'seat/month', ... }) === "$15.00 / seat/month"
  */
-export function formatExtraPrice(sku: ExtraSku): string {
+export function formatExtraPrice(sku: ExtensionSku): string {
   return `${formatPriceCents(sku.priceCents)} / ${sku.unit}`;
 }
 
@@ -153,10 +161,10 @@ export function formatExtraPrice(sku: ExtraSku): string {
  *   - `contact`   — a non-self-serve SKU (enterprise add-on) → contact sales.
  *   - `purchase`  — a self-serve SKU the org is not (yet) entitled to → buy.
  */
-export type ExtraCta = 'entitled' | 'purchase' | 'contact';
+export type ExtensionCta = 'entitled' | 'purchase' | 'contact';
 
 /** Derive the card CTA for a paid Extra from its SKU + entitlement. */
-export function extraCta(sku: ExtraSku, entitlement: EntitlementState): ExtraCta {
+export function extraCta(sku: ExtensionSku, entitlement: EntitlementState): ExtensionCta {
   if (entitlement.entitled) return 'entitled';
   if (!sku.selfServe) return 'contact';
   return 'purchase';
@@ -200,7 +208,7 @@ export type MarketplaceLoadStatus = 'loading' | 'loaded' | 'error';
 /** An immutable, render-ready view of a single paid Extra + its entitlement. */
 export interface PaidExtraListing {
   /** The catalog SKU. */
-  sku: ExtraSku;
+  sku: ExtensionSku;
   /** The org's live entitlement for the SKU. */
   entitlement: EntitlementState;
   /** Pre-formatted "$X.XX / unit" price label. */
@@ -208,7 +216,7 @@ export interface PaidExtraListing {
   /** Pre-formatted entitlement badge label. */
   entitlementLabel: string;
   /** The derived card CTA. */
-  cta: ExtraCta;
+  cta: ExtensionCta;
 }
 
 /** An immutable, render-ready view of a single free/community Extra. */
@@ -239,7 +247,7 @@ export function initialMarketplaceData(): MarketplaceData {
 /**
  * Build a render-ready paid listing from a SKU + its entitlement.
  */
-function paidListing(sku: ExtraSku, entitlement: EntitlementState): PaidExtraListing {
+function paidListing(sku: ExtensionSku, entitlement: EntitlementState): PaidExtraListing {
   return {
     sku,
     entitlement,
@@ -258,7 +266,9 @@ function paidListing(sku: ExtraSku, entitlement: EntitlementState): PaidExtraLis
 async function loadFreeExtras(api: MarketplaceApi): Promise<FreeExtraListing[]> {
   try {
     const res = await api.browseMarketplace();
-    return (res.extras ?? []).map(e => ({
+    // The platform's mirror of this module still names the field `extras`
+    // until it is renamed there, so the seam reads either name.
+    return (res.extensions ?? res.extras ?? []).map(e => ({
       name: e.name,
       description: e.description,
       publisherId: e.publisherId,
@@ -326,7 +336,7 @@ export interface PurchaseResult {
 export async function startExtraPurchase(
   api: MarketplaceApi,
   orgId: string,
-  sku: ExtraSku,
+  sku: ExtensionSku,
 ): Promise<PurchaseResult> {
   if (!sku.selfServe) {
     return {

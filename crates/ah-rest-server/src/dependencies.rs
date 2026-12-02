@@ -236,7 +236,10 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// (`20261125000100_cloud_sessions`), whose routes the open server alone
 /// mounts, the cloud-session watcher's state
 /// (`20261126000100_cloud_session_watch`), which only `ah cloud watch` keeps
-/// in a device's own database, and the recorded workspace circuit-breaker states
+/// in a device's own database, the cloud-session launcher's account records
+/// and launch log (`20261130000100_cloud_launcher`), shared through the same
+/// open-server routes or kept on the device, and the recorded workspace
+/// circuit-breaker states
 /// (`20261123000100_workspace_breaker_states`), which the dispatch gate
 /// writes beside the spend ledger and no hosted path reads or writes yet, and
 /// the VCS activity metrics' commit cache and last report
@@ -248,7 +251,7 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 52] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 54] = [
     "agents",
     "runtimes",
     "operations",
@@ -276,6 +279,8 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 52] = [
     "cloud_session_watch",
     "cloud_session_events",
     "cloud_event_sink_checkpoints",
+    "cloud_account_records",
+    "cloud_launches",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",
@@ -6522,7 +6527,7 @@ fn build_default_task_executor(
     // with an optional `AH_PLATFORM_TOKEN` bearer. When no platform is configured
     // (OSS/local), every paid-Extra query is fail-closed `Unknown` (refused);
     // free Extras never consult it.
-    let entitlement_source = crate::extras_entitlement::platform_entitlement_source(config);
+    let entitlement_source = crate::extensions_entitlement::platform_entitlement_source(config);
 
     let executor = TaskExecutor::with_agent_env_overrides(
         db,
