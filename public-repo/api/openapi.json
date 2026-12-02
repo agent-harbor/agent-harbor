@@ -26922,6 +26922,29 @@
               }
             ],
             "description": "The session host's **publication** of the session's prevented-halts\ncount (`specs/Prevented-Halts-Metric.md` PHM-AREQ1): derived state the\ndisplay layers hold and render, never a source event and never stored.\nAppended last so every earlier SSZ union index is unchanged; a reader\nthat does not know it drops it and shows no count."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionRunnerReportEvent",
+                "description": "A session runner's report to its local daemon: a heartbeat or the end\nrecord of its execution. A carrier of the runner's control\nconnection, never a stored, uploaded or served event: it travels in a\nframe of sequence number 0, which a reader that does not know it\ndrops. Appended last so every earlier SSZ union index is unchanged."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "runner_report"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "A session runner's report to its local daemon: a heartbeat or the end\nrecord of its execution. A carrier of the runner's control\nconnection, never a stored, uploaded or served event: it travels in a\nframe of sequence number 0, which a reader that does not know it\ndrops. Appended last so every earlier SSZ union index is unchanged."
           }
         ]
       },
@@ -29886,6 +29909,31 @@
               "$ref": "#/components/schemas/RosterEntry"
             },
             "description": "Participants in stable first-appearance order."
+          }
+        }
+      },
+      "SessionRunnerReportEvent": {
+        "type": "object",
+        "description": "See [`SessionEvent::RunnerReport`].",
+        "required": [
+          "reportJson",
+          "timestamp"
+        ],
+        "properties": {
+          "reportJson": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The report, as JSON. UTF-8."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp (milliseconds) at which the runner made the report.",
+            "minimum": 0
           }
         }
       },

@@ -1905,11 +1905,11 @@ pub async fn sync_account_limit_windows(
     State(state): State<AppState>,
     Query(query): Query<ah_rest_api_contract::AccountLimitsSyncWindowsQuery>,
 ) -> ServerResult<Json<ah_rest_api_contract::AccountLimitsSyncWindows>> {
-    // Read the clock first: a row written while the rows are read is newer
-    // than `now_ms` and is served again by the next pull.
-    let now = now_ms();
-    let rows = AccountLimitStore::new(state.db.pool())
-        .pulled_windows(tenant.org_id().as_str(), query.changed_since)
+    // From the per-organization windows held in memory (production 0.6.18
+    // HF3): `now` is the clock read before the held read, so a row written
+    // after it is newer than the device's next cursor and served again.
+    let (now, rows) = crate::account_limits::sync_windows::SyncWindows::of(&state)
+        .pulled(&state, tenant.org_id().as_str(), query.changed_since)
         .await?;
     let windows = rows
         .into_iter()

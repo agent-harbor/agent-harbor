@@ -848,11 +848,11 @@ for each session file:
     an untitled, unsearchable row, so it is not imported. It is excluded
     with the reason `empty`, which the audit and discovery use for the same
     sessions, and never reported `unconvertible`, which is kept for files
-    the converter refuses. It is judged by the conversion on every run
-    that takes it in scope (no state is kept for it), so a session that
-    later gets a prompt is imported by the next run. (FSA8: the first
-    fleet dry run reported 1,872 such sessions `unconvertible` on one
-    host, 1,863 of them Codex.)
+    the converter refuses. Its verdict is remembered only while its file is
+    unchanged (Excluded sessions are remembered, below), so a session that
+    later gets a prompt changes its file and is imported by the next run.
+    (FSA8: the first fleet dry run reported 1,872 such sessions
+    `unconvertible` on one host, 1,863 of them Codex.)
 
 - **Bulk import** (`ah session import --upload`, FSA6).
   - **Steps.** One run:
@@ -862,7 +862,9 @@ for each session file:
        that need no conversion: the quiet period, Agent Harbor's agent
        homes, `[import] exclude`, and a file the ledger lists by path;
     3. skips without a request a session whose per-file state says the server
-       holds it as it is now (Native-file check above);
+       holds it as it is now (Native-file check above), and, without
+       converting it, a session an earlier run excluded as it is now
+       (Excluded sessions are remembered, below);
     4. converts every other session, and leaves out empty sessions (as
        `empty`, from the conversion), Agent Harbor's own test sessions (judged
        from the covered records and the working directory the conversion or
@@ -879,6 +881,20 @@ for each session file:
        stored values decide; a `409` of a lost compare-and-set is registered
        again too; an older converter's `409` is final. At most eight
        registrations per session.
+  - **Excluded sessions are remembered.** A session step 4 leaves out
+    (`empty`, test pollution, listed by the ledger by id) is recorded in the
+    per-file state with its reason, the file's fingerprint and the converter
+    version. A later run reports it `excluded` with the same reason, without
+    converting it, while the fingerprint is the same, the fingerprint proves
+    the session unchanged (a file of its own or a SQLite store, not an
+    OpenCode `storage/` session) and the converter version is current.
+    Otherwise it is converted and judged again. `--all` converts and judges
+    every session again. The verdicts depend only on the session's records
+    and working directory, except the ledger's, which only ever adds
+    sessions. (2026-12-01: on m4, about 10,000 sessions a run were excluded,
+    8,415 of them OpenCode sessions under a temporary directory. With no
+    state kept for them, every hourly run converted them all again, and a
+    run took 16 to 35 hours.)
   - **Native store home.** The `~` the stores are found under (unless an
     agent's own variable, such as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`,
     relocates its store) and that `[import] exclude` expands. It is where a
@@ -910,7 +926,17 @@ for each session file:
     Windows' background processing mode). On Linux both are per thread, so
     every thread of the process is set (`/proc/self/task`), and threads
     started later inherit them. `[import] upload = false` turns uploading off
-    on the host.
+    on the host. One session's conversion is bounded too
+    (`conversion-time-limit-secs`, default 600): a conversion still running
+    then is abandoned and the session reported `unconvertible` (`the
+conversion took longer than <n> s`). Its marker (A converter that dies,
+    below) is kept, so the next run tries the session once more, and later
+    runs skip it until its file changes or `--all`.
+  - **Progress.** The run logs, at `info`, the sessions it plans per store
+    (each SQLite store, and each agent's session files) once discovery
+    ends, and while it converts and uploads, at least once a minute, how
+    many sessions are done, by action, and the session it is on. A run
+    that is slow on one store shows it in the log while it runs.
   - **Limits on the server (FSA13).** The client's limits protect the host,
     not the server, so the server does not depend on them: whatever the hosts'
     `[import]` settings and however many hosts import at once, it rebuilds one
@@ -944,8 +970,36 @@ for each session file:
     and is not retried before its file changes or `--all`.
   - **Fault injection.** `AH_SESSION_IMPORT_FAULT=abort-after-appends:<n>`
     aborts the process once `n` appends were acknowledged, as a `SIGKILL`
-    would end it, so a test kills a run at a deterministic point. Inert
-    unless set.
+    would end it, so a test kills a run at a deterministic point.
+    `AH_SESSION_IMPORT_FAULT=stall-conversion:<text>` makes the conversion
+    of every session whose path contains `<text>` wait forever, so a test
+    reaches the conversion time limit. Inert unless set.
+- **The server's census of imports** (`ah server import-census`, FSA8).
+  The server side of a backfill's reconciliation: how many sessions each
+  origin imported, to compare with each host's own report (a host's
+  `unchanged` count is its own per-file state, which a dry run reads
+  without asking the server).
+  - **Command.** `ah server import-census --db-path <daemon.sqlite>`, with
+    `--json` optional, reads the `imported_sessions` table of the named
+    database and prints one row per tenant, origin node, origin host and
+    agent: `org_id`, `origin_node`, `origin_host` (empty when the import
+    named none), `agent`, `sessions` (the row count) and `native_bytes`
+    (the sum of `native_len`, the native size the server last stored for
+    each session). The rows are ordered by those four keys, and a total
+    line (`sessions`, `native_bytes`) follows. With `--json` it prints the
+    same as one object of schema `ah.server-import-census.v1`, with the
+    members `schema`, `rows` (each row's six fields above) and `total`
+    (`sessions`, `native_bytes`).
+  - **Read-only, keyed as the file is.** It opens the database as
+    `ah server backup-database` does: the path is declared a daemon
+    database, an encrypted file's daemon key is loaded read-only from the
+    host's key storage (Encrypted-Chat-History-Database.md, "Who loads the
+    daemon key"), and the connection is read-only, so it runs beside the
+    live server (WAL readers do not block its writers) and changes
+    nothing. There is no REST route for it (operator decision,
+    2026-12-01): it runs on the server's host, by whoever may read that
+    host's key storage. A database without the table (no import yet)
+    prints no rows and a zero total.
 
 ## 4. Index
 

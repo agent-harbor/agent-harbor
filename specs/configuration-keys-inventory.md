@@ -219,6 +219,7 @@ Configuration keys (under the `[import]` section), read by `ah session import --
 - `import.concurrency` (integer 1-16, default 2) - Sessions converted and uploaded at once.
 - `import.max-upload-bytes-per-second` (integer, default 4194304; 0 unlimited) - The upload rate limit.
 - `import.low-priority` (bool, default `true`) - Idle IO class and lowered CPU priority.
+- `import.conversion-time-limit-secs` (integer, default 600; 0 no limit) - The longest one session's conversion may take; a session still converting then is reported unconvertible and retried by a later run.
 - **Sources**: Configuration.md ("`[import]` Section"), Fleet-Session-Archive.md (§3 "Bulk import")
 
 **Subsystem Config Type**: `ImportConfig`
@@ -793,6 +794,38 @@ start` it turns only the consumer off (logged with the key). A multi-tenant serv
 **Subsystem Config Type**: `VcsActivityMetricsConfig` → `VcsActivityMetricsSettings` →
 `EngineSettings` (`ServerConfig::vcs_activity_metrics`)
 
+### 6j. Session Supervision (ah-session-supervision, ah-cli, ah-tui crates)
+
+**Primary Crate**: `ah-session-supervision` (`runner_settings::RunnerSupervisionSettings`:
+parsing, bounds and the runner flags); the daemon reads the `host` keys in `ah-cli`
+(`daemon::supervision_settings`) and hands them to each runner it starts as `ah agent record`
+flags (`ah-tui` `RecordArgs`); `supervision.launch` is read by `ah-cli`
+(`supervised_cli_launch`). Spec: Configuration.md § "`[supervision]` Section",
+Agent-Session-Supervision.md §3.2 and §3.3 (operator decision 2026-11-26).
+
+Configuration keys:
+
+- `supervision.launch` (boolean, default `false`; scope `task`; flag `--supervised`) - Launch a
+  direct launcher's session through the daemon's supervised launch. Test:
+  `supervised_cli_launch::tests::the_launch_key_is_read_as_a_boolean`
+- `supervision.report-spool` (boolean, default `false`; scope `host`; runner flag
+  `--report-spool`) - Spool runner reports to disk
+- `supervision.report-spool-max-bytes` (integer, default `65536`; scope `host`; runner flag
+  `--report-spool-max-bytes`) - The spool's cap, 4096 to 16777216
+- `supervision.report-spool-dir` (absolute path, default beside the runner manifest; scope
+  `host`; runner flag `--report-spool-dir`) - Where spool files live
+- `supervision.heartbeat-interval` (duration, default `5s`; scope `host`; runner flag
+  `--heartbeat-interval`) - Heartbeat cadence, 1 s to 30 s
+- `supervision.stale-after` (duration, default three intervals; scope `host`; no flag) - When a
+  runner is stale, at least two intervals and under 120 s
+- `supervision.report-spool-retention` (duration, default `7d`; scope `host`; no flag) - Age
+  after which rehydration removes an undelivered spool of a terminal session (manager
+  decision 2026-11-26, not yet seen by the operator)
+
+Tests of the `host` keys: `runner_settings::tests` (defaults, each key, `ah config set` strings,
+bounds, the flag round trip) and `ah-cli` `daemon::supervision_settings::tests`. Not a key: the
+runner's `--execution-epoch`, the daemon-to-runner hand-off of the launch fence's epoch.
+
 ### Fleet Configuration
 
 - `[[fleet]]` entries with name and member arrays
@@ -836,8 +869,19 @@ Configuration keys:
   (never from a repository, workspace or database layer)
   - **Sources**: Configuration.md §"`[llm-proxy]` Section (server)", Remote-LLM-Proxy-Trust.md
     §"Device authentication" (decision Q29), REST-Service/API.md §"Remote LLM Proxy"
+- `llm-proxy.persist-usage` (boolean, default `false`) - Commit each usage record the remote
+  proxy posts as a database row before answering the post, so a hub restart loses none; off,
+  the records are kept in memory only. A highly available hub needs it on. Read from the same
+  layers as `llm-proxy.allow-plain-http`
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section (server)", LLM-Request-Capture.md
+    LRC-AREQ7, REST-Service/API.md §"Remote LLM Proxy" (`POST /api/v1/llm-proxy/usage`)
+- `llm-proxy.usage-retention-days` (integer ≥ 1, default 30) - With `persist-usage` on, the days
+  a stored usage record is kept after it was written
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section (server)", LLM-Request-Capture.md
+    LRC-AREQ7
 
-**Subsystem Config Type**: `TomlLlmProxyConfig` → `ServerConfig::llm_proxy_allow_plain_http`
+**Subsystem Config Type**: `TomlLlmProxyConfig` → `ServerConfig::llm_proxy_allow_plain_http`,
+`ServerConfig::llm_proxy_persist_usage`, `ServerConfig::llm_proxy_usage_retention_days`
 
 - `usage-summary.keep-alive-millis` (integer, default `15000`, positive) - Retained for existing
   configuration files; it has no effect since the usage-summary stream was removed.

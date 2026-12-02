@@ -151,15 +151,38 @@ impl std::fmt::Display for ConversionProgress {
     }
 }
 
+/// The key escrow a conversion requires (SDS-AREQ15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyEscrow<'a> {
+    /// A file outside the database's directory holding the key itself (32
+    /// raw bytes or 64 hexadecimal characters), compared with the key. Read
+    /// only, so a read-only secret mount (agenix's `/run/agenix/…`) serves.
+    File(&'a Path),
+    /// A declared escrow: the age-encrypted key `ah server export-key`
+    /// wrote, committed and published in its repository (the infra
+    /// repository's agenix secret), which this host need not be able to
+    /// decrypt ([`check_declared_escrow`]).
+    Declared(&'a Path),
+}
+
+impl KeyEscrow<'_> {
+    /// The escrow's path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::File(path) | Self::Declared(path) => path,
+        }
+    }
+}
+
 /// What [`convert_database`] converts, and how.
 pub struct ConversionRequest<'a> {
     /// The plaintext database to convert in place.
     pub database: &'a Path,
     /// Where to write the verified plaintext backup. Must not exist.
     pub backup: &'a Path,
-    /// The key escrow: a file outside the database's directory holding
-    /// `key` (32 raw bytes or 64 hexadecimal characters). Read only.
-    pub key_escrow: &'a Path,
+    /// The key escrow, outside the database's directory ([`KeyEscrow`]).
+    pub key_escrow: KeyEscrow<'a>,
     /// The key the database is encrypted under.
     pub key: &'a SymmetricKey,
     /// Receives every progress report, in order.
@@ -223,6 +246,28 @@ pub enum ConversionError {
         .0.display()
     )]
     EscrowKeyMismatch(PathBuf),
+    /// A declared escrow is not an age file.
+    #[error("the declared key escrow {} is not an age file (its first line is not `age-encryption.org/v1`)", .0.display())]
+    EscrowNotAge(PathBuf),
+    /// A declared escrow's fingerprint names another key.
+    #[error(
+        "the declared key escrow {} is of another key (its fingerprint file does not name the \
+         daemon key); export this host's key with `ah server export-key` (SDS-AREQ15)",
+        .0.display()
+    )]
+    EscrowFingerprintMismatch(PathBuf),
+    /// A declared escrow is not committed and published in its repository.
+    #[error(
+        "the declared key escrow {} is not committed and published: {reason}; commit it and its \
+         fingerprint to the infra repository and push them first (SDS-AREQ15)",
+        path.display()
+    )]
+    EscrowNotPublished {
+        /// The escrow named.
+        path: PathBuf,
+        /// What git reported.
+        reason: String,
+    },
     /// The backup path exists; a backup is always written to a new path.
     #[error("{} exists; the backup is written to a new path", .0.display())]
     BackupExists(PathBuf),
@@ -281,22 +326,45 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// The key the escrow for `database` holds, after checking that the escrow
-/// lies outside the database's directory (SDS-AREQ15).
+/// The first line of an age file (<https://age-encryption.org/v1>).
+pub const AGE_HEADER: &str = "age-encryption.org/v1";
+
+/// The prefix of a key escrow fingerprint ([`escrow_fingerprint`]).
+pub const ESCROW_FINGERPRINT_PREFIX: &str = "ah-daemon-key-v1:";
+
+/// The label the fingerprint hashes before the key, so a fingerprint is never
+/// the SHA-256 of the key alone.
+const ESCROW_FINGERPRINT_LABEL: &[u8] = b"AH/daemon-db/escrow-fingerprint/v1";
+
+/// The suffix of a declared escrow's fingerprint file.
+pub const ESCROW_FINGERPRINT_SUFFIX: &str = ".fingerprint";
+
+/// The fingerprint that names `key` in a declared escrow
+/// (`ah-daemon-key-v1:` and the hexadecimal SHA-256 of
+/// [`ESCROW_FINGERPRINT_LABEL`] followed by the key). It reveals nothing of a
+/// key of 256 random bits.
+#[must_use]
+pub fn escrow_fingerprint(key: &SymmetricKey) -> String {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(ESCROW_FINGERPRINT_LABEL);
+    hasher.update(key.as_bytes());
+    format!(
+        "{ESCROW_FINGERPRINT_PREFIX}{}",
+        hex::encode(hasher.finalize())
+    )
+}
+
+/// The escrow at `escrow`, resolved through symbolic links, after checking
+/// that it lies outside the resolved directory of `database` (SDS-AREQ15).
 ///
-/// Both paths are resolved through symbolic links first, so an escrow named
-/// outside that links into the directory is refused, and one named inside
-/// that links out (a key file installed from a read-only secret mount) is the
-/// copy outside. The escrow is only read: never created, changed or
-/// re-permissioned, so a read-only secret mount serves.
-///
-/// # Errors
-///
-/// [`ConversionError::Missing`] when the database does not exist,
-/// [`ConversionError::EscrowUnusable`] when the escrow cannot be read or is
-/// not a key, [`ConversionError::EscrowInsideDatabaseDirectory`] when it lies
-/// inside the database's directory.
-pub fn read_key_escrow(database: &Path, escrow: &Path) -> Result<SymmetricKey, ConversionError> {
+/// Both paths are resolved first, so an escrow named outside that links into
+/// the directory is refused, and one named inside that links out (a key file
+/// installed from a read-only secret mount) is the copy outside.
+fn escrow_outside_database_directory(
+    database: &Path,
+    escrow: &Path,
+) -> Result<PathBuf, ConversionError> {
     let database = std::fs::canonicalize(database)
         .map_err(|_| ConversionError::Missing(database.to_path_buf()))?;
     let directory = database.parent().map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
@@ -311,12 +379,162 @@ pub fn read_key_escrow(database: &Path, escrow: &Path) -> Result<SymmetricKey, C
             directory,
         });
     }
+    Ok(resolved)
+}
+
+/// The key the escrow for `database` holds, after checking that the escrow
+/// lies outside the database's directory (SDS-AREQ15). The escrow is only
+/// read: never created, changed or re-permissioned, so a read-only secret
+/// mount serves.
+///
+/// # Errors
+///
+/// [`ConversionError::Missing`] when the database does not exist,
+/// [`ConversionError::EscrowUnusable`] when the escrow cannot be read or is
+/// not a key, [`ConversionError::EscrowInsideDatabaseDirectory`] when it lies
+/// inside the database's directory.
+pub fn read_key_escrow(database: &Path, escrow: &Path) -> Result<SymmetricKey, ConversionError> {
+    let resolved = escrow_outside_database_directory(database, escrow)?;
     crate::chat_history_keys::read_master_key_file(&resolved).map_err(|error| {
         ConversionError::EscrowUnusable {
             path: escrow.to_path_buf(),
             reason: error.to_string(),
         }
     })
+}
+
+/// Run `git` in `directory` with `args`; its standard output, or why it
+/// failed.
+fn git_in(directory: &Path, args: &[&str]) -> Result<String, String> {
+    use ah_process_output::ReliableOutput as _;
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .reliable_output()
+        .map_err(|error| format!("cannot run git: {error}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+/// Check a declared escrow for `database` under `key` (SDS-AREQ15,
+/// workstations): the age file `escrow` that `ah server export-key` wrote,
+/// which this host need not be able to decrypt.
+///
+/// It is accepted when it lies outside the database's directory (resolved),
+/// its first line is [`AGE_HEADER`], its fingerprint file
+/// (`<escrow>.fingerprint`) holds [`escrow_fingerprint`] of `key`, and both
+/// files are tracked and unmodified in their git checkout, in a commit that a
+/// remote-tracking branch contains: committed and published, as an agenix
+/// secret in the infra repository is once pushed. The fingerprint is the
+/// export's claim about the ciphertext; the one export writes both, and the
+/// commit is where they are reviewed.
+///
+/// # Errors
+///
+/// [`ConversionError::EscrowInsideDatabaseDirectory`],
+/// [`ConversionError::EscrowUnusable`], [`ConversionError::EscrowNotAge`],
+/// [`ConversionError::EscrowFingerprintMismatch`] or
+/// [`ConversionError::EscrowNotPublished`].
+pub fn check_declared_escrow(
+    database: &Path,
+    escrow: &Path,
+    key: &SymmetricKey,
+) -> Result<(), ConversionError> {
+    let resolved = escrow_outside_database_directory(database, escrow)?;
+    let unusable = |reason: String| ConversionError::EscrowUnusable {
+        path: escrow.to_path_buf(),
+        reason,
+    };
+    let mut header = [0u8; AGE_HEADER.len()];
+    {
+        use std::io::Read as _;
+        std::fs::File::open(&resolved)
+            .and_then(|mut file| file.read_exact(&mut header))
+            .map_err(|_| ConversionError::EscrowNotAge(escrow.to_path_buf()))?;
+    }
+    if header != AGE_HEADER.as_bytes() {
+        return Err(ConversionError::EscrowNotAge(escrow.to_path_buf()));
+    }
+    let fingerprint_file = sidecar(&resolved, ESCROW_FINGERPRINT_SUFFIX);
+    let declared = std::fs::read_to_string(&fingerprint_file).map_err(|error| {
+        unusable(format!(
+            "cannot read its fingerprint {}: {error}",
+            fingerprint_file.display()
+        ))
+    })?;
+    if declared.trim() != escrow_fingerprint(key) {
+        return Err(ConversionError::EscrowFingerprintMismatch(
+            escrow.to_path_buf(),
+        ));
+    }
+
+    let not_published = |reason: String| ConversionError::EscrowNotPublished {
+        path: escrow.to_path_buf(),
+        reason,
+    };
+    let directory = resolved.parent().map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
+    let names: Vec<String> = [&resolved, &fingerprint_file]
+        .iter()
+        .map(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+        .collect();
+    for name in &names {
+        git_in(&directory, &["ls-files", "--error-unmatch", "--", name])
+            .map_err(|_| not_published(format!("{name} is not tracked by git")))?;
+    }
+    let mut status_args = vec!["status", "--porcelain", "--"];
+    status_args.extend(names.iter().map(String::as_str));
+    let status = git_in(&directory, &status_args).map_err(not_published)?;
+    if !status.trim().is_empty() {
+        return Err(not_published(format!(
+            "it has uncommitted changes ({})",
+            status.trim()
+        )));
+    }
+    let mut log_args = vec!["log", "-1", "--format=%H", "--"];
+    log_args.extend(names.iter().map(String::as_str));
+    let commit = git_in(&directory, &log_args).map_err(not_published)?;
+    let commit = commit.trim();
+    if commit.is_empty() {
+        return Err(not_published("no commit holds it".to_string()));
+    }
+    let branches =
+        git_in(&directory, &["branch", "-r", "--contains", commit]).map_err(not_published)?;
+    if branches.trim().is_empty() {
+        return Err(not_published(format!(
+            "commit {commit} is on no remote-tracking branch (push it)"
+        )));
+    }
+    Ok(())
+}
+
+/// Check the escrow of a conversion of `database` under `key`
+/// ([`check_key_escrow`] or [`check_declared_escrow`]).
+///
+/// # Errors
+///
+/// As those.
+pub fn check_escrow(
+    database: &Path,
+    escrow: KeyEscrow<'_>,
+    key: &SymmetricKey,
+) -> Result<(), ConversionError> {
+    match escrow {
+        KeyEscrow::File(path) => check_key_escrow(database, path, key),
+        KeyEscrow::Declared(path) => check_declared_escrow(database, path, key),
+    }
 }
 
 /// Check that `escrow` is a key escrow for `database` holding `key`
@@ -666,7 +884,7 @@ pub async fn convert_database(
         return Err(ConversionError::NotPlaintext(path.to_path_buf()));
     }
     // SDS-AREQ15 first: nothing is locked or written without an escrow.
-    check_key_escrow(path, request.key_escrow, request.key)?;
+    check_escrow(path, request.key_escrow, request.key)?;
     if std::fs::symlink_metadata(request.backup).is_ok() {
         return Err(ConversionError::BackupExists(request.backup.to_path_buf()));
     }
