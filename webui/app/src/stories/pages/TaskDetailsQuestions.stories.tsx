@@ -256,6 +256,43 @@ export const ReframedQuestionSessionViewLlm: Story = {
 };
 
 /**
+ * The Manager's TUI in the centre column while the asking session's viewer is
+ * in the form (TDP-AREQ26): each session has its own terminal on the page, so
+ * the column shows the Manager's own terminal (its one xterm and socket)
+ * beside the asker's viewer, which shows its own.
+ */
+export const ReframedQuestionManagerTui: Story = {
+  render: () => {
+    const fixture: TaskDetailsFixture = { ...reframedFixture(), centerView: 'terminal' };
+    return page(fixture, { openFeedbackId: REFRAMED }, reframedInbox(fixture, 'blocked_question'));
+  },
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const tui = await canvas.findByTestId('manager-view-terminal');
+    const panel = await within(tui).findByTestId('terminal-panel');
+    await expect(panel.getAttribute('data-session-id')).toBe(STAND_IN_MANAGER_SESSION);
+    await showEmbedded('terminal')({ canvasElement });
+  },
+};
+
+/**
+ * The Manager's LLM view in the centre column while the asking session's
+ * viewer is in the form: the Manager's own traffic, beside the asker's.
+ */
+export const ReframedQuestionManagerLlm: Story = {
+  render: () => {
+    const fixture: TaskDetailsFixture = { ...reframedFixture(), centerView: 'raw-llm' };
+    return page(fixture, { openFeedbackId: REFRAMED }, reframedInbox(fixture, 'blocked_question'));
+  },
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const llm = await canvas.findByTestId('manager-view-raw-llm');
+    await within(llm).findAllByTestId('llm-traffic-row');
+    await showEmbedded('raw-llm')({ canvasElement });
+  },
+};
+
+/**
  * A reframed question with no live Manager: the live-agents pill shows only
  * the asking agent (no Manager pair), and the asking session's viewer stays
  * in the centre column; the form's embedded view says so.

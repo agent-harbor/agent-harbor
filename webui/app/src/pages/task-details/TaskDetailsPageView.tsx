@@ -115,6 +115,7 @@ import { forkDisplayTitle } from '../../viewmodel/fork-title';
 import { buildTaskDetailsSessionOptionLabel } from '../../viewmodel/task-details-route-breadcrumbs-vm';
 import type { ChatHistorySessionDetailDto } from './history-types';
 import type { TaskDetailsPageVM } from './task-details-page-vm';
+import type { SessionViewModel } from './session-view-models';
 import { modelLabel, modelTooltip } from '@agent-harbor/webui-shared/lib/model-display-name';
 
 /**
@@ -340,6 +341,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     createTerminalSocket,
     rawLlm,
     rawLlmOpened,
+    sessionViews,
     showMomentIn,
     openInRawLlm,
     clientMounted,
@@ -451,11 +453,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     terminalOpened,
     setTerminalViewerSize,
     setPageRoot,
-    terminalReadOnly,
-    terminalRecordingUrl,
     terminalViewLayout,
     terminalWatchOnly,
-    terminalWsUrl,
     timelineFocusMoment,
     scrubMode,
     setScrubMode,
@@ -614,12 +613,35 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   // The terminal's moment shown over the live one: a seek (TDP-AREQ7), or an
   // async request's creation while the viewer is in its form.
   const terminalMoment = () => reframedState.viewerTerminalMoment() ?? viewMoment();
-  // The asking session's view inside the reframed question's form. Built once
-  // per form (the caller does not track it): what it shows follows the
-  // question through its own reactive props, so a refresh of the question
-  // list never remounts the feed or the terminal's slot.
-  // A view of a session the page does not read (its terminal or LLM
-  // traffic): a way to its own page, where it is (TDP-AREQ26).
+  // A session's terminal (TDP-AREQ11): its one xterm and socket, over its
+  // own model. Keyed by the model, then by its mode, so it is remounted only
+  // when the session ends while it is shown (the live socket is replaced by
+  // the recording playback) or the viewer switches to watching only (the
+  // socket is reopened as an observer); a session not on the page has none.
+  const terminalMode = (views: SessionViewModel) =>
+    views.terminalRecordingUrl()
+      ? 'recording'
+      : views.terminalReadOnly()
+        ? 'live-read-only'
+        : 'live';
+  // The terminal's props every session's terminal shares, read from its model
+  // (getters: the panel reads them reactively).
+  const sessionTerminalProps = (views: SessionViewModel) => ({
+    sessionId: views.sessionId,
+    get wsUrl() {
+      return views.terminalWsUrl();
+    },
+    get recordingUrl() {
+      return views.terminalRecordingUrl();
+    },
+    get readOnly() {
+      return views.terminalReadOnly();
+    },
+    ...(createTerminalEventSource ? { createEventSource: createTerminalEventSource } : {}),
+    ...(createTerminalSocket ? { createSocket: createTerminalSocket } : {}),
+  });
+  // A session that is not on this page (an asker the page has no viewer of):
+  // a way to its own page, where it is (TDP-AREQ26).
   // A real link (the router's `A`: a click routes in the page, and it opens
   // in a new tab like any link) to the session's own task page, the route
   // every session link here uses. It shows nothing of that session itself.
@@ -635,6 +657,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       </A>
     </div>
   );
+  // The asking session's view inside the reframed question's form. Built once
+  // per form (the caller does not track it): what it shows follows the
+  // question through its own reactive props, so a refresh of the question
+  // list never remounts the feed or the terminal's slot.
   const embeddedSessionView = (reframed: () => FeedbackResponseItem) => {
     const askerId = () => reframedState.askerId(reframed());
     const label = () => reframedState.askerLabel(reframed());
@@ -661,8 +687,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
         holdsViewer={reframedState.viewerInForm()}
         elsewhere={
           // The asker on this page: its viewer is in the column (the operator
-          // picked its transcript). Another session: its own page, until the
-          // page has a viewer per session (it reads one session's views).
+          // picked its transcript). An asker that is not on this page (the
+          // Manager's own page, say): a way to its own page.
           <Show
             when={reframedState.askerFocused(reframed())}
             fallback={openSessionNotice(askerId(), label())}
@@ -1500,13 +1526,31 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                               verbosity={verbosity()}
                             />
                           }
-                          // The page reads one session's terminal and LLM
-                          // traffic (the focused one's); another session's
-                          // are on its own page until viewers are per session.
-                          terminalOpened
-                          terminal={openSessionNotice(managerSessionId, 'the Manager')}
-                          llmOpened
-                          llm={openSessionNotice(managerSessionId, 'the Manager')}
+                          // The Manager's own terminal and LLM traffic: its
+                          // session's models, opened the first time shown.
+                          terminalOpened={sessionViews(managerSessionId)?.terminalOpened() ?? false}
+                          terminal={
+                            <Show when={sessionViews(managerSessionId)} keyed>
+                              {views => (
+                                <Show when={terminalMode(views)} keyed>
+                                  <TerminalPanel
+                                    {...sessionTerminalProps(views)}
+                                    inputEnabled={active()}
+                                    // The form beside it holds the focus.
+                                    autoFocus={false}
+                                    onOpenFileLink={handleOpenTerminalFileLink}
+                                    onOpenSession={handleOpenTerminalSession}
+                                  />
+                                </Show>
+                              )}
+                            </Show>
+                          }
+                          llmOpened={sessionViews(managerSessionId)?.llmOpened() ?? false}
+                          llm={
+                            <Present when={sessionViews(managerSessionId)}>
+                              {views => <LlmTrafficPanel vm={views().llm} />}
+                            </Present>
+                          }
                         />
                       </div>
                     )}
@@ -1607,64 +1651,52 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                         }
                         llmOpened={rawLlmOpened()}
                         llm={
-                          <LlmTrafficPanel
-                            vm={rawLlm}
-                            onGui={ms => showMomentIn('activity', ms)}
-                            onTui={ms => showMomentIn('terminal', ms)}
-                          />
+                          <Present when={rawLlm()}>
+                            {vm => (
+                              <LlmTrafficPanel
+                                vm={vm()}
+                                onGui={ms => showMomentIn('activity', ms)}
+                                onTui={ms => showMomentIn('terminal', ms)}
+                              />
+                            )}
+                          </Present>
                         }
                         terminalOpened={terminalOpened()}
                         terminal={
                           <>
-                            {/* Remounted when the session ends while it is shown (the
-                                live socket is replaced by the recording playback) and
-                                when the viewer switches to watching only (the socket is
-                                reopened as an observer). */}
-                            <Show
-                              when={
-                                terminalRecordingUrl()
-                                  ? 'recording'
-                                  : terminalReadOnly()
-                                    ? 'live-read-only'
-                                    : 'live'
-                              }
-                              keyed
-                            >
-                              <TerminalPanel
-                                sessionId={focusedSessionId()!}
-                                wsUrl={terminalWsUrl()}
-                                recordingUrl={terminalRecordingUrl()}
-                                {...(createTerminalEventSource
-                                  ? { createEventSource: createTerminalEventSource }
-                                  : {})}
-                                {...(createTerminalSocket
-                                  ? { createSocket: createTerminalSocket }
-                                  : {})}
-                                readOnly={terminalReadOnly()}
-                                {...(terminalWatchOnly() && !terminalEnded()
-                                  ? {
-                                      readOnlyReason:
-                                        'Watching only: what you type is not sent to the session.',
+                            <Show when={sessionViews(focusedSessionId())} keyed>
+                              {views => (
+                                <Show when={terminalMode(views)} keyed>
+                                  <TerminalPanel
+                                    {...sessionTerminalProps(views)}
+                                    {...(terminalWatchOnly() && !terminalEnded()
+                                      ? {
+                                          readOnlyReason:
+                                            'Watching only: what you type is not sent to the session.',
+                                        }
+                                      : {})}
+                                    initialCols={terminalGrid().cols}
+                                    initialRows={terminalGrid().rows}
+                                    onGrid={grid => setTerminalGrid(grid)}
+                                    onViewerSize={setTerminalViewerSize}
+                                    inputEnabled={active()}
+                                    spans={terminalLinkSpans()}
+                                    onOpenFileLink={handleOpenTerminalFileLink}
+                                    linkResolver={terminalLinkResolver}
+                                    onOpenSession={handleOpenTerminalSession}
+                                    onRecordingWithoutTerminal={() =>
+                                      setRecordingHadNoTerminal(true)
                                     }
-                                  : {})}
-                                initialCols={terminalGrid().cols}
-                                initialRows={terminalGrid().rows}
-                                onGrid={grid => setTerminalGrid(grid)}
-                                onViewerSize={setTerminalViewerSize}
-                                inputEnabled={active()}
-                                spans={terminalLinkSpans()}
-                                onOpenFileLink={handleOpenTerminalFileLink}
-                                linkResolver={terminalLinkResolver}
-                                onOpenSession={handleOpenTerminalSession}
-                                onRecordingWithoutTerminal={() => setRecordingHadNoTerminal(true)}
-                                // Opens on the latest state, never a visible replay (TDP-AREQ7).
-                                loadLatest={() => {
-                                  const client = terminalKeyframes();
-                                  return client
-                                    ? client.at(LATEST_MOMENT_MS)
-                                    : Promise.reject(new Error('no keyframes'));
-                                }}
-                              />
+                                    // Opens on the latest state, never a visible replay (TDP-AREQ7).
+                                    loadLatest={() => {
+                                      const client = terminalKeyframes();
+                                      return client
+                                        ? client.at(LATEST_MOMENT_MS)
+                                        : Promise.reject(new Error('no keyframes'));
+                                    }}
+                                  />
+                                </Show>
+                              )}
                             </Show>
                             {/* TDP-AREQ7: the terminal at the strip's moment (a hover
                                   preview or a committed seek), over the live one. */}

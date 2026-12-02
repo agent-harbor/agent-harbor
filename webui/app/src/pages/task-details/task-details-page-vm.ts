@@ -113,9 +113,10 @@ import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-d
 import { centerViewFor, sessionHasTerminal, type CenterView } from '../../viewmodel/center-view-vm';
 import { createApiLlmTrafficServices } from '../../components/llm-traffic/llm-traffic-services';
 import {
-  createLlmTrafficPageVM,
+  createMemoryTrafficStateStore,
   type TrafficStateStore,
 } from '../../viewmodel/llm-traffic-page-vm';
+import { createSessionViewModels, isEndedSessionStatus } from './session-view-models';
 import type { DiffSummaryStats } from '@agent-harbor/webui-shared/viewmodel/task-diff-summary-vm';
 import { MilestoneProgressVM } from '@agent-harbor/webui-shared/viewmodel/milestone-progress-vm';
 import {
@@ -592,13 +593,8 @@ export function createTaskDetailsPageVM(
   const [centerView, setCenterView] = createSignal<CenterView>('activity');
   // TDP-AREQ11: the terminal is created the first time the Terminal view is shown
   // and then kept (hidden, not destroyed) so switching back and forth is a
-  // visibility swap and the xterm instance and its socket survive.
-  const [terminalOpened, setTerminalOpened] = createSignal(false);
-  createEffect(() => {
-    // A warm page (TDP-AREQ1) opens its terminal too, as a follower (the View keeps
-    // its input off until the page is shown), so switching to it is instant.
-    if (centerView() === 'terminal') setTerminalOpened(true);
-  });
+  // visibility swap and the xterm instance and its socket survive. Each
+  // session's terminal is its own (`sessionViews`, below).
   const [terminalGrid, setTerminalGrid] = createSignal<TerminalGridSize>({ cols: 80, rows: 24 });
   // This viewer's size (the whole cells its terminal pane holds at the fixed font),
   // reported to the terminal sizing work (TDP-AREQ10). Null until a pane is measured.
@@ -837,25 +833,12 @@ export function createTaskDetailsPageVM(
   // (the WebSocket's `mode=observer`, enforced by the server and, for a fleet
   // session, by the daemon and the server it runs on; Self-Hosted-Fleet M15).
   const [terminalWatchOnly, setTerminalWatchOnly] = createSignal(false);
-  const terminalEnded = createMemo(() => {
-    const status = String(
-      (task() as { status?: unknown } | null | undefined)?.status ?? '',
-    ).toLowerCase();
-    return [
-      'completed',
-      'failed',
-      'cancelled',
-      'canceled',
-      'stopped',
-      'interrupted',
-      // A session whose work ended has no live agent, so its terminal must be
-      // read-only: opening an interactive socket to it addresses a process
-      // that is gone.
-      'finished',
-      'reclaimed',
-    ].includes(status);
-  });
-  const terminalReadOnly = createMemo(() => terminalEnded() || terminalWatchOnly());
+  // A session whose work ended has no live agent, so its terminal must be
+  // read-only: opening an interactive socket to it addresses a process that is
+  // gone. The focused session's status as its detail was last read.
+  const focusedSessionEnded = createMemo(() =>
+    isEndedSessionStatus(String((task() as { status?: unknown } | null | undefined)?.status ?? '')),
+  );
 
   // The view the page shows (see `center-view-vm`), applied with its sidebar
   // transition whenever an input changes: the session, the viewer's choice,
@@ -890,17 +873,6 @@ export function createTaskDetailsPageVM(
   };
   // A link to LLM (`?view=raw-llm`) opens it, whatever the viewer chose last.
   if (services.router.searchParams()['view'] === 'raw-llm') setCenterViewChoice('raw-llm');
-  const terminalWsUrl = createMemo(() => {
-    // Only build the WS URL when the Terminal view is active — avoids opening a
-    // socket for sessions the user never inspects, and keeps the memo inert
-    // (and independent of the rest-client method) until then.
-    if (!terminalOpened()) return '';
-    const sessionId = focusedSessionId();
-    if (!sessionId) return '';
-    const build = services.api.getSessionTerminalWsUrl?.bind(services.api);
-    return build ? build(sessionId, { observer: terminalReadOnly() }) : '';
-  });
-
   const focusedSessionStatus = createMemo<SessionStatus | undefined>(() => {
     const sessionId = focusedSessionId();
     if (!sessionId) return undefined;
@@ -936,17 +908,6 @@ export function createTaskDetailsPageVM(
     const timer = setTimeout(() => void refetchTask(), RECONNECTING_RECHECK_MS);
     onCleanup(() => clearTimeout(timer));
   });
-  // An ended session has no live terminal: the WebSocket answers 409
-  // `no_live_execution` ("use the recording replay endpoints", API.md § "Attach
-  // Session Terminal"). Its `/pty` stream replays the recorded terminal and
-  // ends, so that is what the panel plays back instead.
-  const terminalRecordingUrl = createMemo(() => {
-    if (!terminalOpened()) return '';
-    const sessionId = focusedSessionId();
-    if (!sessionId || !focusedSessionIsTerminal()) return '';
-    return sessionPtyUrlFromEventsUrl(services.api.getSessionEventsUrl(sessionId));
-  });
-
   // Do not create any live-session consumer until REST has resolved status.
   // This prevents a terminal page from briefly opening an EventSource that the
   // browser would then retry before the completed status reaches the view.
@@ -1122,12 +1083,8 @@ export function createTaskDetailsPageVM(
   const llmTraffic = services.llmTraffic ?? createApiLlmTrafficServices(services.api);
   const loadLlmTrafficAvailability = (sessionId: string) =>
     llmTraffic.getLlmTrafficAvailability(sessionId);
-  // Read the first time LLM is shown, then kept for the focused session
-  // while the viewer switches views; its filters and selection live in memory.
-  const [rawLlmOpened, setRawLlmOpened] = createSignal(false);
-  createEffect(() => {
-    if (centerView() === 'raw-llm') setRawLlmOpened(true);
-  });
+  // Read the first time LLM is shown, then kept for the session while the
+  // viewer switches views (each session's own: `sessionViews`, below).
   // The LLM view's query and exchange live in the page URL (LTV-AREQ7):
   // `?x=<exchange>&llmq=<query>` (`q` is the history sidebar's).
   const urlParam = (key: string): string => {
@@ -1150,11 +1107,6 @@ export function createTaskDetailsPageVM(
       () => rawLlmState.write({ query: rawLlmState.read().query, selected: undefined }),
       { defer: true },
     ),
-  );
-  const rawLlm = createLlmTrafficPageVM(
-    llmTraffic,
-    () => (rawLlmOpened() ? (focusedSessionId() ?? '') : ''),
-    rawLlmState,
   );
 
   const taskDetailsResolving = createMemo(() =>
@@ -1185,6 +1137,63 @@ export function createTaskDetailsPageVM(
   });
 
   const sessionOptions = createMemo(() => taskSessionGraph()?.sessions ?? []);
+
+  // ── Each session's terminal and LLM traffic (TDP-AREQ11, TDP-AREQ26) ──
+  // The page's session set: the focused session, and the Manager's fork while
+  // its reframed question is shown (its transcript is in the column while the
+  // asker's viewer is in the form). The Manager's session is bound once the
+  // reframed question's state exists, further down.
+  const [managerViewSession, bindManagerViewSession] = createSignal<Accessor<string | undefined>>(
+    () => undefined,
+  );
+  const statusOfSession = (sessionId: string): string | undefined =>
+    sessionOptions().find(session => session.id === sessionId)?.status;
+  const sessionViews = createSessionViewModels({
+    sessionIds: () => [focusedSessionId(), managerViewSession()()],
+    ended: sessionId =>
+      sessionId === focusedSessionId()
+        ? focusedSessionEnded()
+        : isEndedSessionStatus(statusOfSession(sessionId)),
+    // The focused session's stream may say it ended before its status does.
+    recorded: sessionId =>
+      sessionId === focusedSessionId()
+        ? focusedSessionIsTerminal()
+        : isTerminalStatus(statusOfSession(sessionId) ?? ''),
+    // The watch-only box is the focused terminal's (the column's bottom row).
+    watchOnly: sessionId => sessionId === focusedSessionId() && terminalWatchOnly(),
+    terminalWsUrl: (sessionId, options) => {
+      const build = services.api.getSessionTerminalWsUrl?.bind(services.api);
+      return build ? build(sessionId, options) : '';
+    },
+    recordingUrl: sessionId =>
+      sessionPtyUrlFromEventsUrl(services.api.getSessionEventsUrl(sessionId)),
+    llmTraffic,
+    // The focused session's LLM query and exchange are the page URL's
+    // (LTV-AREQ7); another session's are kept in memory, its own.
+    llmState: sessionId => {
+      const memory = createMemoryTrafficStateStore();
+      const store = () => (sessionId === focusedSessionId() ? rawLlmState : memory);
+      return {
+        read: () => store().read(),
+        write: (next, options) => store().write(next, options),
+      };
+    },
+  });
+  /** The focused session's models (the column's viewer, and the form's when it moves there). */
+  const focusedViews = createMemo(() => sessionViews.of(focusedSessionId()));
+  // The focused session's TUI and LLM views open the first time the column
+  // shows them. A warm page (TDP-AREQ1) opens its terminal too, as a follower
+  // (the View keeps its input off until the page is shown), so switching to
+  // it is instant.
+  createEffect(() => focusedViews()?.open(centerView()));
+  const terminalOpened = () => focusedViews()?.terminalOpened() ?? false;
+  const rawLlmOpened = () => focusedViews()?.llmOpened() ?? false;
+  const terminalEnded = () => focusedViews()?.terminalEnded() ?? focusedSessionEnded();
+  const terminalReadOnly = () => focusedViews()?.terminalReadOnly() ?? focusedSessionEnded();
+  const terminalWsUrl = () => focusedViews()?.terminalWsUrl() ?? '';
+  const terminalRecordingUrl = () => focusedViews()?.terminalRecordingUrl() ?? '';
+  /** The focused session's LLM view model. */
+  const rawLlm = () => focusedViews()?.llm;
 
   onMount(() => {
     setClientMounted(true);
@@ -1397,13 +1406,13 @@ export function createTaskDetailsPageVM(
   /** The feed's LLM-request card: LLM at that exchange (by id when the card has it). */
   const openInRawLlm = (ms: number, exchangeId?: string) => {
     switchCenterView('raw-llm');
-    if (exchangeId) rawLlm.select(exchangeId);
-    else rawLlm.selectAt(ms);
+    if (exchangeId) rawLlm()?.select(exchangeId);
+    else rawLlm()?.selectAt(ms);
   };
   // LLM: a seek selects the exchange of that moment (LTV-AREQ7).
   createEffect(
     on([viewMoment, centerView] as const, ([moment, view]) => {
-      if (moment !== undefined && view === 'raw-llm') rawLlm.selectAt(moment);
+      if (moment !== undefined && view === 'raw-llm') rawLlm()?.selectAt(moment);
     }),
   );
 
@@ -2728,9 +2737,10 @@ export function createTaskDetailsPageVM(
     activeAgents: managerFollowup.activeAgents,
     focusedAgentId: managerFollowup.focusedAgentId,
     setFocusedAgentId: managerFollowup.setFocusedAgentId,
-    openTerminal: () => setTerminalOpened(true),
-    openRawLlm: () => setRawLlmOpened(true),
+    centerView,
+    openView: (sessionId, view) => sessionViews.of(sessionId)?.open(view),
   });
+  bindManagerViewSession(() => reframed.managerSessionId);
 
   return {
     composerAutocomplete,
@@ -2897,8 +2907,13 @@ export function createTaskDetailsPageVM(
     setTerminalViewerSize,
     setPageRoot,
     loadLlmTrafficAvailability,
-    /** The LLM view's model (the session's LLM traffic). */
+    /** The focused session's LLM view model (its LLM traffic). */
     rawLlm,
+    /**
+     * A session's terminal and LLM-traffic models, while it is on the page
+     * (the focused session, and the Manager's fork beside a reframed question).
+     */
+    sessionViews: sessionViews.of,
     showMomentIn,
     openInRawLlm,
     rawLlmOpened,
