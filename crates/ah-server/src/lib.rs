@@ -40,6 +40,7 @@ pub mod session_adoption;
 pub mod session_index;
 pub mod session_router;
 pub mod spawn;
+pub mod supervised_launch;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 pub mod upgrade_frames;

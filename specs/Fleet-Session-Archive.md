@@ -916,7 +916,11 @@ for each session file:
   - **`--dry-run`** contacts no server and writes nothing: it reports each
     session in scope as `would-upload` (`new` or `changed`) or `unchanged`
     by the per-file state, after the same exclusions. After a complete run
-    it therefore reports nothing left to import.
+    it therefore reports nothing left to import. "Writes nothing" covers
+    the native stores too, as §6 "Read-only on native stores" requires of
+    every reader, the import's included. Its diagnostics go where every
+    `ah` command's do: to stderr, or to a log file only when one is
+    configured (`AH_LOG_FILE`, the logging configuration).
   - **Limits.** `[import]` (Configuration.md) sets the sessions converted
     and uploaded at once (`concurrency`, default 2), the upload rate shared
     by all of them (`max-upload-bytes-per-second`, default 4 MiB/s, as a

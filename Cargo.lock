@@ -3407,7 +3407,9 @@ dependencies = [
 name = "ah-macos-launcher"
 version = "0.6.18"
 dependencies = [
+ "ah-domain-types",
  "ah-logging",
+ "ah-process-output",
  "ah-sandbox-macos",
  "anyhow",
  "clap",
@@ -4894,6 +4896,7 @@ dependencies = [
  "ah-rest-client",
  "ah-rest-server",
  "ah-server",
+ "ah-session-supervision",
  "ah-test-process-tree",
  "ah-vault-sync-client",
  "anyhow",
@@ -4924,6 +4927,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "uuid",
  "windows-sys 0.60.2",
 ]
 
@@ -4952,6 +4956,7 @@ version = "0.6.18"
 dependencies = [
  "ah-activation-store",
  "ah-background-proc",
+ "ah-config-types",
  "ah-domain-types",
  "ah-local-db",
  "ah-proc-contain",
@@ -4961,6 +4966,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "gethostname 0.5.0",
+ "libc",
  "orgize",
  "proc-macro2",
  "proptest",
@@ -4972,6 +4978,7 @@ dependencies = [
  "syn 2.0.117",
  "tempfile",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -5244,6 +5251,7 @@ dependencies = [
  "ah-rest-server",
  "ah-scenario-format",
  "ah-server",
+ "ah-session-supervision",
  "ah-sudo-broker",
  "ah-test-paths",
  "ah-test-private-daemon",

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use nix::sys::signal::Signal;
 use tracing::{debug, trace, warn};
 
+use crate::command_rebuild::rebuild_command;
 use crate::error::ContainError;
 use crate::id::ContainerId;
 use crate::tier::ContainmentTier;
@@ -79,40 +80,6 @@ impl ProcessTreeContainer {
     }
 }
 
-/// Rebuild a runnable [`Command`] from a borrowed one.
-///
-/// [`ProcessContainer::spawn`] takes `&Command`, but spawning needs `&mut`, so
-/// the command has to be reconstructed. `std::process::Command` exposes
-/// accessors for the program, arguments, environment *changes* and working
-/// directory, and for nothing else.
-///
-/// The following therefore cannot be carried over, because the standard library
-/// provides no way to read them back:
-///
-/// - **stdio configuration** (`stdin`/`stdout`/`stderr`): the child inherits
-///   this process's descriptors.
-/// - **`env_clear()`**: `get_envs()` reports the explicit additions and
-///   removals but not whether the inherited environment was cleared, so a
-///   cleared command is rebuilt as a non-cleared one.
-/// - **`uid`/`gid`/`pre_exec` hooks** from `std::os::unix::process::CommandExt`.
-///
-/// Callers that need any of those should spawn the process themselves and use
-/// [`ProcessTreeContainedProcess::adopt`], which imposes no such restriction.
-fn rebuild_command(cmd: &Command) -> Command {
-    let mut rebuilt = Command::new(cmd.get_program());
-    rebuilt.args(cmd.get_args());
-    if let Some(dir) = cmd.get_current_dir() {
-        rebuilt.current_dir(dir);
-    }
-    for (key, value) in cmd.get_envs() {
-        match value {
-            Some(value) => rebuilt.env(key, value),
-            None => rebuilt.env_remove(key),
-        };
-    }
-    rebuilt
-}
-
 impl ProcessContainer for ProcessTreeContainer {
     /// Spawn `cmd` as the root of a new tree container.
     ///
@@ -122,8 +89,8 @@ impl ProcessContainer for ProcessTreeContainer {
     /// in the caller's group) and it is what the reported tier records. It is
     /// deliberately *not* what termination uses.
     ///
-    /// See [`rebuild_command`] for the command attributes that cannot survive
-    /// the `&Command` signature; use [`ProcessTreeContainedProcess::adopt`]
+    /// See [`crate::command_rebuild`] for the command attributes that cannot
+    /// survive the `&Command` signature; use [`ProcessTreeContainedProcess::adopt`]
     /// when they matter.
     fn spawn(&self, cmd: &Command) -> Result<Box<dyn ContainedProcess>, ContainError> {
         use std::os::unix::process::CommandExt as _;
