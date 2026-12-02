@@ -171,7 +171,7 @@ describe('a matrix of two questions', () => {
   it('moves with the arrow keys, skipping cells that cannot be chosen, and chooses both answers', () => {
     layout(800, 1280);
     const { onRespond } = renderRequest(matrix());
-    const cell = (name: string) => screen.getByRole('button', { name });
+    const cell = (name: string) => screen.getByRole('gridcell', { name });
     const start = cell('SQLite × On the laptop');
     expect(start.tabIndex).toBe(0);
     start.focus();
@@ -181,11 +181,37 @@ describe('a matrix of two questions', () => {
     fireEvent.keyDown(document.activeElement!, { key: 'ArrowRight' });
     expect(document.activeElement).toBe(cell('Redis × On the hub'));
     fireEvent.click(document.activeElement!);
-    expect(cell('Redis × On the hub').getAttribute('aria-pressed')).toBe('true');
+    expect(cell('Redis × On the hub').getAttribute('aria-selected')).toBe('true');
     fireEvent.click(screen.getByTestId('feedback-response-submit'));
     expect(onRespond).toHaveBeenCalledWith('fb-related-matrix', {
       answers: { Database: ['Redis'], Deploy: ['On the hub'] },
     });
+  });
+
+  it('gives each cell one role and one state: the cell itself, with no button inside', () => {
+    layout(800, 1280);
+    renderRequest(matrix());
+    const cell = (name: string) => screen.getByRole('gridcell', { name });
+    // Enter on a cell that can be chosen chooses it.
+    const chosen = cell('Postgres × Managed cloud');
+    chosen.focus();
+    fireEvent.keyDown(chosen, { key: 'Enter' });
+    expect(chosen.getAttribute('role')).toBe('gridcell');
+    expect(chosen.getAttribute('aria-selected')).toBe('true');
+    expect(chosen.getAttribute('aria-disabled')).toBeNull();
+    expect(chosen.tabIndex).toBe(0);
+    // An unavailable cell is focusable by the arrows but not chosen by Space.
+    const unavailable = cell('SQLite × On the hub');
+    fireEvent.keyDown(unavailable, { key: ' ' });
+    expect(unavailable.getAttribute('role')).toBe('gridcell');
+    expect(unavailable.getAttribute('aria-selected')).toBe('false');
+    expect(unavailable.getAttribute('aria-disabled')).toBe('true');
+    expect(unavailable.tabIndex).toBe(-1);
+    expect(chosen.getAttribute('aria-selected')).toBe('true');
+    // No inner control carries a second role or state.
+    const grid = screen.getByRole('grid');
+    expect(within(grid).queryAllByRole('button')).toHaveLength(0);
+    expect(grid.querySelector('[aria-pressed]')).toBeNull();
   });
 
   it('asks the two questions in order below 600 px, and when the grid does not fit', () => {

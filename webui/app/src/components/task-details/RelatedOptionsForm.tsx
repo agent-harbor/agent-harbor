@@ -315,8 +315,12 @@ function OptionList(props: {
 
 /**
  * Two questions as one grid: a row per option of the first, a column per
- * option of the second. One cell is in the tab order (the chosen one, else the
- * first that can be chosen); the arrow keys move between cells that can be
+ * option of the second. It follows the ARIA grid pattern
+ * (https://www.w3.org/WAI/ARIA/apg/patterns/grid/): each `gridcell` is itself
+ * the focusable control, with its "row × column" name, `aria-selected` and
+ * `aria-disabled`, and there is no button inside it to carry a second role and
+ * state. One cell is in the tab order (roving `tabindex`: the chosen one, else
+ * the first that can be chosen); the arrow keys move between cells that can be
  * chosen, and Enter or Space chooses the cell.
  */
 function Matrix(props: {
@@ -351,9 +355,16 @@ function Matrix(props: {
       for (let c = 0; c < available()[r]!.length; c++) if (available()[r]![c]) return [r, c];
     return [0, 0];
   });
-  const cells: HTMLButtonElement[][] = [];
+  const cells: HTMLTableCellElement[][] = [];
 
   const onKeyDown = (event: KeyboardEvent, r: number, c: number) => {
+    // The cell is the control (the grid pattern), so it answers Enter and
+    // Space itself: https://www.w3.org/WAI/ARIA/apg/patterns/grid/
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      if (available()[r]?.[c]) props.onChoose(r, c);
+      return;
+    }
     if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) return;
     event.preventDefault();
     const next = moveInMatrix(available(), [r, c], event.key as MatrixKey);
@@ -401,35 +412,32 @@ function Matrix(props: {
                   const chosen = () => chosenCell()?.[0] === r && chosenCell()?.[1] === c;
                   const stop = () => tabStop()[0] === r && tabStop()[1] === c;
                   return (
-                    <td role="gridcell" class="p-1" aria-selected={chosen() ? 'true' : 'false'}>
-                      <button
-                        ref={el => {
-                          (cells[r] ??= [])[c] = el;
-                        }}
-                        type="button"
-                        tabIndex={stop() ? 0 : -1}
-                        aria-label={`${row().label} × ${column().label}`}
-                        aria-pressed={chosen() ? 'true' : 'false'}
-                        aria-disabled={can() ? undefined : 'true'}
-                        title={column().description}
-                        data-testid="related-matrix-cell"
-                        data-available={can() ? 'true' : 'false'}
-                        class="flex min-h-8 w-full items-center justify-center rounded border text-xs focus-ring"
-                        classList={{
-                          'cursor-pointer border-bdr-interactive bg-surface-input text-primary hover:bg-surface-hover':
-                            can() && !chosen(),
-                          'border-brand bg-brand text-on-brand': chosen(),
-                          'cursor-not-allowed border-bdr-subtle bg-surface-inset text-muted':
-                            !can(),
-                        }}
-                        onFocus={() => setFocus([r, c])}
-                        onKeyDown={event => onKeyDown(event, r, c)}
-                        onClick={() => {
-                          if (can()) props.onChoose(r, c);
-                        }}
-                      >
-                        <span aria-hidden="true">{chosen() ? '●' : can() ? '○' : '—'}</span>
-                      </button>
+                    <td
+                      ref={el => {
+                        (cells[r] ??= [])[c] = el;
+                      }}
+                      role="gridcell"
+                      tabIndex={stop() ? 0 : -1}
+                      aria-label={`${row().label} × ${column().label}`}
+                      aria-selected={chosen() ? 'true' : 'false'}
+                      aria-disabled={can() ? undefined : 'true'}
+                      title={column().description}
+                      data-testid="related-matrix-cell"
+                      data-available={can() ? 'true' : 'false'}
+                      class="h-8 rounded border text-center text-xs focus-ring"
+                      classList={{
+                        'cursor-pointer border-bdr-interactive bg-surface-input text-primary hover:bg-surface-hover':
+                          can() && !chosen(),
+                        'border-brand bg-brand text-on-brand': chosen(),
+                        'cursor-not-allowed border-bdr-subtle bg-surface-inset text-muted': !can(),
+                      }}
+                      onFocus={() => setFocus([r, c])}
+                      onKeyDown={event => onKeyDown(event, r, c)}
+                      onClick={() => {
+                        if (can()) props.onChoose(r, c);
+                      }}
+                    >
+                      <span aria-hidden="true">{chosen() ? '●' : can() ? '○' : '—'}</span>
                     </td>
                   );
                 }}
