@@ -134,17 +134,23 @@ pub async fn read_operator_answers(
             offset: None,
         })
         .await?;
+    // Newest answer first: `answered_at` is set once, by the answer, where
+    // `updated_at` moves with delivery bookkeeping. Sorting before the
+    // attribution check lets the walk stop at `limit`, so an evaluation reads
+    // at most a few deliveries, not one per answered request.
+    let mut answered = answered;
+    answered.sort_by_key(|record| std::cmp::Reverse(answered_at(record)));
     let deliveries = SessionDeliveryStore::for_database(db, tenant.org_id().as_str());
     let mut answers = Vec::new();
-    for record in answered {
-        if answered_by_operator(&deliveries, &record).await? {
-            answers.push(record);
+    for record in &answered {
+        if answers.len() == limit {
+            break;
+        }
+        if answered_by_operator(&deliveries, record).await? {
+            answers.push(operator_answer(record));
         }
     }
-    // Newest answer first: `answered_at` is set once, by the answer, where
-    // `updated_at` moves with delivery bookkeeping.
-    answers.sort_by_key(|record| std::cmp::Reverse(answered_at(record)));
-    Ok(answers.iter().take(limit).map(operator_answer).collect())
+    Ok(answers)
 }
 
 /// Whether a person, not the Manager, answered `record`.
