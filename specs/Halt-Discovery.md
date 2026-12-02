@@ -223,17 +223,66 @@ Serves: HD-AREQ6. Codex first; the mechanism is not specific to one agent.
 
 ### The proxy gives up before the agent does
 
-The overload hold has a fixed budget today (`OverloadPolicy`, 300 s in
-`crates/llm-api-proxy/src/overload.rs`), set without reference to the
-agent's own limits. Codex has its own request and stream-idle timeouts and
-retry counts (`stream_idle_timeout_ms`, `request_max_retries`,
-`stream_max_retries` in its provider configuration). When Codex's timer fires
-first, Codex sees a timeout instead of the proxy's retryable hand-off.
+The overload hold has a fixed budget today (`OverloadPolicy` in
+`crates/llm-api-proxy/src/overload.rs`: 300 s, and at most 10 retries backing
+off from 1 s, doubling, capped at 30 s), set without reference to the agent's
+own limits. Codex has its own timeouts and retry counts
+(`stream_idle_timeout_ms`, `websocket_connect_timeout_ms`,
+`request_max_retries`, `stream_max_retries` in its provider configuration;
+Agent Harbor sets none of them, so Codex's defaults apply). When Codex's timer
+fires first, Codex sees a timeout instead of the proxy's retryable hand-off.
+As measured below, only the Responses WebSocket gives Codex such a timer.
 
-- **Measure, then set.** The timeouts and retry counts of the Codex versions
-  Agent Harbor supports are measured with the real binary, not taken from
-  documentation, and recorded here with the version. Whether a request Codex
-  re-sends after its own timeout opens a fresh proxy budget is measured too.
+**Measured** with the real binary, not taken from documentation: Codex
+`0.154.0` (this repository's development shell) and `0.167.1` (the newest
+installed), on `gpu-server-002` (Linux x86_64), 2026-12-02. The two versions
+behave the same except where the table says otherwise.
+
+| Codex waits for                                                                  | Transport                                | Timeout at Codex's defaults                                              | Re-sends before the turn ends                                                                                                                                      |
+| -------------------------------------------------------------------------------- | ---------------------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| response headers                                                                 | HTTP                                     | none: one request still waited on after 998 s (0.154.0), 996 s (0.167.1) | none                                                                                                                                                               |
+| the `101` answering a WebSocket upgrade                                          | WebSocket                                | 15.0 s (`websocket_connect_timeout_ms`)                                  | 5 (after a start-up prewarm upgrade), then the turn falls back to HTTP                                                                                             |
+| the next stream event, before the first or after output                          | HTTP                                     | 300.0 s (`stream_idle_timeout_ms`)                                       | 5 (`stream_max_retries`), about 0.2 s doubling between them; the turn then fails with "idle timeout waiting for SSE"                                               |
+| the next event after a `response.create`                                         | WebSocket (built-in `openai` and custom) | 300.0 s                                                                  | 5, each on a new socket; the turn then falls back to HTTP, which sends it 6 more times                                                                             |
+| (an answer) the proxy's hand-off: `503`, retryable `server_error`, `Retry-After` | HTTP                                     | —                                                                        | 4 (`request_max_retries`) within each of the 6 stream attempts: 30 requests. 0.154.0 ignores `Retry-After` (about 0.2 s doubling); 0.167.1 waits it out every time |
+
+Codex's start-up prewarm on the WebSocket (`generate: false`) is abandoned
+after 15 s and is not an attempt of the turn.
+
+- **What a hold looks like to Codex.** On the request-rewriting path and on
+  the MITM over HTTP the proxy holds a request before any response header,
+  so no Codex timer runs: Codex waits for as long as the proxy holds, and the
+  hold never meets an agent timeout. On the MITM Responses WebSocket the
+  upgrade is already answered, so the hold is a wait for the next event, and
+  the 300 s stream-idle timeout governs it. The default policy ends the hold
+  at its retry cap, 181 s of backoff: measured on the MITM WebSocket with the
+  built-in provider and a provider overloaded throughout, the first overload
+  to the hand-off took 181.4 s (0.154.0) and 181.3 s (0.167.1), so Codex saw
+  the hand-off.
+  Codex's timer fires first only when the policy is configured to hold past
+  300 s on that path.
+- **Each re-send opens a fresh budget.** The budget belongs to one HTTP
+  request, or to one `response.create` on the WebSocket. A request Codex
+  re-sends, whether after its own stream-idle timeout (on a new socket) or
+  after a hand-off, starts a new budget at the first backoff. One turn can
+  therefore be held for many budgets: on HTTP up to 30, one per request in
+  the row above (30 × 181 s, about 90 minutes, at the default policy); on the
+  WebSocket one per re-sent `response.create`. 0.167.1 also waits the
+  hand-off's `Retry-After` (30 s at the default policy) before each re-send;
+  0.154.0 re-sent 0.3 s after it. A `response.create` Codex abandoned is
+  still re-sent upstream once, when the backoff it was waiting out ends.
+- **Reproduce.** `crates/llm-api-proxy/tests/codex_overload_absorption.rs`
+  measures the Codex on `PATH`, or `AH_CODEX_BINARY`: the `codex_*` timeout
+  tests (`codex_stream_idle_timeout_*`,
+  `codex_waits_for_http_response_headers_without_a_timeout`,
+  `codex_websocket_upgrade_timeout_then_http_fallback`,
+  `codex_resends_a_retryable_handoff_thirty_times`) run against a stalling
+  server with the timeouts scaled to 1.5 s through Codex's own settings; with
+  `AH_CODEX_TIMEOUTS_AT_DEFAULTS=1` they set nothing and assert the defaults
+  above (up to an hour each, so this is a one-off, not part of the regular
+  suite). The `proxy_hold_against_codex_idle_timeout_*` and
+  `handoff_resends_open_fresh_budgets_*` cells measure the hold and the fresh
+  budget through each proxy path.
 - **The hold ends before the agent's timeout,** with a margin, and the proxy
   then hands the overload back exactly as § Provider overload absorption
   says: a retryable `server_error` with a retry-after delay, never a bare

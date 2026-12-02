@@ -656,10 +656,16 @@
     HD-AREQ6, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § Resuming after an overload the proxy could not absorb]].
 
 *** Deliverables
-    - [ ] Measured with the real Codex binary (the dev shell's pinned version
+    - [X] Measured with the real Codex binary (the dev shell's pinned version
       and the newest installed): its request and stream-idle timeouts and
       retry counts, and whether a request it re-sends after its own timeout
       opens a fresh proxy budget. Recorded in the spec with the versions.
+      (0.154.0 and 0.167.1 on gpu-server-002, 2026-12-02: no timeout on HTTP
+      response headers, 300 s stream idle, 15 s WebSocket connect, 5 stream
+      and 4 request retries; every re-send opens a fresh budget.
+      =codex_overload_absorption.rs=: the =codex_*= timeout tests and the
+      =proxy_hold_against_codex_idle_timeout_*= and
+      =handoff_resends_open_fresh_budgets_*= cells.)
     - [ ] The proxy's overload hold ends before the agent's timeout, with a
       margin, and hands back the retryable error the spec names.
     - [ ] The proxy publishes the delivered hand-off; the recorder opens an
