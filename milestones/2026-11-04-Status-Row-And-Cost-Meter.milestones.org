@@ -372,16 +372,17 @@
     - [ ] The proxy stamps a per-capture-session =seq= on each usage record from 1, kept with the backlog across a restart (=usage-backlog.json=).
     - [ ] The hub stores and forwards =seq= and keeps no state for it beyond the record.
     - [ ] The recorder marks its figures partial (=source: gap=) from the first missing =seq= on, and records the hole.
-    - [ ] The session event route serves the live tail without first loading the whole history: a device recorder's =GET /api/v1/sessions/{id}/events= stalled while the hub loaded the session's history (main-manager, 2026-12-01; =issues/2026-12-01-proxy-usage-records-are-lost-on-a-hub-restart-or-when-no-recorder-reads-them.org=, "Separate bugs on the read path" 1; the same pattern as =issues/2026-11-26-the-cache-warmth-tracker-reads-a-sessions-whole-history-on-its-first-live-event.org=). Needed whichever way the hub keeps records: a record a recorder cannot read is late, or lost at the next restart.
+    - [x] The session event route serves the live tail without first loading the whole history: a device recorder's =GET /api/v1/sessions/{id}/events= stalled while the hub loaded the session's history (main-manager, 2026-12-01; =issues/2026-12-01-proxy-usage-records-are-lost-on-a-hub-restart-or-when-no-recorder-reads-them.org=, "Separate bugs on the read path" 1; the same pattern as =issues/2026-11-26-the-cache-warmth-tracker-reads-a-sessions-whole-history-on-its-first-live-event.org=). Needed whichever way the hub keeps records: a record a recorder cannot read is late, or lost at the next restart. Done (2026-12-02, =status-bar-m2f-stall=): the route answers at once and loads the timeline inside the stream, on the topic path and the legacy path, so the remote proxy's usage records and the cache-warmth updates flow while the history loads; the timeline's own events still follow its history, in order. The cause: a producer-numbered topic has no ranged read, so its first catch-up page read the whole history, and the handler awaited that page (and the legacy stream its whole load) before it answered.
     - [ ] Recorders stop looping on =404= from the same route: a session the hub does not serve is retried on LRC-AREQ1's refusal backoff (the step grows to 5 minutes), and the hub answers =404= only for a session it will not serve, not for one whose stream it has not yet set up (same issue, item 2).
 
 *** Verification
     - test_name: a_record_dropped_at_the_proxy_reaches_the_reader_as_a_gap
       description: with a backlog of three items, five records of one capture session during a hub outage drop the two oldest; after the hub returns the reader's stream carries seq 3-5 and a gap marker for 1-2, and the session's figures are partial. Variant: the hub restarts holding records it took; the reader sees the hole. Control: with no drop the stream has seq 1-5 and no gap.
       status: pending
-    - test_name: the_event_stream_serves_the_live_tail_before_the_history_loads
-      description: a session with a large stored history (thousands of events) and a live record posted while its stream opens; the record reaches the reader within a second of the post, before the history load finishes. Control: the same session with a small history.
-      status: pending
+    - test_name: usage_records_flow_before_the_history_load_finishes
+      file: =crates/ah-rest-server/src/handlers/session_events_lazy_tests.rs=
+      description: the session's history read is held on a gate; the route's response is returned and a usage record reaches the reader before the gate opens, and the stored history follows once it does. Written first and seen failing (the response did not come before the history load: =Elapsed=).
+      status: passing (2026-12-02)
     - test_name: a_recorder_refused_with_404_backs_off_and_does_not_loop
       description: against a hub that answers =404= for a session, a recorder's feed makes at most the backoff's attempts in ten minutes (steps growing to 5 minutes), and connects within one wait once the hub serves the session. Control: a feed that loops shows one attempt per second.
       status: pending
