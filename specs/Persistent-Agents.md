@@ -270,12 +270,20 @@ build hands over no history exposure for a parent on another server: it inherits
 parent's account when permitted, from `accountAffinity`, and nothing else of its
 affinity.
 
-**Pending operator approval (FM2 slice S3, 2026-11-29).** FM2 Spec Changes record
-18 proposes where `--json` reports the import's coverage; it is built, and an
-operator ruling replaces it. The launch prints one JSON object on its own stdout
-line, `{"seededFrom": <the import record>, "coverage": <the import's coverage>}`,
-after the preflight and before any other output of the launch, so a
-`--detach --json` caller reads that line before the detach object.
+**Where `--json` reports the coverage.** A seeded launch's `--json` output is the
+launcher's usual single JSON object, which gains two fields: `seededFrom`, the
+import record (the fields the seeded session's record holds under that name), and
+`coverage`, the import's coverage. No line of its own is printed, with or without
+`--detach`, so a `--detach --json` caller reads one document: the detach payload
+of [Auto-Daemonization](Auto-Daemonization.md) § "The same coordinates for a
+machine caller" with these two fields beside its own. The fields report the
+preflight of the process the caller ran; a detached run plans the seed again when
+it starts, so the seeded session's record names the cut it was written from. A
+foreground launch prints no object of its own, because its stdout is the agent's
+output; it prints no seed line either. This replaces the separate stdout line
+`{"seededFrom": …, "coverage": …}` that FM2 slice S3 printed before the launch's
+other output (FM2 Spec Changes record 18).
+_Approved 2026-12-01 by ZK (where --json reports a seed's coverage)._
 
 ## What a Persistent Agent May Assert
 

@@ -1889,6 +1889,13 @@ Both renderings are built from one list of follow-ups, so a follow-up added to
 the block and forgotten in the payload — a person and an agent told different
 things about how to reach the same run — is not expressible.
 
+A launching command may add fields of its own to the payload, beside the three
+above and never replacing them, so that its `--json` caller still reads one
+document. A seeded `ah session new --seed-from` adds `seededFrom` (the import
+record) and `coverage` (the import's coverage)
+([Persistent Agents → Seeding a session](Persistent-Agents.md#seeding-a-session)).
+_Approved 2026-12-01 by ZK (where --json reports a seed's coverage)._
+
 The diagnostic line is deliberately **absent** from the payload. It is not part
 of the advertised interface, as above, and the detached log it names is listed as
 an artifact of `ah session report <id>`, which _is_ — so a machine caller loses

@@ -2458,7 +2458,11 @@ task (`PROMPT` or `--prompt-file`), are refused; a lossy import prints a
 `note: seeded from …` line to stderr and `--json` reports the import's coverage;
 the new session's record names the parent as `forkedFrom`. Approved 2026-11-29 by
 the operator (relayed by fm-mgr; FM2 Spec Changes record 10); built in FM2 slice
-S3 (2026-11-29). See
+S3 (2026-11-29). The coverage is reported in the launch's single `--json` object,
+never on a line of its own, with or without `--detach`: the object gains
+`seededFrom` (the import record) and `coverage` (the import's coverage), and a
+foreground launch, whose stdout is the agent's, prints no object and no seed line.
+_Approved 2026-12-01 by ZK (where --json reports a seed's coverage)._ See
 [Persistent Agents → Seeding a session](../Persistent-Agents.md#seeding-a-session).
 
 ☐ **Questions and forking.** `ah session prompt` gains:

@@ -3609,7 +3609,7 @@ impl AgentLaunch {
         // empty-start and server decisions below and before anything is
         // provisioned or detached, so a refusal writes and starts nothing.
         if self.seed_from.is_some() {
-            self.plan_seed(json).await?;
+            self.plan_seed().await?;
         }
         // The empty start is validated BEFORE anything else, and refused
         // with its own reason rather than with the generic "a prompt is
@@ -3793,7 +3793,7 @@ impl AgentLaunch {
         // agent run. The child re-execs this same argv with
         // `AH_DETACHED_CHILD` set, which is what stops it detaching
         // again.
-        let work = self.detachable_work(empty_start, json, priority, manager);
+        let work = self.detachable_work(empty_start, json, priority, manager)?;
         // The same session facts the detached registration writes, for the
         // row a recorded foreground launch registers itself.
         let launch_session = work.launch_session();
@@ -3820,13 +3820,15 @@ impl AgentLaunch {
 
     /// The seed of `--seed-from` (`crate::session_seed`): its refusals, then
     /// its preflight, pinned in [`Self::seed_plan`]. A lossy seed prints the
-    /// loss notice to stderr, and `--json` prints the import's record and
-    /// coverage as one JSON line on stdout.
+    /// loss notice to stderr. Nothing is printed to stdout here: under
+    /// `--json` the import's record and coverage are folded into the
+    /// launcher's one JSON object ([`Self::detachable_work`]'s
+    /// `payload_fields`; FM2 Spec Changes record 18, approved 2026-12-01).
     ///
     /// The `--no-record` child the recorder runs is handed the written seed
     /// (`--resume-session-file`, the resume arguments after `--`), and plans
     /// nothing again.
-    async fn plan_seed(&mut self, json: bool) -> anyhow::Result<()> {
+    async fn plan_seed(&mut self) -> anyhow::Result<()> {
         let Some(parent) = self.seed_from.clone() else {
             return Ok(());
         };
@@ -3851,12 +3853,6 @@ impl AgentLaunch {
         let plan = crate::session_seed::plan_seed(&server, &parent, self.agent).await?;
         if let Some(note) = plan.loss_note() {
             crate::rest_cli::write_stderr_line(note)?;
-        }
-        if json {
-            crate::rest_cli::write_stdout_line(serde_json::to_string(&serde_json::json!({
-                "seededFrom": plan.record(),
-                "coverage": plan.preflight.coverage,
-            }))?)?;
         }
         self.seed_plan = Some(Box::new(plan));
         Ok(())
@@ -3886,15 +3882,23 @@ impl AgentLaunch {
 
     /// What the detach decision runs, and what every session row this launch
     /// registers is written from ([`crate::detach::DetachableWork::launch_session`]).
-    fn detachable_work(
+    pub(crate) fn detachable_work(
         &self,
         empty_start: bool,
         json: bool,
         priority: ah_domain_types::SessionPriority,
         manager: Option<ah_rest_api_contract::ManagerRequest>,
-    ) -> crate::detach::DetachableWork {
+    ) -> anyhow::Result<crate::detach::DetachableWork> {
         let agent = self.agent;
-        crate::detach::DetachableWork {
+        // A seeded launch's import record and coverage, folded into the one
+        // object a detached `--json` launch prints (FM2 Spec Changes record
+        // 18). The plan is the one `Self::plan_seed` made before the detach
+        // decision; a launch without `--seed-from` adds nothing.
+        let payload_fields = match self.seed_plan.as_deref() {
+            Some(plan) => plan.launch_json_fields()?,
+            None => serde_json::Map::new(),
+        };
+        Ok(crate::detach::DetachableWork {
             // The person-versus-agent split, and the ONLY place it is
             // taken: `auto` is the parameter M4 made it, and an empty
             // start supplies a different one. See
@@ -3929,7 +3933,8 @@ impl AgentLaunch {
             description: self.common.description.clone(),
             name: self.common.requested_name(),
             manager,
-        }
+            payload_fields,
+        })
     }
 
     /// Where this launch's agent leaves its final message in the detached log,
@@ -5789,12 +5794,14 @@ mod tests {
                         seed_plan: None,
                         subcommand_words: 1,
                     };
-                    let work = launch.detachable_work(
-                        false,
-                        false,
-                        ah_domain_types::SessionPriority::default(),
-                        None,
-                    );
+                    let work = launch
+                        .detachable_work(
+                            false,
+                            false,
+                            ah_domain_types::SessionPriority::default(),
+                            None,
+                        )
+                        .expect("a launch without a seed has no payload fields to fail");
                     assert_eq!(
                         work.launch_session().name.as_ref(),
                         Some(&requested),
