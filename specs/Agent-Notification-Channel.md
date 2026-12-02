@@ -1788,8 +1788,9 @@ database route reads them, the lifecycle first.
   session's end is written outside the queue and moves no change signal, so a
   followed session's end is seen within one wait, as RA-M7a's held waits see
   it. A reader that follows a session therefore reads the queue only when it
-  changes, and in full every 90 s at most, against a change the signals do not
-  carry. At most 4 waits per peer process are held at once; a fifth is
+  changes, and in full once per the monitor's wait backstop at most
+  (`WAIT_BACKSTOP`, 90 s, the one value a local monitor's held waits use),
+  against a change the signals do not carry. At most 4 waits per peer process are held at once; a fifth is
   answered at once.
 - _Version skew._ An older daemon answers `unsupported`. On a SQLite host the
   reader then reads the file, as before. On a hub whose queue is in
