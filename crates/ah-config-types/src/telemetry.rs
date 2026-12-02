@@ -295,7 +295,7 @@ impl std::error::Error for OtelConfigError {}
 
 /// Whether `name` is a portable environment variable name
 /// (`[A-Za-z_][A-Za-z0-9_]*`).
-fn is_env_var_name(name: &str) -> bool {
+pub(crate) fn is_env_var_name(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some(c) if c == '_' || c.is_ascii_alphabetic())
         && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())

@@ -24,17 +24,20 @@
 //! (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ6, SVSB-AREQ10): the cost
 //! ledger of [`ah_llm_cost::session_cost`], the status row's cost and
 //! spending-rate segments ([`CostSegment`]) and what the cost popup reads
-//! (`view_model/cost_popup.rs`).
+//! (`view_model/cost_popup.rs`). A subscription request's real cost is its
+//! account's plan cost, priced with the hub's plan-worth listing that the
+//! account model holds ([`AccountModel::plan_estimates`]); the ledger is
+//! priced again when that listing changes ([`SessionUsage::tick_account`]).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use ah_llm_cost::PriceTable;
 use ah_llm_cost::occupancy::{
     CompactionOccupancy, ContextOccupancy, WindowBasis, compactions, context_occupancy,
     measurable_main,
 };
-use ah_llm_cost::session_cost::{CostChoice, LineagePrior, SessionCost};
+use ah_llm_cost::session_cost::{CostChoice, CostMark, LineagePrior, SessionCost};
 use ah_llm_usage::UsageLedger;
 
 use crate::view_model::account_popup::{AccountModel, RunwaySegment, find_account, runway_segment};
@@ -86,6 +89,8 @@ pub struct SessionUsage {
     last_main: Option<((u64, usize), ContextOccupancy)>,
     breakdown: OnceLock<ContextBreakdownViewModel>,
     cost: OnceLock<SessionCost>,
+    /// The account model's plan generation the cost ledger was priced with.
+    cost_plan_generation: AtomicU64,
     /// How many times the breakdown and the cost ledger were built.
     builds: BuildCounts,
     view: CostView,
@@ -129,6 +134,7 @@ impl Clone for SessionUsage {
             last_main: self.last_main.clone(),
             breakdown: self.breakdown.clone(),
             cost: self.cost.clone(),
+            cost_plan_generation: AtomicU64::new(self.cost_plan_generation.load(Ordering::Relaxed)),
             builds: self.builds.clone(),
             view: self.view.clone(),
             native_session_id: self.native_session_id.clone(),
@@ -263,6 +269,10 @@ impl SessionUsage {
                         api_equivalent: lineage.api_equivalent_usd,
                         real: lineage.real_usd,
                         without_real: lineage.without_real as usize,
+                        // The lineage event carries no count of plan-cost
+                        // estimates: an earlier session's real figure is
+                        // computed without the plan-worth listing.
+                        with_plan_estimate: 0,
                         requests: lineage.requests as usize,
                     },
                     sessions: lineage.sessions as usize,
@@ -483,11 +493,16 @@ impl SessionUsage {
         }
     }
 
-    /// The session's cost ledger, built when first read after a change.
+    /// The session's cost ledger, built when first read after a change: a
+    /// new record, or a new plan-worth listing ([`Self::tick_account`]). Each
+    /// subscription request is priced with its account's estimate.
     pub fn cost(&self) -> &SessionCost {
         self.cost.get_or_init(|| {
             self.builds.cost.fetch_add(1, Ordering::Relaxed);
-            let cost = SessionCost::from_ledger(&self.ledger, price_table());
+            self.cost_plan_generation
+                .store(self.account.plan_generation(), Ordering::Relaxed);
+            let plans = self.account.plan_estimates();
+            let cost = SessionCost::from_ledger_with_plans(&self.ledger, price_table(), &plans);
             match self.view.lineage {
                 Some(prior) => cost.with_lineage(prior),
                 None => cost,
@@ -514,7 +529,7 @@ impl SessionUsage {
         let choice = self.view.choice;
         let total = self.cost().total(choice);
         Some(CostSegment {
-            approximate: total.approximate,
+            mark: total.mark(),
             total: format_usd(total.usd),
             rate: format!("{}/h", format_usd(self.rate_per_hour(choice))),
         })
@@ -565,9 +580,17 @@ impl SessionUsage {
 
     /// The viewer's clock ticked: ask the hub when it is due, and say whether
     /// the row must be drawn again (an answer arrived, or the countdown's
-    /// minute changed).
-    pub fn tick_account(&self) -> bool {
-        self.account.tick(self.current_account().is_some(), self.now_ms())
+    /// minute changed). A new plan-worth listing prices the cost ledger
+    /// again, so the row's `≈$` follows the hub's estimate.
+    pub fn tick_account(&mut self) -> bool {
+        let mut redraw = self.account.tick(self.current_account().is_some(), self.now_ms());
+        if self.cost.get().is_some()
+            && self.cost_plan_generation.load(Ordering::Relaxed) != self.account.plan_generation()
+        {
+            self.cost = OnceLock::new();
+            redraw = true;
+        }
+        redraw
     }
 
     /// The signal an answer about the account sets ([`AccountModel::answers`]).
@@ -593,14 +616,15 @@ impl SessionUsage {
 }
 
 /// The text of the cost (`$12.34`) and spending-rate (`$4.20/h`) segments;
-/// `approximate` puts the muted `~` before both (§ Segments: the
-/// API-equivalent figure although the real cost was chosen).
+/// `mark` puts its muted mark before both (§ Segments): `≈` when the real
+/// figure holds a plan-cost estimate, `~` when an API-equivalent figure
+/// stands in for a real cost a request does not have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CostSegment {
-    pub approximate: bool,
-    /// `$12.34`, without the `~`.
+    pub mark: CostMark,
+    /// `$12.34`, without the mark.
     pub total: String,
-    /// `$4.20/h`, without the `~`.
+    /// `$4.20/h`, without the mark.
     pub rate: String,
 }
 

@@ -1,0 +1,79 @@
+#+TITLE: The IRC bot never negotiates account-tag, so user bindings resolve by bare nickname on any installed server
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 0ea27574f
+  :area: crates/ah-bot-manager/src/adapters/irc/client.rs, crates/ah-rest-server/src/irc_inbound.rs, crates/ah-bot-manager/src/bindings.rs, docs/operations/irc-cutover.md
+  :kind: design
+  :severity: high
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-docs-operations, batch d018), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =irc_inbound::binding_key= prefers the IRCv3 =account= tag and falls back to
+  the sender's nickname. The client's capability negotiation requests only
+  =sasl= (=CAP REQ :sasl=), never =account-tag=, and a server sends the tag only
+  to a client that negotiated it, so in production =account= is always empty
+  and every binding is keyed by nickname. The lookup
+  (=chat_bindings.get_active(IRC_CHANNEL_TYPE, &key)=) is keyed by
+  (channel type, nick) with no install or tenant, so the bound user's agent
+  context is reached by whoever holds that nickname after they disconnect, or
+  holds it on another server any tenant installed.
+
+* Expected
+
+  =docs/operations/irc-cutover.md= § 6.1 step 3 and § 8, as amended in this
+  batch (commit =decb37562=): the key is "the services account the server
+  reports in the IRCv3 =account= message tag, which the bot negotiates (=CAP REQ
+  :account-tag=) along with =sasl=, and it is scoped to this install. Every
+  later message is resolved by the =account= tag it carries, never by the
+  nickname alone"; "User bindings belong to one install".
+
+  Whether a network that offers no =account-tag= may still bind by nickname is
+  an open question for the operator (batch d018 questions); the plan's text
+  (=milestones/IRC-Channel.milestones.org=, "the binding is nick-based and the
+  user is warned") allows it.
+
+* Evidence
+
+  Demonstrated by a search of the code and the specifications at =0ea27574f= (=agents=); nothing was built or run. The review read the documents at =f75b7d7ab=; the cited runbook text is unchanged between the two. An independent checker, given only the finding, upheld it (design, high).
+
+  #+begin_example
+  $ git grep -n 'account-tag\|CAP REQ' 0ea27574f -- crates
+  crates/ah-bot-manager/src/adapters/irc/client.rs:389:   Self::write_line(&self.writer, "CAP REQ :sasl").await?;
+  crates/ah-rest-server/tests/chat_matrix/adapters/irc.rs:108:   self.write_line("CAP REQ :sasl").await;
+  crates/ah-rest-server/tests/irc_m1.rs:106:   self.write_line("CAP REQ :sasl").await;
+  crates/ah-rest-server/tests/irc_m2.rs:114:   self.write_line("CAP REQ :sasl").await;
+  crates/ah-rest-server/tests/irc_m3.rs:112:   self.write_line("CAP REQ :sasl").await;
+  (no account-tag anywhere)
+  $ git show 0ea27574f:crates/ah-rest-server/src/irc_inbound.rs | sed -n 890,895p
+      fn binding_key(ctx: &IrcInboundContext) -> &str {
+          match ctx.account.as_deref().filter(|s| !s.is_empty()) {
+              Some(acc) => acc,
+              None => &ctx.sender_nick,
+          }
+      }
+  #+end_example
+
+  That the lookup carries no install or tenant scope was read
+  (=bindings.rs= =get_active= runs as a worker operation with no tenant
+  constraint), not run. Searched =issues/= and its history for =account-tag=,
+  =nickname=, =IRC=: no record.
+
+* Related
+
+  - =milestones/IRC-Channel.milestones.org= (completed; M2 "nick-based user bindings").
+
+* Confirmation
+
+  The search demonstrates that the tag is never negotiated. The impersonation is
+  a security test, so it is kept as a plan, not a public test: in
+  =crates/ah-rest-server/tests/irc_m2.rs= with the ergo fixture, alice binds
+  (SASL account =alice=) and disconnects; a second connection without that
+  account takes the nick =alice= and PMs the bot; the assertion is that no
+  dispatch runs under alice's AH user. Variant: the same nick on a second
+  install. Control: alice herself, identified, is dispatched. Today the
+  impostor is dispatched.

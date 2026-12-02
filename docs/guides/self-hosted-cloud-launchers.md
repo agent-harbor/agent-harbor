@@ -24,8 +24,8 @@ workstation:
 # on the appliance (SSH in as the break-glass admin user)
 sudo ah server bootstrap-token
 
-# on your workstation
-ah login --server https://<address> --bootstrap-token <token>
+# on your workstation: paste the token into a file only you can read
+ah login --server https://<address> --bootstrap-token-file <file>
 ```
 
 ## Launch buttons
@@ -249,10 +249,12 @@ launch.
 ## Data safety
 
 The hub's state lives on the separate data volume, which the Terraform modules
-protect with `prevent_destroy` (and AWS with a `Retain` deletion policy). On
-Google Cloud the disk refuses `terraform destroy` until you remove it from state
-on purpose. Each provider's retention rules are
-in the specification.
+protect with `prevent_destroy` (and AWS with a `Retain` deletion policy).
+`prevent_destroy` refuses only while the volume's resource is in the
+configuration you apply: before applying a changed module, a moved module
+source or a configuration without the volume, run `terraform plan` and confirm
+the volume is not destroyed. Each provider's retention rules are in the
+[specification](../../specs/One-Click-Cloud-Launchers.md).
 
 ## What is built from where
 

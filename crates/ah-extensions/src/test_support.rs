@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::schema::{ConnectorPolicy, ExtraManifest};
+use crate::schema::{ConnectorPolicy, ExtensionManifest};
 
 /// The spec's `stripe-finance` connector: read tools, three write-gated tools
 /// (two with an `amount_field`) and three forbidden ones.
@@ -130,7 +130,8 @@ forbidden_tools = []
 /// If the manifest does not parse, does not validate or has no policy: a
 /// fixture that cannot be a connector is a bug in the test.
 pub fn connector_policy(manifest_toml: &str) -> ConnectorPolicy {
-    let manifest: ExtraManifest = toml::from_str(manifest_toml).expect("fixture manifest parses");
+    let manifest: ExtensionManifest =
+        toml::from_str(manifest_toml).expect("fixture manifest parses");
     manifest.validate().expect("fixture manifest validates");
     manifest.connector_policy.expect("fixture declares [connector_policy]")
 }

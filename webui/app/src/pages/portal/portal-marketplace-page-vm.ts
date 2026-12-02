@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The portal marketplace page's ViewModel (`/portal/marketplace`;
- * WTA-AREQ4): the OSS framework's Extras calls, and the platform's paid-Extra
+ * WTA-AREQ4): the OSS framework's Extensions calls, and the platform's paid-Extension
  * calls with the viewer's organization (empty when they belong to none).
  */
 
@@ -14,15 +14,15 @@ import type { MarketplaceApi } from '../../components/marketplace/MarketplaceFra
 import { createOrgPlatformPageVM, type OrgPlatformPageVM } from './org-platform-page-vm';
 
 export interface PortalMarketplacePageVM extends OrgPlatformPageVM<CommercialMarketplaceApi> {
-  extras: MarketplaceApi;
+  extensions: MarketplaceApi;
 }
 
 export function createPortalMarketplacePageVM(
-  services: { extras: MarketplaceApi; marketplace: CommercialMarketplaceApi },
+  services: { extensions: MarketplaceApi; marketplace: CommercialMarketplaceApi },
   options: { orgId: Accessor<string> },
 ): PortalMarketplacePageVM {
   return {
     ...createOrgPlatformPageVM(services.marketplace, { orgId: options.orgId }),
-    extras: services.extras,
+    extensions: services.extensions,
   };
 }

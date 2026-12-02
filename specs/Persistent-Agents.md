@@ -153,7 +153,8 @@ behind it, and is only ever a mechanism that can be carried out for that agent:
 
 The fork runs on the executor that hosts the parent, in the parent's working
 directory and environment, under its own proxy session so its traffic and cost are
-attributed to it. Which mechanism actually preserves the prefix for each agent is
+attributed to it. A seed (§ Seeding a session) is not made here and runs where it
+is launched. Which mechanism actually preserves the prefix for each agent is
 an empirical question settled by tests against real agent binaries, and recorded in
 [Prompt Caching](3rd-Party-Agents/Prompt-Caching.md); the known prefix-breakers are
 listed there.
@@ -165,17 +166,116 @@ evaluation in [Manager Agent → How a Manager Session Is Made](Manager-Agent.md
 
 ### Seeding a session
 
-`ah session new --seed-from <SESSION_ID>`
+✓ `ah session new --seed-from <SESSION_ID>`
 ([CLI → Session aliases](CLI/session.md#planned-changes-session-names-descriptions-and-questions))
-starts an ordinary, long-lived session whose history is a fork of the named
-session at its latest completed turn, made by the process or reconstruction
-mechanism above; an in-process fork is not used, because it lives only as long
-as the parent's agent process. The seeded session has its own role, prompt mode,
-working directory and task, and its task arrives as its first prompt. Like a
-question's fork, it writes nothing to the parent. Seeding carries knowledge, not
+starts an ordinary, long-lived session whose history is the named session's
+recording (its AHR) up to its latest completed turn, imported into the seeded
+session's agent through that agent's `AhrImportCapability`
+([Agent Session Supervision §7.3](Agent-Session-Supervision.md#73-target-execution-profile-and-capability))
+— the same reader and production session writer for every agent, whether or not
+it is the parent's. Process and in-process forks are not used: a process fork is
+short-lived and runs in the parent's working directory and home, and an
+in-process fork lives only as long as the parent's agent process. The rule that
+Codex is never reconstructed applies to forks made for the parent's cache;
+seeding does not carry the cache. The seeded session has its own role, prompt
+mode, working directory and task, and its task arrives as its first prompt. Like
+a question's fork, it writes nothing to the parent. Seeding carries knowledge, not
 the parent's cache: a different role prompt or working directory is a
 prefix-breaker, so the seeded session's first request is a cache write. A campaign
 manager started this way from a domain oracle begins informed.
+
+The mechanism above and the rules below were approved 2026-11-29 by the operator
+(relayed by fm-mgr; FM2 Spec Changes records 6 to 9), replacing a fork "made by
+the process or reconstruction mechanism above", which cannot give a long-lived
+session with a working directory of its own for every agent. They are built
+(FM2 slice S3, 2026-11-29; `crates/ah-cli/src/session_seed.rs`), except the
+parts marked ☐ below.
+
+**Another agent, and the context policy.** `--agent` may name an agent other than
+the parent's. Every seed, same agent or not, runs the import preflight under the
+default context policy before anything is written or launched: an agent that is
+no continuation target, a `replay` result and a `structured_context` result the
+policy does not admit are refused, naming the reason; a `native` import is
+admitted and what its writer loses is reported. A seed into Gemini CLI, Qwen Code,
+goose or opencode from a session of the same agent is exempt from the refusal of a
+`structured_context` import while the target's context limit is undeclared; a
+seed into them from another agent is still refused, and so is a lossy
+`structured_context` result. That the exemption covers only the context-limit refusal, not the refusal of a
+lossy `structured_context` result, is this text's reading of the ruling, confirmed
+2026-11-29 by the operator (relayed by fm-mgr). Today a session can therefore be seeded into Claude
+Code, Codex and Grok Build from any agent, and into Gemini CLI, Qwen Code, goose
+and opencode from a session of the same agent.
+
+**The cut, the task and the loss notice.** The latest completed turn is the AHR
+prefix ending at the last agent message that follows the last user input with no
+tool call still open; a later user input or open tool call (a turn in flight) is
+left out, and a recording with no completed turn is refused
+(`the session has no completed turn to seed from`). The cut's highest `event_idx`
+is the seed's covered sequence. `--seed-from` needs a task (`PROMPT` or
+`--prompt-file`); an empty start is refused. When the import is not lossless, the
+launch prints to stderr
+`note: seeded from <id> (<source agent> → <target agent>) is lossy: <losses>`, and
+`--json` reports the import's coverage.
+
+**Where it runs and what is recorded.** A seed is not a fork of § How a fork is
+made, so that section's executor rule does not apply to it. The parent's
+recording is read from the server that resolves the handle; the seeded session
+runs where `ah session new` launches it, not necessarily on the parent's
+executor, under its own proxy session. The seeded session's record names the
+parent as `forkedFrom` (not `continuesFrom`), with the import's mode, agents,
+covered sequence, capability revision and artifact digest. It inherits the
+parent's repository history and, when permitted, its account
+([Credentials Management](Credentials-Management.md) § Durable Persistence and
+Lifecycle Preservation, item 1). Like `ah session resume --agent`, it is not yet a
+step of the durable `SessionContinuationOperation`
+([Agent Session Supervision §7.6](Agent-Session-Supervision.md#76-fork-with-any-supported-agentmodel));
+Agent Session Supervision M8's `/branch` target-profile extension replaces this
+path.
+
+☐ Not built or not tested yet (FM2 slice S3, 2026-11-29): the
+`disjoint-repository-llm-policy` refusal of a seed is not tested (the seeded row
+starts with the parent's persisted account affinity, and the launch re-binds it
+within its own repository policy as a continuation's launch does, but no test
+seeds into a repository whose policy is disjoint from the parent's); a parent on
+another server hands over no history exposure, and the AHR does not record the
+exposure that the proposal in the first pending block below replays; and a seeded launch with a server target (`--server`, `--api-base-url`)
+or `--acp` is refused, because the seed is written and carried only by a launch
+on this machine.
+
+**Pending operator approval (FM2 slice S3, 2026-11-29; rewritten 2026-12-01).** FM2
+Spec Changes record 17 proposes this reading of "It inherits the parent's repository
+history"; it is not built, and an operator ruling replaces it. A parent's history
+exposure is the set of repositories whose history its context saw
+(`history_exposed_repositories` of its account affinity). It travels with the parent's
+recording, so a parent of this machine's daemon and a parent on another server hand
+over the same set:
+
+- The seeding host replays the parent's AHR, which the seed already downloads, through
+  the account-lineage replay, and takes the history exposure from it. It takes the
+  account and the permitted accounts from the session view's `accountAffinity`.
+- The AHR records every widening of the exposure. `SessionStarted` carries `llmPolicy`
+  whether or not an account is bound, and a later launch that widens the exposure adds
+  it to the AHR's account-lineage events, by an additive field or event. The recorded
+  policy also carries the governing data sources.
+- The session view therefore needs no new field.
+
+Two other carriers were examined and do not suffice. Moving a session's leader as
+[Session Leadership Migration](Session-Leadership-Migration.md) does carries the
+exposure only between executors of one server, read from that server's session record.
+A branch pushed to VCS, with or without unpersisted patches, carries the tree, not the
+repositories the transcript saw: a repository that was parked or removed, or whose
+history came from the parent's own parent, leaves no trace in it, and the code at a
+commit is already covered by the seeded launch's own workspace policy. The current
+build hands over no history exposure for a parent on another server: it inherits that
+parent's account when permitted, from `accountAffinity`, and nothing else of its
+affinity.
+
+**Pending operator approval (FM2 slice S3, 2026-11-29).** FM2 Spec Changes record
+18 proposes where `--json` reports the import's coverage; it is built, and an
+operator ruling replaces it. The launch prints one JSON object on its own stdout
+line, `{"seededFrom": <the import record>, "coverage": <the import's coverage>}`,
+after the preflight and before any other output of the launch, so a
+`--detach --json` caller reads that line before the detach object.
 
 ## What a Persistent Agent May Assert
 

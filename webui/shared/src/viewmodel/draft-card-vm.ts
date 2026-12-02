@@ -44,7 +44,7 @@ import type {
   DraftRepository,
 } from '../components/task-feed/draft/draftCardUtils.js';
 import type {
-  LaunchExtraOption,
+  LaunchExtensionOption,
   LaunchOptions,
   LaunchFleetSource,
   LaunchAccountSource,
@@ -413,15 +413,15 @@ export interface DraftCardViewProps {
   /** Validation error messages to display (empty array = no errors) */
   validationErrors: string[];
 
-  // -- Launch options (EX13/EX17 per-task Extras) --
+  // -- Launch options (EX13/EX17 per-task Extensions) --
 
   /**
-   * Session-affecting Extras offered as per-task toggles in the launch dialog
+   * Session-affecting Extensions offered as per-task toggles in the launch dialog
    * (EX13/EX17). Passed straight to the {@link LaunchOptionsModal}; empty when no
-   * offered Extra is available, which degrades to the modal simply not rendering
-   * the Extras section.
+   * offered Extension is available, which degrades to the modal simply not rendering
+   * the Extensions section.
    */
-  launchExtras: LaunchExtraOption[];
+  launchExtensions: LaunchExtensionOption[];
 
   /**
    * The fleet targets the launch dialog offers (Self-Hosted-Fleet M14);
@@ -443,7 +443,7 @@ export interface DraftCardViewProps {
 
   /**
    * Called when the launch dialog is applied. The supplied {@link LaunchOptions}
-   * carry the structured per-task `extras` request the consumer threads onto the
+   * carry the structured per-task `extensions` request the consumer threads onto the
    * `CreateTaskRequest` for this task.
    */
   onApplyLaunchOptions: (options: LaunchOptions) => void;
@@ -548,14 +548,14 @@ export interface DraftCardVMConfig {
   /** Called when the remove (X) button is clicked */
   onRemove: () => void;
 
-  // -- Launch options (EX13/EX17 per-task Extras) --
+  // -- Launch options (EX13/EX17 per-task Extensions) --
 
   /**
-   * Session-affecting Extras offered as per-task toggles in the launch dialog.
-   * Optional — defaults to an empty list (the modal simply omits the Extras
-   * section) so a caller that does not surface Extras keeps working unchanged.
+   * Session-affecting Extensions offered as per-task toggles in the launch dialog.
+   * Optional — defaults to an empty list (the modal simply omits the Extensions
+   * section) so a caller that does not surface Extensions keeps working unchanged.
    */
-  launchExtras?: LaunchExtraOption[];
+  launchExtensions?: LaunchExtensionOption[];
 
   /** The fleet targets the launch dialog offers (Self-Hosted-Fleet M14). */
   launchFleet?: LaunchFleetSource;
@@ -567,7 +567,7 @@ export interface DraftCardVMConfig {
   launchScheduling?: LaunchSchedulingSource;
 
   /**
-   * Called when the launch dialog is applied (carries the per-task Extras).
+   * Called when the launch dialog is applied (carries the per-task Extensions).
    * Optional — defaults to a no-op for callers that do not wire the launch path.
    */
   onApplyLaunchOptions?: (options: LaunchOptions) => void;
@@ -799,11 +799,11 @@ export class DraftCardVM {
     return this.config.onRemove;
   }
 
-  // -- Launch options (EX13/EX17 per-task Extras) --
+  // -- Launch options (EX13/EX17 per-task Extensions) --
 
-  /** Session-affecting Extras offered as per-task toggles in the launch dialog. */
-  get launchExtras(): LaunchExtraOption[] {
-    return this.config.launchExtras ?? [];
+  /** Session-affecting Extensions offered as per-task toggles in the launch dialog. */
+  get launchExtensions(): LaunchExtensionOption[] {
+    return this.config.launchExtensions ?? [];
   }
 
   /** The fleet targets the launch dialog offers, if any. */
@@ -821,7 +821,7 @@ export class DraftCardVM {
     return this.config.launchScheduling;
   }
 
-  /** Launch-dialog apply handler (carries the per-task Extras). Defaults no-op. */
+  /** Launch-dialog apply handler (carries the per-task Extensions). Defaults no-op. */
   get onApplyLaunchOptions(): (options: LaunchOptions) => void {
     return this.config.onApplyLaunchOptions ?? (() => {});
   }
@@ -872,7 +872,7 @@ export class DraftCardVM {
       onSubmit: this.onSubmit,
       onRemove: this.onRemove,
       validationErrors: this.validationErrors,
-      launchExtras: this.launchExtras,
+      launchExtensions: this.launchExtensions,
       ...(this.launchFleet !== undefined ? { launchFleet: this.launchFleet } : {}),
       ...(this.launchAccounts !== undefined ? { launchAccounts: this.launchAccounts } : {}),
       ...(this.launchScheduling !== undefined ? { launchScheduling: this.launchScheduling } : {}),
@@ -926,10 +926,10 @@ export interface DraftCardVMFactoryOptions {
   onSubmit: () => void;
   onRemove: () => void;
 
-  /** Session-affecting Extras offered as per-task toggles in the launch dialog. */
-  launchExtras?: LaunchExtraOption[];
+  /** Session-affecting Extensions offered as per-task toggles in the launch dialog. */
+  launchExtensions?: LaunchExtensionOption[];
 
-  /** Called when the launch dialog is applied (carries the per-task Extras). */
+  /** Called when the launch dialog is applied (carries the per-task Extensions). */
   onApplyLaunchOptions?: (options: LaunchOptions) => void;
 
   /** Spec suggestions panel state and callbacks */
@@ -1005,7 +1005,9 @@ export function createDraftCardVMFromState(
     onAgentSelectionsChange: options.onAgentSelectionsChange,
     onSubmit: options.onSubmit,
     onRemove: options.onRemove,
-    ...(options.launchExtras !== undefined ? { launchExtras: options.launchExtras } : {}),
+    ...(options.launchExtensions !== undefined
+      ? { launchExtensions: options.launchExtensions }
+      : {}),
     ...(options.onApplyLaunchOptions !== undefined
       ? { onApplyLaunchOptions: options.onApplyLaunchOptions }
       : {}),

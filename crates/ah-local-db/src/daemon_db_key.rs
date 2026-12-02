@@ -29,9 +29,9 @@
 //!   ([`crate::history::migration::daemon_database_key_loader`], built by the
 //!   factory the program installed with [`install_daemon_database_key_loader`]),
 //!   happens at most once per file per process, and installs the key here.
-//!   A plaintext file is opened without a key and without a load, and only
-//!   the daemon converts a plaintext file (an installed or loaded key never
-//!   converts one).
+//!   A plaintext file is opened without a key and without a load. No open
+//!   converts a plaintext file, the daemon's included (SDS-AREQ14): that is
+//!   the gated step, [`crate::daemon_db_conversion::convert_database`].
 //!
 //! The key never appears in an environment, an argument, a file this module
 //! writes, or a log line.
@@ -53,27 +53,47 @@ pub const DAEMON_DB_KEY_FD_ENV: &str = "AH_DAEMON_DB_KEY_FD";
 /// [`crate::TEST_INJECTED_KEYS_DIR_ENV`] is (`TestKeyCustody`).
 pub const TEST_DAEMON_DB_KEYING_ENV: &str = "AH_TEST_DAEMON_DB_KEYING";
 
-/// Whether `daemon.sqlite` is keyed: the daemon keys it at start (SDS3 step
-/// 4), and an opener that creates it creates it encrypted ([`key_for_open`]).
+/// Whether a release build of this platform keys `daemon.sqlite`
+/// (`specs/Encrypted-Chat-History-Database.md` § "Plan: switching keying on
+/// in release builds", step 6): Linux, since 2026-11-30, after steps 1 to 5
+/// were built and run there. macOS and Windows follow once SDS3's suites pass
+/// on them, each a separate change to this constant.
+pub const RELEASE_BUILD_KEYS_DAEMON_DATABASE: bool = cfg!(target_os = "linux");
+
+/// Whether a new `daemon.sqlite` is created encrypted: the daemon's start
+/// and an opener that creates the file create it under the daemon key (SDS3
+/// step 4, [`key_for_open`]). It never converts an existing plaintext file
+/// (SDS-AREQ14).
 ///
-/// **False in every release build.** Keying is compiled in and tested, but
-/// switching it on in production waits for the remaining steps of
-/// `specs/Encrypted-Chat-History-Database.md` § "Plan: switching keying on in
-/// release builds" (the daemon endpoints for the sandbox's readers, the
-/// fleet-hub backup, an end-to-end run). Turning it on is a code change here,
-/// never a configuration setting. A debug build reads
-/// [`TEST_DAEMON_DB_KEYING_ENV`], so tests switch it on.
+/// **On in a release build on Linux** ([`RELEASE_BUILD_KEYS_DAEMON_DATABASE`],
+/// plan step 6), off in a release build elsewhere. It is a code decision,
+/// never a configuration setting, so no configuration scope can reach an
+/// encryption toggle. A debug build ignores the platform and reads only
+/// [`TEST_DAEMON_DB_KEYING_ENV`], so a test switches keying on explicitly
+/// (with injected keys) and every other test runs unkeyed, never reaching the
+/// OS keystore.
 pub fn keying_enabled() -> bool {
-    keying_enabled_in(cfg!(debug_assertions), |name| std::env::var_os(name))
+    keying_enabled_in(
+        cfg!(debug_assertions),
+        RELEASE_BUILD_KEYS_DAEMON_DATABASE,
+        |name| std::env::var_os(name),
+    )
 }
 
-/// [`keying_enabled`] for a `debug_build` (or release) process whose
-/// environment is `var`.
+/// [`keying_enabled`] for a `debug_build` (or release) process on a platform
+/// whose release builds key the file (`release_build_keys`), with the
+/// environment `var`. A release build follows the platform alone: the test
+/// hook neither turns keying on nor off there.
 pub fn keying_enabled_in(
     debug_build: bool,
+    release_build_keys: bool,
     var: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> bool {
-    debug_build && var(TEST_DAEMON_DB_KEYING_ENV).is_some_and(|value| value == "1")
+    if debug_build {
+        var(TEST_DAEMON_DB_KEYING_ENV).is_some_and(|value| value == "1")
+    } else {
+        release_build_keys
+    }
 }
 
 /// The keys this process holds, by file. One entry in production (the

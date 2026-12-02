@@ -848,11 +848,11 @@ for each session file:
     an untitled, unsearchable row, so it is not imported. It is excluded
     with the reason `empty`, which the audit and discovery use for the same
     sessions, and never reported `unconvertible`, which is kept for files
-    the converter refuses. It is judged by the conversion on every run
-    that takes it in scope (no state is kept for it), so a session that
-    later gets a prompt is imported by the next run. (FSA8: the first
-    fleet dry run reported 1,872 such sessions `unconvertible` on one
-    host, 1,863 of them Codex.)
+    the converter refuses. Its verdict is remembered only while its file is
+    unchanged (Excluded sessions are remembered, below), so a session that
+    later gets a prompt changes its file and is imported by the next run.
+    (FSA8: the first fleet dry run reported 1,872 such sessions
+    `unconvertible` on one host, 1,863 of them Codex.)
 
 - **Bulk import** (`ah session import --upload`, FSA6).
   - **Steps.** One run:
@@ -862,7 +862,9 @@ for each session file:
        that need no conversion: the quiet period, Agent Harbor's agent
        homes, `[import] exclude`, and a file the ledger lists by path;
     3. skips without a request a session whose per-file state says the server
-       holds it as it is now (Native-file check above);
+       holds it as it is now (Native-file check above), and, without
+       converting it, a session an earlier run excluded as it is now
+       (Excluded sessions are remembered, below);
     4. converts every other session, and leaves out empty sessions (as
        `empty`, from the conversion), Agent Harbor's own test sessions (judged
        from the covered records and the working directory the conversion or
@@ -879,6 +881,20 @@ for each session file:
        stored values decide; a `409` of a lost compare-and-set is registered
        again too; an older converter's `409` is final. At most eight
        registrations per session.
+  - **Excluded sessions are remembered.** A session step 4 leaves out
+    (`empty`, test pollution, listed by the ledger by id) is recorded in the
+    per-file state with its reason, the file's fingerprint and the converter
+    version. A later run reports it `excluded` with the same reason, without
+    converting it, while the fingerprint is the same, the fingerprint proves
+    the session unchanged (a file of its own or a SQLite store, not an
+    OpenCode `storage/` session) and the converter version is current.
+    Otherwise it is converted and judged again. `--all` converts and judges
+    every session again. The verdicts depend only on the session's records
+    and working directory, except the ledger's, which only ever adds
+    sessions. (2026-12-01: on m4, about 10,000 sessions a run were excluded,
+    8,415 of them OpenCode sessions under a temporary directory. With no
+    state kept for them, every hourly run converted them all again, and a
+    run took 16 to 35 hours.)
   - **Native store home.** The `~` the stores are found under (unless an
     agent's own variable, such as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`,
     relocates its store) and that `[import] exclude` expands. It is where a
@@ -900,7 +916,11 @@ for each session file:
   - **`--dry-run`** contacts no server and writes nothing: it reports each
     session in scope as `would-upload` (`new` or `changed`) or `unchanged`
     by the per-file state, after the same exclusions. After a complete run
-    it therefore reports nothing left to import.
+    it therefore reports nothing left to import. "Writes nothing" covers
+    the native stores too, as §6 "Read-only on native stores" requires of
+    every reader, the import's included. Its diagnostics go where every
+    `ah` command's do: to stderr, or to a log file only when one is
+    configured (`AH_LOG_FILE`, the logging configuration).
   - **Limits.** `[import]` (Configuration.md) sets the sessions converted
     and uploaded at once (`concurrency`, default 2), the upload rate shared
     by all of them (`max-upload-bytes-per-second`, default 4 MiB/s, as a
@@ -910,7 +930,17 @@ for each session file:
     Windows' background processing mode). On Linux both are per thread, so
     every thread of the process is set (`/proc/self/task`), and threads
     started later inherit them. `[import] upload = false` turns uploading off
-    on the host.
+    on the host. One session's conversion is bounded too
+    (`conversion-time-limit-secs`, default 600): a conversion still running
+    then is abandoned and the session reported `unconvertible` (`the
+conversion took longer than <n> s`). Its marker (A converter that dies,
+    below) is kept, so the next run tries the session once more, and later
+    runs skip it until its file changes or `--all`.
+  - **Progress.** The run logs, at `info`, the sessions it plans per store
+    (each SQLite store, and each agent's session files) once discovery
+    ends, and while it converts and uploads, at least once a minute, how
+    many sessions are done, by action, and the session it is on. A run
+    that is slow on one store shows it in the log while it runs.
   - **Limits on the server (FSA13).** The client's limits protect the host,
     not the server, so the server does not depend on them: whatever the hosts'
     `[import]` settings and however many hosts import at once, it rebuilds one
@@ -944,8 +974,36 @@ for each session file:
     and is not retried before its file changes or `--all`.
   - **Fault injection.** `AH_SESSION_IMPORT_FAULT=abort-after-appends:<n>`
     aborts the process once `n` appends were acknowledged, as a `SIGKILL`
-    would end it, so a test kills a run at a deterministic point. Inert
-    unless set.
+    would end it, so a test kills a run at a deterministic point.
+    `AH_SESSION_IMPORT_FAULT=stall-conversion:<text>` makes the conversion
+    of every session whose path contains `<text>` wait forever, so a test
+    reaches the conversion time limit. Inert unless set.
+- **The server's census of imports** (`ah server import-census`, FSA8).
+  The server side of a backfill's reconciliation: how many sessions each
+  origin imported, to compare with each host's own report (a host's
+  `unchanged` count is its own per-file state, which a dry run reads
+  without asking the server).
+  - **Command.** `ah server import-census --db-path <daemon.sqlite>`, with
+    `--json` optional, reads the `imported_sessions` table of the named
+    database and prints one row per tenant, origin node, origin host and
+    agent: `org_id`, `origin_node`, `origin_host` (empty when the import
+    named none), `agent`, `sessions` (the row count) and `native_bytes`
+    (the sum of `native_len`, the native size the server last stored for
+    each session). The rows are ordered by those four keys, and a total
+    line (`sessions`, `native_bytes`) follows. With `--json` it prints the
+    same as one object of schema `ah.server-import-census.v1`, with the
+    members `schema`, `rows` (each row's six fields above) and `total`
+    (`sessions`, `native_bytes`).
+  - **Read-only, keyed as the file is.** It opens the database as
+    `ah server backup-database` does: the path is declared a daemon
+    database, an encrypted file's daemon key is loaded read-only from the
+    host's key storage (Encrypted-Chat-History-Database.md, "Who loads the
+    daemon key"), and the connection is read-only, so it runs beside the
+    live server (WAL readers do not block its writers) and changes
+    nothing. There is no REST route for it (operator decision,
+    2026-12-01): it runs on the server's host, by whoever may read that
+    host's key storage. A database without the table (no import yet)
+    prints no rows and a zero total.
 
 ## 4. Index
 
@@ -1100,13 +1158,29 @@ stores, searches and excerpts entries).
   about 650 MiB were some 20 glibc arenas (7 of them full 64 MiB heaps), 45
   MiB the main heap, 70 threads; with `MALLOC_ARENA_MAX=2` the same build
   peaked at 465 MiB over the same kind of work. **The bound:** a server
-  process (`ah server start`, the standalone `ah-rest-server`) limits glibc
-  to two arenas when it starts (`ah_rest_server::allocator`,
-  `mallopt(M_ARENA_MAX, 2)`), and at most one rendered entry is in memory
-  at a time (above), so its resident memory while indexing stays under
-  about 500 MiB on this host's store (465 MiB measured; the importing
-  server's resident peak stays below 670 MiB, FSA13's earlier bound). A
-  libc other than glibc is unaffected.
+  process limits glibc to two arenas before it builds its async runtime
+  (`ah_rest_server::allocator`, `mallopt(M_ARENA_MAX, 2)`): the standalone
+  `ah-rest-server` first in its `main`, and `ah` in its `main` for every
+  command that runs the daemon (`ah server start` among them), once the
+  command line is parsed and before the runtime. The limit applies only to
+  arenas created after it, since a thread keeps the arena it took at its
+  first allocation: set once the runtime's workers have allocated, it
+  bounds nothing, and so it was in `ah server start` until 2026-11-28 (set
+  in `run_server_start`). Measured 2026-11-27 on high-mem-server (32 cores) with a release
+  `ah server start` built from agents at `800af2ad17`, while it took the
+  importer's upload of a synthetic store (24 sessions, 113 MB) and indexed
+  it: 393 MiB resident at the peak with no limit, 410 MiB with the limit
+  set late, 241 MiB with it from process start (`MALLOC_ARENA_MAX=2`); a
+  release build with the limit in `main` (2026-11-29, the same workload)
+  peaked at 233 MiB, and at 403 MiB with the limit made a no-op. With
+  at most one rendered entry in memory at a time (above), the hub's
+  resident memory while indexing stays under about 500 MiB on
+  gpu-server-002's store (465 MiB measured with the limit from process
+  start; the importing server's resident peak stays below 670 MiB, FSA13's
+  earlier bound). The test `session_index_memory` (ah-cli) holds the
+  server's anonymous resident memory over its synthetic import under 300
+  MiB in a debug build; it reached 363 MiB with the limit set late and 235
+  MiB with it in `main`. A libc other than glibc is unaffected.
 
   An indexing failure never fails the upload. The flag is on in the daemon
   (`ah server start`) and the standalone `ah-rest-server`, whose history key
@@ -1318,9 +1392,8 @@ n / (n + 1.2)) / 8`, in `[0, 1)`, so occurrences never lift a session past a
   repeated excerpts with different `around` text would otherwise read a
   whole session outside the transcript budget. Masking covers a hit's
   title, snippet, working directory, native path and pull-request URLs,
-  and an excerpt's title and every turn's text. The session's other routes
-  (`/events`, `/conversation`, `/recording`, …) are not data endpoints and
-  keep the tenant-zero path.
+  and an excerpt's title and every turn's text. Which of a session's other
+  routes are data endpoints is the classifier's, in the same SDS5 section.
 - **Access on a multi-tenant server (FSA11).** The two routes are
   `session-history` data endpoints there too, since a program that mines
   recorded sessions through the API is the same risk on the hosted platform
@@ -1396,9 +1469,10 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
      its raw native records are not written to the target. The read reports
      its coverage: the agent events read, the covered AHR sequence (the
      highest `event_idx`), the paired and unpaired results, the dangling
-     calls, the raw native records, and the `SessionEvent` types that map to
-     no timeline event. The import is lossless only when nothing was left
-     out.
+     calls, the raw native records, the frames whose values the upload cut
+     (`ah_import.truncated`, § "Upload format"), and the `SessionEvent` types
+     that map to no timeline event. The import is lossless only when nothing
+     was left out or cut.
   3. **Write.** The session gets a fresh native id (`--session-id` in
      `resume-ahr` overrides it), so it never takes the id the original has in
      some store, and is installed without replacing anything:

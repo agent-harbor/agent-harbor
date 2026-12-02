@@ -159,8 +159,9 @@ gh secret set NPM_TOKEN \
   --body "npm_xxxxxxxxxxxxxxxxxxxx"
 ```
 
-The workflow already reads it as `NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}`. Add
-`environment: npm` to the `publish` job so the env-scoped secret resolves.
+Then add `NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}` to the `Publish` step (the `publish` job
+already runs in the `npm` environment, so the env-scoped secret resolves). Once OIDC works again,
+remove that line, delete the secret and revoke the token.
 
 ---
 
@@ -168,7 +169,8 @@ The workflow already reads it as `NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}`. Ad
 
 1. Push a release tag to the mirror (or run the workflow via `workflow_dispatch` if a
    manual trigger is added) and watch **Actions → Publish REST Client to npm**.
-2. Confirm the new version: `npm view @agent-harbor/rest-client version`.
+2. Confirm the tag's version was published: `npm view @agent-harbor/rest-client@<version> version`
+   prints `<version>` (the tag without its `v`).
 3. Confirm provenance: the package page shows a green **"Provenance"** badge linking
    back to the GitHub Actions run.
 

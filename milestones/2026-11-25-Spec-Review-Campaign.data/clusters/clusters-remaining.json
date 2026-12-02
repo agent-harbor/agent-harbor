@@ -1,0 +1,1286 @@
+[
+ {
+  "name": "isonim-core-framework-and-renderers",
+  "repo": "isonim-pm (+isonim-tui, isonim-gpui docs)",
+  "rationale": "Senior UI-framework architect (Solid/Svelte/React-Native-level): reviews IsoNim core reactivity, isomorphic rendering, routing/server functions, HMR, renderer bindings and nginx SSR for soundness and platform parity.",
+  "primer": [
+   "/Users/zahary/m/dev/isonim-pm/AGENTS.md",
+   "/Users/zahary/m/dev/isonim-pm/README.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/IsoNim.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/isonim-pm/spec/isonim-reactive-core.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/isonim-component-layer.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/isonim-cross-platform-architecture.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/isonim-routing-server-functions.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/isonim-viewmodel-testing.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/isonim-delegated-event-clear-design.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/isonim-tailwind.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/isonim-tui.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/isonim-gpui-window-decorations.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/isonim-nginx.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/Hot-Module-Reload-Host-Interop.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/Hot-Module-Reload-Native.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/Hot-Module-Reload.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/nim-everywhere-Async-Fork.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/nim-everywhere-Time-Facade.md",
+   "/Users/zahary/m/dev/isonim-pm/guides/Authoring-IsoNim-Projects.md",
+   "/Users/zahary/m/dev/isonim-tui/docs/animation.md",
+   "/Users/zahary/m/dev/isonim-tui/docs/command-palette.md",
+   "/Users/zahary/m/dev/isonim-tui/docs/debugging.md",
+   "/Users/zahary/m/dev/isonim-tui/docs/dsl-pattern.md",
+   "/Users/zahary/m/dev/isonim-tui/docs/getting-started.md",
+   "/Users/zahary/m/dev/isonim-tui/docs/native-hot-reload.md",
+   "/Users/zahary/m/dev/isonim-tui/docs/snapshot-testing.md",
+   "/Users/zahary/m/dev/isonim-tui/docs/tcss-reference.md",
+   "/Users/zahary/m/dev/isonim-tui/docs/theming.md",
+   "/Users/zahary/m/dev/isonim-tui/docs/viewmodel.md",
+   "/Users/zahary/m/dev/isonim-tui/docs/widgets.md",
+   "/Users/zahary/m/dev/isonim-tui/docs/workers.md",
+   "/Users/zahary/m/dev/isonim-tui/FEATURE_PARITY.md",
+   "/Users/zahary/m/dev/isonim-gpui/docs/gpui-api-analysis.md",
+   "/Users/zahary/m/dev/isonim-gpui/docs/gpui-pin.md",
+   "/Users/zahary/m/dev/isonim-gpui/docs/shim-design.md"
+  ],
+  "est_tokens": 136357,
+  "seams": [
+   "isonim-editor",
+   "isonim-platform-control-plane",
+   "codetracer-trace-format (ct-record)",
+   "reprobuild (nim-everywhere toolchain)"
+  ],
+  "notes": "Spec repo is isonim-pm (formerly isonim-specs); product repo isonim (478K tok of docs is mostly contributors/ scorecards/audits and vendored textual refs: skip). spec/Testing/ (~85K tok, ~75 tiny qualification amendments) is deliberately excluded: status-like corrections, not design. milestones/ (1.77M tok), research/ (1.37M, evidence logs) and issues/ (326K) are status/evidence, not review targets."
+ },
+ {
+  "name": "isonim-editor",
+  "repo": "isonim-pm",
+  "rationale": "Design-tool/visual-editor architect: reviews the IsoNim Editor spec (scene graph, preview, design-system model, compliance checks, provenance).",
+  "primer": [
+   "/Users/zahary/m/dev/isonim-pm/AGENTS.md",
+   "/Users/zahary/m/dev/isonim-pm/README.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/IsoNim.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/isonim-pm/spec/isonim-editor.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/Design-System-Model.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/Design-Provenance.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/Editor-Compliance-Check.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/Preview-Sizing-And-Zoom.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/Live-Playback-Stories.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/Async-Demo-Story.md"
+  ],
+  "est_tokens": 109436,
+  "seams": [
+   "isonim-core-framework-and-renderers",
+   "isonim-ct-record-and-boundary-recording",
+   "agent-harbor (Editor-Local-Agent-Harbor milestones)"
+  ],
+  "notes": "isonim-editor.md alone is ~90K tokens. Editor milestones (Editor-*.milestones.org in isonim-pm/milestones) are status logs, excluded."
+ },
+ {
+  "name": "isonim-ct-record-and-boundary-recording",
+  "repo": "isonim-pm",
+  "rationale": "Record/replay and observability engineer: reviews how IsoNim apps are recorded into CodeTracer traces (adapter design) and the experiments/boundary-recording model (determinism, clocks, fetch, storage).",
+  "primer": [
+   "/Users/zahary/m/dev/isonim-pm/AGENTS.md",
+   "/Users/zahary/m/dev/isonim-pm/README.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/IsoNim.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/isonim-pm/spec/isonim-ct-record-adapter-design.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/isonim-experiments-and-boundary-recording.md"
+  ],
+  "est_tokens": 175045,
+  "seams": [
+   "codetracer-trace-format-spec",
+   "codetracer-specs",
+   "isonim-core-framework-and-renderers"
+  ],
+  "notes": "Slightly above the 150K target (175K); split at the two files if a single bundle is too large (adapter design 142K / experiments 33K). research/2026-10-25..28-* dirs hold the supporting evidence (not bundled)."
+ },
+ {
+  "name": "isonim-email",
+  "repo": "isonim-pm",
+  "rationale": "Email-rendering/deliverability specialist: reviews the HTML-email DSL, rendering rules, capture/test strategy and API.",
+  "primer": [
+   "/Users/zahary/m/dev/isonim-pm/AGENTS.md",
+   "/Users/zahary/m/dev/isonim-pm/README.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/isonim-pm/spec/isonim-email-api.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/isonim-email.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/isonim-email-capture.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/isonim-email-patterns.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/isonim-email-rendering-rules.md"
+  ],
+  "est_tokens": 144192,
+  "seams": [
+   "isonim-core-framework-and-renderers",
+   "isonim-platform-control-plane"
+  ],
+  "notes": "isonim-email-patterns.md and isonim-email-rendering-rules.md are ~40-70 token stubs (likely pointer files): confirm whether content moved. The email milestones file is 1.06M bytes of status log (excluded)."
+ },
+ {
+  "name": "isonim-blog-and-libraries",
+  "repo": "isonim-pm",
+  "rationale": "Backend/web-platform engineer: reviews the blog product spec and the shared libraries (auth, composer, content pipeline, virtual stream, PG outbox, faststreams PG output).",
+  "primer": [
+   "/Users/zahary/m/dev/isonim-pm/AGENTS.md",
+   "/Users/zahary/m/dev/isonim-pm/README.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/isonim-pm/spec/isonim-blog.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/libraries/isonim-auth.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/libraries/isonim-composer.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/libraries/isonim-content-pipeline.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/libraries/isonim-virtual-stream.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/libraries/nim-faststreams-pg-output.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/libraries/nim-pg-outbox.md"
+  ],
+  "est_tokens": 89032,
+  "seams": [
+   "isonim-core-framework-and-renderers",
+   "isonim-platform-control-plane",
+   "isonim-forum-product"
+  ],
+  "notes": "Library specs are short and security-sensitive (isonim-auth, nim-pg-outbox): worth a dedicated security pass."
+ },
+ {
+  "name": "isonim-platform-control-plane",
+  "repo": "isonim-pm + isonim-platform",
+  "rationale": "PaaS/control-plane architect (multi-tenant hosting, build service, billing/metering, detection and evidence): reviews the platform control plane, tenancy and architecture.",
+  "primer": [
+   "/Users/zahary/m/dev/isonim-pm/AGENTS.md",
+   "/Users/zahary/m/dev/isonim-pm/README.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/isonim-pm/isonim-platform-control-plane.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/IsoNim-Platform-Architecture.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/isonim-platform-tenancy.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/isonim-platform-detection-and-evidence.md",
+   "/Users/zahary/m/dev/isonim-pm/spec/isonim-cross-platform-architecture.md"
+  ],
+  "est_tokens": 133782,
+  "seams": [
+   "isonim-platform-threat-models-and-launch",
+   "metacraft-specs (billing/identity API)",
+   "reprobuild-pm (build service)",
+   "infra"
+  ],
+  "notes": "control-plane.md is ~97K tokens on its own. isonim-platform status files (milestones/isonim-platform-*.status.org) are logs, excluded."
+ },
+ {
+  "name": "isonim-platform-threat-models-and-launch",
+  "repo": "isonim-pm + isonim-platform",
+  "rationale": "Cloud-security architect: reviews the per-component threat models against the deployment architecture and launch decisions.",
+  "primer": [
+   "/Users/zahary/m/dev/isonim-pm/AGENTS.md",
+   "/Users/zahary/m/dev/isonim-pm/README.md",
+   "/Users/zahary/m/dev/isonim-pm/isonim-platform-control-plane.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/isonim-pm/isonim-platform-threat-models/README.md",
+   "/Users/zahary/m/dev/isonim-pm/isonim-platform-threat-models/app-worker-sandbox/Threat-Model.md",
+   "/Users/zahary/m/dev/isonim-pm/isonim-platform-threat-models/cells/Threat-Model.md",
+   "/Users/zahary/m/dev/isonim-pm/isonim-platform-threat-models/control-plane-api/Threat-Model.md",
+   "/Users/zahary/m/dev/isonim-pm/isonim-platform-threat-models/edge/Threat-Model.md",
+   "/Users/zahary/m/dev/isonim-pm/isonim-platform-threat-models/extension-runner/Threat-Model.md",
+   "/Users/zahary/m/dev/isonim-pm/isonim-platform-threat-models/journal/Threat-Model.md",
+   "/Users/zahary/m/dev/isonim-platform/specs/Deployment-Architecture.md",
+   "/Users/zahary/m/dev/isonim-platform/specs/Isonim-Com-Launch.decisions.md",
+   "/Users/zahary/m/dev/isonim-platform/specs/m8-codetracer-integration.md",
+   "/Users/zahary/m/dev/isonim-platform/specs/m9-codetracer-live-debugging.md",
+   "/Users/zahary/m/dev/isonim-platform/specs/m10-self-healing-operations.md",
+   "/Users/zahary/m/dev/isonim-platform/nix/roles/README.md"
+  ],
+  "est_tokens": 86423,
+  "seams": [
+   "isonim-platform-control-plane",
+   "infra",
+   "runquota"
+  ],
+  "notes": "Excluded as logs/registers: isonim-platform/specs/Isonim-Com-Launch.milestones.org (142K), isonim-platform/local-dev/SEAM-REGISTER.md (109K, a generated-looking register), isonim-platform/specs/Marketing/* (marketing, not design)."
+ },
+ {
+  "name": "isonim-forum-product",
+  "repo": "isonim-pm (pilot-projects/isonim-forum)",
+  "rationale": "Community-platform product architect (Discourse-class forums): reviews forum product spec, URL schema, tenant creation/admin, themes/extensions, migration/importers.",
+  "primer": [
+   "/Users/zahary/m/dev/isonim-pm/AGENTS.md",
+   "/Users/zahary/m/dev/isonim-pm/README.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/isonim-pm/pilot-projects/isonim-forum/IsoNim-Forum.md",
+   "/Users/zahary/m/dev/isonim-pm/pilot-projects/isonim-forum/URL-Schema.md",
+   "/Users/zahary/m/dev/isonim-pm/pilot-projects/isonim-forum/Forum-Creation-and-Admin.md",
+   "/Users/zahary/m/dev/isonim-pm/pilot-projects/isonim-forum/Themes-and-Extensions.md",
+   "/Users/zahary/m/dev/isonim-pm/pilot-projects/isonim-forum/Data-Migration-and-Importers.md",
+   "/Users/zahary/m/dev/isonim-pm/pilot-projects/isonim-forum/Discourse-Parity-Inventory.md"
+  ],
+  "est_tokens": 155951,
+  "seams": [
+   "isonim-forum-data-and-threat-model",
+   "isonim-platform-control-plane",
+   "isonim-blog-and-libraries"
+  ],
+  "notes": "IsoNim-Forum.milestones.org and 2026-10-02-isonim-forum-prerequisites.milestones.org (570K/620K tok) are status logs, excluded. isonim-forum repo checkout is absent locally (only the stub exists in ~/m/manager)."
+ },
+ {
+  "name": "isonim-forum-data-and-threat-model",
+  "repo": "isonim-pm (pilot-projects/isonim-forum)",
+  "rationale": "Database and application-security engineer: reviews the forum schema (66K tokens) against its threat model.",
+  "primer": [
+   "/Users/zahary/m/dev/isonim-pm/AGENTS.md",
+   "/Users/zahary/m/dev/isonim-pm/README.md",
+   "/Users/zahary/m/dev/isonim-pm/pilot-projects/isonim-forum/IsoNim-Forum.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/isonim-pm/pilot-projects/isonim-forum/Database-Schema.md",
+   "/Users/zahary/m/dev/isonim-pm/pilot-projects/isonim-forum/Threat-Model.md"
+  ],
+  "est_tokens": 104698,
+  "seams": [
+   "isonim-forum-product",
+   "isonim-platform-threat-models-and-launch"
+  ],
+  "notes": ""
+ },
+ {
+  "name": "demovideoscript-and-assert-tooling",
+  "repo": "DemoVideoScript-pm + GuiAssert-pm + TermAssert-pm + GuiAssert",
+  "rationale": "Test-automation / media-tooling architect: reviews the scenario format that drives UI tests, docs captures and demo videos across terminal/GUI/browser backends, plus the GuiAssert and TermAssert qualification specs.",
+  "primer": [
+   "/Users/zahary/m/manager/DemoVideoScript-pm/README.md",
+   "/Users/zahary/m/manager/DemoVideoScript-pm/AGENTS.md"
+  ],
+  "files": [
+   "/Users/zahary/m/manager/DemoVideoScript-pm/spec/DemoVideoScript-Format.md",
+   "/Users/zahary/m/manager/DemoVideoScript-pm/spec/DemoVideoStudio-Editor.md",
+   "/Users/zahary/m/manager/DemoVideoScript-pm/spec/Proposal-Multiple-Clients.md",
+   "/Users/zahary/m/manager/DemoVideoScript-pm/spec/Proposal-Outside-Actions.md",
+   "/Users/zahary/m/manager/DemoVideoScript-pm/milestones/DemoVideoScript.milestones.org",
+   "/Users/zahary/m/manager/GuiAssert-pm/spec/Testing/GuiAssert-Desktop-Environments.md",
+   "/Users/zahary/m/manager/GuiAssert-pm/spec/Testing/GuiAssert-Four-Commercial-Provider-Qualification.md",
+   "/Users/zahary/m/manager/GuiAssert-pm/milestones/GuiAssert-DemoVideo.milestones.org",
+   "/Users/zahary/m/manager/GuiAssert-pm/milestones/GuiAssert-Desktop-Environments.milestones.md",
+   "/Users/zahary/m/manager/TermAssert-pm/milestones/TermAssert.milestones.org",
+   "/Users/zahary/m/manager/TermAssert-pm/spec/Testing/TermAssert-Windows-IPC.md",
+   "/Users/zahary/m/manager/TermAssert-pm/spec/Testing/TermAssertClient-Windows-Named-Pipe-Transport.md",
+   "/Users/zahary/m/dev/GuiAssert/README.md",
+   "/Users/zahary/m/dev/GuiAssert/Planned-Work/Vision-Understanding.md"
+  ],
+  "est_tokens": 70525,
+  "seams": [
+   "isonim-pm (TermAssert moved here 2026-10-10)",
+   "codetracer-marketing",
+   "reprobuild-pm"
+  ],
+  "notes": "The -pm repos and the DemoVideoScript* repos are missing from ~/m/dev; files come from the sibling workspace ~/m/manager (verify freshness: git log in each). Excluded: GuiAssert/Planned-Work/*.milestones.org (360K+45K+32K tok, status logs), the ~45 GuiAssert-pm/TermAssert-pm/DemoVideoScript-pm issues, and the ~25 spec/Testing amendments. The four DemoVideoScript backend adapters and eight GuiAssert-* vendor plugins have only README/AGENTS (~3K tok each)."
+ },
+ {
+  "name": "test-certificates-standard",
+  "repo": "test-certificates-spec + test-certificates-tools",
+  "rationale": "Supply-chain / attestation standards editor (in-toto, Sigstore, git-notes transport background): reviews the vendor-neutral test-certificate record format, canonical payload, signing/verification and transport.",
+  "primer": [
+   "/Users/zahary/m/manager/test-certificates-spec/README.md",
+   "/Users/zahary/m/manager/test-certificates-spec/AGENTS.md"
+  ],
+  "files": [
+   "/Users/zahary/m/manager/test-certificates-spec/Standard.md",
+   "/Users/zahary/m/manager/test-certificates-spec/Canonical-Payload.md",
+   "/Users/zahary/m/manager/test-certificates-spec/Content-Id.md",
+   "/Users/zahary/m/manager/test-certificates-spec/Verification.md",
+   "/Users/zahary/m/manager/test-certificates-spec/Transport.md",
+   "/Users/zahary/m/manager/test-certificates-spec/Conformance.md",
+   "/Users/zahary/m/manager/test-certificates-spec/Tooling.md",
+   "/Users/zahary/m/manager/test-certificates-spec/vectors/README.md",
+   "/Users/zahary/m/manager/test-certificates-spec/tools/README.md",
+   "/Users/zahary/m/manager/test-certificates-tools/docs/contributors/architecture.md",
+   "/Users/zahary/m/manager/test-certificates-tools/docs/contributors/releasing.md",
+   "/Users/zahary/m/manager/test-certificates-tools/docs/users/README.md"
+  ],
+  "est_tokens": 66894,
+  "seams": [
+   "reprobuild-specs (repro test/certify, push gate)",
+   "runquota",
+   "metacraft-dev-guidelines (CI policy)"
+  ],
+  "notes": "Checkout absent from ~/m/dev; sibling ~/m/manager copy is dated 2026-11-16 (check for newer remote). The ~100 vectors/**/pins.md files (~30K tok) are test-vector pin descriptions: bundle only if the review should check vectors against the spec."
+ },
+ {
+  "name": "io-mon-and-stackable-hooks",
+  "repo": "io-mon (+wslock-io-mon worktree, nim-stackable-hooks, stackable-hooks-macos-tools)",
+  "rationale": "OS-internals engineer (syscall interposition, DYLD/LD_PRELOAD, Windows detours; strace/eBPF/ptrace comparisons): reviews loss-freedom of the event transport, interest filtering, evidence scope and hook-stacking design.",
+  "primer": [
+   "/Users/zahary/m/dev/io-mon/AGENTS.md",
+   "/Users/zahary/m/dev/io-mon/README.md",
+   "/Users/zahary/m/dev/io-mon/docs/contributors/architecture.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/io-mon/docs/contributors/building-and-testing.md",
+   "/Users/zahary/m/dev/io-mon/docs/contributors/event-interest-filter.md",
+   "/Users/zahary/m/dev/io-mon/docs/contributors/event-transport-and-loss-freedom.md",
+   "/Users/zahary/m/dev/io-mon/docs/contributors/evidence-scope.md",
+   "/Users/zahary/m/dev/io-mon/docs/contributors/shim-build-policy.md",
+   "/Users/zahary/m/dev/io-mon/docs/cases/dlopen-runpath-transparency.md",
+   "/Users/zahary/m/dev/io-mon/docs/cases/linux-library-load-observation.md",
+   "/Users/zahary/m/dev/io-mon/docs/usage.md",
+   "/Users/zahary/m/dev/io-mon/tests/windows/README.md",
+   "/Users/zahary/m/dev/nim-stackable-hooks/README.md",
+   "/Users/zahary/m/dev/nim-stackable-hooks/docs/compilation-settings.md",
+   "/Users/zahary/m/dev/nim-stackable-hooks/docs/contributors/architecture.md",
+   "/Users/zahary/m/dev/nim-stackable-hooks/docs/contributors/platform-primitives.md",
+   "/Users/zahary/m/dev/nim-stackable-hooks/docs/windows-borrowed-call-deadline.md",
+   "/Users/zahary/m/dev/nim-stackable-hooks/docs/windows-wow64-injection.md",
+   "/Users/zahary/m/manager/stackable-hooks-macos-tools/README.md"
+  ],
+  "est_tokens": 80389,
+  "seams": [
+   "reprobuild-specs (monitor shim, depfile format)",
+   "runquota",
+   "nim-shm-shared-memory-libraries",
+   "codetracer-native-recorder-design"
+  ],
+  "notes": "This is the closest thing to \"ah-mon\": there is no repo, spec or file named ah-mon/AH-Mon anywhere in the workspaces (see markdown report). wslock-io-mon is a worktree of io-mon (same origin), not a repo in repos/ - not bundled separately. docs/site/content/* duplicates usage.md in short form (skipped); io-mon/issues (31K tok) and research/ are logs. nim-stackable-hooks CHANGELOG and docs/mfw0-*/mfw3-* (monkey-patch inventory, migration blockers) are migration status notes, excluded."
+ },
+ {
+  "name": "nim-shm-shared-memory-libraries",
+  "repo": "nim-shm-gset + nim-shm-lease (+nim-shm-queue stub)",
+  "rationale": "Lock-free concurrency / formal-verification reviewer (memory models, CRDTs, lease protocols): reviews the shared-memory G-Set and multi-dimensional lease reservation designs and their verification write-ups.",
+  "primer": [],
+  "files": [
+   "/Users/zahary/m/dev/nim-shm-gset/README.md",
+   "/Users/zahary/m/dev/nim-shm-gset/verification/README.md",
+   "/Users/zahary/m/dev/nim-shm-lease/README.md",
+   "/Users/zahary/m/dev/nim-shm-lease/verification/README.md",
+   "/Users/zahary/m/dev/nim-shm-queue/README.md"
+  ],
+  "est_tokens": 69815,
+  "seams": [
+   "runquota",
+   "io-mon-and-stackable-hooks"
+  ],
+  "notes": "READMEs are the only documents (no spec/ dir); nim-shm-queue README is a 312-token stub. Verification READMEs are test/proof logs but contain the invariants."
+ },
+ {
+  "name": "gosti-vm-harness-and-hypervisor-probes",
+  "repo": "gosti (dir vm-harness) + hypervisor-primitive-probes",
+  "rationale": "Virtualization engineer (Tart/UTM/Hyper-V/libvirt/Incus/KVM/HVF/WHPX): reviews the cross-platform VM lifecycle abstraction, per-backend notes, guest recipes and hypervisor primitive matrix.",
+  "primer": [
+   "/Users/zahary/m/dev/vm-harness/AGENTS.md",
+   "/Users/zahary/m/dev/vm-harness/README.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/vm-harness/docs/design.md",
+   "/Users/zahary/m/dev/vm-harness/docs/m4-libvirt.md",
+   "/Users/zahary/m/dev/vm-harness/docs/per-backend-notes/README.md",
+   "/Users/zahary/m/dev/vm-harness/docs/per-backend-notes/hyperv-snapshot-benchmarks.md",
+   "/Users/zahary/m/dev/vm-harness/docs/per-backend-notes/incus.md",
+   "/Users/zahary/m/dev/vm-harness/guest-recipes/README.md",
+   "/Users/zahary/m/dev/vm-harness/guest-recipes/windows-arm-base/README.md",
+   "/Users/zahary/m/dev/vm-harness/guest-recipes/windows-x64-base/README.md",
+   "/Users/zahary/m/dev/vm-harness/guest-recipes/windows-x64-base/cloudbase-init-golden.md",
+   "/Users/zahary/m/dev/vm-harness/golden-outputs/m10-cross-backend-matrix/README.md",
+   "/Users/zahary/m/manager/hypervisor-primitive-probes/MATRIX.md",
+   "/Users/zahary/m/manager/hypervisor-primitive-probes/PRIMITIVES.md",
+   "/Users/zahary/m/manager/hypervisor-primitive-probes/README.md",
+   "/Users/zahary/m/manager/hypervisor-primitive-probes/linux-kvm/README.md",
+   "/Users/zahary/m/manager/hypervisor-primitive-probes/macos-hvf/README.md",
+   "/Users/zahary/m/manager/hypervisor-primitive-probes/windows-whpx/README.md"
+  ],
+  "est_tokens": 30442,
+  "seams": [
+   "reprobuild-pm (Sovereign-CI-Fleet-And-GOSTI-Substrate milestones)",
+   "ah-vm-image-templates",
+   "infra"
+  ],
+  "notes": "gosti is checked out at ~/m/dev/vm-harness (pre-rename path). hypervisor-primitive-probes only exists in ~/m/manager."
+ },
+ {
+  "name": "grip-stdlib-catalog-core-io",
+  "repo": "grip-stdlib-research",
+  "rationale": "Standard-library designer (Rust std/Zig/Go/Swift/Nim comparisons; verified-systems-language perspective): reviews the module catalog for foundations, memory, collections, bytestreams, io, text, serialization, reflection, diagnostics.",
+  "primer": [
+   "/Users/zahary/m/dev/grip-stdlib-research/README.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/IMPLEMENTATION-AGENT-GUIDE.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/grip-idioms.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/target-capabilities.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/grip-stdlib-research/catalog/bytestreams.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/catalog/collections.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/catalog/core.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/catalog/diagnostics.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/catalog/foundations.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/catalog/higher-level.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/catalog/io.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/catalog/memory.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/catalog/reflection.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/catalog/serialization.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/catalog/text.md"
+  ],
+  "est_tokens": 76391,
+  "seams": [
+   "grip-specs (language spec)",
+   "grip-stdlib-catalog-runtime-numerics",
+   "turing-db-specs"
+  ],
+  "notes": "Research scratchpad, not normative; modules/ (885K tok of per-module stubs), refs/ (1.1M tok of peer-stdlib upstream refs) and repomix/ (280K, generated) are excluded. grip-lang and grip-lang-pre-bootstrap hold only a ~1K-token README each (no specs; the specs are in grip-pm=grip-specs, covered elsewhere)."
+ },
+ {
+  "name": "grip-stdlib-catalog-runtime-numerics",
+  "repo": "grip-stdlib-research",
+  "rationale": "Systems/runtime engineer (concurrency, process, networking, time, numerics, DB): reviews the second half of the catalog.",
+  "primer": [
+   "/Users/zahary/m/dev/grip-stdlib-research/README.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/IMPLEMENTATION-AGENT-GUIDE.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/grip-idioms.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/target-capabilities.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/grip-stdlib-research/catalog/README.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/catalog/analytical-data.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/catalog/concurrency.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/catalog/database.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/catalog/networking.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/catalog/numerics.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/catalog/process.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/catalog/time.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/catalog/verification.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/catalog/web-security-identity-messaging.md"
+  ],
+  "est_tokens": 80744,
+  "seams": [
+   "grip-stdlib-catalog-core-io",
+   "grip-specs",
+   "reprobuild-specs (process/sandbox)"
+  ],
+  "notes": "Same exclusions as the core-io cluster."
+ },
+ {
+  "name": "grip-stdlib-handoffs-themes-platform",
+  "repo": "grip-stdlib-research",
+  "rationale": "Language-implementation project reviewer: checks the M73-M97 research handoffs, cross-cutting themes, platform maps and planning notes for consistency with the catalog and the grip milestones.",
+  "primer": [
+   "/Users/zahary/m/dev/grip-stdlib-research/README.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/IMPLEMENTATION-AGENT-GUIDE.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/grip-idioms.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/target-capabilities.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/grip-stdlib-research/M73-M74-Bootstrap-Research-Handoff.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/M73L-Research-Handoff.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/M73W-M74T-M74W-Complete-Bootstrap-Research-Handoff.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/M75-M76-M98-Final-Release-Research-Handoff.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/M87-Research-Handoff.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/M90-Research-Handoff.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/M91-Research-Handoff.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/M92-Research-Handoff.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/M93-Research-Handoff.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/M94-Research-Handoff.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/M95-Research-Handoff.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/M96-Research-Handoff.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/M97-Research-Handoff.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/themes/common-themes.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/themes/dotnet-native-coverage-audit.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/themes/inventory.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/platform-maps/README.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/platform-maps/scientific-library-proposals.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/platform-maps/scientific-library-research-tracks.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/platform-inventories/README.md",
+   "/Users/zahary/m/dev/grip-stdlib-research/planning/README.md"
+  ],
+  "est_tokens": 141001,
+  "seams": [
+   "grip-specs milestones M73-M98",
+   "grip-stdlib-catalog-*"
+  ],
+  "notes": "Handoffs are task-handoff briefs (status-like) - lower review value than the catalog; themes/platform-maps are the substantive part."
+ },
+ {
+  "name": "native-recorder-sip-on-record-design",
+  "repo": "codetracer-native-recorder",
+  "rationale": "Binary-translation/emulation and macOS internals expert (SIP, dyld shared cache, Apple ETE/ARM trace, rr-class record/replay): reviews one very large design for recording SIP-protected macOS processes.",
+  "primer": [
+   "/Users/zahary/m/dev/codetracer-native-recorder/AGENTS.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/README.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/design-instruction0-sip-on-record.md"
+  ],
+  "est_tokens": 176172,
+  "seams": [
+   "codetracer-trace-format-spec",
+   "codetracer-specs (MCR/native replay)",
+   "native-recorder-core-design"
+  ],
+  "notes": "Single 176K-token file - the design is long enough to warrant its own campaign; consider a section-wise split if the reviewer cannot take it in one prompt."
+ },
+ {
+  "name": "native-recorder-core-design",
+  "repo": "codetracer-native-recorder",
+  "rationale": "Record/replay systems engineer (rr, Pernosco, UndoDB): reviews the MCR native recorder design: fixed caps, emulator/dlopen model, memory Merkle, thread-pointer, request spans, benchmarking methodology and macOS/Windows platform cases.",
+  "primer": [
+   "/Users/zahary/m/dev/codetracer-native-recorder/AGENTS.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/README.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/HANDOFF.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/design-emulator-dlopen-model.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/design-replay-guest-environment.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/design-shared-thread-pointer-threads.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/record-side-fixed-caps.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/mcr-founding-memory-merkle.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/native-request-spans.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/recorder-syscall-sites.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/m49-corpus-phase1.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/m49-gl-gap-analysis.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/m49-phase2-design.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/macos-recorder-internal-mmap-reconstruction.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/case-macos-arm64-intra-libsystem-zone-residual.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/ab-measurement-methodology.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/foundation-stabilization.milestones.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/issue-ctfs-member-names-and-empty-boundary-mem.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/ct_events/docs/apple-ete-live-decode-RE.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/ct_emulator/benchmarks/README.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/ct_emulator/src/ct_emulator/shell/README.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/packaging/macos/README.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/AUDIT-CTFS-2026-05.md"
+  ],
+  "est_tokens": 153741,
+  "seams": [
+   "native-recorder-sip-on-record-design",
+   "native-recorder-windows-design",
+   "codetracer-trace-format-spec",
+   "io-mon-and-stackable-hooks"
+  ],
+  "notes": "Excluded: docs/test-baseline-reds.md (104K, a status log of red tests), docs/benchmark-series-retraction.md (retraction notice), tests/dotnet-poc/MR-M2-INVESTIGATION.md (90K investigation log)."
+ },
+ {
+  "name": "native-recorder-windows-design",
+  "repo": "codetracer-native-recorder",
+  "rationale": "Windows internals expert (NT syscalls, ALPC/NtConnectPort, TEB/PEB, NLS sections, allocation guards): reviews the Windows native-recorder determinism and completion-record docs.",
+  "primer": [
+   "/Users/zahary/m/dev/codetracer-native-recorder/AGENTS.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/windows-allocation-guard-lifetimes.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/windows-bootstrap-atomic-placement.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/windows-dotnet-toolchain-matrix.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/windows-extended-allocation-guards.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/windows-feature-section-handle-reuse.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/windows-merkle-owner-conformance.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/windows-nls-initialize-completion.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/windows-nls-section-completion.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/windows-nls-section-size.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/windows-ntconnectport-completion.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/windows-ntconnectport-failure-extent.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/windows-process-tls-completion.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/windows-registry-open-completion.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/windows-rtl-random-execution.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/windows-stage0-worker-factory-probe.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/windows-teb-object-authority.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/docs/windows-worker-factory-multiring.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/ct_interpose/tools/README-windows-apc-context-capture.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/ct_interpose/tools/README-windows-apc-submission.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/ct_interpose/tools/README-windows-record-publication.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/ct_interpose/tools/windows_apc_ring_probe.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/ct_interpose/tools/windows_stage0_apc_probe.md",
+   "/Users/zahary/m/dev/codetracer-native-recorder/ct_interpose/tools/windows_stage0_delay_probe.md"
+  ],
+  "est_tokens": 65451,
+  "seams": [
+   "native-recorder-core-design",
+   "io-mon-and-stackable-hooks"
+  ],
+  "notes": "Many small per-syscall design notes; review for a consistent completion/authority model."
+ },
+ {
+  "name": "native-backend-replay-design",
+  "repo": "codetracer-native-backend",
+  "rationale": "Debugger-backend architect (rr/WinDbg TTD/Delve, value rendering, NatVis): reviews TTD/rr shared domain model, value-handling and loader architecture, cross-repo testing and Delve/NatVis integration designs.",
+  "primer": [
+   "/Users/zahary/m/dev/codetracer-native-backend/README.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/codetracer-native-backend/docs/cross-repo-testing.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/docs/dbgeng-api-surface.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/docs/delve-integration-research.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/docs/how-to-address-pre-commit-issues.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/docs/natvis-development-milestones.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/docs/natvis-integration-design.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/docs/rr-ttd-shared-domain-model.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/docs/shared-test-utilities-audit.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/docs/stabilizing-the-rr-test-suite-after-the-windows-port.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/docs/ttd-backend-contract-env.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/docs/ttd-capability-matrix.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/docs/ttd-integration-mapping.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/docs/ttd-replay-sdk-exploration.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/docs/ttd-replay-sdk-exports.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/docs/ttd-tracepoint-emulation-spec.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/docs/value-handling-c-cpp.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/docs/value-handling-cross-language-analysis.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/docs/value-handling-implementation-guidelines.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/docs/value-handling-nim.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/docs/value-handling-pascal.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/docs/value-handling-rust.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/docs/value-loader-architecture.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/docs/value-rendering-frontend-guide.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/docs/windows-ttd-release-runbook.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/docs/windows-ttd-roadmap.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/tasks.md",
+   "/Users/zahary/m/dev/codetracer-native-backend/upstream-bugs/CLAUDE.md"
+  ],
+  "est_tokens": 103325,
+  "seams": [
+   "codetracer-specs",
+   "codetracer-trace-format-spec",
+   "native-recorder-core-design"
+  ],
+  "notes": "Excluded: tests/lang-support/*.status.org (21 per-language status logs, ~390K tok), legacy/ (80K), libs/ (vendored delve/rr docs). Core docs here are .md only; docs/*.status.org (TTD 26K, TTD-Tracepoint-Emulation 27K, multi-process-debugging 26K, cross-language 13K, delve 15K, runtime-types gaps 12K) are included if matched by the *.md glob only - add them if you want the design-bearing status files."
+ },
+ {
+  "name": "codetracer-ci-rewrite-architecture",
+  "repo": "codetracer-ci",
+  "rationale": "SaaS backend architect (CI/replay-sharing service: Postgres/TigerBeetle schema, HTTP API, auth, billing/Stripe, metrics): reviews the CI rewrite target architecture and contracts.",
+  "primer": [
+   "/Users/zahary/m/dev/codetracer-ci/README.md",
+   "/Users/zahary/m/dev/codetracer-ci/COMPONENT_ARCHITECTURE.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/01-overview/context-and-goals.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/01-overview/current-state-review.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/01-overview/glossary.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/01-overview/roadmap.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/02-architecture/module-boundaries.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/02-architecture/target-architecture.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/03-domain-model/domain-model.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/03-domain-model/postgres-schema.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/03-domain-model/tigerbeetle-schema.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/04-apis-events/api-contract.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/04-apis-events/http-api.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/04-apis-events/message-contracts.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/04-apis-events/stripe-integration-details.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/05-cross-cutting/auth-identity.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/05-cross-cutting/error-handling-and-logging.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/05-cross-cutting/networking-proxy.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/05-cross-cutting/runtime-containers.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/05-cross-cutting/storage.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/05-cross-cutting/usage-metrics.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/06-dev-workflow/local-development-setup.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/06-dev-workflow/persistence-troubleshooting.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/06-frontend-ui/README.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/06-frontend-ui/auth.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/06-frontend-ui/design-system.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/06-frontend-ui/desktop-client.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/06-frontend-ui/frontend-dev-guide.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/06-frontend-ui/navigation-and-projects.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/06-frontend-ui/navigation-and-projects.status.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/06-frontend-ui/organizations.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/06-frontend-ui/overview.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/06-frontend-ui/public-and-errors.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/06-frontend-ui/replays.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/06-frontend-ui/routing-and-layout.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/06-frontend-ui/traces-and-sharing.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/06-frontend-ui/ui-building-blocks.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/observability/m38-status.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/observability/request-panel-ux-contract.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/operations/add-shard.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/operations/ctfs-dual-write.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/operations/ctfs-production-cutover.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/operations/ctfs-read-cutover.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/operations/diagnose-degraded-shard.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/operations/print-backends.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/operations/rebalance-tenant.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/operations/rebuild-shard-from-replica.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/operations/remove-shard.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/task-writing-guide.md",
+   "/Users/zahary/m/dev/codetracer-ci/REPOSITORY_LAYOUT.md",
+   "/Users/zahary/m/dev/codetracer-ci/docs/implementation-guide-replay-sharing.md",
+   "/Users/zahary/m/dev/codetracer-ci/docs/implementation-plan-replay-sharing.md",
+   "/Users/zahary/m/dev/codetracer-ci/docs/r2-storage-implementation-plan.md",
+   "/Users/zahary/m/dev/codetracer-ci/docs/homeostate/SEAM-REGISTER.md"
+  ],
+  "est_tokens": 120777,
+  "seams": [
+   "codetracer-specs (Observability platform)",
+   "metacraft-specs (API/billing)",
+   "isonim-platform-control-plane"
+  ],
+  "notes": "LEGACY_ARCHITECTURE.md describes the pre-rewrite system (stale; excluded). sprints/ (68K) and tasks/ (46K) are work logs, excluded. replay-share-links-status.md is a status note."
+ },
+ {
+  "name": "codetracer-ci-deployment-ops",
+  "repo": "codetracer-ci",
+  "rationale": "SRE / NixOS operator: reviews deployment strategy, reference architectures, NFS/Lustre cluster storage, NixOS module options, single-server deployment and autoscaling verification.",
+  "primer": [
+   "/Users/zahary/m/dev/codetracer-ci/README.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/09-ops-ci/ci-cd-pipeline.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/09-ops-ci/deployment-strategy.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/09-ops-ci/local-demo-vm.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/09-ops-ci/local-testing-strategy.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/09-ops-ci/nixos-deployment.md",
+   "/Users/zahary/m/dev/codetracer-ci/rewrite-docs/09-ops-ci/onprem-bootstrap.md",
+   "/Users/zahary/m/dev/codetracer-ci/docs/deployment/autoscaling-e2e-verification.md",
+   "/Users/zahary/m/dev/codetracer-ci/docs/deployment/cluster-deployment-nfs.md",
+   "/Users/zahary/m/dev/codetracer-ci/docs/deployment/lustre-client-nixos.md",
+   "/Users/zahary/m/dev/codetracer-ci/docs/deployment/nixos-deployment-guide.md",
+   "/Users/zahary/m/dev/codetracer-ci/docs/deployment/reference-architectures.md",
+   "/Users/zahary/m/dev/codetracer-ci/docs/deployment/single-server-deployment.md",
+   "/Users/zahary/m/dev/codetracer-ci/docs/deploy/aws-access.md",
+   "/Users/zahary/m/dev/codetracer-ci/docs/deploy/aws-bringup.md",
+   "/Users/zahary/m/dev/codetracer-ci/docs/nixos-module-options.md",
+   "/Users/zahary/m/dev/codetracer-ci/DEPLOYMENT_INFRASTRUCTURE_PLAN.md",
+   "/Users/zahary/m/dev/codetracer-ci/nix/portable-artifacts-and-reprobuild.plan.md",
+   "/Users/zahary/m/dev/codetracer-ci/nix/modules/codetracer-ci-rewrite/README.md"
+  ],
+  "est_tokens": 112319,
+  "seams": [
+   "infra",
+   "nixos-modules",
+   "reprobuild-specs"
+  ],
+  "notes": "deployment-infrastructure.status.org (26K) is a status log, excluded. nixos-module-options.md may be generated from the module (verify)."
+ },
+ {
+  "name": "codetracer-product-dap-and-testing",
+  "repo": "codetracer (product repo)",
+  "rationale": "Debugger-protocol engineer (DAP, language servers, test frameworks): reviews the DAP dialect and transport, ct-test orchestration and test-framework research, open-dir plan, Windows porting plan.",
+  "primer": [
+   "/Users/zahary/m/dev/codetracer/AGENTS.md",
+   "/Users/zahary/m/dev/codetracer/README.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/codetracer/src/db-backend/spec_dap/spec_dap.md",
+   "/Users/zahary/m/dev/codetracer/src/frontend/viewmodel/backend/dap_dialect.md",
+   "/Users/zahary/m/dev/codetracer/ct-dap.md",
+   "/Users/zahary/m/dev/codetracer/docs/windows-dap-transport-adr.md",
+   "/Users/zahary/m/dev/codetracer/docs/ct-test-run-orchestration-design.md",
+   "/Users/zahary/m/dev/codetracer/docs/ct-test-support-matrix.md",
+   "/Users/zahary/m/dev/codetracer/src/ct_test/framework_research/ada-aunit-fallback.md",
+   "/Users/zahary/m/dev/codetracer/src/ct_test/framework_research/assembly-executable-fallback.md",
+   "/Users/zahary/m/dev/codetracer/src/ct_test/framework_research/cpp-catch2.md",
+   "/Users/zahary/m/dev/codetracer/src/ct_test/framework_research/cpp-ctest.md",
+   "/Users/zahary/m/dev/codetracer/src/ct_test/framework_research/cpp-googletest.md",
+   "/Users/zahary/m/dev/codetracer/src/ct_test/framework_research/crystal-spec.md",
+   "/Users/zahary/m/dev/codetracer/src/ct_test/framework_research/d-unittest-dub.md",
+   "/Users/zahary/m/dev/codetracer/src/ct_test/framework_research/fortran-pfunit-fallback.md",
+   "/Users/zahary/m/dev/codetracer/src/ct_test/framework_research/go-test.md",
+   "/Users/zahary/m/dev/codetracer/src/ct_test/framework_research/js-jest.md",
+   "/Users/zahary/m/dev/codetracer/src/ct_test/framework_research/js-node-test.md",
+   "/Users/zahary/m/dev/codetracer/src/ct_test/framework_research/js-playwright.md",
+   "/Users/zahary/m/dev/codetracer/src/ct_test/framework_research/js-vitest.md",
+   "/Users/zahary/m/dev/codetracer/src/ct_test/framework_research/julia-test-fallback.md",
+   "/Users/zahary/m/dev/codetracer/src/ct_test/framework_research/lean-fixture-fallback.md",
+   "/Users/zahary/m/dev/codetracer/src/ct_test/framework_research/nim-unittest.md",
+   "/Users/zahary/m/dev/codetracer/src/ct_test/framework_research/odin-fixture-fallback.md",
+   "/Users/zahary/m/dev/codetracer/src/ct_test/framework_research/pascal-fpcunit-fallback.md",
+   "/Users/zahary/m/dev/codetracer/src/ct_test/framework_research/python-pytest.md",
+   "/Users/zahary/m/dev/codetracer/src/ct_test/framework_research/python-unittest.md",
+   "/Users/zahary/m/dev/codetracer/src/ct_test/framework_research/ruby-minitest.md",
+   "/Users/zahary/m/dev/codetracer/src/ct_test/framework_research/ruby-rspec.md",
+   "/Users/zahary/m/dev/codetracer/src/ct_test/framework_research/rust-libtest.md",
+   "/Users/zahary/m/dev/codetracer/src/ct_test/framework_research/smart-contract-vm-harnesses.md",
+   "/Users/zahary/m/dev/codetracer/src/ct_test/framework_research/v-fixture-fallback.md",
+   "/Users/zahary/m/dev/codetracer/PLAN_OPEN_DIR.md",
+   "/Users/zahary/m/dev/codetracer/ct-host-heartbeat-and-idle-timeout-implementation-plan.md",
+   "/Users/zahary/m/dev/codetracer/0005-python-recorder-db-backend-integration.md",
+   "/Users/zahary/m/dev/codetracer/docs/core.md",
+   "/Users/zahary/m/dev/codetracer/docs/system.md",
+   "/Users/zahary/m/dev/codetracer/docs/search.md",
+   "/Users/zahary/m/dev/codetracer/docs/book-isonim/content/reference/build_systems.md",
+   "/Users/zahary/m/dev/codetracer/docs/book-isonim/content/reference/building_docs.md",
+   "/Users/zahary/m/dev/codetracer/docs/book-isonim/content/reference/contributing.md",
+   "/Users/zahary/m/dev/codetracer/docs/book-isonim/content/reference/ct_cli.md",
+   "/Users/zahary/m/dev/codetracer/docs/book-isonim/content/reference/environment_variables.md",
+   "/Users/zahary/m/dev/codetracer/docs/book-isonim/content/reference/logs.md",
+   "/Users/zahary/m/dev/codetracer/docs/book-isonim/content/reference/mcp-tools.md",
+   "/Users/zahary/m/dev/codetracer/docs/book-isonim/content/reference/origin-kinds.md",
+   "/Users/zahary/m/dev/codetracer/docs/book-isonim/content/reference/recorders.md",
+   "/Users/zahary/m/dev/codetracer/docs/book-isonim/content/reference/troubleshooting.md"
+  ],
+  "est_tokens": 121773,
+  "seams": [
+   "codetracer-specs",
+   "codetracer-trace-format-spec",
+   "codetracer-python-recorder-design"
+  ],
+  "notes": "windows-porting-initiative-status.md (14K) is a status log and is excluded; dependabot-triage-2026-09.md and CHANGELOG.md excluded; docs/book/src duplicates docs/book-isonim/content (the book is being migrated to isonim-docs: skip the old copy). .repro/ holds build-tool-store changelogs (junk)."
+ },
+ {
+  "name": "codetracer-python-recorder-design",
+  "repo": "codetracer-python-recorder",
+  "rationale": "CPython internals / sys.monitoring engineer: reviews recorder design docs, ADRs, trace filters and value capture.",
+  "primer": [
+   "/Users/zahary/m/dev/codetracer-python-recorder/README.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/US0028 - Configurable Python trace filters.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/adr/0001-file-level-single-responsibility.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/adr/0002-function-level-srp.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/adr/0003-test-suite-governance.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/adr/0004-error-handling-policy.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/adr/0005-python-recorder-db-backend-integration.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/adr/0006-codetracer-python-recorder-pypi-release.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/adr/0007-io-capture.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/adr/0008-line-aware-io-capture.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/adr/0009-configurable-trace-filters.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/adr/0010-codetracer-python-recorder-benchmarking.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/adr/0011-codetracer-architecture-refactor.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/adr/0012-balanced-call-stack-events.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/adr/0013-reliable-module-name-derivation.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/adr/0014-module-call-event-naming.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/adr/0015-balanced-toplevel-lifecycle-and-trace-gating.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/adr/0016-module-name-resolution-via-globals-name.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/adr/0017-recorder-exit-code-policy.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/balanced-call-stack-events-implementation-plan.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/balanced-call-stack-events-implementation-plan.status.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/capture-output-implementation-plan.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/code-object.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/codetracer-architecture-refactor-implementation-plan.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/codetracer-architecture-refactor-implementation-plan.status.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/codetracer-architecture-refactor-milestone-4-retrospective.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/codetracer-python-benchmarking-implementation-plan.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/codetracer-python-recorder-pypi-release-checklist.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/codetracer-python-recorder-pypi-release-implementation-plan.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/codetracer-python-recorder-pypi-release-implementation-plan.status.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/codetracer-python-recorder-release-operations.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/configurable-trace-filters-implementation-plan.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/configurable-trace-filters-implementation-plan.status.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/design-001.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/error-handling-implementation-plan.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/error-handling-implementation-plan.status.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/file-level-srp-refactor-plan.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/file-level-srp-refactor-plan.status.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/function-level-srp-refactor-plan.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/function-level-srp-refactor-plan.status.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/io-capture-line-proxy-implementation-plan.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/io-capture-line-proxy-implementation-plan.status.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/module-call-event-naming-implementation-plan.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/module-call-event-naming-implementation-plan.status.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/module-name-resolution-deep-review.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/module-name-resolution-globals-implementation-plan.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/module-name-resolution-globals-implementation-plan.status.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/only-real-filenames.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/py-api-001.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/python-recorder-db-backend-implementation-plan.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/python-recorder-db-backend-implementation-plan.status.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/recorder-exit-code-policy-implementation-plan.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/recorder-exit-code-policy-implementation-plan.status.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/reliable-module-name-derivation-implementation-plan.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/reliable-module-name-derivation-implementation-plan.status.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/test-design-001.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/test-suite-coverage-plan.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/test-suite-coverage-plan.status.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/test-suite-improvement-plan.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/test-suite-improvement-plan.status.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/toplevel-exit-and-trace-gating-implementation-plan.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/toplevel-exit-and-trace-gating-implementation-plan.status.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/design-docs/value-capture.md",
+   "/Users/zahary/m/dev/codetracer-python-recorder/AUDIT-CTFS-2026-05.md"
+  ],
+  "est_tokens": 99472,
+  "seams": [
+   "codetracer-trace-format-spec",
+   "codetracer-specs"
+  ],
+  "notes": "Implementation-plan/.status.md files in design-docs are work plans; ADRs and value-capture.md/design-001.md are the design core. .archive/ is stale."
+ },
+ {
+  "name": "codetracer-recorders-ctfs-audits",
+  "repo": "20+ codetracer-*-recorder repos",
+  "rationale": "Cross-implementation conformance auditor: reviews the May-2026 CTFS (trace container) audits of every recorder for consistent findings against the trace-format spec.",
+  "primer": [
+   "/Users/zahary/m/dev/codetracer-trace-format-spec/README.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/codetracer-cairo-recorder/AUDIT-CTFS-2026-05.md",
+   "/Users/zahary/m/dev/codetracer-cardano-recorder/AUDIT-CTFS-2026-05.md",
+   "/Users/zahary/m/dev/codetracer-circom-recorder/AUDIT-CTFS-2026-05.md",
+   "/Users/zahary/m/dev/codetracer-evm-recorder/AUDIT-CTFS-2026-05.md",
+   "/Users/zahary/m/dev/codetracer-flow-recorder/AUDIT-CTFS-2026-05.md",
+   "/Users/zahary/m/dev/codetracer-fuel-recorder/AUDIT-CTFS-2026-05.md",
+   "/Users/zahary/m/dev/codetracer-js-recorder/AUDIT-CTFS-2026-05.md",
+   "/Users/zahary/m/dev/codetracer-leo-recorder/AUDIT-CTFS-2026-05.md",
+   "/Users/zahary/m/dev/codetracer-miden-recorder/AUDIT-CTFS-2026-05.md",
+   "/Users/zahary/m/dev/codetracer-move-recorder/AUDIT-CTFS-2026-05.md",
+   "/Users/zahary/m/dev/codetracer-php-recorder/AUDIT-CTFS-2026-05.md",
+   "/Users/zahary/m/dev/codetracer-polkavm-recorder/AUDIT-CTFS-2026-05.md",
+   "/Users/zahary/m/dev/codetracer-ruby-recorder/AUDIT-CTFS-2026-05.md",
+   "/Users/zahary/m/dev/codetracer-shell-recorders/AUDIT-CTFS-2026-05.md",
+   "/Users/zahary/m/dev/codetracer-solana-recorder/AUDIT-CTFS-2026-05.md",
+   "/Users/zahary/m/dev/codetracer-ton-recorder/AUDIT-CTFS-2026-05.md",
+   "/Users/zahary/m/dev/codetracer-wasm-recorder/AUDIT-CTFS-2026-05.md",
+   "/Users/zahary/m/dev/codetracer-wasmi-recorder/AUDIT-CTFS-2026-05.md"
+  ],
+  "est_tokens": 102574,
+  "seams": [
+   "codetracer-trace-format-spec",
+   "codetracer-specs"
+  ],
+  "notes": "Audit snapshot dated 2026-05-02; findings may be stale vs. current recorders (python/native audits live in their own clusters). One file per recorder, very uniform."
+ },
+ {
+  "name": "codetracer-recorder-satellites",
+  "repo": "codetracer-wasm-recorder, wasm-instrumenter, beam/js/ruby/shell recorders, launcher, verno, tracing-formats-benchmarks",
+  "rationale": "Polyglot tooling reviewer: reviews the smaller recorder/tool docs (wazero-fork rationale, BEAM/JS recorder docs, launcher packaging and size caps, Verno/Noir verification, trace-format benchmarks).",
+  "primer": [],
+  "files": [
+   "/Users/zahary/m/dev/codetracer-wasm-recorder/AGENTS.md",
+   "/Users/zahary/m/dev/codetracer-wasm-recorder/RATIONALE.md",
+   "/Users/zahary/m/dev/codetracer-wasm-recorder/README.md",
+   "/Users/zahary/m/dev/codetracer-wasm-recorder/site/content/specs.md",
+   "/Users/zahary/m/dev/codetracer-wasm-instrumenter/AGENTS.md",
+   "/Users/zahary/m/dev/codetracer-wasm-instrumenter/README.md",
+   "/Users/zahary/m/dev/codetracer-beam-recorder/docs/README.md",
+   "/Users/zahary/m/dev/codetracer-beam-recorder/docs/cli.md",
+   "/Users/zahary/m/dev/codetracer-beam-recorder/docs/ctfs-output.md",
+   "/Users/zahary/m/dev/codetracer-beam-recorder/docs/known-limitations.md",
+   "/Users/zahary/m/dev/codetracer-beam-recorder/docs/launch-targets.md",
+   "/Users/zahary/m/dev/codetracer-beam-recorder/docs/manifest-schema.md",
+   "/Users/zahary/m/dev/codetracer-beam-recorder/docs/mix-integration.md",
+   "/Users/zahary/m/dev/codetracer-beam-recorder/docs/module-filters.md",
+   "/Users/zahary/m/dev/codetracer-beam-recorder/docs/rebar3-integration.md",
+   "/Users/zahary/m/dev/codetracer-beam-recorder/docs/source-maps.md",
+   "/Users/zahary/m/dev/codetracer-beam-recorder/docs/web-request-spans.md",
+   "/Users/zahary/m/dev/codetracer-beam-recorder/AGENTS.md",
+   "/Users/zahary/m/dev/codetracer-js-recorder/docs/origin-instrumentation.md",
+   "/Users/zahary/m/dev/codetracer-js-recorder/docs/web-request-spans.md",
+   "/Users/zahary/m/dev/codetracer-js-recorder/AGENTS.md",
+   "/Users/zahary/m/dev/codetracer-launcher/AGENTS.md",
+   "/Users/zahary/m/dev/codetracer-launcher/README.md",
+   "/Users/zahary/m/dev/codetracer-launcher/docs/contributors/architecture.md",
+   "/Users/zahary/m/dev/codetracer-launcher/docs/m10-acceptance-procedure.md",
+   "/Users/zahary/m/dev/codetracer-launcher/docs/publishing.md",
+   "/Users/zahary/m/dev/codetracer-launcher/docs/recorder-packaging.md",
+   "/Users/zahary/m/dev/codetracer-launcher/packaging/README.md",
+   "/Users/zahary/m/dev/codetracer-launcher/packaging/composer/README.md",
+   "/Users/zahary/m/dev/codetracer-launcher/packaging/hex/README.md",
+   "/Users/zahary/m/dev/codetracer-launcher/packaging/npm/README.md",
+   "/Users/zahary/m/dev/codetracer-launcher/packaging/pypi/README.md",
+   "/Users/zahary/m/dev/codetracer-launcher/packaging/recorder-templates/README.md",
+   "/Users/zahary/m/dev/codetracer-launcher/packaging/recorder-workflow-overrides/README.md",
+   "/Users/zahary/m/dev/codetracer-launcher/packaging/rubygems/README.md",
+   "/Users/zahary/m/dev/verno/docs/src/README.md",
+   "/Users/zahary/m/dev/verno/docs/src/SUMMARY.md",
+   "/Users/zahary/m/dev/verno/docs/src/additional_features.md",
+   "/Users/zahary/m/dev/verno/docs/src/getting_started.md",
+   "/Users/zahary/m/dev/verno/docs/src/limitations.md",
+   "/Users/zahary/m/dev/verno/docs/src/machine_readable_reports.md",
+   "/Users/zahary/m/dev/verno/docs/src/specification_syntax.md",
+   "/Users/zahary/m/dev/verno/docs/src/specifications/README.md",
+   "/Users/zahary/m/dev/verno/docs/src/specifications/ghost_functions.md",
+   "/Users/zahary/m/dev/verno/docs/src/specifications/pre_and_postconditions.md",
+   "/Users/zahary/m/dev/verno/docs/src/specifications/quantifiers.md",
+   "/Users/zahary/m/dev/verno/docs/src/specifications/recursion_and_loops.md",
+   "/Users/zahary/m/dev/verno/docs/src/unconstrained_support.md",
+   "/Users/zahary/m/dev/verno/conformance/codetracer-payload/PROVENANCE.md",
+   "/Users/zahary/m/dev/tracing-formats-benchmarks/AGENTS.md",
+   "/Users/zahary/m/dev/tracing-formats-benchmarks/BENCHMARKING.md",
+   "/Users/zahary/m/dev/tracing-formats-benchmarks/REPORT.md",
+   "/Users/zahary/m/dev/tracing-formats-benchmarks/docs/cas-and-chunk-dict-experiments.md",
+   "/Users/zahary/m/dev/tracing-formats-benchmarks/docs/vortex-research.md",
+   "/Users/zahary/m/dev/codetracer-ruby-recorder/README.md",
+   "/Users/zahary/m/dev/codetracer-trace-format-nim/README.md",
+   "/Users/zahary/m/dev/codetracer-trace-format-nim/AGENTS.md"
+  ],
+  "est_tokens": 134866,
+  "seams": [
+   "codetracer-trace-format-spec",
+   "codetracer-specs",
+   "codetracer-recorders-ctfs-audits"
+  ],
+  "notes": "Heterogeneous bundle; split by repo if needed. wasm-recorder is a wazero fork: only AGENTS.md/RATIONALE.md/specs.md are CodeTracer-specific (site/ docs are upstream). tracing-formats-benchmarks/results (95K tok) are generated outputs, excluded; the remaining ~12 recorder repos (cairo, cardano, circom, evm, flow, fuel, leo, miden, move, php, polkavm, solana, ton) have only README + AUDIT docs."
+ },
+ {
+  "name": "blocktracer-explorer-and-pipeline",
+  "repo": "blocktracer",
+  "rationale": "Blockchain-explorer and data-pipeline architect: reviews chain capture, data contract, production data plane, desktop continuity, explorer components and deployment.",
+  "primer": [
+   "/Users/zahary/m/dev/blocktracer/AGENTS.md",
+   "/Users/zahary/m/dev/blocktracer/README.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/blocktracer/DEPLOY.md",
+   "/Users/zahary/m/dev/blocktracer/docs/CHAIN-CAPTURE.md",
+   "/Users/zahary/m/dev/blocktracer/docs/DESIGN-DIVERGENCES-WEB.md",
+   "/Users/zahary/m/dev/blocktracer/docs/DESKTOP-CONTINUITY.md",
+   "/Users/zahary/m/dev/blocktracer/docs/EXPLORER-COMPONENTS.md",
+   "/Users/zahary/m/dev/blocktracer/docs/EXPLORER-TINT.md",
+   "/Users/zahary/m/dev/blocktracer/docs/FRAME-ANCHORS-AND-SEEKING.md",
+   "/Users/zahary/m/dev/blocktracer/docs/High-Mem-Server-Development.md",
+   "/Users/zahary/m/dev/blocktracer/docs/NOIR-COVERAGE.md",
+   "/Users/zahary/m/dev/blocktracer/docs/NOIR-RECORDER-DEFECTS.md",
+   "/Users/zahary/m/dev/blocktracer/docs/PRODUCTION-DATA-PLANE.md",
+   "/Users/zahary/m/dev/blocktracer/docs/Publish-Rehearsal.md",
+   "/Users/zahary/m/dev/blocktracer/docs/Reader-Block-Access-Restructure.md",
+   "/Users/zahary/m/dev/blocktracer/docs/Replay-Toolchain-Artifacts.md",
+   "/Users/zahary/m/dev/blocktracer/docs/WEB-IDE-RESEMBLANCE.md",
+   "/Users/zahary/m/dev/blocktracer/docs/data-contract.md",
+   "/Users/zahary/m/dev/blocktracer/conformance-kit/README.md",
+   "/Users/zahary/m/dev/blocktracer/reviews/QUEUED-DECISIONS.md",
+   "/Users/zahary/m/dev/blocktracer/tools/capture/README.md",
+   "/Users/zahary/m/dev/blocktracer/tools/journeys/README.md"
+  ],
+  "est_tokens": 145209,
+  "seams": [
+   "codetracer-specs (BlockTracer threat model, prestate-ledger gate)",
+   "aztec-avm-runtime-core-design",
+   "blocksense-specs",
+   "codetracer-trace-format-spec"
+  ],
+  "notes": "Excluded: tools/visual-review-brief.md (130K, generated review brief), .claude/worktrees/* (665K, duplicated agent worktrees), reviews/rounds (UI review round logs). The ~25 bt-*/blocktracer-* sibling dirs in ~/m/dev are worktrees of this repo."
+ },
+ {
+  "name": "aztec-avm-runtime-core-design",
+  "repo": "aztec-avm-runtime",
+  "rationale": "ZK-VM/Aztec protocol and wasm-runtime engineer: reviews the trace ABI, reactor, writer seam, boundary/join shapes, world state and nested-call model for the AVM-to-CodeTracer trace pipeline.",
+  "primer": [
+   "/Users/zahary/m/dev/aztec-avm-runtime/AGENTS.md",
+   "/Users/zahary/m/dev/aztec-avm-runtime/README.md",
+   "/Users/zahary/m/dev/aztec-avm-runtime/CAMPAIGN-BRIEF.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/aztec-avm-runtime/TRACE-ABI.md",
+   "/Users/zahary/m/dev/aztec-avm-runtime/REACTOR-ABI.md",
+   "/Users/zahary/m/dev/aztec-avm-runtime/WRITER-SEAM.md",
+   "/Users/zahary/m/dev/aztec-avm-runtime/BOUNDARY-SHAPE.md",
+   "/Users/zahary/m/dev/aztec-avm-runtime/JOIN-SHAPE.md",
+   "/Users/zahary/m/dev/aztec-avm-runtime/WORLD-STATE.md",
+   "/Users/zahary/m/dev/aztec-avm-runtime/NESTED-CALLS.md",
+   "/Users/zahary/m/dev/aztec-avm-runtime/SOURCE-MAPPING.md",
+   "/Users/zahary/m/dev/aztec-avm-runtime/CARRY-LEDGER.md",
+   "/Users/zahary/m/dev/aztec-avm-runtime/BOTH-HALVES.md",
+   "/Users/zahary/m/dev/aztec-avm-runtime/FALLBACK.md"
+  ],
+  "est_tokens": 90716,
+  "seams": [
+   "codetracer-trace-format-spec",
+   "blocktracer-explorer-and-pipeline",
+   "aztec-avm-runtime-private-and-browser"
+  ],
+  "notes": "CAMPAIGN-BRIEF.md is 62K tokens (primer, counted separately). Excluded: REUSE-INVENTORY.md (58K inventory), DRIFT.md (31K drift ledger), PROVENANCE/PINS (bookkeeping), scratchpad/campaign (per-milestone impl/review logs, 322K tok), upstream/ (3.1M tok vendored Aztec), reference/ (historical Aztec protocol specs copy)."
+ },
+ {
+  "name": "aztec-avm-runtime-private-and-browser",
+  "repo": "aztec-avm-runtime",
+  "rationale": "Wallet/PXE and browser-runtime engineer: reviews private execution/trace, wallet boundary, local history, node host and browser packaging/gating.",
+  "primer": [
+   "/Users/zahary/m/dev/aztec-avm-runtime/AGENTS.md",
+   "/Users/zahary/m/dev/aztec-avm-runtime/README.md"
+  ],
+  "files": [
+   "/Users/zahary/m/dev/aztec-avm-runtime/PRIVATE-EXECUTION.md",
+   "/Users/zahary/m/dev/aztec-avm-runtime/PRIVATE-TRACE.md",
+   "/Users/zahary/m/dev/aztec-avm-runtime/WALLET-BOUNDARY.md",
+   "/Users/zahary/m/dev/aztec-avm-runtime/DEV-WALLET.md",
+   "/Users/zahary/m/dev/aztec-avm-runtime/LOCAL-HISTORY.md",
+   "/Users/zahary/m/dev/aztec-avm-runtime/CHAIN-LOOP.md",
+   "/Users/zahary/m/dev/aztec-avm-runtime/CONTRACT-DB.md",
+   "/Users/zahary/m/dev/aztec-avm-runtime/NODE-HOST.md",
+   "/Users/zahary/m/dev/aztec-avm-runtime/WORKER-NODE.md",
+   "/Users/zahary/m/dev/aztec-avm-runtime/BROWSER-GATE.md",
+   "/Users/zahary/m/dev/aztec-avm-runtime/BROWSER-PACKAGING.md"
+  ],
+  "est_tokens": 63937,
+  "seams": [
+   "aztec-avm-runtime-core-design",
+   "blocktracer-explorer-and-pipeline"
+  ],
+  "notes": ""
+ },
+ {
+  "name": "reproos-product-docs",
+  "repo": "reproos (+reproos-web-site)",
+  "rationale": "OS-image/installer engineer (NixOS/Fedora-style image building, TEE/attested images): reviews the ReproOS product repo docs: installer \"anywhere\" model, image metadata, container recipe, compatibility.",
+  "primer": [
+   "/Users/zahary/ah/voice-campaign/reproos/README.md"
+  ],
+  "files": [
+   "/Users/zahary/ah/voice-campaign/reproos/AGENTS.md",
+   "/Users/zahary/ah/voice-campaign/reproos/docs/anywhere-compatibility.md",
+   "/Users/zahary/ah/voice-campaign/reproos/docs/anywhere.md",
+   "/Users/zahary/ah/voice-campaign/reproos/docs/image-metadata.md",
+   "/Users/zahary/ah/voice-campaign/reproos/recipes/reproos-container/README.md",
+   "/Users/zahary/ah/voice-campaign/reproos/recipes/reproos-image/README.md",
+   "/Users/zahary/ah/voice-campaign/reproos/recipes/reproos-iso/README.md",
+   "/Users/zahary/ah/voice-campaign/reproos/tools/visual-review-brief.md",
+   "/Users/zahary/m/reprobuild-website-work/reproos-web-site/AGENTS.md",
+   "/Users/zahary/m/reprobuild-website-work/reproos-web-site/DEPLOY.md",
+   "/Users/zahary/m/reprobuild-website-work/reproos-web-site/README.md",
+   "/Users/zahary/m/reprobuild-website-work/reproos-web-site/_DESIGN-RULES.md"
+  ],
+  "est_tokens": 24653,
+  "seams": [
+   "reprobuild-specs (ReproOS spec lives in reprobuild-pm)",
+   "agent-harbor (ReproOS-Integration, AgentHarborOS)",
+   "nixos-modules"
+  ],
+  "notes": "No ~/m/dev checkout of reproos (the toml entry exists, checkout is not present); newest copy found is ~/ah/voice-campaign/reproos (branch voice-campaign, 2026-10-29); ~/m/ro-ah/reproos is older. tools/visual-review-brief.md is a generated brief (remove if undesired)."
+ },
+ {
+  "name": "website-design-system-and-sites",
+  "repo": "website-design-system, reprobuild-web-site, isonim-web-site, codetracer-design-system",
+  "rationale": "Brand/design-systems lead: reviews the shared website design system, per-brand accents and the site specs for consistency.",
+  "primer": [
+   "/Users/zahary/m/manager/website-design-system/README.md"
+  ],
+  "files": [
+   "/Users/zahary/m/manager/website-design-system/shared.md",
+   "/Users/zahary/m/manager/website-design-system/brands/_new-product.md",
+   "/Users/zahary/m/manager/website-design-system/brands/codetracer.md",
+   "/Users/zahary/m/manager/website-design-system/brands/reprobuild.md",
+   "/Users/zahary/m/manager/website-design-system/brands/reproos.md",
+   "/Users/zahary/m/dev/reprobuild-web-site/DEPLOY.md",
+   "/Users/zahary/m/dev/reprobuild-web-site/README.md",
+   "/Users/zahary/m/dev/codetracer-design-system/docs/DESIGN-DIVERGENCES.md",
+   "/Users/zahary/m/dev/web-site-prototypes/README.md"
+  ],
+  "est_tokens": 19561,
+  "seams": [
+   "isonim-pm (Marketing)",
+   "reprobuild-pm (Marketing)"
+  ],
+  "notes": "Marketing/design rather than engineering specs: low priority. isonim-web-site (42K tok of public docs: api/concepts/guides) lives only in ~/m/manager and is user documentation, not design."
+ },
+ {
+  "name": "ah-architecture-and-security-model",
+  "repo": "agent-harbor (docs/)",
+  "rationale": "Security reviewer / systems architect: reviews the component architecture, security model, threat model, sandbox-isolation testing and command-tracing integration design.",
+  "primer": [
+   "/Users/zahary/ah/dev/agent-harbor/AGENTS.md"
+  ],
+  "files": [
+   "/Users/zahary/ah/dev/agent-harbor/docs/Component-Architecture.md",
+   "/Users/zahary/ah/dev/agent-harbor/docs/Security-Model.md",
+   "/Users/zahary/ah/dev/agent-harbor/docs/Security-Review-Threat-Model.md",
+   "/Users/zahary/ah/dev/agent-harbor/docs/M4-Command-Tracing-Integration-Design.md",
+   "/Users/zahary/ah/dev/agent-harbor/docs/Sandbox-Isolation-Testing.md",
+   "/Users/zahary/ah/dev/agent-harbor/docs/architecture/agent-integration-architecture.md",
+   "/Users/zahary/ah/dev/agent-harbor/docs/Database-Migrations.md",
+   "/Users/zahary/ah/dev/agent-harbor/docs/PostgreSQL-Deployment.md",
+   "/Users/zahary/ah/dev/agent-harbor/docs/PostgreSQL-Backup-Recovery.md"
+  ],
+  "est_tokens": 87863,
+  "seams": [
+   "agent-harbor specs (Restricted-Sessions, Credential-Threat-Model, Sandboxing)"
+  ],
+  "notes": "POSSIBLE OVERLAP with the agent-harbor clustering agent (scope \"agent-harbor specs\", probably specs/ and platform/specs/): confirm before launching. docs/ totals 1.16M tok; docs/research (531K) and AgentHarborFS-Overhead-Research-Log (83K) are logs, excluded. Component-Architecture.md may be stale relative to specs/."
+ },
+ {
+  "name": "ah-security-review-reports",
+  "repo": "agent-harbor (docs/)",
+  "rationale": "Application-security auditor: re-reviews the point-in-time M8-M16 security review reports for unresolved findings against the current code/specs.",
+  "primer": [
+   "/Users/zahary/ah/dev/agent-harbor/docs/Security-Review-Threat-Model.md"
+  ],
+  "files": [
+   "/Users/zahary/ah/dev/agent-harbor/docs/M10-SEC-Security-Review-Report.md",
+   "/Users/zahary/ah/dev/agent-harbor/docs/M11-SEC-Security-Review-Report.md",
+   "/Users/zahary/ah/dev/agent-harbor/docs/M12-SEC-Security-Review-Report.md",
+   "/Users/zahary/ah/dev/agent-harbor/docs/M13-SEC-Security-Review-Report.md",
+   "/Users/zahary/ah/dev/agent-harbor/docs/M14-SEC-Security-Review-Report.md",
+   "/Users/zahary/ah/dev/agent-harbor/docs/M15-SEC-Security-Review-Report.md",
+   "/Users/zahary/ah/dev/agent-harbor/docs/M16-SEC-Security-Review-Report.md",
+   "/Users/zahary/ah/dev/agent-harbor/docs/M8-SEC-Security-Review-Report.md",
+   "/Users/zahary/ah/dev/agent-harbor/docs/M9-SEC-Security-Review-Report.md"
+  ],
+  "est_tokens": 99854,
+  "seams": [
+   "ah-architecture-and-security-model"
+  ],
+  "notes": "Point-in-time reports (M8-M16, some milestones missing: M15 present?) - stale by construction; useful only to check findings were closed. Lowest priority."
+ },
+ {
+  "name": "ah-lib-workflows-and-skills",
+  "repo": "agent-harbor (ah-lib/)",
+  "rationale": "Prompt/agent-workflow engineer: reviews the shipped agent library (workflows, roles, review agents, skills, guides, system prompts) for coherence and policy consistency.",
+  "primer": [
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/README.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/AGENTS.md"
+  ],
+  "files": [
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/specs/Feature-Catalog.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/specs/Issue-Files.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/specs/Milestones-Files.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/guides/AI-Development-Guide.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/guides/Authoring-Prose-For-Agents.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/guides/Commercialization-And-Marketing-Playbook.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/guides/Configuring-Issue-Filing.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/guides/Content-Authoring-Guide.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/guides/Iterative-Planning-Pattern.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/guides/Recording-Issues.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/guides/Spec-Driven-Development.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/guides/Testing-Architecture.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/guides/Visual-Design-Iteration.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/agents/Implementation-Agent.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/agents/Manager-Agent.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/review-agents/Accessibility-Reviewer.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/review-agents/Architecture-Layering-Reviewer.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/review-agents/Code-Review-Agents-Overview.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/review-agents/Compatibility-Policy-Reviewer.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/review-agents/Concurrency-Reviewer.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/review-agents/Corner-Cases-Reviewer.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/review-agents/Dependency-Hygiene-Reviewer.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/review-agents/Duplication-DRY-Reviewer.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/review-agents/Goal-Adherence-Reviewer.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/review-agents/Idioms-Conventions-Reviewer.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/review-agents/Performance-Reviewer.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/review-agents/Security-Access-Control-Reviewer.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/review-agents/Security-Auth-Reviewer.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/review-agents/Security-Execution-Boundaries-Reviewer.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/review-agents/Security-Injection-Reviewer.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/review-agents/Security-Lifecycle-Reviewer.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/review-agents/Security-Reviewer.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/review-agents/Security-Secrets-Reviewer.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/review-agents/Shared-Review-Harness.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/review-agents/Test-Integrity-Reviewer.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/skills/Accounting-Operations.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/skills/Agentic-Development-With-Agent-Harbor.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/skills/Blind-Persona-Testing.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/skills/Commercialization-Research.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/skills/Design-First-Product-Development.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/skills/Desktop-Automation.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/skills/Figma-Wireframing.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/skills/Logo-Design.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/skills/Marketing-Operations.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/skills/Onboard-Project-VM.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/skills/Website-Prototyping.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/workflows/README.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/workflows/coherence-refinement.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/workflows/commercialization-playbook.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/workflows/feature-discovery-expand.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/workflows/feature-discovery.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/workflows/feature-elaboration.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/workflows/manager-opaque-mode.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/workflows/manager-transparent-mode.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/workflows/market-research-competitive.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/workflows/market-research-precedents.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/workflows/marketing-ops-cycle.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/workflows/milestone-format-cleanup.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/workflows/milestone-plan-review.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/workflows/milestone-planning.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/workflows/persona-blind-test.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/workflows/repo-init.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/workflows/research-review.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/workflows/spec-api.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/workflows/spec-architecture.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/workflows/spec-generation.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/workflows/spec-prd.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/workflows/subagent-feature-discovery.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/workflows/subagent-milestone-execution.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/workflows/subagent-plan-refinement.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/workflows/subagent-spec-refinement.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/AH-full-system-prompt.md",
+   "/Users/zahary/ah/dev/agent-harbor/ah-lib/AH-lite-system-prompt.md"
+  ],
+  "est_tokens": 154654,
+  "seams": [
+   "agent-harbor specs",
+   "metacraft-dev-guidelines"
+  ],
+  "notes": "Prompts/workflows, not design specs; value is in consistency review. agent-harbor-public/ah-lib is a published mirror that differs (155K tok): do not bundle both. ah-lib/workflows contains .ts alongside .md (only .md bundled)."
+ }
+]

@@ -383,8 +383,10 @@ pub type IndexStore = Arc<dyn SessionIndexStore>;
 /// creates the segment and FTS5 tables, takes 0.2-0.45 s, and longer in a
 /// debug build or on a loaded host. A bound of 2 s covers that first start
 /// and still answers "not ready" well before a client times out; a store
-/// that is migrating or rebuilding its segments (minutes on a large store)
-/// stays "not ready" for its whole run.
+/// that is migrating, or rebuilding its segment tables for other index
+/// features (minutes on a large store), stays "not ready" for its whole run.
+/// An upgrade from the previous segment format does not: the store serves at
+/// once and rebuilds in the background ([`start_segment_upgrade`]).
 const OPEN_GRACE: Duration = Duration::from_secs(2);
 
 /// An open that failed, as kept for the callers that follow it.
@@ -591,7 +593,44 @@ async fn open_index_store(state: &AppState) -> Result<IndexStore, ChatHistoryErr
     let backend =
         ah_local_db::history::open_history_backend_with(store, state.config.history_index_features)
             .await?;
+    if let ah_local_db::history::HistoryBackend::Paged(store) = &backend {
+        start_segment_upgrade(store.clone());
+    }
     Ok(backend.into_index_with(state.config.history_index_features))
+}
+
+/// Rebuild, in the background, the records of a `history.sqlite` that is
+/// being upgraded from the previous segment format
+/// (`specs/Encrypted-Chat-History-Database.md`, "A segment-format upgrade
+/// keeps search available"). The store already serves: a search reads both
+/// formats until the rebuild ends, so it never answers "still opening"
+/// because of it. Nothing when there is no upgrade. A rebuild that fails or
+/// stops (the process ends) resumes on the next open.
+fn start_segment_upgrade(store: ah_local_db::history::Fts5HistoryStore) {
+    tokio::spawn(async move {
+        match store.segment_upgrade_pending().await {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                warn!(error = %error, "session index: could not read the segment upgrade state");
+                return;
+            }
+        }
+        let started = Instant::now();
+        info!("session index: rebuilding the records of the previous segment format");
+        match store.finish_segment_upgrade().await {
+            Ok(done) => info!(
+                records = done.records,
+                segments = done.segments,
+                elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "session index: segment format upgrade finished"
+            ),
+            Err(error) => warn!(
+                error = %error,
+                "session index: the segment format upgrade stopped; the next open resumes it"
+            ),
+        }
+    });
 }
 
 /// The store for eager indexing, or `None` when eager indexing is off or the
@@ -1255,7 +1294,6 @@ async fn write_whole_entry(
     debug!(
         session_id,
         turns = prepared.turn_count(),
-        tokens = prepared.token_count(),
         "session index: wrote a whole entry"
     );
     Ok(())
@@ -2183,6 +2221,137 @@ mod tests {
             !is_opening(&state).await,
             "an aged failure lets the next open retry"
         );
+    }
+
+    /// An upgrade of `history.sqlite` from the previous segment format never
+    /// makes the session index answer "still opening"
+    /// (Encrypted-Chat-History-Database.md, "A segment-format upgrade keeps
+    /// search available"): the store is ready within the open's grace while
+    /// records are still in the previous format, every search meanwhile
+    /// finds every record, and the server rebuilds them in the background
+    /// until the previous tables are gone. The store is a real SQLCipher
+    /// `history.sqlite` beside a real `daemon.sqlite`, written in the
+    /// previous format by that format's kept writer; the sessions are
+    /// invented.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
+    async fn a_segment_format_upgrade_never_makes_the_index_still_opening() {
+        use ah_local_db::history::{Fts5HistoryStore, HISTORY_DATABASE_FILE_NAME};
+        // Five rebuild batches (`UPGRADE_BATCH_RECORDS` is 64), each after a
+        // pause of `SQLITE_WRITER_YIELD`: the rebuild outlasts the first
+        // look at the store by several hundred milliseconds.
+        const ENTRIES: usize = 300;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Arc::new(
+            ah_local_db::Database::open_sqlite_path(
+                &dir.path().join("daemon.sqlite"),
+                &ah_local_db::PoolConfig::default(),
+            )
+            .await
+            .expect("daemon.sqlite"),
+        );
+        let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+        let history_key = ah_local_db::history::history_database_key(
+            &ah_local_db::SymmetricKey::from_bytes([0x23; 32]),
+        );
+        let history_path = dir.path().join(HISTORY_DATABASE_FILE_NAME);
+        {
+            let previous = Fts5HistoryStore::open(&history_path, history_key.clone())
+                .await
+                .expect("history.sqlite");
+            let mut conn = db.pool().acquire().await.expect("conn");
+            for n in 0..ENTRIES {
+                let doc = SessionIndexDocument {
+                    org_id: org.clone(),
+                    session_id: format!("7a0c5e1e-0000-4000-8000-{n:012}"),
+                    metadata: ah_local_db::SessionIndexMetadata {
+                        title: format!("Fixture {n}"),
+                        agent: "codex".to_string(),
+                        created_at: "2026-11-27T10:00:00Z".to_string(),
+                        updated_at: "2026-11-27T11:00:00Z".to_string(),
+                        ..ah_local_db::SessionIndexMetadata::default()
+                    },
+                    entries: vec![ah_local_db::SessionIndexEntry {
+                        event_idx: Some(1),
+                        kind: ah_local_db::IndexedTurnKind::UserMessage,
+                        text: format!("the okapi grazed by the river, fixture {n}"),
+                        created_at: None,
+                    }],
+                    urls: Vec::new(),
+                    source_seq: 1,
+                };
+                previous.replace_session_index(&mut conn, &doc).await.expect("entry");
+            }
+            previous
+                .rewrite_in_previous_segment_format_for_tests()
+                .await
+                .expect("the previous format");
+            previous.pool().close().await;
+        }
+
+        let config = crate::ServerConfig {
+            deployment_mode: DeploymentMode::SingleUser,
+            ..crate::ServerConfig::default()
+        };
+        let mut state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        state.chat_history_keys = Arc::new(FixedKey);
+        state.db = Arc::clone(&db);
+        let store = match index_store_when_ready(&state, OPEN_GRACE).await {
+            Ok(store) => store,
+            Err(error) => panic!("the index was not ready within the open's grace: {error}"),
+        };
+        // A second connection to the same file, as another process would
+        // open it, to watch the rebuild.
+        let probe = Fts5HistoryStore::open(&history_path, history_key).await.expect("probe");
+        let previous_left = || async {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM history_segments WHERE format = 2")
+                .fetch_one(probe.pool())
+                .await
+                .expect("segments left")
+        };
+        assert!(
+            previous_left().await > 0,
+            "the index served before the rebuild ended"
+        );
+        let query = ah_local_db::SessionIndexQuery {
+            query: "okapi".to_string(),
+            agent: None,
+            limit: ENTRIES,
+        };
+        let mut conn = db.pool().acquire().await.expect("conn");
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut searched_during = 0usize;
+        loop {
+            let pending = probe.segment_upgrade_pending().await.expect("pending");
+            if let Err(error) = index_store(&state).await {
+                panic!("the index answered {error} during the upgrade");
+            }
+            let found = store.search_session_index(&mut conn, &org, &query).await.expect("search");
+            assert_eq!(found.hits.len(), ENTRIES, "every record is found");
+            if !pending {
+                break;
+            }
+            searched_during += 1;
+            assert!(
+                Instant::now() < deadline,
+                "the background rebuild never ended"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(searched_during > 0, "searched while the upgrade ran");
+        assert_eq!(previous_left().await, 0);
+        let left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'history_words_v2'",
+        )
+        .fetch_one(probe.pool())
+        .await
+        .expect("tables");
+        assert_eq!(left, 0, "the previous word table is dropped");
+        drop(conn);
+        probe.pool().close().await;
     }
 
     #[test]

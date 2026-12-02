@@ -8,14 +8,14 @@
 //! (`ah_extensions::apply_removed_disabled` / `clear_disabled` / `clear_all`) the REST
 //! reload path and the CLI both use, then merges the resulting org fragment
 //! (disabled + pinned) UNDER a higher-precedence repo layer that tries to
-//! re-enable the Extra — proving the pin is the fail-safe no higher layer can
+//! re-enable the Extension — proving the pin is the fail-safe no higher layer can
 //! resurrect.
 
 use ah_extensions::fragment::{
-    DisabledExtra, disabled_extras, disabled_key, effective_enabled_set, enabled_key,
+    DisabledExtension, disabled_extensions, disabled_key, effective_enabled_set, enabled_key,
 };
 use ah_extensions::{
-    ExtrasFragment, RemovalRemediation, apply_removed_disabled, clear_all, clear_disabled,
+    ExtensionsFragment, RemovalRemediation, apply_removed_disabled, clear_all, clear_disabled,
     has_enabled_key,
 };
 use config_core::paths::Paths;
@@ -26,7 +26,7 @@ use tempfile::TempDir;
 /// The org's `extensions` fragment as an org/team enabled it (the enablement row the
 /// removal fail-safe protects).
 fn enabled_org_fragment(name: &str) -> (J, Vec<String>) {
-    let mut frag = ExtrasFragment::new();
+    let mut frag = ExtensionsFragment::new();
     frag.set_enabled(name, true);
     frag.into_parts()
 }
@@ -48,7 +48,7 @@ fn verify_removal_pins_disabled_key_with_remediation() {
     const NAME: &str = "figma-bridge";
 
     // ── Removal → disabled ──────────────────────────────────────────────────
-    // An org enabled the Extra; an admin removes it. The transition sets and pins
+    // An org enabled the Extension; an admin removes it. The transition sets and pins
     // `disabled`, carries the admin remediation, and leaves the enabling key.
     let (mut document, mut enforced) = enabled_org_fragment(NAME);
     assert!(has_enabled_key(&document, NAME));
@@ -59,9 +59,9 @@ fn verify_removal_pins_disabled_key_with_remediation() {
         NAME,
         &RemovalRemediation {
             reason: Some("removed from the offered catalog".to_string()),
-            remediation: Some("Install the replacement Extra.".to_string()),
+            remediation: Some("Install the replacement Extension.".to_string()),
             remediation_file: Some(format!("ah-db://acme|team-a/{NAME}")),
-            markdown: Some("## Gone\nInstall the replacement Extra.".to_string()),
+            markdown: Some("## Gone\nInstall the replacement Extension.".to_string()),
         },
     );
 
@@ -81,15 +81,15 @@ fn verify_removal_pins_disabled_key_with_remediation() {
     assert!(!enforced.contains(&enabled_key(NAME)));
 
     // The disabled reader projects the full state (used by the resolver + card).
-    let disabled = disabled_extras(&document);
+    let disabled = disabled_extensions(&document);
     assert_eq!(
         disabled[NAME],
-        DisabledExtra {
+        DisabledExtension {
             name: NAME.to_string(),
             reason: Some("removed from the offered catalog".to_string()),
-            remediation: Some("Install the replacement Extra.".to_string()),
+            remediation: Some("Install the replacement Extension.".to_string()),
             remediation_file: Some(format!("ah-db://acme|team-a/{NAME}")),
-            markdown: Some("## Gone\nInstall the replacement Extra.".to_string()),
+            markdown: Some("## Gone\nInstall the replacement Extension.".to_string()),
         }
     );
 
@@ -105,7 +105,7 @@ fn verify_removal_pins_disabled_key_with_remediation() {
     );
     // (the reason on the original document is unchanged — checked above)
 
-    // ── The pin is the fail-safe: a higher layer cannot resurrect the Extra ──
+    // ── The pin is the fail-safe: a higher layer cannot resurrect the Extension ──
     let dir = TempDir::new().unwrap();
     let paths = empty_paths(&dir);
     let org_layer = config_core::InjectedLayer::with_fragment_and_pins(
@@ -115,14 +115,14 @@ fn verify_removal_pins_disabled_key_with_remediation() {
         enforced.clone(),
     );
     // A higher-precedence repo layer tries to re-enable AND to clear disabled.
-    let mut repo = ExtrasFragment::new();
+    let mut repo = ExtensionsFragment::new();
     repo.set_enabled(NAME, true).set_disabled(NAME, false);
     let repo_layer = repo.into_injected_layer(Scope::DbRepo);
 
     let resolved = load_all_with_injected(&paths, None, &[org_layer, repo_layer]).unwrap();
     // The org pin held during the merge: `disabled` stays `true`.
     assert_eq!(resolved.json["extensions"][NAME]["disabled"], J::Bool(true));
-    // And the Extra is therefore absent from the effective enabled set.
+    // And the Extension is therefore absent from the effective enabled set.
     assert!(!effective_enabled_set(&resolved.json).contains(NAME));
 
     // ── Re-add clears the disabled keys (enabling key resumes governing) ────
@@ -134,7 +134,7 @@ fn verify_removal_pins_disabled_key_with_remediation() {
     assert!(document["extensions"][NAME].get("remediation-file").is_none());
     assert!(document["extensions"][NAME].get("disabled-md").is_none());
     assert!(!enforced.contains(&disabled_key(NAME)));
-    // The enabling key is retained → the Extra is enabled again.
+    // The enabling key is retained → the Extension is enabled again.
     assert_eq!(document["extensions"][NAME]["enabled"], J::Bool(true));
     assert!(effective_enabled_set(&document).contains(NAME));
 

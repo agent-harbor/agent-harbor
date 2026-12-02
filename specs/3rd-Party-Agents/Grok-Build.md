@@ -1111,7 +1111,7 @@ is_retryable=false`, and `grok -p` exits 1 at once with "API error (status
   up to 15 attempts with growing backoff), which runs for minutes.
 
 🚧 **Open: a macOS hang.** A macOS device on release pin `54db4b6ed`
-running grok 1.0.70 (`ai --ah-lite -p hi grok`, which runs `ah grok
+running grok 1.0.70 (`ah grok
 --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation
 host -- -p hi`) hung until it was killed at 300 seconds, with the proxy
 logging `remote_proxy_path_refused` for requests on both xAI hosts (the

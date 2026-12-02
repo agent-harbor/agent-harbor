@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 
 use ah_extensions::builtin::InstalledWithBuiltins;
 use ah_extensions::manage::{
-    ExtrasScope, TrustPolicy, UnsignedDisposition, install_extra, store_dir_for,
+    ExtensionsScope, TrustPolicy, UnsignedDisposition, install_extra, store_dir_for,
 };
 use ah_extensions::site_pack::{SitePackSource, find_site_pack};
 use ah_extensions::{PublisherIdentity, Registry, extensions_store_roots, load_extension};
@@ -157,7 +157,7 @@ fn site_pack_descriptor_validated_on_install() {
             &cfg,
             &name,
             Some(&src),
-            ExtrasScope::User,
+            ExtensionsScope::User,
             None,
             &allow_unsigned(),
         );
@@ -187,7 +187,7 @@ fn site_pack_descriptor_validated_on_install() {
         &cfg,
         "shop-tools",
         Some(&src),
-        ExtrasScope::User,
+        ExtensionsScope::User,
         None,
         &allow_unsigned(),
     )
@@ -247,7 +247,7 @@ fn site_pack_descriptor_validated_on_install() {
             &cfg,
             "broken-tools",
             Some(&broken),
-            ExtrasScope::User,
+            ExtensionsScope::User,
             None,
             &allow_unsigned()
         )
@@ -278,7 +278,7 @@ fn marketplace_pack_is_signed_until_its_bytes_change() {
         &cfg,
         "shop-tools",
         None,
-        ExtrasScope::User,
+        ExtensionsScope::User,
         Some(&market),
         &TrustPolicy {
             unsigned: UnsignedDisposition::Refuse,
@@ -406,7 +406,7 @@ fn bundled_packs_are_offered_and_checked_only_once_enabled() {
 fn names(
     packs: &[(
         String,
-        Result<ah_extensions::site_pack::ResolvedSitePack, ah_extensions::ExtraError>,
+        Result<ah_extensions::site_pack::ResolvedSitePack, ah_extensions::ExtensionError>,
     )],
 ) -> Vec<&str> {
     packs.iter().map(|(name, _)| name.as_str()).collect()

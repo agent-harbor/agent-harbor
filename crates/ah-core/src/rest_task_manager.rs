@@ -922,6 +922,14 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        // A runner's report to its daemon (Agent Session Supervision §3.3),
+        // never served; one that reaches a client is only noted.
+        ah_rest_api_contract::SessionEvent::RunnerReport(_) => SessionEvent::Log {
+            level: LogLevel::Debug,
+            message: "a runner report".to_string(),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
     }
 }
 
@@ -1045,7 +1053,7 @@ pub fn create_task_request_for_launch(
         delivery: None,
         output,
         task_executor: None, // Uses default (native for API)
-        extras: None,
+        extensions: None,
         manager: None,
         labels: std::collections::HashMap::new(),
         webhooks: vec![],

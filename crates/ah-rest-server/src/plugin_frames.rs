@@ -30,8 +30,9 @@ use ah_plugin_protocol::messages::{
     PanelTuiFrameParams, PanelWebFrameParams, SlotFrameParams, SlotUpsertParams,
 };
 use ah_plugin_protocol::relay::{
-    HostPlugin, HostStatePayload, SLOT_UPSERT_EVENT, SseEvent, activity_state_to_sse,
-    host_state_to_sse, inbox_state_to_sse, slot_frame_to_sse, slot_upsert_to_sse, tui_frame_to_sse,
+    HostPlugin, HostStatePayload, SLOT_UPSERT_EVENT, SseEvent, VIEWER_INTENT_EVENT,
+    activity_state_to_sse, host_state_to_sse, inbox_state_to_sse, slot_frame_to_sse,
+    slot_upsert_to_sse, tui_frame_to_sse,
 };
 use axum::{
     Extension, Json, Router,
@@ -355,7 +356,7 @@ pub enum ViewerLine {
 /// `slot/upsert` that names one (protocol 1.4), else `None` (every viewer of
 /// the tenant receives it).
 pub fn addressed_viewer(event: &SseEvent) -> Option<String> {
-    if event.event != SLOT_UPSERT_EVENT {
+    if event.event != SLOT_UPSERT_EVENT && event.event != VIEWER_INTENT_EVENT {
         return None;
     }
     serde_json::from_str::<serde_json::Value>(&event.data)
@@ -701,6 +702,31 @@ impl PluginFrameHub {
             }
         }
         any
+    }
+
+    /// Send a granted intent of the `viewed` path to `viewer`, the viewer that
+    /// showed the widget it came from (`specs/Intents.md` § Where the layer
+    /// runs). It reaches that viewer's stream alone. `false` when `tenant` holds
+    /// no open of `viewer` or no stream is listening, so nothing was delivered.
+    pub fn push_viewer_intent(
+        &self,
+        tenant: &str,
+        viewer: &str,
+        intent: &ah_core::dashboard_wire::ViewerIntent,
+    ) -> bool {
+        // The viewer must hold a widget open in this tenant: an intent is only
+        // for a viewer that is showing one.
+        let opens = self.opens.lock().expect("plugin viewer opens");
+        if !opens.opens.keys().any(|(t, v, _)| t == tenant && v == viewer) {
+            return false;
+        }
+        let event = SseEvent {
+            event: VIEWER_INTENT_EVENT.to_string(),
+            data: serde_json::json!({ "viewer": viewer, "intent": intent }).to_string(),
+        };
+        let mut map = self.tenants.lock().expect("plugin frame hub tenants");
+        let channels = map.entry(tenant.to_string()).or_insert_with(TenantChannels::new);
+        channels.tui.send(event).is_ok()
     }
 
     /// The host said `hello` to the `targets` tenants with `plugins`: it is up,
@@ -1342,13 +1368,33 @@ pub async fn post_plugin_intent(
         "url": request.url,
         "viewer": request.viewer,
     });
-    match crate::plugin_intents::decide(
+    match crate::plugin_intent_grants::decide_with_grants(
+        crate::plugin_tenancy::current_plugin_db(),
         Some("tenant"),
         Some(&tenant),
         &params,
-        &crate::plugin_intents::NoLinks,
-    ) {
+    )
+    .await
+    {
         crate::plugin_intents::IntentLine::Answer { result, .. } => Json(*result).into_response(),
+        crate::plugin_intents::IntentLine::Deliver {
+            viewer,
+            intent,
+            result,
+            ..
+        } => Json(crate::plugin_intents::answer_viewed(
+            &tenant, &viewer, &intent, *result,
+        ))
+        .into_response(),
+        crate::plugin_intents::IntentLine::DeliverSession {
+            tenant,
+            session_id,
+            intent,
+            result,
+        } => Json(
+            crate::plugin_intents::answer_session(&tenant, &session_id, &intent, *result).await,
+        )
+        .into_response(),
         crate::plugin_intents::IntentLine::Drop => StatusCode::BAD_REQUEST.into_response(),
     }
 }

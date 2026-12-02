@@ -119,6 +119,27 @@ interface QuestionRowProps {
   /** The row's growing body came (true) or went (false). */
   onBody: (body: HTMLElement, mounted: boolean) => void;
   form: () => JSX.Element;
+  /** What else the row shows beside its header (the Manager's chip or "Manager composing"). */
+  extras?: (() => JSX.Element) | undefined;
+  /** Its form takes the focus on its first control when it opens (the inbox's Next). */
+  focusForm?: boolean;
+  /** The form took the focus. */
+  onFormFocused?: (() => void) | undefined;
+}
+
+/**
+ * The open form's first control: the question's own controls first (a
+ * reframed question's form leads with the original question and the asking
+ * session's view), else anything in the form that takes focus.
+ */
+const FORM_CONTROL =
+  'input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]), iframe, [tabindex]:not([tabindex="-1"])';
+
+function firstFormControl(form: HTMLElement): HTMLElement | null {
+  return (
+    form.querySelector<HTMLElement>(`[data-question-controls] :is(${FORM_CONTROL})`) ??
+    form.querySelector<HTMLElement>(FORM_CONTROL)
+  );
 }
 
 /**
@@ -176,6 +197,20 @@ function QuestionRow(props: QuestionRowProps): JSX.Element {
   );
   onCleanup(() => closing?.());
 
+  // The inbox's Next landed here (TDP-AREQ26 "The form first"): once the form
+  // is in the page, its first control takes the focus.
+  let form: HTMLDivElement | undefined;
+  createEffect(() => {
+    if (!props.focusForm || !mounted()) return;
+    queueMicrotask(() => {
+      // Done either way: a form with no control to focus does not keep the
+      // request pending for the next time it opens.
+      const control = form && firstFormControl(form);
+      control?.focus({ preventScroll: false });
+      props.onFormFocused?.();
+    });
+  });
+
   return (
     <div
       class="question-row"
@@ -201,7 +236,7 @@ function QuestionRow(props: QuestionRowProps): JSX.Element {
           // (Design-System.md, "Borders", "No left-edge accent bars"). Open,
           // it is the header of the grown row: it stays in place, and the
           // question wraps in full under the same first line.
-          class="flex min-h-7 w-full min-w-0 items-start gap-2 rounded px-2 py-1 text-left text-[13px] leading-5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand focus-visible:ring-offset-1 focus-visible:ring-offset-surface-section"
+          class="flex min-h-7 w-full min-w-0 items-start gap-2 rounded px-2 py-1 text-left text-[13px] leading-5 transition-colors focus-ring focus-visible:ring-offset-1 focus-visible:ring-offset-surface-section"
           classList={{
             'bg-question-bg hover:bg-question-bg-open': !mounted(),
             'bg-question-bg-open rounded-b-none': mounted(),
@@ -260,6 +295,7 @@ function QuestionRow(props: QuestionRowProps): JSX.Element {
             <Chevron direction={props.open ? 'up' : 'down'} />
           </span>
         </button>
+        {props.extras?.()}
         <Show when={props.failed}>
           <button
             type="button"
@@ -293,6 +329,7 @@ function QuestionRow(props: QuestionRowProps): JSX.Element {
             {/* The form scrolls inside the room the column has; its action
                 row stays at the bottom edge (FB-28). */}
             <div
+              ref={form}
               class="flex flex-col overflow-y-auto"
               classList={{ 'max-h-[70vh]': props.formMaxHeight === null }}
               style={
@@ -301,6 +338,7 @@ function QuestionRow(props: QuestionRowProps): JSX.Element {
                   : { 'max-height': `${props.formMaxHeight}px` }
               }
               data-testid={`feedback-request-form-${props.item.id}`}
+              data-question-form=""
             >
               {props.form()}
             </div>
@@ -327,6 +365,12 @@ export interface QuestionStripProps {
   form: (item: () => FeedbackResponseItem) => JSX.Element;
   /** Rows per page (the default three). */
   perPage?: number;
+  /** What else a row shows beside its header (the Manager's chip or "Manager composing"). */
+  rowExtras?: (item: FeedbackResponseItem) => JSX.Element;
+  /** The question whose form takes the focus when it opens (the inbox's Next landed on it). */
+  focusFormOf?: string | null;
+  /** That form took the focus. */
+  onFormFocused?: () => void;
   /**
    * The element below the strip the open form stops above (the centre's dock:
    * the composer and the request cards); none: the column's bottom edge.
@@ -596,6 +640,9 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
                       measure();
                     }}
                     form={() => props.form(item)}
+                    extras={props.rowExtras ? () => props.rowExtras!(item()) : undefined}
+                    focusForm={props.focusFormOf === id && props.openId === id}
+                    onFormFocused={props.onFormFocused}
                   />
                 </Show>
               );

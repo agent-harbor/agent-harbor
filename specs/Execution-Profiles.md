@@ -54,11 +54,12 @@ fails the layer's validation. There is **no `concurrency` key** (see
 | `sandbox-profile`                                                        | a [sandbox profile](Sandbox-Profiles.md) name; a revision pins its digest                                           | replace                         |
 | `sandbox`, `sudo`, `secret-shielding`                                    | the `[sandbox]`, `[sudo]`, `[secret-shielding]` tables; `sandbox.profile` is refused (use `sandbox-profile`)        | replace                         |
 | `agent` + `model`, or `agents`                                           | shorthand (`claude`, `claude@1.2`) or the REST `agents` list; exclusive                                             | replace                         |
-| `task-executor`, `extras`                                                | REST `taskExecutor`, `extras` objects                                                                               | replace                         |
+| `task-executor`, `extensions`                                            | REST `taskExecutor`, `extensions` objects                                                                           | replace                         |
 | `auto-answer`                                                            | REST `manager.autoAnswer` categories                                                                                | replace                         |
 | `workspace-template`                                                     | a delegated agent's workspace template                                                                              | replace                         |
 | `capabilities`                                                           | **grant**: names from the capability vocabulary                                                                     | intersect                       |
 | `credential-refs`                                                        | **grant**: credential references (never values)                                                                     | intersect                       |
+| `standing-approvals`                                                     | **grant**: list of [standing approvals](#standing-approvals) (connector capability, scope entries, limits)          | intersect                       |
 | `tools.adapter-installs`, `tools.network-agnostic`, `tools.external-mcp` | **grants**: tool lists                                                                                              | intersect                       |
 | `tools.per-adapter`                                                      | **grant**: tool lists per adapter install                                                                           | intersect per install           |
 | `network`                                                                | `{ mode = none \| allowlist \| brokered \| host, allowlist }`                                                       | narrow                          |
@@ -90,6 +91,55 @@ field and the layer. This is the profile-level form of the sandbox catalog's
 rule that an untrusted layer cannot turn the sandbox off or open egress
 ([Sandbox Profile Catalog](Sandboxing/Sandbox-Profile-Catalog.md)). Only the origins of the value in effect count: an
 untrusted value a configured layer replaced is not the run's.
+
+### Standing approvals
+
+> **Status:** ✓ Amendment, approved and not yet implemented.
+> _Approved 2026-12-01 by ZK (standing approvals, without expiry)._ It carries out the
+> profile route of decision DI9 of
+> [Department SaaS Connectors](Department-SaaS-Connectors.md#the-approver-chooses-the-scope),
+> on the operator's ruling of 2026-12-01 (relayed by fm-mgr) that the approver's
+> **Always** answer may edit the execution profile.
+
+A **standing approval** records that a person approved a connector capability for
+later sessions: `{ capability, scope, limits }`, where `capability` is a connector or
+tool capability key of the capability policy (not a name of the closed vocabulary
+above), `scope` the scope entries approved and `limits` their limits. **A standing
+approval has no expiry**: it lasts until someone removes it from the profile (a new
+revision).
+
+- **Merge.** Entries are matched on `capability`. A layer that sets the field
+  narrows it: an entry survives only if every layer that sets the field has it, with
+  the intersection of their `scope` and the stricter `limits`. A layer that leaves
+  the field unset does not constrain it, and one that sets `[]` grants nothing, as
+  for every grant. So a layer above never authorizes anything; **the bound that
+  authorizes is the capability policy's ceiling at launch**. **Always** writes the
+  profile layer the session resolved through, and the screen reports the effective
+  result, saying so when a layer above would drop the entry. A child's list must be
+  a subset of its parent's (`narrow_child`).
+- **Revision.** The list is part of the published revision, sorted by `capability`
+  then by the RFC 8785 form of the entry, with `scope` sorted inside each entry, so
+  equal definitions stay one revision. An unset field is omitted, so existing
+  revisions keep their ids. A change is a **new revision**: it applies to launches
+  that resolve the profile live or through a binding re-pinned to the new revision,
+  and a running session keeps the revision it is bound to. **Always** has no profile
+  route for a launch that used no named profile.
+- **At launch** each entry is issued as a session capability grant **inside the
+  ceiling of that moment**. It is dropped, with a note to the operator, when the
+  capability policy no longer allows it, when its key is unknown (the connector is not
+  installed; publish does not check keys against the closed vocabulary), or when any
+  action or scope entry it reaches carries a high-risk tag (`money`, `send`,
+  `publish`, `delete`, `admin`), is of class `outward`, `spend` or `binding`, or is a
+  `hold` entry (the exclusions of DI9). Publish may refuse such an entry or leave it
+  to this check. It changes no effect and no ceiling.
+
+**The right.** Writing the field is publishing a revision, which needs the permission
+that publication already needs (`ah execution-profile publish`: the permission to
+manage the team's resources). No new right is added. The approver also holds every
+capability the entry reaches (APR-AREQ4), as for **Approve during session**, and the
+session grant is issued under the approver's authority, not the launcher's. The
+**Always** answer shows the profile route only to an approver who holds the right,
+and the workspace-policy route needs `org.change`.
 
 ### Merge and narrowing rules
 
@@ -139,7 +189,7 @@ notification routing). An unknown name is an `unknown-capability` error.
 | `messages.read`, `messages.send`          | chat and email messages (Slack, Email, Matrix, Zulip, WhatsApp, Telegram) |
 | `attention.request`                       | request human attention through notification routing                      |
 
-The prefixes do not collide with the Extra capability names (`project.`,
+The prefixes do not collide with the Extension capability names (`project.`,
 `network.`, `secret.`, …) or the project materializer's (`network.fetch`, …).
 
 ### Inline-field normalization
@@ -153,7 +203,7 @@ resolved contract and the input gives the original parameters.
   profile takes `budget`, `repo`, `runtime`, `workspace`, `workspace_path`,
   `working_copy_mode`, `sandbox` (its `profile` becomes `sandbox-profile`),
   `secretShielding`, `sudo`, `agents`, `delivery` (unset is the
-  `metadata-commits` default), `taskExecutor`, `manager.autoAnswer`, `extras`,
+  `metadata-commits` default), `taskExecutor`, `manager.autoAnswer`, `extensions`,
   `sub_session_launch` (without `supervisor`), `fleet` (`requiredHosts`, which
   `ah task --executor` sends, becomes `executor.required-hosts`), `requires`
   and `fromSnapshot`. The caller keeps `prompt`, `org_id`, `project_id`,
@@ -187,7 +237,8 @@ Publication normalizes a launchable contract into a revision document
 `{ schema-version, fields, pins }`: the workspace is stored as its `ws_`
 identity (never its name), the sandbox profile is pinned to the catalog's
 normalized revision (`pins.sandbox-profile = { name, revision, kind }`),
-grant and requirement lists are sorted, `description` is dropped. The
+grant and requirement lists are sorted (the `standing-approvals` entries by the key of
+[Standing approvals](#standing-approvals)), `description` is dropped. The
 revision is `sha256:` of its RFC 8785 canonical JSON, so the same definition
 is the same revision.
 
@@ -202,6 +253,18 @@ published revision and the bindings pinned to it are unchanged until the
 draft is published and a binding is moved to it, which appends binding
 revision n+1 for the writer that read n (a stale writer is refused). A stored
 revision is verified against its content address when it is read.
+
+The `extensions` field was `extras` before the Extensions rebrand. A
+configuration file's `execution-profiles.<name>.extras` is read as
+`extensions`, and `ah config` warns of it, naming the file and the key, as it
+does for a role's retired key ([Configuration](Configuration.md)). A
+published revision is never rewritten, because its id is the hash of its
+document and bindings refer to it: a revision stored with `extras` is still
+read, as `extensions`, and verified under its original id, and every revision
+published now is written with `extensions` only. Republishing such a profile
+therefore makes a new revision. Rewriting the old revisions is left to a
+revision format change, if one is ever made
+(`issues/2026-11-28-rewrite-the-extras-key-of-published-execution-profile-revisions-at-a-format-bump.org`).
 
 ### Pure preview
 

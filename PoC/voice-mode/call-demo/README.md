@@ -119,6 +119,41 @@ It listens on `127.0.0.1:8790` and keeps call records in
 3. Answer. The microphone opens only then. Hang up, or say "goodbye", to
    end the call.
 
+**The cascade is the default talker,** and MiniCPM-o is labelled
+experimental (the operator after window 4b, 2026-11-28).
+
+**The prepared opening** (Voice-Channel.md, "The prepared opening",
+approved 2026-11-28):
+
+- **While the call rings,** the cascade makes the opening's words and speech
+  (`CascadedTalker.prepare_response`), unheard. Answering plays them at once.
+- **The opening's words join the talker's conversation,** so the user's first
+  reply continues from it.
+- **The page's preparing notice says the opening's state:** making, ready
+  (with seconds), or "opens live" when it could not be made. MiniCPM-o
+  always opens live.
+- **The report marks each opening timing** "(prepared)" or "(live)".
+- **Only the call's first opening is made ahead so far.** A reset-arm
+  item's opening is still asked for at the switch, since its "so far"
+  stitch depends on how the item before it ended.
+
+**The call engine for the hub** (VCP-1b): `./run.sh serve --engine` also
+serves `/engine/calls/{call_id}` and `/engine/talkers`, the WebSocket the
+product's hub drives a call through (the frames are in
+`conductor/call_server.py`'s module doc). The hub must present the bearer
+token from the dev-credentials set `agent-harbor-voice`, file
+`call-engine-token`; without the file the server refuses `--engine` and names
+the path. The labs page is unchanged, and its endpoints answer on the loopback
+only.
+
+**The inference node's key** (IN4): once STT (8771) and TTS (8772) on
+gpu-server-002 move behind inference-node's node, every request to that host,
+health probes included, carries `Authorization: Bearer` with the key from the
+same set, file `inference-node-gpu-server-002-key`
+(`conductor/node_auth.py`). No other host ever gets it. Until the file is
+there no header is sent, so nothing changes before the cut-over; a node that
+answers 401 is reported as a refused or missing key, naming the file.
+
 The page shows, per turn, the time from the end of speech to the first
 audible reply, and to the thinking assistant's finding. The transcript sits
 beside the brief, so each answer can be checked against its facts.
@@ -162,7 +197,9 @@ Nothing is ever typed into or sent to the session.
      --snapshot snap/agent-harbor --repo agent-harbor --revision SHA --branch BRANCH --taken-at TIME \
      --workspace WS --out brief-session/
    ```
-   It writes `situation.json`, `brief.md` and `summary.txt` (0600).
+   It writes `situation.json`, `brief.md`, `summary.txt` and `terms.json` (0600):
+   `terms.json` lists the glossary terms the brief uses, which lead a Bulgarian
+   call's STT prompt.
 4. **The thinking assistant** reads the snapshot (copied with rsync to
    `~/call-demo.noindex/`), never the live checkout: step 3's command with
    `--cwd ~/call-demo.noindex/<snapshot>` and `--brief .../brief-session/brief.md`.

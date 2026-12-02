@@ -1,0 +1,84 @@
+#+TITLE: llm-api-proxy cannot send a backend its own key, so it cannot front an inference node that requires one
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 4e68bc2abf (crates/llm-api-proxy)
+  :area: crates/llm-api-proxy/src/config.rs (BackendConfig), crates/llm-api-proxy/src/backends/, crates/llm-api-proxy/src/proxy.rs (send_backend_request), specs/Inference-Node.md (External inference stacks, IN-AREQ9), specs/Remote-LLM-Proxy.md
+  :kind: defect
+  :owner: fleet-proxy (llm-api-proxy), proposal relayed via voice-mgr 2026-11-30
+  :severity: high
+  :source: preparing milestone IN7 (gpu-server-001's :8080 on the inference node), question 17 / Q43 answered (a) by the operator on 2026-11-30
+  :END:
+
+* Observed
+
+  A local backend is configured by =--backends= as a URL list. Each entry
+  becomes a =BackendConfig= with =name=, =url= and an optional
+  =health_endpoint= (=crates/llm-api-proxy/src/config.rs=). There is no key
+  field. Three paths reach a backend, and none sends a key of the backend's
+  own:
+
+  - *Requests:* =send_backend_request= (=proxy.rs=) forwards the client's
+    headers except connection, framing, account-claim, proxy-control and
+    trace headers. The client's =Authorization= is forwarded unchanged:
+    "The session key the backend has always received is kept."
+  - *Health checks:* the registry's probe (=backends/registry.rs=,
+    =health_url()=) sends no =Authorization=.
+  - *Model discovery:* the registry's =/v1/models= GET (=models_url()=)
+    sends no =Authorization= either.
+
+  The infra module (=services/llm-api-proxy/default.nix=) passes
+  =--backends= as plain URLs, plus the placeholder =--api-key
+  local-backends-only= for the default provider's validation. rpi2's
+  configuration (=system_rpi2.nim=, =llmProxyBackends=) does the same.
+
+* Expected
+
+  - *IN-AREQ9* (approved): "When the node listens on a non-loopback address,
+    every endpoint requires a bearer key." The key comes from a credential
+    file, never from the command line.
+  - *Inference-Node.md, "External inference stacks":* it lists
+    =llm-api-proxy --backends= as the *existing* way to configure an LLM
+    stack by URL. That holds for an unauthenticated llama-server, but not
+    for a keyed node.
+  - *Q43 (a)*, the operator's answer of 2026-11-30: =llm-api-proxy='s
+    backend entry for gpu-server-001 gets the key, and IN7 waits until it
+    sends it.
+
+  Once :8080 runs on the node, the proxy's requests carry the client's
+  session key, not the node's, and the node refuses them. The health probe
+  and the model discovery get 401, so the backend is marked down. A
+  request for =local-default= then falls through to a cloud provider
+  (=2026-11-02-the-llm-proxy-sends-a-local-model-request-to-its-cloud-provider-when-no-local-backend-serves-it.org=).
+
+* Proposal (for llm-api-proxy's owner, fleet-proxy; not made here)
+
+  1. A per-backend key file. =BackendConfig= gains an optional
+     =api_key_file=, which =~= expands. It is read at start and on
+     =SIGHUP=, whitespace-trimmed, and refused when its group or other
+     users can read it, as =[[llm-provider]] api-key-file= in
+     Configuration.md is.
+     - The =--backends= syntax needs a way to name it, for example
+       =name=url;key-file=path=. Its exact syntax is the owner's call.
+  2. When a backend has a key, that backend's requests replace the client's
+     =Authorization= with =Bearer <key>=. Without one, today's forwarding is
+     unchanged.
+  3. The health probe and =/v1/models= discovery send the same key.
+  4. The status document and the metrics never show the key. They already
+     redact the URL's user information (Remote-LLM-Proxy.md, "The =proxy=
+     status document").
+  5. Infra: =mcl.llm-api-proxy.backends= takes the key file for
+     gpu-server-001, on high-mem-server, macbook-2012 and rpi2. The key's
+     system path is agenix, readable by the proxy's user only.
+
+  This widens the inference-node work into another tool, so it waits for a
+  human's go and for the owner. IN7's deliverables name it.
+
+* What it blocks
+
+  IN7 (=milestones/2026-11-27-Inference-Node.milestones.org=): the cut-over
+  waits until every :8080 user sends the key, and the three proxies are
+  most of the traffic. A 30 s snapshot on 2026-11-30 found only
+  high-mem-server, macbook-2012 and rpi2 connected to :8080.

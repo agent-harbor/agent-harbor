@@ -1,0 +1,6326 @@
+{
+  "about": "What forge.provider@1.1's core:github answers for the promotion monitor's four calls on each repository of the 2026-11-04 capture (captured-2026-11-04/), a failed call as its error code. Written by tests/forge-provider-refs.test.ts with BLESS_GOLDENS=1 from the recorded core:github (src/core-services.ts); crates/ah-rest-server/tests/plugin_core_forge.rs holds the server's provider, replaying the same capture, to it.",
+  "capture": "captured-2026-11-04/index.json",
+  "calls": {
+    "getBranches": {
+      "names": [
+        "agents"
+      ]
+    },
+    "compareRefs": {
+      "base": "dev",
+      "head": "agents"
+    },
+    "listBranches": {
+      "prefix": "agents-to-dev-",
+      "first": 30,
+      "compareTo": "dev"
+    },
+    "listPullRequestHeads": {
+      "base": "dev",
+      "last": 5
+    }
+  },
+  "repos": {
+    "metacraft-labs/agent-harbor": {
+      "getBranches": {
+        "error": "not-found"
+      },
+      "compareRefs": {
+        "error": "not-found"
+      },
+      "listBranches": {
+        "error": "not-found"
+      },
+      "listPullRequestHeads": {
+        "error": "not-found"
+      }
+    },
+    "metacraft-labs/aztec-avm-runtime": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "238a3a5b9fe9346868cc7fab84a8aa54513287dd"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 64,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "sha": "a377df6ddda24afddade5705b0e74caa9c97e034",
+            "committedAt": "2026-10-09T04:30:43Z",
+            "aheadBy": 59
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 15,
+            "url": "https://github.com/metacraft-labs/aztec-avm-runtime/pull/15",
+            "state": "open",
+            "headRef": "dependabot/npm_and_yarn/spike/multi-bf11708b5f",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 14,
+            "url": "https://github.com/metacraft-labs/aztec-avm-runtime/pull/14",
+            "state": "open",
+            "headRef": "dependabot/npm_and_yarn/probe-mt/follow-redirects-1.16.1",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 13,
+            "url": "https://github.com/metacraft-labs/aztec-avm-runtime/pull/13",
+            "state": "open",
+            "headRef": "dependabot/npm_and_yarn/drift/multi-57637e47fe",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 9,
+            "url": "https://github.com/metacraft-labs/aztec-avm-runtime/pull/9",
+            "state": "open",
+            "headRef": "dependabot/npm_and_yarn/spike/fast-copy-4.1.2",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 7,
+            "url": "https://github.com/metacraft-labs/aztec-avm-runtime/pull/7",
+            "state": "open",
+            "headRef": "dependabot/npm_and_yarn/spike/axios-1.20.0",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/blocktracer": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "5b7864a631e4f3ca33cddbcce72cd48c07d2a0c5"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 26,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "sha": "18b7eec8e2b3e172b1415f61a14e842046e78739",
+            "committedAt": "2026-10-02T15:39:23Z",
+            "aheadBy": 0
+          },
+          {
+            "name": "agents-to-dev-2026-10-09",
+            "sha": "cf69cb9b24672aace86118d3949fa8663f85b49c",
+            "committedAt": "2026-10-09T22:02:21Z",
+            "aheadBy": 0
+          },
+          {
+            "name": "agents-to-dev-2026-10-20b",
+            "sha": "4290e8b2272d5be572b6149f3374a08ea1d81411",
+            "committedAt": "2026-10-20T15:02:13Z",
+            "aheadBy": 0
+          },
+          {
+            "name": "agents-to-dev-2026-10-20",
+            "sha": "2e0897c6d46b96968a1866c5370e649e3ce4bb93",
+            "committedAt": "2026-10-20T13:55:03Z",
+            "aheadBy": 0
+          },
+          {
+            "name": "agents-to-dev-2026-10-22b",
+            "sha": "bbcc8709d0946a5d97a61fcb95e8bbee699398a1",
+            "committedAt": "2026-10-22T19:07:50Z",
+            "aheadBy": 0
+          },
+          {
+            "name": "agents-to-dev-2026-10-22",
+            "sha": "34a8641d67a00498ff33a0ec091c0f78a62f8cc7",
+            "committedAt": "2026-10-22T14:28:45Z",
+            "aheadBy": 0
+          },
+          {
+            "name": "agents-to-dev-2026-10-23-sol",
+            "sha": "6098f6a51d57c877282abf477e80cca18178693b",
+            "committedAt": "2026-10-23T16:23:41Z",
+            "aheadBy": 0
+          },
+          {
+            "name": "agents-to-dev-2026-10-23",
+            "sha": "8c6741e9ab0f41c9d19f283f2cd742f95445b50b",
+            "committedAt": "2026-10-23T04:25:10Z",
+            "aheadBy": 0
+          },
+          {
+            "name": "agents-to-dev-2026-10-25b",
+            "sha": "684a53f8f65d7cf81da735ccc83b5a8548f29702",
+            "committedAt": "2026-10-25T09:26:13Z",
+            "aheadBy": 0
+          },
+          {
+            "name": "agents-to-dev-2026-10-25",
+            "sha": "9174e44d1c8c55fa8d6300ee5532ec8af9d2cc9b",
+            "committedAt": "2026-10-24T23:59:22Z",
+            "aheadBy": 0
+          },
+          {
+            "name": "agents-to-dev-2026-10-31b",
+            "sha": "d4a68d5e446f9e54ab529e5c3039cf063de378c4",
+            "committedAt": "2026-11-01T22:03:48Z",
+            "aheadBy": 0
+          },
+          {
+            "name": "agents-to-dev-2026-10-31",
+            "sha": "0992a134f947a878959a5ae3f61a1107b9d26b60",
+            "committedAt": "2026-10-31T01:14:46Z",
+            "aheadBy": 0
+          },
+          {
+            "name": "agents-to-dev-2026-11-02",
+            "sha": "23addfba3969dbfb848533e336b61e5727cfa183",
+            "committedAt": "2026-11-02T18:23:38Z",
+            "aheadBy": 0
+          },
+          {
+            "name": "agents-to-dev-2026-11-03b",
+            "sha": "6c56aead12f9ad4332ae1b1c32d45209b396b895",
+            "committedAt": "2026-11-03T04:14:59Z",
+            "aheadBy": 0
+          },
+          {
+            "name": "agents-to-dev-2026-11-03c",
+            "sha": "b4cea52b4927a638d4dc2a3f08aeef1c2b03f5ec",
+            "committedAt": "2026-11-03T06:58:01Z",
+            "aheadBy": 0
+          },
+          {
+            "name": "agents-to-dev-2026-11-03",
+            "sha": "b8b3b3c8c8370eb8e993bb94114a7458251baaee",
+            "committedAt": "2026-11-02T23:53:49Z",
+            "aheadBy": 0
+          },
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "sha": "b73c00218ba5ec4cd30ecf33a174ed283e4e10e7",
+            "committedAt": "2026-11-04T04:20:31Z",
+            "aheadBy": 20
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 99,
+            "url": "https://github.com/metacraft-labs/blocktracer/pull/99",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-11-03c",
+            "mergedAt": "2026-11-03T08:14:03Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 97,
+            "url": "https://github.com/metacraft-labs/blocktracer/pull/97",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-11-03b",
+            "mergedAt": "2026-11-03T04:23:45Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 95,
+            "url": "https://github.com/metacraft-labs/blocktracer/pull/95",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-11-03",
+            "mergedAt": "2026-11-03T04:04:06Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 93,
+            "url": "https://github.com/metacraft-labs/blocktracer/pull/93",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-11-02",
+            "mergedAt": "2026-11-02T21:59:40Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 91,
+            "url": "https://github.com/metacraft-labs/blocktracer/pull/91",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-31b",
+            "mergedAt": "2026-11-01T23:08:39Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "0b83650995cfaab5d931e5128d2805ebe4476da6"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 186,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-11-01",
+            "sha": "ab17cb5b1935ffacc94c9dd44b59d040347297d8",
+            "committedAt": "2026-11-03T22:34:27Z",
+            "aheadBy": 124
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 910,
+            "url": "https://github.com/metacraft-labs/codetracer/pull/910",
+            "state": "open",
+            "headRef": "ui-design-improvements-part9",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 903,
+            "url": "https://github.com/metacraft-labs/codetracer/pull/903",
+            "state": "open",
+            "headRef": "agents-to-dev-2026-11-01",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 902,
+            "url": "https://github.com/metacraft-labs/codetracer/pull/902",
+            "state": "merged",
+            "headRef": "ui-design-improvements-part8",
+            "mergedAt": "2026-11-03T11:45:26Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 901,
+            "url": "https://github.com/metacraft-labs/codetracer/pull/901",
+            "state": "merged",
+            "headRef": "fix-native-flow-call-entry",
+            "mergedAt": "2026-11-02T13:33:41Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 900,
+            "url": "https://github.com/metacraft-labs/codetracer/pull/900",
+            "state": "merged",
+            "headRef": "ui-design-improvements-part7",
+            "mergedAt": "2026-11-02T14:29:58Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-agent-evals": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "3c6390e824a0c54b7a118be5e93192c96cdd3421"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 3,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-24",
+            "sha": "88902d68a18f8b19caf7e538c356145b252011c7",
+            "committedAt": "2026-10-24T07:40:12Z",
+            "aheadBy": 3
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 1,
+            "url": "https://github.com/metacraft-labs/codetracer-agent-evals/pull/1",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-03",
+            "mergedAt": "2026-10-03T09:12:53Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-beam-recorder": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "3f1045f0d0e60c0c57ed992e41c38f1d081af5f1"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 34,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "sha": "1ca034963f53f3a92d770c213381276545943f45",
+            "committedAt": "2026-10-04T08:16:21Z",
+            "aheadBy": 15
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 15,
+            "url": "https://github.com/metacraft-labs/codetracer-beam-recorder/pull/15",
+            "state": "merged",
+            "headRef": "relock/trace-format-call-stream",
+            "mergedAt": "2026-09-30T16:49:05Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 14,
+            "url": "https://github.com/metacraft-labs/codetracer-beam-recorder/pull/14",
+            "state": "merged",
+            "headRef": "relock/committed-develop-set",
+            "mergedAt": "2026-09-30T15:58:09Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 13,
+            "url": "https://github.com/metacraft-labs/codetracer-beam-recorder/pull/13",
+            "state": "merged",
+            "headRef": "fix/toplevel-root-and-cargo-home",
+            "mergedAt": "2026-09-30T11:23:42Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 12,
+            "url": "https://github.com/metacraft-labs/codetracer-beam-recorder/pull/12",
+            "state": "merged",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "mergedAt": "2026-09-29T23:18:33Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 11,
+            "url": "https://github.com/metacraft-labs/codetracer-beam-recorder/pull/11",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:05:52Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-browser-extension": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "52835ccfc093b4b5aa252ed712df60a58af0f842"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 4,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "sha": "52835ccfc093b4b5aa252ed712df60a58af0f842",
+            "committedAt": "2026-11-04T09:59:56Z",
+            "aheadBy": 4
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 3,
+            "url": "https://github.com/metacraft-labs/codetracer-browser-extension/pull/3",
+            "state": "merged",
+            "headRef": "codex/attic-migration-20260622",
+            "mergedAt": "2026-06-22T09:58:37Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 2,
+            "url": "https://github.com/metacraft-labs/codetracer-browser-extension/pull/2",
+            "state": "merged",
+            "headRef": "codex/attic-nix-config",
+            "mergedAt": "2026-06-20T20:44:15Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-cairo-recorder": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "8f0d043534a3e6e6ff9862414c44cd7a68d67682"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 44,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "sha": "0b0b5c2a865cb8355ebe5f9c38c3edcb10554cae",
+            "committedAt": "2026-11-04T08:10:50Z",
+            "aheadBy": 45
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 20,
+            "url": "https://github.com/metacraft-labs/codetracer-cairo-recorder/pull/20",
+            "state": "open",
+            "headRef": "agents-to-dev-2026-11-04",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 19,
+            "url": "https://github.com/metacraft-labs/codetracer-cairo-recorder/pull/19",
+            "state": "closed",
+            "headRef": "agents-to-dev-2026-10-03",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 18,
+            "url": "https://github.com/metacraft-labs/codetracer-cairo-recorder/pull/18",
+            "state": "merged",
+            "headRef": "relock/trace-format-call-stream",
+            "mergedAt": "2026-09-30T16:46:09Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 17,
+            "url": "https://github.com/metacraft-labs/codetracer-cairo-recorder/pull/17",
+            "state": "merged",
+            "headRef": "relock/committed-develop-set",
+            "mergedAt": "2026-09-30T15:56:15Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 16,
+            "url": "https://github.com/metacraft-labs/codetracer-cairo-recorder/pull/16",
+            "state": "merged",
+            "headRef": "fix/dev-shell-git-for-nimble",
+            "mergedAt": "2026-09-30T12:18:59Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-cardano-recorder": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "f2fe4301ec7efe0f96b81bf94701f19c9afe603c"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 26,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "sha": "96fc97a2d162f522f418a604ca1f357e83ae812f",
+            "committedAt": "2026-11-04T10:41:43Z",
+            "aheadBy": 26
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 18,
+            "url": "https://github.com/metacraft-labs/codetracer-cardano-recorder/pull/18",
+            "state": "open",
+            "headRef": "agents-to-dev-2026-11-04",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 17,
+            "url": "https://github.com/metacraft-labs/codetracer-cardano-recorder/pull/17",
+            "state": "merged",
+            "headRef": "relock/trace-format-call-stream",
+            "mergedAt": "2026-09-30T16:46:19Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 16,
+            "url": "https://github.com/metacraft-labs/codetracer-cardano-recorder/pull/16",
+            "state": "merged",
+            "headRef": "relock/committed-develop-set",
+            "mergedAt": "2026-09-30T15:56:21Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 15,
+            "url": "https://github.com/metacraft-labs/codetracer-cardano-recorder/pull/15",
+            "state": "merged",
+            "headRef": "fix/dev-shell-git-for-nimble",
+            "mergedAt": "2026-09-30T12:19:08Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 14,
+            "url": "https://github.com/metacraft-labs/codetracer-cardano-recorder/pull/14",
+            "state": "merged",
+            "headRef": "zk/line-count-table",
+            "mergedAt": "2026-09-30T10:49:19Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-ci": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "07931bbe67d11fc05d6fa86de697ff0d130cbbe3"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 199,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 92,
+            "url": "https://github.com/metacraft-labs/codetracer-ci/pull/92",
+            "state": "closed",
+            "headRef": "agents-to-dev-2026-10-03",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 91,
+            "url": "https://github.com/metacraft-labs/codetracer-ci/pull/91",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-09d",
+            "mergedAt": "2026-10-09T11:29:03Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 90,
+            "url": "https://github.com/metacraft-labs/codetracer-ci/pull/90",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-09c",
+            "mergedAt": "2026-10-09T04:47:55Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 89,
+            "url": "https://github.com/metacraft-labs/codetracer-ci/pull/89",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-09b",
+            "mergedAt": "2026-10-09T03:55:25Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 88,
+            "url": "https://github.com/metacraft-labs/codetracer-ci/pull/88",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-09",
+            "mergedAt": "2026-10-09T01:40:20Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-circom-recorder": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "2beb5af95709724b67853df0998aaf799b40b65a"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 4,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 19,
+            "url": "https://github.com/metacraft-labs/codetracer-circom-recorder/pull/19",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-11-04",
+            "mergedAt": "2026-11-04T10:56:22Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 18,
+            "url": "https://github.com/metacraft-labs/codetracer-circom-recorder/pull/18",
+            "state": "merged",
+            "headRef": "relock/trace-format-call-stream",
+            "mergedAt": "2026-09-30T16:46:28Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 17,
+            "url": "https://github.com/metacraft-labs/codetracer-circom-recorder/pull/17",
+            "state": "merged",
+            "headRef": "relock/committed-develop-set",
+            "mergedAt": "2026-09-30T15:56:28Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 16,
+            "url": "https://github.com/metacraft-labs/codetracer-circom-recorder/pull/16",
+            "state": "merged",
+            "headRef": "fix/dev-shell-git-for-nimble",
+            "mergedAt": "2026-09-30T12:19:19Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 15,
+            "url": "https://github.com/metacraft-labs/codetracer-circom-recorder/pull/15",
+            "state": "merged",
+            "headRef": "zk/line-count-table",
+            "mergedAt": "2026-09-30T10:49:23Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-design-system": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "d7219c38931bb85c24e34d4bcfd7e9c6df6ff5c2"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 2,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-20",
+            "sha": "470a8c49ede9250cc3da8f138784a71bf7430ea5",
+            "committedAt": "2026-10-20T12:45:39Z",
+            "aheadBy": 1
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 8,
+            "url": "https://github.com/metacraft-labs/codetracer-design-system/pull/8",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-03",
+            "mergedAt": "2026-10-03T08:49:41Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 1,
+            "url": "https://github.com/metacraft-labs/codetracer-design-system/pull/1",
+            "state": "merged",
+            "headRef": "add-component-manifest",
+            "mergedAt": "2026-08-29T09:39:48Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-evm-recorder": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "290dafa036a31710539de919a1c9f3fc51740091"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 59,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 16,
+            "url": "https://github.com/metacraft-labs/codetracer-evm-recorder/pull/16",
+            "state": "closed",
+            "headRef": "agents-to-dev-2026-10-03",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 15,
+            "url": "https://github.com/metacraft-labs/codetracer-evm-recorder/pull/15",
+            "state": "merged",
+            "headRef": "relock/trace-format-call-stream",
+            "mergedAt": "2026-09-30T16:46:38Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 14,
+            "url": "https://github.com/metacraft-labs/codetracer-evm-recorder/pull/14",
+            "state": "merged",
+            "headRef": "relock/committed-develop-set",
+            "mergedAt": "2026-09-30T15:56:34Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 13,
+            "url": "https://github.com/metacraft-labs/codetracer-evm-recorder/pull/13",
+            "state": "merged",
+            "headRef": "fix/dev-shell-git-for-nimble",
+            "mergedAt": "2026-09-30T12:18:33Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 12,
+            "url": "https://github.com/metacraft-labs/codetracer-evm-recorder/pull/12",
+            "state": "merged",
+            "headRef": "fix/dev-env-rustup-proxies",
+            "mergedAt": "2026-09-30T10:50:25Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-example-recordings": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "143a0e2e0096167dd661f075ce10f437e0b65eff"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 40,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "sha": "9876116f84a7aa04a3e17541fa2e367baa004899",
+            "committedAt": "2026-10-04T00:27:28Z",
+            "aheadBy": 8
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 2,
+            "url": "https://github.com/metacraft-labs/codetracer-example-recordings/pull/2",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-03",
+            "mergedAt": "2026-10-03T09:12:53Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 1,
+            "url": "https://github.com/metacraft-labs/codetracer-example-recordings/pull/1",
+            "state": "merged",
+            "headRef": "fix/mga-main-to-dev",
+            "mergedAt": "2026-08-28T22:47:41Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-flame-demo": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "1fd662c2638800ecec6f0fc42659de911648281e"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 3,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-11",
+            "sha": "34773d307c36b8db49732f64d583f9f801e29c02",
+            "committedAt": "2026-10-11T09:32:25Z",
+            "aheadBy": 3
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 1,
+            "url": "https://github.com/metacraft-labs/codetracer-flame-demo/pull/1",
+            "state": "merged",
+            "headRef": "fix/hcr-recording-gate-current-recorder",
+            "mergedAt": "2026-10-03T08:48:50Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-flame-server": {
+      "getBranches": {
+        "items": [
+          null
+        ]
+      },
+      "compareRefs": null,
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": []
+      }
+    },
+    "metacraft-labs/codetracer-flow-recorder": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "9d7152c5e030807e506bdc9c83a7c7c2f2cb4bf0"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 15,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 19,
+            "url": "https://github.com/metacraft-labs/codetracer-flow-recorder/pull/19",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-03",
+            "mergedAt": "2026-10-27T01:07:33Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 18,
+            "url": "https://github.com/metacraft-labs/codetracer-flow-recorder/pull/18",
+            "state": "merged",
+            "headRef": "relock/trace-format-call-stream",
+            "mergedAt": "2026-09-30T16:46:49Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 17,
+            "url": "https://github.com/metacraft-labs/codetracer-flow-recorder/pull/17",
+            "state": "merged",
+            "headRef": "relock/committed-develop-set",
+            "mergedAt": "2026-09-30T15:56:40Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 16,
+            "url": "https://github.com/metacraft-labs/codetracer-flow-recorder/pull/16",
+            "state": "merged",
+            "headRef": "fix/dev-shell-git-for-nimble",
+            "mergedAt": "2026-09-30T12:18:49Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 15,
+            "url": "https://github.com/metacraft-labs/codetracer-flow-recorder/pull/15",
+            "state": "merged",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "mergedAt": "2026-09-29T23:19:17Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-fuel-recorder": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "cd526a87c4ed1d3dc4912776024a9f09413e2ee9"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 3,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 16,
+            "url": "https://github.com/metacraft-labs/codetracer-fuel-recorder/pull/16",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-11-04",
+            "mergedAt": "2026-11-04T03:45:34Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 15,
+            "url": "https://github.com/metacraft-labs/codetracer-fuel-recorder/pull/15",
+            "state": "merged",
+            "headRef": "relock/trace-format-call-stream",
+            "mergedAt": "2026-09-30T16:46:58Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 14,
+            "url": "https://github.com/metacraft-labs/codetracer-fuel-recorder/pull/14",
+            "state": "merged",
+            "headRef": "relock/committed-develop-set",
+            "mergedAt": "2026-09-30T15:56:47Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 13,
+            "url": "https://github.com/metacraft-labs/codetracer-fuel-recorder/pull/13",
+            "state": "merged",
+            "headRef": "fix/locked-dev-shell-and-lint",
+            "mergedAt": "2026-09-30T10:35:05Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 12,
+            "url": "https://github.com/metacraft-labs/codetracer-fuel-recorder/pull/12",
+            "state": "merged",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "mergedAt": "2026-09-29T23:19:24Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-image-diff": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "e002498eac522ccc90c1dab4800e0b934bdc72fd"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 3,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 7,
+            "url": "https://github.com/metacraft-labs/codetracer-image-diff/pull/7",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-04",
+            "mergedAt": "2026-10-26T21:34:41Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 6,
+            "url": "https://github.com/metacraft-labs/codetracer-image-diff/pull/6",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:26:27Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 5,
+            "url": "https://github.com/metacraft-labs/codetracer-image-diff/pull/5",
+            "state": "merged",
+            "headRef": "ci/rc4-runs-on-capability-labels",
+            "mergedAt": "2026-09-20T09:56:33Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 4,
+            "url": "https://github.com/metacraft-labs/codetracer-image-diff/pull/4",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:06:23Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 3,
+            "url": "https://github.com/metacraft-labs/codetracer-image-diff/pull/3",
+            "state": "merged",
+            "headRef": "fix/mga-main-to-dev",
+            "mergedAt": "2026-08-28T22:47:43Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-js-recorder": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "406d321121029adb45dbfc3738509e0ab13aa939"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 91,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "sha": "6aa232b9b9143a74ce30a7e16f163664496b360c",
+            "committedAt": "2026-11-04T02:14:49Z",
+            "aheadBy": 95
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 24,
+            "url": "https://github.com/metacraft-labs/codetracer-js-recorder/pull/24",
+            "state": "open",
+            "headRef": "agents-to-dev-2026-11-04",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 23,
+            "url": "https://github.com/metacraft-labs/codetracer-js-recorder/pull/23",
+            "state": "open",
+            "headRef": "dependabot/npm_and_yarn/multi-063a5f277b",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 22,
+            "url": "https://github.com/metacraft-labs/codetracer-js-recorder/pull/22",
+            "state": "open",
+            "headRef": "dependabot/npm_and_yarn/vite-7.3.7",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 21,
+            "url": "https://github.com/metacraft-labs/codetracer-js-recorder/pull/21",
+            "state": "open",
+            "headRef": "dependabot/npm_and_yarn/source-map-js-1.2.2",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 20,
+            "url": "https://github.com/metacraft-labs/codetracer-js-recorder/pull/20",
+            "state": "merged",
+            "headRef": "relock/trace-format-call-stream",
+            "mergedAt": "2026-09-30T16:47:07Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-launcher": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "ef70d90538652c44a2fc3e9a3d83c5dfc9ad4281"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 37,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "sha": "a04c0a7883b31d188bd1dc7154b253e27b8d5bb4",
+            "committedAt": "2026-10-26T22:22:20Z",
+            "aheadBy": 24
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 13,
+            "url": "https://github.com/metacraft-labs/codetracer-launcher/pull/13",
+            "state": "open",
+            "headRef": "agents-to-dev-2026-10-03",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 12,
+            "url": "https://github.com/metacraft-labs/codetracer-launcher/pull/12",
+            "state": "merged",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "mergedAt": "2026-09-29T23:19:39Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 11,
+            "url": "https://github.com/metacraft-labs/codetracer-launcher/pull/11",
+            "state": "merged",
+            "headRef": "ci/remove-agents-branch-ci",
+            "mergedAt": "2026-09-29T01:24:52Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 10,
+            "url": "https://github.com/metacraft-labs/codetracer-launcher/pull/10",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:33:22Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 9,
+            "url": "https://github.com/metacraft-labs/codetracer-launcher/pull/9",
+            "state": "merged",
+            "headRef": "ci/rc4-capability-labels",
+            "mergedAt": "2026-09-13T22:38:09Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-leo-recorder": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "dc9a68881364c299f38776c622b76ef4fce52c9d"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 6,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 19,
+            "url": "https://github.com/metacraft-labs/codetracer-leo-recorder/pull/19",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-11-04",
+            "mergedAt": "2026-11-04T10:18:48Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 18,
+            "url": "https://github.com/metacraft-labs/codetracer-leo-recorder/pull/18",
+            "state": "closed",
+            "headRef": "agents-to-dev-2026-10-03",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 17,
+            "url": "https://github.com/metacraft-labs/codetracer-leo-recorder/pull/17",
+            "state": "merged",
+            "headRef": "relock/trace-format-call-stream",
+            "mergedAt": "2026-09-30T16:47:17Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 16,
+            "url": "https://github.com/metacraft-labs/codetracer-leo-recorder/pull/16",
+            "state": "merged",
+            "headRef": "relock/committed-develop-set",
+            "mergedAt": "2026-09-30T15:56:59Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 15,
+            "url": "https://github.com/metacraft-labs/codetracer-leo-recorder/pull/15",
+            "state": "merged",
+            "headRef": "fix/dev-shell-git-for-nimble",
+            "mergedAt": "2026-09-30T12:19:28Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-marketing": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "f29516da943b4c033d5c5c78ae0413bb570c9097"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 7,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-04",
+            "sha": "a401faa715e288350696e402c75345b0028babac",
+            "committedAt": "2026-10-05T15:18:42Z",
+            "aheadBy": 10
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 4,
+            "url": "https://github.com/metacraft-labs/codetracer-marketing/pull/4",
+            "state": "open",
+            "headRef": "dependabot/npm_and_yarn/playwright/multi-3ec7d418d0",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 3,
+            "url": "https://github.com/metacraft-labs/codetracer-marketing/pull/3",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:38:33Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 2,
+            "url": "https://github.com/metacraft-labs/codetracer-marketing/pull/2",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:20:56Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 1,
+            "url": "https://github.com/metacraft-labs/codetracer-marketing/pull/1",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:06:34Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-miden-recorder": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "b6208c12e6510432bd1ac9e2571081960f83b87f"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 2,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 16,
+            "url": "https://github.com/metacraft-labs/codetracer-miden-recorder/pull/16",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-11-04",
+            "mergedAt": "2026-11-04T01:36:56Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 15,
+            "url": "https://github.com/metacraft-labs/codetracer-miden-recorder/pull/15",
+            "state": "merged",
+            "headRef": "relock/trace-format-call-stream",
+            "mergedAt": "2026-09-30T16:47:26Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 14,
+            "url": "https://github.com/metacraft-labs/codetracer-miden-recorder/pull/14",
+            "state": "merged",
+            "headRef": "relock/committed-develop-set",
+            "mergedAt": "2026-09-30T15:57:06Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 13,
+            "url": "https://github.com/metacraft-labs/codetracer-miden-recorder/pull/13",
+            "state": "merged",
+            "headRef": "fix/dev-shell-git-for-nimble",
+            "mergedAt": "2026-09-30T12:19:46Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 12,
+            "url": "https://github.com/metacraft-labs/codetracer-miden-recorder/pull/12",
+            "state": "merged",
+            "headRef": "zk/line-count-table",
+            "mergedAt": "2026-09-30T10:51:46Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-move-recorder": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "34a569a963e8691b2a44384c362f1a8fc5b60b28"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 25,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "sha": "8d99694eb11d2036962b21bbfb6868675bbc4378",
+            "committedAt": "2026-10-03T18:37:47Z",
+            "aheadBy": 5
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 17,
+            "url": "https://github.com/metacraft-labs/codetracer-move-recorder/pull/17",
+            "state": "merged",
+            "headRef": "relock/trace-format-call-stream",
+            "mergedAt": "2026-09-30T16:47:37Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 16,
+            "url": "https://github.com/metacraft-labs/codetracer-move-recorder/pull/16",
+            "state": "merged",
+            "headRef": "relock/committed-develop-set",
+            "mergedAt": "2026-09-30T15:57:13Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 15,
+            "url": "https://github.com/metacraft-labs/codetracer-move-recorder/pull/15",
+            "state": "merged",
+            "headRef": "fix/replay-temp-dirs-and-dev-shell-git",
+            "mergedAt": "2026-09-30T12:20:14Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 14,
+            "url": "https://github.com/metacraft-labs/codetracer-move-recorder/pull/14",
+            "state": "merged",
+            "headRef": "fix/move-debug-info-fixture-and-staged-values",
+            "mergedAt": "2026-09-30T10:53:32Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 13,
+            "url": "https://github.com/metacraft-labs/codetracer-move-recorder/pull/13",
+            "state": "merged",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "mergedAt": "2026-09-29T23:19:59Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-native-backend": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "c1a0eb91ab307fae913c28f3e7bffdb6f0411d35"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 110,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "sha": "719fabf1e1d69340b8f632b0dfd6f85ee3de0ac2",
+            "committedAt": "2026-11-04T06:36:22Z",
+            "aheadBy": 112
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 97,
+            "url": "https://github.com/metacraft-labs/codetracer-native-backend/pull/97",
+            "state": "closed",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 96,
+            "url": "https://github.com/metacraft-labs/codetracer-native-backend/pull/96",
+            "state": "merged",
+            "headRef": "ci/rc4-capability-labels-followup",
+            "mergedAt": "2026-09-20T01:59:36Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 95,
+            "url": "https://github.com/metacraft-labs/codetracer-native-backend/pull/95",
+            "state": "closed",
+            "headRef": "ci/rc4-capability-labels-followup",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 94,
+            "url": "https://github.com/metacraft-labs/codetracer-native-backend/pull/94",
+            "state": "closed",
+            "headRef": "build/just-build-workspace-all-targets",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 93,
+            "url": "https://github.com/metacraft-labs/codetracer-native-backend/pull/93",
+            "state": "merged",
+            "headRef": "ci/publish-workspace-lock",
+            "mergedAt": "2026-09-11T01:38:37Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-native-recorder": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "5c2c0d6daf3504833bb8abdbe20170d815d0dbf4"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 1180,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "sha": "e57f21e475d2e0f07ab0bb60179262676879bbb0",
+            "committedAt": "2026-11-04T08:14:16Z",
+            "aheadBy": 1179
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 56,
+            "url": "https://github.com/metacraft-labs/codetracer-native-recorder/pull/56",
+            "state": "merged",
+            "headRef": "fix/windows-tpp-worker-handler-lock-free",
+            "mergedAt": "2026-10-09T02:15:46Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 55,
+            "url": "https://github.com/metacraft-labs/codetracer-native-recorder/pull/55",
+            "state": "merged",
+            "headRef": "fix/windows-unordered-control-word-writers",
+            "mergedAt": "2026-10-09T00:37:39Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 48,
+            "url": "https://github.com/metacraft-labs/codetracer-native-recorder/pull/48",
+            "state": "merged",
+            "headRef": "fix/windows-worker-factory-second-worker",
+            "mergedAt": "2026-10-06T17:51:55Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 45,
+            "url": "https://github.com/metacraft-labs/codetracer-native-recorder/pull/45",
+            "state": "merged",
+            "headRef": "fix/windows-dead-control-values",
+            "mergedAt": "2026-10-05T02:22:32Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 41,
+            "url": "https://github.com/metacraft-labs/codetracer-native-recorder/pull/41",
+            "state": "merged",
+            "headRef": "fix/windows-kuser-register-indirect-loads",
+            "mergedAt": "2026-10-04T18:50:19Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-native-test-programs": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "af5a77b20f5a4ae09c202902b3ee01e9edf5473f"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 0,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 1,
+            "url": "https://github.com/metacraft-labs/codetracer-native-test-programs/pull/1",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-03",
+            "mergedAt": "2026-10-03T09:35:00Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-observability-cli": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "52a821b3cabaaba0cce5672115ad49b037e57e63"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 2,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-16",
+            "sha": "1df9178912e10c7e2c9607af90f0cefb75c6347f",
+            "committedAt": "2026-10-16T14:00:08Z",
+            "aheadBy": 11
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 5,
+            "url": "https://github.com/metacraft-labs/codetracer-observability-cli/pull/5",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-04",
+            "mergedAt": "2026-10-04T11:20:15Z",
+            "head": {
+              "checks": "success"
+            }
+          },
+          {
+            "number": 4,
+            "url": "https://github.com/metacraft-labs/codetracer-observability-cli/pull/4",
+            "state": "merged",
+            "headRef": "ci/remove-agents-branch-ci",
+            "mergedAt": "2026-09-29T01:21:58Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 3,
+            "url": "https://github.com/metacraft-labs/codetracer-observability-cli/pull/3",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T20:38:49Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-observability-e2e": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "3c661e32c51fda61038d1b4c028dea121ec0b700"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 64,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "sha": "70543a08dcc8041ae992cbdb35a675a5c7c1d2b9",
+            "committedAt": "2026-10-02T16:46:47Z",
+            "aheadBy": 3
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 9,
+            "url": "https://github.com/metacraft-labs/codetracer-observability-e2e/pull/9",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:39:27Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 8,
+            "url": "https://github.com/metacraft-labs/codetracer-observability-e2e/pull/8",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:35:46Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 7,
+            "url": "https://github.com/metacraft-labs/codetracer-observability-e2e/pull/7",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:06:41Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 6,
+            "url": "https://github.com/metacraft-labs/codetracer-observability-e2e/pull/6",
+            "state": "merged",
+            "headRef": "ci/rc4-capability-labels",
+            "mergedAt": "2026-09-13T22:06:07Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 5,
+            "url": "https://github.com/metacraft-labs/codetracer-observability-e2e/pull/5",
+            "state": "merged",
+            "headRef": "wtci-2-m25-producer-fixes",
+            "mergedAt": "2026-09-10T15:06:29Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-observability-grafana": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "421af936d2f423bffcb7ec8c46e436716359ac54"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 8,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "sha": "b853b744fb053347b2def0dae92fdd798a12bc3e",
+            "committedAt": "2026-10-05T19:11:25Z",
+            "aheadBy": 6
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 6,
+            "url": "https://github.com/metacraft-labs/codetracer-observability-grafana/pull/6",
+            "state": "merged",
+            "headRef": "ci/remove-agents-branch-ci",
+            "mergedAt": "2026-09-29T01:30:22Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 5,
+            "url": "https://github.com/metacraft-labs/codetracer-observability-grafana/pull/5",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:06:45Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 4,
+            "url": "https://github.com/metacraft-labs/codetracer-observability-grafana/pull/4",
+            "state": "merged",
+            "headRef": "ci/rc4-capability-labels",
+            "mergedAt": "2026-09-13T22:06:12Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 3,
+            "url": "https://github.com/metacraft-labs/codetracer-observability-grafana/pull/3",
+            "state": "closed",
+            "headRef": "ci/setup-nix-on-preinstalled-nix",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-observability-jaeger": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "8a610f9a3056afc260d47b40a108f638c83fada7"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 16,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 7,
+            "url": "https://github.com/metacraft-labs/codetracer-observability-jaeger/pull/7",
+            "state": "closed",
+            "headRef": "agents-to-dev-2026-10-03",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 6,
+            "url": "https://github.com/metacraft-labs/codetracer-observability-jaeger/pull/6",
+            "state": "merged",
+            "headRef": "ci/remove-agents-branch-ci",
+            "mergedAt": "2026-09-29T01:30:01Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 5,
+            "url": "https://github.com/metacraft-labs/codetracer-observability-jaeger/pull/5",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:06:50Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 4,
+            "url": "https://github.com/metacraft-labs/codetracer-observability-jaeger/pull/4",
+            "state": "merged",
+            "headRef": "ci/rc4-capability-labels",
+            "mergedAt": "2026-09-13T21:56:25Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-php-recorder": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "8f61b1e20a2793f17ea903705ac6915b120186e2"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 25,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "sha": "8f61b1e20a2793f17ea903705ac6915b120186e2",
+            "committedAt": "2026-11-04T08:22:34Z",
+            "aheadBy": 25
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 11,
+            "url": "https://github.com/metacraft-labs/codetracer-php-recorder/pull/11",
+            "state": "closed",
+            "headRef": "agents-to-dev-2026-10-03",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 10,
+            "url": "https://github.com/metacraft-labs/codetracer-php-recorder/pull/10",
+            "state": "merged",
+            "headRef": "relock/committed-develop-set",
+            "mergedAt": "2026-09-30T16:49:15Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 9,
+            "url": "https://github.com/metacraft-labs/codetracer-php-recorder/pull/9",
+            "state": "merged",
+            "headRef": "fix/ci-writer-artifacts",
+            "mergedAt": "2026-09-30T10:18:25Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 8,
+            "url": "https://github.com/metacraft-labs/codetracer-php-recorder/pull/8",
+            "state": "merged",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "mergedAt": "2026-09-29T23:20:11Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 7,
+            "url": "https://github.com/metacraft-labs/codetracer-php-recorder/pull/7",
+            "state": "merged",
+            "headRef": "ci/remove-agents-branch-ci",
+            "mergedAt": "2026-09-29T01:30:39Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-polkavm-recorder": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "c14fb5ef6cb3b3b1950c8adf42489ec6fa12439e"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 1,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 16,
+            "url": "https://github.com/metacraft-labs/codetracer-polkavm-recorder/pull/16",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-11-04",
+            "mergedAt": "2026-11-04T04:14:51Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 15,
+            "url": "https://github.com/metacraft-labs/codetracer-polkavm-recorder/pull/15",
+            "state": "merged",
+            "headRef": "relock/trace-format-call-stream",
+            "mergedAt": "2026-09-30T16:47:46Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 14,
+            "url": "https://github.com/metacraft-labs/codetracer-polkavm-recorder/pull/14",
+            "state": "merged",
+            "headRef": "relock/committed-develop-set",
+            "mergedAt": "2026-09-30T15:57:21Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 13,
+            "url": "https://github.com/metacraft-labs/codetracer-polkavm-recorder/pull/13",
+            "state": "merged",
+            "headRef": "fix/ct-print-tests-and-rustup-proxies",
+            "mergedAt": "2026-09-30T11:12:13Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 12,
+            "url": "https://github.com/metacraft-labs/codetracer-polkavm-recorder/pull/12",
+            "state": "merged",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "mergedAt": "2026-09-29T23:20:18Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-private-recordings": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "f0b9b6f49a686ddbdaf9cbb1b5f23b0af6e80d9b"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 2,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-13",
+            "sha": "85c50a475e2a30e87b2765f24478aedd570b0f45",
+            "committedAt": "2026-10-13T09:35:41Z",
+            "aheadBy": 1
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": []
+      }
+    },
+    "metacraft-labs/codetracer-python-recorder": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "f44880f3ad12d6f4b9b914f1a204f323b15ee61b"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 47,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "sha": "43862dc1787c63b9876964ad22a5bf874e1eb489",
+            "committedAt": "2026-11-04T02:37:38Z",
+            "aheadBy": 46
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 103,
+            "url": "https://github.com/metacraft-labs/codetracer-python-recorder/pull/103",
+            "state": "merged",
+            "headRef": "relock/committed-develop-set",
+            "mergedAt": "2026-09-30T15:57:27Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 102,
+            "url": "https://github.com/metacraft-labs/codetracer-python-recorder/pull/102",
+            "state": "merged",
+            "headRef": "ci/windows-trace-format-ref",
+            "mergedAt": "2026-09-30T12:20:13Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 101,
+            "url": "https://github.com/metacraft-labs/codetracer-python-recorder/pull/101",
+            "state": "merged",
+            "headRef": "fix/count-toplevel-root",
+            "mergedAt": "2026-09-30T10:55:54Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 100,
+            "url": "https://github.com/metacraft-labs/codetracer-python-recorder/pull/100",
+            "state": "merged",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "mergedAt": "2026-09-29T23:20:25Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 99,
+            "url": "https://github.com/metacraft-labs/codetracer-python-recorder/pull/99",
+            "state": "merged",
+            "headRef": "ci/rc4-runs-on-capability-labels",
+            "mergedAt": "2026-09-20T09:56:29Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-ruby-recorder": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "6b1a6e7afcb6bff62efde13f7ed49a8473c391ff"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 17,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "sha": "6c1a64e47d638dbe8d735191b122a81d22b01933",
+            "committedAt": "2026-11-01T22:42:53Z",
+            "aheadBy": 15
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 144,
+            "url": "https://github.com/metacraft-labs/codetracer-ruby-recorder/pull/144",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-03",
+            "mergedAt": "2026-10-26T22:25:02Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 143,
+            "url": "https://github.com/metacraft-labs/codetracer-ruby-recorder/pull/143",
+            "state": "merged",
+            "headRef": "relock/trace-format-call-stream",
+            "mergedAt": "2026-09-30T16:48:06Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 142,
+            "url": "https://github.com/metacraft-labs/codetracer-ruby-recorder/pull/142",
+            "state": "merged",
+            "headRef": "relock/committed-develop-set",
+            "mergedAt": "2026-09-30T15:58:20Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 141,
+            "url": "https://github.com/metacraft-labs/codetracer-ruby-recorder/pull/141",
+            "state": "merged",
+            "headRef": "fix/pure-recorder-self-recording",
+            "mergedAt": "2026-09-30T12:18:34Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 140,
+            "url": "https://github.com/metacraft-labs/codetracer-ruby-recorder/pull/140",
+            "state": "closed",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-shell-recorders": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "b175e82a9060618a04d2fe72ab866b34713d28be"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 11,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "sha": "dac811fdf770a33317cf90ff18e0cd4a93c64432",
+            "committedAt": "2026-10-03T17:37:49Z",
+            "aheadBy": 6
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 17,
+            "url": "https://github.com/metacraft-labs/codetracer-shell-recorders/pull/17",
+            "state": "merged",
+            "headRef": "relock/trace-format-call-stream",
+            "mergedAt": "2026-09-30T16:48:56Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 16,
+            "url": "https://github.com/metacraft-labs/codetracer-shell-recorders/pull/16",
+            "state": "merged",
+            "headRef": "relock/committed-develop-set",
+            "mergedAt": "2026-09-30T15:58:02Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 15,
+            "url": "https://github.com/metacraft-labs/codetracer-shell-recorders/pull/15",
+            "state": "merged",
+            "headRef": "fix/shell-dev-env",
+            "mergedAt": "2026-09-30T10:33:42Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 14,
+            "url": "https://github.com/metacraft-labs/codetracer-shell-recorders/pull/14",
+            "state": "merged",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "mergedAt": "2026-09-29T23:20:37Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 13,
+            "url": "https://github.com/metacraft-labs/codetracer-shell-recorders/pull/13",
+            "state": "merged",
+            "headRef": "ci/rc4-capability-labels",
+            "mergedAt": "2026-09-13T21:56:38Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-snapshot-codecs": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "c5007afd880fbec02351aa80f27ded5c5fbc4bac"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 2,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 6,
+            "url": "https://github.com/metacraft-labs/codetracer-snapshot-codecs/pull/6",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-04",
+            "mergedAt": "2026-10-26T21:36:30Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 5,
+            "url": "https://github.com/metacraft-labs/codetracer-snapshot-codecs/pull/5",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:25:20Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 4,
+            "url": "https://github.com/metacraft-labs/codetracer-snapshot-codecs/pull/4",
+            "state": "merged",
+            "headRef": "ci/rc4-runs-on-capability-labels",
+            "mergedAt": "2026-09-20T09:56:46Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 3,
+            "url": "https://github.com/metacraft-labs/codetracer-snapshot-codecs/pull/3",
+            "state": "merged",
+            "headRef": "fix/mga-main-to-dev",
+            "mergedAt": "2026-08-28T22:47:52Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 2,
+            "url": "https://github.com/metacraft-labs/codetracer-snapshot-codecs/pull/2",
+            "state": "merged",
+            "headRef": "codex/attic-cache-nixconfig",
+            "mergedAt": "2026-06-23T12:03:33Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-solana-recorder": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "026a06f49c7158ecd1c40e796cbcc12975f4255b"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 17,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 16,
+            "url": "https://github.com/metacraft-labs/codetracer-solana-recorder/pull/16",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-03",
+            "mergedAt": "2026-10-26T22:23:08Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 15,
+            "url": "https://github.com/metacraft-labs/codetracer-solana-recorder/pull/15",
+            "state": "merged",
+            "headRef": "relock/trace-format-call-stream",
+            "mergedAt": "2026-09-30T16:48:16Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 14,
+            "url": "https://github.com/metacraft-labs/codetracer-solana-recorder/pull/14",
+            "state": "merged",
+            "headRef": "relock/committed-develop-set",
+            "mergedAt": "2026-09-30T15:57:39Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 13,
+            "url": "https://github.com/metacraft-labs/codetracer-solana-recorder/pull/13",
+            "state": "merged",
+            "headRef": "fix/clippy-and-rustup-proxies",
+            "mergedAt": "2026-09-30T10:47:56Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 12,
+            "url": "https://github.com/metacraft-labs/codetracer-solana-recorder/pull/12",
+            "state": "merged",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "mergedAt": "2026-09-29T23:20:45Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-test-mirror": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "2bf9a6fcb8b0f34d321a692b44fdb851e3c5d3e7"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 0,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 5,
+            "url": "https://github.com/metacraft-labs/codetracer-test-mirror/pull/5",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-03",
+            "mergedAt": "2026-10-03T09:20:52Z",
+            "head": {
+              "checks": "success"
+            }
+          },
+          {
+            "number": 4,
+            "url": "https://github.com/metacraft-labs/codetracer-test-mirror/pull/4",
+            "state": "merged",
+            "headRef": "ci/rc4-capability-labels",
+            "mergedAt": "2026-09-13T22:00:31Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 3,
+            "url": "https://github.com/metacraft-labs/codetracer-test-mirror/pull/3",
+            "state": "open",
+            "headRef": "feat/rd3-hybrid-ci-pilot",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 2,
+            "url": "https://github.com/metacraft-labs/codetracer-test-mirror/pull/2",
+            "state": "merged",
+            "headRef": "fix/ci-trigger-default-branch",
+            "mergedAt": "2026-08-17T19:38:03Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 1,
+            "url": "https://github.com/metacraft-labs/codetracer-test-mirror/pull/1",
+            "state": "merged",
+            "headRef": "ci-self-hosted-runners",
+            "mergedAt": "2026-07-31T14:18:24Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-ton-recorder": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "dee42fa8a9c4ee0fa715d0bfc8aedda71d7abd65"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 5,
+        "behindBy": 6
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "sha": "2d60316b90fb2cf9524a45d4341401f3f1a8206c",
+            "committedAt": "2026-10-04T01:49:57Z",
+            "aheadBy": 0
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 18,
+            "url": "https://github.com/metacraft-labs/codetracer-ton-recorder/pull/18",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-03",
+            "mergedAt": "2026-10-26T22:21:04Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 17,
+            "url": "https://github.com/metacraft-labs/codetracer-ton-recorder/pull/17",
+            "state": "merged",
+            "headRef": "relock/trace-format-call-stream",
+            "mergedAt": "2026-09-30T16:48:25Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 16,
+            "url": "https://github.com/metacraft-labs/codetracer-ton-recorder/pull/16",
+            "state": "merged",
+            "headRef": "relock/committed-develop-set",
+            "mergedAt": "2026-09-30T15:57:46Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 15,
+            "url": "https://github.com/metacraft-labs/codetracer-ton-recorder/pull/15",
+            "state": "merged",
+            "headRef": "fix/dev-shell-git-for-nimble",
+            "mergedAt": "2026-09-30T12:19:37Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 14,
+            "url": "https://github.com/metacraft-labs/codetracer-ton-recorder/pull/14",
+            "state": "merged",
+            "headRef": "fix/dev-env-lock-and-rustup-proxies",
+            "mergedAt": "2026-09-30T10:50:05Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-trace-format": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "dc4991ad078599fc6187bdf466b10d4da5b43f27"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 159,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "sha": "016d4ddfd151dcfd70d8a4ace7087318683cfbdf",
+            "committedAt": "2026-11-04T01:06:31Z",
+            "aheadBy": 158
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 68,
+            "url": "https://github.com/metacraft-labs/codetracer-trace-format/pull/68",
+            "state": "closed",
+            "headRef": "feat/compact-profile-writer",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 65,
+            "url": "https://github.com/metacraft-labs/codetracer-trace-format/pull/65",
+            "state": "closed",
+            "headRef": "agents-to-dev-2026-10-03",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 64,
+            "url": "https://github.com/metacraft-labs/codetracer-trace-format/pull/64",
+            "state": "closed",
+            "headRef": "size-parity/cross-writer-mix",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 63,
+            "url": "https://github.com/metacraft-labs/codetracer-trace-format/pull/63",
+            "state": "closed",
+            "headRef": "fix/nim-writer-use-malloc",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 62,
+            "url": "https://github.com/metacraft-labs/codetracer-trace-format/pull/62",
+            "state": "closed",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-trace-format-nim": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "5802203c356fa865070daf7599dcb0fc164ed47e"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 144,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "sha": "1f0b4c7863891ba9cd3f0311aa5345cd446aac93",
+            "committedAt": "2026-11-04T07:12:02Z",
+            "aheadBy": 143
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 21,
+            "url": "https://github.com/metacraft-labs/codetracer-trace-format-nim/pull/21",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-03",
+            "mergedAt": "2026-10-31T13:55:11Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 20,
+            "url": "https://github.com/metacraft-labs/codetracer-trace-format-nim/pull/20",
+            "state": "closed",
+            "headRef": "size-parity/register-path-and-varname-ffi",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 19,
+            "url": "https://github.com/metacraft-labs/codetracer-trace-format-nim/pull/19",
+            "state": "merged",
+            "headRef": "fix/name-only-records-refusal",
+            "mergedAt": "2026-09-30T18:15:41Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 18,
+            "url": "https://github.com/metacraft-labs/codetracer-trace-format-nim/pull/18",
+            "state": "closed",
+            "headRef": "fix/use-malloc-for-host-linked-libs",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 17,
+            "url": "https://github.com/metacraft-labs/codetracer-trace-format-nim/pull/17",
+            "state": "merged",
+            "headRef": "fix/call-entry-after-pending-step",
+            "mergedAt": "2026-09-30T16:00:12Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-visual-replay": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "d1a374379039d0214ef6a896380abe5cc2650c3b"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 9,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-04",
+            "sha": "abc5259a38d3a4edecff0de4d31f67e09e5c3ab9",
+            "committedAt": "2026-10-04T10:48:45Z",
+            "aheadBy": 3
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 10,
+            "url": "https://github.com/metacraft-labs/codetracer-visual-replay/pull/10",
+            "state": "merged",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "mergedAt": "2026-09-29T23:21:09Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 9,
+            "url": "https://github.com/metacraft-labs/codetracer-visual-replay/pull/9",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:28:35Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 8,
+            "url": "https://github.com/metacraft-labs/codetracer-visual-replay/pull/8",
+            "state": "merged",
+            "headRef": "ci/rc4-runs-on-capability-labels",
+            "mergedAt": "2026-09-20T09:57:16Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 7,
+            "url": "https://github.com/metacraft-labs/codetracer-visual-replay/pull/7",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:07:17Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 6,
+            "url": "https://github.com/metacraft-labs/codetracer-visual-replay/pull/6",
+            "state": "merged",
+            "headRef": "ci/publish-workspace-lock",
+            "mergedAt": "2026-09-11T01:38:02Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-visual-replay-fixtures": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "eae7974bff36a32c8e5716366bad2c62eb609b8b"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 0,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 1,
+            "url": "https://github.com/metacraft-labs/codetracer-visual-replay-fixtures/pull/1",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-03",
+            "mergedAt": "2026-10-03T08:58:29Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-vscode-extension": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "800bfdc5ac557ea3798b6fc35bb1a5cbdb19d604"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 19,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "sha": "800bfdc5ac557ea3798b6fc35bb1a5cbdb19d604",
+            "committedAt": "2026-10-31T11:56:56Z",
+            "aheadBy": 19
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 54,
+            "url": "https://github.com/metacraft-labs/codetracer-vscode-extension/pull/54",
+            "state": "open",
+            "headRef": "dependabot/npm_and_yarn/multi-6d97d792c4",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 53,
+            "url": "https://github.com/metacraft-labs/codetracer-vscode-extension/pull/53",
+            "state": "open",
+            "headRef": "dependabot/npm_and_yarn/multi-9fd0c8e414",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 52,
+            "url": "https://github.com/metacraft-labs/codetracer-vscode-extension/pull/52",
+            "state": "open",
+            "headRef": "dependabot/npm_and_yarn/public/third_party/monaco-themes/proxy-addr-2.0.8",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 51,
+            "url": "https://github.com/metacraft-labs/codetracer-vscode-extension/pull/51",
+            "state": "open",
+            "headRef": "dependabot/npm_and_yarn/public/third_party/monaco-themes/compression-1.8.2",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 50,
+            "url": "https://github.com/metacraft-labs/codetracer-vscode-extension/pull/50",
+            "state": "open",
+            "headRef": "dependabot/npm_and_yarn/proxy-addr-2.0.8",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-wasm-instrumenter": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "11ee5df69791859c1a1071fe5b5b55d651235663"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 5,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "sha": "b8ef7ae42ca509ddaad8fd3d5b034bf265cdbd50",
+            "committedAt": "2026-10-03T18:33:34Z",
+            "aheadBy": 6
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 3,
+            "url": "https://github.com/metacraft-labs/codetracer-wasm-instrumenter/pull/3",
+            "state": "merged",
+            "headRef": "ci/remove-agents-branch-ci",
+            "mergedAt": "2026-09-29T01:27:38Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 2,
+            "url": "https://github.com/metacraft-labs/codetracer-wasm-instrumenter/pull/2",
+            "state": "merged",
+            "headRef": "ci/rc4-capability-labels",
+            "mergedAt": "2026-09-13T23:04:20Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 1,
+            "url": "https://github.com/metacraft-labs/codetracer-wasm-instrumenter/pull/1",
+            "state": "merged",
+            "headRef": "fix/mga-main-to-dev",
+            "mergedAt": "2026-08-28T22:48:00Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/codetracer-wasm-recorder": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "dbbeff80a198313c3365539c33876813875fccb1"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 26,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "sha": "c8c88d0e61827ff8d19b6ac84c8a0dbf0e3457f6",
+            "committedAt": "2026-10-02T11:30:15Z",
+            "aheadBy": 13
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 37,
+            "url": "https://github.com/metacraft-labs/codetracer-wasm-recorder/pull/37",
+            "state": "merged",
+            "headRef": "relock/trace-format-call-stream",
+            "mergedAt": "2026-09-30T16:48:34Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 36,
+            "url": "https://github.com/metacraft-labs/codetracer-wasm-recorder/pull/36",
+            "state": "merged",
+            "headRef": "relock/committed-develop-set",
+            "mergedAt": "2026-09-30T15:57:52Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 35,
+            "url": "https://github.com/metacraft-labs/codetracer-wasm-recorder/pull/35",
+            "state": "merged",
+            "headRef": "fix/nim-ffi-ci-and-arm64-vet",
+            "mergedAt": "2026-09-30T11:36:01Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 34,
+            "url": "https://github.com/metacraft-labs/codetracer-wasm-recorder/pull/34",
+            "state": "merged",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "mergedAt": "2026-09-29T23:21:20Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 33,
+            "url": "https://github.com/metacraft-labs/codetracer-wasm-recorder/pull/33",
+            "state": "merged",
+            "headRef": "ci/publish-workspace-lock",
+            "mergedAt": "2026-09-11T01:38:12Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/ctfs-poc": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "4674052648990acaa4d5950e9ed723254ef33853"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 3,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-04",
+            "sha": "3e5851cbb5dde3b0bd23e71db09e9b496a4fe569",
+            "committedAt": "2026-10-04T06:48:01Z",
+            "aheadBy": 1
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 3,
+            "url": "https://github.com/metacraft-labs/ctfs-poc/pull/3",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:07:23Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 2,
+            "url": "https://github.com/metacraft-labs/ctfs-poc/pull/2",
+            "state": "merged",
+            "headRef": "codex/attic-nix-config",
+            "mergedAt": "2026-06-20T20:44:29Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/DemoVideoScript": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "0509e34aa40e45f5783a817c8f3862ec25e30070"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 10,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": []
+      }
+    },
+    "metacraft-labs/DemoVideoScript-GuiAssert": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "f0470dd0e98a883c98301035a8f2c4d6c31fc5a0"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 1,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": []
+      }
+    },
+    "metacraft-labs/DemoVideoScript-Playwright": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "faa5e0071d06ca2221274911020a8cb0fc777eec"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 3,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": []
+      }
+    },
+    "metacraft-labs/DemoVideoScript-TermAssert": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "465573f9e6996045e2882d5be3c08f4281cda174"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 3,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": []
+      }
+    },
+    "metacraft-labs/DemoVideoScript-WebDriverIO": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "b5c4675b0b649f3a13ed4bb0eeb7bbb40025f0e4"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 1,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": []
+      }
+    },
+    "metacraft-labs/DemoVideoStudio": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "475464207af67005a21dceb76821e36b91230dd1"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 32,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": []
+      }
+    },
+    "metacraft-labs/GuiAssert": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "863ef0ee3ff34bde3db4e9d4b19967fd2057c256"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 70,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "sha": "77d2a2625662241983b70f5627bbaac79787cdd1",
+            "committedAt": "2026-11-04T02:45:18Z",
+            "aheadBy": 71
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 2,
+            "url": "https://github.com/metacraft-labs/GuiAssert/pull/2",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:38:16Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 1,
+            "url": "https://github.com/metacraft-labs/GuiAssert/pull/1",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:03:26Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/GuiAssert-Did": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "2bab49b0cb33d29ace2ebc14981f550d87b6d956"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 4,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-04",
+            "sha": "0b6241cb954ddeb65d3e89c3b00808325e955afd",
+            "committedAt": "2026-10-05T00:25:27Z",
+            "aheadBy": 4
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 3,
+            "url": "https://github.com/metacraft-labs/GuiAssert-Did/pull/3",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:39:54Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 2,
+            "url": "https://github.com/metacraft-labs/GuiAssert-Did/pull/2",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:09:46Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 1,
+            "url": "https://github.com/metacraft-labs/GuiAssert-Did/pull/1",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:07:38Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/GuiAssert-ElevenLabs": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "9bc8d5b323c06982748fb8783d379eb4fe4446df"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 4,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-04",
+            "sha": "17d34655d8df08fe91a9a536ff800c322c30dc7a",
+            "committedAt": "2026-10-05T15:04:48Z",
+            "aheadBy": 6
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 3,
+            "url": "https://github.com/metacraft-labs/GuiAssert-ElevenLabs/pull/3",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:40:09Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 2,
+            "url": "https://github.com/metacraft-labs/GuiAssert-ElevenLabs/pull/2",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:10:00Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 1,
+            "url": "https://github.com/metacraft-labs/GuiAssert-ElevenLabs/pull/1",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:08:14Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/GuiAssert-HeyGen": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "fe0e84cc7dbd7595728d1156e9b1ad923ade758f"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 4,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-04",
+            "sha": "731f7415db323b73eacb0ae072ad22e5f6817d40",
+            "committedAt": "2026-10-05T00:25:28Z",
+            "aheadBy": 4
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 3,
+            "url": "https://github.com/metacraft-labs/GuiAssert-HeyGen/pull/3",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:40:25Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 2,
+            "url": "https://github.com/metacraft-labs/GuiAssert-HeyGen/pull/2",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:10:16Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 1,
+            "url": "https://github.com/metacraft-labs/GuiAssert-HeyGen/pull/1",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:08:19Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/GuiAssert-MuseTalk": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "eb54c0d1cc8440c3c8976e0fae46a2995666a6b3"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 3,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-04",
+            "sha": "fed037d1add13bbe05810c3533d79fc1a7c38eae",
+            "committedAt": "2026-10-04T07:45:25Z",
+            "aheadBy": 1
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 3,
+            "url": "https://github.com/metacraft-labs/GuiAssert-MuseTalk/pull/3",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:40:39Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 2,
+            "url": "https://github.com/metacraft-labs/GuiAssert-MuseTalk/pull/2",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:10:31Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 1,
+            "url": "https://github.com/metacraft-labs/GuiAssert-MuseTalk/pull/1",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:08:25Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/GuiAssert-SadTalker": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "c4db1ac3e961f2763e45f09b1c8f8aeafcd97ac4"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 4,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-04",
+            "sha": "8349cc41b1837a2ba92436fd9ff8fbd38ad5ab9e",
+            "committedAt": "2026-10-04T07:46:38Z",
+            "aheadBy": 1
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 3,
+            "url": "https://github.com/metacraft-labs/GuiAssert-SadTalker/pull/3",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:40:54Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 2,
+            "url": "https://github.com/metacraft-labs/GuiAssert-SadTalker/pull/2",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:10:46Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 1,
+            "url": "https://github.com/metacraft-labs/GuiAssert-SadTalker/pull/1",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:08:30Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/GuiAssert-Synthesia": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "b191d5f20280a362de8c9b14fa4c9be02766fedd"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 4,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-04",
+            "sha": "57b4e19c7c1d03708b0f5c62e87f6904116b79c6",
+            "committedAt": "2026-10-05T00:25:27Z",
+            "aheadBy": 4
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 3,
+            "url": "https://github.com/metacraft-labs/GuiAssert-Synthesia/pull/3",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:41:08Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 2,
+            "url": "https://github.com/metacraft-labs/GuiAssert-Synthesia/pull/2",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:11:02Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 1,
+            "url": "https://github.com/metacraft-labs/GuiAssert-Synthesia/pull/1",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:08:35Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/GuiAssert-Tavus": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "b6496c1cb994898696a1ee82e72688cf4052cfaf"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 4,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-04",
+            "sha": "c024e691176e15c59ee89a65bac61f87b38c1571",
+            "committedAt": "2026-10-05T00:25:29Z",
+            "aheadBy": 4
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 3,
+            "url": "https://github.com/metacraft-labs/GuiAssert-Tavus/pull/3",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:41:24Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 2,
+            "url": "https://github.com/metacraft-labs/GuiAssert-Tavus/pull/2",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:11:17Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 1,
+            "url": "https://github.com/metacraft-labs/GuiAssert-Tavus/pull/1",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:08:40Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/GuiAssert-Wav2Lip": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "554fe5e5d4cc69155f7601205553140f492f211a"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 3,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-04",
+            "sha": "a0d1860a9c98de3757a607968aaafd5bb59cbc5d",
+            "committedAt": "2026-10-04T07:50:13Z",
+            "aheadBy": 1
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 3,
+            "url": "https://github.com/metacraft-labs/GuiAssert-Wav2Lip/pull/3",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:41:39Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 2,
+            "url": "https://github.com/metacraft-labs/GuiAssert-Wav2Lip/pull/2",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:11:33Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 1,
+            "url": "https://github.com/metacraft-labs/GuiAssert-Wav2Lip/pull/1",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:08:45Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/hypervisor-primitive-probes": {
+      "getBranches": {
+        "items": [
+          null
+        ]
+      },
+      "compareRefs": null,
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": []
+      }
+    },
+    "metacraft-labs/io-mon": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "b60947c1fa1477e530e959eb4806696227ecd2a9"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 0,
+        "behindBy": 4
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "sha": "9cd683f7f1ac9c81474ccd5917ecbcaeae7e2ae5",
+            "committedAt": "2026-11-04T12:53:14Z",
+            "aheadBy": 0
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 58,
+            "url": "https://github.com/metacraft-labs/io-mon/pull/58",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-11-04",
+            "mergedAt": "2026-11-04T12:57:06Z",
+            "head": {
+              "checks": "pending"
+            }
+          },
+          {
+            "number": 56,
+            "url": "https://github.com/metacraft-labs/io-mon/pull/56",
+            "state": "closed",
+            "headRef": "hotfix/choose-runner-public-first",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 55,
+            "url": "https://github.com/metacraft-labs/io-mon/pull/55",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-19",
+            "mergedAt": "2026-11-03T15:05:48Z",
+            "head": {
+              "checks": "success"
+            }
+          },
+          {
+            "number": 54,
+            "url": "https://github.com/metacraft-labs/io-mon/pull/54",
+            "state": "closed",
+            "headRef": "agents-to-dev-2026-10-13",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 53,
+            "url": "https://github.com/metacraft-labs/io-mon/pull/53",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-11",
+            "mergedAt": "2026-10-13T23:10:21Z",
+            "head": {
+              "checks": "success"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/isonim": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "15f6d922f9838c0f225cb17a9139b34a96be9760"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 170,
+        "behindBy": 23
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 24,
+            "url": "https://github.com/metacraft-labs/isonim/pull/24",
+            "state": "open",
+            "headRef": "dependabot/npm_and_yarn/examples/hmr-interop-webpack/fast-uri-3.1.9",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 23,
+            "url": "https://github.com/metacraft-labs/isonim/pull/23",
+            "state": "open",
+            "headRef": "dependabot/npm_and_yarn/examples/hmr-interop-vite/vite-6.4.5",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 22,
+            "url": "https://github.com/metacraft-labs/isonim/pull/22",
+            "state": "open",
+            "headRef": "dependabot/npm_and_yarn/demos/solid-reference/undici-7.30.1",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 21,
+            "url": "https://github.com/metacraft-labs/isonim/pull/21",
+            "state": "open",
+            "headRef": "dependabot/npm_and_yarn/examples/hmr-interop-webpack/launch-editor-2.14.2",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 20,
+            "url": "https://github.com/metacraft-labs/isonim/pull/20",
+            "state": "open",
+            "headRef": "dependabot/npm_and_yarn/demos/solid-reference/multi-456d42d8d4",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/isonim-docs": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "e7a467f0aa37a48edc65c479d583a578938d6e22"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 9,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-23",
+            "sha": "03615aef0782a8a859c632e0dca616b1154a39d4",
+            "committedAt": "2026-10-22T16:49:57Z",
+            "aheadBy": 7
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 6,
+            "url": "https://github.com/metacraft-labs/isonim-docs/pull/6",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-05-2",
+            "mergedAt": "2026-10-05T17:54:52Z",
+            "head": {
+              "checks": "success"
+            }
+          },
+          {
+            "number": 5,
+            "url": "https://github.com/metacraft-labs/isonim-docs/pull/5",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-05",
+            "mergedAt": "2026-10-05T17:28:09Z",
+            "head": {
+              "checks": "success"
+            }
+          },
+          {
+            "number": 4,
+            "url": "https://github.com/metacraft-labs/isonim-docs/pull/4",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-03",
+            "mergedAt": "2026-10-05T13:58:43Z",
+            "head": {
+              "checks": "success"
+            }
+          },
+          {
+            "number": 3,
+            "url": "https://github.com/metacraft-labs/isonim-docs/pull/3",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T20:40:40Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 2,
+            "url": "https://github.com/metacraft-labs/isonim-docs/pull/2",
+            "state": "merged",
+            "headRef": "ci/rc4-capability-labels",
+            "mergedAt": "2026-09-13T22:00:47Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/isonim-email": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "f092404b510cfa213a001de29760ba48a92196cb"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 65,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "sha": "21af2644b69a078c2887426f11eed95d77773025",
+            "committedAt": "2026-10-03T07:16:24Z",
+            "aheadBy": 29
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 1,
+            "url": "https://github.com/metacraft-labs/isonim-email/pull/1",
+            "state": "closed",
+            "headRef": "agents",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/isonim-examples": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "0849fb887b3a388fbabcfb8beb24f999bdf5c950"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 8,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-14",
+            "sha": "ae1286ddea7d9cc4ae8c6bf54812c8ba3f6ede44",
+            "committedAt": "2026-10-12T16:53:16Z",
+            "aheadBy": 7
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 10,
+            "url": "https://github.com/metacraft-labs/isonim-examples/pull/10",
+            "state": "merged",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "mergedAt": "2026-09-29T23:21:27Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 9,
+            "url": "https://github.com/metacraft-labs/isonim-examples/pull/9",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:59:27Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 8,
+            "url": "https://github.com/metacraft-labs/isonim-examples/pull/8",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:08:57Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 7,
+            "url": "https://github.com/metacraft-labs/isonim-examples/pull/7",
+            "state": "merged",
+            "headRef": "ci/rc4-capability-labels",
+            "mergedAt": "2026-09-13T22:38:25Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 6,
+            "url": "https://github.com/metacraft-labs/isonim-examples/pull/6",
+            "state": "merged",
+            "headRef": "ci/pin-siblings-past-missing-workspace-lock",
+            "mergedAt": "2026-09-08T13:46:18Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/isonim-gpui": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "65e7c654802f1641ef64aa1eb759c7f46f70f1bc"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 51,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "sha": "11b2faa37a34151143669623795706623abd4302",
+            "committedAt": "2026-10-03T00:27:13Z",
+            "aheadBy": 6
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 9,
+            "url": "https://github.com/metacraft-labs/isonim-gpui/pull/9",
+            "state": "merged",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "mergedAt": "2026-09-29T23:21:42Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 8,
+            "url": "https://github.com/metacraft-labs/isonim-gpui/pull/8",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T17:13:22Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 7,
+            "url": "https://github.com/metacraft-labs/isonim-gpui/pull/7",
+            "state": "merged",
+            "headRef": "ci/rc4-runs-on-capability-labels",
+            "mergedAt": "2026-09-20T09:57:21Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 6,
+            "url": "https://github.com/metacraft-labs/isonim-gpui/pull/6",
+            "state": "merged",
+            "headRef": "codetracer-gui",
+            "mergedAt": "2026-09-16T18:31:06Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 5,
+            "url": "https://github.com/metacraft-labs/isonim-gpui/pull/5",
+            "state": "merged",
+            "headRef": "ci/rc4-capability-labels",
+            "mergedAt": "2026-09-13T23:04:43Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/isonim-render-serve": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "cd47ad7ef3cef66f073e16a4c6b5a15b3f279e24"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 10,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-14",
+            "sha": "6570b46901f81553c78c0ae6f926b981e8a70b19",
+            "committedAt": "2026-10-12T16:55:01Z",
+            "aheadBy": 8
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 9,
+            "url": "https://github.com/metacraft-labs/isonim-render-serve/pull/9",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:57:12Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 8,
+            "url": "https://github.com/metacraft-labs/isonim-render-serve/pull/8",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:09:03Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 7,
+            "url": "https://github.com/metacraft-labs/isonim-render-serve/pull/7",
+            "state": "merged",
+            "headRef": "ci/rc4-capability-labels",
+            "mergedAt": "2026-09-13T22:38:35Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 6,
+            "url": "https://github.com/metacraft-labs/isonim-render-serve/pull/6",
+            "state": "merged",
+            "headRef": "ci/pin-siblings-past-missing-workspace-lock",
+            "mergedAt": "2026-09-08T13:46:32Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 5,
+            "url": "https://github.com/metacraft-labs/isonim-render-serve/pull/5",
+            "state": "merged",
+            "headRef": "fix/mga-main-to-dev",
+            "mergedAt": "2026-08-28T22:48:07Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/isonim-tui": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "ff295f7be6d7efc095ef4d249b1df0577d969c89"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 27,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "sha": "f4ed07ea64c7c29f4140512e340e4b6543fbc9c9",
+            "committedAt": "2026-10-04T09:13:59Z",
+            "aheadBy": 11
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 11,
+            "url": "https://github.com/metacraft-labs/isonim-tui/pull/11",
+            "state": "merged",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "mergedAt": "2026-09-29T23:21:49Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 10,
+            "url": "https://github.com/metacraft-labs/isonim-tui/pull/10",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:54:30Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 9,
+            "url": "https://github.com/metacraft-labs/isonim-tui/pull/9",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:09:08Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 8,
+            "url": "https://github.com/metacraft-labs/isonim-tui/pull/8",
+            "state": "merged",
+            "headRef": "ci/rc4-capability-labels",
+            "mergedAt": "2026-09-13T22:06:33Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 7,
+            "url": "https://github.com/metacraft-labs/isonim-tui/pull/7",
+            "state": "merged",
+            "headRef": "ci/publish-workspace-lock",
+            "mergedAt": "2026-09-11T01:38:19Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/isonim-tui-serve": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "7ffb219170f2ef355d11479fa1bb6bb5c0b04303"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 6,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "sha": "0440ddb9d823cdd4c8016092d19e898e35bfd4b9",
+            "committedAt": "2026-10-03T16:01:33Z",
+            "aheadBy": 3
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 9,
+            "url": "https://github.com/metacraft-labs/isonim-tui-serve/pull/9",
+            "state": "merged",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "mergedAt": "2026-09-29T23:21:56Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 8,
+            "url": "https://github.com/metacraft-labs/isonim-tui-serve/pull/8",
+            "state": "merged",
+            "headRef": "ci/remove-agents-branch-ci",
+            "mergedAt": "2026-09-29T01:24:08Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 7,
+            "url": "https://github.com/metacraft-labs/isonim-tui-serve/pull/7",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:56:58Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 6,
+            "url": "https://github.com/metacraft-labs/isonim-tui-serve/pull/6",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:09:13Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 5,
+            "url": "https://github.com/metacraft-labs/isonim-tui-serve/pull/5",
+            "state": "merged",
+            "headRef": "ci/rc4-capability-labels",
+            "mergedAt": "2026-09-13T22:38:40Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/metacraft-github-actions": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "a190f3a8b37c5a239d88b8c964b6d13f64fbaa0d"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 13,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-28",
+            "sha": "063cb3370ec1ba6444ebc147774d3d1b88fb508f",
+            "committedAt": "2026-10-28T16:54:49Z",
+            "aheadBy": 0
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 85,
+            "url": "https://github.com/metacraft-labs/metacraft-github-actions/pull/85",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-29",
+            "mergedAt": "2026-10-31T21:42:39Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 84,
+            "url": "https://github.com/metacraft-labs/metacraft-github-actions/pull/84",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-29",
+            "mergedAt": "2026-10-29T15:04:50Z",
+            "head": {
+              "checks": "success"
+            }
+          },
+          {
+            "number": 83,
+            "url": "https://github.com/metacraft-labs/metacraft-github-actions/pull/83",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-29",
+            "mergedAt": "2026-10-29T14:21:49Z",
+            "head": {
+              "checks": "success"
+            }
+          },
+          {
+            "number": 82,
+            "url": "https://github.com/metacraft-labs/metacraft-github-actions/pull/82",
+            "state": "merged",
+            "headRef": "hotfix/choose-runner-public-first",
+            "mergedAt": "2026-10-29T10:25:48Z",
+            "head": {
+              "checks": "success"
+            }
+          },
+          {
+            "number": 81,
+            "url": "https://github.com/metacraft-labs/metacraft-github-actions/pull/81",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-29",
+            "mergedAt": "2026-10-29T04:47:29Z",
+            "head": {
+              "checks": "success"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/nim-acp": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "9f3c80611590cdd8c0dc1b9f7ad31b9741260cb6"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 67,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "sha": "9f3c80611590cdd8c0dc1b9f7ad31b9741260cb6",
+            "committedAt": "2026-11-04T03:55:34Z",
+            "aheadBy": 67
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 15,
+            "url": "https://github.com/metacraft-labs/nim-acp/pull/15",
+            "state": "open",
+            "headRef": "agents-to-dev-2026-11-04",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 14,
+            "url": "https://github.com/metacraft-labs/nim-acp/pull/14",
+            "state": "merged",
+            "headRef": "docs/record-native-injection-concurrency-crash",
+            "mergedAt": "2026-10-03T13:45:40Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 13,
+            "url": "https://github.com/metacraft-labs/nim-acp/pull/13",
+            "state": "closed",
+            "headRef": "agents-to-dev-2026-10-03",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 12,
+            "url": "https://github.com/metacraft-labs/nim-acp/pull/12",
+            "state": "merged",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "mergedAt": "2026-09-29T23:22:10Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 11,
+            "url": "https://github.com/metacraft-labs/nim-acp/pull/11",
+            "state": "merged",
+            "headRef": "ci/remove-agents-branch-ci",
+            "mergedAt": "2026-09-29T01:27:21Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/nim-agent-harbor": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "4e9b8208b312a949a15dfcf1f3eb9491da78ad64"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 30,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "sha": "4e9b8208b312a949a15dfcf1f3eb9491da78ad64",
+            "committedAt": "2026-11-04T04:03:52Z",
+            "aheadBy": 30
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 13,
+            "url": "https://github.com/metacraft-labs/nim-agent-harbor/pull/13",
+            "state": "open",
+            "headRef": "agents-to-dev-2026-11-04",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 12,
+            "url": "https://github.com/metacraft-labs/nim-agent-harbor/pull/12",
+            "state": "merged",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "mergedAt": "2026-09-29T23:22:18Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 11,
+            "url": "https://github.com/metacraft-labs/nim-agent-harbor/pull/11",
+            "state": "merged",
+            "headRef": "ci/remove-agents-branch-ci",
+            "mergedAt": "2026-09-29T01:26:49Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 10,
+            "url": "https://github.com/metacraft-labs/nim-agent-harbor/pull/10",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T10:58:09Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 9,
+            "url": "https://github.com/metacraft-labs/nim-agent-harbor/pull/9",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:09:35Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/nim-agents": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "d49813aaeadfe0c64615316414e171012d7e0d6e"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 20,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "sha": "a6c821ca7e7bc2b7a3d144a404dc3647773f26d4",
+            "committedAt": "2026-10-20T11:57:42Z",
+            "aheadBy": 74
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 13,
+            "url": "https://github.com/metacraft-labs/nim-agents/pull/13",
+            "state": "open",
+            "headRef": "agents-to-dev-2026-10-03",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 12,
+            "url": "https://github.com/metacraft-labs/nim-agents/pull/12",
+            "state": "merged",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "mergedAt": "2026-09-29T23:22:25Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 11,
+            "url": "https://github.com/metacraft-labs/nim-agents/pull/11",
+            "state": "merged",
+            "headRef": "ci/remove-agents-branch-ci",
+            "mergedAt": "2026-09-29T01:27:05Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 10,
+            "url": "https://github.com/metacraft-labs/nim-agents/pull/10",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T10:56:40Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 9,
+            "url": "https://github.com/metacraft-labs/nim-agents/pull/9",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:09:40Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/nim-everywhere": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "1ef439320e7c11cad9a11a13960e94d37afe8482"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 13,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "sha": "1ef439320e7c11cad9a11a13960e94d37afe8482",
+            "committedAt": "2026-11-04T04:45:28Z",
+            "aheadBy": 13
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 14,
+            "url": "https://github.com/metacraft-labs/nim-everywhere/pull/14",
+            "state": "open",
+            "headRef": "agents-to-dev-2026-11-04",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 13,
+            "url": "https://github.com/metacraft-labs/nim-everywhere/pull/13",
+            "state": "closed",
+            "headRef": "agents-to-dev-2026-10-31",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 12,
+            "url": "https://github.com/metacraft-labs/nim-everywhere/pull/12",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-03",
+            "mergedAt": "2026-10-19T11:45:30Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 11,
+            "url": "https://github.com/metacraft-labs/nim-everywhere/pull/11",
+            "state": "merged",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "mergedAt": "2026-09-29T23:22:36Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 10,
+            "url": "https://github.com/metacraft-labs/nim-everywhere/pull/10",
+            "state": "merged",
+            "headRef": "feat/rs256-shared-verifier",
+            "mergedAt": "2026-09-29T22:38:32Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/nim-faststreams": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "bf59d7dcfc7631c127fdff068b967a7a07309e07"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 0,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 1,
+            "url": "https://github.com/metacraft-labs/nim-faststreams/pull/1",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-03",
+            "mergedAt": "2026-10-03T14:55:59Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/nim-libvterm": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "a64b261f93d349a1496198f2f86eb9aeb4415ee0"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 53,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "sha": "a64b261f93d349a1496198f2f86eb9aeb4415ee0",
+            "committedAt": "2026-11-04T04:32:44Z",
+            "aheadBy": 53
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 12,
+            "url": "https://github.com/metacraft-labs/nim-libvterm/pull/12",
+            "state": "open",
+            "headRef": "agents-to-dev-2026-11-04",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 11,
+            "url": "https://github.com/metacraft-labs/nim-libvterm/pull/11",
+            "state": "closed",
+            "headRef": "agents-to-dev-2026-10-03",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 10,
+            "url": "https://github.com/metacraft-labs/nim-libvterm/pull/10",
+            "state": "merged",
+            "headRef": "ci/remove-agents-branch-ci",
+            "mergedAt": "2026-09-29T01:26:20Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 9,
+            "url": "https://github.com/metacraft-labs/nim-libvterm/pull/9",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T11:10:59Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 8,
+            "url": "https://github.com/metacraft-labs/nim-libvterm/pull/8",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:09:51Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/nim-pty": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "2845abd58dd2073475177301590c8b51aa5c9094"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 5,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "sha": "1aa33787b0a24ce78beeac3f8ea585fabcc64650",
+            "committedAt": "2026-10-27T08:10:34Z",
+            "aheadBy": 43
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 11,
+            "url": "https://github.com/metacraft-labs/nim-pty/pull/11",
+            "state": "open",
+            "headRef": "agents-to-dev-2026-10-03",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 10,
+            "url": "https://github.com/metacraft-labs/nim-pty/pull/10",
+            "state": "merged",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "mergedAt": "2026-09-29T23:22:42Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 9,
+            "url": "https://github.com/metacraft-labs/nim-pty/pull/9",
+            "state": "merged",
+            "headRef": "ci/remove-agents-branch-ci",
+            "mergedAt": "2026-09-29T01:18:33Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 8,
+            "url": "https://github.com/metacraft-labs/nim-pty/pull/8",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T11:05:36Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 7,
+            "url": "https://github.com/metacraft-labs/nim-pty/pull/7",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T09:09:52Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/nim-shm-gset": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "6333cc915689559b00f81371734783c2e894ca45"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 0,
+        "behindBy": 1
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 5,
+            "url": "https://github.com/metacraft-labs/nim-shm-gset/pull/5",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-31",
+            "mergedAt": "2026-10-31T12:21:14Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 4,
+            "url": "https://github.com/metacraft-labs/nim-shm-gset/pull/4",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-03",
+            "mergedAt": "2026-10-19T12:02:19Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 3,
+            "url": "https://github.com/metacraft-labs/nim-shm-gset/pull/3",
+            "state": "merged",
+            "headRef": "ci/remove-agents-branch-ci",
+            "mergedAt": "2026-09-29T01:31:41Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 2,
+            "url": "https://github.com/metacraft-labs/nim-shm-gset/pull/2",
+            "state": "merged",
+            "headRef": "give-macos-a-real-boot-identity",
+            "mergedAt": "2026-09-10T08:18:09Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 1,
+            "url": "https://github.com/metacraft-labs/nim-shm-gset/pull/1",
+            "state": "closed",
+            "headRef": "parameterise-key-discipline",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/nim-shm-queue": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "84fd76b174d4868e703ba3d599668ee340e0b6ea"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 1,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "sha": "84fd76b174d4868e703ba3d599668ee340e0b6ea",
+            "committedAt": "2026-10-30T07:55:01Z",
+            "aheadBy": 1
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 6,
+            "url": "https://github.com/metacraft-labs/nim-shm-queue/pull/6",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-03",
+            "mergedAt": "2026-10-19T11:44:55Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 5,
+            "url": "https://github.com/metacraft-labs/nim-shm-queue/pull/5",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T12:37:44Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 4,
+            "url": "https://github.com/metacraft-labs/nim-shm-queue/pull/4",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T11:17:23Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 3,
+            "url": "https://github.com/metacraft-labs/nim-shm-queue/pull/3",
+            "state": "merged",
+            "headRef": "ci/rc4-capability-labels",
+            "mergedAt": "2026-09-13T23:05:13Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 2,
+            "url": "https://github.com/metacraft-labs/nim-shm-queue/pull/2",
+            "state": "merged",
+            "headRef": "fix/mga-main-to-dev",
+            "mergedAt": "2026-08-28T22:48:18Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/nim-stackable-hooks": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "c1d55ce33fb2a29e4cf8d8bdbe1713f355370d0a"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 0,
+        "behindBy": 1
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-20",
+            "sha": "88913f2bef1b40110f0de007756898b0764b12d9",
+            "committedAt": "2026-10-18T13:38:51Z",
+            "aheadBy": 0
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 25,
+            "url": "https://github.com/metacraft-labs/nim-stackable-hooks/pull/25",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-11-01",
+            "mergedAt": "2026-11-01T02:30:20Z",
+            "head": {
+              "checks": "success"
+            }
+          },
+          {
+            "number": 23,
+            "url": "https://github.com/metacraft-labs/nim-stackable-hooks/pull/23",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-15",
+            "mergedAt": "2026-10-16T03:30:00Z",
+            "head": {
+              "checks": "success"
+            }
+          },
+          {
+            "number": 22,
+            "url": "https://github.com/metacraft-labs/nim-stackable-hooks/pull/22",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-14",
+            "mergedAt": "2026-10-14T17:00:31Z",
+            "head": {
+              "checks": "success"
+            }
+          },
+          {
+            "number": 21,
+            "url": "https://github.com/metacraft-labs/nim-stackable-hooks/pull/21",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-14",
+            "mergedAt": "2026-10-14T11:44:27Z",
+            "head": {
+              "checks": "success"
+            }
+          },
+          {
+            "number": 20,
+            "url": "https://github.com/metacraft-labs/nim-stackable-hooks/pull/20",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-13",
+            "mergedAt": "2026-10-13T23:13:48Z",
+            "head": {
+              "checks": "success"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/nim-termctl": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "16a81f4d2fc90598a4c61b72aaf93b51162bed3e"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 12,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "sha": "e5e373c92a002233b86b94275bc83d45bed35049",
+            "committedAt": "2026-10-26T21:44:01Z",
+            "aheadBy": 15
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 10,
+            "url": "https://github.com/metacraft-labs/nim-termctl/pull/10",
+            "state": "open",
+            "headRef": "agents-to-dev-2026-10-03",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 9,
+            "url": "https://github.com/metacraft-labs/nim-termctl/pull/9",
+            "state": "merged",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "mergedAt": "2026-09-29T23:22:56Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 8,
+            "url": "https://github.com/metacraft-labs/nim-termctl/pull/8",
+            "state": "merged",
+            "headRef": "ci/remove-agents-branch-ci",
+            "mergedAt": "2026-09-29T01:26:34Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 7,
+            "url": "https://github.com/metacraft-labs/nim-termctl/pull/7",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T11:04:03Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 6,
+            "url": "https://github.com/metacraft-labs/nim-termctl/pull/6",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:10:07Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/nix-blockchain-development": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "1b00fe59ca0f474acdad919cbf97d838a0d6248d"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 11,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "sha": "cc5644ab64486e194e2c7454810b06e49cf771c2",
+            "committedAt": "2026-11-04T04:06:18Z",
+            "aheadBy": 10
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 727,
+            "url": "https://github.com/metacraft-labs/nix-blockchain-development/pull/727",
+            "state": "closed",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 726,
+            "url": "https://github.com/metacraft-labs/nix-blockchain-development/pull/726",
+            "state": "merged",
+            "headRef": "ci/remove-agents-branch-ci",
+            "mergedAt": "2026-09-29T01:29:43Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 725,
+            "url": "https://github.com/metacraft-labs/nix-blockchain-development/pull/725",
+            "state": "open",
+            "headRef": "create-pull-request/update-flake-lockfile-1789521211",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 724,
+            "url": "https://github.com/metacraft-labs/nix-blockchain-development/pull/724",
+            "state": "open",
+            "headRef": "create-pull-request/update-flake-lockfile-1789515627",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 723,
+            "url": "https://github.com/metacraft-labs/nix-blockchain-development/pull/723",
+            "state": "open",
+            "headRef": "create-pull-request/update-flake-lockfile-1789501528",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/nix-codetracer-toolchains": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "a5232c55b249c1e652b1101ffe19ab8f69201efe"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 3,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 12,
+            "url": "https://github.com/metacraft-labs/nix-codetracer-toolchains/pull/12",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-03",
+            "mergedAt": "2026-10-27T07:51:06Z",
+            "head": {
+              "checks": "success"
+            }
+          },
+          {
+            "number": 11,
+            "url": "https://github.com/metacraft-labs/nix-codetracer-toolchains/pull/11",
+            "state": "merged",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "mergedAt": "2026-09-29T23:23:08Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 10,
+            "url": "https://github.com/metacraft-labs/nix-codetracer-toolchains/pull/10",
+            "state": "merged",
+            "headRef": "ci/remove-agents-branch-ci",
+            "mergedAt": "2026-09-29T01:29:12Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 9,
+            "url": "https://github.com/metacraft-labs/nix-codetracer-toolchains/pull/9",
+            "state": "merged",
+            "headRef": "ci/rc4-runs-on-capability-labels",
+            "mergedAt": "2026-09-20T09:57:43Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 8,
+            "url": "https://github.com/metacraft-labs/nix-codetracer-toolchains/pull/8",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:10:18Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/nix-nim-development": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "705972c19a01c9789c5c290d97b5d60d3add2b7f"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 3,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 9,
+            "url": "https://github.com/metacraft-labs/nix-nim-development/pull/9",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-04",
+            "mergedAt": "2026-10-04T08:25:17Z",
+            "head": {
+              "checks": "success"
+            }
+          },
+          {
+            "number": 8,
+            "url": "https://github.com/metacraft-labs/nix-nim-development/pull/8",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-03",
+            "mergedAt": "2026-10-03T13:30:15Z",
+            "head": {
+              "checks": "success"
+            }
+          },
+          {
+            "number": 7,
+            "url": "https://github.com/metacraft-labs/nix-nim-development/pull/7",
+            "state": "merged",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "mergedAt": "2026-09-29T23:23:15Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 6,
+            "url": "https://github.com/metacraft-labs/nix-nim-development/pull/6",
+            "state": "merged",
+            "headRef": "ci/remove-agents-branch-ci",
+            "mergedAt": "2026-09-29T01:28:57Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 5,
+            "url": "https://github.com/metacraft-labs/nix-nim-development/pull/5",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:10:22Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/nixos-modules": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "e78d5c603dcd912da501a73cc2e8c1b7c1b58f16"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 6,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-11-03",
+            "sha": "f975046990ef695ba6037420de404eddd6514682",
+            "committedAt": "2026-11-03T11:31:00Z",
+            "aheadBy": 2
+          },
+          {
+            "name": "agents-to-dev-2026-11-04-nix-diff",
+            "sha": "f2fa285b919df53bb8437b0c3ebf6046345a937c",
+            "committedAt": "2026-11-04T06:23:13Z",
+            "aheadBy": 1
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 804,
+            "url": "https://github.com/metacraft-labs/devops-modules/pull/804",
+            "state": "merged",
+            "headRef": "hotfix/recorder-ci-token-owner",
+            "mergedAt": "2026-11-04T08:56:15Z",
+            "head": {
+              "checks": "pending"
+            }
+          },
+          {
+            "number": 803,
+            "url": "https://github.com/metacraft-labs/devops-modules/pull/803",
+            "state": "open",
+            "headRef": "agents-to-dev-2026-11-04-nix-diff",
+            "head": {
+              "checks": "pending"
+            }
+          },
+          {
+            "number": 802,
+            "url": "https://github.com/metacraft-labs/devops-modules/pull/802",
+            "state": "open",
+            "headRef": "agents-to-dev-2026-11-03",
+            "head": {
+              "checks": "pending"
+            }
+          },
+          {
+            "number": 801,
+            "url": "https://github.com/metacraft-labs/devops-modules/pull/801",
+            "state": "merged",
+            "headRef": "chore/bump-reprobuild-d6f04a2843",
+            "mergedAt": "2026-11-02T08:50:05Z",
+            "head": {
+              "checks": "success"
+            }
+          },
+          {
+            "number": 800,
+            "url": "https://github.com/metacraft-labs/devops-modules/pull/800",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-31",
+            "mergedAt": "2026-10-31T21:25:28Z",
+            "head": {
+              "checks": "success"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/reprobuild": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "b1e22cc6e143d88ba64dc762fbd45427d20e8824"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 1756,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-31",
+            "sha": "c26c4ca20ccc4cb727c80a1166998a28ab25bfbf",
+            "committedAt": "2026-11-01T23:42:35Z",
+            "aheadBy": 1676
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 501,
+            "url": "https://github.com/metacraft-labs/reprobuild/pull/501",
+            "state": "open",
+            "headRef": "agents-to-dev-2026-10-31",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 500,
+            "url": "https://github.com/metacraft-labs/reprobuild/pull/500",
+            "state": "closed",
+            "headRef": "agents-to-dev-2026-10-19",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 495,
+            "url": "https://github.com/metacraft-labs/reprobuild/pull/495",
+            "state": "merged",
+            "headRef": "fix/worktree-aware-publication-gate",
+            "mergedAt": "2026-10-13T16:11:00Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 494,
+            "url": "https://github.com/metacraft-labs/reprobuild/pull/494",
+            "state": "merged",
+            "headRef": "seal-observed-path-channel",
+            "mergedAt": "2026-10-04T01:38:55Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 493,
+            "url": "https://github.com/metacraft-labs/reprobuild/pull/493",
+            "state": "closed",
+            "headRef": "release-0.2.6-to-dev",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/reprobuild-test-adapters": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "b0fc1bcb9c2f1cb6a7fc3a558592ae7051782c24"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 4,
+        "behindBy": 13
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-20",
+            "sha": "b0fc1bcb9c2f1cb6a7fc3a558592ae7051782c24",
+            "committedAt": "2026-10-12T16:54:14Z",
+            "aheadBy": 4
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 6,
+            "url": "https://github.com/metacraft-labs/reprobuild-test-adapters/pull/6",
+            "state": "open",
+            "headRef": "agents-to-dev-2026-10-20",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 5,
+            "url": "https://github.com/metacraft-labs/reprobuild-test-adapters/pull/5",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-03",
+            "mergedAt": "2026-10-19T11:45:23Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 4,
+            "url": "https://github.com/metacraft-labs/reprobuild-test-adapters/pull/4",
+            "state": "merged",
+            "headRef": "ci/remove-agents-branch-ci",
+            "mergedAt": "2026-09-29T01:22:48Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 3,
+            "url": "https://github.com/metacraft-labs/reprobuild-test-adapters/pull/3",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T17:23:52Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 2,
+            "url": "https://github.com/metacraft-labs/reprobuild-test-adapters/pull/2",
+            "state": "merged",
+            "headRef": "ci/rc4-runs-on-capability-labels",
+            "mergedAt": "2026-09-20T09:57:33Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/runquota": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "672adfd3e9bcd0256f0e7b0b103c1acd68699878"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 30,
+        "behindBy": 2
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "sha": "ad5476f0b9f79470dced0430cb1448a97e7f293d",
+            "committedAt": "2026-11-04T06:18:39Z",
+            "aheadBy": 31
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 50,
+            "url": "https://github.com/metacraft-labs/runquota/pull/50",
+            "state": "open",
+            "headRef": "merge-stable-into-dev-2026-11-04",
+            "head": {
+              "checks": "pending"
+            }
+          },
+          {
+            "number": 49,
+            "url": "https://github.com/metacraft-labs/runquota/pull/49",
+            "state": "merged",
+            "headRef": "hotfix/relock-nim-shm-lease",
+            "mergedAt": "2026-11-04T11:08:03Z",
+            "head": {
+              "checks": "success"
+            }
+          },
+          {
+            "number": 48,
+            "url": "https://github.com/metacraft-labs/runquota/pull/48",
+            "state": "open",
+            "headRef": "agents-to-dev-2026-11-04",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 46,
+            "url": "https://github.com/metacraft-labs/runquota/pull/46",
+            "state": "closed",
+            "headRef": "agents-to-dev-2026-10-23",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 45,
+            "url": "https://github.com/metacraft-labs/runquota/pull/45",
+            "state": "merged",
+            "headRef": "hotfix/choose-runner-public-first",
+            "mergedAt": "2026-10-29T13:47:24Z",
+            "head": {
+              "checks": "success"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/stackable-hooks-macos-tools": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "1ad378d58776ec9b6cc73e1c27b8e53c15676f03"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 1,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-15",
+            "sha": "1ad378d58776ec9b6cc73e1c27b8e53c15676f03",
+            "committedAt": "2026-10-14T21:36:16Z",
+            "aheadBy": 1
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": []
+      }
+    },
+    "metacraft-labs/TermAssert": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "ed57a07cc959feec0a2e25fee911068264ddb19e"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 12,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "sha": "c560753888e228750470e37a5a66d5c053e497ea",
+            "committedAt": "2026-10-02T11:00:30Z",
+            "aheadBy": 3
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 11,
+            "url": "https://github.com/metacraft-labs/TermAssert/pull/11",
+            "state": "merged",
+            "headRef": "ci/cancel-superseded-pr-runs",
+            "mergedAt": "2026-09-29T23:23:22Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 10,
+            "url": "https://github.com/metacraft-labs/TermAssert/pull/10",
+            "state": "merged",
+            "headRef": "ci/remove-agents-branch-ci",
+            "mergedAt": "2026-09-29T01:26:02Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 9,
+            "url": "https://github.com/metacraft-labs/TermAssert/pull/9",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T11:38:54Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 8,
+            "url": "https://github.com/metacraft-labs/TermAssert/pull/8",
+            "state": "merged",
+            "headRef": "ci/rc4-capability-labels-followup",
+            "mergedAt": "2026-09-20T01:59:02Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 7,
+            "url": "https://github.com/metacraft-labs/TermAssert/pull/7",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:10:43Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/TermAssertClient": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "57a620b1a88b36320c0fa70b26e4a5d5c295d24a"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 5,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 8,
+            "url": "https://github.com/metacraft-labs/TermAssertClient/pull/8",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-03",
+            "mergedAt": "2026-10-26T21:29:25Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 7,
+            "url": "https://github.com/metacraft-labs/TermAssertClient/pull/7",
+            "state": "merged",
+            "headRef": "ci/remove-agents-branch-ci",
+            "mergedAt": "2026-09-29T01:25:48Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 6,
+            "url": "https://github.com/metacraft-labs/TermAssertClient/pull/6",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T11:40:54Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 5,
+            "url": "https://github.com/metacraft-labs/TermAssertClient/pull/5",
+            "state": "merged",
+            "headRef": "chore/devops-modules-rename",
+            "mergedAt": "2026-09-14T07:10:48Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 4,
+            "url": "https://github.com/metacraft-labs/TermAssertClient/pull/4",
+            "state": "merged",
+            "headRef": "ci/rc4-capability-labels",
+            "mergedAt": "2026-09-13T23:05:46Z",
+            "head": {
+              "checks": "failure"
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/tracing-formats-benchmarks": {
+      "getBranches": {
+        "items": [
+          {
+            "name": "agents",
+            "sha": "8dfcf88ace954bb6d7891aca76cc2e7eb6d83d12"
+          }
+        ]
+      },
+      "compareRefs": {
+        "aheadBy": 86,
+        "behindBy": 0
+      },
+      "listBranches": {
+        "items": [
+          {
+            "name": "agents-to-dev-2026-10-04",
+            "sha": "427b493cde7be15e0da569f4998e001935923866",
+            "committedAt": "2026-10-04T00:03:19Z",
+            "aheadBy": 3
+          }
+        ]
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 10,
+            "url": "https://github.com/metacraft-labs/tracing-formats-benchmarks/pull/10",
+            "state": "merged",
+            "headRef": "agents-to-dev-2026-10-03",
+            "mergedAt": "2026-10-03T12:24:23Z",
+            "head": {
+              "checks": "success"
+            }
+          },
+          {
+            "number": 9,
+            "url": "https://github.com/metacraft-labs/tracing-formats-benchmarks/pull/9",
+            "state": "merged",
+            "headRef": "cas-d1-read-page-cas-traces",
+            "mergedAt": "2026-10-01T04:32:33Z",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 8,
+            "url": "https://github.com/metacraft-labs/tracing-formats-benchmarks/pull/8",
+            "state": "closed",
+            "headRef": "size-parity/split-writers",
+            "head": {
+              "checks": "failure"
+            }
+          },
+          {
+            "number": 7,
+            "url": "https://github.com/metacraft-labs/tracing-formats-benchmarks/pull/7",
+            "state": "merged",
+            "headRef": "bump/trace-format-tips",
+            "mergedAt": "2026-09-30T18:33:22Z",
+            "head": {
+              "checks": "success"
+            }
+          },
+          {
+            "number": 6,
+            "url": "https://github.com/metacraft-labs/tracing-formats-benchmarks/pull/6",
+            "state": "merged",
+            "headRef": "ci/remove-agents-branch-ci",
+            "mergedAt": "2026-09-29T01:20:27Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    },
+    "metacraft-labs/tree-sitter-nim": {
+      "getBranches": {
+        "items": [
+          null
+        ]
+      },
+      "compareRefs": null,
+      "listBranches": {
+        "items": []
+      },
+      "listPullRequestHeads": {
+        "items": [
+          {
+            "number": 2,
+            "url": "https://github.com/metacraft-labs/tree-sitter-nim/pull/2",
+            "state": "merged",
+            "headRef": "ci/remove-agents-branch-ci",
+            "mergedAt": "2026-09-29T01:22:22Z",
+            "head": {
+              "checks": null
+            }
+          },
+          {
+            "number": 1,
+            "url": "https://github.com/metacraft-labs/tree-sitter-nim/pull/1",
+            "state": "merged",
+            "headRef": "build/nimcache-per-checkout",
+            "mergedAt": "2026-09-26T20:35:42Z",
+            "head": {
+              "checks": null
+            }
+          }
+        ]
+      }
+    }
+  }
+}

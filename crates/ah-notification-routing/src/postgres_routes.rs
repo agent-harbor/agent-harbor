@@ -31,7 +31,7 @@ use sqlx::{Executor, Row};
 /// The PostgreSQL migration files this crate embeds, as `(path relative to the
 /// crate, SQL)`, in the order [`migrate`] applies them.
 /// `tests/embedded_set.rs` fails until this list equals `pg-migrations/`.
-pub const POSTGRES_MIGRATION_FILES: [(&str, &str); 2] = [
+pub const POSTGRES_MIGRATION_FILES: [(&str, &str); 4] = [
     (
         "pg-migrations/0001_notification_routes.sql",
         include_str!("../pg-migrations/0001_notification_routes.sql"),
@@ -40,10 +40,18 @@ pub const POSTGRES_MIGRATION_FILES: [(&str, &str); 2] = [
         "pg-migrations/0002_notification_inbox.sql",
         include_str!("../pg-migrations/0002_notification_inbox.sql"),
     ),
+    (
+        "pg-migrations/0003_reach_order_and_push.sql",
+        include_str!("../pg-migrations/0003_reach_order_and_push.sql"),
+    ),
+    (
+        "pg-migrations/0004_notification_source_tokens.sql",
+        include_str!("../pg-migrations/0004_notification_source_tokens.sql"),
+    ),
 ];
 
 /// The head version of [`POSTGRES_MIGRATION_FILES`].
-const HEAD_VERSION: i64 = 2;
+const HEAD_VERSION: i64 = 4;
 
 // `store::NOTIFICATION_POSTGRES_EMBEDDED_SET` is the digest of `pg-migrations/`,
 // computed by `build.rs` next to the SQLite set.
@@ -52,7 +60,7 @@ const HEAD_VERSION: i64 = 2;
 const MIGRATION_LOCK_KEY: i64 = 0x6168_6e72;
 
 /// The columns each table must have, in any order, after migration.
-const REQUIRED_COLUMNS: [(&str, &[&str]); 3] = [
+const REQUIRED_COLUMNS: [(&str, &[&str]); 7] = [
     (
         "notification_routes",
         &[
@@ -109,6 +117,51 @@ const REQUIRED_COLUMNS: [(&str, &[&str]); 3] = [
             "delivered_at",
             "responded_at",
             "response_payload",
+        ],
+    ),
+    (
+        "push_subscriptions",
+        &[
+            "id",
+            "org_id",
+            "user_id",
+            "device_id",
+            "device_label",
+            "platform",
+            "provider",
+            "endpoint",
+            "p256dh",
+            "auth_secret",
+            "created_at",
+            "last_success_at",
+            "last_failure",
+        ],
+    ),
+    (
+        "notification_escalations",
+        &[
+            "notification_id",
+            "org_id",
+            "route_id",
+            "target_index",
+            "deadline",
+            "escalations",
+        ],
+    ),
+    (
+        "notification_preferences",
+        &["org_id", "user_id", "reach_order", "updated_at"],
+    ),
+    (
+        "notification_source_tokens",
+        &[
+            "id",
+            "org_id",
+            "name",
+            "token_hash",
+            "kinds",
+            "recipients",
+            "created_at",
         ],
     ),
 ];

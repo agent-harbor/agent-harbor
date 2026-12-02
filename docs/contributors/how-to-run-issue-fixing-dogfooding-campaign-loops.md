@@ -422,7 +422,7 @@ the live SQLite database when doing destructive or exploratory checks.
 At minimum, validate the active task sessions:
 
 ```bash
-DB=<path-to-ah-home>/daemon.sqlite
+DB="$AH_DAEMON_DB_PATH"
 TASK_ID=<task-id>
 
 sqlite3 -header -column "$DB" "
@@ -445,11 +445,11 @@ sqlite3 -header -column "$DB" "
 Also check the AHR files on disk:
 
 ```bash
-find <path-to-ah-home>/recordings -maxdepth 2 -name events.ahr \
+find "$AH_RECORDINGS_DIR" -maxdepth 2 -name events.ahr \
   -printf '%P %s bytes\n' | sort
 
 target/debug/ah session-file inspect-ahr \
-  <path-to-ah-home>/recordings/$SESSION_ID/events.ahr
+  "$AH_RECORDINGS_DIR/$SESSION_ID/events.ahr"
 ```
 
 Expected signals:
@@ -477,7 +477,7 @@ mkdir -p "$AH_ARTIFACTS_DIR/session-roundtrip"
 target/debug/ah session export \
   --format codex \
   --output "$AH_ARTIFACTS_DIR/session-roundtrip/session.codex.jsonl" \
-  <path-to-ah-home>/recordings/$SESSION_ID/events.ahr
+  "$AH_RECORDINGS_DIR/$SESSION_ID/events.ahr"
 
 target/debug/ah session import \
   --agent codex \
@@ -661,7 +661,10 @@ layer or record a concrete blocked item with the failing command and evidence.
 The campaign is complete when:
 
 - `.ah/backlog.md` has no open test-fixing items.
-- `just test-rust` is green.
+- `just test-rust` is green, and its full-suite report
+  (`just test-results --profile default`) shows that the tests it is meant to
+  cover executed: none was skipped by `skip_in_ci!` or a missing prerequisite
+  in an environment that could run it.
 - Required WebUI, Electron, benchmark, lint, and `prek` targets from
   `how-to-run-all-test-suites-to-fix-issues.md` are green.
 - No new skips were introduced.

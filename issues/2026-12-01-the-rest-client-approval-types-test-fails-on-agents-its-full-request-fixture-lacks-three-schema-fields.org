@@ -1,0 +1,45 @@
+#+TITLE: The rest-client approval types test fails on agents: its full-request fixture lacks three schema fields
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor =agents= at =075c011ee8bd= (seen while verifying =status-bar-m9g3=, which does not touch these files)
+  :area: =js-libs/rest-client/tests/approval-requests.test.ts=, =js-libs/rest-client/src/types.ts=, =public-repo/api/openapi.json=
+  :END:
+
+* Observed
+
+  =cd js-libs/rest-client && yarn vitest run= fails one test, 293 passing:
+
+  #+begin_example
+  × test_rest_client_approval_types_match_openapi > matches the generated schemas field for field
+  AssertionError: ApprovalRequest: expected [ 'alsoCoveredBy', 'audit', …(16) ] to deeply equal [ 'alsoCoveredBy', 'audit', …(19) ]
+  -   "pendingPolicy",
+  -   "policyRevision",
+  -   "settledBy",
+  #+end_example
+
+  The test compares the keys of its =FULL_REQUEST= fixture (typed
+  =ApprovalRequest=) with the properties of the =ApprovalRequest= schema in
+  =public-repo/api/openapi.json=. The schema has 21 properties, including
+  =pendingPolicy=, =policyRevision= and =settledBy=; the TypeScript type
+  declares all three, as optional fields (=types.ts= around line 11133); the
+  fixture sets none of them, so the type check passes and the key comparison
+  fails.
+
+  No hook runs the rest-client tests, so the failure reached =agents= unseen.
+
+* Expected
+
+  The fixture is the test's statement of a fully populated approval request,
+  so it carries every field the generated schema has (REST-Service/API.md
+  describes =pendingPolicy= and =settledBy=); the test exists to catch a
+  field added on one side only.
+
+* What closes it
+
+  Whoever added the three fields gives =FULL_REQUEST= values for them (and
+  checks =ApprovalStep= and the other schemas the test compares), and the test
+  passes. Running the rest-client tests in a hook or the landing gate would
+  keep the next drift off =agents=.

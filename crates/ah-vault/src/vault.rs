@@ -91,26 +91,45 @@ pub struct Vault {
 
 impl Vault {
     /// Open the vault rooted at `credentials_dir` (the same directory
-    /// `ah-credentials`' `CredentialsConfig::storage_dir()` resolves to). This
-    /// does **not** touch the filesystem; call [`is_initialized`](Vault::is_initialized)
-    /// to learn whether a vault exists here.
+    /// `ah-credentials`' `CredentialsConfig::storage_dir()` resolves to). It
+    /// neither creates nor reads the vault; call
+    /// [`is_initialized`](Vault::is_initialized) to learn whether a vault
+    /// exists here.
+    ///
+    /// It does first finish or roll back a passphrase change that a process
+    /// interrupted ([`crate::passphrase_change::recover_interrupted_change`],
+    /// one `lstat` when there is none). That cannot fail here: when it does,
+    /// [`read_wrapped`](Self::read_wrapped) and
+    /// [`read_this_device`](Self::read_this_device), which every unlock goes
+    /// through, try again and report the error.
     pub fn open(credentials_dir: impl Into<std::path::PathBuf>) -> Self {
-        Self {
-            paths: VaultPaths::new(credentials_dir),
-            session: SessionCache::new(),
-            session_passphrase: None,
-            post_unlock_root: None,
-        }
+        Self::open_with_session(credentials_dir.into(), SessionCache::new())
     }
 
     /// Open the vault with a custom session TTL (tests / short shells).
     pub fn open_with_ttl(credentials_dir: impl Into<std::path::PathBuf>, ttl: Duration) -> Self {
-        Self {
+        Self::open_with_session(credentials_dir.into(), SessionCache::with_ttl(ttl))
+    }
+
+    fn open_with_session(credentials_dir: std::path::PathBuf, session: SessionCache) -> Self {
+        let vault = Self {
             paths: VaultPaths::new(credentials_dir),
-            session: SessionCache::with_ttl(ttl),
+            session,
             session_passphrase: None,
             post_unlock_root: None,
-        }
+        };
+        // An error is reported by the readers (see `open`).
+        let _ = vault.recover_interrupted_passphrase_change();
+        vault
+    }
+
+    /// Finish or roll back a passphrase change a process interrupted on this
+    /// store (CRED-AREQ12, `specs/Credential-Automation.md` § Changing the
+    /// passphrase).
+    pub fn recover_interrupted_passphrase_change(
+        &self,
+    ) -> Result<crate::passphrase_change::Recovery> {
+        crate::passphrase_change::recover_interrupted_change(self.paths.credentials_dir())
     }
 
     /// Declare the client root the post-unlock code runs in (TPWI M9,
@@ -212,6 +231,7 @@ impl Vault {
 
     /// Read the wrapped-UMK blob, or [`VaultError::NoVault`] if absent.
     pub fn read_wrapped(&self) -> Result<WrappedVault> {
+        self.recover_interrupted_passphrase_change()?;
         let path = self.paths.umk_file();
         if !path.is_file() {
             return Err(VaultError::NoVault);
@@ -814,6 +834,60 @@ impl Vault {
         }))
     }
 
+    /// Whether `passphrase` opens this store's passphrase wrappings: the UMK
+    /// in `umk.json`, and this device's keypair in `this-device.json` when the
+    /// host is a device. `Ok(false)` when either does not open; an `Err` is a
+    /// file that cannot be read or parsed. Costs one Argon2id derivation.
+    pub fn passphrase_opens_store(&self, passphrase: &str) -> Result<bool> {
+        let wrapped = self.read_wrapped()?;
+        let ruk = PassphraseBackend::from_wrapped(&wrapped, passphrase).root_unlock_key()?;
+        match unwrap_umk_with_ruk(&ruk, &wrapped.wrapped_umk) {
+            Ok(_) => {}
+            Err(VaultError::Crypto(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        if !self.is_device() {
+            return Ok(true);
+        }
+        match self.read_this_device()?.unlock(&ruk) {
+            Ok(_) => Ok(true),
+            Err(VaultError::Crypto(_) | VaultError::Malformed(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The new contents of the files the passphrase wraps on this store,
+    /// re-wrapped from `current` to `new`, for
+    /// [`crate::passphrase_change::ChangeLock::commit`]: `vault/umk.json`
+    /// (fresh Argon2id salt; Secret Key, cost and UMK kept) and, on a device,
+    /// `vault/this-device.json` (CRED-AREQ12, `specs/Credential-Automation.md`
+    /// § Changing the passphrase). Nothing is written. A `current` that does
+    /// not open them is an error ([`VaultError::Crypto`] for `umk.json`).
+    pub fn passphrase_change_items(
+        &self,
+        current: &str,
+        new: &str,
+    ) -> Result<Vec<crate::passphrase_change::StagedItem>> {
+        use crate::passphrase_change::StagedItem;
+        use zeroize::Zeroizing;
+
+        let wrapped = self.read_wrapped()?;
+        let (rewrapped, current_ruk, new_ruk) = wrapped.with_new_passphrase(current, new)?;
+        let mut items = vec![StagedItem {
+            path: self.paths.umk_file(),
+            contents: Zeroizing::new(serde_json::to_vec_pretty(&rewrapped)?),
+        }];
+        if self.is_device() {
+            let this_device =
+                self.read_this_device()?.with_new_root_unlock_key(&current_ruk, &new_ruk)?;
+            items.push(StagedItem {
+                path: self.paths.this_device_file(),
+                contents: Zeroizing::new(serde_json::to_vec_pretty(&this_device)?),
+            });
+        }
+        Ok(items)
+    }
+
     /// Whether any file of this host's vault membership
     /// ([`VaultPaths::device_membership_files`]) is present, counting a
     /// symlink (even a dangling one) as present.
@@ -1139,6 +1213,7 @@ impl Vault {
 
     /// Read this host's own device record (`vault/this-device.json`).
     pub fn read_this_device(&self) -> Result<ThisDevice> {
+        self.recover_interrupted_passphrase_change()?;
         let path = self.paths.this_device_file();
         if !path.is_file() {
             return Err(VaultError::NotADevice);
@@ -1563,6 +1638,16 @@ impl Vault {
             if value.get("name").and_then(|v| v.as_str()) != Some(name) {
                 continue;
             }
+            // An AWS provisioner's secret is for the minting process alone:
+            // this reader serves injectors and brokers, which never see it.
+            let injectable = value
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .and_then(crate::ServiceCredentialKind::parse)
+                .is_none_or(|k| k.is_injectable());
+            if !injectable {
+                continue;
+            }
             let secret = value.get("secret").and_then(|v| v.as_str()).ok_or(
                 VaultError::Malformed("a service credential has no `secret` field"),
             )?;
@@ -1656,17 +1741,19 @@ impl Vault {
         self.ensure_objects_dir()?;
         self.write_object(object)?;
         let mut state = self.read_sync_state()?;
-        state.set_version(&object.id, version);
+        state.mark_synced(&object.id, version);
         self.write_sync_state(&state)?;
         Ok(())
     }
 
     /// Set the recorded version for an object id without rewriting ciphertext.
-    /// Used by `push` to stamp the server-acknowledged version locally.
+    /// Used by `push` to stamp the server-acknowledged version locally, which
+    /// also records the copy as in step with the platform
+    /// ([`SyncState::mark_synced`]).
     pub fn set_object_version(&mut self, object_id: &str, version: u64) -> Result<()> {
         validate_object_id(object_id)?;
         let mut state = self.read_sync_state()?;
-        state.set_version(object_id, version);
+        state.mark_synced(object_id, version);
         self.write_sync_state(&state)
     }
 
@@ -1687,7 +1774,7 @@ impl Vault {
         self.ensure_objects_dir()?;
         self.write_shared_object(object)?;
         let mut state = self.read_sync_state()?;
-        state.set_version(&object.id, version);
+        state.mark_synced(&object.id, version);
         if let Some(os) = state.objects.get_mut(&object.id) {
             os.epoch = object.team_key_epoch;
         }

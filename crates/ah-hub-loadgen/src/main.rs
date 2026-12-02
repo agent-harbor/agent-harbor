@@ -101,6 +101,33 @@ pub struct Args {
     #[arg(long, default_value_t = 3)]
     pub watch_cards: usize,
 
+    /// Of each WebUI client's `--watch-cards`, how many watch ENDED
+    /// (historical) sessions instead of active ones, as a production
+    /// dashboard also shows recently ended sessions. Such a card has no live
+    /// topic in the hub, so it takes the hub's topic-less path. The total
+    /// number of cards is unchanged. 0 (the default) keeps every card on an
+    /// active session, as before; the report records it only when non-zero.
+    #[arg(long, default_value_t = 0)]
+    pub watch_ended_cards: usize,
+
+    /// When the run ends, write each follower's last SSE event id (the `id:`
+    /// of the last event it received) to this JSON file, keyed by the
+    /// follower's index and session. A following run's
+    /// `--resume-follow-cursors` reads it.
+    #[arg(long)]
+    pub save_follow_cursors: Option<std::path::PathBuf>,
+
+    /// Read follower cursors from this JSON file (as `--save-follow-cursors`
+    /// wrote it): each follower's first connect sends its saved id as
+    /// `Last-Event-ID`, as a browser's EventSource does when it reconnects
+    /// after a hub restart. That is the hub's resume-from-cursor catch-up,
+    /// which a follower without a cursor (a from-start replay) never takes.
+    /// Once a follower has a cursor, each later reconnect sends the last id
+    /// it received. Without this option the first connect of every follower
+    /// is from the start, as before.
+    #[arg(long)]
+    pub resume_follow_cursors: Option<std::path::PathBuf>,
+
     /// CLI/TUI pollers (inbox and the running list).
     #[arg(long, default_value_t = 30)]
     pub cli_pollers: usize,

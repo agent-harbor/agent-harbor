@@ -4,7 +4,7 @@
   :PROPERTIES:
   :manager: @voice-mgr
   :next_steps: PHN-S1 applied 2026-11-27. Next PHN-M1 (manifest, service worker, microphone=(self), mobile-emulation Playwright) and PHN-M4 (rough-note capture) in parallel; PHN-M2 after Notification-Routing's Push sink; PHN-M3 after VCP-1. PHN-O1: origin B approved, its host name awaited from the operator; A (the private-root home.arpa name) is the development stopgap on the operator's own phone.
-  :last_updated: 2026-11-27
+  :last_updated: 2026-12-01
   :current_milestone: PHN-M1
   :executive_summary: The phone experience in two phases. P1 is the hub WebUI as an installable PWA, with Web Push, the call surfaces on a phone and rough-note capture. P2 is a Capacitor shell for a locked-phone ring and an Action Button or Quick Settings note.
   :END:
@@ -15,10 +15,14 @@
   :related_specs: [[file:../specs/Phone-PWA.md][Phone-PWA.md]] (new), [[file:../specs/Communication-Channels.md][Communication-Channels.md]], [[file:../specs/Voice-Dictation-Intents.md][Voice-Dictation-Intents.md]], [[file:../specs/Voice-Transcription.md][Voice-Transcription.md]], [[file:../specs/Notification-Routing.md][Notification-Routing.md]], [[file:../specs/Voice-Channel.md][Voice-Channel.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]]
   :END:
 
-  Approved by Zahary Karadjov 2026-11-27 (relayed by voice-mgr): "P1 PWA now, P2 Capacitor later",
+  The order (ZK, 2026-11-27, mobile-pwa question 2, Decision 1; relayed by voice-mgr):
+  P1 (the PWA) and P2a (the Android terminal app) now, P2 (the Capacitor shell) later. It replaced
+  his earlier "P1 PWA now, P2 Capacitor later" of the same day.
+
+  Approved by ZK 2026-11-27 (relayed by voice-mgr): "P1 PWA now, P2 Capacitor later",
   and the rough-note mode, whose distil step needs the Manager owner's agreement. The specs of
   PHN-S1, the microphone header (=microphone=(self)=), the retention of notes (audio 30 days,
-  transcripts until reviewed or deleted) and this plan: approved 2026-11-27 by Zahary Karadjov.
+  transcripts until reviewed or deleted) and this plan: approved 2026-11-27 by ZK.
   The origin: option B (a public name with a publicly trusted certificate, pointing at the hub's
   private addresses), with option A (the private-root =home.arpa= name) as the stopgap.
 
@@ -45,7 +49,7 @@
    :END:
 
 *** Deliverables
-    - [x] New =specs/Phone-PWA.md=, approved 2026-11-27 by Zahary Karadjov
+    - [x] New =specs/Phone-PWA.md=, approved 2026-11-27 by ZK
     - [x] Communication-Channels.md § Rough Notes, and the phone as a memo surface
     - [x] Voice-Dictation-Intents.md § Distilling Notes, the rough-note clauses and the measurement
     - [x] Voice-Transcription.md: note drafts reuse the collection's directory modes and redaction
@@ -76,43 +80,63 @@
 
 ** PHN-M1: The installable shell
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: PHN-S1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] =manifest.webmanifest= (name, icons 192/512 and maskable, =display: standalone=, =start_url=, =scope=, =theme_color=, Android =shortcuts= "New voice note"), served by ah-rest-server with the right MIME type
-    - [ ] A service worker at the origin's root: it caches only the app shell (no task or session data); it handles push, notificationclick and the note upload queue
-    - [ ] The install flows: Chrome's install prompt on Android; on iOS an "Add to Home Screen" guide, since Safari has no prompt
-    - [ ] =Permissions-Policy= lets the hub's own origin use the microphone (=microphone=(self)=), and camera and geolocation stay off
+    - [X] =manifest.webmanifest= (name, icons 192/512 and maskable, =display: standalone=, =start_url=, =scope=, =theme_color=, Android =shortcuts= "New voice note"), served by ah-rest-server with the right MIME type
+    - [X] A service worker at the origin's root: it caches only the app shell (no task or session data); it handles push, notificationclick and the note upload queue (the shell cache keyed by the bundle hash, =/api/= never cached; push and click, e169ec2327; the queue on a Background Sync, c7a85f5497, with the next launch as Safari's path)
+    - [X] The install flows: Chrome's install prompt on Android; on iOS an "Add to Home Screen" guide, since Safari has no prompt (a banner on a phone's browser, Phone-PWA.md § Installing)
+    - [X] =Permissions-Policy= lets the hub's own origin use the microphone (=microphone=(self)=), and camera and geolocation stay off
     - [ ] A narrow-screen layout of the shell's navigation, through WebUI-PRD's owner
 
 *** Verification
     - test_name: phn_m1_installability_e2e
       description: Playwright, Pixel 7 emulation: the manifest parses with every required member, the service worker registers and controls the page, the shell loads offline from the cache, and no API response is ever cached
-      status: pending
+      status: passing (2026-11-29, phone-android and phone-ios profiles at 570e750db4; the offline reload is checked on Chromium only, see the spec's comment on WebKit)
     - test_name: phn_m1_permissions_policy
       description: The hub's responses allow the microphone for self only; a cross-origin iframe cannot obtain it
-      status: pending
+      status: passing (2026-11-29, phone-android and phone-ios profiles, against an =ah= built at 570e750db4)
+    - test_name: phn_m1_worker_push_e2e
+      file: webui/e2e-tests/phone-pwa/test_phone_pwa_push.spec.ts
+      description: Real pushes delivered to the worker of a real hub through CDP ServiceWorker.deliverPushMessage: a notification and a call are shown (the call stays), a retract closes its tag, a malformed push still shows a plain notification, a URL on another origin becomes the root, and a click takes the open window to the push's URL
+      status: passing (2026-11-30, phone-android profile at e169ec2327's worker, 3.0 min; Chromium only, the iPhone's push is PHN-M6's)
+    - test_name: phn_m1_worker_note_upload_e2e
+      file: webui/e2e-tests/phone-pwa/test_phone_note_capture.spec.ts
+      description: A note recorded offline registers a Background Sync; with the app closed and the network back, the sync (fired through CDP dispatchSyncEvent) makes the worker upload it, the hub lists it and the phone's copy is gone
+      status: passing (2026-12-01, phone-android profile at c7a85f5497's WebUI against the PHN-M4 hub; Chromium only, Safari has no Background Sync)
+    - test_name: phn_m1_install_offer
+      file: webui/e2e-tests/phone-pwa/test_phone_pwa_installable.spec.ts
+      description: On the signed-in app, the iPhone shows the Share → Add to Home Screen guide and the Pixel the Install button once Chrome fires beforeinstallprompt (dispatched by the test: headless Chromium never fires it); Install shows Chrome's prompt once; "Not now" hides the banner across reloads. Unit tests of the decision in webui/app/src/lib/pwa/__tests__/install-offer.test.ts (12)
+      status: passing (2026-11-29, phone-android and phone-ios profiles at 3704cd9966's WebUI, 2 tests in 4.5 min)
 
 ** PHN-M2: Web Push on the phone
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: PHN-M1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] The notification settings: a user action asks for permission (iOS requires that), subscribes with the hub's VAPID public key, and registers the subscription through the Push sink's endpoint
-    - [ ] Push display: a title, a plain-words body, a tag for collapsing and retraction, and action buttons where the platform has them (Android); a tap opens the target page
-    - [ ] Retraction: a "retract" push closes the shown notification with the same tag
-    - [ ] Unsubscribe and expiry: a 404 or 410 from the push service removes the subscription (the sink's behaviour, tested end to end here)
+    - [X] The notification settings: a user action asks for permission (iOS requires that), subscribes with the hub's VAPID public key, and registers the subscription through the Push sink's endpoint (Settings → Notifications → "This device", 91da5972bc; the routes are Notification-Routing's, af4b366aa3)
+    - [X] Push display: a title, a plain-words body, a tag for collapsing and retraction, and action buttons where the platform has them (Android); a tap opens the target page (the worker, e169ec2327; checked by phn_m1_worker_push_e2e)
+    - [X] Retraction: a "retract" push closes the shown notification with the same tag (e169ec2327; checked by phn_m1_worker_push_e2e)
+    - [X] Unsubscribe and expiry: a 404 or 410 from the push service removes the subscription (the sink's behaviour, tested end to end here). Unsubscribe is built (Turn off and Remove, 91da5972bc, checked by phn_m2_settings_e2e); the expiry on a 410 is checked end to end by phn_m2_subscription_expiry (d2528e7dd5)
 
 *** Verification
+    - test_name: phn_m2_settings_e2e
+      file: webui/e2e-tests/phone-pwa/test_phone_push_settings.spec.ts
+      description: Playwright Chromium, Pixel 7: Settings → Notifications → Turn on registers the device under its name with a real hub (generated VAPID key); a test notification reaches the device's push endpoint encrypted (aes128gcm) and VAPID-signed; Turn off removes it. The push service is a local RFC 8030 endpoint (allowed_mocks below)
+      status: passing (2026-12-01, phone-android profile at 91da5972bc)
+    - test_name: phn_m2_subscription_expiry
+      file: webui/e2e-tests/phone-pwa/test_phone_push_settings.spec.ts
+      description: When the push service answers 410 Gone to a test push, the hub drops the subscription; the page says the device no longer accepts notifications and lists it no more
+      status: passing (2026-12-01, phone-android profile at d2528e7dd5)
     - test_name: phn_m2_push_e2e
       description: Playwright Chromium: a real service worker gets a push through CDP ServiceWorker.deliverPushMessage; it shows the notification with the right tag, a click opens the target URL, and a retract push closes it. The hub's RFC 8291 encryption is checked against a local push endpoint that decrypts it
-      status: pending
+      status: passing (2026-12-01: the hub's half, decrypting the hub's push with the device's keys and showing it through the worker, in webui/e2e-tests/phone-pwa/test_phone_push_settings.spec.ts at d2528e7dd5; the worker's click and retract in phn_m1_worker_push_e2e)
       allowed_mocks: the push service (FCM, APNs web push) is replaced by CDP delivery and by a local RFC 8030 endpoint, because Playwright cannot receive a vendor push; the real-device run in PHN-M6 covers the vendor path
 
 ** PHN-M3: The call on the phone
@@ -135,21 +159,25 @@
 
 ** PHN-M4: Rough-note capture
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: PHN-S1 PHN-M1
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] The capture page (=/notes/new=): opened from the Android shortcut or the iOS Home Screen icon, one tap records, a second tap stops; it says "Noted" with a short vibration where the platform has it; nothing is read back
-    - [ ] An upload queue: audio waits in IndexedDB while offline and is deleted from the phone once the hub acknowledges it
-    - [ ] The hub's note drafts (REST): upload, list, delete; audio and a redacted corrected transcript under the collection's directory rules and retention
-    - [ ] The note's metadata: the time, the surface, and the page in focus, when there is one
+    - [X] The capture page (=/notes/new=): opened from the Android shortcut or the iOS Home Screen icon, one tap records, a second tap stops; it says "Noted" with a short vibration where the platform has it; nothing is read back (9add29fd8b; its page ViewModel, a78de8aafb)
+    - [X] An upload queue: audio waits in IndexedDB while offline and is deleted from the phone once the hub acknowledges it (uploaded at launch, on reconnect and by the worker's Background Sync)
+    - [X] Queue durability (Phone-PWA.md § Voice Notes on the Phone): "Noted" only after the queue write commits; =navigator.storage.persist()= requested before the first queued note, with the waiting count and the eviction warning while it is not granted; a failed queue write says the note was not saved and keeps the audio in memory (70833490b1)
+    - [X] The hub's note drafts (REST): upload, list, delete; audio and a redacted corrected transcript under the collection's directory rules and retention (37f93f5dc7: the routes, the files under =voice-notes/<org>/= (0700/0600), redaction; 6485c94d38: audio retention from =[voice.notes] retention_days=, default 30)
+    - [X] The note's metadata: the time, the surface, and the page in focus, when there is one (the page in focus from =/notes/new?from=<path>=, ea19570ff7)
 
 *** Verification
     - test_name: phn_m4_note_capture_e2e
       description: Playwright, Pixel 7 emulation, Chromium fake audio from a say -o WAV: a note recorded offline is kept in IndexedDB, uploaded on reconnect, transcribed and listed as a draft; the phone copy is gone after the acknowledgement; the redaction fixture's secret never reaches the stored transcript
-      status: pending
+      status: passing (2026-11-30 and 2026-12-01, phone-android profile against the PHN-M4 hub, three runs)
+    - test_name: phn_m4_note_queue_write_failure
+      description: Playwright, Pixel 7 emulation: with IndexedDB writes made to fail (quota exceeded), a note recorded offline is not shown "Noted", the page says it was not saved, and the note is uploaded from memory when the network returns; control: the same note with a working IndexedDB is "Noted" and queued
+      status: passing (2026-12-01, phone-android profile against the PHN-M4 hub at the 65f33493e5 merge; the control note queued and Noted, the failed write kept in memory and uploaded)
 
 ** PHN-M5: Notes review and distilling
    :PROPERTIES:
@@ -176,13 +204,78 @@
    :END:
 
 *** Deliverables
-    - [ ] The Android phone (m4) and the iPhone (m4), set up by the operator (Developer options and USB debugging; Trust and Safari's Web Inspector)
-    - [ ] Install, push while the app is closed, a call opened from a tap, and a note captured, on each phone, driven from m4 (Chrome remote debugging over adb; Safari Web Inspector)
+    - [x] The fast loop (operator, 2026-11-27: "a locally running agent can upload a new build of the app, test on a locally connected phone, then iterate without any lengthy gated steps"): =scripts/phone-dev-loop.sh= / =just phone-dev=, a dev hub serving the CSR build from disk, one ssh session to the phone's host and =adb reverse=; Playwright drives Chrome on the phone through the forwarded adb server
+    - [ ] The real-origin variant: =https://localhost-app.agent-harbor.com:<port>= through =adb reverse=, with a TLS front holding that name's certificate (DNS-01, the challenge delegated; waits for the challenge zone)
+    - [ ] An Android phone and an iPhone on a developer's phone host, set up by their owner (Developer options and USB debugging; Trust and Safari's Web Inspector)
+    - [ ] Install, push while the app is closed, a call opened from a tap, and a note captured, on each phone, driven from that host (Chrome remote debugging over adb; Safari Web Inspector)
     - [ ] Measured: push latency, whether Chrome mints a WebAPK for the origin, and iOS audio when the screen locks during a call
 
 *** Verification
+    - test_name: phone_dev_loop_test.py
+      file: tests/phone_dev_loop_test.py
+      description: The loop script's exact ssh and adb commands (dry run); refusal without a phone host or a CSR build; the hub lifecycle: health wait, serving the build, reuse on a second up, and stopping exactly its own process
+      status: passing (2026-11-27, 4 tests)
     - test_name: phn_m6_real_device_report
       description: A report per phone: each flow passed or failed, push latency (median, p10, p90 over 20 pushes), the WebAPK result and the iOS background-audio result
+      status: pending
+
+** PHN-T1: The Android terminal app (P2a)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: PHN-S1
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Phone-PWA.md § The Terminal App: the approved paragraph applied; the operator's further points (Kotlin with no WebView in the audio path, a configurable hub, the charger and its alerts) approved
+    - [x] A Kotlin app: Device Owner admin receiver, the persistent Home activity, Lock Task, stay-on-while-plugged-in, the update window, the battery exemption, =DISALLOW_SAFE_BOOT= and =DISALLOW_FACTORY_RESET=
+    - [ ] The microphone foreground service started from the visible Home activity (built: it starts while Home is visible, then the screen goes off); the VAD, the rolling buffer and the spotter of Voice-Apps § The Trigger Pipeline
+    - [ ] Pairing with a hub given by URL (Voice-Apps § Pairing); the hub is configurable
+    - [ ] Gap recorded for the hosted hub: =issues/2026-11-27-a-production-hub-session-has-no-specified-way-to-reach-a-home-gpu-voice-cascade-that-must-stay-local.org=
+
+*** Verification
+    - test_name: phn_t1_terminal_unit_tests
+      file: apps/android-terminal/core/src/test/kotlin/com/agentharbor/terminal/core/CoreTest.kt
+      description: JVM unit tests of the boot path (Home activity starts the service; nothing starts it from BOOT_COMPLETED), the policy set the Device Owner applies, the hub URL a pairing accepts, the watchdog and the heartbeat
+      status: passing (2026-11-29, 13 tests at 81c5f4b50f, including Home's screen-off action; Gradle on a build executor)
+    - test_name: phn_t1_terminal_on_device
+      description: On the pilot phone after approval: a reboot returns to the app in Lock Task with the microphone service running, with no human; Home, Recents and the status bar are blocked
+      status: passing (2026-11-29, Pixel 4 XL at 81c5f4b50f, capture enabled before pairing: the microphone service listened with the screen off for 2 h 57 min, 512,978 frames at the full 50 per second, no recorder restarts, battery 33.6-34.0 °C held at 79% by the cap; an unattended reboot returned to Lock Task with the service in the foreground and the screen off, heartbeats from 64 s after boot; HOME and APP_SWITCH key events left HomeActivity on top, a status-bar swipe opened no shade (status-bar disable2=0x17: shade and quick settings off), and the screen went off again after its timeout with capture running)
+
+** PHN-T2: Terminal health, watchdog and power (P2a)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: PHN-T1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The self-test: no frames for 30 s, or a flat level for N minutes, restarts the audio pipeline; the microphone is re-armed after every session and interruption
+    - [ ] The heartbeat every 30 s: uptime, frames and a level percentile, the last wake-word fire, Wi-Fi RSSI, battery %, temperature, charging state and whether the cap holds
+    - [ ] The hub's alerts (with voice-apps' registry and notif-routing's route): dead, deaf, not charging (with the estimated time left), above 45 °C
+    - [ ] The hub's signed restart and reboot commands (=DevicePolicyManager.reboot()=)
+
+*** Verification
+    - test_name: phn_t2_watchdog_tests
+      description: A silenced fixture input restarts the pipeline within the limits; a stopped heartbeat is reported dead after 3 beats; a flat level is reported deaf; unplugging the charger raises "not charging" with a time estimate
+      status: pending
+
+** PHN-T3: A pilot phone, prepared over USB (P2a)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: PHN-T1
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [x] The route approved by the operator (mobile-pwa question 4: no factory reset; Device Owner over adb after the accounts are removed)
+    - [x] The read-only inventory: model, Android version, users, account types, the charge cap's state
+    - [x] Provisioned (2026-11-28): the account-owning apps uninstalled and the Google accounts removed over adb, the operator removed the screen lock, the app installed and made Device Owner
+    - [ ] Paired and running for two weeks
+
+*** Verification
+    - test_name: phn_t3_pilot_report
+      description: Two weeks on the charger: uptime, restarts by the watchdog, heartbeat gaps, the charge level held by the cap, the highest battery temperature
       status: pending
 
 ** PHN-M7: The native shell (P2), outline

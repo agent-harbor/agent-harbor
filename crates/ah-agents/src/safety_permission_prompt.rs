@@ -196,7 +196,7 @@ pub const PERMISSION_PROMPT_TOOL_DESCRIPTION: &str = concat!(
 const BASH_TOOL: &str = "Bash";
 
 /// The MCP protocol revision this server reports, matching the in-repo stdio
-/// precedent (`crate::extras_fixture`).
+/// precedent (`crate::extensions_fixture`).
 const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// Where this session's safety measurements and its decision log live. The

@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use ah_rest_api_contract::{
     AccountCredentialsUpdated, AccountLimitWindowUpdated, AccountLimitsList, AccountLimitsView,
-    AccountPickerItems, AccountSwitchRequest, AccountSwitchResponse,
+    AccountPickerItems, AccountSwitchRequest, AccountSwitchResponse, PlanWorthList,
 };
 use ah_rest_client::AccountSwitchClientError;
 use ah_tui::view_model::account_popup::{
@@ -637,6 +637,12 @@ impl AccountSource for DaemonAccountSource {
         agent: &str,
     ) -> BoxFuture<'static, Result<AccountPickerItems, AccountSourceError>> {
         self.fallback.alternates(agent)
+    }
+
+    /// The hub's plan-worth listing, from the hub, as the alternates: the
+    /// relay carries only the limits.
+    fn plan_worth(&self) -> BoxFuture<'static, Result<PlanWorthList, AccountSourceError>> {
+        self.fallback.plan_worth()
     }
 
     fn switch(

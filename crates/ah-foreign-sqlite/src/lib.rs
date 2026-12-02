@@ -155,6 +155,17 @@ pub enum IntegrityScan {
     /// other page stays unread, so the property the whole-file scan gives
     /// that reader is kept at a cost bounded by the tables' size.
     QuickCheckTables(&'static [&'static str]),
+    /// [`Self::QuickCheck`], once per state of the file in this process: an
+    /// open of a file that already passed the scan here, and whose main file
+    /// and `-wal` have the same device, inode, length and modification time
+    /// as when it passed, skips it. For a one-shot reader that opens the same
+    /// store once per session it reads (a bulk import of a store holding
+    /// thousands of sessions), where a whole-file scan per open costs
+    /// O(sessions × file size). What the scan proves is kept for a file that
+    /// has not changed; a write in place that preserves the length and the
+    /// modification time (only something that sets the time back can) goes
+    /// unscanned, and `cell_size_check` still validates each page read.
+    QuickCheckOncePerFileState,
     /// No whole-file scan; `cell_size_check` still validates each page as it
     /// is read. Only for a reader that reopens the same store every few tens of
     /// milliseconds (a session watcher's poll loop), where an O(file size)
@@ -196,6 +207,13 @@ impl ForeignOpenOptions {
     /// The same options, for a polling reader: no whole-file scan.
     pub const fn polling(mut self) -> Self {
         self.integrity = IntegrityScan::PerPageChecksOnly;
+        self
+    }
+
+    /// The same options, scanning a file once per state of it in this
+    /// process ([`IntegrityScan::QuickCheckOncePerFileState`]).
+    pub const fn checked_once_while_unchanged(mut self) -> Self {
+        self.integrity = IntegrityScan::QuickCheckOncePerFileState;
         self
     }
 
@@ -339,6 +357,9 @@ pub fn open_foreign_sqlite(
         // rather than silently becoming the polling setting.
         IntegrityScan::QuickCheck | IntegrityScan::QuickCheckTables(&[]) => {
             quick_check(&connection, &absolute, None)?;
+        }
+        IntegrityScan::QuickCheckOncePerFileState => {
+            quick_check_once_per_file_state(&connection, &absolute)?;
         }
         IntegrityScan::QuickCheckTables(tables) => {
             // The schema table first. Every statement on this connection
@@ -675,6 +696,62 @@ fn quick_check(
     };
     if first != "ok" {
         return Err(failed(first));
+    }
+    Ok(())
+}
+
+/// The identity and state of a database file and its `-wal`: device, inode
+/// (on Unix), length and modification time of each, `None` for a `-wal` that
+/// is not there.
+type FileStamp = [Option<(u64, u64, u64, Option<std::time::SystemTime>)>; 2];
+
+fn file_stamp(absolute: &Path) -> Option<FileStamp> {
+    let stamp = |path: &Path| {
+        let metadata = std::fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        let (device, inode) = {
+            use std::os::unix::fs::MetadataExt as _;
+            (metadata.dev(), metadata.ino())
+        };
+        #[cfg(not(unix))]
+        let (device, inode) = (0, 0);
+        Some((device, inode, metadata.len(), metadata.modified().ok()))
+    };
+    Some([Some(stamp(absolute)?), stamp(&side_file(absolute, "-wal"))])
+}
+
+/// The files that passed `quick_check` in this process, as they were then.
+fn checked_files() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, FileStamp>> {
+    static CHECKED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, FileStamp>>,
+    > = std::sync::OnceLock::new();
+    CHECKED.get_or_init(Default::default)
+}
+
+/// [`IntegrityScan::QuickCheckOncePerFileState`]: `quick_check` unless the
+/// file passed it in this process and has not changed since. A pass is
+/// remembered only when the file is the same after the scan as before it, so
+/// a write during the scan is scanned again next time; a failure is never
+/// remembered.
+fn quick_check_once_per_file_state(
+    connection: &Connection,
+    absolute: &Path,
+) -> Result<(), ForeignSqliteError> {
+    let before = file_stamp(absolute);
+    if let Some(before) = &before {
+        let checked = checked_files().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if checked.get(absolute) == Some(before) {
+            return Ok(());
+        }
+    }
+    quick_check(connection, absolute, None)?;
+    if let Some(before) = before {
+        if file_stamp(absolute).as_ref() == Some(&before) {
+            checked_files()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(absolute.to_path_buf(), before);
+        }
     }
     Ok(())
 }

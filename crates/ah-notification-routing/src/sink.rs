@@ -118,6 +118,13 @@ pub struct SinkRegistry {
 #[derive(Default)]
 struct SinkRegistryInner {
     by_id: HashMap<String, Arc<dyn Sink>>,
+    /// The escalation engine (Notification-Routing A.10b): the
+    /// presence-aware walk and failover execution. Held here because the
+    /// registry is the one object every router instance shares, so every
+    /// publish path walks the reach order without each constructor
+    /// threading it. Weak, because the engine itself holds this registry;
+    /// whoever spawned the engine's sweep owns it.
+    escalator: Option<std::sync::Weak<crate::escalation::Escalator>>,
 }
 
 impl SinkRegistry {
@@ -147,6 +154,18 @@ impl SinkRegistry {
     pub fn list_kind(&self, kind: &SinkKind) -> Vec<Arc<dyn Sink>> {
         let g = self.inner.read().expect("SinkRegistry RwLock poisoned");
         g.by_id.values().filter(|s| &s.sink_kind() == kind).cloned().collect()
+    }
+
+    /// Install the escalation engine every router consults (A.10b).
+    pub fn set_escalator(&self, escalator: &Arc<crate::escalation::Escalator>) {
+        let mut g = self.inner.write().expect("SinkRegistry RwLock poisoned");
+        g.escalator = Some(Arc::downgrade(escalator));
+    }
+
+    /// The escalation engine, while its owner keeps it alive.
+    pub fn escalator(&self) -> Option<Arc<crate::escalation::Escalator>> {
+        let g = self.inner.read().expect("SinkRegistry RwLock poisoned");
+        g.escalator.as_ref().and_then(std::sync::Weak::upgrade)
     }
 
     /// Number of registered sinks; primarily for tests + diagnostics.

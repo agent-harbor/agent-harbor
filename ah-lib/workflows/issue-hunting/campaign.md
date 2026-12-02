@@ -17,7 +17,7 @@ guide decides the shape and the spelling of a record.
 - **Confirmation:** {{CONFIRMATION}}
 - **Checker:** {{CHECKER}}
 - **Confirmer:** {{CONFIRMER}}
-- **Provisional issues waiting for a test, at most:** {{MAX_UNCONFIRMED}}
+- **Provisional issues waiting for a test, per scope unit, at most:** {{MAX_UNCONFIRMED}}
 - **Provisional issues awaiting a decision, at most:** {{MAX_AWAITING_DECISION}}
 - **Budget:** {{BUDGET}}
 - **Ledger:** {{LEDGER_PATH}}
@@ -66,8 +66,10 @@ Answer these once, and write the answers at the top of the ledger.
    as patches in their issues.
 6. **Which repositories can the public read?** Check each one yourself, by what the hosting
    service says of the repository or by a clone made with no credentials.
-7. **What is already waiting?** Count the tracker's provisional issues that wait for a test,
-   and those that await a decision. They count against your bounds.
+7. **What is already waiting?** Count the tracker's issues that await a decision: they count
+   against the bound on those. For each scope unit, count the provisional issues that earlier
+   reviews of that unit filed and that still wait for a test. A unit at the bound is not
+   reviewed again until its issues are confirmed or closed.
 
 ## 2. The ledger
 
@@ -121,8 +123,8 @@ says was read.
       demonstrated: file it as an open issue with that command and output, and send it to no
       confirmer. Otherwise file it as a provisional issue. Either way, use the checker's kind
       and severity, and say in the evidence that the check was made and what it changed. Push
-      at once. If a bound is reached, hold the finding in the ledger and file it when a place
-      frees.
+      at once. The bound on issues waiting for a test never holds a finding back: it decides
+      only whether a unit is reviewed again.
 3. **Findings that wait on a decision.** A finding in the text alone, or one whose test cannot
    be written until the owner chooses which statement governs, is filed once per decision and
    marked as awaiting a decision. Its record states, under a heading of its own, the question,
@@ -130,7 +132,8 @@ says was read.
    does not settle it, and what each answer would change. A finding that has been demonstrated
    and whose fix still needs the owner's choice is filed open and marked in the same words.
    Both count against the bound on issues awaiting a decision: the bound is on the owner's
-   attention, whatever the record's status.
+   attention, whatever the record's status. While it is reached, hold such a finding in the
+   ledger and file it when a place frees.
 
 To dispatch a template is to start a fresh session or sub-agent whose whole prompt is that
 template with its placeholders filled in. In Agent Harbor,
@@ -154,8 +157,9 @@ it answers:
 - when `expectation_proposed` is set, the test shows what the software does and the owner has
   still to agree that it is wrong: say so in the record's status, and list the proposal under
   the decisions needed;
-- make the record true if the confirmer could not: the confirmation section, the corrections,
-  the status;
+- make the record true where the confirmer did not: the confirmation section, the corrections,
+  the status. A promotion to `open` that you did not accept goes back to `provisional`, with
+  what was missing;
 - for `BEHAVIOUR_CORRECT`, close the issue as invalid, after noting on the corrections list
   any text that invited the misreading;
 - for `COULD_NOT_RUN`, leave the issue provisional with what stopped the run;
@@ -167,8 +171,8 @@ Do not send a failed confirmation to a stronger agent. A confirmer that could no
 the record has measured the record.
 
 **When confirmation is `deferred`:** you do not confirm. A later confirmation pass, or the
-session that fixes the issue, writes the test. When the provisional issues waiting for a test
-reach the bound, stop hunting, hold what is checked in the ledger, and finish.
+session that fixes the issue, writes the test. Skip a scope unit whose provisional issues
+waiting for a test are at the bound, and finish when every remaining unit is.
 
 ## 5. What you do not do
 

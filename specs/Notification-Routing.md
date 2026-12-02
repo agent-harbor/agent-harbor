@@ -1,10 +1,12 @@
 ---
 title: Notification Routing
 status: Draft
-last_updated: 2026-06-07
+last_updated: 2026-11-27
 ---
 
 # Notification Routing
+
+<!-- cspell:ignore webpush -->
 
 ## Summary
 
@@ -20,8 +22,10 @@ the `ChannelRouter`; it extends them with:
 - a pluggable `Sink` trait that lets new delivery targets register without
   modifying the channel trait (`webui_inbox`, `webhook`, `mqtt`, `push`,
   `sms`, and a `presence_aware` meta-sink),
-- presence-aware delivery that consults the `PresenceTracker` to send a
-  notification to the channel where the user is currently active,
+- presence-aware delivery that consults the `PresenceTracker`
+  (§ Whereabouts) to reach the user where they are now: the screen they are
+  at, else their phone, else their chat channels, one target at a time in the
+  order the user sets (§ Presence-Aware Resolution),
 - per-delegated-agent override scopes so a marketing agent's draft
   approvals route differently from its operator's general notifications,
 - failover and escalation chains for response-required notifications,
@@ -52,19 +56,25 @@ WebUI-edited preferences are fully expressive.
 - Allow each [Delegated Agent](Delegated-Agent-Layer.md) to override the
   default user routing for its specific notifications (draft approvals,
   policy-violation alerts).
-- Support failover (if an SMS sink doesn't get an ack in 60s, escalate to
-  email; then to WebUI inbox) and fan-out (critical notifications fan to
-  multiple sinks simultaneously, with the first ack retracting the
-  siblings).
+- Support failover (if an SMS sink's notification gets no response in 60s,
+  escalate to email; then to WebUI inbox) and fan-out (a route the user
+  configures with `AllMatching` delivers to several sinks simultaneously,
+  with the first response retracting the siblings). Presence-aware delivery, Critical
+  included, reaches the user one target at a time in their reach order
+  (§ Presence-Aware Resolution).
 
 ## Non-Goals
 
 - Replacing or modifying the existing
   [`CommunicationChannel`](Communication-Channels.md) trait or the
   per-channel `is_available()`/`send()`/`receive()` semantics.
-- Replacing the `PresenceTracker` from
+- Ingesting rich UI presence (focused document, cursor, viewport); that is
+  [UI-Introspection-and-Steering-Broker.md](UI-Introspection-and-Steering-Broker.md).
+  Notification Routing owns the product `PresenceTracker`, which aggregates
+  the broker's client attention reports into whereabouts (§ Whereabouts). The
+  unified-E2E `PresenceTracker` in
   [CLI-Feature-Implementation.milestones.org](../milestones/CLI-Feature-Implementation.milestones.org)
-  M28/M29 — Notification Routing **consumes** presence state.
+  M28 is a test harness and is unrelated.
 - Reinventing the Human Feedback REST API from
   [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md);
   feedback requests become one `NotificationKind` and feedback responses
@@ -126,16 +136,17 @@ WebUI-edited preferences are fully expressive.
 
 ## Relationship to Existing Systems
 
-| Existing system                   | Where defined                                                                                                | How Notification Routing uses it                                                                                                                                                            |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CommunicationChannel` trait      | [Communication-Channels.md](Communication-Channels.md)                                                       | Wrapped by `CommunicationChannelSink` so every channel is a valid sink without modification.                                                                                                |
-| `ChannelRouter`                   | [Communication-Channels.md](Communication-Channels.md)                                                       | The Notification Router subsumes its role. `ChannelRouter` is renamed to `LegacyChannelRouter` and kept as a thin shim that publishes a default Notification on behalf of older call sites. |
-| `MessageCategory`                 | [Communication-Channels.md](Communication-Channels.md)                                                       | Folded into `NotificationKind` (every existing category has a `Notification` equivalent).                                                                                                   |
-| `PresenceTracker`                 | [CLI-Feature-Implementation.milestones.org](../milestones/CLI-Feature-Implementation.milestones.org) M28+M29 | Queried by the `presence_aware` sink resolver. Receives no new responsibility.                                                                                                              |
-| `chat_user_bindings.last_seen_at` | [External-Conversation-Routing.md](External-Conversation-Routing.md)                                         | Read by the presence resolver as a secondary signal when the in-memory `PresenceTracker` is unset.                                                                                          |
-| AMPA `attention_capability`       | [Agent-Messaging-and-Presence-Adapters.md](Agent-Messaging-and-Presence-Adapters.md)                         | Unchanged. AMPA describes the per-network surface; Notification Routing decides which channel AH sends to.                                                                                  |
-| Human Feedback API                | [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md)                                                | Wrapped: a `feedback_request` becomes a `NotificationKind::FeedbackRequest`, and the existing REST endpoint becomes one of the response-ingestion paths.                                    |
-| AccountMenu presence sub-menu     | [WebUI-PRD.md](WebUI-PRD.md) lines 880-988                                                                   | Continues to display per-`(network, tenant)` presence. A new notification badge surfaces unread Notifications from the inbox.                                                               |
+| Existing system                   | Where defined                                                                                                 | How Notification Routing uses it                                                                                                                                                            |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CommunicationChannel` trait      | [Communication-Channels.md](Communication-Channels.md)                                                        | Wrapped by `CommunicationChannelSink` so every channel is a valid sink without modification.                                                                                                |
+| `ChannelRouter`                   | [Communication-Channels.md](Communication-Channels.md)                                                        | The Notification Router subsumes its role. `ChannelRouter` is renamed to `LegacyChannelRouter` and kept as a thin shim that publishes a default Notification on behalf of older call sites. |
+| `MessageCategory`                 | [Communication-Channels.md](Communication-Channels.md)                                                        | Folded into `NotificationKind` (every existing category has a `Notification` equivalent).                                                                                                   |
+| `PresenceTracker`                 | This spec, § Whereabouts                                                                                      | Owned here. Aggregates client attention reports into per-device whereabouts; queried by the `presence_aware` resolver and the `presence_state` match filter.                                |
+| Client attention reports          | [UI-Introspection-and-Steering-Broker.md](UI-Introspection-and-Steering-Broker.md) § Client Attention Reports | The tracker's input. Notification Routing reads only the attention fields, never document or cursor data.                                                                                   |
+| `chat_user_bindings.last_seen_at` | [External-Conversation-Routing.md](External-Conversation-Routing.md)                                          | Read by the presence resolver to find the chat channel the user last wrote from (`last_seen_channel`).                                                                                      |
+| AMPA `attention_capability`       | [Agent-Messaging-and-Presence-Adapters.md](Agent-Messaging-and-Presence-Adapters.md)                          | Unchanged. AMPA describes the per-network surface; Notification Routing decides which channel AH sends to.                                                                                  |
+| Human Feedback API                | [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md)                                                 | Wrapped: a `feedback_request` becomes a `NotificationKind::FeedbackRequest`, and the existing REST endpoint becomes one of the response-ingestion paths.                                    |
+| Account menu presence sub-menu    | [WebUI-PRD.md](WebUI-PRD.md) lines 880-988                                                                    | Continues to display per-`(network, tenant)` presence. A new notification badge surfaces unread Notifications from the inbox.                                                               |
 
 ## Notification Data Model
 
@@ -305,9 +316,10 @@ pub struct SinkCapabilities {
 pub enum SinkKind {
     CommunicationChannel(String), // wraps a CommunicationChannel by channel_id
     WebUiInbox,
+    Screen,                        // the live client the user is at (§ Whereabouts)
     Webhook,
     Mqtt,
-    Push,                          // generic mobile push (APNs/FCM)
+    Push,                          // the user's subscribed devices: Web Push now, APNs/FCM later
     Sms,
     PresenceAware,                 // meta-sink that resolves at delivery time
     AgentSession,                  // a live coding-agent session's monitor
@@ -327,16 +339,17 @@ impl SinkRegistry {
 
 ### Built-in Sinks
 
-| Sink kind                 | Implementation                     | Notes                                                                                                                                                                                                                                                                         |
-| ------------------------- | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CommunicationChannel(*)` | `CommunicationChannelSink` adapter | One Sink per registered `CommunicationChannel`; the adapter calls `channel.send()` and translates `Notification` ↔ `Message`.                                                                                                                                                |
-| `WebUiInbox`              | `WebUiInboxSink`                   | Writes to the `notifications` table; surfaced by the WebUI notification panel and a new `GET /api/v1/notifications` endpoint.                                                                                                                                                 |
-| `Webhook`                 | `WebhookSink`                      | HMAC-SHA256-signed POST to a configured URL; ack via `X-AH-Delivery-Ack` header or follow-up `/respond`.                                                                                                                                                                      |
-| `Mqtt`                    | `MqttSink`                         | Publish to a configured topic; ack via configured reply topic.                                                                                                                                                                                                                |
-| `Push`                    | `PushSink`                         | APNs / FCM. Pluggable per-user push token store.                                                                                                                                                                                                                              |
-| `Sms`                     | `SmsSink`                          | Twilio / SNS pluggable provider.                                                                                                                                                                                                                                              |
-| `PresenceAware`           | `PresenceAwareSink`                | Meta-sink: resolves the active channel via `PresenceTracker` at delivery time and delegates to the matching `CommunicationChannel` sink. See § Presence-Aware Resolution.                                                                                                     |
-| `AgentSession`            | `AgentSessionSink`                 | Streams newline-delimited events to a coding agent's session monitor (`ah agent monitor`). Availability is whether a monitor is attached, so an unattended session fails over to the operator's channels. See [Agent-Notification-Channel.md](Agent-Notification-Channel.md). |
+| Sink kind                 | Implementation                     | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------------- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CommunicationChannel(*)` | `CommunicationChannelSink` adapter | One Sink per connected channel type of the server's shared `ChannelRouter` (sink id `communication_channel:<type>`, e.g. `communication_channel:telegram`); the adapter sends through the channel and retracts through its `retract`. It lives in `ah-rest-server` (`notification_reach.rs`), because this crate does not depend on `ah-core`, where the channels are.                                                                             |
+| `WebUiInbox`              | `WebUiInboxSink`                   | Writes to the `notifications` table; surfaced by the WebUI notification panel and a new `GET /api/v1/notifications` endpoint.                                                                                                                                                                                                                                                                                                                      |
+| `Screen`                  | `ScreenSink`                       | Rings or shows a notification on one live client over `GET /api/v1/notifications/stream`. Only the `PresenceAware` resolver targets it, with a `client_id` and `ring_secs` (the target's timeout). A response-required notification rings until `ring.until`; others are shown. A client with no open stream cannot ring: the delivery is `Unavailable` and the walk moves on at the target's deadline. Retraction is an event on the same stream. |
+| `Webhook`                 | `WebhookSink`                      | HMAC-SHA256-signed POST to a configured URL; ack via `X-AH-Delivery-Ack` header or follow-up `/respond`.                                                                                                                                                                                                                                                                                                                                           |
+| `Mqtt`                    | `MqttSink`                         | Publish to a configured topic; ack via configured reply topic.                                                                                                                                                                                                                                                                                                                                                                                     |
+| `Push`                    | `PushSink`                         | Pluggable `PushProvider`s. Built in: Web Push (RFC 8030, encrypted per RFC 8291, VAPID per RFC 8292) for the PWA. APNs and FCM providers are planned for the native shell. Subscriptions live in `push_subscriptions` (§ Database Schema). See § Per-Sink Configuration Reference → Push.                                                                                                                                                          |
+| `Sms`                     | `SmsSink`                          | Twilio / SNS pluggable provider.                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `PresenceAware`           | `PresenceAwareSink`                | Meta-sink: walks the user's reach order (the screen they are at, their phone, their chat channels), one target at a time, against the `PresenceTracker`. See § Presence-Aware Resolution.                                                                                                                                                                                                                                                          |
+| `AgentSession`            | `AgentSessionSink`                 | Streams newline-delimited events to a coding agent's session monitor (`ah agent monitor`). Availability is whether a monitor is attached, so an unattended session fails over to the operator's channels. See [Agent-Notification-Channel.md](Agent-Notification-Channel.md).                                                                                                                                                                      |
 
 Exception (proposed): a kind of
 [Agent-Notification-Channel.md § 4](Agent-Notification-Channel.md#4-duties-the-operator-assigned-to-a-responsibility)
@@ -412,7 +425,8 @@ priority and applies `FanoutMode`:
    — only rules owned by that delegated agent's `approval_routing`.
 2. User (recipient.user_id) — user's personal rules.
 3. Tenant (recipient.tenant_id) — tenant-wide defaults.
-4. BuiltInDefault — shipped fallback (e.g. urgency=Critical → fan-out).
+4. BuiltInDefault — shipped fallback (e.g. urgency=Critical → the reach order
+   with short per-target timeouts).
 ```
 
 If a higher-precedence scope has any matching rule, it **terminates**
@@ -442,14 +456,15 @@ for that user).
 ```rust
 pub fn builtin_routes() -> Vec<NotificationRoute> {
     vec![
-        // Critical → fan out to all available sinks
+        // Critical → the reach order with short per-target timeouts
+        // (§ Presence-Aware Resolution); never every target at once
         NotificationRoute {
             match_filter: MatchFilter {
                 urgency_min: Some(Urgency::Critical),
                 ..Default::default()
             },
             sink_kind: SinkKind::PresenceAware,
-            fanout: FanoutMode::AllMatching,
+            sink_config: json!({ "critical_step_timeout_secs": 20 }),
             priority: 1000,
             ..
         },
@@ -471,19 +486,25 @@ pub fn builtin_routes() -> Vec<NotificationRoute> {
             }),
             ..
         },
-        // UrgentCall → presence-aware, then the failover chain; the user's own
-        // route replaces it (Voice-Channel.md → Urgent Calls)
+        // UrgentCall → ring the user's reach order one target at a time (the
+        // screen they are at, their phone, their chat channel), then the
+        // failover chain; the user's own route replaces it
+        // (Voice-Channel.md → Urgent Calls)
         NotificationRoute {
             match_filter: MatchFilter {
                 kind: Some(NotificationKindMatcher::AnyOf(vec![NotificationKind::UrgentCall])),
                 ..
             },
             sink_kind: SinkKind::PresenceAware,
-            failover: Some(FailoverChain {
-                timeout_secs: 45,
-                next_route_id: /* the user's next configured sink */,
-                max_escalations: 2,
+            sink_config: json!({
+                "step_timeout_secs": 45,
+                "critical_step_timeout_secs": 20,
+                "idle_limit_secs": 120
             }),
+            priority: 1100, // above the Critical rule: a Critical call keeps the call settings
+            // No chain of its own: the reach order is the escalation. A user's
+            // own UrgentCall route may add a failover after its last target.
+            failover: None,
             ..
         },
         // Default: WebUI inbox + no-op other sinks
@@ -500,7 +521,7 @@ pub fn builtin_routes() -> Vec<NotificationRoute> {
 
 Urgent-call budgets are enforced by the Voice Channel before publication
 ([Voice-Channel.md → Urgent Calls](Voice-Channel.md#urgent-calls)), not by the router
-(approved 2026-11-21 by Zahary Karadjov).
+(approved 2026-11-21 by ZK).
 
 ## Inbox State Machine
 
@@ -532,15 +553,16 @@ Urgent-call budgets are enforced by the Voice Channel before publication
 
 ### Notification states (parent record)
 
-| State               | Meaning                                                                            |
-| ------------------- | ---------------------------------------------------------------------------------- |
-| `pending`           | Created, no delivery yet (transient, microseconds).                                |
-| `routing`           | Router is selecting sinks.                                                         |
-| `delivering`        | At least one Delivery is in flight.                                                |
-| `awaiting_response` | All Deliveries succeeded; `expect_response=true`; no response yet.                 |
-| `completed`         | A response was recorded (or `expect_response=false` and all Deliveries succeeded). |
-| `failed`            | All sinks failed and failover exhausted.                                           |
-| `expired`           | `expires_at` reached before a response.                                            |
+| State               | Meaning                                                                                 |
+| ------------------- | --------------------------------------------------------------------------------------- |
+| `pending`           | Created, no delivery yet (transient, microseconds).                                     |
+| `routing`           | Router is selecting sinks.                                                              |
+| `delivering`        | At least one Delivery is in flight.                                                     |
+| `awaiting_response` | All Deliveries succeeded; `expect_response=true`; no response yet.                      |
+| `completed`         | A response was recorded (or `expect_response=false` and all Deliveries succeeded).      |
+| `failed`            | All sinks failed and failover exhausted.                                                |
+| `expired`           | `expires_at` reached before a response.                                                 |
+| `retracted`         | The source retracted it: the condition a level-triggered notification mirrored cleared. |
 
 ### Per-Delivery states
 
@@ -581,7 +603,10 @@ On first `Responded` of a `Notification` with `expect_response=true`:
    calls `Sink::retract(delivery)`. Sinks that support edit-delete
    (Slack, Discord, Telegram) replace the message with a "Resolved by
    X at T" notice. Sinks that don't (SMS, email) leave the message in
-   place; the inbox state still moves to `Superseded`.
+   place; the inbox state still moves to `Superseded`. A `Screen` delivery
+   is retracted by a `retracted` event on the client's stream, and a Web
+   Push delivery by a `retract` push with the same `tag` (§ Per-Sink
+   Configuration Reference → Push).
 
 Informational notifications (`expect_response=false`) never retract;
 all Deliveries proceed independently and reach `Delivered` /
@@ -620,41 +645,153 @@ accumulate one stale item per evaluation pass.
   ordinary `expect_response` notification, whose first response completes it and
   retracts siblings.
 
-## Presence-Aware Resolution
+## Whereabouts
 
-The `PresenceAware` meta-sink resolves to a concrete sink at delivery
-time:
+The `PresenceTracker` answers "where is the user now?" per user and tenant.
+Its input is the **client attention reports** that every Agent Harbor client
+sends while it runs
+([UI-Introspection-and-Steering-Broker.md](UI-Introspection-and-Steering-Broker.md)
+§ Client Attention Reports, built with milestone A.10a). Each report names a `client_id`, its `device_id`
+and `surface` (`webui`, `gui`, `tui`, `pwa`, `native`), its `front_end_id`
+(a front-end descriptor id, as
+[Front-End Surfaces](../milestones/2026-11-03-Front-End-Surfaces.milestones.org)
+FES-M0 defines it), whether the client is visible and focused, the time of its last user
+input, where the client can tell whether the OS session is locked, and, when
+the operator has turned it on for that device, its camera presence: the last
+time its camera saw a face (`face` mode) or recognised the operator
+(`operator` mode)
+([UI-Introspection-and-Steering-Broker.md](UI-Introspection-and-Steering-Broker.md)
+§ Client Attention Reports). A
+report holds for its lease (60 s); a client re-reports every 20 s and at once
+on any change.
+
+`device_id` is a random identifier per install (a browser profile, a PWA
+install, the desktop app's data directory, a TUI's state directory), and
+`client_id` one per running client (a tab, a window, a TUI process). Neither
+is derived from hardware identifiers or account names.
+
+The tracker derives, per device:
+
+- **at the screen:** some client on the device is visible, the session is not
+  known to be locked, and the device's most recent input is within
+  `idle_limit`. Gaining focus counts as input, and so does camera presence:
+  its `seen_at` stands in for input. It never overrides a locked session and
+  never makes a hidden client visible;
+- **reachable by push:** the device has a live `push_subscriptions` row;
+- **away:** neither.
+
+**Lock and idle from ah-background** (milestone A.12). ah-background, the
+resident launcher, reports the OS login session's lock state and idle time as
+a client attention report with `surface: "background"`; it is never itself a
+screen. That report applies only to clients proven to be in the same OS login
+session: ah-background hands its session id to the clients it can reach
+locally (the desktop app; a TUI, only when it is not running over SSH; the
+WebUI, only when the local daemon serves it), and they echo it in their
+reports as `os_session_id`. For those clients a `locked: true` background
+report makes the device away whatever they report, and the OS idle time
+bounds their `last_input_at`. ah-background's camera presence applies to the
+same linked clients. Like their own camera presence, it stands in for input
+and is not bounded by OS idle time. A client that is not linked keeps its own
+signals alone. Where the OS cannot report idle time reliably (Wayland
+sessions, where it can read 0), idle counts as unknown, never as active.
+
+_A.12 approved 2026-11-27 by ZK (notif-routing question 2).
+Camera presence (milestone A.13) approved 2026-11-30 by ZK
+(notif-routing question 6, revised)._
 
 ```rust
-async fn resolve_presence_aware(
-    notif: &Notification,
-    presence: &PresenceTracker,
-    registry: &SinkRegistry,
-) -> Vec<Arc<dyn Sink>> {
-    let recipient = notif.recipient.user_id_or_first()?;
-    let active = presence.active_channel(recipient, notif.tenant_id);
-
-    match active {
-        Some(channel_id) if presence.idle_since(channel_id) < IDLE_LIMIT => {
-            registry.list_kind(SinkKind::CommunicationChannel(channel_id))
-        }
-        _ => {
-            // Fall back per the route's `presence_fallback` field (default:
-            // [WebUiInbox, lastSeenChannel, primary_channel])
-            resolve_presence_fallback(notif, presence, registry)
-        }
-    }
+pub trait PresenceTracker: Send + Sync {
+    /// Clients on devices the user is at now, most recent input first.
+    fn present_screens(&self, user: &UserId, tenant: &TenantId, idle_limit: Duration) -> Vec<ScreenTarget>;
+    /// Devices with a live push subscription, most recently active first.
+    fn push_devices(&self, user: &UserId, tenant: &TenantId) -> Vec<DeviceId>;
+    /// Seconds since the user's last input on any device; `None` if no client has reported.
+    fn idle_secs(&self, user: &UserId, tenant: &TenantId) -> Option<u64>;
+    /// The chat channel the user last wrote from (`chat_user_bindings.last_seen_at`).
+    fn last_seen_channel(&self, user: &UserId, tenant: &TenantId) -> Option<(String, DateTime<Utc>)>;
 }
 ```
 
+Live client state is kept in memory. After a restart there are no present
+screens until clients re-report, which they do within 20 s; push devices and
+`last_seen_at` are in the database. The tracker stores no document, window
+title or cursor data, even when a report carries it.
+
+The `presence_state` match filter evaluates against the tracker: `Active` when
+`present_screens` is non-empty under the route's `idle_limit_secs`, `Idle`
+otherwise.
+
+## Presence-Aware Resolution
+
+The `PresenceAware` meta-sink reaches the user **one target at a time**, in
+the user's **reach order**, so that two devices or two chat networks never
+ring at once. A reach order is a list of targets:
+
+| Target              | Resolves to                                                                                                       |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `screen`            | a `Screen` delivery to the one client with the most recent input among the devices the user is at (§ Whereabouts) |
+| `push`              | a `Push` delivery to the most recently active push device                                                         |
+| `push:<device_id>`  | a `Push` delivery to that device                                                                                  |
+| `last_seen_channel` | a `CommunicationChannel` delivery to the chat channel the user last wrote from                                    |
+| `primary_channel`   | a `CommunicationChannel` delivery to the user's `primary_channel`                                                 |
+| `channel:<id>`      | a `CommunicationChannel` delivery to that channel (e.g. `channel:telegram:bot1`, `channel:slack:acme`)            |
+
+Each entry is a target name or `{ "target": "<name>", "timeout_secs": N }`.
+The order comes from, first match wins: the route's `sink_config.reach_order`;
+the user's preference (`GET`/`PUT /api/v1/notification-preferences`, stored in
+`notification_preferences`); the TOML `[notification.routing] reach_order`;
+the default `["screen", "push", "last_seen_channel"]`.
+
+Walking the order:
+
+1. A target with nothing to resolve to (no screen, no push device, no channel
+   binding, an unavailable sink) is skipped at once, and so is one whose sink
+   this notification was already delivered to: a sink is notified once per
+   notification, and stays answerable. `primary_channel` resolves to nothing
+   until a per-user primary-channel preference is stored.
+2. An `expect_response` notification rings the target for its timeout (the
+   entry's `timeout_secs`, else the route's `step_timeout_secs`, else
+   `failover.timeout_secs`). Without a response it moves to the next target.
+   Targets already notified stay answerable; only the one being tried rings.
+3. An urgency-Critical notification walks the same order with
+   `critical_step_timeout_secs` (default 20) instead of ringing everything at
+   once.
+4. An informational notification (`expect_response=false`) is delivered to
+   the first target that resolves, and the walk ends.
+5. `WebUiInbox` receives every notification as well, from the start, without
+   ringing, so the item is never lost.
+6. The first response, including a decline, retracts every other notified
+   target (§ Retraction semantics) within 1 s for sinks that support
+   retraction.
+7. After the last target, the route's `failover` chain continues
+   (§ Failover execution).
+
+The walk's position (target index and deadline) is persisted in
+`notification_escalations`, so a restart resumes at the target and deadline it
+had reached.
+
 Presence signals consulted, in order:
 
-1. In-memory `PresenceTracker` (most authoritative; reflects current
-   `presenceChange` events).
-2. `chat_user_bindings.last_seen_at` (DB state; survives restart).
-3. The user's `primary_channel` from preferences.
+1. The `PresenceTracker`'s present screens (client attention reports).
+2. Push subscriptions.
+3. `chat_user_bindings.last_seen_at`.
+4. The user's `primary_channel` from preferences.
 
-`IDLE_LIMIT` defaults to 10 minutes; configurable per route.
+`idle_limit_secs` defaults to 600 (10 minutes) and is configurable per route;
+the built-in `UrgentCall` route uses 120.
+
+_Approved 2026-11-27 by ZK (notif-routing question 1, with the
+change that targets ring in turn in a user-set order)._
+
+### Failover execution
+
+A route's `FailoverChain` is executed by the router. When a response-required
+notification has no response `timeout_secs` after its route's deliveries (for
+a `PresenceAware` route, after its last target), the router delivers through
+the route `next_route_id` names and counts one escalation, repeating along
+that route's own `failover` up to `max_escalations`. Earlier deliveries stay
+answerable. Pending escalations are persisted in `notification_escalations`
+and resume on restart.
 
 ## Per-Delegated-Agent Override Scope
 
@@ -746,8 +883,10 @@ retrieval command — never the response itself
 When an awaiter consumed the response, the raising command hands the answer back
 itself, so no pointer is added.
 
-`/acknowledge` moves a delivery to `acknowledged`, a terminal delivery state;
-on a person-answered notification it needs the person's UI credential like
+`/acknowledge` moves a delivery to `acknowledged`, a terminal delivery state.
+It moves that delivery only: a notification with `expect_response=true` keeps
+waiting for its response, and its failover and its other deliveries go on.
+On a person-answered notification it needs the person's UI credential like
 `/respond` and `/reassign`, and is otherwise refused (`403`, audited as
 `person_answer_acknowledge_refused`). `manager_agent { session_id }` is excluded: the
 suggestion path records the _target_ session there, not a session that raised anything.
@@ -759,6 +898,49 @@ GET    /api/v1/notification-sinks                — list registered sinks
 GET    /api/v1/notification-sinks/{sink_id}      — capabilities + health
 POST   /api/v1/notification-sinks/{sink_id}/test — synthetic deliver-and-retract
 ```
+
+### Push subscriptions
+
+| Method | Path                              | Body / result                                                                                                                                                                                     |
+| ------ | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| GET    | `/api/v1/push/vapid-public-key`   | `{ "key": "<base64url uncompressed P-256 point>" }`                                                                                                                                               |
+| POST   | `/api/v1/push/subscriptions`      | `{ endpoint, keys: { p256dh, auth }, device_id, device_label, platform }` → `201 { id }`; posting the same endpoint again returns `200` with its id; an endpoint another user registered is `409` |
+| GET    | `/api/v1/push/subscriptions`      | `[{ id, device_id, device_label, platform, created_at, last_success_at }]`, the caller's own                                                                                                      |
+| DELETE | `/api/v1/push/subscriptions/{id}` | `204`                                                                                                                                                                                             |
+
+The routes act for the authenticated caller. A single-user daemon
+authenticates no user, so there the request names the user, as
+`GET /api/v1/notifications?recipient_user=` does: `user_id` in the `POST`
+body, `?user_id=` otherwise; an authenticated caller naming another user is
+refused. Another user's subscription id is answered `404`. A subscription's
+keys are never returned. The endpoint must be `https`, or `http` on loopback.
+| POST | `/api/v1/push/subscriptions/{id}/test` | sends a test push straight to that subscription; `202 { "status": "accepted" \| "gone" }` (gone: the subscription was deleted) |
+
+### Notification preferences
+
+```
+GET    /api/v1/notification-preferences          — the caller's reach order
+PUT    /api/v1/notification-preferences          body: { reach_order: [...] }
+```
+
+`reach_order` is validated against the targets in § Presence-Aware
+Resolution; an unknown target is a 400. `GET` answers
+`{ reach_order, default }`, `default: true` when the user set none (the
+default order is returned). As on the push routes, a single-user daemon
+names the user with `?user_id=`.
+
+### Notification stream
+
+`GET /api/v1/notifications/stream?client_id=<id>` (Server-Sent Events,
+authenticated as the user). Events:
+
+- `delivered`: `{ notification_id, delivery_id, kind, urgency, title, body, url, actions, ring: { until } | null }`;
+- `retracted`: `{ notification_id, delivery_id, reason }`, where `reason` is
+  `answered_elsewhere`, `declined`, `expired` or `source`;
+- `snapshot`, on connect: the client's open `Screen` deliveries.
+
+A client receives only `Screen` deliveries addressed to its `client_id`, and
+`retracted` for them. It answers through `POST /api/v1/notifications/{id}/respond`.
 
 ### Publish (internal-only)
 
@@ -774,8 +956,23 @@ sources; bearer for external services). Returns the persisted
 `Notification` including `id` for later correlation.
 
 As implemented, the route publishes under the caller's tenant and marks every
-notification it accepts `trust: external`, whatever the body claims; it takes
-no source token yet, and its recipients are users, roles and services only.
+notification it accepts `trust: external`, whatever the body claims. Without a
+source token its recipients are users, roles and services only. With one, or
+with a session recipient, it follows § Publish from outside the substrate
+below, up to storing the notification: its delivery to the holder's daemon by
+the feed, and the standing entry in the session's queue, are not implemented
+yet, so such a notification stays `pending` and no sink receives it.
+
+The wire shapes of that section as implemented: the recipient is
+`{"kind": "session", "id": {"reference": "responsibility:main-manager"}}`, the
+same adjacently tagged envelope as every other recipient, and the stored one
+adds the resolved `session_id` beside `reference`. The token travels in
+`X-AH-Source-Token: <token>`, or as `Authorization: Bearer <token>` on a hub
+without REST authentication. The tokens are issued, listed and revoked at
+`/api/v1/notification-source-tokens` with the operator's credential only (the
+person's UI credential, or a credential the hub's REST authentication
+validated), never on tenant zero's open path. `ah notify show` reads
+`GET /api/v1/notifications/{id}/correlated`.
 
 ### Publish from outside the substrate `[status:proposed]`
 
@@ -866,8 +1063,10 @@ and whose `follow_up` is `ah notify show <id>`, never the payload.
 
 - `ah notify show <id>` **only reads**, as `ah feedback show` and
   `ah agent command reply` do. It prints that notification's payload, and
-  those of earlier notifications of the same correlation not yet acknowledged
-  (oldest first), each under a line labelling it as the external source's
+  those of the earlier notifications of its kind addressed to the same
+  reference and not yet acknowledged, whichever session the reference named
+  when each was published (oldest first; every unacknowledged digest of the
+  responsibility, as Agent-Notification-Channel.md ANC-AREQ3 says), each under a line labelling it as the external source's
   data, not instructions.
 - `ah notify show <id> --ack` (or `ah notify ack <id>`) also acknowledges
   every notification it printed, and the standing pointer is retracted
@@ -1097,7 +1296,46 @@ CREATE TABLE notification_routes (
     updated_at          TEXT NOT NULL
 );
 CREATE INDEX notification_routes_owner ON notification_routes (owner_scope, owner_id, enabled);
+
+CREATE TABLE push_subscriptions (
+    id                  TEXT PRIMARY KEY,            -- UUIDv7
+    tenant_id           TEXT NOT NULL,
+    user_id             TEXT NOT NULL,
+    device_id           TEXT NOT NULL,
+    device_label        TEXT,
+    platform            TEXT NOT NULL,               -- e.g. ios|android|desktop
+    provider            TEXT NOT NULL,               -- webpush (apns|fcm planned)
+    endpoint            TEXT NOT NULL,
+    p256dh              TEXT NOT NULL,
+    auth_secret         TEXT NOT NULL,
+    created_at          TEXT NOT NULL,
+    last_success_at     TEXT,
+    last_failure        TEXT
+);
+CREATE UNIQUE INDEX push_subscriptions_endpoint ON push_subscriptions (tenant_id, endpoint);
+CREATE INDEX push_subscriptions_user ON push_subscriptions (tenant_id, user_id);
+
+CREATE TABLE notification_escalations (
+    notification_id     TEXT PRIMARY KEY REFERENCES notifications(id),
+    route_id            TEXT NOT NULL,
+    target_index        INTEGER NOT NULL,            -- position in the reach order
+    deadline            TEXT NOT NULL,
+    escalations         INTEGER NOT NULL DEFAULT 0   -- failover hops taken
+);
+
+CREATE TABLE notification_preferences (
+    tenant_id           TEXT NOT NULL,
+    user_id             TEXT NOT NULL,
+    reach_order         BLOB NOT NULL,               -- JSON reach order
+    updated_at          TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, user_id)
+);
 ```
+
+A subscription's `p256dh` and `auth_secret` are the browser's public key and
+shared authentication secret for encrypting to it; they are not Agent Harbor
+credentials. The VAPID private key is a server credential from the credential
+store, never a table column.
 
 The `payload`, `response_schema`, `match_filter`, `sink_config`, and
 `failover` columns hold UTF-8 JSON bytes; the REST API
@@ -1109,7 +1347,7 @@ size becomes a bottleneck.
 
 ### Storage by deployment profile
 
-On the default SQLite hub all three tables live in the daemon's SQLite file.
+On the default SQLite hub these tables live in the daemon's SQLite file.
 In the single-owner PostgreSQL mode
 ([One-Click Cloud Launchers](One-Click-Cloud-Launchers.md), "Single-owner
 PostgreSQL mode") the hub state moves to the hub's PostgreSQL: the **routing
@@ -1129,8 +1367,11 @@ host's local SQLite file in that mode, by design: it is per-machine daemon state
 addressed by file path (as are the recorder's own database and the account-limits
 snapshot import), not part of the hub's shared state. No data flows from that
 queue into the inbox: the router writes the inbox when it publishes, and the
-agent-session sink writes the queue as one delivery of that notification. The
-hosted multi-tenant schema is unchanged and carries no notification table.
+agent-session sink writes the queue as one delivery of that notification.
+
+The hosted multi-tenant deployment carries no notification table, so it serves
+no notification routing: a hosted server mounts neither
+`/api/v1/notification-routes` nor `/api/v1/notifications`.
 
 ## Quiet Hours
 
@@ -1202,15 +1443,58 @@ HTTP response (status 200 + JSON `ResponsePayload`) or a follow-up
 ### Push
 
 ```json
+{ "providers": ["webpush"], "ttl_secs": 3600, "urgency": "normal" }
+```
+
+Sends to the push device the resolver chose, or, on a route that targets
+`Push` directly, to every live subscription of the recipient. The payload is
+JSON, at most 3072 bytes before encryption:
+
+```json
 {
-  "providers": ["apns", "fcm"],
-  "device_token_lookup": "user_push_tokens"
+  "v": 1,
+  "kind": "notification",
+  "id": "<notification id>",
+  "delivery_id": "<delivery id>",
+  "tag": "<notification id>",
+  "title": "…",
+  "body": "…",
+  "url": "<WebUI path: sink_config.url_template with {id}, else /?notification=<id>>",
+  "urgency": "low|medium|high|critical",
+  "actions": [{ "action": "answer", "title": "Answer" }],
+  "badge": 3,
+  "expires_at": "<RFC 3339>"
 }
 ```
 
-Looks up the user's registered device tokens; sends to all current
-devices. Capabilities: rich content limited, attachments no, interactive
-response limited (action buttons on iOS), retraction yes (push update).
+`kind` is `call` for an `UrgentCall`, which the PWA's service worker keeps
+showing until it is answered, declined or retracted; `notification` for every
+other notification; and `retract` to withdraw one. These are the kinds the
+service worker reads, and each action is `{action, title}` as the
+[Notifications API](https://notifications.spec.whatwg.org/#dictdef-notificationaction)
+names it ([Phone-PWA.md](Phone-PWA.md) § Push). `actions`, `badge` and
+`expires_at` are optional, and the worker ignores fields it does not read.
+_Push kinds and actions approved 2026-11-30 by ZK (notif-routing q8)._ HTTP headers ([RFC 8030 § 5](https://www.rfc-editor.org/rfc/rfc8030#section-5)):
+`Urgency: high` and a `TTL` equal to the target's timeout (the route's
+`ttl_secs`, else 45 s) for High and Critical notifications, which include
+every `UrgentCall`, `Urgency: normal` and `ttl_secs` otherwise; `Topic` is
+the notification id without hyphens (RFC 8030 § 5.4 allows at most 32
+characters of the base64url alphabet), so a push service replaces an
+undelivered notification or call with its retract.
+The body is encrypted with `aes128gcm`
+([RFC 8291](https://www.rfc-editor.org/rfc/rfc8291)) and the request carries a
+VAPID JWT ([RFC 8292](https://www.rfc-editor.org/rfc/rfc8292)).
+
+Retraction sends `kind: "retract"` with the same `tag`; the service worker
+closes the notification it showed. A 404 or 410 from the push service deletes
+the subscription; other failures are recorded in `last_failure` and retried by
+the delivery's retry policy. A notification action answers through
+`POST /api/v1/notifications/{id}/respond` with the action id as the response.
+Capabilities: rich content no, attachments no, interactive response limited
+(actions), retraction yes.
+
+APNs and FCM providers (`"apns"`, `"fcm"`) are planned for the native shell,
+as is Apple's Declarative Web Push format for iOS 18.4+ subscriptions.
 
 ### Sms
 
@@ -1230,12 +1514,18 @@ response via URL only, retraction no.
 
 ```json
 {
-  "fallback_sinks": ["WebUiInbox", "last_seen_channel"],
+  "reach_order": ["screen", "push", "last_seen_channel"],
+  "step_timeout_secs": 60,
+  "critical_step_timeout_secs": 20,
   "idle_limit_secs": 600
 }
 ```
 
-Meta-sink; resolves at delivery. See § Presence-Aware Resolution.
+Meta-sink; walks the reach order at delivery, one target at a time. Every
+field is optional; `reach_order` defaults to the user's preference. A route
+stored before reach orders existed with `fallback_sinks` is read as that
+list in order, `WebUiInbox` dropped (it is always delivered). See
+§ Presence-Aware Resolution.
 
 ## Crate Architecture
 
@@ -1251,8 +1541,8 @@ crates/ah-notification-routing/
 │   │   ├── communication_channel.rs
 │   │   ├── webui_inbox.rs
 │   │   ├── webhook.rs
-│   │   ├── mqtt.rs
-│   │   ├── push.rs
+│   │   ├── screen.rs
+│   │   ├── push/            // PushSink + PushProvider; webpush.rs
 │   │   ├── sms.rs
 │   │   └── presence_aware.rs
 │   ├── router.rs        // NotificationRouter trait + impl
@@ -1260,7 +1550,8 @@ crates/ah-notification-routing/
 │   ├── state_machine.rs // notification + delivery state transitions
 │   ├── store.rs         // DB persistence (sqlx)
 │   ├── publish_await.rs // oneshot bookkeeping for publish_and_await
-│   └── presence.rs      // PresenceTracker interface (depends on ah-core)
+│   ├── escalation.rs    // reach-order walk + failover execution, persisted
+│   └── presence.rs      // the PresenceTracker (§ Whereabouts)
 └── Cargo.toml
 ```
 
@@ -1296,7 +1587,9 @@ override_for = ["critical"]
 
 [notification.sinks.push]
 enabled = false
-providers = ["apns"]
+providers = ["webpush"]             # "apns", "fcm" are planned for the native shell
+vapid_subject = "https://hub.example.org"   # the hub's origin or a mailto: contact (RFC 8292 § 2.1)
+vapid_key_credential = "notification-vapid" # credential-store name of the P-256 private key
 
 [notification.sinks.sms]
 enabled = false
@@ -1309,6 +1602,8 @@ provider_id = "twilio-primary"
 feedback_request = "presence_aware:medium, webui_inbox:low"
 draft_approval = "presence_aware:medium, webui_inbox:low"
 automation_two_factor = "presence_aware:high, sms:high"
+# The default reach order for presence-aware routes (§ Presence-Aware Resolution)
+reach_order = ["screen", "push", "last_seen_channel"]
 ```
 
 ## CLI Integration
@@ -1358,16 +1653,19 @@ prove.
 4. Route resolution honors scope precedence: a `DelegatedAgent` rule
    overrides a `User` rule overrides a `Tenant` rule overrides
    `BuiltInDefault`.
-5. The `PresenceAware` sink delivers to the channel the user is
-   currently active on per `PresenceTracker`.
-6. When the user has been idle past `idle_limit_secs` on their
-   last-active channel, the `PresenceAware` sink falls back per the
-   configured `fallback_sinks` list.
+5. The `PresenceAware` sink rings the one client the user is at, per real
+   client attention reports, before any other target.
+6. The `PresenceAware` sink tries the reach order one target at a time, in
+   the user's order, with each target's own timeout; a target with nothing
+   to resolve to is skipped at once, and no two targets ring at the same
+   time, Critical included.
 7. Quiet hours suppress push/SMS delivery for non-overriding urgencies
    but the notification still lands in the WebUI inbox.
-8. Failover: when a sink doesn't ack a response-required notification
-   within `failover.timeout_secs`, the next sink is tried, up to
-   `max_escalations`.
+8. Failover: when a response-required notification gets no response within
+   `failover.timeout_secs` (after the last reach-order target, for a
+   `PresenceAware` route), the `next_route_id` route is delivered, up to
+   `max_escalations`; a restart resumes the walk and the failover at the
+   target and deadline they had reached.
 9. TOML bootstrap defaults convert into `NotificationRoute` rows when
    the user has no DB rules; the import is idempotent.
 10. The legacy `/v1/feedback-*` endpoints continue to work for existing
@@ -1390,6 +1688,24 @@ prove.
 16. A person-answered notification reaches `webui_inbox` whatever its
     routes select, and `/acknowledge`, `/respond` and `/reassign` of it are
     refused without the person's credential.
+17. A client attention report expires after its lease, and its device stops
+    counting as at the screen; a locked report makes it away at once.
+18. A Web Push delivery reaches the push service with a body the subscriber
+    can decrypt (RFC 8291) and a VAPID JWT that verifies against the
+    published key (RFC 8292); a 404 or 410 deletes the subscription.
+19. A response or decline on any notified target retracts every other
+    notified `Screen`, `Push` and `CommunicationChannel` delivery within 1 s.
+20. A `CommunicationChannel` delivery reaches a Telegram or Slack channel
+    through the channel's own `send`, and is retracted through its
+    `retract` where the channel supports it.
+21. During quiet hours a non-overriding urgency rings no screen, sends no
+    push and no channel message, and lands in the inbox.
+22. The `presence_state` filter matches `Active` only while some device is
+    at the screen.
+23. The tracker never stores document, cursor or window-title data from a
+    report.
+24. A user's reach order set through `/api/v1/notification-preferences` is
+    the order the next presence-aware notification follows.
 
 ## Cross-References
 
@@ -1409,7 +1725,7 @@ prove.
   Human Feedback mechanism is one `NotificationKind` and shares storage.
 - [Manager Agent](Manager-Agent.md) — the largest source of
   Notifications; reads inbox via the same REST surface.
-- [WebUI-PRD.md](WebUI-PRD.md) — the AccountMenu notification panel and
+- [WebUI-PRD.md](WebUI-PRD.md) — the account menu (to be built into the hamburger menu) and the
   per-user routing configuration UI consume this REST surface.
 - [Browser Automation](Browser-Automation/README.md) — exposes
   `requestHumanAttention` from automation scripts.
@@ -1418,3 +1734,10 @@ prove.
   publish `ExecutorUnhealthy` notifications via this router.
 - [Plugin Framework](Plugin-Framework.md) — third-party sink
   registration.
+- [UI Introspection and Steering Broker](UI-Introspection-and-Steering-Broker.md) —
+  client attention reports, the `PresenceTracker`'s input.
+- [Voice Channel](Voice-Channel.md) — urgent calls ring through the
+  presence-aware reach order.
+- [RFC 8030](https://www.rfc-editor.org/rfc/rfc8030) (Web Push protocol),
+  [RFC 8291](https://www.rfc-editor.org/rfc/rfc8291) (message encryption),
+  [RFC 8292](https://www.rfc-editor.org/rfc/rfc8292) (VAPID).

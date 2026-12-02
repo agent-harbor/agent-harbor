@@ -23,8 +23,29 @@
   RUM-AREQ2: "One upstream response is one exchange". Each absorbed overload answer is one =absent=
   exchange of the account it was sent on.
 
+* Evidence
+
+  (Added 2026-11-30.) The EWS12 S1 review of =crates/llm-api-proxy/src/mitm.rs=
+  (=send_upstream_absorbing_overload=, which has no =record_replayed_fault=
+  call), as * Observed says.
+
+* Related
+
+  specs/Remote-LLM-Proxy-Usage-Metrics.md RUM-AREQ2 and RUM-T-2.
+
 * Why it is not fixed in EWS12
 
   The manager limited EWS12's change to =mitm.rs= to the replay loop's hook (2026-11-23). A fix calls
   =record_replayed_fault= for each absorbed answer, with the attempt's account, and adds a test that
   absorbs one overload and counts two exchanges. It needs the manager's approval to touch that loop.
+
+* Update 2026-11-30
+
+  The spec-review campaign (batch d049) found this again from the specification
+  alone: RUM-AREQ2 counts every upstream response, and the counting point beside
+  =cold_cache.record(exchange)= does not see the answers
+  =send_upstream_absorbing_overload= absorbs. The test should also cover an
+  absorbed answer followed by a switch to another account, and several absorbed
+  answers before a success, each counted =absent= under the account it was sent
+  on. RUM-AREQ2 now states the rule for absorbed answers outright, and no longer
+  carries a note that they are not counted; this record holds the gap.

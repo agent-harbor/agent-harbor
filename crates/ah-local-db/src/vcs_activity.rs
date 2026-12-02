@@ -3,9 +3,10 @@
 
 //! The VCS activity metrics consumer's commit cache, last report and author
 //! registry (`specs/VCS-Activity-Metrics.md` § "Computation and cost" and
-//! § "The registry"; milestones VAM-M1 and VAM-M3; migrations
-//! `20261126001300_vcs_activity_metrics` and
-//! `20261127000100_vcs_activity_authors`).
+//! § "The registry"; milestones VAM-M1, VAM-M3 and VAM-M4; migrations
+//! `20261126001300_vcs_activity_metrics`,
+//! `20261127000100_vcs_activity_authors` and
+//! `20261127000200_vcs_activity_forge_import`).
 //!
 //! * [`VcsActivityCommit`] is what the consumer read of one commit in a
 //!   repository state fetcher mirror, cached so a commit is diffed once over
@@ -21,7 +22,12 @@
 //!   VAM-M4, the forge import's (`forge`). A feature belongs to at most one
 //!   author. The configuration and self sources are not stored: the
 //!   consumer reads them from the host files and the user's global Git
-//!   configuration at every pass.
+//!   configuration at every pass. The forge import writes only through
+//!   [`VcsAuthorStore::declare_forge_author`] and
+//!   [`VcsAuthorStore::link_forge`], which never replace a row another
+//!   source stored, so an import never overrides what the user linked.
+//! * The forge import's **lookups** ([`VcsForgeLookup`]): what it asked each
+//!   forge and when, so it asks again only when a lookup is due.
 //!
 //! # Privacy
 //!
@@ -328,6 +334,21 @@ pub struct VcsAuthorFeatureRecord {
     pub display: Option<String>,
 }
 
+/// One forge import lookup (`vcs_forge_lookups`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VcsForgeLookup {
+    /// The forge's host (`github.com`, `gitlab.com`).
+    pub forge: String,
+    /// `self`, `email` or `keys`.
+    pub kind: String,
+    /// The email or forge account asked about (empty for `self`).
+    pub subject: String,
+    /// When, Unix seconds.
+    pub looked_up_at: i64,
+    /// `found` or `not_found`.
+    pub outcome: String,
+}
+
 /// The registry's stored sources, on a pool.
 #[derive(Debug, Clone, Copy)]
 pub struct VcsAuthorStore<'a> {
@@ -446,6 +467,103 @@ impl<'a> VcsAuthorStore<'a> {
             .await?;
         tx.commit().await?;
         Ok(previous.filter(|author| *author != feature.author_key))
+    }
+
+    /// Declare `author` (source `forge`) unless an author of that key is
+    /// stored already, by any source; answers whether it was added. An
+    /// import never changes an author the CLI declared.
+    pub async fn declare_forge_author(
+        &self,
+        author: &VcsAuthorRecord,
+    ) -> VcsActivityStoreResult<bool> {
+        let mut conn = self.pool.acquire().await?;
+        let sql = portable_conn(
+            &mut conn,
+            "INSERT INTO vcs_authors (org_id, author_key, display_name, source, created_at) \
+             VALUES (?, ?, ?, 'forge', ?) ON CONFLICT (org_id, author_key) DO NOTHING",
+        );
+        let done = sqlx::query(&sql)
+            .bind(REGISTRY_ORG)
+            .bind(&author.author_key)
+            .bind(author.display_name.as_deref())
+            .bind(author.created_at)
+            .execute(&mut *conn)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Link `feature` (source `forge`) to its author unless another source
+    /// stored the same `(kind, value)`: a new row is inserted, a `forge` row
+    /// is moved to the author and refreshed, any other row is left as it is.
+    /// Answers whether the row was written. One statement, so a CLI link
+    /// written meanwhile is never overwritten.
+    pub async fn link_forge(
+        &self,
+        feature: &VcsAuthorFeatureRecord,
+    ) -> VcsActivityStoreResult<bool> {
+        let mut conn = self.pool.acquire().await?;
+        let sql = portable_conn(
+            &mut conn,
+            "INSERT INTO vcs_author_features \
+               (org_id, kind, value, author_key, source, observed_at, display) \
+             VALUES (?, ?, ?, ?, 'forge', ?, ?) ON CONFLICT (org_id, kind, value) DO UPDATE SET \
+               author_key = excluded.author_key, observed_at = excluded.observed_at, \
+               display = excluded.display \
+             WHERE vcs_author_features.source = 'forge'",
+        );
+        let done = sqlx::query(&sql)
+            .bind(REGISTRY_ORG)
+            .bind(&feature.kind)
+            .bind(&feature.value)
+            .bind(&feature.author_key)
+            .bind(feature.observed_at)
+            .bind(feature.display.as_deref())
+            .execute(&mut *conn)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Every lookup the forge import recorded for `forge`.
+    pub async fn forge_lookups(&self, forge: &str) -> VcsActivityStoreResult<Vec<VcsForgeLookup>> {
+        let mut conn = self.pool.acquire().await?;
+        let sql = portable_conn(
+            &mut conn,
+            "SELECT forge, kind, subject, looked_up_at, outcome FROM vcs_forge_lookups \
+             WHERE org_id = ? AND forge = ? ORDER BY kind, subject",
+        );
+        let rows = sqlx::query(&sql).bind(REGISTRY_ORG).bind(forge).fetch_all(&mut *conn).await?;
+        rows.iter()
+            .map(|row| {
+                Ok(VcsForgeLookup {
+                    forge: row.try_get("forge")?,
+                    kind: row.try_get("kind")?,
+                    subject: row.try_get("subject")?,
+                    looked_up_at: row.try_get("looked_up_at")?,
+                    outcome: row.try_get("outcome")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Record `lookup`, replacing the earlier one of its subject.
+    pub async fn record_forge_lookup(&self, lookup: &VcsForgeLookup) -> VcsActivityStoreResult<()> {
+        let mut conn = self.pool.acquire().await?;
+        let sql = portable_conn(
+            &mut conn,
+            "INSERT INTO vcs_forge_lookups (org_id, forge, kind, subject, looked_up_at, outcome) \
+             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (org_id, forge, kind, subject) DO UPDATE SET \
+               looked_up_at = excluded.looked_up_at, outcome = excluded.outcome",
+        );
+        sqlx::query(&sql)
+            .bind(REGISTRY_ORG)
+            .bind(&lookup.forge)
+            .bind(&lookup.kind)
+            .bind(&lookup.subject)
+            .bind(lookup.looked_up_at)
+            .bind(&lookup.outcome)
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
     }
 
     /// Remove the stored feature `(kind, value)`; answers the author it

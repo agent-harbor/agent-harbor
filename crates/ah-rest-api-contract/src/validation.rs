@@ -296,7 +296,7 @@ mod tests {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
-            extras: None,
+            extensions: None,
             manager: None,
             labels: Default::default(),
             webhooks: vec![],
@@ -361,7 +361,7 @@ mod tests {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
-            extras: None,
+            extensions: None,
             manager: None,
             labels: Default::default(),
             webhooks: vec![],
@@ -475,7 +475,7 @@ mod tests {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
-            extras: None,
+            extensions: None,
             manager: None,
             labels: Default::default(),
             webhooks: vec![],
@@ -778,7 +778,7 @@ mod tests {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: Some(TaskExecutorRequest::agent_harbor_with_electron()),
-            extras: None,
+            extensions: None,
             manager: None,
             labels: Default::default(),
             webhooks: vec![],
@@ -843,13 +843,13 @@ mod tests {
         assert!(request.task_executor.is_none()); // Defaults to None
     }
 
-    /// Verifies CreateTaskRequest carries the per-task `extras` field (the REST
+    /// Verifies CreateTaskRequest carries the per-task `extensions` field (the REST
     /// surface of `--with` / `--without`), parses it, and round-trips it with
     /// camelCase keys; and that omitting it defaults to None (falls through to
     /// the layered defaults).
     #[test]
-    fn test_rest_extras_request_field() {
-        use crate::types::ExtrasRequest;
+    fn test_rest_extensions_request_field() {
+        use crate::types::ExtensionsRequest;
 
         let json = serde_json::json!({
             "prompt": "do the thing",
@@ -862,38 +862,38 @@ mod tests {
                 "settings": {}
             }],
             "output": { "format": "text", "flavor": "native", "nonInteractive": false },
-            "extras": {
+            "extensions": {
                 "with": ["figma-wireframing", "spec-review@1.2.0"],
                 "without": ["stale-extra"]
             }
         });
 
         let request: CreateTaskRequest = serde_json::from_value(json).unwrap();
-        let extras = request.extras.as_ref().expect("extras block parsed");
+        let extensions = request.extensions.as_ref().expect("extensions block parsed");
         // Bare-name `with` entries parse into structured selectors (name +
         // optional version), and an `@version` suffix splits into `version`.
         assert_eq!(
-            extras.with.iter().map(|e| e.reference()).collect::<Vec<_>>(),
+            extensions.with.iter().map(|e| e.reference()).collect::<Vec<_>>(),
             vec![
                 "figma-wireframing".to_string(),
                 "spec-review@1.2.0".to_string()
             ]
         );
-        assert_eq!(extras.with[1].name, "spec-review");
-        assert_eq!(extras.with[1].version.as_deref(), Some("1.2.0"));
-        assert_eq!(extras.without, vec!["stale-extra".to_string()]);
+        assert_eq!(extensions.with[1].name, "spec-review");
+        assert_eq!(extensions.with[1].version.as_deref(), Some("1.2.0"));
+        assert_eq!(extensions.without, vec!["stale-extra".to_string()]);
 
-        // Round-trips through JSON; the field name is `extras`. Bare-name
+        // Round-trips through JSON; the field name is `extensions`. Bare-name
         // selectors keep their compact string wire form.
         let reserialized = serde_json::to_value(&request).unwrap();
-        assert!(reserialized.get("extras").is_some());
-        assert_eq!(reserialized["extras"]["with"][0], "figma-wireframing");
-        assert_eq!(reserialized["extras"]["with"][1], "spec-review@1.2.0");
-        assert_eq!(reserialized["extras"]["without"][0], "stale-extra");
+        assert!(reserialized.get("extensions").is_some());
+        assert_eq!(reserialized["extensions"]["with"][0], "figma-wireframing");
+        assert_eq!(reserialized["extensions"]["with"][1], "spec-review@1.2.0");
+        assert_eq!(reserialized["extensions"]["without"][0], "stale-extra");
 
-        // Omitting `extras` defaults to None (falls through to layered defaults).
+        // Omitting `extensions` defaults to None (falls through to layered defaults).
         let without_json = serde_json::json!({
-            "prompt": "no extras override",
+            "prompt": "no extensions override",
             "repo": { "mode": "none" },
             "runtime": { "type": "local" },
             "agents": [{
@@ -904,12 +904,12 @@ mod tests {
             }],
             "output": { "format": "text", "flavor": "native", "nonInteractive": false }
         });
-        let no_extras: CreateTaskRequest = serde_json::from_value(without_json).unwrap();
-        assert!(no_extras.extras.is_none());
+        let no_extensions: CreateTaskRequest = serde_json::from_value(without_json).unwrap();
+        assert!(no_extensions.extensions.is_none());
 
-        // A default ExtrasRequest serializes to an empty object (both lists skip
+        // A default ExtensionsRequest serializes to an empty object (both lists skip
         // when empty), matching the manager.autoAnswer defaulting shape.
-        let empty = serde_json::to_value(ExtrasRequest::default()).unwrap();
+        let empty = serde_json::to_value(ExtensionsRequest::default()).unwrap();
         assert_eq!(empty, serde_json::json!({}));
     }
 

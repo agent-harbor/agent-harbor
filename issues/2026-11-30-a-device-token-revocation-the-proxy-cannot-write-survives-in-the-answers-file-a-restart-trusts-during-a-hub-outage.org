@@ -1,0 +1,80 @@
+#+TITLE: A device-token revocation the proxy cannot write survives in the answers file a restart trusts during a hub outage
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 0ea27574f3
+  :area: crates/llm-api-proxy/src/remote/server_verifier.rs (AnswersFileWriter::write_now), specs/LLM-Request-Capture.md § Hub outages (decision Q117), "When it is written"
+  :kind: divergence
+  :severity: low
+  :source: spec-review campaign 2026-11 (deep-think review of the llm-request-capture-active-proxy cluster, batch d016), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/LLM-Request-Capture.md= § Hub outages (decision Q117), "When it is
+  written", as amended by =d582ac6424= on branch =spec-review-d016=:
+
+  #+begin_quote
+  A removal (the server
+  answered revoked, expired or unknown, or the expiry passed) is written
+  at once, before the refusal is answered, so a rejected token is never
+  in the file a later start loads. A write that fails is logged at `warn`
+  and tried again with the next change, except that a removal that cannot
+  be written deletes the file instead (an unlink needs no free space): a
+  later start then loads no last good answers rather than one the proxy
+  knows to be revoked, and the next write that succeeds recreates the
+  file from memory.
+  #+end_quote
+
+  =AnswersFileWriter::write_now= writes the snapshot and, when the write
+  fails, only logs "cannot write the device token answers file; trying
+  again at the next change". It does not delete the file, and nothing
+  distinguishes a failed removal from a failed addition. After a revocation
+  whose write fails (a full disk), a crash before the next successful write
+  leaves the revoked token's last good answer in the file; a restart during
+  a hub outage loads it and accepts the token on it.
+
+* Expected
+
+  The amended text above. Before the amendment the text contradicted
+  itself ("never in the file a later start loads" against "tried again
+  with the next change"); the code followed the second sentence.
+
+* Evidence
+
+  Measured by a search of the code at agent-harbor =0ea27574f3=
+  (=origin/agents=, 2026-11-30); no program was run.
+
+  #+begin_example
+  $ grep -n -E "trying again at the next change|remove_file|fn write_now" crates/llm-api-proxy/src/remote/server_verifier.rs
+  834:    async fn write_now(&self, answers: &Mutex<HashMap<String, Acceptance>>) {
+  854:                "cannot write the device token answers file; trying again at the next change"
+  #+end_example
+
+  No =remove_file= appears in the module. An independent reader (a fresh
+  sub-agent given only the claim and the repository) upheld the finding in
+  part: the contradiction and the revived acceptance hold; the reviewer's
+  proposed revocation-generation fence goes beyond what the gap needs, and
+  the chain (a failed write, a crash, an outage) makes the reach low.
+
+  Searched =issues/= (live and history) for "answers file",
+  =device-token-answers=, =server_verifier=, Q117 and "last good answer":
+  related, not duplicate, =2026-11-08-a-stalled-device-token-verifier-closes-the-capture-sessions-of-valid-tokens.org=.
+
+* Related
+
+  - [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]] § Hub outages (decision Q117).
+
+* Confirmation
+
+  Demonstrated by the code search under * Evidence. The regression test the
+  fix owes, a unit test beside =AnswersFileWriter= in
+  =server_verifier.rs=: an answers file holding token T's acceptance, a
+  writer whose write fails (an injected write error; a read-only
+  directory would also refuse the unlink), and a revoked answer for T. Assert the file no
+  longer exists after the failed removal write and that a verifier loaded
+  from the directory with the server unreachable refuses T. Control: with
+  the write succeeding, the rewritten file lacks T and holds the other
+  answers.
