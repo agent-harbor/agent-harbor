@@ -968,6 +968,79 @@ OPTIONS
   command before anything is written, rather than issuing a token the operator
   believes is pinned.
 
+### ah server db migrate
+
+```text
+ah server db migrate --from <SQLITE PATH> --to <POSTGRES URL>
+                     [--delta-since <RFC3339>] [--verify] [--reverse]
+                     [--accept-unmigrated <TABLE,...>] [--batch-rows <N>]
+                     [--json]
+```
+
+DESCRIPTION
+
+Copies a hub's SQLite database (SQLCipher included) into PostgreSQL, keeps
+the copy in step, verifies it, and copies back for a rollback
+([Durable-Execution-State-and-HA.md](../Durable-Execution-State-and-HA.md)
+§ 10, FHA-AREQ5). A cutover runs it twice: a full copy from a backup while the
+hub serves, then, with the hub stopped, a delta and `--verify`. The procedure
+and its rehearsal are in
+[docs/PostgreSQL-Deployment.md](../../docs/PostgreSQL-Deployment.md).
+
+- **Opening the SQLite database.** The file is opened the way the server opens
+  it, so an encrypted `daemon.sqlite` is read with the daemon key from the
+  keychain or the key file beside it. A wrong or missing key fails before
+  anything is written to PostgreSQL. The source is read in one read
+  transaction, a consistent snapshot, while the hub may keep writing.
+- **The PostgreSQL side.** For a copy into PostgreSQL the target is migrated
+  first by the server's own migrations; with `--reverse` PostgreSQL is read
+  in one `REPEATABLE READ` snapshot. The URL must not carry a password
+  (refused: a command line is readable by every user of the host); the
+  password comes from `PGPASSWORD` or `~/.pgpass`.
+- **Refusals before anything is written.** The command exits non-zero, naming
+  each problem, when:
+  - a table of either schema has no delta rule;
+  - a column has no counterpart and nothing says why (a generated column, a
+    column the catalog keeps equal to a copied one, or a documented SQLite-only
+    column);
+  - a pair of column types has no conversion rule;
+  - a SQLite table PostgreSQL has no table for holds rows;
+  - a table only PostgreSQL has holds rows (SDS30 drops small blind-index
+    tables from SQLite);
+  - a SQLite row references a parent row the source does not have.
+
+  `--accept-unmigrated` names the tables whose rows are left behind knowingly.
+
+- **The copy.** Each table follows its rule: a row-by-row comparison by
+  content hash, or with `--delta-since` the rows past the watermark of tables
+  whose rule allows it. Deletes reach the target by a primary-key
+  reconciliation whatever the rule. Rows are written parents first and deleted
+  children first. Serial and identity sequences are moved past the copied ids.
+- **Resuming.** A run that stops is resumed by running it again: finished tables
+  are recorded in a schema of the tool's own (`ah_migrate`), which a clean
+  finish drops, and a table in progress is resumed by the comparison itself.
+- **`--verify`.** Compares every table's row count and an ordered content hash
+  on both sides, and the columns PostgreSQL keeps equal to another, and fails
+  on any difference.
+
+The report lists every table with its rule, the rows written and deleted, the
+time it took, and the verified row count; the per-table times of a rehearsal
+are what a deployment's cutover bound is made of.
+
+OPTIONS
+
+- `--from <PATH>`: The SQLite database: the hub's `daemon.sqlite`, or a copy.
+  Written only by `--reverse`.
+- `--to <URL>`: The PostgreSQL database, a `postgres://` URL without a password.
+- `--delta-since <RFC3339>`: Copy only rows written at or after this instant in
+  the tables whose rule allows it; the others are compared in full.
+- `--verify`: Verify both sides after the copy.
+- `--reverse`: Copy PostgreSQL back into the SQLite database (the rollback).
+- `--accept-unmigrated <TABLE,...>`: Tables whose rows are knowingly left
+  behind.
+- `--batch-rows <N>`: The most rows one write carries (default 500).
+- `--json`: Print the report as JSON.
+
 ### ah server healthcheck (hidden; M7, approved 2026-11-29 by operator (relayed by fm-mgr))
 
 ```text

@@ -98,6 +98,7 @@ pub mod show_launcher;
 pub mod backup_database;
 pub mod backup_history_database;
 pub mod bootstrap_token;
+pub mod db;
 pub mod first_start;
 pub mod healthcheck;
 pub mod tls_internal;
@@ -265,6 +266,10 @@ pub enum ServerCommands {
     /// under the same daemon key (the fleet hub's snapshot unit runs it).
     #[command(name = "backup-database")]
     BackupDatabase(backup_database::BackupDatabaseArgs),
+    /// The hub's database across backends: `ah server db migrate` copies a
+    /// SQLite (SQLCipher) database into PostgreSQL, keeps it in step, verifies
+    /// it and copies back for a rollback (FHA-M5).
+    Db(db::DbArgs),
     /// Write an online, consistent copy of a hub's `history.sqlite` with
     /// `VACUUM INTO`, encrypted under the same history key, derived from the
     /// master key file given with `--key-file` (read only; never printed).
@@ -363,6 +368,7 @@ impl ServerArgs {
             Some(ServerCommands::Maintenance(args)) => args.run().await,
             Some(ServerCommands::BootstrapToken(args)) => args.run().await,
             Some(ServerCommands::BackupDatabase(args)) => args.run().await,
+            Some(ServerCommands::Db(args)) => args.run().await,
             Some(ServerCommands::BackupHistoryDatabase(args)) => args.run().await,
             Some(ServerCommands::TlsInternal(args)) => args.run().await,
             #[cfg(unix)]
