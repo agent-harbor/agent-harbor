@@ -90,6 +90,27 @@ describe('a tree of related questions', () => {
     expect(hub.checked).toBe(false);
   });
 
+  it('keeps the previous choice when the arrow keys land on an unavailable radio', () => {
+    renderRequest(tree());
+    fireEvent.click(radio('Per run'));
+    const runSpec = radio('In the RunSpec');
+    fireEvent.click(runSpec);
+    runSpec.focus();
+    // A native radio group answers an arrow key by focusing the next radio and
+    // clicking it (https://html.spec.whatwg.org/multipage/input.html#radio-button-state-(type=radio)).
+    // jsdom does not, so the test takes both steps the browser takes.
+    fireEvent.keyDown(runSpec, { key: 'ArrowDown' });
+    const hub = radio('On the hub');
+    hub.focus();
+    fireEvent.click(hub);
+    expect(document.activeElement).toBe(hub);
+    expect(hub.checked).toBe(false);
+    expect(radio('In the RunSpec').checked).toBe(true);
+    // The reason is announced with the focused radio.
+    const reason = document.getElementById(hub.getAttribute('aria-describedby')!);
+    expect(reason?.textContent).toContain('needs Scope: Fleet-wide');
+  });
+
   it('makes the required choice from the Choose link', () => {
     renderRequest(tree());
     fireEvent.click(radio('Per run'));
@@ -259,10 +280,10 @@ describe('links in an option description', () => {
       lookupSession: async () => null,
       resolvePath: async (sessionId, request) => {
         asked.push(`${sessionId}:${request.token}`);
-        if (request.token === 'Config.md') {
+        if (request.token === 'docs/Config.md') {
           return [
             { path: 'docs/Config.md', exists: true },
-            { path: 'crates/core/Config.md', exists: true },
+            { path: 'archive/docs/Config.md', exists: true },
           ];
         }
         return request.token === 'specs/Auth.md'
@@ -279,7 +300,7 @@ describe('links in an option description', () => {
     });
     const item = tree();
     item.questions![0]!.options[0]!.description =
-      'Cites specs/Auth.md:12, Config.md and https://example.com/rfc, not docs/missing.md.';
+      'Cites specs/Auth.md:12, docs/Config.md and https://example.com/rfc, not docs/missing.md.';
     const onOpenFileLink = vi.fn();
     render(() => (
       <FeedbackResponse
@@ -313,7 +334,7 @@ describe('links in an option description', () => {
 
   it('asks which file to open when a path has several candidates, as the feed does', async () => {
     const { onOpenFileLink } = renderWithLinks();
-    const ambiguous = (await fileLinks()).find(link => link.textContent === 'Config.md')!;
+    const ambiguous = (await fileLinks()).find(link => link.textContent === 'docs/Config.md')!;
     expect(ambiguous.getAttribute('data-ambiguous')).toBe('true');
     fireEvent.click(ambiguous);
     // Nothing opens until a candidate is chosen from the shared popover.
@@ -322,17 +343,17 @@ describe('links in an option description', () => {
     const candidates = within(popover).getAllByTestId('activity-file-link-candidate');
     expect(candidates.map(candidate => candidate.textContent)).toEqual([
       'docs/Config.md',
-      'crates/core/Config.md',
+      'archive/docs/Config.md',
     ]);
     fireEvent.click(candidates[1]!);
-    expect(onOpenFileLink).toHaveBeenCalledWith({ path: 'crates/core/Config.md', exists: true });
+    expect(onOpenFileLink).toHaveBeenCalledWith({ path: 'archive/docs/Config.md', exists: true });
   });
 
   it('leaves a path that does not resolve as plain text', async () => {
     renderWithLinks();
     expect((await fileLinks()).map(link => link.textContent)).toEqual([
       'specs/Auth.md:12',
-      'Config.md',
+      'docs/Config.md',
     ]);
     expect(screen.getByText(/not docs\/missing\.md\./)).toBeTruthy();
   });
