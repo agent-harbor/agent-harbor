@@ -24,10 +24,30 @@ use std::time::Duration;
 /// A `CommandStart` carries the traced process's whole environment -- about
 /// 190 KB in a Nix development shell -- plus its argv and working directory.
 /// A send buffer that does not hold the frame turns one message into dozens of
-/// partial writes that each wait for the recorder, and every traced process
-/// start pays that wait (issue #701). 1 MiB holds an environment several times
-/// the one measured, and stays well under `kern.ipc.maxsockbuf` (8 MiB on
-/// macOS 15.5), the ceiling a larger request is clamped to.
+/// partial writes that each wait for the recorder.
+///
+/// This is **insurance against a stalled or oversubscribed recorder, not a
+/// saving on every exec** (issue #701). A traced process start costs about
+/// 2 ms at the median (p90 12-16 ms); the earlier figures of 0.3-0.5 s and
+/// then 130 ms per exec were withdrawn as artifacts of a swap-thrashing host,
+/// and the environment-proportional context switches they were read from
+/// appear identically with no shim loaded at all -- they are the kernel's own
+/// cost of exec'ing with a 187 KB environment. What the buffer does bound is
+/// the bad case: measured on macOS, a 187 KB send against a receiver stalled
+/// 3 s blocks for the whole 3050 ms at the 8 KiB default and for 0.1 ms at
+/// 1 MiB, because on a unix socket it is the *sender's* buffer that bounds a
+/// write.
+///
+/// 1 MiB holds an environment several times the one measured, and stays well
+/// under `kern.ipc.maxsockbuf` (8 MiB on macOS 15.5), the ceiling a larger
+/// request is clamped to.
+///
+/// That the **shim's** own connection really gets this is pinned down from
+/// the shim's side by
+/// `crates/ah-command-trace-shim/tests/trace_connection_send_buffer.rs`,
+/// which reads `SO_SNDBUF` off the real socket (1048576 bytes observed,
+/// against a macOS default of 8192) and watches a full-environment start
+/// against a stalled recorder.
 pub const DEFAULT_SEND_BUFFER_BYTES: usize = 1 << 20;
 
 /// Configuration describing how a client should identify itself to the server.
@@ -709,10 +729,19 @@ mod tests {
     ///
     /// The connection asks for a send buffer that holds the frame
     /// ([`DEFAULT_SEND_BUFFER_BYTES`]). Without it macOS gives the socket
-    /// 8 KiB, the send becomes dozens of partial writes that each wait for
-    /// the recorder to drain the one before, and every traced process start
-    /// pays that wait: measured at about 130 ms per exec, which is the whole
-    /// of the shim's per-exec cost (issue #701).
+    /// 8 KiB and the send becomes dozens of partial writes that each wait for
+    /// the recorder to drain the one before.
+    ///
+    /// What that costs is the **stalled-recorder case, not every exec**
+    /// (issue #701): a traced process start costs about 2 ms at the median,
+    /// and the earlier 130 ms per exec was withdrawn as a measurement artifact
+    /// of a swap-thrashing host. Against a recorder that is busy elsewhere,
+    /// though, the whole of its delay lands on the traced process, which is
+    /// what this case measures with `READ_DELAY`.
+    ///
+    /// This drives a test double, so it covers the client and says nothing
+    /// about the shim's own call sites; those are covered by
+    /// `crates/ah-command-trace-shim/tests/trace_connection_send_buffer.rs`.
     #[test]
     fn a_large_command_start_does_not_wait_for_the_recorder() {
         const READ_DELAY: Duration = Duration::from_secs(2);

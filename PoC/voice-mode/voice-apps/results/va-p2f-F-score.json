@@ -1,0 +1,145 @@
+{
+ "schema": "voice-apps.va-p2f.score.v1",
+ "f_sha256": "2d8f7a65bf6544966c9a6ac675178e9333952fd91b1de30b4c1c9462f2c44dbc",
+ "cells": {
+  "P2b rules, text as written": {
+   "start_accepted": 16,
+   "start_n": 30,
+   "start_ci": [
+    0.361,
+    0.698
+   ],
+   "other_accepted": 0,
+   "other_n": 30,
+   "other_ci": [
+    0.0,
+    0.114
+   ],
+   "gated": false
+  },
+  "P2b rules, large-v3": {
+   "start_accepted": 15,
+   "start_n": 30,
+   "start_ci": [
+    0.332,
+    0.668
+   ],
+   "other_accepted": 0,
+   "other_n": 30,
+   "other_ci": [
+    0.0,
+    0.114
+   ],
+   "gated": true,
+   "viable": false
+  },
+  "P2c A64, large-v3": {
+   "start_accepted": 12,
+   "start_n": 30,
+   "start_ci": [
+    0.246,
+    0.577
+   ],
+   "other_accepted": 0,
+   "other_n": 30,
+   "other_ci": [
+    0.0,
+    0.114
+   ],
+   "gated": true,
+   "latency_s": {
+    "n": 60,
+    "p10": 1.834,
+    "median": 2.087,
+    "p90": 2.578
+   },
+   "errors": 0,
+   "tokens_mean": 169.2,
+   "viable": false
+  },
+  "rules-then-A64, both accept": {
+   "start_accepted": 8,
+   "start_n": 30,
+   "start_ci": [
+    0.142,
+    0.444
+   ],
+   "other_accepted": 0,
+   "other_n": 30,
+   "other_ci": [
+    0.0,
+    0.114
+   ],
+   "gated": false
+  },
+  "rules-then-A64, either accepts": {
+   "start_accepted": 19,
+   "start_n": 30,
+   "start_ci": [
+    0.455,
+    0.781
+   ],
+   "other_accepted": 0,
+   "other_n": 30,
+   "other_ci": [
+    0.0,
+    0.114
+   ],
+   "gated": false
+  },
+  "P2c C, large-v3": {
+   "start_accepted": 17,
+   "start_n": 30,
+   "start_ci": [
+    0.392,
+    0.726
+   ],
+   "other_accepted": 0,
+   "other_n": 30,
+   "other_ci": [
+    0.0,
+    0.114
+   ],
+   "gated": true,
+   "latency_s": {
+    "n": 60,
+    "p10": 0.552,
+    "median": 0.584,
+    "p90": 0.727
+   },
+   "errors": 0,
+   "tokens_mean": 33.8,
+   "viable": false
+  },
+  "rules-then-C, both accept": {
+   "start_accepted": 14,
+   "start_n": 30,
+   "start_ci": [
+    0.302,
+    0.639
+   ],
+   "other_accepted": 0,
+   "other_n": 30,
+   "other_ci": [
+    0.0,
+    0.114
+   ],
+   "gated": false
+  },
+  "rules-then-C, either accepts": {
+   "start_accepted": 18,
+   "start_n": 30,
+   "start_ci": [
+    0.423,
+    0.754
+   ],
+   "other_accepted": 0,
+   "other_n": 30,
+   "other_ci": [
+    0.0,
+    0.114
+   ],
+   "gated": false
+  }
+ }
+}

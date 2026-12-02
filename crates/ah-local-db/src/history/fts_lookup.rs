@@ -856,8 +856,6 @@ mod tests {
                     session_id: doc.session_id.clone(),
                     payload: entry_payload(&doc),
                     sealed: None,
-                    tokens: Vec::new(),
-                    plain_tokens: Vec::new(),
                     source_seq: 0,
                 })
                 .await

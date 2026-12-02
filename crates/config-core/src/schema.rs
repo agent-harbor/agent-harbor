@@ -199,7 +199,8 @@ pub struct SchemaRoot {
 
     /// Importing this host's native agent sessions into a central server
     /// (`[import]`: `upload`, `server`, `exclude`, `concurrency`,
-    /// `max-upload-bytes-per-second`, `low-priority`). See
+    /// `max-upload-bytes-per-second`, `low-priority`,
+    /// `conversion-time-limit-secs`). See
     /// `specs/Fleet-Session-Archive.md` §3 and `specs/Configuration.md`
     /// § "`[import]` Section".
     #[serde(default)]

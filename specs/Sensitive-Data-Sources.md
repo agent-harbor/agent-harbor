@@ -186,6 +186,34 @@ without a step-up prompt. The same-user threat is therefore bounded by that
 ceiling and the audit alert, not by the prompt, for a process that uses an
 app launch path. See [§ First-party navigation](#first-party-navigation-proposed-sds-areq6-amendment).
 
+### SDS-AREQ16: A sandboxed macOS workload cannot read the user's Keychains
+
+_Approved 2026-12-01 by ZK (measure the Keychain reach against a throwaway -dev item)._
+
+No macOS sandbox profile lets a workload read the user's Keychains: the
+directory `~/Library/Keychains` of the account (from the password database)
+and of `HOME` is denied to every profile `ah agent start` and `ah sandbox`
+launch, network allowed or not. The daemon key and Agent Harbor's other
+secrets are items of the file-based login Keychain, and a workload can run
+`security` or `ah` itself, which the items' access lists trust, so hiding the
+Agent Harbor state directories is not enough. Rationale: with the key in
+reach, a workload could decrypt `daemon.sqlite` without any grant, which
+would defeat SDS3 on macOS, and release keying on macOS is switched on only
+when the key is out of reach. A workload loses Keychain-backed helpers with it
+(git's Keychain credential helper, `gh`'s token); an agent's own login is projected into
+its managed home as a file, so the agents are unaffected. Observed (measured
+2026-12-01 on m3, macOS 26.5.1, against an item of a throw-away `-dev` Keychain
+created beside the login Keychain and deleted afterwards; the login Keychain
+and the real `agent-harbor.*` items were not touched): before the change, an
+`ah agent start` workload with the network allowed read the item and could
+open the Keychain file, and with the network denied it could still open the
+file but not read the item; `ah sandbox` reached neither, because its profile
+already denied `$HOME/Library/Keychains`. After the change, no cell reads the
+item or opens the file. Test: `ah-cli`
+`macos_sandbox_agent_harbor_state::a_keychain_item_is_out_of_a_sandboxed_workloads_reach`
+(ignored by default: it writes into `~/Library/Keychains`) and
+`sandbox::tests::user_keychains::every_macos_profile_denies_the_users_keychains`.
+
 ## Current state
 
 What exists today, stated plainly so the planned work is measured against it:

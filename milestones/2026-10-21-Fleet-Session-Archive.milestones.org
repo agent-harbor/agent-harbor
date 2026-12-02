@@ -5833,6 +5833,11 @@ the archived resume).
   needs a host with an enrolled vault; gpu-server-002 has none (=no vault
   on this device=). On vault hosts =home-switch= runs the pull and logs
   =credentials pulled from macbook-2012= or =FAILED=.
+  — 2026-12-01 (later): pending on agent-upgrades' rollout of the client
+  pin (operator, relayed by fsa-mgr). No host's
+  =~/.local/state/agent-harbor/credentials-pull.log= has an entry after the
+  hub's 00:54 restart yet, so the check runs once a vault host's
+  =home-switch= has pulled against the upgraded hub.
 - [x] The session index on FTS5 (operator decision 2026-11-25): coding
   sessions and chat history in one FTS index on both backends, index
   features configurable, identifier parts indexed (Encrypted-Chat-History-Database.md
@@ -5887,6 +5892,19 @@ the archived resume).
   server's session counts reconcile with the host's store census, with
   exclusions accounted for. The reconciliation table and the stored size
   against the native size go in Implementation Details.
+  — 2026-12-01 (status): the server side of the reconciliation is
+  =ah server import-census --db-path <daemon.sqlite> [--json]= (operator
+  decision 2026-12-01: a read-only command, no REST route): imported
+  sessions and native bytes per =org_id=, =origin_node=, =origin_host= and
+  =agent=, opening the file read-only and keyed as =backup-database= does
+  (Fleet-Session-Archive.md §3 "The server's census of imports").
+  agent-upgrades runs it on the hub once a hub pin carries it. Pending
+  outside this milestone's code: the Macs (m1, m3, m4) reach no hub from
+  the hourly import ("No route to host", macOS Local Network privacy,
+  =issues/2026-12-01-the-macos-hourly-session-import-cannot-reach-the-hub-no-route-to-host.org=),
+  routed to agent-upgrades; the Macs stay on the hub's LAN name (operator,
+  2026-12-01). The hub's bulk failures under the fleet's backfill:
+  =issues/2026-12-01-fleet-session-imports-fail-by-the-thousand-with-transport-errors-and-pool-timeouts-on-the-hub.org=.
 
 *** Verification
 - test_name: ah session import --upload --all --dry-run
@@ -5913,10 +5931,10 @@ dry run (=ah session import --upload --all --dry-run --server macbook-2012
 The two =would-upload= are sessions changed after the last hourly run;
 the next run takes them. A dry run contacts no server (=unchanged= is the
 host's own per-file state), so this is the host side of the
-reconciliation. Open: the server side, the hub's =imported_sessions= count
-per origin, which no route or command reports today (put to fsa-mgr
-2026-12-01: a read-only count on the hub, or a reconcile mode in =ah
-session import=); and the other hosts' dry runs.
+reconciliation. The server side is =ah server import-census= (built
+2026-12-01, operator decision: a read-only command, no route), which
+agent-upgrades runs on the hub once a hub pin carries it; then the rows of
+this host's =origin_node= reconcile against the table above.
 
 *2026-10-29, gpu-server-002: no session left =unconvertible=.* A dry run
 (=ah session import --upload --dry-run --all --server hms --json=) of the
