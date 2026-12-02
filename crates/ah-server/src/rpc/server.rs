@@ -163,11 +163,14 @@ pub const FLEET_STATUS_UNCONFIGURED: &str = "fleet enrollment status not configu
 ///
 /// Injected for the same reason as [`FleetStatusReporter`]: the daemon's queue,
 /// its allowlist and the workspace feed live in `ah-cli` and below, none of
-/// which this crate depends on. The argument is the request's JSON payload and
-/// the `Ok` value the JSON reply; both are defined by
-/// `ah_notification_routing::queue_forward`.
+/// which this crate depends on. The first argument is the request's JSON
+/// payload and the `Ok` value the JSON reply; both are defined by
+/// `ah_notification_routing::queue_forward`. The second is the peer's process
+/// id as the kernel reports it, `None` where it cannot: the writer bounds how
+/// many forwarded-read waits one peer process holds at once
+/// (`ah_notification_routing::READ_MAX_WAITS_PER_PEER`).
 pub type QueueWriter = Arc<
-    dyn Fn(Vec<u8>) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send>>
+    dyn Fn(Vec<u8>, Option<i32>) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send>>
         + Send
         + Sync
         + 'static,
@@ -182,7 +185,12 @@ pub const QUEUE_WRITER_UNCONFIGURED: &str = "queue writer not configured in this
 /// carries. Injected for the reason [`QueueWriter`] is (the registry code
 /// lives in `ah-cli`); the argument is the request's JSON payload and the `Ok`
 /// value the JSON reply, both defined by `ah-cli`'s `session_write`.
-pub type SessionWriter = QueueWriter;
+pub type SessionWriter = Arc<
+    dyn Fn(Vec<u8>) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send>>
+        + Send
+        + Sync
+        + 'static,
+>;
 
 /// What a daemon with no session writer wired in answers `SessionWrite` with.
 /// The wrapper reads it as "write the registry yourself".
@@ -927,12 +935,16 @@ async fn answer_queue_write(
     request: &ah_core::control_plane_wire::QueueWriteWireRequest,
     control_peer: &ControlPeer,
 ) -> ControlResponse {
-    let result: Result<serde_json::Value, String> = match control_peer.queue_writer.as_ref() {
-        Some(write) => write(request.payload_json.clone()).await.and_then(|raw| {
-            serde_json::from_slice(&raw).map_err(|e| format!("decode the queue write reply: {e}"))
-        }),
-        None => Err(QUEUE_WRITER_UNCONFIGURED.to_string()),
-    };
+    let result: Result<serde_json::Value, String> =
+        match control_peer.queue_writer.as_ref() {
+            Some(write) => write(request.payload_json.clone(), control_peer.peer.pid())
+                .await
+                .and_then(|raw| {
+                    serde_json::from_slice(&raw)
+                        .map_err(|e| format!("decode the queue write reply: {e}"))
+                }),
+            None => Err(QUEUE_WRITER_UNCONFIGURED.to_string()),
+        };
     match serde_json::to_vec(&result) {
         Ok(result_json) => ControlResponse::QueueWrite(QueueWriteWireResponse {
             request_id: request.request_id,

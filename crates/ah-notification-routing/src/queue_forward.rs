@@ -154,6 +154,66 @@ pub enum QueueWrite {
         expected: EventId,
         to: EventId,
     },
+    /// The forwarded read ([`execute_queue_read`]): the session's lifecycle
+    /// and the events after `after`, for an unsandboxed reader that holds no
+    /// connection to the queue (`specs/Agent-Notification-Channel.md` § "The
+    /// forwarded read"). Read-only. An older daemon fails to decode it and
+    /// answers [`RefusalKind::Unsupported`].
+    Read {
+        org_id: String,
+        session_id: String,
+        after: EventId,
+        /// How long the daemon may hold the request when nothing is past
+        /// `after` (the long-poll); 0 answers at once. Capped at
+        /// [`READ_MAX_WAIT`].
+        #[serde(default)]
+        wait_ms: u64,
+        /// The daemon's change version the reader's last answer carried
+        /// ([`QueueWriteReply::Read`]'s `version`). With it and a wait, the
+        /// daemon waits first and answers `unchanged` without reading when
+        /// nothing changed, so an idle reader costs no queue reads. Without
+        /// it the daemon reads first (a reader's first request, and its
+        /// periodic full read).
+        #[serde(default)]
+        since_version: Option<u64>,
+    },
+    /// The forwarded peek ([`AgentEventQueue::peek_for_reader_above`]), for a
+    /// launcher's drain endpoint of a reader that claims what it delivers
+    /// (`specs/Agent-Notification-Channel.md` § "The forwarded read", `peek`).
+    /// Read-only, no wait, capped like [`QueueWrite::Read`].
+    Peek {
+        org_id: String,
+        session_id: String,
+        reader: String,
+        floors: Vec<String>,
+        max_events: usize,
+    },
+}
+
+/// The most events one [`QueueWrite::Read`] answer holds.
+pub const READ_MAX_EVENTS: usize = 200;
+
+/// The most bytes of events (as JSON) one [`QueueWrite::Read`] answer holds;
+/// an answer always holds at least one event when any is waiting.
+pub const READ_MAX_BYTES: usize = 256 * 1024;
+
+/// The longest a [`QueueWrite::Read`] is held waiting for an event.
+pub const READ_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How many [`QueueWrite::Read`] waits one peer process may have held at once;
+/// a further one is answered at once, without waiting.
+pub const READ_MAX_WAITS_PER_PEER: usize = 4;
+
+/// A session's lifecycle as a [`QueueWrite::Read`] answer states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadLifecycle {
+    /// The session may still produce events.
+    Live,
+    /// The session ended: the events read after this lifecycle are its last.
+    Ended,
+    /// No such session in the organization (or another organization's).
+    NoSuchSession,
 }
 
 /// A [`QueueWrite`] addressed to the daemon that owns `database`.
@@ -269,6 +329,30 @@ pub enum QueueWriteReply {
     },
     Advanced {
         moved: bool,
+    },
+    /// [`QueueWrite::Peek`]: the reader's next batch, not consumed.
+    Peeked {
+        peek: crate::agent_event_queue::ReaderPeek,
+    },
+    /// [`QueueWrite::Read`]: the lifecycle (read first), the events after the
+    /// position asked about, and whether more were waiting past this page.
+    Read {
+        lifecycle: ReadLifecycle,
+        events: Vec<NotificationEvent>,
+        more: bool,
+        /// The daemon's change version as of this answer's read, for the
+        /// reader's next request (`since_version`).
+        #[serde(default)]
+        version: u64,
+        /// Nothing changed since the request's `since_version` within its
+        /// wait: nothing was read, and `lifecycle` and `events` say nothing.
+        #[serde(default)]
+        unchanged: bool,
+        /// The newest event id in the session's queue as this answer read it
+        /// (0 when empty, unknown or `unchanged`), for a reader that bounds
+        /// a position it reports by it.
+        #[serde(default)]
+        latest: EventId,
     },
     Refused {
         kind: RefusalKind,
@@ -437,7 +521,301 @@ pub async fn execute_queue_write(queue: &AgentEventQueue, write: QueueWrite) -> 
             RefusalKind::Unsupported,
             "this executor does not own the workspace feed",
         ),
+        QueueWrite::Peek {
+            org_id,
+            session_id,
+            reader,
+            floors,
+            max_events,
+        } => {
+            let floors: Vec<&str> = floors.iter().map(String::as_str).collect();
+            match queue
+                .peek_for_reader_above(
+                    &org_id,
+                    &session_id,
+                    &reader,
+                    &floors,
+                    max_events.min(READ_MAX_EVENTS),
+                )
+                .await
+            {
+                Ok(mut peek) => {
+                    // The page's byte cap; what it cuts still waits.
+                    let kept = within_read_bytes(&peek.events);
+                    peek.remaining += peek.events.len() - kept;
+                    peek.events.truncate(kept);
+                    QueueWriteReply::Peeked { peek }
+                }
+                Err(error) => refusal_of(error),
+            }
+        }
+        // Served by `execute_queue_read`, which the daemon's writer calls with
+        // its change signals and the peer's wait budget.
+        QueueWrite::Read { .. } => QueueWriteReply::refused(
+            RefusalKind::Unsupported,
+            "reads are served by execute_queue_read",
+        ),
     }
+}
+
+/// Serve a forwarded read ([`QueueWrite::Read`]) on `queue`, the daemon's own
+/// (`specs/Agent-Notification-Channel.md` § "The forwarded read").
+///
+/// The lifecycle is read first and then the events, as the database route
+/// reads them, so an `Ended` answer's events are the session's last. One answer
+/// holds at most [`READ_MAX_EVENTS`] events and [`READ_MAX_BYTES`] of them.
+///
+/// `wait` is the long-poll (the caller has already capped it, at
+/// [`READ_MAX_WAIT`] and by the peer's held waits). When nothing is past
+/// `after` and the session is live, the request is held on `signals` until a
+/// change or the wait ends, and then read again. The signal version is taken
+/// before the first read, so a change committed between that read and the
+/// wait ends the wait at once ([`QueueSignals::current_version`]).
+///
+/// Nothing is written: no cursor, no claim, no presence.
+pub async fn execute_queue_read(
+    queue: &AgentEventQueue,
+    signals: &crate::queue_signal::QueueSignals,
+    org_id: &str,
+    session_id: &str,
+    after: EventId,
+    since_version: Option<u64>,
+    wait: std::time::Duration,
+) -> QueueWriteReply {
+    let wait = wait.min(READ_MAX_WAIT);
+    // A reader that says what it has seen waits first: an idle session then
+    // costs no read of the queue, only the held request. The session's end is
+    // not a queue change (its status is written outside the queue), so the
+    // record is read first, and an ended session is answered at once, as the
+    // drain endpoint's held wait answers it.
+    if let (Some(since), false) = (since_version, wait.is_zero()) {
+        match session_lifecycle(queue, org_id, session_id).await {
+            Ok(ReadLifecycle::Live) => {}
+            Ok(_) => {
+                return match read_page(queue, signals, org_id, session_id, after).await {
+                    Ok(page) => page,
+                    Err(error) => refusal_of(error),
+                };
+            }
+            Err(error) => return refusal_of(error),
+        }
+        let outcome = signals.wait(org_id, session_id, since, wait).await;
+        if !outcome.changed {
+            return QueueWriteReply::Read {
+                lifecycle: ReadLifecycle::Live,
+                events: Vec::new(),
+                more: false,
+                version: since,
+                unchanged: true,
+                latest: 0,
+            };
+        }
+        return match read_page(queue, signals, org_id, session_id, after).await {
+            Ok(page) => page,
+            Err(error) => refusal_of(error),
+        };
+    }
+    let first = match read_page(queue, signals, org_id, session_id, after).await {
+        Ok(page) => page,
+        Err(error) => return refusal_of(error),
+    };
+    let QueueWriteReply::Read {
+        lifecycle,
+        events,
+        version,
+        ..
+    } = &first
+    else {
+        return first;
+    };
+    if !events.is_empty() || *lifecycle != ReadLifecycle::Live || wait.is_zero() {
+        return first;
+    }
+    let outcome = signals.wait(org_id, session_id, *version, wait).await;
+    if !outcome.changed {
+        return first;
+    }
+    match read_page(queue, signals, org_id, session_id, after).await {
+        Ok(page) => page,
+        Err(error) => refusal_of(error),
+    }
+}
+
+/// How many of `events`, from the first, fit [`READ_MAX_BYTES`] as JSON; at
+/// least one when there is any, so a page always makes progress.
+fn within_read_bytes(events: &[NotificationEvent]) -> usize {
+    let mut bytes = 0usize;
+    let mut kept = 0usize;
+    for event in events {
+        let size = serde_json::to_vec(event).map_or(0, |json| json.len());
+        if kept > 0 && bytes + size > READ_MAX_BYTES {
+            break;
+        }
+        bytes += size;
+        kept += 1;
+    }
+    kept
+}
+
+/// Ask the daemon behind `forwarder` for `reader`'s next batch of
+/// `session_id`, after what it and `floors` have delivered, without consuming
+/// it ([`QueueWrite::Peek`]). `Ok(None)` as for [`forward_read`].
+///
+/// # Errors
+///
+/// The daemon's refusal or failure, and a reply of the wrong shape.
+pub async fn forward_peek(
+    forwarder: &dyn QueueWriteForwarder,
+    org_id: &str,
+    session_id: &str,
+    reader: &str,
+    floors: &[&str],
+    max_events: usize,
+) -> Result<Option<crate::agent_event_queue::ReaderPeek>, QueueError> {
+    let write = QueueWrite::Peek {
+        org_id: org_id.to_string(),
+        session_id: session_id.to_string(),
+        reader: reader.to_string(),
+        floors: floors.iter().map(|floor| (*floor).to_string()).collect(),
+        max_events,
+    };
+    match crate::agent_event_queue::forwarded(forwarder, write, None).await? {
+        None => Ok(None),
+        Some(QueueWriteReply::Peeked { peek }) => Ok(Some(peek)),
+        Some(other) => Err(crate::agent_event_queue::unexpected_reply("peek", &other)),
+    }
+}
+
+/// A forwarded read's answer ([`QueueWriteReply::Read`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadAnswer {
+    /// The session's lifecycle, read before the events.
+    pub lifecycle: ReadLifecycle,
+    /// The events after the position asked about, in id order.
+    pub events: Vec<NotificationEvent>,
+    /// More events were waiting past this page: ask again after the last one.
+    pub more: bool,
+    /// The daemon's change version, for the next request's `since_version`.
+    pub version: u64,
+    /// Nothing changed within the wait; nothing was read
+    /// ([`QueueWriteReply::Read`]).
+    pub unchanged: bool,
+    /// The newest event id in the queue as read (0 when empty or unknown).
+    pub latest: EventId,
+}
+
+/// Ask the daemon behind `forwarder` for the events of `session_id` after
+/// `after`, holding the request up to `wait` when there are none
+/// ([`QueueWrite::Read`]).
+///
+/// `Ok(None)` means the daemon could not serve it (none answering, or a
+/// refusal that would send a writer to the file, as an older daemon's
+/// `unsupported`). The caller then decides by the queue-location marker
+/// (`crate::queue_location`): the file on a SQLite host, a retry on a hub
+/// whose queue is in PostgreSQL.
+///
+/// # Errors
+///
+/// The daemon's refusal or failure, and a reply of the wrong shape.
+pub async fn forward_read(
+    forwarder: &dyn QueueWriteForwarder,
+    org_id: &str,
+    session_id: &str,
+    after: EventId,
+    since_version: Option<u64>,
+    wait: std::time::Duration,
+) -> Result<Option<ReadAnswer>, QueueError> {
+    let write = QueueWrite::Read {
+        org_id: org_id.to_string(),
+        session_id: session_id.to_string(),
+        after,
+        wait_ms: u64::try_from(wait.min(READ_MAX_WAIT).as_millis()).unwrap_or(u64::MAX),
+        since_version,
+    };
+    match crate::agent_event_queue::forwarded(forwarder, write, None).await? {
+        None => Ok(None),
+        Some(QueueWriteReply::Read {
+            lifecycle,
+            events,
+            more,
+            version,
+            unchanged,
+            latest,
+        }) => Ok(Some(ReadAnswer {
+            lifecycle,
+            events,
+            more,
+            version,
+            unchanged,
+            latest,
+        })),
+        Some(other) => Err(crate::agent_event_queue::unexpected_reply("read", &other)),
+    }
+}
+
+/// The session's lifecycle, from its record in the queue's database.
+async fn session_lifecycle(
+    queue: &AgentEventQueue,
+    org_id: &str,
+    session_id: &str,
+) -> Result<ReadLifecycle, QueueError> {
+    use crate::agent_session_records::AgentSessionRecords as _;
+    let records = crate::DatabaseAgentSessionRecords::new(queue.pool().clone());
+    let resolved = records.resolve_within_org(org_id, session_id).await.map_err(|error| {
+        QueueError::Daemon {
+            kind: RefusalKind::Failed,
+            message: format!("could not resolve the session record: {error}"),
+        }
+    })?;
+    Ok(match resolved {
+        None => ReadLifecycle::NoSuchSession,
+        Some(session) if session.lifecycle.has_ended() => ReadLifecycle::Ended,
+        Some(_) => ReadLifecycle::Live,
+    })
+}
+
+/// One page of a forwarded read: the lifecycle, then the events after
+/// `after`, capped by count and by size.
+async fn read_page(
+    queue: &AgentEventQueue,
+    signals: &crate::queue_signal::QueueSignals,
+    org_id: &str,
+    session_id: &str,
+    after: EventId,
+) -> Result<QueueWriteReply, QueueError> {
+    // Taken before the reads: a change committed after it moves the counter,
+    // so a wait from this version misses nothing the answer did not hold.
+    let version = signals.current_version();
+    let lifecycle = match session_lifecycle(queue, org_id, session_id).await? {
+        ReadLifecycle::NoSuchSession => {
+            return Ok(QueueWriteReply::Read {
+                lifecycle: ReadLifecycle::NoSuchSession,
+                events: Vec::new(),
+                more: false,
+                version,
+                unchanged: false,
+                latest: 0,
+            });
+        }
+        lifecycle => lifecycle,
+    };
+    let latest = queue.latest_id(org_id, session_id).await?;
+    // One more than a page, to tell the reader whether more are waiting.
+    let mut events =
+        queue.read_from_limited(org_id, session_id, after, READ_MAX_EVENTS + 1).await?;
+    let mut more = events.len() > READ_MAX_EVENTS;
+    events.truncate(READ_MAX_EVENTS);
+    let kept = within_read_bytes(&events);
+    more |= kept < events.len();
+    events.truncate(kept);
+    Ok(QueueWriteReply::Read {
+        lifecycle,
+        events,
+        more,
+        version,
+        unchanged: false,
+        latest,
+    })
 }
 
 /// Presence over the daemon's own pool: the executor writes it directly.

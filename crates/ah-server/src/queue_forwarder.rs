@@ -101,6 +101,16 @@ impl DaemonQueueForwarder {
 impl QueueWriteForwarder for DaemonQueueForwarder {
     async fn forward(&self, write: QueueWrite) -> Result<QueueWriteReply, ForwardUnavailable> {
         let socket = self.running_control_socket()?;
+        // A forwarded read may be held by the daemon up to its wait (the
+        // long-poll, `READ_MAX_WAIT` at most), and only then answered: the
+        // deadline covers the wait as well as the work.
+        let deadline = match &write {
+            QueueWrite::Read { wait_ms, .. } => {
+                self.deadline
+                    + Duration::from_millis(*wait_ms).min(ah_notification_routing::READ_MAX_WAIT)
+            }
+            _ => self.deadline,
+        };
         let payload = serde_json::to_vec(&QueueWriteRequest::new(self.database.clone(), write))
             .map_err(|error| ForwardUnavailable(format!("encode the queue write: {error}")))?;
 
@@ -115,7 +125,7 @@ impl QueueWriteForwarder for DaemonQueueForwarder {
         })?;
         let mut stream: ah_ipc::BoxedIpcStream = Box::new(stream);
         let exchange = crate::rpc::client::queue_write_on_stream(&mut stream, payload);
-        let answer = match tokio::time::timeout(self.deadline, exchange).await {
+        let answer = match tokio::time::timeout(deadline, exchange).await {
             Ok(answer) => answer,
             Err(_elapsed) => {
                 return Ok(QueueWriteReply::Refused {
@@ -124,7 +134,7 @@ impl QueueWriteForwarder for DaemonQueueForwarder {
                         "the daemon did not perform the write within {}s: its database \
                          (daemon.sqlite) is locked by another writer or is slow; the write was \
                          not retried from this process because it would wait on the same lock",
-                        self.deadline.as_secs()
+                        deadline.as_secs()
                     ),
                 });
             }

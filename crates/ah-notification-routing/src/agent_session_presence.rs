@@ -99,6 +99,9 @@ pub struct MonitorPresence {
     /// When set, the three writes go to the daemon that owns the file
     /// ([`crate::queue_forward`]).
     forwarder: Option<std::sync::Arc<dyn QueueWriteForwarder>>,
+    /// Whether a forwarded write the daemon could not take is made here
+    /// instead (the default), or refused ([`Self::forward_only`]).
+    direct_fallback: bool,
 }
 
 impl MonitorPresence {
@@ -109,6 +112,32 @@ impl MonitorPresence {
         Self {
             pool: pool.into(),
             forwarder: None,
+            direct_fallback: true,
+        }
+    }
+
+    /// Presence that reaches the database only through `forwarder`, as
+    /// [`crate::AgentEventQueue::forward_only`] does for the queue: a write the
+    /// daemon cannot take is refused, never made on the daemon database.
+    pub fn forward_only(forwarder: std::sync::Arc<dyn QueueWriteForwarder>) -> Self {
+        let pool = SqlitePoolOptions::new()
+            .min_connections(0)
+            .max_connections(1)
+            .connect_lazy("sqlite::memory:")
+            .expect("an in-memory SQLite URL parses");
+        Self {
+            pool: QueuePool::Sqlite(pool),
+            forwarder: Some(forwarder),
+            direct_fallback: false,
+        }
+    }
+
+    /// Refuse the direct fallback of forward-only presence.
+    fn direct_allowed(&self) -> Result<(), QueueError> {
+        if self.direct_fallback {
+            Ok(())
+        } else {
+            Err(crate::agent_event_queue::no_direct_route())
         }
     }
 
@@ -136,6 +165,7 @@ impl MonitorPresence {
         Ok(Self {
             pool: QueuePool::Sqlite(open_read_only_pool(database).await?),
             forwarder: None,
+            direct_fallback: true,
         })
     }
 
@@ -159,6 +189,7 @@ impl MonitorPresence {
         if self.forward_recorded(write, "heartbeat").await? {
             return Ok(());
         }
+        self.direct_allowed()?;
         self.heartbeat_directly(org_id, session_id, position, now).await
     }
 
@@ -260,6 +291,7 @@ impl MonitorPresence {
                 };
             }
         }
+        self.direct_allowed()?;
         self.record_delivery_above_directly(org_id, session_id, readers, through, now)
             .await
     }
@@ -326,6 +358,7 @@ impl MonitorPresence {
         if self.forward_recorded(write, "withdraw").await? {
             return Ok(());
         }
+        self.direct_allowed()?;
         self.withdraw_directly(org_id, session_id).await
     }
 

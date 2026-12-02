@@ -30,7 +30,8 @@ use std::sync::Arc;
 
 use ah_notification_routing::{
     AgentEventQueue, DAEMON_WRITE_BUDGET, NotificationStore, QUEUE_WRITE_PROTOCOL_VERSION,
-    QueueWrite, QueueWriteReply, QueueWriteRequest, RefusalKind, execute_queue_write,
+    QueueWrite, QueueWriteReply, QueueWriteRequest, READ_MAX_WAIT, READ_MAX_WAITS_PER_PEER,
+    RefusalKind, execute_queue_read, execute_queue_write,
 };
 use tokio::sync::OnceCell;
 use tracing::{debug, warn};
@@ -50,6 +51,28 @@ pub struct DaemonQueueWriter {
     /// A hub whose queue is in PostgreSQL ([`Self::for_hub`]): no refusal it
     /// answers may send the viewer to the file ([`hub_refusal`]).
     hub: bool,
+    /// How many forwarded-read waits each peer process holds now
+    /// ([`READ_MAX_WAITS_PER_PEER`]), keyed by its pid (`None` where the
+    /// kernel could not say, all such peers sharing one budget).
+    read_waits: std::sync::Mutex<std::collections::HashMap<Option<i32>, usize>>,
+}
+
+/// One held forwarded-read wait of a peer, released when dropped.
+struct HeldWait<'a> {
+    waits: &'a std::sync::Mutex<std::collections::HashMap<Option<i32>, usize>>,
+    peer: Option<i32>,
+}
+
+impl Drop for HeldWait<'_> {
+    fn drop(&mut self) {
+        let mut waits = self.waits.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(count) = waits.get_mut(&self.peer) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                waits.remove(&self.peer);
+            }
+        }
+    }
 }
 
 impl DaemonQueueWriter {
@@ -60,6 +83,7 @@ impl DaemonQueueWriter {
             database: std::path::absolute(database).unwrap_or_else(|_| database.to_path_buf()),
             opened: OnceCell::new(),
             hub: false,
+            read_waits: Default::default(),
         })
     }
 
@@ -95,6 +119,7 @@ impl DaemonQueueWriter {
                 feed,
             })),
             hub: true,
+            read_waits: Default::default(),
         })
     }
 
@@ -111,6 +136,7 @@ impl DaemonQueueWriter {
             database: std::path::absolute(database).unwrap_or_else(|_| database.to_path_buf()),
             opened: OnceCell::new(),
             hub: true,
+            read_waits: Default::default(),
         })
     }
 
@@ -119,18 +145,18 @@ impl DaemonQueueWriter {
     /// the `Err` side (a daemon that cannot answer at all) is never used.
     #[must_use]
     pub fn into_control_writer(self: Arc<Self>) -> ah_server::rpc::server::QueueWriter {
-        Arc::new(move |payload: Vec<u8>| {
+        Arc::new(move |payload: Vec<u8>, peer: Option<i32>| {
             let writer = self.clone();
             Box::pin(async move {
-                let reply = writer.perform_within_budget(&payload).await;
+                let reply = writer.perform_within_budget(&payload, peer).await;
                 serde_json::to_vec(&reply)
                     .map_err(|error| format!("encode the queue write reply: {error}"))
             })
         })
     }
 
-    /// Perform the write `payload` carries.
-    pub async fn perform(&self, payload: &[u8]) -> QueueWriteReply {
+    /// Perform the write `payload` carries, for the peer process `peer`.
+    pub async fn perform(&self, payload: &[u8], peer: Option<i32>) -> QueueWriteReply {
         let request: QueueWriteRequest = match serde_json::from_slice(payload) {
             Ok(request) => request,
             Err(error) => {
@@ -208,16 +234,81 @@ impl DaemonQueueWriter {
                     ),
                 }
             }
+            QueueWrite::Read {
+                org_id,
+                session_id,
+                after,
+                wait_ms,
+                since_version,
+            } => {
+                // The long-poll only while this peer holds fewer than its
+                // share of waits; past that the read is answered at once.
+                let held = self.hold_read_wait(peer);
+                let wait = if held.is_some() {
+                    std::time::Duration::from_millis(wait_ms).min(READ_MAX_WAIT)
+                } else {
+                    std::time::Duration::ZERO
+                };
+                // The reads themselves get the write budget, twice over (one
+                // before the wait, one after); the wait is on top.
+                let bound = wait + DAEMON_WRITE_BUDGET * 2;
+                let read = execute_queue_read(
+                    &opened.queue,
+                    ah_notification_routing::queue_signal::QueueSignals::global(),
+                    &org_id,
+                    &session_id,
+                    after,
+                    since_version,
+                    wait,
+                );
+                match tokio::time::timeout(bound, read).await {
+                    Ok(reply) => reply,
+                    Err(_elapsed) => refused(
+                        RefusalKind::Failed,
+                        format!(
+                            "the daemon could not read the queue within {}s: its database is \
+                             slow",
+                            bound.as_secs()
+                        ),
+                    ),
+                }
+            }
             write => execute_queue_write(&opened.queue, write).await,
         }
+    }
+
+    /// A held forwarded-read wait for `peer`, or `None` when it already holds
+    /// [`READ_MAX_WAITS_PER_PEER`].
+    fn hold_read_wait(&self, peer: Option<i32>) -> Option<HeldWait<'_>> {
+        let mut waits = self.read_waits.lock().unwrap_or_else(|poison| poison.into_inner());
+        let count = waits.entry(peer).or_insert(0);
+        if *count >= READ_MAX_WAITS_PER_PEER {
+            return None;
+        }
+        *count += 1;
+        Some(HeldWait {
+            waits: &self.read_waits,
+            peer,
+        })
     }
 
     /// [`Self::perform`] bounded by [`DAEMON_WRITE_BUDGET`]. Dropping the
     /// future rolls back the write's transaction, so a write that outlasts the
     /// budget leaves no cursor or row behind, and the viewer, which waits
     /// longer, is told why instead of timing out on a write that may land.
-    async fn perform_within_budget(&self, payload: &[u8]) -> QueueWriteReply {
-        match tokio::time::timeout(DAEMON_WRITE_BUDGET, self.perform(payload)).await {
+    ///
+    /// A forwarded read ([`QueueWrite::Read`]) is not bound by it: its
+    /// long-poll waits longer than any write may take, and it writes nothing
+    /// to roll back. [`Self::perform`] bounds it by its wait instead.
+    async fn perform_within_budget(&self, payload: &[u8], peer: Option<i32>) -> QueueWriteReply {
+        let is_read = serde_json::from_slice::<QueueWriteRequest>(payload)
+            .is_ok_and(|request| matches!(request.write, QueueWrite::Read { .. }));
+        let performed = if is_read {
+            Ok(self.perform(payload, peer).await)
+        } else {
+            tokio::time::timeout(DAEMON_WRITE_BUDGET, self.perform(payload, peer)).await
+        };
+        match performed {
             Ok(reply) if self.hub => hub_refusal(reply),
             Ok(reply) => reply,
             Err(_elapsed) => refused(
@@ -337,6 +428,109 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// An in-process transport to a [`DaemonQueueWriter`], for the tests of its
+/// viewers (this module's, the monitor's and the drain endpoint's): what is
+/// under test is the writer's reply and what a viewer does with it, which the
+/// control socket carries as opaque JSON (`daemon_single_writer.rs` and
+/// `ah-server`'s `control_plane_steering_gate.rs` cover the socket and its gate).
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use ah_notification_routing::{ForwardUnavailable, QueueWriteForwarder};
+
+    /// Hands each write to `writer` in this process, as a viewer of
+    /// `version` naming `database` would send it, for the peer `peer`.
+    pub(crate) struct InProcess {
+        pub(crate) writer: Arc<DaemonQueueWriter>,
+        pub(crate) version: u32,
+        pub(crate) database: PathBuf,
+        pub(crate) peer: Option<i32>,
+    }
+
+    impl InProcess {
+        /// A current-version viewer of the writer's own database.
+        pub(crate) fn of(writer: Arc<DaemonQueueWriter>, database: &Path) -> Self {
+            Self {
+                writer,
+                version: QUEUE_WRITE_PROTOCOL_VERSION,
+                database: database.to_path_buf(),
+                peer: Some(1),
+            }
+        }
+    }
+
+    // `QueueWriteForwarder` requires `Debug`; the writer itself has nothing
+    // useful to show, so the forwarder names what it sends.
+    impl std::fmt::Debug for InProcess {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("InProcess")
+                .field("version", &self.version)
+                .field("database", &self.database)
+                .finish_non_exhaustive()
+        }
+    }
+
+    /// The organization of a single-owner server's sessions: the default
+    /// tenant's, `org_id`'s column default in `ah-local-db`'s `sessions`.
+    pub(crate) const DEFAULT_ORG: &str = "00000000-0000-0000-0000-000000000000";
+
+    /// A fresh database in the throwaway PostgreSQL cluster `DATABASE_URL`
+    /// names (`scripts/with-ephemeral-postgres.sh`; refusing to pass without
+    /// it), migrated by `ah-local-db` as a hub's is, with `session_id`
+    /// recorded in [`DEFAULT_ORG`] with `status`, and its URL.
+    pub(crate) async fn postgres_hub_with_session(session_id: &str, status: &str) -> String {
+        use sqlx::{ConnectOptions, Connection};
+        use std::str::FromStr;
+        let url = std::env::var("DATABASE_URL").expect(
+            "DATABASE_URL must name a real PostgreSQL (scripts/with-ephemeral-postgres.sh); \
+             refusing a vacuous pass",
+        );
+        let name = format!("hubtest_{}", uuid::Uuid::new_v4().simple());
+        let options = sqlx::postgres::PgConnectOptions::from_str(&url).expect("parse DATABASE_URL");
+        let mut admin = options.connect().await.expect("connect");
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&mut admin)
+            .await
+            .expect("create the test database");
+        admin.close().await.expect("close");
+        let hub = options.database(&name).to_url_lossy().to_string();
+        // The hub's own schema, `sessions` included, as a hub start makes it.
+        let database = ah_local_db::Database::open_single_owner_postgres(
+            &hub,
+            &ah_local_db::PoolConfig::default(),
+        )
+        .await
+        .expect("the hub's database migrates");
+        database.close().await;
+        let mut connection = sqlx::postgres::PgConnectOptions::from_str(&hub)
+            .expect("parse")
+            .connect()
+            .await
+            .expect("connect");
+        sqlx::query(
+            "INSERT INTO sessions (id, status, started_at, org_id) \
+             VALUES ($1, $2, '2026-12-01T00:00:00Z', $3::uuid)",
+        )
+        .bind(session_id)
+        .bind(status)
+        .bind(DEFAULT_ORG)
+        .execute(&mut connection)
+        .await
+        .expect("record the session");
+        hub
+    }
+
+    #[async_trait::async_trait]
+    impl QueueWriteForwarder for InProcess {
+        async fn forward(&self, write: QueueWrite) -> Result<QueueWriteReply, ForwardUnavailable> {
+            let mut request = QueueWriteRequest::new(self.database.clone(), write);
+            request.version = self.version;
+            let payload = serde_json::to_vec(&request).expect("encode the request");
+            Ok(self.writer.perform_within_budget(&payload, self.peer).await)
+        }
+    }
+}
+
 /// A hub whose queue is in PostgreSQL never sends a viewer back to the per-host
 /// file (`specs/Agent-Notification-Channel.md` § "The daemon is the single
 /// writer", "On a hub whose queue is in PostgreSQL"; FHA-M4).
@@ -353,38 +547,9 @@ fn same_file(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ah_notification_routing::{
-        EventSeverity, ForwardUnavailable, NewEvent, QueueError, QueueWriteForwarder,
-    };
+    use ah_notification_routing::{EventSeverity, NewEvent, QueueError};
 
-    /// Hands each write to `writer` in this process, as a viewer of another
-    /// build or another database would send it.
-    struct InProcess {
-        writer: Arc<DaemonQueueWriter>,
-        version: u32,
-        database: PathBuf,
-    }
-
-    // `QueueWriteForwarder` requires `Debug`; the writer itself has nothing
-    // useful to show, so the forwarder names what it sends.
-    impl std::fmt::Debug for InProcess {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("InProcess")
-                .field("version", &self.version)
-                .field("database", &self.database)
-                .finish_non_exhaustive()
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl QueueWriteForwarder for InProcess {
-        async fn forward(&self, write: QueueWrite) -> Result<QueueWriteReply, ForwardUnavailable> {
-            let mut request = QueueWriteRequest::new(self.database.clone(), write);
-            request.version = self.version;
-            let payload = serde_json::to_vec(&request).expect("encode the request");
-            Ok(self.writer.perform_within_budget(&payload).await)
-        }
-    }
+    use super::test_support::InProcess;
 
     fn finished() -> NewEvent {
         NewEvent::substrate(
@@ -466,6 +631,7 @@ mod tests {
                     writer: Arc::clone(&writer),
                     version,
                     database: named.clone(),
+                    peer: Some(1),
                 },
             );
             match queue.append("default", "ses_hub", finished()).await {
@@ -519,6 +685,7 @@ mod tests {
                 writer: first,
                 version: QUEUE_WRITE_PROTOCOL_VERSION,
                 database: daemon_db.clone(),
+                peer: Some(1),
             },
         );
         let stored = queue.append("default", "ses_hub", finished()).await.expect("performed");
@@ -546,6 +713,7 @@ mod tests {
                 writer: DaemonQueueWriter::for_hub_without_queue(&daemon_db),
                 version: QUEUE_WRITE_PROTOCOL_VERSION,
                 database: daemon_db.clone(),
+                peer: Some(1),
             },
         );
         match queue.append("default", "ses_hub", finished()).await {
@@ -575,11 +743,83 @@ mod tests {
                 writer,
                 version: QUEUE_WRITE_PROTOCOL_VERSION,
                 database: other.clone(),
+                peer: Some(1),
             },
         );
         let stored = queue.append("default", "ses_daemon", finished()).await.expect("append");
         assert_eq!(stored.id, 1);
         assert!(other.exists(), "the viewer wrote its own file, as before");
+    }
+
+    /// A peer process holds at most `READ_MAX_WAITS_PER_PEER` forwarded-read
+    /// waits (`specs/Agent-Notification-Channel.md` § "The forwarded read"):
+    /// a further read of the same peer is answered at once, and another peer's
+    /// is still held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_peer_holds_at_most_its_share_of_read_waits() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().expect("state directory");
+        let daemon_db = dir.path().join("daemon.sqlite");
+        // The daemon's own schema, as a daemon start makes it.
+        let database = ah_local_db::Database::open_sqlite_path(
+            &daemon_db,
+            &ah_local_db::PoolConfig::default(),
+        )
+        .await
+        .expect("the daemon database migrates");
+        sqlx::query(
+            "INSERT INTO sessions (id, status, started_at, org_id) \
+             VALUES ('ses_quiet', 'running', '2026-12-01T00:00:00Z', ?)",
+        )
+        .bind(test_support::DEFAULT_ORG)
+        .execute(database.pool())
+        .await
+        .expect("record the session");
+        database.close().await;
+        let writer = DaemonQueueWriter::new(&daemon_db);
+        let wait = Duration::from_secs(3);
+        let read = |peer: i32| {
+            let forwarder = InProcess {
+                peer: Some(peer),
+                ..InProcess::of(Arc::clone(&writer), &daemon_db)
+            };
+            async move {
+                let started = Instant::now();
+                let answer = ah_notification_routing::forward_read(
+                    &forwarder,
+                    test_support::DEFAULT_ORG,
+                    "ses_quiet",
+                    0,
+                    None,
+                    wait,
+                )
+                .await
+                .expect("read")
+                .expect("served");
+                (answer, started.elapsed())
+            }
+        };
+        let held: Vec<_> = (0..ah_notification_routing::READ_MAX_WAITS_PER_PEER)
+            .map(|_| tokio::spawn(read(7)))
+            .collect();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (answer, took) = read(7).await;
+        assert!(answer.events.is_empty());
+        assert!(
+            took < Duration::from_secs(1),
+            "a fifth wait of one peer is not held: {took:?}"
+        );
+        let other = tokio::spawn(read(8));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!other.is_finished(), "another peer's wait is held");
+        for task in held {
+            let (_, took) = task.await.expect("join");
+            assert!(
+                took >= Duration::from_millis(2500),
+                "the first four were held: {took:?}"
+            );
+        }
+        other.await.expect("join");
     }
 
     #[test]

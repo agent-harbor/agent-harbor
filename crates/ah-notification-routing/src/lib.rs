@@ -54,6 +54,7 @@ pub mod presence;
 pub mod publish_await;
 pub mod push_handlers;
 pub mod queue_forward;
+pub mod queue_location;
 pub mod queue_pool;
 pub mod queue_signal;
 pub mod reach;
@@ -174,7 +175,9 @@ pub use publish_await::{AwaitCancellation, AwaitOutcome, PendingAwaitRegistry};
 pub use push_handlers::{PushApiState, push_router};
 pub use queue_forward::{
     DAEMON_WRITE_BUDGET, ForwardUnavailable, QUEUE_WRITE_PROTOCOL_VERSION, QueueWrite,
-    QueueWriteForwarder, QueueWriteReply, QueueWriteRequest, RefusalKind, execute_queue_write,
+    QueueWriteForwarder, QueueWriteReply, QueueWriteRequest, READ_MAX_BYTES, READ_MAX_EVENTS,
+    READ_MAX_WAIT, READ_MAX_WAITS_PER_PEER, ReadAnswer, ReadLifecycle, RefusalKind,
+    execute_queue_read, execute_queue_write, forward_peek, forward_read,
 };
 pub use queue_pool::QueuePool;
 pub use reach::{

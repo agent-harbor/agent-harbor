@@ -113,6 +113,14 @@ impl QueueSignals {
         sessions.remove(&(org_id.to_string(), session_id.to_string()));
     }
 
+    /// The process-wide version now. A reader that takes it before it reads
+    /// and then waits [`Self::wait`] from it misses no change committed in
+    /// between: a session's entry made after the change starts at the newer
+    /// counter, so the wait returns at once.
+    pub fn current_version(&self) -> u64 {
+        self.counter.load(Ordering::SeqCst)
+    }
+
     /// Wait until the session's version is newer than `after`, or `max`
     /// passes. Returns at once when it already is.
     pub async fn wait(
@@ -223,7 +231,10 @@ pub fn signal(org_id: &str, session_id: &str) {
 /// transaction lasts at most the daemon's write budget
 /// (`queue_forward::DAEMON_WRITE_BUDGET`, 4 s) and a look runs every second, so
 /// a row committed late is still inside the overlap; one later still is found
-/// by its reader's backstop read.
+/// by its reader's backstop read. The first look takes the highest `seq` as its
+/// baseline, so a row whose transaction is open when the daemon starts (a lower
+/// `seq`, committed after that look) is likewise left to the reader's backstop:
+/// harmless at a start, when every reader is re-reading anyway.
 #[derive(Debug, Default)]
 pub struct ForeignQueueWrites {
     /// The highest handle seen; `None` before the first look.

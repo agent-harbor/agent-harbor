@@ -301,6 +301,23 @@ impl AgentMonitorArgs {
             ));
         }
 
+        // On a hub whose queue is in PostgreSQL the daemon database holds none
+        // of it: read through the daemon, never the file. A marker that cannot
+        // be read fails closed the same way (`queue_location`).
+        match ah_notification_routing::queue_location::read(&database) {
+            Ok(ah_notification_routing::queue_location::QueueLocation::DaemonFile) => {}
+            location => {
+                if let Err(unreadable) = &location {
+                    warn!(
+                        component = "ah-cli",
+                        operation = "agent_monitor",
+                        "{unreadable}"
+                    );
+                }
+                return self.run_through_daemon(&database, &session_id, &authenticated_org).await;
+            }
+        }
+
         let pool = open_session_pool(&database).await?;
         let session_id = expand_session_id_prefix(&pool, &authenticated_org, &session_id).await?;
         let records = DatabaseAgentSessionRecords::new(pool.clone());
@@ -333,6 +350,62 @@ impl AgentMonitorArgs {
             presence.withdraw().await;
         }
         streamed
+    }
+
+    /// Stream the session's queue on a hub whose queue is in PostgreSQL (by
+    /// its queue-location marker), through the daemon and never the daemon
+    /// database (`specs/Agent-Notification-Channel.md` § "The daemon is the
+    /// single writer", "Readers use the PostgreSQL queue too"):
+    ///
+    /// - the session's own monitor through the daemon's session-queue route,
+    ///   which serves its presence and its held waits as on any host;
+    /// - any other reader (a supervisor following a session it launched), or
+    ///   the own monitor when that route does not answer, through the
+    ///   control socket's forwarded read ([`QueueSource::Daemon`]), which
+    ///   waits for the daemon rather than reading the file when none answers.
+    async fn run_through_daemon(
+        &self,
+        database: &Path,
+        session_id: &str,
+        authenticated_org: &str,
+    ) -> Result<()> {
+        let own = enclosing_session_from(|name| std::env::var(name).ok())
+            .is_some_and(|enclosing| enclosing == session_id);
+        if own {
+            if let Some(route) =
+                crate::notification_drain::daemon_queue_route(DaemonQueueReader::Monitor)
+            {
+                if let Some(streamed) = self
+                    .run_through_endpoint(
+                        &DrainRoute::Daemon(route),
+                        session_id,
+                        authenticated_org,
+                        None,
+                    )
+                    .await
+                {
+                    return streamed;
+                }
+            }
+        }
+        let forwarder = crate::queue_forwarder::DaemonQueueForwarder::for_database(database);
+        let target = resolve_through_daemon(&forwarder, authenticated_org, session_id).await?;
+        let state = std::sync::Mutex::new(DaemonReadState::new());
+        let since = self.since.unwrap_or(NO_EVENT_SEEN);
+        let mut stdout = std::io::stdout().lock();
+        stream_from(
+            &QueueSource::Daemon {
+                forwarder: &forwarder,
+                state: &state,
+            },
+            &target,
+            since,
+            &mut stdout,
+            POLL_INTERVAL,
+            None,
+            &UNCONFIRMED_RECORDS,
+        )
+        .await
     }
 
     /// Stream the session's queue through `route`: the monitor endpoint its
@@ -1308,6 +1381,100 @@ enum QueueSource<'a> {
         route: &'a DrainRoute,
         queue: Option<&'a AgentEventQueue>,
     },
+    /// The daemon's control socket, through the forwarded read
+    /// (`ah_notification_routing::QueueWrite::Read`): an unsandboxed reader of
+    /// another session on a hub whose queue is in PostgreSQL (by its
+    /// queue-location marker). It holds no connection to the queue and never
+    /// reads `daemon.sqlite`, which holds none of it
+    /// (`specs/Agent-Notification-Channel.md` § "The forwarded read").
+    Daemon {
+        forwarder: &'a dyn ah_notification_routing::QueueWriteForwarder,
+        state: &'a std::sync::Mutex<DaemonReadState>,
+    },
+}
+
+/// How long a forwarded read may be held when the session is quiet: the most
+/// the daemon allows.
+const DAEMON_READ_WAIT: Duration = ah_notification_routing::READ_MAX_WAIT;
+
+/// How often a reader through the daemon reads in full rather than waiting
+/// on what it last saw: the backstop for a change the daemon's signals do not
+/// see (another replica's write, before FHA-M10's change channel). It is
+/// [`WAIT_BACKSTOP`] itself, so a follower over the socket costs no more than a
+/// local monitor, and the two cannot drift (`specs/Agent-Notification-Channel.md`
+/// § "The forwarded read").
+const DAEMON_FULL_READ_EVERY: Duration = WAIT_BACKSTOP;
+
+/// The longest a reader waits between attempts while no daemon answers.
+const DAEMON_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// A reader's state across its forwarded reads ([`QueueSource::Daemon`]).
+#[derive(Debug)]
+struct DaemonReadState {
+    /// The change version of the last answer, sent as the next request's
+    /// `since_version`.
+    version: Option<u64>,
+    /// When the last full read (a request with no version) was answered.
+    last_full_read: std::time::Instant,
+    /// The next wait while no daemon answers; reset once one does.
+    retry: Duration,
+    /// Whether "no daemon answers" has been said for the current outage.
+    warned: bool,
+}
+
+impl DaemonReadState {
+    fn new() -> Self {
+        Self {
+            version: None,
+            last_full_read: std::time::Instant::now(),
+            retry: Duration::from_secs(1),
+            warned: false,
+        }
+    }
+
+    /// The `since_version` of the next request: none when a full read is due.
+    fn since(&self) -> Option<u64> {
+        if self.last_full_read.elapsed() >= DAEMON_FULL_READ_EVERY {
+            None
+        } else {
+            self.version
+        }
+    }
+
+    /// No daemon answered: say so once per outage, and how long to wait.
+    fn unavailable(&mut self, session_id: &str) -> Duration {
+        if !self.warned {
+            warn!(
+                component = "ah-cli",
+                operation = "agent_monitor",
+                session_id = %session_id,
+                "the daemon does not answer; this hub keeps the notification queue in \
+                 PostgreSQL, so the monitor waits for it rather than reading the daemon \
+                 database, which holds none of the queue"
+            );
+            self.warned = true;
+        }
+        let delay = self.retry;
+        self.retry = (self.retry * 2).min(DAEMON_RETRY_MAX);
+        delay
+    }
+
+    /// A daemon answered with `version`, after a request with `since`.
+    fn answered(&mut self, since: Option<u64>, version: u64) {
+        if self.warned {
+            info!(
+                component = "ah-cli",
+                operation = "agent_monitor",
+                "the daemon answers again; the monitor resumes from its position"
+            );
+        }
+        self.version = Some(version);
+        self.retry = Duration::from_secs(1);
+        self.warned = false;
+        if since.is_none() {
+            self.last_full_read = std::time::Instant::now();
+        }
+    }
 }
 
 /// One poll of a [`QueueSource`]: the lifecycle observed **before** the
@@ -1323,6 +1490,7 @@ impl QueueSource<'_> {
         match self {
             Self::Database { queue, .. } => Some(queue),
             Self::Endpoint { queue, .. } => *queue,
+            Self::Daemon { .. } => None,
         }
     }
 
@@ -1387,7 +1555,101 @@ impl QueueSource<'_> {
                     other => bail!("the monitor endpoint answered a read with {other:?}"),
                 }
             }
+            Self::Daemon { forwarder, state } => {
+                use ah_notification_routing::ReadLifecycle;
+                let since = state.lock().unwrap_or_else(|poison| poison.into_inner()).since();
+                let answer = ah_notification_routing::forward_read(
+                    *forwarder,
+                    &target.org_id,
+                    &target.session_id,
+                    cursor,
+                    since,
+                    DAEMON_READ_WAIT,
+                )
+                .await
+                .context("the daemon could not read the session's queue")?;
+                let Some(answer) = answer else {
+                    let delay = state
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .unavailable(&target.session_id);
+                    tokio::time::sleep(delay).await;
+                    return Ok(Poll {
+                        lifecycle: SessionLifecycle::Live,
+                        events: Vec::new(),
+                        remaining: 0,
+                    });
+                };
+                state
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .answered(since, answer.version);
+                if answer.unchanged {
+                    return Ok(Poll {
+                        lifecycle: SessionLifecycle::Live,
+                        events: Vec::new(),
+                        remaining: 0,
+                    });
+                }
+                Ok(Poll {
+                    // A record removed while streaming ends the stream, as on
+                    // the database route.
+                    lifecycle: match answer.lifecycle {
+                        ReadLifecycle::Live => SessionLifecycle::Live,
+                        ReadLifecycle::Ended | ReadLifecycle::NoSuchSession => {
+                            SessionLifecycle::Ended
+                        }
+                    },
+                    events: answer.events,
+                    remaining: usize::from(answer.more),
+                })
+            }
         }
+    }
+}
+
+/// Resolve `session_id` within `org_id` through the daemon's forwarded read,
+/// waiting (and saying so once) while no daemon answers: the resolution of a
+/// reader on a hub whose queue is in PostgreSQL, which never reads the daemon
+/// database. The organization is the authenticated one, which the daemon
+/// resolves the session within, as [`resolve_target`] does.
+async fn resolve_through_daemon(
+    forwarder: &dyn ah_notification_routing::QueueWriteForwarder,
+    org_id: &str,
+    session_id: &str,
+) -> Result<ResolvedAgentSession> {
+    use ah_notification_routing::ReadLifecycle;
+    let mut state = DaemonReadState::new();
+    loop {
+        let answer = ah_notification_routing::forward_read(
+            forwarder,
+            org_id,
+            session_id,
+            NO_EVENT_SEEN,
+            None,
+            Duration::ZERO,
+        )
+        .await
+        .context("the daemon could not resolve the session")?;
+        let Some(answer) = answer else {
+            tokio::time::sleep(state.unavailable(session_id)).await;
+            continue;
+        };
+        let lifecycle = match answer.lifecycle {
+            ReadLifecycle::NoSuchSession => bail!(
+                "no session `{session_id}` in this organization: an id that belongs to another \
+                 organization is not readable from this one (on a hub whose queue is in \
+                 PostgreSQL, give the session id in full)"
+            ),
+            ReadLifecycle::Live => SessionLifecycle::Live,
+            ReadLifecycle::Ended => SessionLifecycle::Ended,
+        };
+        return Ok(ResolvedAgentSession {
+            session_id: session_id.to_string(),
+            org_id: org_id.to_string(),
+            status: String::new(),
+            lifecycle,
+        });
     }
 }
 
@@ -3996,5 +4258,175 @@ mod tests {
             "{dead}"
         );
         assert!(dead.contains("/run/ah/mon-x/drain.sock"), "{dead}");
+    }
+}
+
+/// `ah agent monitor` on a hub whose queue is in PostgreSQL reads through the
+/// daemon, never the daemon database (`specs/Agent-Notification-Channel.md`
+/// § "Readers use the PostgreSQL queue too", § "The forwarded read"; FHA-M4).
+///
+/// The daemon side is the real hub writer on a real PostgreSQL (`DATABASE_URL`;
+/// the tests refuse to pass without it), and the reader is the monitor's own
+/// stream. The one stand-in is the transport (`InProcess`, for the reason its
+/// module gives); `Refusing` wraps it to answer as a daemon of an older build
+/// would.
+#[cfg(test)]
+mod postgres_hub_monitor_tests {
+    use super::*;
+    use crate::daemon::queue_writer::DaemonQueueWriter;
+    use crate::daemon::queue_writer::test_support::{
+        DEFAULT_ORG, InProcess, postgres_hub_with_session,
+    };
+    use ah_notification_routing::{
+        AdmissionClass, EventSeverity, ForwardUnavailable, NewEvent, NotificationStore, QueueWrite,
+        QueueWriteForwarder, QueueWriteReply, RefusalKind,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const ORG: &str = DEFAULT_ORG;
+    const FOLLOWED: &str = "ses_followed";
+
+    /// A hub with the followed session recorded `status` and two events in its
+    /// queue, the hub writer, and a state directory holding the hub's marker.
+    async fn hub(status: &str) -> (Arc<DaemonQueueWriter>, tempfile::TempDir, PathBuf) {
+        let url = postgres_hub_with_session(FOLLOWED, status).await;
+        let store = NotificationStore::open_postgres_hub(&url).await.expect("hub store");
+        let feed = ah_local_db::Database::open_single_owner_postgres(
+            &url,
+            &ah_local_db::PoolConfig::default(),
+        )
+        .await
+        .expect("the hub's database");
+        let mut allowlist = AdmissionAllowlist::new();
+        allowlist.register(
+            ah_notification_routing::session_finished_kind(),
+            AdmissionClass::SpawnedSessionProgress,
+        );
+        let queue = AgentEventQueue::new(store.queue_pool(), allowlist);
+        for summary in ["first", "second"] {
+            queue
+                .append(
+                    ORG,
+                    FOLLOWED,
+                    NewEvent::substrate(
+                        ah_notification_routing::session_finished_kind(),
+                        EventSeverity::Info,
+                        "executor:test",
+                        summary,
+                    ),
+                )
+                .await
+                .expect("append");
+        }
+        let dir = tempfile::tempdir().expect("state directory");
+        let database = dir.path().join("daemon.sqlite");
+        ah_notification_routing::queue_location::write_postgres(&database, "hub-test")
+            .expect("the hub's marker");
+        (
+            DaemonQueueWriter::for_hub(&database, store.queue_pool(), feed),
+            dir,
+            database,
+        )
+    }
+
+    /// Stream `FOLLOWED` through `forwarder` as a supervisor would, and the
+    /// lines it wrote.
+    async fn follow(forwarder: &dyn QueueWriteForwarder) -> Vec<String> {
+        let target = resolve_through_daemon(forwarder, ORG, FOLLOWED).await.expect("resolve");
+        let state = std::sync::Mutex::new(DaemonReadState::new());
+        let mut out = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            stream_from(
+                &QueueSource::Daemon {
+                    forwarder,
+                    state: &state,
+                },
+                &target,
+                NO_EVENT_SEEN,
+                &mut out,
+                POLL_INTERVAL,
+                None,
+                &UNCONFIRMED_RECORDS,
+            ),
+        )
+        .await
+        .expect("the stream ends with its session")
+        .expect("streamed");
+        String::from_utf8(out).expect("utf-8").lines().map(str::to_string).collect()
+    }
+
+    /// A supervisor's monitor of another session reads that session's events
+    /// through the daemon's forwarded read, and creates no daemon database.
+    #[tokio::test]
+    async fn a_supervisor_monitor_on_a_postgres_hub_reads_another_session_through_the_daemon() {
+        let (writer, dir, database) = hub("completed").await;
+        let lines = follow(&InProcess::of(writer, &database)).await;
+        assert_eq!(lines.len(), 2, "both events, then the end: {lines:?}");
+        assert!(
+            lines[0].contains("\"first\"") && lines[1].contains("\"second\""),
+            "{lines:?}"
+        );
+        assert!(
+            !database.exists(),
+            "the monitor created {}",
+            database.display()
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path()).expect("list").count(),
+            1,
+            "only the marker"
+        );
+    }
+
+    /// Answers the requests whose index (from 0) is in `refused` as a daemon
+    /// of an older build would (`unsupported`, "write it yourself"), and
+    /// forwards the others.
+    #[derive(Debug)]
+    struct Refusing {
+        inner: InProcess,
+        refused: &'static [usize],
+        seen: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl QueueWriteForwarder for Refusing {
+        async fn forward(&self, write: QueueWrite) -> Result<QueueWriteReply, ForwardUnavailable> {
+            if self.refused.contains(&self.seen.fetch_add(1, Ordering::SeqCst)) {
+                return Ok(QueueWriteReply::Refused {
+                    kind: RefusalKind::Unsupported,
+                    message: "this daemon cannot decode the queue write".to_string(),
+                });
+            }
+            self.inner.forward(write).await
+        }
+    }
+
+    /// An `unsupported` answer on a PostgreSQL hub makes the monitor wait and
+    /// retry; it never falls back to the daemon database, and it resumes when
+    /// the daemon answers. Refused: the first request (the session's
+    /// resolution) and the second and third reads of the stream, so both
+    /// retries are exercised; a stream that took a refusal for the end would
+    /// write no event.
+    #[tokio::test]
+    async fn an_unsupported_answer_on_a_postgres_hub_retries_and_never_opens_the_file() {
+        let (writer, _dir, database) = hub("completed").await;
+        let refusing = Refusing {
+            inner: InProcess::of(writer, &database),
+            refused: &[0, 2, 3],
+            seen: AtomicUsize::new(0),
+        };
+        let lines = follow(&refusing).await;
+        assert!(
+            refusing.seen.load(Ordering::SeqCst) > 4,
+            "it retried past the refusals"
+        );
+        assert_eq!(lines.len(), 2, "it resumed and read both events: {lines:?}");
+        assert!(
+            !database.exists(),
+            "the monitor fell back to {}",
+            database.display()
+        );
     }
 }

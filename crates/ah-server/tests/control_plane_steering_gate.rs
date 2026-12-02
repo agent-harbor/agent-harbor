@@ -562,7 +562,7 @@ async fn a_sandboxed_peer_cannot_write_a_session_queue_through_the_daemon() {
     let socket = dir.path().join("tm.sock");
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = calls.clone();
-    let writer: QueueWriter = Arc::new(move |payload: Vec<u8>| {
+    let writer: QueueWriter = Arc::new(move |payload: Vec<u8>, _peer: Option<i32>| {
         let counted = counted.clone();
         Box::pin(async move {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -629,6 +629,94 @@ async fn a_sandboxed_peer_cannot_write_a_session_queue_through_the_daemon() {
         .expect("an unsandboxed peer's queue write is performed");
     assert_eq!(reply, serde_json::json!({"outcome": "mirrored"}));
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let _ = std::io::stdout().flush();
+}
+
+/// FHA-M4's forwarded read (`specs/Agent-Notification-Channel.md` § "The
+/// forwarded read"): open to exactly the peers that can open `daemon.sqlite`
+/// today. A sandboxed peer's `read` is refused by the same gate as a write,
+/// before the writer runs, and an unsandboxed peer's reaches the writer with
+/// its process id, which the writer bounds its held waits by.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::parallel(env)]
+async fn a_sandboxed_peer_cannot_read_a_session_queue_through_the_daemon() {
+    use ah_notification_routing::queue_forward::{QueueWrite, QueueWriteReply, QueueWriteRequest};
+    let dir = tempfile::tempdir().expect("scratch");
+    let socket = dir.path().join("tm.sock");
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let peers = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (counted, seen) = (calls.clone(), peers.clone());
+    let writer: QueueWriter = Arc::new(move |_payload: Vec<u8>, peer: Option<i32>| {
+        let (counted, seen) = (counted.clone(), seen.clone());
+        Box::pin(async move {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            seen.lock().expect("peers").push(peer);
+            Ok(br#"{"outcome":"read","lifecycle":"live","events":[],"more":false}"#.to_vec())
+        })
+    });
+    tokio::spawn(serve_with(socket.clone(), None, Some(writer)));
+    wait_for(&socket).await;
+
+    let payload = serde_json::to_vec(&QueueWriteRequest::new(
+        dir.path().join("daemon.sqlite"),
+        QueueWrite::Read {
+            org_id: "default".to_string(),
+            session_id: "another-session".to_string(),
+            after: 0,
+            wait_ms: 0,
+            since_version: None,
+        },
+    ))
+    .expect("encode the read");
+    let socket_for_blocking = socket.clone();
+    let sandboxed_payload = payload.clone();
+    let frame = tokio::task::spawn_blocking(move || {
+        from_a_sandbox(
+            socket_for_blocking.as_path(),
+            ControlRequest::QueueWrite(QueueWriteWireRequest {
+                request_id: 21,
+                payload_json: sandboxed_payload,
+            }),
+        )
+    })
+    .await
+    .expect("the sandboxed peer ran");
+    let refusal = match decode(&frame).await {
+        ControlResponse::QueueWrite(r) => {
+            let value = serde_json::from_slice::<Result<serde_json::Value, String>>(&r.result_json)
+                .expect("a QueueWrite result")
+                .expect("a refused read is a typed reply, not an error string");
+            match serde_json::from_value::<QueueWriteReply>(value).expect("a queue write reply") {
+                QueueWriteReply::Refused { kind, message } => {
+                    assert!(!kind.falls_back_to_direct_write(), "{kind:?}");
+                    message
+                }
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        }
+        other => panic!("expected a QueueWrite response, got {other:?}"),
+    };
+    assert!(
+        refusal.contains("a sandboxed process cannot steer a session"),
+        "the read must be refused by the gate, got {refusal:?}"
+    );
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the daemon read a session queue on behalf of a sandboxed peer"
+    );
+
+    // The same read from an unsandboxed process (this one) reaches the writer,
+    // with this process's id.
+    let mut stream: ah_ipc::BoxedIpcStream =
+        Box::new(ah_ipc::connect(&socket).await.expect("connect to the control socket"));
+    ah_server::rpc::client::queue_write_on_stream(&mut stream, payload)
+        .await
+        .expect("an unsandboxed peer's read is served");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let own_pid = i32::try_from(std::process::id()).expect("a pid fits i32");
+    assert_eq!(*peers.lock().expect("peers"), vec![Some(own_pid)]);
 
     let _ = std::io::stdout().flush();
 }

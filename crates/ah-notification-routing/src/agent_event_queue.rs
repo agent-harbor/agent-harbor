@@ -388,6 +388,20 @@ pub struct AgentEventQueue {
     /// instead of opening a write transaction here
     /// ([`crate::queue_forward`]).
     forwarder: Option<Arc<dyn QueueWriteForwarder>>,
+    /// Whether a forwarded call the daemon could not take is made here
+    /// instead (the default), or refused ([`Self::forward_only`]).
+    direct_fallback: bool,
+}
+
+/// The refusal of a forward-only queue or presence ([`AgentEventQueue::forward_only`])
+/// when the daemon did not take a call.
+pub(crate) fn no_direct_route() -> QueueError {
+    QueueError::Daemon {
+        kind: RefusalKind::Unavailable,
+        message: "the daemon did not take the call, and this reader keeps no direct route \
+                  to the queue: the hub keeps it in PostgreSQL"
+            .to_string(),
+    }
 }
 
 impl AgentEventQueue {
@@ -408,6 +422,48 @@ impl AgentEventQueue {
             pool: pool.into(),
             allowlist,
             forwarder: None,
+            direct_fallback: true,
+        }
+    }
+
+    /// A queue that reaches the database only through `forwarder`, for a
+    /// reader on a hub whose queue is in PostgreSQL that holds no connection
+    /// to it (`specs/Agent-Notification-Channel.md` § "Readers use the
+    /// PostgreSQL queue too"). A call the daemon cannot take is refused
+    /// ([`RefusalKind::Unavailable`]), never made on the daemon database.
+    /// Its own pool is a private in-memory database that is never connected
+    /// to: the reads that do not forward are not to be called on it, and one
+    /// that is fails ("no such table") rather than reading a file.
+    pub fn forward_only(forwarder: Arc<dyn QueueWriteForwarder>) -> Self {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .min_connections(0)
+            .max_connections(1)
+            .connect_lazy("sqlite::memory:")
+            .expect("an in-memory SQLite URL parses");
+        Self {
+            pool: QueuePool::Sqlite(pool),
+            allowlist: AdmissionAllowlist::new(),
+            forwarder: Some(forwarder),
+            direct_fallback: false,
+        }
+    }
+
+    /// The forwarder of a forward-only queue ([`Self::forward_only`]), whose
+    /// reads go to the daemon as well.
+    fn forward_only_route(&self) -> Option<&dyn QueueWriteForwarder> {
+        if self.direct_fallback {
+            None
+        } else {
+            self.forwarder.as_deref()
+        }
+    }
+
+    /// Refuse the direct fallback of a forward-only queue.
+    fn direct_allowed(&self) -> Result<(), QueueError> {
+        if self.direct_fallback {
+            Ok(())
+        } else {
+            Err(no_direct_route())
         }
     }
 
@@ -474,6 +530,7 @@ impl AgentEventQueue {
                 };
             }
         }
+        self.direct_allowed()?;
         self.append_directly(org_id, session_id, event).await
     }
 
@@ -711,6 +768,7 @@ impl AgentEventQueue {
                 };
             }
         }
+        self.direct_allowed()?;
         self.supersede_directly(org_id, session_id, prior, event).await
     }
 
@@ -874,6 +932,31 @@ impl AgentEventQueue {
         session_id: &str,
         after: EventId,
     ) -> Result<Vec<NotificationEvent>, QueueError> {
+        if let Some(forwarder) = self.forward_only_route() {
+            // Page through the daemon's forwarded read until nothing more.
+            let mut events = Vec::new();
+            let mut position = after;
+            loop {
+                let Some(answer) = crate::queue_forward::forward_read(
+                    forwarder,
+                    org_id,
+                    session_id,
+                    position,
+                    None,
+                    std::time::Duration::ZERO,
+                )
+                .await?
+                else {
+                    return Err(no_direct_route());
+                };
+                position = answer.events.last().map_or(position, |event| event.id);
+                let more = answer.more && !answer.events.is_empty();
+                events.extend(answer.events);
+                if !more {
+                    return Ok(events);
+                }
+            }
+        }
         queue_dispatch!(&self.pool, |p, d| {
             let after = i64::try_from(after).unwrap_or(i64::MAX);
             let rows = sqlx::query(&d.sql(
@@ -887,6 +970,37 @@ impl AgentEventQueue {
             .bind(session_id)
             .bind(after)
             .bind(RETRACTED_REPLACED)
+            .fetch_all(p)
+            .await?;
+            rows.iter().map(row_to_event).collect()
+        })
+    }
+
+    /// [`Self::read_from`], at most `limit` events: the page a forwarded read
+    /// answers with (`crate::queue_forward::execute_queue_read`), so one
+    /// request never reads a whole long queue into memory.
+    pub async fn read_from_limited(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        after: EventId,
+        limit: usize,
+    ) -> Result<Vec<NotificationEvent>, QueueError> {
+        let after = i64::try_from(after).unwrap_or(i64::MAX);
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        queue_dispatch!(&self.pool, |p, d| {
+            let rows = sqlx::query(&d.sql(
+                "SELECT id, ts, kind, severity, source, summary, follow_up, trust, \
+                        correlation_id, retracted, supersedes \
+                 FROM agent_session_events \
+                 WHERE org_id = ? AND session_id = ? AND id > ? AND retracted <> ? \
+                 ORDER BY id ASC LIMIT ?",
+            ))
+            .bind(org_id)
+            .bind(session_id)
+            .bind(after)
+            .bind(RETRACTED_REPLACED)
+            .bind(limit)
             .fetch_all(p)
             .await?;
             rows.iter().map(row_to_event).collect()
@@ -945,6 +1059,22 @@ impl AgentEventQueue {
     /// The highest id currently in `session_id`'s queue, or
     /// [`NO_EVENT_SEEN`] when it is empty.
     pub async fn latest_id(&self, org_id: &str, session_id: &str) -> Result<EventId, QueueError> {
+        if let Some(forwarder) = self.forward_only_route() {
+            // Nothing past the end: only the lifecycle and the newest id.
+            return match crate::queue_forward::forward_read(
+                forwarder,
+                org_id,
+                session_id,
+                EventId::MAX,
+                None,
+                std::time::Duration::ZERO,
+            )
+            .await?
+            {
+                Some(answer) => Ok(answer.latest),
+                None => Err(no_direct_route()),
+            };
+        }
         queue_dispatch!(&self.pool, |p, d| {
             let max: Option<i64> = sqlx::query_scalar(&d.sql(
                 "SELECT MAX(id) FROM agent_session_events WHERE org_id = ? AND session_id = ?",
@@ -1012,6 +1142,7 @@ impl AgentEventQueue {
                 };
             }
         }
+        self.direct_allowed()?;
         self.retract_directly(org_id, session_id, id).await
     }
 
@@ -1275,6 +1406,7 @@ impl AgentEventQueue {
                 };
             }
         }
+        self.direct_allowed()?;
         self.drain_for_reader_above_directly(org_id, session_id, reader, floors, max_events)
             .await
     }
@@ -1423,6 +1555,16 @@ impl AgentEventQueue {
         floors: &[&str],
         max_events: usize,
     ) -> Result<ReaderPeek, QueueError> {
+        if let Some(forwarder) = self.forward_only_route() {
+            return match crate::queue_forward::forward_peek(
+                forwarder, org_id, session_id, reader, floors, max_events,
+            )
+            .await?
+            {
+                Some(peek) => Ok(peek),
+                None => Err(no_direct_route()),
+            };
+        }
         queue_dispatch!(&self.pool, |p, d| {
             // One snapshot for the cursors, the count and the rows, so they agree
             // with each other.
@@ -1626,6 +1768,7 @@ impl AgentEventQueue {
                 };
             }
         }
+        self.direct_allowed()?;
         self.claim_unless_delivered_elsewhere_directly(
             org_id, session_id, reader, claim, competing, now,
         )
@@ -1772,6 +1915,7 @@ impl AgentEventQueue {
                 };
             }
         }
+        self.direct_allowed()?;
         self.advance_reader_cursor_directly(org_id, session_id, reader, expected, to)
             .await
     }
@@ -1866,8 +2010,9 @@ pub enum ClaimOutcome {
 }
 
 /// What [`AgentEventQueue::peek_for_reader`] found: the next batch for a
-/// reader, not yet claimed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// reader, not yet claimed. Serialized for the forwarded peek
+/// (`crate::queue_forward`, [`crate::QueueWrite::Peek`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReaderPeek {
     /// The reader's position the batch was read from: the `expected` value of
     /// the [`AgentEventQueue::advance_reader_cursor`] that claims it.

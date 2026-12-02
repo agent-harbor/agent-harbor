@@ -431,6 +431,10 @@ pub struct NotificationDrainScope {
     kept_pool: Arc<tokio::sync::OnceCell<ah_notification_routing::QueuePool>>,
     /// How many monitor reads of the queue this endpoint answered.
     queue_reads: Arc<std::sync::atomic::AtomicU64>,
+    /// The route to the daemon that owns the queue; `None` dials the running
+    /// daemon of `database` (tests give an in-process one,
+    /// [`Self::with_daemon_forwarder`]).
+    forwarder: Option<Arc<dyn ah_notification_routing::QueueWriteForwarder>>,
 }
 
 /// A batch a peek showed: the reader's position it was read from, where it
@@ -462,6 +466,26 @@ impl NotificationDrainScope {
             signals: None,
             kept_pool: Arc::default(),
             queue_reads: Arc::default(),
+            forwarder: None,
+        }
+    }
+
+    /// The same scope, reaching its daemon through `forwarder`.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_daemon_forwarder(
+        mut self,
+        forwarder: Arc<dyn ah_notification_routing::QueueWriteForwarder>,
+    ) -> Self {
+        self.forwarder = Some(forwarder);
+        self
+    }
+
+    /// The route to the daemon that owns the queue.
+    fn daemon_route(&self) -> Arc<dyn ah_notification_routing::QueueWriteForwarder> {
+        match &self.forwarder {
+            Some(forwarder) => Arc::clone(forwarder),
+            None => daemon_forwarder(&self.database),
         }
     }
 
@@ -596,6 +620,9 @@ impl NotificationDrainScope {
     /// that owns the database (`specs/Agent-Notification-Channel.md` § "The
     /// daemon is the single writer").
     fn presence(&self, pool: ah_notification_routing::QueuePool) -> MonitorPresence {
+        if self.queue_through_daemon() {
+            return MonitorPresence::forward_only(self.daemon_route());
+        }
         if self.signals.is_some() {
             // In the writing process, which owns the file (as the daemon's
             // route does): written directly.
@@ -619,6 +646,82 @@ impl NotificationDrainScope {
 }
 
 impl NotificationDrainScope {
+    /// Whether this endpoint reaches the queue only through the daemon: it
+    /// runs outside the daemon (a launcher's), on a hub whose queue is in
+    /// PostgreSQL by its queue-location marker, or whose marker cannot be read
+    /// (fail closed). The daemon database holds none of such a hub's queue
+    /// (`specs/Agent-Notification-Channel.md` § "Readers use the PostgreSQL
+    /// queue too").
+    fn queue_through_daemon(&self) -> bool {
+        self.signals.is_none()
+            && !matches!(
+                ah_notification_routing::queue_location::read(&self.database),
+                Ok(ah_notification_routing::queue_location::QueueLocation::DaemonFile)
+            )
+    }
+
+    /// The session's queue through the daemon ([`Self::queue_through_daemon`]):
+    /// a forward-only queue (its reads are the forwarded `read` and `peek`),
+    /// and the session resolved within the scope's organization through a
+    /// forwarded read. With no daemon answering it refuses, and the reader
+    /// retries; it never opens the daemon database.
+    async fn daemon_session_queue(
+        &self,
+    ) -> Result<
+        (
+            AgentEventQueue,
+            ah_notification_routing::ResolvedAgentSession,
+            ah_notification_routing::QueuePool,
+        ),
+        String,
+    > {
+        use ah_notification_routing::{ReadLifecycle, SessionLifecycle};
+        let forwarder = self.daemon_route();
+        let answer = ah_notification_routing::forward_read(
+            forwarder.as_ref(),
+            &self.org_id,
+            &self.session_id,
+            ah_notification_routing::NO_EVENT_SEEN,
+            None,
+            std::time::Duration::ZERO,
+        )
+        .await
+        .map_err(|error| format!("the session queue cannot be read through the daemon: {error}"))?
+        .ok_or_else(|| {
+            "the daemon does not answer, and this hub keeps the notification queue in \
+             PostgreSQL, so this endpoint does not read the daemon database; retry"
+                .to_string()
+        })?;
+        let lifecycle = match answer.lifecycle {
+            ReadLifecycle::NoSuchSession => {
+                return Err(format!(
+                    "the session this endpoint is bound to is not recorded in organization {}",
+                    self.org_id
+                ));
+            }
+            ReadLifecycle::Live => SessionLifecycle::Live,
+            ReadLifecycle::Ended => SessionLifecycle::Ended,
+        };
+        let target = ah_notification_routing::ResolvedAgentSession {
+            session_id: self.session_id.clone(),
+            org_id: self.org_id.clone(),
+            status: String::new(),
+            lifecycle,
+        };
+        // Never connected to: a forward-only queue's presence is forward-only
+        // too (`Self::presence`), so nothing reads or writes through it.
+        let unused = sqlx::sqlite::SqlitePoolOptions::new()
+            .min_connections(0)
+            .max_connections(1)
+            .connect_lazy("sqlite::memory:")
+            .map_err(|error| format!("could not make the endpoint's placeholder pool: {error}"))?;
+        Ok((
+            AgentEventQueue::forward_only(forwarder),
+            target,
+            ah_notification_routing::QueuePool::Sqlite(unused),
+        ))
+    }
+
     /// The session's queue, or why the endpoint cannot reach it.
     async fn queue(
         &self,
@@ -630,6 +733,9 @@ impl NotificationDrainScope {
         ),
         String,
     > {
+        if self.queue_through_daemon() {
+            return self.daemon_session_queue().await;
+        }
         let lookup = if self.signals.is_none() {
             open_session_queue(&self.database, &self.org_id, &self.session_id).await
         } else {
@@ -1574,5 +1680,114 @@ mod tests {
             NotificationDrainScope::new("ses-wiring", "org-wiring", database, DrainReader::Monitor);
         let (_queue, _target, pool) = scope.queue().await.expect("the queue opens");
         assert!(scope.presence(pool).has_forwarder());
+    }
+}
+
+/// A launcher's drain endpoint on a hub whose queue is in PostgreSQL serves
+/// from the daemon, never the daemon database
+/// (`specs/Agent-Notification-Channel.md` § "Readers use the PostgreSQL queue
+/// too", § "The forwarded read"; FHA-M4).
+///
+/// The daemon side is the real hub writer on a real PostgreSQL (`DATABASE_URL`,
+/// the cluster `scripts/with-ephemeral-postgres.sh` starts; the test refuses to
+/// pass without it), and the endpoint is the real scope. The one stand-in is
+/// the transport, `InProcess`, for the reason its module gives. The
+/// `sessions` table is `ah-local-db`'s; the test creates the columns the
+/// session resolver reads.
+#[cfg(test)]
+mod postgres_hub_endpoint_tests {
+    use super::*;
+    use crate::daemon::queue_writer::DaemonQueueWriter;
+    use crate::daemon::queue_writer::test_support::InProcess;
+    use ah_notification_routing::{
+        AdmissionAllowlist, AdmissionClass, EventSeverity, NewEvent, NotificationStore,
+    };
+    const ORG: &str = crate::daemon::queue_writer::test_support::DEFAULT_ORG;
+    const SESSION: &str = "ses_endpoint";
+
+    #[tokio::test]
+    async fn a_launcher_endpoint_on_a_postgres_hub_serves_from_the_daemon() {
+        let hub = crate::daemon::queue_writer::test_support::postgres_hub_with_session(
+            SESSION, "running",
+        )
+        .await;
+        let store = NotificationStore::open_postgres_hub(&hub).await.expect("hub store");
+        let feed = ah_local_db::Database::open_single_owner_postgres(
+            &hub,
+            &ah_local_db::PoolConfig::default(),
+        )
+        .await
+        .expect("the hub's database");
+        let dir = tempfile::tempdir().expect("state directory");
+        let daemon_db = dir.path().join("daemon.sqlite");
+        ah_notification_routing::queue_location::write_postgres(&daemon_db, "hub-test")
+            .expect("the hub's marker");
+        let writer = DaemonQueueWriter::for_hub(&daemon_db, store.queue_pool(), feed);
+
+        let mut allowlist = AdmissionAllowlist::new();
+        allowlist.register(
+            ah_notification_routing::session_finished_kind(),
+            AdmissionClass::SpawnedSessionProgress,
+        );
+        let queue = AgentEventQueue::new(store.queue_pool(), allowlist);
+        for n in 0..3 {
+            queue
+                .append(
+                    ORG,
+                    SESSION,
+                    NewEvent::substrate(
+                        ah_notification_routing::session_finished_kind(),
+                        EventSeverity::Info,
+                        "executor:test",
+                        format!("e{n}"),
+                    ),
+                )
+                .await
+                .expect("append");
+        }
+
+        // An injection reader peeks through the daemon. First: a peek
+        // consumes nothing, and `tui-inject` skips what the hook delivered
+        // into the same agent (`TUI_INJECT_FLOORS`), so after the hook's drain
+        // it would rightly see nothing.
+        let inject = NotificationDrainScope::new(SESSION, ORG, &daemon_db, DrainReader::TuiInject)
+            .with_daemon_forwarder(Arc::new(InProcess::of(Arc::clone(&writer), &daemon_db)));
+        match inject.answer(r#"{"protocol":1,"op":"peek"}"#).await {
+            DrainResponse::Peeked { notices, .. } => {
+                assert_eq!(
+                    notices.iter().map(|n| n.id).collect::<Vec<_>>(),
+                    vec![1, 2, 3]
+                );
+            }
+            other => panic!("the injection reader's peek is served from the daemon: {other:?}"),
+        }
+
+        // The hook drains through the daemon.
+        let hook = NotificationDrainScope::new(SESSION, ORG, &daemon_db, DrainReader::Hook)
+            .with_daemon_forwarder(Arc::new(InProcess::of(Arc::clone(&writer), &daemon_db)));
+        match hook.answer(r#"{"protocol":1}"#).await {
+            DrainResponse::Drained { notices, .. } => {
+                assert_eq!(
+                    notices.iter().map(|n| n.id).collect::<Vec<_>>(),
+                    vec![1, 2, 3]
+                );
+            }
+            other => panic!("the hook's drain is served from the daemon: {other:?}"),
+        }
+        match hook.answer(r#"{"protocol":1}"#).await {
+            DrainResponse::Drained { notices, .. } => assert!(notices.is_empty(), "never twice"),
+            other => panic!("{other:?}"),
+        }
+
+        assert!(
+            !daemon_db.exists(),
+            "the endpoint created {}",
+            daemon_db.display()
+        );
+        let files: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(files, vec![std::ffi::OsString::from("queue-location")]);
     }
 }

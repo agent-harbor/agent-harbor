@@ -1181,6 +1181,36 @@ fn log_daemon_started(pid_file: &DaemonPidFile, isolated: bool) {
     );
 }
 
+/// Write or remove the queue-location marker beside the daemon database at
+/// `database`, at every start (`ah_notification_routing::queue_location`;
+/// `specs/Agent-Notification-Channel.md` § "The queue-location marker"): a
+/// hub whose agent-notification queue is in PostgreSQL says so, so a reader
+/// that finds this daemon gone never reads the file, which holds none of the
+/// queue; a daemon on SQLite removes a marker left from an earlier start.
+///
+/// A failure is logged and does not stop the start. A reader that cannot use
+/// the marker fails closed (it does not fall back to the file), so a marker
+/// that could not be removed costs a SQLite host its no-daemon fallback, and
+/// one that could not be written leaves a PostgreSQL hub's reader as it was
+/// before the marker existed.
+fn record_queue_location(database: &std::path::Path, postgres: bool) {
+    let outcome = if postgres {
+        let deployment_id =
+            std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".to_string());
+        ah_notification_routing::queue_location::write_postgres(database, &deployment_id)
+    } else {
+        ah_notification_routing::queue_location::remove(database)
+    };
+    if let Err(error) = outcome {
+        warn!(
+            marker = %ah_notification_routing::queue_location::marker_path(database).display(),
+            postgres,
+            %error,
+            "could not record where the agent-notification queue is"
+        );
+    }
+}
+
 /// Run the unified per-user server until it shuts down.
 ///
 /// The body is boxed: its future is very large (it holds every listener,
@@ -2048,6 +2078,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         let postgres_hub =
             super::hub_database::HubDatabase::from_process_env(opened_daemon_database())
                 .is_ok_and(|hub| hub.is_single_owner_postgres());
+        record_queue_location(&opened_daemon_database(), postgres_hub);
         (None, None, None, None, postgres_hub.then_some(None))
     } else {
         if !rest_host.is_loopback() && !rest_auth_configured {
@@ -2218,6 +2249,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 "hub state lives in PostgreSQL (single-owner mode)"
             );
         }
+        record_queue_location(&daemon_db_path, hub_database.is_single_owner_postgres());
 
         // Account limits (AL1): import the accounts.toml usage snapshot into
         // the daemon database's limit store, in the background. Idempotent,

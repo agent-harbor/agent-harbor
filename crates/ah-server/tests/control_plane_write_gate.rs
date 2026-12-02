@@ -26,7 +26,9 @@ use ah_core::control_plane_wire::{
     ControlRequest, ControlResponse, QueueWriteWireRequest, SessionWriteWireRequest,
 };
 use ah_notification_routing::queue_forward::{QueueWriteReply, RefusalKind};
-use ah_server::rpc::server::{ControlPeer, QueueWriter, serve_daemon_control_socket};
+use ah_server::rpc::server::{
+    ControlPeer, QueueWriter, SessionWriter, serve_daemon_control_socket,
+};
 use ah_server::test_support::NullTaskManager;
 
 async fn serve(socket: PathBuf, queue_calls: Arc<AtomicUsize>, session_calls: Arc<AtomicUsize>) {
@@ -36,15 +38,21 @@ async fn serve(socket: PathBuf, queue_calls: Arc<AtomicUsize>, session_calls: Ar
             return;
         };
         let peer = ah_ipc::PeerProcess::of_unix_stream(&stream);
-        let counting = |calls: Arc<AtomicUsize>| -> QueueWriter {
+        let counting_queue = |calls: Arc<AtomicUsize>| -> QueueWriter {
+            Arc::new(move |_payload: Vec<u8>, _peer: Option<i32>| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(b"\"Done\"".to_vec()) })
+            })
+        };
+        let counting_session = |calls: Arc<AtomicUsize>| -> SessionWriter {
             Arc::new(move |_payload: Vec<u8>| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async { Ok(b"\"Done\"".to_vec()) })
             })
         };
         let control_peer = ControlPeer::new(peer, None)
-            .with_queue_writer(Some(counting(queue_calls.clone())))
-            .with_session_writer(Some(counting(session_calls.clone())));
+            .with_queue_writer(Some(counting_queue(queue_calls.clone())))
+            .with_session_writer(Some(counting_session(session_calls.clone())));
         tokio::spawn(async move {
             let _ = serve_daemon_control_socket(
                 Arc::new(NullTaskManager),
