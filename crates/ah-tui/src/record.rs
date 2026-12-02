@@ -6,6 +6,24 @@
 // Spawns a command under a PTY, captures output to .ahr file format,
 // and provides a basic viewer for monitoring the session.
 
+/// `tokio::select!` for the live loop (RA-M4b): every branch's body starts by
+/// telling the relay watchdog the loop is running. The loop is parked while
+/// it waits in the select, and an idle loop beats nothing, so a branch that
+/// runs long is what the watchdog sees as a stall. One place does it for
+/// every branch, so a branch added later cannot forget.
+macro_rules! unparked_select {
+    ($unpark:expr; $( $pat:pat = $fut:expr $(, if $guard:expr)? => $body:expr $(,)? )*) => {
+        tokio::select! {
+            $( $pat = $fut $(, if $guard)? => {
+                if let Some(unpark) = &$unpark {
+                    unpark.unpark();
+                }
+                $body
+            } )*
+        }
+    };
+}
+
 use crate::agent_session_loop::run_session_viewer;
 use crate::live_mouse::{AgentMouseTracking, MouseMirror};
 use crate::session_viewer_deps::{AgentSessionDependencies, AgentSessionUiMode};
@@ -13712,8 +13730,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
 
     // The live relay's footer notice is re-evaluated on this tick, which is
     // also the loop's heartbeat while nothing else happens.
-    // RA-M4: the loop's beat is 1 Hz while the terminal holds nothing; the 250 ms
-    // tick that looks for a stall notice runs only while output is held.
+    // RA-M4b: an idle loop beats nothing (the watchdog counts only a loop that
+    // runs). The notice is looked at once a second while a notice is shown or
+    // input the agent has not taken is held, and every 250 ms while output
+    // is held.
     let mut relay_tick = tokio::time::interval(crate::live_relay::RELAY_BEAT_IDLE);
     relay_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut relay_busy_tick = tokio::time::interval(crate::live_relay::RELAY_TICK);
@@ -13722,8 +13742,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // The runway segment's countdown and the hub's account limits
     // (SVSB-AREQ7): a tick asks the hub when its answer is due and redraws
     // the row when an answer arrived or the countdown's minute changed.
-    let mut account_tick = tokio::time::interval(std::time::Duration::from_secs(1));
-    account_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // RA-M4b: no timer of its own. The loop sleeps to the model's next look
+    // (the poll's deadline or the countdown's minute) and wakes on an answer.
 
     // Main event loop - handle PTY events, IPC events, and user input. Re-render only
     // when something happened that could have changed what we display.
@@ -13870,6 +13890,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 now,
             )
         };
+        // The account row: a floor keeps a model that keeps answering "now"
+        // from spinning the loop.
+        let account_due = viewer_setup.as_ref().and_then(|(s, _, _)| {
+            s.account_next_look()
+                .map(|d| std::time::Instant::now() + d.max(std::time::Duration::from_millis(100)))
+        });
+        let account_answers = viewer_setup.as_ref().map(|(s, _, _)| s.account_answers());
         let fusion_due = session_watcher_active.then(|| {
             fusion_schedule.next_look(
                 std::time::Instant::now(),
@@ -13877,7 +13904,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 use_settle_heuristic.then(|| turn_settle.deadline()).flatten(),
             )
         });
-        tokio::select! {
+        // From here the loop waits for an event: the watchdog stops counting
+        // its silence until a branch starts (`unparked_select!`).
+        let relay_unpark = live_relay.as_ref().map(crate::live_relay::LiveRelay::unparker);
+        if let Some(relay) = &live_relay {
+            relay.park();
+        }
+        unparked_select! { relay_unpark;
                     // A frame is owed and its interval has passed: the loop
                     // comes back round and draws it.
                     _ = async {
@@ -15855,7 +15888,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             }
                         }
                     }
-                    _ = relay_tick.tick(), if live_relay.is_some() => {
+                    _ = relay_tick.tick(), if live_relay.as_ref().is_some_and(|relay| relay.needs_notice_ticks()) => {
                         quiet_wake = true;
                         if let (Some(relay), Some((switchable, _, _))) = (live_relay.as_mut(), &mut viewer_setup) {
                             if let Some(notice) = relay.refresh_notice() {
@@ -15865,11 +15898,25 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             }
                         }
                     }
-                    _ = account_tick.tick(), if viewer_setup.is_some() => {
+                    _ = async {
+                        match account_due {
+                            Some(at) => tokio::time::sleep_until(at.into()).await,
+                            None => future::pending::<()>().await,
+                        }
+                    }, if viewer_setup.is_some() => {
                         quiet_wake = true;
                         if let Some((switchable, _, _)) = &mut viewer_setup {
                             needs_redraw |= switchable.tick_account();
                         }
+                    }
+                    // An answer or a pushed change: the redraw below takes the flag.
+                    _ = async {
+                        match &account_answers {
+                            Some(answers) => answers.arrived().await,
+                            None => future::pending::<()>().await,
+                        }
+                    }, if viewer_setup.is_some() => {
+                        quiet_wake = true;
                     }
                     // The terminal took everything queued: draw the frame skipped
                     // while it was busy.

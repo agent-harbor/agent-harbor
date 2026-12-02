@@ -1309,6 +1309,15 @@
       specs/Remote-LLM-Proxy-Account-Selection.md step 4, EWS14 in
       milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org, ledger R73); the code is
       EWS14's, for a later executor.
+    - [ ] D16. The usage feed numbers and counts what it loses (with Status-Row-And-Cost-Meter
+      M2f's proxy deliverables; =crates/llm-api-proxy/src/remote/usage_feed.rs=): each record
+      stamped with its =seq= when produced, the counter kept in =usage-seq.json=, every drop
+      counted in =ah_llm_proxy_usage_feed_dropped_total{reason}=, a batch refused with =400
+      llm_usage_item_invalid= split until the refused item is alone, the body's code and
+      message logged on every non-2xx, and a =400= without a code re-posted once without =seq=
+      (specs/LLM-Request-Capture.md LRC-AREQ1, "Record numbers"). Assigned 2026-12-02 by the
+      selection-and-accounts manager. The hub's half (accepting =seq=, the item error's code
+      and index) is ah-status-row's and lands first; the code waits for it on =agents=.
 
 *** Verification
     - test_name: test_every_turn_is_counted_under_its_class
