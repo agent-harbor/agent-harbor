@@ -1592,6 +1592,7 @@ dependencies = [
  "ah-passthrough-protocol",
  "ah-platform-api",
  "ah-plugin-host",
+ "ah-plugin-protocol",
  "ah-private-desktop",
  "ah-proc-contain",
  "ah-proc-inspect",
