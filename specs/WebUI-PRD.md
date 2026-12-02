@@ -159,8 +159,9 @@ details page.
 
 ### WUI-PHONE-AREQ1: The shell on a phone
 
-_☐ Proposed 2026-12-01 (Phone-PWA PHN-M1, "a narrow-screen layout of the
-shell's navigation"; revised after ux-home's review), approval pending._
+_Approved 2026-12-02 by ZK (Phone-PWA PHN-M1, "a narrow-screen layout of the
+shell's navigation"; revised after ux-home's review, together with the
+Design Brief's `phone` review group; relayed by voice-mgr)._
 
 The shell's narrow widths are already specified: the sidebars show one at a
 time below 808 px and open as full-screen overlays below 584 px
