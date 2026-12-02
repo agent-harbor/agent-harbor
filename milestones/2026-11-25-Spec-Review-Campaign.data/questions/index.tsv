@@ -510,15 +510,15 @@ Q-1109	codetracer-pm	inbox re052/new:8	May the Windows ARM64 production leg acce
 Q-1110	reprobuild-pm	inbox re052/new:9	Where does the root workspace repository's trust anchor come from? (reprobuild-pm, d079 F01)	answered	needs-operator	2026-12-02	2026-12-02
 Q-1111	reprobuild-pm	inbox re052/new:10	Should a freshly cloned `.envrc` be auto-trusted? (reprobuild-pm, d079 F02)	answered	needs-operator	2026-12-02	2026-12-02
 Q-1112	reprobuild-pm	inbox re052/new:11	Is the host Reprobuild executor part of the bootstrap's trusted base? (reprobuild-pm, d079 F07)	answered	needs-operator	2026-12-02	2026-12-02
-Q-1113	agent-harbor	inbox re053/new:1	Jules `--parallel` attempts (d080 F24)	open	needs-operator	2026-12-02	
+Q-1113	agent-harbor	inbox re053/new:1	Jules `--parallel` attempts (d080 F24)	answered	needs-operator	2026-12-02	2026-12-02
 Q-1114	agent-harbor	inbox re053/new:2	Two different voice triggers in one utterance (d082 F4)	answered	needs-operator	2026-12-02	2026-12-02
-Q-1115	agent-harbor	inbox re053/new:3	Resume summary after a checkpoint upgrade (d082 F20)	open	needs-operator	2026-12-02	
+Q-1115	agent-harbor	inbox re053/new:3	Resume summary after a checkpoint upgrade (d082 F20)	answered	needs-operator	2026-12-02	2026-12-02
 Q-1116	agent-harbor	inbox re053/new:4	Session that hangs before its first request (d084 Q1, finding 19)	answered	needs-operator	2026-12-02	2026-12-02
 Q-1117	agent-harbor	inbox re053/new:5	Evidence that an intervention prevented a halt (d084 Q2, finding 20)	answered	needs-operator	2026-12-02	2026-12-02
 Q-1118	agent-harbor	inbox re053/new:6	Completed, unlanded branch in the AREQ ledger (d084 Q3, finding 22)	answered	needs-operator	2026-12-02	2026-12-02
 Q-1119	agent-harbor	inbox re053/new:7	AREQ id allocation and colliding cards (d084 Q4, finding 21)	answered	needs-operator	2026-12-02	2026-12-02
-Q-1120	agent-harbor	inbox re053/new:8	How a capped full listing reaches the tail (d084 Q5, finding 24)	open	needs-operator		
-Q-1121	agent-harbor	inbox re053/new:9	Chat-history AAD and `session_kind` (d084 Q6, finding 26)	open	needs-operator		
+Q-1120	agent-harbor	inbox re053/new:8	How a capped full listing reaches the tail (d084 Q5, finding 24)	answered	needs-operator	2026-12-02	2026-12-02
+Q-1121	agent-harbor	inbox re053/new:9	Chat-history AAD and `session_kind` (d084 Q6, finding 26)	answered	needs-operator	2026-12-02	2026-12-02
 Q-1122	reprobuild-pm	inbox re054/new:1	reprobuild-pm: refuse an undeclared host in `repro infra apply`?	open	needs-operator		
 Q-1123	reprobuild-pm	inbox re054/new:2	reprobuild-pm: refuse a Nim package whose `.nimble` has hooks, or run the hooks?	open	needs-operator		
 Q-1124	codetracer-pm	inbox re054/new:3	codetracer-pm: what does a scoped direnv authorization bind after it is granted?	open	needs-operator		
