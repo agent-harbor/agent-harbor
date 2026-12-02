@@ -530,21 +530,21 @@
    :END:
 
 *** Deliverables
-    - [ ] =ah server db migrate --from <sqlite path> --to <postgres url>= with =--delta-since=, =--verify= and =--reverse=, as in "The copy tool" above. It reads the SQLCipher key the way the server does.
-    - [ ] The table list with each table's delta rule. A table with no safe rule fails the tool.
-    - [ ] The rehearsal procedure, documented in =docs/PostgreSQL-Deployment.md=: a full copy of a backup, an hour of synthetic writes, the delta, verification, the measured stop-to-healthy time, then the reverse delta and a start on SQLite. Each deployment runs it on a copy of its own database before its cutover.
-    - [ ] The daemon upload buffer sized for a stated cutover length (configurable), with a test that a daemon loses no upload across a hub stop of that length.
-    - [ ] Every hub-bound stream of a device classified in =docs/PostgreSQL-Deployment.md= (hub-ha-nixos, 2026-12-02): re-sent from durable local state, bounded in memory, or a refreshing snapshot. Only the LLM proxy's usage backlog is bounded; its bound is derived from the cutover length at a stated rate, never below today's 32,768 items / 32 MiB, by =hub-ha-proxy= after ABG-M1. The recording uploader retries a cutover's =401=, =403= and =404= for =[hub] cutover-buffer= and past it stops visibly, with a durable marker, instead of silently for good.
+    - [X] =ah server db migrate --from <sqlite path> --to <postgres url>= with =--delta-since=, =--verify= and =--reverse=, as in "The copy tool" above. It reads the SQLCipher key the way the server does. (2026-12-02, hub-ha-migrate: =crates/ah-local-db/src/hub_migrate/=, =crates/ah-cli/src/server/db.rs=, =specs/CLI/server.md=; the URL may not carry a password, which comes from =PGPASSWORD= or =~/.pgpass=.)
+    - [X] The table list with each table's delta rule. A table with no safe rule fails the tool. (=hub_migrate/rules.rs=: a table without a rule, and an unclassified table with rows, are refused before anything is written; =--accept-unmigrated= names what the operator knowingly leaves behind.)
+    - [X] The rehearsal procedure, documented in =docs/PostgreSQL-Deployment.md=: a full copy of a backup, an hour of synthetic writes, the delta, verification, the measured stop-to-healthy time, then the reverse delta and a start on SQLite. Each deployment runs it on a copy of its own database before its cutover. (Documented 2026-12-02, "The rehearsal (on a copy, never on the production database)". The run itself is FHA-AG5 below.)
+    - [ ] The daemon upload buffer sized for a stated cutover length (configurable), with a test that a daemon loses no upload across a hub stop of that length. Done for =AhrUploader= (=--remote-server= daemons) on 2026-12-02: =[hub] cutover-buffer=, default =30m=, 1 minute to 24 hours (=specs/Configuration.md=); a hub that is away is retried without limit and its =401=/=403=/=404= for the window (=crates/ah-server/tests/uploader_cutover_refusals.rs=). Required before this is ticked: the same handling in =direct_upstream=, the =[servers.*]= path fleet devices upload through, which still ends a session's upload on a =403= (=hub-ha-history=).
+    - [ ] Every hub-bound stream of a device classified in =docs/PostgreSQL-Deployment.md= (hub-ha-nixos, 2026-12-02): re-sent from durable local state, bounded in memory, or a refreshing snapshot. Only the LLM proxy's usage backlog is bounded; its bound is derived from the cutover length at a stated rate, never below today's 32,768 items / 32 MiB, by =hub-ha-proxy= after ABG-M1. The recording uploader retries a cutover's =401=, =403= and =404= for =[hub] cutover-buffer= and past it stops visibly, with a durable marker, instead of silently for good. Done 2026-12-02: the classification, with both recording upload paths (=direct_upstream= reads =events.ahr= from a persisted acknowledged count, so it holds nothing in memory; =AhrUploader= queues in memory), and =AhrUploader='s refusal handling. Open: the proxy backlog's bound (=hub-ha-proxy=) and =direct_upstream='s refusal handling (deliverable above).
     - [ ] Before any production cutover (FHA-AREQ5): a device daemon restarted during a hub stop replays the unacknowledged tail of each session's =events.ahr=, and the uploader's queue is bounded in memory and refills from the file. Today nothing replays the tail after a restart, so it stays on the device's disk and never reaches the hub; until this lands, the deployment guide says not to restart device daemons during a cutover. Issue: =issues/2026-12-02-the-recording-uploader-holds-a-hub-outage-in-memory-and-a-daemon-restart-drops-the-unacked-tail.org=. Owner: =hub-ha-history= (reassigned from hub-ha-nixos on 2026-12-02), after FHA-M5's uploader commit lands.
 
 *** Verification
     - test_name: migrate_round_trip_preserves_every_row
       description: A fixture database with every table populated is copied to PostgreSQL, written to, reverse-delta'd to SQLite, and both sides hash equal per table.
-      status: pending
+      status: passed (2026-12-02, nixos-ci-bare-002, PostgreSQL 17; =crates/ah-local-db/tests/hub_migrate.rs=, 33 tests, also covering a SQLCipher source and a wrong key, a run killed mid-table resuming, an orphan reference refused before any write, and hub inserts after a copy without an id collision)
     - test_name: migrate_refuses_a_table_without_a_delta_rule
       description: A schema with a table missing from the delta rules makes the tool exit non-zero before copying.
-      status: pending
-    - FHA-AG5 on a production-sized fixture.
+      status: passed (2026-12-02, nixos-ci-bare-002)
+    - FHA-AG5 on a production-sized fixture: pending. The bench host and how the copy is taken await the operator (2026-12-02).
 
 ** FHA-M6: The PostgreSQL pair is a supported NixOS configuration
    :PROPERTIES:
