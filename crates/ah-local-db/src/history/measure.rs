@@ -453,8 +453,6 @@ fn prepared(entry: &SourceEntry) -> PreparedSessionIndex {
         session_id: entry.session_id.clone(),
         payload: entry.payload.clone(),
         sealed: None,
-        tokens: Vec::new(),
-        plain_tokens: Vec::new(),
         source_seq: 0,
     }
 }

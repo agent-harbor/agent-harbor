@@ -94,21 +94,11 @@ use ah_proc_contain::linux::cgroup::kill::{kill_cgroup_atomic, signal_cgroup_pro
 /// The cgroup v2 mount point.
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
-/// How long a case's tree gets after `SIGTERM` before `SIGKILL`.
-const TERM_GRACE: Duration = Duration::from_secs(2);
-
-/// How long the kernel then gets to finish the tree off.
-const KILL_BUDGET: Duration = Duration::from_secs(5);
-
-/// How often the watchdog looks at the clock.
-const WATCHDOG_TICK: Duration = Duration::from_millis(100);
-
-/// How long the watchdog thread gets to notice the case is finished and
-/// return. It polls `finished` every [`WATCHDOG_TICK`], so this is two
-/// orders of magnitude more than it needs; it exists so that the wait is
-/// bounded BY CONSTRUCTION rather than by an argument about the loop, which
-/// is the property this harness is required to have.
-const WATCHDOG_JOIN_BUDGET: Duration = Duration::from_secs(10);
+// The budgets and the verdict are shared with the macOS tier
+// (`crate::bounded_macos`), so there is one place that decides how long a
+// tree gets to die and what "contained" means.
+pub use crate::case::CaseReport;
+use crate::case::{KILL_BUDGET, TERM_GRACE, WATCHDOG_JOIN_BUDGET, WATCHDOG_TICK};
 
 /// Layer 7's facility: the strongest boundary this machine offers, and the
 /// evidence of which one it is.
@@ -435,56 +425,6 @@ pub struct BoundedCase {
     started: Instant,
     state: Arc<CaseState>,
     watchdog: Option<std::thread::JoinHandle<()>>,
-}
-
-/// How a bounded case ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CaseReport {
-    /// The case's name.
-    pub name: String,
-    /// Wall-clock time the case took.
-    pub elapsed: Duration,
-    /// The limit it ran under.
-    pub limit: Duration,
-    /// Whether the watchdog fired (and therefore killed the tree).
-    pub timed_out: bool,
-    /// Processes still in the case's cgroup after the kill budget. Any entry
-    /// here is a layer-7 failure.
-    pub survivors: Vec<u32>,
-    /// Pids the case adopted into its cgroup.
-    pub adopted: Vec<u32>,
-    /// Why the case's watchdog thread could not be stopped within its
-    /// budget, if it could not. `Some` is a layer-7 failure.
-    pub watchdog: Option<String>,
-}
-
-impl CaseReport {
-    /// The layer-7 verdict: a case that overran its limit, or left a
-    /// process behind, has not been contained.
-    pub fn verdict(&self) -> Result<(), String> {
-        if self.timed_out {
-            return Err(format!(
-                "case `{}` exceeded its {}s wall-clock limit and its process tree was killed",
-                self.name,
-                self.limit.as_secs()
-            ));
-        }
-        if !self.survivors.is_empty() {
-            return Err(format!(
-                "case `{}` left {} process(es) alive after the kill budget: {:?}",
-                self.name,
-                self.survivors.len(),
-                self.survivors
-            ));
-        }
-        if let Some(reason) = &self.watchdog {
-            return Err(format!(
-                "case `{}` could not be shut down: {reason}",
-                self.name
-            ));
-        }
-        Ok(())
-    }
 }
 
 impl BoundedCase {

@@ -451,6 +451,27 @@ impl DashboardService {
     /// than behind a viewer that is not reading. If every live viewer was
     /// full, the answer is [`CODE_BUSY`], not `no-viewer`: a viewer does show
     /// the session, it has just not read.
+    /// Delivers `intent` to the live viewers of `session_id`, as
+    /// [`DashboardOp::Deliver`] does, for the server's `viewerIntent` request
+    /// (`specs/REST-Service/API.md`, daemon-channel kind `viewerIntent`). The
+    /// caller is this daemon, which has already checked that the server may
+    /// deliver to the session, so no peer is admitted here.
+    pub fn deliver_to_session(
+        &self,
+        session_id: &str,
+        intent: &ViewerIntent,
+    ) -> Result<DeliverOutcome, DashboardRefusal> {
+        check_session_id(session_id)?;
+        intent
+            .validate()
+            .map_err(|reason| DashboardRefusal::new(CODE_BAD_INTENT, reason))?;
+        let now = self.now_ms();
+        let mut viewers = self.viewers();
+        let gone = viewers.reap(now, self.procs.as_ref());
+        self.forget_outboxes(&gone);
+        self.deliver_to_viewer(&mut viewers, now, session_id, intent)
+    }
+
     fn deliver_to_viewer(
         &self,
         viewers: &mut ViewerRegistry,
@@ -700,6 +721,28 @@ mod tests {
             DashboardOp::ViewerFocus { id: id.to_string() },
         )
         .unwrap();
+    }
+
+    /// The `any` path's delivery reaches the viewer that shows the session and
+    /// no other: a session no viewer shows is `no-viewer`, nothing is sent.
+    #[test]
+    fn a_session_intent_reaches_the_viewer_that_shows_that_session_only() {
+        let svc = service(&[(10, 100), (11, 110)]);
+        let mut conn_a = ConnectionDashboards::new(Some(svc.clone()));
+        let mut conn_b = ConnectionDashboards::new(Some(svc.clone()));
+        let a = register_viewer(&svc, &peer(10), &mut conn_a, "S1");
+        let _b = register_viewer(&svc, &peer(11), &mut conn_b, "S2");
+        let intent = ViewerIntent::Popup {
+            popup: ViewerPopup::Cost,
+        };
+        assert_eq!(
+            svc.deliver_to_session("S1", &intent).unwrap(),
+            DeliverOutcome::Delivered { viewer_id: a }
+        );
+        assert_eq!(
+            svc.deliver_to_session("S3", &intent).unwrap(),
+            DeliverOutcome::NoViewer
+        );
     }
 
     fn deliver_popup(

@@ -193,8 +193,12 @@ When running under `ah agent record`, the checkpoint command detects the `AH_REC
 
 4. **Validate byte offsets**:
    ```bash
-   # Ensure monotonic progression
-   jq -s 'map(.anchor_byte) | sort | . == (. | unique)' recording-*.snapshots.jsonl
+   # Strictly increasing in recording order: `unique` sorts and removes
+   # duplicates, so it equals the original only when the order already holds.
+   # Prints true per recording; [100, 20] and [20, 20] print false.
+   for f in recording-*.snapshots.jsonl; do
+     jq -s 'map(.anchor_byte) | . == unique' "$f"
+   done
    ```
 
 ### Automated Test Assertions

@@ -4943,6 +4943,32 @@ export class ApiClient {
   }
 
   /**
+   * The URL of an answered call's event stream
+   * (`GET /api/v1/voice/calls/{callId}/events`), for an `EventSource`: the
+   * call so far first, then each event as it happens.
+   */
+  voiceCallEventsUrl(callId: string): string {
+    return `${this.baseUrl}/voice/calls/${encodeURIComponent(callId)}/events`;
+  }
+
+  /**
+   * The URL of an answered call's media socket
+   * (`GET /api/v1/voice/calls/{callId}/media?surface=<id>`), for the surface
+   * that answered only. It is an http(s) URL relative to the client's base;
+   * the caller turns it into ws(s) for a `WebSocket`.
+   */
+  voiceCallMediaUrl(callId: string, surfaceId: string): string {
+    return `${this.baseUrl}/voice/calls/${encodeURIComponent(callId)}/media?surface=${encodeURIComponent(surfaceId)}`;
+  }
+
+  /** Hangs up an answered call (`POST /api/v1/voice/calls/{callId}/hangup`, `user_requested`). */
+  async hangUpVoiceCall(callId: string): Promise<void> {
+    await this.request<unknown>(`/voice/calls/${encodeURIComponent(callId)}/hangup`, {
+      method: 'POST',
+    });
+  }
+
+  /**
    * Responds to a ring from `surface`: a call request through its `accept`
    * or `decline` route, an urgent call through `respond`. The first response
    * wins; a later one gets the hub's `409`, which is returned as
@@ -6322,7 +6348,7 @@ export class ApiClient {
    *
    * @returns The effective default set and installed store
    */
-  async listExtras(): Promise<ExtensionsListResponse> {
+  async listExtensions(): Promise<ExtensionsListResponse> {
     return this.request('/extensions');
   }
 
@@ -6486,7 +6512,7 @@ export class ApiClient {
 
   /**
    * Browses the Extensions PUBLISHED in a Marketplace registry — the registry
-   * catalog counterpart to {@link listExtras} (which lists the local store).
+   * catalog counterpart to {@link listExtensions} (which lists the local store).
    *
    * Backed by `GET /api/v1/marketplace/extensions`. Each returned Extension carries its
    * available versions, publisher id, and the latest version's declared
@@ -6522,7 +6548,7 @@ export class ApiClient {
    *
    * @returns The paid Extension SKU catalog
    */
-  async listExtraCatalog(): Promise<ExtensionSku[]> {
+  async listExtensionCatalog(): Promise<ExtensionSku[]> {
     return this.request('/catalog/extras');
   }
 
@@ -6554,7 +6580,7 @@ export class ApiClient {
    * @param sku - The self-serve `extra-*` SKU to purchase
    * @returns Checkout session URL and ID
    */
-  async createExtraCheckout(orgId: string, sku: string): Promise<CheckoutSessionResponse> {
+  async createExtensionCheckout(orgId: string, sku: string): Promise<CheckoutSessionResponse> {
     return this.requestWithCookies(
       `/orgs/${encodeURIComponent(orgId)}/extras/${encodeURIComponent(sku)}/checkout`,
       { method: 'POST' },

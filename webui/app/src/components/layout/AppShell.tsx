@@ -43,6 +43,9 @@ import { createLiveWorkspaceSidebarServices, sharedHomeApi } from '../sidebar/li
 import { treeSearchCompletions } from '../sidebar/tree-search';
 import { readExecutorSummary, type ExecutorSummaryService } from '../../services/executor-summary';
 import { RingToast } from '../calls/RingToast';
+import { ActiveCall } from '../calls/ActiveCall';
+import { createLiveCallsServices } from '../calls/live-services';
+import type { AnsweredCallServices } from '../../lib/voice/calls/answered';
 import { createRingsVM, type AnsweredCall, type CallsServices } from '../../lib/voice/calls/rings';
 
 export interface AppShellViewProps {
@@ -72,24 +75,51 @@ export interface AppShellViewProps {
    */
   calls?: CallsServices | undefined;
   /**
-   * Called with the call an answer from this tab opened; its page takes it over.
-   * The live shell passes both once the call's page exists (VCP-M1d): an answer
-   * opens the microphone, so a ring with nowhere to take the call is not shown.
+   * The services of a call this tab answers: with them the shell holds the
+   * call, its panel and its bar (WCALL-AREQ4: the call belongs to the shell,
+   * not to the page). Absent: an answer is only reported to `onCallAnswered`.
    */
+  answeredCalls?: AnsweredCallServices | undefined;
+  /** Called with the call an answer from this tab opened. */
   onCallAnswered?: ((call: AnsweredCall) => void) | undefined;
   children: JSX.Element;
 }
 
-/** The shell's one ring toast, over its own rings ViewModel. */
+/**
+ * The shell's one ring toast, over its own rings ViewModel, and the call this
+ * tab answered, which the shell holds across pages (WCALL-AREQ4).
+ */
 function ShellRings(props: {
   services: CallsServices;
+  answeredCalls?: AnsweredCallServices | undefined;
+  /** The shell's bottom band, where the collapsed call bar goes. */
+  band?: () => HTMLElement | undefined;
   onCallAnswered?: ((call: AnsweredCall) => void) | undefined;
 }): JSX.Element {
+  const [active, setActive] = createSignal<AnsweredCall | undefined>();
   const vm = createRingsVM(props.services, {
-    onAnswered: call => props.onCallAnswered?.(call),
+    onAnswered: call => {
+      if (props.answeredCalls) setActive(call);
+      else call.releaseMicrophone();
+      props.onCallAnswered?.(call);
+    },
   });
   onCleanup(() => vm.dispose());
-  return <RingToast vm={vm} />;
+  return (
+    <>
+      <RingToast vm={vm} />
+      <Show when={props.answeredCalls && active()} keyed>
+        {call => (
+          <ActiveCall
+            answered={call}
+            services={props.answeredCalls!}
+            barMount={props.band}
+            onDismiss={() => setActive(undefined)}
+          />
+        )}
+      </Show>
+    </>
+  );
 }
 
 /** A side panel's name as its full-screen overlay's title ("inspector" → "Inspector"). */
@@ -121,6 +151,10 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
   const sidebar = untrack(() => props.sidebar);
   // The calls' services, likewise once: one ring stream per tab.
   const calls = untrack(() => props.calls);
+  const answeredCalls = untrack(() => props.answeredCalls);
+  // The bottom band's element: the collapsed call bar is portalled into it,
+  // so it is a row above the status bar on every page (WCALL-AREQ4).
+  const [band, setBand] = createSignal<HTMLElement | undefined>();
   // The user's choice per sidebar, the same on every page (TOP-66): read again
   // whenever a page of the shell's bar opens, since a page with its own bar
   // (task, home, conversation) may have changed it meanwhile.
@@ -210,6 +244,7 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
   return (
     <ShellSidePanelContext.Provider value={host}>
       <AppFrame
+        band={<div ref={setBand} class="shrink-0" data-testid="app-shell-band" />}
         navbar={
           <Show when={shellBar()}>
             <Navbar
@@ -257,7 +292,14 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
       </AppFrame>
       {/* Outside the frame's bar switch, so a page with its own bar rings too. */}
       <Show when={calls}>
-        {services => <ShellRings services={services()} onCallAnswered={props.onCallAnswered} />}
+        {services => (
+          <ShellRings
+            services={services()}
+            answeredCalls={answeredCalls}
+            band={band}
+            onCallAnswered={props.onCallAnswered}
+          />
+        )}
       </Show>
     </ShellSidePanelContext.Provider>
   );
@@ -287,6 +329,9 @@ export function AppShell(props: AppShellProps): JSX.Element {
         search={search}
         executors={executors}
         sidebar={createLiveWorkspaceSidebarServices(path => navigate(path), undefined, executors)}
+        // A call rings on every page and, once answered here, stays with the
+        // shell across pages (WCALL-AREQ1, WCALL-AREQ4).
+        {...createLiveCallsServices()}
       >
         {props.children}
       </AppShellView>

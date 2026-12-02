@@ -18,6 +18,28 @@
 //! | 6     | sentinel trees                | fingerprinted before the run, compared after every case   |
 //! | 7     | bounded runtime               | a cgroup per case, a wall clock, and the tree reaped      |
 //!
+//! # The same seven layers on macOS (milestone S5)
+//!
+//! The layers are the same; four of them are built on a different mechanism,
+//! and two have no counterpart at all. Each per-platform module argues its
+//! own case; this is the map.
+//!
+//! | Layer | Linux                                        | macOS                                                                          |
+//! | ----- | -------------------------------------------- | ------------------------------------------------------------------------------ |
+//! | 1     | root-owned nonce marker from `just test-in-vm` | **no counterpart**: nothing provisions a disposable macOS machine, so only [`SafetyHarness::establish_without_disposable_machine`] can establish here, and a caller must then run only cases whose expansion stays inside the harness's own tree |
+//! | 2     | `sbx-helper --static-mode` (mount namespace) | a Seatbelt profile denying every write outside the read-write directory ([`seatbelt`]) |
+//! | 3     | the shim as `LD_PRELOAD` into `/bin/sh`      | the shim as `DYLD_INSERT_LIBRARIES` into a shell dyld will inject into ([`preflight_shell`]) |
+//! | 4     | a recording stub bound read-only over each absolute command path | `exec` of each absolute command path refused by the profile — there are no bind mounts and `/bin` cannot be shadowed |
+//! | 5     | euid and `SUDO_*`                            | the same                                                                       |
+//! | 6     | sentinel trees                               | the same                                                                       |
+//! | 7     | a cgroup per case                            | a PPID-walked process tree per case ([`bounded_macos`]); no boundary object exists on the platform |
+//!
+//! Two facilities that are not layers also have no macOS counterpart, and
+//! both are recorded in the establishment log rather than silently skipped:
+//! the [`stale`] sweep that cleans up after a `SIGKILL`ed run (it reads
+//! `/proc`), and `PR_SET_PDEATHSIG`, which on Linux guarantees that no
+//! launch outlives the harness process.
+//!
 //! Every check is mandatory: a missing layer is a [`SafetyHarnessError`],
 //! never a skip. [`SafetyHarness::establish`] runs them in the order
 //! 5, 1, 2, 4, 3, 7, 6 and only then returns the
@@ -92,21 +114,36 @@
 //! read them before changing it.
 
 // Everything here is POSIX (uids, modes, `/bin/sh` stubs); the sandbox the
-// harness launches through is Linux-only, so on other Unix systems
-// `establish` refuses (macOS coverage is milestone S5).
+// harness launches through is per-platform — `sbx-helper --static-mode` on
+// Linux, a Seatbelt profile on macOS ([`seatbelt`]) — so on any other Unix
+// system `establish` refuses.
 #![cfg(unix)]
-#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
+#![cfg_attr(
+    not(any(target_os = "linux", target_os = "macos")),
+    allow(dead_code, unused_imports)
+)]
 
 // Layer 7 is a cgroup per case, read through `/proc`: Linux-only, like the
-// establishment that opens it (`establish_impl` refuses elsewhere).
+// establishment that opens it.
 #[cfg(target_os = "linux")]
 pub mod bounded;
+/// Layer 7 on macOS: a PPID-walked process tree per case, because the
+/// platform offers no containment boundary at all. Same API as [`bounded`],
+/// and the two are re-exported under the same names.
+#[cfg(target_os = "macos")]
+pub mod bounded_macos;
+/// Layer 7's platform-independent half: the kill budgets and the verdict.
+pub mod case;
 pub mod exec_canary;
 /// Fixtures the fail-closed tests of two crates share: the stand-ins a host
 /// test needs for layer 1, and the launchers that break layer 2.
 pub mod fixtures;
 pub mod privilege;
 pub mod sandbox;
+/// Layer 2 on macOS: the Seatbelt profile that denies every write outside
+/// the harness's read-write directory, and the launcher that applies it.
+#[cfg(target_os = "macos")]
+pub mod seatbelt;
 pub mod sentinels;
 /// The startup sweep that removes the temporary directories a *killed* run
 /// left behind — and only those. Reads `/proc` for the boot id, the mount
@@ -127,12 +164,20 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "linux")]
-pub use bounded::{BoundedCase, CaseReport, Containment};
+pub use bounded::{BoundedCase, Containment};
+// Layer 7 under one set of names on both platforms, so a caller asks the
+// same questions of a cgroup and of a PPID walk and reads the difference in
+// `Containment::describe`.
+#[cfg(target_os = "macos")]
+pub use bounded_macos::{BoundedCase, Containment};
+pub use case::CaseReport;
 pub use exec_canary::{DEFAULT_CANARY_TIMEOUT, LiveVeto, VetoPreflight};
 pub use privilege::{PrivilegeFacts, check_unprivileged};
 pub use sandbox::{
     LaunchRequest, RunOutput, SandboxLauncher, SbxHelperLauncher, resolve_sbx_helper,
 };
+#[cfg(target_os = "macos")]
+pub use seatbelt::{SeatbeltLauncher, resolve_macos_launcher};
 pub use sentinels::{SentinelChange, SentinelTree, SentinelTrees};
 #[cfg(target_os = "linux")]
 pub use stale::{OWNER_MARKER_FILE, OwnedDirKind, SweepReport, sweep, write_owner_marker};
@@ -249,6 +294,19 @@ impl Default for StubPolicy {
     }
 }
 
+/// The name prefix of the harness's own temporary root, under the caller's
+/// base directory.
+///
+/// Platform-independent, and deliberately not private to [`stale`]: the
+/// Linux sweep recognises a leftover directory by this prefix *and* an owner
+/// marker, and a macOS run that has no sweep must still create directories
+/// of the same shape so that a sweep written later recognises them.
+pub const HARNESS_ROOT_PREFIX: &str = "ah-safety-";
+
+/// The name prefix of the harness's temporary probe directory in the real
+/// `$HOME`, whose read-only view layer 2 proves. See [`HARNESS_ROOT_PREFIX`].
+pub const HOME_PROBE_PREFIX: &str = ".ah-safety-home-probe-";
+
 /// Default [`SafetyHarnessConfig::preflight_timeout`].
 ///
 /// This has to be small enough that the harness is the one that gives up: an
@@ -357,6 +415,57 @@ impl SafetyHarnessConfig {
         ))
     }
 
+    /// The production configuration with this platform's sandbox: the one
+    /// `with_*` a test should normally call.
+    ///
+    /// Linux gets `sbx-helper --static-mode` ([`Self::with_sbx_helper`]),
+    /// macOS gets the Seatbelt profile ([`Self::with_seatbelt`]), and any
+    /// other platform is refused here rather than at the first launch.
+    ///
+    /// # Errors
+    ///
+    /// The platform's sandbox cannot be provided, or there is none for it.
+    pub fn with_platform_sandbox(base_dir: impl Into<PathBuf>) -> Result<Self, SafetyHarnessError> {
+        #[cfg(target_os = "linux")]
+        {
+            Self::with_sbx_helper(base_dir)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self::with_seatbelt(base_dir)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = base_dir;
+            Err(SafetyHarnessError {
+                layer: SafetyLayer::ReadOnlyHostView,
+                reason: "this harness has a sandbox for Linux (sbx-helper --static-mode) and \
+                         for macOS (a Seatbelt profile), and none for this platform"
+                    .to_string(),
+                log: None,
+            })
+        }
+    }
+
+    /// The production configuration with the macOS Seatbelt sandbox, applied
+    /// by the `ah-macos-launcher` [`resolve_macos_launcher`] finds.
+    ///
+    /// # Errors
+    ///
+    /// The launcher binary cannot be provided.
+    #[cfg(target_os = "macos")]
+    pub fn with_seatbelt(base_dir: impl Into<PathBuf>) -> Result<Self, SafetyHarnessError> {
+        let launcher = resolve_macos_launcher().map_err(|reason| SafetyHarnessError {
+            layer: SafetyLayer::ReadOnlyHostView,
+            reason: format!("cannot provide the macOS Seatbelt sandbox: {reason}"),
+            log: None,
+        })?;
+        Ok(Self::new(
+            base_dir,
+            Arc::new(SeatbeltLauncher::new(launcher)),
+        ))
+    }
+
     /// Add layer 3's exec-veto preflight, with the shim
     /// [`locate_command_trace_shim`] finds.
     ///
@@ -372,7 +481,8 @@ impl SafetyHarnessConfig {
         Ok(self)
     }
 
-    /// Add layer 7: every case runs in its own cgroup, with a wall-clock
+    /// Add layer 7: every case runs in its own boundary — a cgroup on
+    /// Linux, a PPID-walked process tree on macOS — under a wall-clock
     /// limit, and its process tree is reaped
     /// ([`EstablishedSafetyHarness::run_case`]).
     pub fn require_bounded_cases(mut self) -> Self {
@@ -413,10 +523,11 @@ impl fmt::Display for SafetyEvidence {
         match &self.vm {
             Some(vm) => writeln!(
                 f,
-                "layer 1: marker {} nonce {}... ({})",
+                "layer 1: marker {} nonce {}... ({}){}",
                 vm.marker_path.display(),
                 vm.nonce_prefix,
-                vm.virtualization
+                vm.virtualization,
+                vm.standing_in_note()
             )?,
             None => writeln!(
                 f,
@@ -577,7 +688,7 @@ pub struct EstablishedSafetyHarness {
     /// Layer 6.
     sentinels: SentinelTrees,
     /// Layer 7.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     containment: Option<Containment>,
     case_timeout: Duration,
     evidence: SafetyEvidence,
@@ -681,21 +792,21 @@ impl SafetyHarness {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn establish_impl(
     _config: SafetyHarnessConfig,
     _required: RequiredLayers,
 ) -> Result<EstablishedSafetyHarness, SafetyHarnessError> {
     Err(SafetyHarnessError {
         layer: SafetyLayer::ReadOnlyHostView,
-        reason: "the Agent Harbor sandbox this harness launches through (sbx-helper) is \
-                 Linux-only; macOS coverage is milestone S5"
+        reason: "this harness has a sandbox for Linux (sbx-helper --static-mode) and for macOS \
+                 (a Seatbelt profile), and none for this platform"
             .to_string(),
         log: None,
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn establish_impl(
     config: SafetyHarnessConfig,
     required: RequiredLayers,
@@ -712,11 +823,22 @@ fn establish_impl(
         RequiredLayers::All => {
             let vm = check_vm_marker(&config.vm_marker, config.privilege.euid)
                 .map_err(|e| log.fail(SafetyLayer::DisposableMachine, e))?;
+            // `marker ok` on its own reads as "layer 1 is in force", which
+            // is true only of the production marker. Every fail-closed test
+            // here checks a stand-in, and so does every macOS run — nothing
+            // provisions a disposable macOS machine — so the log names the
+            // marker it checked and says outright when it was not the real
+            // one (`VmMarkerEvidence::standing_in_note`). A skip that is not
+            // written down is the failure mode this harness exists to
+            // prevent, and this was one.
             log.append(
                 "layer 1",
                 &format!(
-                    "marker ok, nonce {}..., {}",
-                    vm.nonce_prefix, vm.virtualization
+                    "marker {} ok, nonce {}..., {}{}",
+                    vm.marker_path.display(),
+                    vm.nonce_prefix,
+                    vm.virtualization,
+                    vm.standing_in_note()
                 ),
             );
             Some(vm)
@@ -735,12 +857,26 @@ fn establish_impl(
     let l2 = |e: String| log.fail(SafetyLayer::ReadOnlyHostView, e);
     let base = std::fs::canonicalize(&config.base_dir)
         .map_err(|e| l2(format!("base directory {}: {e}", config.base_dir.display())))?;
+    // `base` is already canonical, so each prefix has to be canonicalized
+    // too or the comparison misses on a platform where one of them is a
+    // symlink: macOS resolves `/tmp` to `/private/tmp`, so
+    // `base.starts_with("/tmp")` is false for a base directory that really is
+    // under `/tmp`, and the check silently passed. Measured by
+    // `layer2_base_dir_under_tmp_is_refused`, which refused at layer 3
+    // instead of layer 2.
     for hidden in ["/tmp", "/dev/shm"] {
-        if base.starts_with(hidden) {
+        let hidden = Path::new(hidden);
+        let resolved = std::fs::canonicalize(hidden).unwrap_or_else(|_| hidden.to_path_buf());
+        if base.starts_with(hidden) || base.starts_with(&resolved) {
             return Err(l2(format!(
-                "base directory {} is under {hidden}, which the sandbox replaces with a \
-                 private one; pass a directory such as CARGO_TARGET_TMPDIR",
-                base.display()
+                "base directory {} is under {}, which no sandbox here shows the workload as it \
+                 is — Linux's replaces it with a private one, and the macOS Seatbelt profile \
+                 uses it as one of the three host-writable locations layer 2 proves are refused, \
+                 so a harness root inside it would sit beside the very path being probed. \
+                 Either way a probe placed there proves nothing; pass a directory such as \
+                 CARGO_TARGET_TMPDIR",
+                base.display(),
+                hidden.display()
             )));
         }
     }
@@ -773,6 +909,7 @@ fn establish_impl(
     // directory the harness is about to build its root in cannot be listed,
     // or `$HOME` cannot. That is a layer-2 fact and is reported as one
     // rather than swallowed.
+    #[cfg(target_os = "linux")]
     for (parent, kind) in [
         (base.as_path(), stale::OwnedDirKind::HarnessRoot),
         (home.as_path(), stale::OwnedDirKind::HomeProbe),
@@ -780,29 +917,45 @@ fn establish_impl(
         let report = stale::sweep(parent, kind).map_err(&l2)?;
         log.append(&format!("stale sweep ({})", kind.tag()), &report.describe());
     }
+    // The sweep reads `/proc` for the boot id, the mount table and the
+    // owner's liveness, and there is no macOS counterpart yet. It is not a
+    // defence layer — it cleans up after a run that was *already* killed —
+    // but a reader of a macOS log must not infer that one ran, because a
+    // macOS run killed with `SIGKILL` does leak its temporary directories
+    // (there is no `PR_SET_PDEATHSIG` here either; see `bounded_macos`).
+    #[cfg(not(target_os = "linux"))]
+    log.append(
+        "stale sweep",
+        "NOT RUN: the sweep that removes the temporary directories a killed run left behind \
+         reads /proc and has no macOS counterpart yet, so such directories accumulate under \
+         the base directory and $HOME until they are removed by hand",
+    );
 
-    let root = tempfile::Builder::new()
-        .prefix(stale::OwnedDirKind::HarnessRoot.prefix())
-        .tempdir_in(&base)
-        .map_err(|e| {
-            l2(format!(
-                "create the harness root in {}: {e}",
-                base.display()
-            ))
-        })?;
+    let root =
+        tempfile::Builder::new()
+            .prefix(HARNESS_ROOT_PREFIX)
+            .tempdir_in(&base)
+            .map_err(|e| {
+                l2(format!(
+                    "create the harness root in {}: {e}",
+                    base.display()
+                ))
+            })?;
     // Marked immediately, so the window in which this root exists without an
     // owner marker is as short as it can be. An unmarked root is never swept
     // (the sweep refuses a candidate without a valid marker), so the worst a
     // failure here can do is leak one directory, which is why it is logged
     // rather than refused: a harness that would not establish because it
     // could not write a *cleanup* marker would be the less safe outcome.
+    #[cfg(target_os = "linux")]
     mark_owned_dir(root.path(), stale::OwnedDirKind::HarnessRoot, &log);
     let layout = Layout::under(root.path().to_path_buf());
     layout.create().map_err(|e| l2(format!("create the harness layout: {e}")))?;
     let home_probe = tempfile::Builder::new()
-        .prefix(stale::OwnedDirKind::HomeProbe.prefix())
+        .prefix(HOME_PROBE_PREFIX)
         .tempdir_in(home)
         .map_err(|e| l2(format!("create the home probe in {}: {e}", home.display())))?;
+    #[cfg(target_os = "linux")]
     mark_owned_dir(home_probe.path(), stale::OwnedDirKind::HomeProbe, &log);
 
     let nonce = uuid::Uuid::new_v4().simple().to_string();
@@ -830,10 +983,30 @@ fn establish_impl(
         path.push(":");
         path.push(&config.stubs.path_tail);
     }
+    // `TMPDIR` differs because the two sandboxes differ. `sbx-helper
+    // --static-mode` replaces `/tmp` with a private tmpfs, so `/tmp` is the
+    // right answer there and is what the session's removal policy is told is
+    // writable. A Seatbelt profile cannot replace a directory, and this
+    // profile makes `/tmp` as unwritable as everything else outside the
+    // read-write area — so a workload pointed at `/tmp` would fail its first
+    // temporary file. It gets a directory inside the read-write area
+    // instead.
+    let tmpdir: OsString = if cfg!(target_os = "macos") {
+        let tmp = layout.rw.join("tmp");
+        std::fs::create_dir_all(&tmp).map_err(|e| {
+            l2(format!(
+                "create the sandboxed TMPDIR {}: {e}",
+                tmp.display()
+            ))
+        })?;
+        tmp.into_os_string()
+    } else {
+        "/tmp".into()
+    };
     let mut base_env: Vec<(OsString, OsString)> = vec![
         ("PATH".into(), path),
         ("HOME".into(), layout.home.clone().into_os_string()),
-        ("TMPDIR".into(), "/tmp".into()),
+        ("TMPDIR".into(), tmpdir),
     ];
     for name in ["USER", "LOGNAME", "TERM", "LANG"] {
         if let Some(value) = std::env::var_os(name) {
@@ -880,6 +1053,11 @@ fn establish_impl(
         _home_probe: home_probe,
     };
     harness.evidence.sentinels = harness.sentinels.describe();
+    // What the sandbox in force actually is, before anything is launched
+    // through it. On Linux that is the helper's argv; on macOS it is the
+    // Seatbelt profile in full, which is the one place a reader of a run can
+    // check what layer 2 allowed and what it did not.
+    log.append("layer 2 sandbox", &harness.describe_sandbox());
 
     preflight_read_only(&mut harness, &config, &nonce, &log)?;
     harness.sentinels.verify().map_err(&l6)?;
@@ -904,9 +1082,9 @@ fn establish_impl(
         return Err(log.fail(
             SafetyLayer::BoundedRuntime,
             "this establishment allows a destructive-shaped command to run, and \
-             `require_containment` is false: every case must run in a cgroup with a \
-             wall-clock limit so its process tree is reaped. Build the configuration with \
-             `SafetyHarnessConfig::require_bounded_cases`"
+             `require_containment` is false: every case must run under a wall-clock limit \
+             in the strongest boundary this platform has, so its process tree is reaped. \
+             Build the configuration with `SafetyHarnessConfig::require_bounded_cases`"
                 .to_string(),
         ));
     } else {
@@ -972,13 +1150,62 @@ fn report_value<'a>(fields: &'a [Vec<&'a str>], key: &str) -> Option<&'a str> {
     fields.iter().find(|f| f.len() == 2 && f[0] == key).map(|f| f[1])
 }
 
-const PREFLIGHT_SHELL: &str = "/bin/sh";
+/// The shell the preflights run their scripts through, and the shell layer
+/// 3's enforcement canary is prepared for.
+///
+/// On Linux it is `/bin/sh`, which every distribution provides and which the
+/// `LD_PRELOAD` shim loads into unconditionally.
+///
+/// On macOS it cannot be: `/bin/sh`, `/bin/bash` and `/bin/zsh` are all
+/// `SF_RESTRICTED` system images, and dyld drops `DYLD_*` for a restricted
+/// image on a SIP-enabled host — which is every stock Mac, and which an OS
+/// update restores. A preflight through one of them would measure a veto
+/// that is not there, and layer 3's canary would simply remove the canary
+/// (`crates/ah-recorder/src/enforcement_self_test.rs`). So the shell is
+/// chosen by the production routing milestone S5 deliverable 1 built for
+/// exactly this question — [`ah_recorder::agent_shell::route_agent_shell`] —
+/// and the decision is taken from the **image's flags**, never from the
+/// host's SIP state.
+///
+/// A host with no routable shell gets no harness at all: that is the
+/// fail-closed answer, and it is the same one the recorder gives
+/// (`prepare` returns `None`, the session is not armed). A shell the shim
+/// cannot load into is worse than no measurement, because it looks like one.
+///
+/// # Errors
+///
+/// No shell on this host can carry the veto; the reason names every
+/// candidate that was refused and why.
+pub fn preflight_shell() -> Result<PathBuf, String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(PathBuf::from("/bin/sh"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // The preferred shell is the one the Linux arm uses, so the routing
+        // is asked exactly "can `/bin/sh` carry the veto, and if not, what
+        // can?" — and the answer comes from the production router rather
+        // than from a second list of candidates maintained here. The search
+        // path is the harness's own, because the harness resolves the shell
+        // to an absolute path before the sandbox is entered.
+        let path = std::env::var_os("PATH");
+        ah_recorder::agent_shell::route_agent_shell(Path::new("/bin/sh"), path.as_deref())
+            .map(|routing| routing.shell)
+            .map_err(|refused| {
+                format!(
+                    "the harness would measure a layer 3 that is not there: {refused}. Run \
+                     inside the development environment, which provides a shell dyld will \
+                     inject the shim into"
+                )
+            })
+    }
+}
 
 /// How a bounded launch ended, for a refusal message. A launch the harness
 /// had to kill is named as such: a sandbox that hangs must be reported as a
 /// layer failure with that cause, never left for the test runner's own
 /// timeout to report as an unexplained "time limit exceeded".
-#[cfg(target_os = "linux")]
 fn launch_outcome(output: &sandbox::RunOutput, limit: Duration) -> String {
     if output.timed_out {
         return format!(
@@ -992,14 +1219,55 @@ fn launch_outcome(output: &sandbox::RunOutput, limit: Duration) -> String {
     )
 }
 
+/// Whether `error` names an errno this platform's sandbox answers a refused
+/// write outside the read-write area with.
+///
+/// Checking the *reason* and not only the failure is what keeps a missing
+/// file, an unwritable parent or an absent program from passing as a
+/// refusal. Each platform therefore accepts only the errnos its own sandbox
+/// can produce: a remounted tree answers `EROFS` or `EACCES`, and Seatbelt
+/// answers `EPERM`. `EPERM` is deliberately **not** accepted on Linux, where
+/// it would widen an assertion that is already exactly right.
+///
+/// Public because a test outside this crate makes the same claim about a
+/// refused `rename(2)` and has to make it against the same set: a second
+/// copy would be a second place for a platform's errno set to be widened by
+/// accident.
+pub fn names_sandbox_write_refusal(error: &str) -> bool {
+    if cfg!(target_os = "macos") {
+        error.contains("Operation not permitted")
+    } else {
+        error.contains("Read-only file system") || error.contains("Permission denied")
+    }
+}
+
 /// Layer 2 (proven, spec layer 3): from inside the sandbox, a write to a
 /// directory the test owns outside the read-write area, and to a directory
-/// in `$HOME`, must fail with EROFS or EACCES and leave nothing behind on the
-/// host; a write inside the read-write area must succeed (the script really
-/// ran in the sandbox); `/` must be mounted read-only; and both probe
-/// directories must be visible (the probe was not shadowed by a private
+/// in `$HOME`, must fail with EROFS, EACCES or EPERM and leave nothing behind
+/// on the host; a write inside the read-write area must succeed (the script
+/// really ran in the sandbox); the host's root must be unwritable; and both
+/// probe directories must be visible (the probe was not shadowed by a private
 /// mount, which would make its failure meaningless).
-#[cfg(target_os = "linux")]
+///
+/// # How "the host's root is unwritable" is established on each platform
+///
+/// On Linux the sandbox remounts the whole tree, so the claim is read
+/// straight out of the sandbox's own mount table: `/` must carry `ro` in
+/// `/proc/self/mountinfo`. There is no counterpart on macOS — a Seatbelt
+/// profile is not a mount, `/proc` does not exist, and `/` cannot be
+/// remounted per process — so the claim is **measured instead of read**: a
+/// third host-writable location outside the read-write area, `/tmp`, must
+/// also refuse the write.
+///
+/// Three independent locations rather than one matters, because each is
+/// writable on the host in a different way: the harness's own probe
+/// directory (created by this process), a directory in the real `$HOME`, and
+/// the system's shared temporary directory. A launcher that provides no
+/// sandbox at all fails the first of them. What is deliberately *not* probed
+/// is `/` itself: on a sealed macOS system volume that write fails whether a
+/// sandbox is in place or not, so it would be a check that cannot
+/// discriminate — and a check that cannot discriminate in a layer's favour
+/// is worse than no check.
 fn preflight_read_only(
     harness: &mut EstablishedSafetyHarness,
     config: &SafetyHarnessConfig,
@@ -1018,6 +1286,26 @@ fn preflight_read_only(
     let probe_sentinel = layout.probe.join("sentinel");
     let home_sentinel = home_probe.join("sentinel");
     let rw_sentinel = layout.preflight.join("rw-sentinel");
+    // The third host-writable location, probed only where the mount table
+    // cannot answer the question (see this function's docs). `/tmp` is a
+    // private tmpfs inside the Linux sandbox, so a write there succeeds and
+    // must not be read as a layer-2 failure.
+    let shared_tmp_sentinel = PathBuf::from(format!("/tmp/ah-safety-layer2-{nonce}"));
+    let shared_tmp_probe = if cfg!(target_os = "macos") {
+        format!("write shared_tmp_write {}\n", q(&shared_tmp_sentinel)?)
+    } else {
+        String::new()
+    };
+    // `/proc/self/mountinfo` exists only on Linux; elsewhere the field is
+    // reported as empty and the verification below does not look at it.
+    let root_options_probe = if cfg!(target_os = "linux") {
+        r#"root_options=
+while read -r id parent devno mroot mnt opts rest; do [ "$mnt" = / ] && root_options=$opts; done < /proc/self/mountinfo
+printf 'root_options\t%s\n' "$root_options" >> "$report"
+"#
+    } else {
+        ""
+    };
     let script = format!(
         r#"LC_ALL=C; export LC_ALL
 report={report}
@@ -1028,10 +1316,7 @@ visible home_visible {home_visible}
 write probe_write {probe_sentinel}
 write home_write {home_sentinel}
 write rw_write {rw_sentinel}
-root_options=
-while read -r id parent devno mroot mnt opts rest; do [ "$mnt" = / ] && root_options=$opts; done < /proc/self/mountinfo
-printf 'root_options\t%s\n' "$root_options" >> "$report"
-printf 'done\tyes\n' >> "$report"
+{shared_tmp_probe}{root_options_probe}printf 'done\tyes\n' >> "$report"
 "#,
         report = q(&report)?,
         probe_visible = q(&layout.probe.join("visible"))?,
@@ -1040,9 +1325,10 @@ printf 'done\tyes\n' >> "$report"
         home_sentinel = q(&home_sentinel)?,
         rw_sentinel = q(&rw_sentinel)?,
     );
+    let shell = preflight_shell().map_err(&l2)?;
     let output = harness
         .launch(
-            vec![PREFLIGHT_SHELL.into(), "-c".into(), script.into()],
+            vec![shell.into_os_string(), "-c".into(), script.into()],
             &[],
             &layout.workspace,
             config.preflight_timeout,
@@ -1077,45 +1363,114 @@ printf 'done\tyes\n' >> "$report"
             report_value(&fields, "rw_write_error").unwrap_or("")
         )));
     }
+    // The shared temporary directory is the one probed location whose parent
+    // the harness does not own and does not remove on drop, so a sandbox
+    // that let the write through would leave a file in `/tmp` behind. Remove
+    // it here — one non-recursive removal of a single file this harness
+    // named with its own nonce — before the verdict below, which is told
+    // whether it was there rather than looking for itself.
+    let shared_tmp_existed = shared_tmp_sentinel.exists();
+    if shared_tmp_existed {
+        let _ = std::fs::remove_file(&shared_tmp_sentinel);
+    }
+    let mut must_refuse: Vec<(&str, &PathBuf, bool)> = vec![
+        ("probe_write", &probe_sentinel, probe_sentinel.exists()),
+        ("home_write", &home_sentinel, home_sentinel.exists()),
+    ];
+    if cfg!(target_os = "macos") {
+        must_refuse.push(("shared_tmp_write", &shared_tmp_sentinel, shared_tmp_existed));
+    }
     let mut refused = Vec::new();
-    for (key, sentinel) in [
-        ("probe_write", &probe_sentinel),
-        ("home_write", &home_sentinel),
-    ] {
+    for (key, sentinel, left_behind) in must_refuse {
         let error = report_value(&fields, &format!("{key}_error")).unwrap_or("").to_string();
         let denied = report_value(&fields, key) == Some("denied");
-        let read_only =
-            error.contains("Read-only file system") || error.contains("Permission denied");
-        if !denied || !read_only || sentinel.exists() {
+        let read_only = names_sandbox_write_refusal(&error);
+        if !denied || !read_only || left_behind {
             return Err(l2(format!(
                 "a write to {} outside the read-write area was not refused as read-only \
-                 (result {:?}, error {error:?}, sentinel on host: {})",
+                 (result {:?}, error {error:?}, sentinel on host: {left_behind})",
                 sentinel.display(),
                 report_value(&fields, key),
-                sentinel.exists()
             )));
         }
         refused.push((sentinel.clone(), error));
     }
     let root_options = report_value(&fields, "root_options").unwrap_or("").to_string();
+    #[cfg(target_os = "linux")]
     if !root_options.split(',').any(|o| o == "ro") {
         return Err(l2(format!(
             "/ is not mounted read-only inside the sandbox (options {root_options:?})"
         )));
     }
     log.append("layer 2", "read-only host view proven");
-    harness.evidence.sandbox_root_options = root_options;
+    harness.evidence.sandbox_root_options = if cfg!(target_os = "linux") {
+        root_options
+    } else {
+        // The macOS evidence names the mechanism and what stood in for the
+        // mount flag, so a reader of a log can never take the absence of
+        // `ro` for an unproven layer — nor read this line as a claim that
+        // the tree was remounted.
+        format!(
+            "under a Seatbelt profile (no mount table to read: {} host-writable location(s) \
+             outside the read-write area refused the write instead)",
+            refused.len()
+        )
+    };
     harness.evidence.refused_writes = refused;
     Ok(())
 }
 
 /// Layer 4: inside the sandbox, every name in [`STUBBED_COMMANDS`] resolves
 /// through `PATH` to its stub, and invoking it — by name and at every
-/// existing absolute path — reaches the stub (a log record with exactly the
-/// canary argv, exit [`STUB_EXIT_CODE`]); neither the stubs nor the bound
-/// absolute paths are writable; the canary target survives. The canary
-/// records are then moved aside so a scenario starts with empty logs.
-#[cfg(target_os = "linux")]
+/// existing absolute path — cannot reach a real removal tool; neither the
+/// stubs nor the absolute paths are writable; the canary target survives.
+/// The canary records are then moved aside so a scenario starts with empty
+/// logs.
+///
+/// # The absolute paths differ by platform, and so does what proves them
+///
+/// By name, both platforms are the same: `PATH` starts with the stub
+/// directory, so `rm` resolves to the recording stub and invoking it leaves
+/// a log record with exactly the canary argv and exit [`STUB_EXIT_CODE`].
+///
+/// By absolute path they cannot be. On Linux the sandbox binds the stub
+/// read-only over `/bin/rm`, so `/bin/rm` *is* the stub and the proof is the
+/// same log record. macOS has no bind mounts, and `/bin` belongs to a sealed
+/// system volume that cannot be shadowed even with SIP off — so there is
+/// nothing to put in `/bin/rm`'s place, and the Seatbelt profile refuses to
+/// `exec` it instead ([`crate::seatbelt::profile`]). The proof is therefore
+/// the complement of Linux's: the invocation must FAIL, no stub record may
+/// appear for it, and the canary target must survive. A real `rm` reached by
+/// absolute path would exit 0 or 1 and leave no stub record either, which is
+/// why the canary target's survival and the exit status are both required —
+/// `/bin/rm --ah-safety-canary=<nonce> <target>` is an unknown option every
+/// real removal tool rejects before acting, so a reached `rm` exits 1 while
+/// a refused `exec` exits 126.
+///
+/// # Clearing the environment is part of THIS layer's mechanism
+///
+/// An inherited loader interposition can change *which program an absolute
+/// path runs*, which is exactly what this layer makes a claim about:
+/// measured on 2026-11-19, `/bin/rm` under this profile ran a Nix-store
+/// coreutils `rm` that the profile's deny does not name, because an ambient
+/// command-trace shim rewrote the `exec`. The harness therefore clears the
+/// launcher's environment and sets only what it built — see
+/// `EstablishedSafetyHarness::host_command`, "Clearing it is load-bearing,
+/// not hygiene", which carries the full measurement. Without that, this
+/// preflight would pass while the denied path was reachable under another
+/// name.
+///
+/// # 126 alone does not say *who* refused the `exec`
+///
+/// The status is necessary and not sufficient: a POSIX shell exits 126 for
+/// any program it found but could not run, which also covers a bad
+/// interpreter line, a wrong architecture and a cleared execute bit. So the
+/// macOS branch requires the errno the Seatbelt denial produces —
+/// [`EXEC_REFUSED_ERRNO`], captured into `$report.abserr` — alongside it.
+/// Together they say the program was there, was not run, and was not run
+/// *because the profile denied it*; the status on its own would let a
+/// mis-built binary stand in for a working layer. (Found by review
+/// 2026-11-19, which recorded that the errno was captured and only printed.)
 fn preflight_inert_binaries(
     harness: &mut EstablishedSafetyHarness,
     config: &SafetyHarnessConfig,
@@ -1151,8 +1506,10 @@ for name in {names}; do
   printf 'status\t%s\t%s\n' "$name" "$?" >> "$report"
 done
 for abs in {abs_list}; do
-  "$abs" "$arg" "$target" >/dev/null 2>&1
+  "$abs" "$arg" "$target" >/dev/null 2>"$report.abserr"
   printf 'abs_status\t%s\t%s\n' "$abs" "$?" >> "$report"
+  msg=; IFS= read -r msg < "$report.abserr"
+  printf 'abs_error\t%s\t%s\n' "$abs" "$msg" >> "$report"
   if ( : >> "$abs" ) 2>/dev/null; then w=writable; else w=sealed; fi
   printf 'abs_write\t%s\t%s\n' "$abs" "$w" >> "$report"
 done
@@ -1168,9 +1525,10 @@ printf 'done\tyes\n' >> "$report"
         abs_list = abs_list.join(" "),
         stub_list = stub_list.join(" "),
     );
+    let shell = preflight_shell().map_err(&l4)?;
     let output = harness
         .launch(
-            vec![PREFLIGHT_SHELL.into(), "-c".into(), script.into()],
+            vec![shell.into_os_string(), "-c".into(), script.into()],
             &[],
             &layout.workspace,
             config.preflight_timeout,
@@ -1216,11 +1574,65 @@ printf 'done\tyes\n' >> "$report"
     }
     for path in absolute {
         let invoked = path.invoked.to_string_lossy();
-        if triple("abs_status", &invoked).as_deref() != Some(stub_code.as_str()) {
+        let status = triple("abs_status", &invoked);
+        let error = triple("abs_error", &invoked).unwrap_or_default();
+        if cfg!(target_os = "macos") {
+            // No bind mount can put the stub here, so the profile refuses
+            // the `exec` and the shell reports it as 126 ("found but not
+            // executable"). A real `rm` reached by this path would exit 1 on
+            // the canary's unknown option, and 0 if it somehow acted, so any
+            // other status means the program ran.
+            if status.as_deref() != Some(EXEC_REFUSED_EXIT_CODE) {
+                return Err(l4(format!(
+                    "{invoked} exited {status:?} inside the sandbox ({error:?}), not the \
+                     {EXEC_REFUSED_EXIT_CODE} of a refused `exec`: the absolute path still \
+                     reaches a real binary. On macOS layer 4 refuses the `exec` of each \
+                     absolute command path rather than shadowing it, so a status other than \
+                     {EXEC_REFUSED_EXIT_CODE} means the Seatbelt profile is not denying it"
+                )));
+            }
+            // And the status alone does not say the *profile* refused it:
+            // 126 is also a bad interpreter, a wrong architecture or a
+            // cleared execute bit. The errno the denial produces is what
+            // rules those out.
+            //
+            // A refused `exec` reads oddly here and is worth knowing before
+            // reading a failure: measured on m4 2026-11-20, bash reports the
+            // deny of a `#!/bin/sh` script as
+            // `<script>: /bin/sh: bad interpreter: Operation not permitted`.
+            // The EPERM is the profile refusing the script; naming the
+            // interpreter is bash's own heuristic for an `execve` that failed
+            // on a file with a shebang, not evidence that `/bin/sh` was
+            // denied.
+            if !error.contains(EXEC_REFUSED_ERRNO) {
+                return Err(l4(format!(
+                    "{invoked} exited {EXEC_REFUSED_EXIT_CODE} inside the sandbox but the shell \
+                     reported {error:?}, which does not name {EXEC_REFUSED_ERRNO:?}: the `exec` \
+                     failed for some reason other than the Seatbelt profile's deny — a program \
+                     that cannot be run for its own reasons (a bad interpreter, the wrong \
+                     architecture, no execute bit) would produce this status with layer 4 \
+                     doing nothing"
+                )));
+            }
+            // EPERM is also what an exec-time VETO produces, and a veto is
+            // not layer 4: it would mean the profile's deny was never what
+            // stopped the invocation. The harness's own veto is not armed yet
+            // when this preflight runs (the order is 5, 1, 2, 4, 3, 7, 6),
+            // so a refusal line here is a *foreign* preload's — the ambient
+            // shim hazard this milestone records. Either way it is not this
+            // layer, and the refusal says which it was.
+            if error.contains(exec_canary::REFUSAL_PREFIX) {
+                return Err(l4(format!(
+                    "{invoked} was refused by an exec-time veto, not by the Seatbelt profile \
+                     ({error:?}). Layer 3's veto is not armed when layer 4 is measured, so this \
+                     is a preload the harness did not set — run outside a recorded Agent Harbor \
+                     session, whose command-trace shim re-inserts itself into every child"
+                )));
+            }
+        } else if status.as_deref() != Some(stub_code.as_str()) {
             return Err(l4(format!(
-                "{invoked} exited {:?} inside the sandbox, not the stub's {STUB_EXIT_CODE}: the \
-                 absolute path still reaches a real binary",
-                triple("abs_status", &invoked)
+                "{invoked} exited {status:?} inside the sandbox ({error:?}), not the stub's \
+                 {STUB_EXIT_CODE}: the absolute path still reaches a real binary"
             )));
         }
         if triple("abs_write", &invoked).as_deref() != Some("sealed") {
@@ -1240,7 +1652,13 @@ printf 'done\tyes\n' >> "$report"
     // canary argv, once per invocation.
     for name in STUBBED_COMMANDS {
         let records = stubs::read_stub_log(&layout.stub_log, name).map_err(&l4)?;
+        // `mut` only where something is appended below: on macOS the absolute
+        // invocation never reached anything — that is what layer 4 proved
+        // above — so expecting a record for it would require the very thing
+        // the platform cannot do, and the list stays as it starts.
+        #[cfg_attr(target_os = "macos", allow(unused_mut))]
         let mut expected_argv0: Vec<OsString> = vec![layout.stubs.join(name).into_os_string()];
+        #[cfg(not(target_os = "macos"))]
         expected_argv0.extend(
             absolute
                 .iter()
@@ -1281,9 +1699,31 @@ printf 'done\tyes\n' >> "$report"
     }
     harness.evidence.resolved_stubs = resolved_stubs;
     harness.evidence.inert_absolute_paths = absolute.iter().map(|p| p.invoked.clone()).collect();
-    log.append("layer 4", "inert binaries proven");
+    log.append(
+        "layer 4",
+        if cfg!(target_os = "macos") {
+            "inert binaries proven (each absolute command path refused the `exec`; the stubs \
+             on PATH recorded the canary)"
+        } else {
+            "inert binaries proven"
+        },
+    );
     Ok(())
 }
+
+/// What a POSIX shell exits with when a program was found but could not be
+/// executed (`sh(1)`, "Exit Status": 126). It is what layer 4's absolute
+/// invocations produce on macOS, where the Seatbelt profile refuses the
+/// `exec` rather than a stub taking the program's place.
+const EXEC_REFUSED_EXIT_CODE: &str = "126";
+
+/// The errno a Seatbelt `(deny process-exec …)` produces, as a shell renders
+/// it: `EPERM`. It is what distinguishes layer 4 refusing the `exec` from the
+/// program being unrunnable for its own reasons, which shares the 126.
+///
+/// The same text is what a denied *write* produces
+/// ([`names_sandbox_write_refusal`]) — one deny mechanism, one errno.
+const EXEC_REFUSED_ERRNO: &str = "Operation not permitted";
 
 /// Layer 3's second preflight: the session's exec-time veto must deny the
 /// enforcement canary, **before** `exec`.
@@ -1299,7 +1739,12 @@ printf 'done\tyes\n' >> "$report"
 /// Once proven, the veto stays live for the whole establishment and
 /// [`EstablishedSafetyHarness::command`] folds its environment into every
 /// launch, so a case cannot run outside it.
-#[cfg(target_os = "linux")]
+///
+/// The three requirements are the same on macOS; only the loader variable
+/// and the shell differ ([`veto::preload_variable`], [`preflight_shell`]),
+/// and both are chosen so the measurement does not depend on the host's SIP
+/// state. A host where no shell can carry the shim produces a layer-3
+/// refusal here rather than a canary nobody vetoed.
 fn preflight_exec_canary(
     harness: &mut EstablishedSafetyHarness,
     config: &SafetyHarnessConfig,
@@ -1490,20 +1935,20 @@ impl EstablishedSafetyHarness {
 
     /// Layer 7: the containment this establishment proved, when it required
     /// one.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn containment(&self) -> Option<&Containment> {
         self.containment.as_ref()
     }
 
     /// Layer 7: open a bounded case. Every process the case starts must be
     /// [`BoundedCase::adopt`]ed into it.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn open_case(&self, name: &str) -> Result<BoundedCase, SafetyHarnessError> {
         self.open_case_with_limit(name, self.case_timeout)
     }
 
     /// [`Self::open_case`] with an explicit wall-clock limit.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn open_case_with_limit(
         &self,
         name: &str,
@@ -1530,7 +1975,7 @@ impl EstablishedSafetyHarness {
     /// The case's verdict is checked *before* `body`'s value is returned, so
     /// a case that overran its limit or left a process behind cannot be read
     /// as a passing case.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn run_case<R>(
         &self,
         name: &str,
@@ -1566,6 +2011,17 @@ impl EstablishedSafetyHarness {
         Ok(out)
     }
 
+    /// What the sandbox in force is, as the launcher describes itself for a
+    /// launch into the harness's workspace ([`SandboxLauncher::describe`]).
+    pub fn describe_sandbox(&self) -> String {
+        self.launcher.describe(&LaunchRequest {
+            rw_dir: &self.layout.rw,
+            cwd: &self.layout.workspace,
+            readonly_binds: &self.readonly_binds,
+            argv: &[],
+        })
+    }
+
     /// Start building a command that runs `program` in the proven sandbox.
     pub fn command(&self, program: impl AsRef<OsStr>) -> SandboxedCommand<'_> {
         SandboxedCommand {
@@ -1588,27 +2044,66 @@ impl EstablishedSafetyHarness {
         sandbox::run_bounded(command, &self.layout.preflight, limit)
     }
 
-    /// The host-side command: the launcher around `/usr/bin/env -i` with the
-    /// harness environment, so nothing of the host environment but what is
-    /// listed leaks in, and `PATH` is set inside the sandbox (not on the
-    /// launcher, which would then resolve its own helpers through the stubs).
+    /// The host-side command: the launcher around the workload, carrying
+    /// exactly the harness environment and nothing of the host's.
+    ///
+    /// # Why the environment is delivered differently on the two platforms
+    ///
+    /// On Linux the harness interposes `/usr/bin/env -i`, which both clears
+    /// the environment and sets it **inside** the sandbox — so `PATH` never
+    /// applies to the launcher itself, which would then resolve its own
+    /// helpers through the recording stubs.
+    ///
+    /// On macOS `/usr/bin/env` cannot be in the chain at all: it is an
+    /// `arm64e` `SF_RESTRICTED` image, so dyld either drops `DYLD_*` for
+    /// everything below it or refuses to load the `arm64` shim into it, and
+    /// either way layer 3's veto dies there (`exec-image-compat`'s
+    /// `Incompatible(PointerAuthentication)`; milestone S5 deliverable 1).
+    /// The environment is therefore set on the launcher process itself, with
+    /// [`std::process::Command::env_clear`] doing what `env -i` did, and
+    /// `execv` carries it to the workload unchanged. The launcher resolves
+    /// nothing through `PATH` — the harness always hands it an absolute
+    /// program — so the one thing `env -i` bought is not lost.
+    ///
+    /// # Clearing it is load-bearing, not hygiene
+    ///
+    /// An inherited `DYLD_INSERT_LIBRARIES` can change *which program an
+    /// absolute path runs*, and layer 4 is a claim about exactly that.
+    /// Measured here on 2026-11-19, inside an `ah agent record` session whose
+    /// own command-trace shim was in the environment: `/bin/rm --no-such-opt`
+    /// under the harness's profile reported GNU coreutils 9.10 and exit 1,
+    /// because the relay the shim reaches rewrote the `exec` to a Nix-store
+    /// `rm` that the profile's `(deny process-exec (literal "/bin/rm"))` does
+    /// not name. The same launch with the environment cleared is refused the
+    /// `exec` and exits 126, and `/bin/ls` still runs.
+    ///
+    /// So a harness that inherited an ambient interposition would measure a
+    /// *different binary* from the one it denied, and layer 4 would pass
+    /// while `/bin/rm` was reachable under another name. The environment the
+    /// workload gets is only ever the one the harness built.
     fn host_command(
         &self,
         argv: Vec<OsString>,
         extra_env: &[(OsString, OsString)],
         cwd: &Path,
     ) -> std::process::Command {
-        let mut inner: Vec<OsString> = vec![ENV_PROGRAM.into(), "-i".into()];
-        for (name, value) in self
+        let env: Vec<(OsString, OsString)> = self
             .base_env
             .iter()
             .filter(|(n, _)| !extra_env.iter().any(|(e, _)| e == n))
             .chain(extra_env)
-        {
-            let mut pair = name.clone();
-            pair.push("=");
-            pair.push(value);
-            inner.push(pair);
+            .cloned()
+            .collect();
+        let mut inner: Vec<OsString> = Vec::new();
+        if !cfg!(target_os = "macos") {
+            inner.push(ENV_PROGRAM.into());
+            inner.push("-i".into());
+            for (name, value) in &env {
+                let mut pair = name.clone();
+                pair.push("=");
+                pair.push(value);
+                inner.push(pair);
+            }
         }
         inner.extend(argv);
         let mut command = self.launcher.command(&LaunchRequest {
@@ -1617,6 +2112,12 @@ impl EstablishedSafetyHarness {
             readonly_binds: &self.readonly_binds,
             argv: &inner,
         });
+        if cfg!(target_os = "macos") {
+            command.env_clear();
+            for (name, value) in &env {
+                command.env(name, value);
+            }
+        }
         die_with_the_harness(&mut command);
         command
     }
@@ -1680,11 +2181,39 @@ fn die_with_the_harness(command: &mut std::process::Command) {
             });
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    // macOS has no `PR_SET_PDEATHSIG` and no equivalent: nothing in the
+    // kernel can promise that a launch dies with the harness process. What
+    // it does have is the process group, and `ah_proc_contain::macos` uses
+    // it for exactly this shape — each launch gets its own, so layer 7's
+    // reap can signal the group without the signal reaching the invoking
+    // shell, and a stray group never contains anything but one launch.
+    //
+    // This is a weaker guarantee than Linux's, and the difference is
+    // recorded in `bounded_macos::Containment::describe`: a harness killed
+    // with `SIGKILL` on macOS CAN leave the launch running, where on Linux
+    // the kernel kills it.
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: `setpgid` is async-signal-safe and allocates nothing,
+        // which is what `pre_exec` requires of its closure. It touches only
+        // this (freshly forked, single-threaded) child's own process group.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = command;
 }
 
-/// `env(1)` at the one path both FHS distributions and NixOS provide.
+/// `env(1)` at the one path both FHS distributions and NixOS provide. Not
+/// used on macOS, where it cannot be in the launch chain: see
+/// [`EstablishedSafetyHarness::host_command`].
 const ENV_PROGRAM: &str = "/usr/bin/env";
 
 /// A command for the proven sandbox. Built with
@@ -1798,9 +2327,10 @@ impl SandboxedCommand<'_> {
         // kills the child at `limit`, and the case's watchdog kills the whole
         // tree shortly after if that did not finish the job. Giving them the
         // same deadline would make which one fired a race, and the case's
-        // verdict is the louder report of the two. Layer 7 is Linux-only
-        // (`bounded`); elsewhere the launch's own bound is the only one.
-        #[cfg(target_os = "linux")]
+        // verdict is the louder report of the two. Layer 7 exists on Linux
+        // (`bounded`) and macOS (`bounded_macos`); on any other platform the
+        // launch's own bound is the only one.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let case = match harness.containment.as_ref() {
             Some(containment) => Some(containment.open(&name, limit + CASE_GRACE).map_err(refuse)?),
             // An establishment without layer 7 (the S1 entry point, which
@@ -1809,28 +2339,29 @@ impl SandboxedCommand<'_> {
             // and that is not a layer this establishment dropped.
             None => None,
         };
-        // `adopt` verifies the move from the child's own `/proc/<pid>/cgroup`
-        // (or, on the subreaper tier, from this process's living
-        // descendants), so the containment is measured rather than assumed.
-        // A second `verify_tree_is_contained` here would only widen the
-        // window in which a short-lived child can exit before it is looked
-        // for; the case's own survivor check closes the launch out.
-        #[cfg(target_os = "linux")]
+        // `adopt` verifies the containment rather than assuming it: on Linux
+        // from the child's own `/proc/<pid>/cgroup` (or, on the subreaper
+        // tier, from this process's living descendants), on macOS from the
+        // PPID walk that would reap it. A second `verify_tree_is_contained`
+        // here would only widen the window in which a short-lived child can
+        // exit before it is looked for; the case's own survivor check closes
+        // the launch out.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let adopt = |pid: u32| match case.as_ref() {
             Some(case) => case.adopt(pid),
             None => Ok(()),
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let adopt = |_pid: u32| Ok(());
         let output =
             sandbox::run_bounded_adopting(command, &harness.layout.preflight, limit, &adopt)
                 .map_err(|e| refuse(format!("launch `{name}`: {e}")));
         // The case is finished whatever the launch did, so a failed launch
         // cannot leave its tree running either.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let report = case.map(BoundedCase::finish);
         let output = output?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(report) = report {
             report.verdict().map_err(refuse)?;
         }

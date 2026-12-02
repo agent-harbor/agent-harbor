@@ -50,14 +50,14 @@ type Canvas = { canvasElement: HTMLElement };
 function marketplace(options: StandInMarketplaceOptions = {}) {
   const vm = createMarketplacePageVM(
     standInServices({
-      extras: createStandInMarketplaceApi({
+      extensions: createStandInMarketplaceApi({
         browse: ACME_COST_CATALOG,
         requests: ACME_COST_REQUESTS,
         ...options,
       }),
       connectors: createStandInDepartmentConnectorsServices(),
     }),
-    { tab: 'extras' },
+    { tab: 'extensions' },
   );
   return (
     <StorybookProviders>

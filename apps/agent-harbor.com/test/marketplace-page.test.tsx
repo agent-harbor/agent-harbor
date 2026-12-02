@@ -47,16 +47,16 @@ const specReview: MarketplaceExtensionSummary = {
 
 test('catalog renders each Extension with its declared capability + credential-scope review', () => {
   const markup = renderToStaticMarkup(
-    React.createElement(MarketplaceCatalog, { extras: [figma, specReview] }),
+    React.createElement(MarketplaceCatalog, { extensions: [figma, specReview] }),
   );
 
   // Both Extensions appear.
-  assert.match(markup, /data-extra-name="figma-wireframing"/);
-  assert.match(markup, /data-extra-name="spec-review"/);
+  assert.match(markup, /data-extension-name="figma-wireframing"/);
+  assert.match(markup, /data-extension-name="spec-review"/);
   assert.match(markup, /data-catalog-count="2"/);
 
   // The privileged Extension is flagged and its audit surface is surfaced.
-  assert.match(markup, /data-extra-name="figma-wireframing"[^>]*data-privileged="true"/);
+  assert.match(markup, /data-extension-name="figma-wireframing"[^>]*data-privileged="true"/);
   assert.match(markup, /data-mcp-host="https:\/\/mcp\.figma\.com"/);
   assert.match(markup, /data-credential="figma-key"/);
   assert.match(markup, /data-credential-scope="figma:read"/);
@@ -65,23 +65,23 @@ test('catalog renders each Extension with its declared capability + credential-s
   assert.match(markup, /data-publisher="metacraft"/);
 
   // The plain Extension is not privileged and shows the no-capabilities notice.
-  assert.match(markup, /data-extra-name="spec-review"[^>]*data-privileged="false"/);
+  assert.match(markup, /data-extension-name="spec-review"[^>]*data-privileged="false"/);
   assert.match(markup, /data-no-capabilities/);
 });
 
 test('search query filters the catalog by name/description (case-insensitive)', () => {
   const markup = renderToStaticMarkup(
-    React.createElement(MarketplaceCatalog, { extras: [figma, specReview], query: 'FIGMA' }),
+    React.createElement(MarketplaceCatalog, { extensions: [figma, specReview], query: 'FIGMA' }),
   );
 
-  assert.match(markup, /data-extra-name="figma-wireframing"/);
-  assert.doesNotMatch(markup, /data-extra-name="spec-review"/);
+  assert.match(markup, /data-extension-name="figma-wireframing"/);
+  assert.doesNotMatch(markup, /data-extension-name="spec-review"/);
   assert.match(markup, /data-catalog-count="1"/);
 });
 
 test('a non-matching search shows the empty-result notice', () => {
   const markup = renderToStaticMarkup(
-    React.createElement(MarketplaceCatalog, { extras: [figma], query: 'nonexistent' }),
+    React.createElement(MarketplaceCatalog, { extensions: [figma], query: 'nonexistent' }),
   );
 
   assert.match(markup, /data-empty-catalog/);
@@ -90,7 +90,7 @@ test('a non-matching search shows the empty-result notice', () => {
 });
 
 test('an empty registry shows the no-Extensions-published notice', () => {
-  const markup = renderToStaticMarkup(React.createElement(MarketplaceCatalog, { extras: [] }));
+  const markup = renderToStaticMarkup(React.createElement(MarketplaceCatalog, { extensions: [] }));
 
   assert.match(markup, /data-empty-catalog/);
   assert.match(markup, /No Extensions are published in this registry yet/);

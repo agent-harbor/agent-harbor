@@ -77,8 +77,12 @@ because SessionStart stdout is added to Claude's context.
 
 `claude-code-setup` registers the hook in `~/.claude/settings.json`. If your
 sessions don't pick up user-level hooks, commit this to the target
-repository's `.claude/settings.json` instead. It's safe for local users,
-because the hook exits immediately unless `CLAUDE_CODE_REMOTE=true`:
+repository's `.claude/settings.json` instead. It's safe for local users:
+where `/opt/agent-harbor` is absent the command succeeds without running
+anything, and the hook itself exits immediately unless
+`CLAUDE_CODE_REMOTE=true`. A hook that runs and fails keeps its non-zero
+status, so its failure line reaches the user as it does from the user-level
+hook:
 
 ```json
 {
@@ -89,7 +93,7 @@ because the hook exits immediately unless `CLAUDE_CODE_REMOTE=true`:
         "hooks": [
           {
             "type": "command",
-            "command": "[ -x /opt/agent-harbor/claude-code-session-start ] && /opt/agent-harbor/claude-code-session-start || true",
+            "command": "[ ! -x /opt/agent-harbor/claude-code-session-start ] || /opt/agent-harbor/claude-code-session-start",
             "timeout": 600
           }
         ]
