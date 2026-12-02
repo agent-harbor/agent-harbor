@@ -1024,12 +1024,12 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - spec: specs/Persistent-Agents.md
       sections: Seeding a session (the second "Pending operator approval (FM2 slice S3, 2026-11-29)" block)
       summary: Proposed by the slice S3 review (where =--json= reports the import's coverage, which the approved text leaves open); ruled 2026-12-01 and applied in slice FM2-R18. A seeded launch's =--json= output is the launcher's usual single JSON object, which gains =seededFrom= (the import record) and =coverage= (the import's coverage); no line of its own is printed, with or without =--detach=, so a =--detach --json= caller reads one document, the detach payload with the two fields beside its own. A foreground launch prints no object of its own (its stdout is the agent's) and no seed line. Rejected: S3's separate stdout line ={"seededFrom": …, "coverage": …}= before the launch's other output, which gave a =--detach --json= caller two lines. The same ruling adds a paragraph to =specs/Auto-Daemonization.md= § "The same coordinates for a machine caller" (a launch may add fields of its own to the detach payload, never replacing the three declared ones) and restates it in the =--seed-from= paragraph of =specs/CLI/session.md=. _Approved 2026-12-01 by ZK (where --json reports a seed's coverage)._
-      commits: 0ebd4df756
+      commits: 0ebd4df756, 551b433c97
       approval: approved 2026-12-01 by ZK (where --json reports a seed's coverage)
     - spec: specs/Auto-Daemonization.md
       sections: What changes for the caller (The same coordinates for a machine caller)
       summary: Applied in slice FM2-R18 with Spec Changes record 18. A launching command may add fields of its own to the detach payload a =--json= caller reads, beside =detached=, =session_id= and =follow_up= and never replacing them, so the caller still reads one document; a seeded =ah session new --seed-from= adds =seededFrom= and =coverage=. _Approved 2026-12-01 by ZK (where --json reports a seed's coverage)._
-      commits: pending
+      commits: 551b433c97
       approval: approved 2026-12-01 by ZK (where --json reports a seed's coverage)
 
 *** Deliverables
