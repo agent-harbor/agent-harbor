@@ -396,6 +396,10 @@
       description: nix build of the pinned zcode reports its declared version
       status: pending
       file: nix/package-sets/tools.nix
+    - test_name: zcode_health_probe_reports_path_candidate_as_unverified
+      description: A script on PATH named zcode that prints "0.18.0" is reported with provenance unverified, and a launch policy that requires verified provenance refuses it; the derivation's zcode and an AH_ZCODE_BINARY binary are reported verified (Zai-ZCode.md § Identifying the first-party agent)
+      status: pending
+      file: crates/ah-agents/src/zcode.rs
 
 ** M17: Transparent MITM, LLM Request Capture, and AHR Event Fusion
    :PROPERTIES:

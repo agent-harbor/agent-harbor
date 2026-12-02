@@ -1,0 +1,353 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The call panel and the call bar (specs/WebUI-PRD.md § Incoming Calls,
+ * WCALL-AREQ4), over an answered call's ViewModel (lib/voice/calls/call.ts).
+ *
+ * The panel shows the call state and Hang up; the microphone state, always;
+ * the brief, plain words first, with its identifiers under Facts; the spoken
+ * transcript, kept apart from the thinking assistant's activity (each thing
+ * it was asked, then its finding, "nothing found" or "failed", with times);
+ * the read-backs and the decisions confirmed so far; and the per-turn
+ * timings, only when the user turned them on (Settings → Calls → Show call
+ * timings). The call bar is the panel collapsed into one row of the shell's
+ * bottom band, when the user moves to another page: the call's title, its
+ * state, the microphone state, the time since the answer, Hang up, and a
+ * control that reopens the panel.
+ */
+
+import { For, Show, type JSX } from 'solid-js';
+
+import {
+  callStateLabel,
+  endedReasonText,
+  formatElapsed,
+  type CallAssistantRow,
+  type CallVM,
+} from '../../lib/voice/calls/call';
+import {
+  CALL_ACTIVATION_MODES,
+  type CallActivation,
+  type CallActivationMode,
+} from '../../lib/voice/calls/activation';
+
+/** The microphone as the call panel shows it: always visible (WCALL-AREQ4). */
+export type CallMicrophoneState = 'live' | 'muted' | 'unavailable';
+
+const MICROPHONE_LABEL: Record<CallMicrophoneState, string> = {
+  live: 'Microphone on',
+  muted: 'Microphone muted',
+  unavailable: 'No microphone',
+};
+
+const button =
+  'inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-[13px] font-semibold focus-ring disabled:cursor-not-allowed disabled:opacity-50';
+
+/** What the assistant's row says about its outcome. */
+function assistantOutcome(row: CallAssistantRow): string {
+  const secs = row.secs === undefined ? '' : ` (${row.secs.toFixed(1)} s)`;
+  switch (row.state) {
+    case 'asked':
+      return 'Looking…';
+    case 'finding':
+      return `Found${secs}`;
+    case 'reported':
+      return `Told the call${secs}`;
+    case 'nothing':
+      return `Nothing found${secs}`;
+    case 'dropped':
+      return `Dropped: the conversation moved on${secs}`;
+    case 'failed':
+      return `Failed${secs}`;
+  }
+}
+
+function HangUpButton(props: { vm: CallVM }): JSX.Element {
+  return (
+    <button
+      type="button"
+      class={`${button} bg-status-error text-white`}
+      disabled={props.vm.hangingUp() || props.vm.endedReason() !== undefined}
+      onClick={() => void props.vm.hangUp()}
+      data-testid="call-hang-up"
+    >
+      Hang up
+    </button>
+  );
+}
+
+function MicrophoneState(props: { state: CallMicrophoneState }): JSX.Element {
+  return (
+    <span
+      class={`text-xs font-medium ${props.state === 'live' ? 'text-status-success' : 'text-secondary'}`}
+      data-testid="call-microphone"
+      data-microphone={props.state}
+    >
+      {MICROPHONE_LABEL[props.state]}
+    </span>
+  );
+}
+
+export interface CallPanelProps {
+  vm: CallVM;
+  /** The call's brief, plain words first. */
+  brief?: string | undefined;
+  /** The brief's identifiers, under Facts. */
+  facts?: string[] | undefined;
+  /** The microphone's state; default: on. */
+  microphone?: CallMicrophoneState | undefined;
+  /** Settings → Calls → Show call timings. Default: off. */
+  showTimings?: boolean | undefined;
+  /** Collapses the panel into the call bar; absent: no Collapse control. */
+  onCollapse?: (() => void) | undefined;
+  /** The activation mode and its Talk control; absent: no choice (no media here). */
+  activation?: CallActivation | undefined;
+}
+
+/** The activation mode's choice, and in click- or hold-to-talk the Talk control (WCALL-AREQ4). */
+function ActivationControls(props: { activation: CallActivation }): JSX.Element {
+  const a = () => props.activation;
+  return (
+    <div class="flex flex-wrap items-center gap-2" data-testid="call-activation">
+      <label class="text-xs text-secondary">
+        Microphone:{' '}
+        <select
+          class="rounded-md border border-default bg-surface-page px-1 text-xs text-primary"
+          value={a().mode()}
+          onChange={event => a().setMode(event.currentTarget.value as CallActivationMode)}
+          data-testid="call-activation-mode"
+        >
+          <For each={CALL_ACTIVATION_MODES}>
+            {choice => <option value={choice.mode}>{choice.label}</option>}
+          </For>
+        </select>
+      </label>
+      <Show when={a().mode() !== 'open'}>
+        <button
+          type="button"
+          class={`${button} border ${a().talking() ? 'border-status-success text-status-success' : 'border-default text-primary'}`}
+          aria-pressed={a().talking()}
+          onClick={() => a().press()}
+          onPointerDown={() => a().holdStart()}
+          onPointerUp={() => a().holdEnd()}
+          onPointerLeave={() => a().holdEnd()}
+          onKeyDown={event => {
+            if (event.key === ' ' && !event.repeat) a().holdStart();
+          }}
+          onKeyUp={event => {
+            if (event.key === ' ') a().holdEnd();
+          }}
+          data-testid="call-talk"
+        >
+          {a().mode() === 'hold' ? 'Hold to talk' : a().talking() ? 'Stop talking' : 'Talk'}
+        </button>
+      </Show>
+    </div>
+  );
+}
+
+/** The call panel (WCALL-AREQ4). */
+export function CallPanel(props: CallPanelProps): JSX.Element {
+  const microphone = () => props.microphone ?? 'live';
+  return (
+    <section
+      class="flex h-full min-h-0 flex-col gap-3 overflow-y-auto bg-surface-page p-3"
+      aria-label={`Call: ${props.vm.title}`}
+      data-testid="call-panel"
+    >
+      <header class="flex flex-wrap items-center gap-2">
+        <div class="min-w-0 flex-1">
+          <h2 class="truncate text-sm font-semibold text-primary">{props.vm.title}</h2>
+          <p class="text-xs text-secondary" aria-live="polite" data-testid="call-state">
+            {callStateLabel(props.vm.state())} · {formatElapsed(props.vm.elapsedSecs())}
+          </p>
+        </div>
+        <MicrophoneState state={microphone()} />
+        <Show when={props.onCollapse}>
+          {collapse => (
+            <button
+              type="button"
+              class={`${button} border border-default text-primary`}
+              onClick={() => collapse()()}
+              data-testid="call-collapse"
+            >
+              Collapse
+            </button>
+          )}
+        </Show>
+        <HangUpButton vm={props.vm} />
+      </header>
+
+      <Show when={props.activation}>
+        {activation => <ActivationControls activation={activation()} />}
+      </Show>
+
+      <Show when={props.vm.hangUpError()}>
+        {message => (
+          <p class="text-xs text-status-error" role="alert" data-testid="call-hang-up-error">
+            Could not hang up: {message()}
+          </p>
+        )}
+      </Show>
+      <Show when={props.vm.endedReason()}>
+        {reason => (
+          <p class="text-xs text-secondary" data-testid="call-ended">
+            {endedReasonText(reason())}
+          </p>
+        )}
+      </Show>
+
+      <Show when={props.brief}>
+        {brief => (
+          <section data-testid="call-brief">
+            <h3 class="text-[11px] font-semibold uppercase tracking-wide text-secondary">Brief</h3>
+            <p class="whitespace-pre-line text-[13px] text-primary">{brief()}</p>
+            <Show when={(props.facts ?? []).length > 0}>
+              <details class="mt-1 text-[13px]" data-testid="call-facts">
+                <summary class="cursor-pointer text-secondary">Facts</summary>
+                <ul class="list-disc pl-5 text-primary">
+                  <For each={props.facts}>{fact => <li>{fact}</li>}</For>
+                </ul>
+              </details>
+            </Show>
+          </section>
+        )}
+      </Show>
+
+      <section data-testid="call-transcript">
+        <h3 class="text-[11px] font-semibold uppercase tracking-wide text-secondary">
+          Conversation
+        </h3>
+        <ol class="space-y-1 text-[13px]">
+          <For each={props.vm.transcript()}>
+            {line => (
+              <li data-role={line.role} data-testid="call-transcript-line">
+                <span class="font-medium text-secondary">
+                  {line.role === 'user' ? 'You' : 'Agent Harbor'}:{' '}
+                </span>
+                <span class="text-primary">{line.text}</span>
+                <Show when={line.interrupted}>
+                  <span class="text-xs text-muted"> (interrupted)</span>
+                </Show>
+              </li>
+            )}
+          </For>
+        </ol>
+      </section>
+
+      <Show when={props.vm.assistant().length > 0}>
+        <section data-testid="call-assistant">
+          <h3 class="text-[11px] font-semibold uppercase tracking-wide text-secondary">
+            Looked up during the call
+          </h3>
+          <ol class="space-y-2 text-[13px]">
+            <For each={props.vm.assistant()}>
+              {row => (
+                <li data-state={row.state} data-testid="call-assistant-row">
+                  <Show when={row.question}>
+                    <p class="text-secondary">{row.question}</p>
+                  </Show>
+                  <p class="text-xs text-muted">{assistantOutcome(row)}</p>
+                  <Show when={row.text}>
+                    <p class="text-primary">{row.text}</p>
+                  </Show>
+                </li>
+              )}
+            </For>
+          </ol>
+        </section>
+      </Show>
+
+      <Show when={props.vm.readbacks().length > 0 || props.vm.decisions().length > 0}>
+        <section data-testid="call-decisions">
+          <h3 class="text-[11px] font-semibold uppercase tracking-wide text-secondary">
+            Decisions
+          </h3>
+          <ul class="space-y-1 text-[13px]">
+            <For
+              each={props.vm
+                .readbacks()
+                .filter(
+                  readback =>
+                    !props.vm
+                      .decisions()
+                      .some(d => d.turn === readback.turn && d.text === readback.text),
+                )}
+            >
+              {readback => (
+                <li class="text-secondary" data-testid="call-readback">
+                  Read back: {readback.text}
+                </li>
+              )}
+            </For>
+            <For each={props.vm.decisions()}>
+              {decision => (
+                <li class="text-primary" data-testid="call-decision">
+                  ✓ {decision.text}
+                </li>
+              )}
+            </For>
+          </ul>
+        </section>
+      </Show>
+
+      <Show when={props.showTimings && props.vm.timings().length > 0}>
+        <section data-testid="call-timings">
+          <h3 class="text-[11px] font-semibold uppercase tracking-wide text-secondary">Timings</h3>
+          <ul class="text-xs text-muted">
+            <For each={props.vm.timings()}>
+              {timing => (
+                <li>
+                  Turn {timing.turn}, {timing.what.replace('_', ' ')}: {timing.secs.toFixed(2)} s
+                  {timing.prepared === undefined
+                    ? ''
+                    : timing.prepared
+                      ? ' (prepared)'
+                      : ' (not prepared)'}
+                </li>
+              )}
+            </For>
+          </ul>
+        </section>
+      </Show>
+    </section>
+  );
+}
+
+export interface CallBarProps {
+  vm: CallVM;
+  microphone?: CallMicrophoneState | undefined;
+  /** Reopens the call panel. */
+  onOpen: () => void;
+}
+
+/** The call bar: the panel collapsed into one row of the shell's bottom band (WCALL-AREQ4). */
+export function CallBar(props: CallBarProps): JSX.Element {
+  return (
+    <div
+      class="flex h-9 items-center gap-3 border-t border-default bg-surface-popup px-3 text-[13px]"
+      role="region"
+      aria-label={`Call: ${props.vm.title}`}
+      data-testid="call-bar"
+    >
+      <span class="min-w-0 flex-1 truncate font-medium text-primary">{props.vm.title}</span>
+      <span class="text-xs text-secondary" data-testid="call-bar-state">
+        {callStateLabel(props.vm.state())}
+      </span>
+      <MicrophoneState state={props.microphone ?? 'live'} />
+      <span class="text-xs tabular-nums text-secondary" data-testid="call-bar-elapsed">
+        {formatElapsed(props.vm.elapsedSecs())}
+      </span>
+      <button
+        type="button"
+        class={`${button} h-7 border border-default text-primary`}
+        onClick={() => props.onOpen()}
+        data-testid="call-bar-open"
+      >
+        Open call
+      </button>
+      <HangUpButton vm={props.vm} />
+    </div>
+  );
+}

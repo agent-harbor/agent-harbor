@@ -1,0 +1,2564 @@
+# Generated and edited by the spec-review pipeline; the property drawers are the data.
+* bod-privacy-reliability-integration: a partial hold can preserve ciphertext while destroying the only way to read it audit actor and message sidecars use subject keys a hold on the actor part expressly leaves the message erasable but last wrap deletion only checks a blanket hold or a hold on subject keys replay then requires every subject key to be inaccessible trigger legal holds the actor evidence but not the message the eraser lawfully deletes the message row leaves the actor row intact then removes the last wrap of their common key the preserved evidence is unusable fix give retained evidence a retention purpose key or defer destruction of the shared key while deleting unheld sidecars and reporting the backup consequence accurately test the actual outcome after erasure and after restore the authorized hold reader can decrypt the actor evidence the message is gone and ordinary operators can read neither
+:PROPERTIES:
+:ID: r13/bod-privacy-reliability-integration/a partial hold can preserve ciphertext while destroying the only way to read it audit actor and message sidecars use subject keys a hold on the actor part expressly leaves the message erasable but last wrap deletion only checks a blanket hold or a hold on subject keys replay then requires every subject key to be inaccessible trigger legal holds the actor evidence but not the message the eraser lawfully deletes the message row leaves the actor row intact then removes the last wrap of their common key the preserved evidence is unusable fix give retained evidence a retention purpose key or defer destruction of the shared key while deleting unheld sidecars and reporting the backup consequence accurately test the actual outcome after erasure and after restore the authorized hold reader can decrypt the actor evidence the message is gone and ordinary operators can read neither
+:ROUND: r13
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: a partial hold can preserve ciphertext while destroying the only way to read it audit actor and message sidecars use subject keys a hold on the actor part expressly leaves the message erasable but last wrap deletion only checks a blanket hold or a hold on subject keys replay then requires every subject key to be inaccessible trigger legal holds the actor evidence but not the message the eraser lawfully deletes the message row leaves the actor row intact then removes the last wrap of their common key the preserved evidence is unusable fix give retained evidence a retention purpose key or defer destruction of the shared key while deleting unheld sidecars and reporting the backup consequence accurately test the actual outcome after erasure and after restore the authorized hold reader can decrypt the actor evidence the message is gone and ordinary operators can read neither
+:SEVERITY: CRITICAL
+:STATE: awaiting-decision
+:REF: d003/Q1
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* bod-privacy-reliability-integration: a per request erasure job has provider authority to disable a shared epoch the database checks that an epoch is drained and its backup retention has elapsed the job run for each approved individual request nevertheless holds kms schedulekeydeletion on epoch keys the bundle shows no provider side restriction tying that call to an independently approved eligible epoch trigger a job uses the open epoch s handle rather than a retired one this is not a malicious kms administrator it is an ordinary runtime credential acting outside the sql checks the resulting loss of access affects unrelated subjects including held data fix remove epoch deletion rights from the per request job give a separate retirement process a short lived authorization for one eligible provider key after independent verification of the drain exposure and backup inventory test in the deployed account that the erasure job identity cannot schedule deletion of any epoch and that the retirement identity cannot target the open one
+:PROPERTIES:
+:ID: r13/bod-privacy-reliability-integration/a per request erasure job has provider authority to disable a shared epoch the database checks that an epoch is drained and its backup retention has elapsed the job run for each approved individual request nevertheless holds kms schedulekeydeletion on epoch keys the bundle shows no provider side restriction tying that call to an independently approved eligible epoch trigger a job uses the open epoch s handle rather than a retired one this is not a malicious kms administrator it is an ordinary runtime credential acting outside the sql checks the resulting loss of access affects unrelated subjects including held data fix remove epoch deletion rights from the per request job give a separate retirement process a short lived authorization for one eligible provider key after independent verification of the drain exposure and backup inventory test in the deployed account that the erasure job identity cannot schedule deletion of any epoch and that the retirement identity cannot target the open one
+:ROUND: r13
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: a per request erasure job has provider authority to disable a shared epoch the database checks that an epoch is drained and its backup retention has elapsed the job run for each approved individual request nevertheless holds kms schedulekeydeletion on epoch keys the bundle shows no provider side restriction tying that call to an independently approved eligible epoch trigger a job uses the open epoch s handle rather than a retired one this is not a malicious kms administrator it is an ordinary runtime credential acting outside the sql checks the resulting loss of access affects unrelated subjects including held data fix remove epoch deletion rights from the per request job give a separate retirement process a short lived authorization for one eligible provider key after independent verification of the drain exposure and backup inventory test in the deployed account that the erasure job identity cannot schedule deletion of any epoch and that the retirement identity cannot target the open one
+:SEVERITY: CRITICAL
+:STATE: resolved
+:REF: spec ca33b75 (privacy.md, D23, handoff-manifest.md, m0b-rehearsal-and-aws-plan.md kms-custodian deliverable for BOA-M16); gap: that plan row and metacraft-web BOA-M11's key-destruction deliverable
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* bod-privacy-reliability-integration: alias retirement does not remove the identifier from the system retirement explicitly clears the hmac and key version because excluding an identifier from queries is not removal the never truncated journal stores that same hmac key version and suppressed external identifiers its reader retains the means to recompute the hmac trigger every upstream replay and backup dependency expires the alias retirement test passes but a journal reader can still test the former address and a rebuild can recreate suppression from the original entry fix separate permanent opaque evidence that an erasure happened from bounded material used to recognize the person journal retirement as an ordered event make the recognition material independently expirable or cryptographically disposable test both a journal only rebuild and a lookup using the retired identifier
+:PROPERTIES:
+:ID: r13/bod-privacy-reliability-integration/alias retirement does not remove the identifier from the system retirement explicitly clears the hmac and key version because excluding an identifier from queries is not removal the never truncated journal stores that same hmac key version and suppressed external identifiers its reader retains the means to recompute the hmac trigger every upstream replay and backup dependency expires the alias retirement test passes but a journal reader can still test the former address and a rebuild can recreate suppression from the original entry fix separate permanent opaque evidence that an erasure happened from bounded material used to recognize the person journal retirement as an ordered event make the recognition material independently expirable or cryptographically disposable test both a journal only rebuild and a lookup using the retired identifier
+:ROUND: r13
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: alias retirement does not remove the identifier from the system retirement explicitly clears the hmac and key version because excluding an identifier from queries is not removal the never truncated journal stores that same hmac key version and suppressed external identifiers its reader retains the means to recompute the hmac trigger every upstream replay and backup dependency expires the alias retirement test passes but a journal reader can still test the former address and a rebuild can recreate suppression from the original entry fix separate permanent opaque evidence that an erasure happened from bounded material used to recognize the person journal retirement as an ordered event make the recognition material independently expirable or cryptographically disposable test both a journal only rebuild and a lookup using the retired identifier
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate of issues/2026-11-30-back-office-a-retired-alias-loses-its-lookup-hmac-while-the-erasure-journal-keeps-it-for-ever.md (evidence added in 73ae1e4)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* bod-privacy-reliability-integration: an unsigned journal tail can authorize destruction the head is signed but a reader must adopt an entry one position beyond the signed head and replay it the executor later signs the new head after checking hash linkage not the authority behind the new erasure trigger someone obtains the bucket writer credential but not the ed25519 key with the previous hash and valid subject identifiers they append a correctly linked entry for a victim recovery treats it exactly like a legitimate writer crash object lock preserves the forged entry it does not authenticate the decision fix sign each canonical entry before publishing it binding the journal epoch sequence predecessor hash request subject generation and approved scope neither replay nor head repair may adopt an entry without that signature add a negative test in which the bucket write and hash check succeed but no request is reconstructed and no key is touched
+:PROPERTIES:
+:ID: r13/bod-privacy-reliability-integration/an unsigned journal tail can authorize destruction the head is signed but a reader must adopt an entry one position beyond the signed head and replay it the executor later signs the new head after checking hash linkage not the authority behind the new erasure trigger someone obtains the bucket writer credential but not the ed25519 key with the previous hash and valid subject identifiers they append a correctly linked entry for a victim recovery treats it exactly like a legitimate writer crash object lock preserves the forged entry it does not authenticate the decision fix sign each canonical entry before publishing it binding the journal epoch sequence predecessor hash request subject generation and approved scope neither replay nor head repair may adopt an entry without that signature add a negative test in which the bucket write and hash check succeed but no request is reconstructed and no key is touched
+:ROUND: r13
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: an unsigned journal tail can authorize destruction the head is signed but a reader must adopt an entry one position beyond the signed head and replay it the executor later signs the new head after checking hash linkage not the authority behind the new erasure trigger someone obtains the bucket writer credential but not the ed25519 key with the previous hash and valid subject identifiers they append a correctly linked entry for a victim recovery treats it exactly like a legitimate writer crash object lock preserves the forged entry it does not authenticate the decision fix sign each canonical entry before publishing it binding the journal epoch sequence predecessor hash request subject generation and approved scope neither replay nor head repair may adopt an entry without that signature add a negative test in which the bucket write and hash check succeed but no request is reconstructed and no key is touched
+:SEVERITY: CRITICAL
+:STATE: resolved
+:REF: spec 36d3763 (privacy.md); gap record issues/2026-11-30-back-office-the-built-erasure-journal-refuses-the-entry-signature-the-specification-requires.md (72f9379, open)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* bod-privacy-reliability-integration: cancellation or after a documented rail specific procedure proves no prior submission can still settle otherwise keep the commitment unknown add the paused old sender case to the two executor drill
+:PROPERTIES:
+:ID: r13/bod-privacy-reliability-integration/cancellation or after a documented rail specific procedure proves no prior submission can still settle otherwise keep the commitment unknown add the paused old sender case to the two executor drill
+:ROUND: r13
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: cancellation or after a documented rail specific procedure proves no prior submission can still settle otherwise keep the commitment unknown add the paused old sender case to the two executor drill
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: d003/Q2
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* bod-privacy-reliability-integration: content equality is incorrectly used as subject ownership identity payload digest is a keyed digest of the canonical document the fragment slot is identified by digest path and span subject id binds the ciphertext but does not distinguish two such slots trigger two account scoped observations contain identical document bytes but resolve the same field to different privacy subjects the second fragment collides with the first or reuse assigns both observations the same erasure fate no hash collision is needed fix use a document occurrence or ownership context identity for fragments subject links and tombstones deduplicate only subject free structure by digest or prove the full classification subject generations and scope identical before sharing anything erasable test that erasing one account s subject leaves the other account s identical document usable
+:PROPERTIES:
+:ID: r13/bod-privacy-reliability-integration/content equality is incorrectly used as subject ownership identity payload digest is a keyed digest of the canonical document the fragment slot is identified by digest path and span subject id binds the ciphertext but does not distinguish two such slots trigger two account scoped observations contain identical document bytes but resolve the same field to different privacy subjects the second fragment collides with the first or reuse assigns both observations the same erasure fate no hash collision is needed fix use a document occurrence or ownership context identity for fragments subject links and tombstones deduplicate only subject free structure by digest or prove the full classification subject generations and scope identical before sharing anything erasable test that erasing one account s subject leaves the other account s identical document usable
+:ROUND: r13
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: content equality is incorrectly used as subject ownership identity payload digest is a keyed digest of the canonical document the fragment slot is identified by digest path and span subject id binds the ciphertext but does not distinguish two such slots trigger two account scoped observations contain identical document bytes but resolve the same field to different privacy subjects the second fragment collides with the first or reuse assigns both observations the same erasure fate no hash collision is needed fix use a document occurrence or ownership context identity for fragments subject links and tombstones deduplicate only subject free structure by digest or prove the full classification subject generations and scope identical before sharing anything erasable test that erasing one account s subject leaves the other account s identical document usable
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: below the bar: a latent identity conflation whose trigger is not shown reachable; proposed amendment in report.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* bod-privacy-reliability-integration: erasure does not account for unclassified material already in quarantine suppression is checked on arrival an earlier unresolved document is encrypted under a review key belonging to no subject so destroying a subject s key does not prevent its later disclosure trigger a disputed payment naming a and b is quarantined for an unknown field a is erased the next day before quarantine expiry a reviewer can still open the original document under the review key the specified tests cover the reverse ordering only fix index resolvable candidate subjects at admission on erasure purge or restrict already held candidates and recheck suppression at review and release where ownership cannot yet be resolved record that uncertainty in the request rather than claiming complete removal test both live and restored quarantine including expiry of any recoverable review copy
+:PROPERTIES:
+:ID: r13/bod-privacy-reliability-integration/erasure does not account for unclassified material already in quarantine suppression is checked on arrival an earlier unresolved document is encrypted under a review key belonging to no subject so destroying a subject s key does not prevent its later disclosure trigger a disputed payment naming a and b is quarantined for an unknown field a is erased the next day before quarantine expiry a reviewer can still open the original document under the review key the specified tests cover the reverse ordering only fix index resolvable candidate subjects at admission on erasure purge or restrict already held candidates and recheck suppression at review and release where ownership cannot yet be resolved record that uncertainty in the request rather than claiming complete removal test both live and restored quarantine including expiry of any recoverable review copy
+:ROUND: r13
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: erasure does not account for unclassified material already in quarantine suppression is checked on arrival an earlier unresolved document is encrypted under a review key belonging to no subject so destroying a subject s key does not prevent its later disclosure trigger a disputed payment naming a and b is quarantined for an unknown field a is erased the next day before quarantine expiry a reviewer can still open the original document under the review key the specified tests cover the reverse ordering only fix index resolvable candidate subjects at admission on erasure purge or restrict already held candidates and recheck suppression at review and release where ownership cannot yet be resolved record that uncertainty in the request rather than claiming complete removal test both live and restored quarantine including expiry of any recoverable review copy
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec a9640e0 (privacy.md); gap record: existing issues/2026-11-29-back-office-the-erasure-sequence-never-reaches-a-quarantined-payload-held-under-a-subject-free-key.md, updated in 73ae1e4
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* bod-privacy-reliability-integration: one predecessor high water mark cannot describe a multi account restore sequences are ordered only within source epoch account mode the transition carries one predecessor sequence event id digest triple and the registry has one row per source epoch trigger at the backup point the eu stream is at 90 and the us stream at 900 both subsequently advance neither triple establishes the retained prefix of the other account admitting the source from one triple either leaves a stream unverified or blocks both indefinitely fix keep a source wide epoch identity but require a signed complete set of predecessor boundaries keyed by account and mode including an explicit empty stream boundary reconcile each cursor separately test two nonempty accounts with different cutoffs and a third with no events
+:PROPERTIES:
+:ID: r13/bod-privacy-reliability-integration/one predecessor high water mark cannot describe a multi account restore sequences are ordered only within source epoch account mode the transition carries one predecessor sequence event id digest triple and the registry has one row per source epoch trigger at the backup point the eu stream is at 90 and the us stream at 900 both subsequently advance neither triple establishes the retained prefix of the other account admitting the source from one triple either leaves a stream unverified or blocks both indefinitely fix keep a source wide epoch identity but require a signed complete set of predecessor boundaries keyed by account and mode including an explicit empty stream boundary reconcile each cursor separately test two nonempty accounts with different cutoffs and a third with no events
+:ROUND: r13
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: one predecessor high water mark cannot describe a multi account restore sequences are ordered only within source epoch account mode the transition carries one predecessor sequence event id digest triple and the registry has one row per source epoch trigger at the backup point the eu stream is at 90 and the us stream at 900 both subsequently advance neither triple establishes the retained prefix of the other account admitting the source from one triple either leaves a stream unverified or blocks both indefinitely fix keep a source wide epoch identity but require a signed complete set of predecessor boundaries keyed by account and mode including an explicit empty stream boundary reconcile each cursor separately test two nonempty accounts with different cutoffs and a third with no events
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate of issues/2026-11-29-back-office-an-epoch-transition-records-one-retained-boundary-for-an-epoch-that-carries-several-account-streams.md (evidence added in 73ae1e4)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* bod-privacy-reliability-integration: one watermark is given two incompatible meanings during ordinary execution it advances only after an inventory wide verification startup replay can advance it after a narrower check of keys fragments audit messages and suppression meanwhile a healthy running service refuses unrelated reads and ingestion whenever its watermark is behind an accepted intent trigger the search instance becomes unreachable just after an intent is journaled the live request must stop for its search acknowledgement making one erasure a platform wide outage conversely restoring before the request and following the narrower replay procedure can reopen service without verifying the same support notes audit actor payloads or issuance payloads the live run covers fix separate this database is safe to serve from all work for this request is complete define an inventory driven replay and verification plan shared by both paths on a running system fence the affected subjects and disable any path that cannot enforce the fence after restore keep the global gate closed until all local safety effects are verified
+:PROPERTIES:
+:ID: r13/bod-privacy-reliability-integration/one watermark is given two incompatible meanings during ordinary execution it advances only after an inventory wide verification startup replay can advance it after a narrower check of keys fragments audit messages and suppression meanwhile a healthy running service refuses unrelated reads and ingestion whenever its watermark is behind an accepted intent trigger the search instance becomes unreachable just after an intent is journaled the live request must stop for its search acknowledgement making one erasure a platform wide outage conversely restoring before the request and following the narrower replay procedure can reopen service without verifying the same support notes audit actor payloads or issuance payloads the live run covers fix separate this database is safe to serve from all work for this request is complete define an inventory driven replay and verification plan shared by both paths on a running system fence the affected subjects and disable any path that cannot enforce the fence after restore keep the global gate closed until all local safety effects are verified
+:ROUND: r13
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: one watermark is given two incompatible meanings during ordinary execution it advances only after an inventory wide verification startup replay can advance it after a narrower check of keys fragments audit messages and suppression meanwhile a healthy running service refuses unrelated reads and ingestion whenever its watermark is behind an accepted intent trigger the search instance becomes unreachable just after an intent is journaled the live request must stop for its search acknowledgement making one erasure a platform wide outage conversely restoring before the request and following the narrower replay procedure can reopen service without verifying the same support notes audit actor payloads or issuance payloads the live run covers fix separate this database is safe to serve from all work for this request is complete define an inventory driven replay and verification plan shared by both paths on a running system fence the affected subjects and disable any path that cannot enforce the fence after restore keep the global gate closed until all local safety effects are verified
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: d003/Q4
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* bod-privacy-reliability-integration: pitr can reinstate revoked staff privileges the identity provider authenticates database assignments authorize the recovery manifest checks keys audit anchors erasure payments and issuance but does not require the recovered assignments to incorporate post restore point revocations before opening the console trigger a staff member remains employed and can legitimately pass mfa but loses licensing operator pitr restores yesterday s grant fresh authentication and the database grant check both succeed fix keep revocations and authorization policy epochs outside the rollback boundary or suspend privileged sessions until an independent authority reattests current grants invalidate old sessions and test with a still active identity whose finance or licensing role not their account was revoked after the recovery point
+:PROPERTIES:
+:ID: r13/bod-privacy-reliability-integration/pitr can reinstate revoked staff privileges the identity provider authenticates database assignments authorize the recovery manifest checks keys audit anchors erasure payments and issuance but does not require the recovered assignments to incorporate post restore point revocations before opening the console trigger a staff member remains employed and can legitimately pass mfa but loses licensing operator pitr restores yesterday s grant fresh authentication and the database grant check both succeed fix keep revocations and authorization policy epochs outside the rollback boundary or suspend privileged sessions until an independent authority reattests current grants invalidate old sessions and test with a still active identity whose finance or licensing role not their account was revoked after the recovery point
+:ROUND: r13
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: pitr can reinstate revoked staff privileges the identity provider authenticates database assignments authorize the recovery manifest checks keys audit anchors erasure payments and issuance but does not require the recovered assignments to incorporate post restore point revocations before opening the console trigger a staff member remains employed and can legitimately pass mfa but loses licensing operator pitr restores yesterday s grant fresh authentication and the database grant check both succeed fix keep revocations and authorization policy epochs outside the rollback boundary or suspend privileged sessions until an independent authority reattests current grants invalidate old sessions and test with a still active identity whose finance or licensing role not their account was revoked after the recovery point
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate of issues/2026-11-29-back-office-a-point-in-time-restore-brings-back-staff-grants-revoked-after-the-restore-point.md (evidence added in 73ae1e4)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* bod-privacy-reliability-integration: refusal outcome treat the reply channel separately retain it until the response is delivered then apply its own bound completion must check the expected target set not just the rows that happen to exist
+:PROPERTIES:
+:ID: r13/bod-privacy-reliability-integration/refusal outcome treat the reply channel separately retain it until the response is delivered then apply its own bound completion must check the expected target set not just the rows that happen to exist
+:ROUND: r13
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: refusal outcome treat the reply channel separately retain it until the response is delivered then apply its own bound completion must check the expected target set not just the rows that happen to exist
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec a46405c (privacy.md); gap record issues/2026-11-30-back-office-no-plan-builds-the-upstream-erasure-fan-out.md (d943bb0, open); reply-channel part duplicate of issues/2026-11-30-back-office-the-data-subject-request-intake-edge-holds-the-reply-channel-and-no-document-says-what-it-keeps-or-for-how-long.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* bod-privacy-reliability-integration: replay lacks the decision it is required to enforce the live request can cover several subjects and has a per inventory decision to erase retain or defer the external entry names one subject and records intake reference receipt time and legal basis not the full subject set retention exceptions or deferred dates replay nevertheless reconstructs the request as destroying and must distinguish what it retains trigger a request covers a partner and a separate contact identity with acceptance evidence retained for a dispute restore to before intake and the hold the journal does not tell recovery whether deleting that evidence is authorized or whether one further subject is still outstanding fix journal a versioned signed decision manifest with the complete set of subject generations and per scope outcomes including hold references and effective dates record later hold changes in order keep identifying details in a separately protected retention bounded record an incomplete manifest must block destructive replay not default to full erasure
+:PROPERTIES:
+:ID: r13/bod-privacy-reliability-integration/replay lacks the decision it is required to enforce the live request can cover several subjects and has a per inventory decision to erase retain or defer the external entry names one subject and records intake reference receipt time and legal basis not the full subject set retention exceptions or deferred dates replay nevertheless reconstructs the request as destroying and must distinguish what it retains trigger a request covers a partner and a separate contact identity with acceptance evidence retained for a dispute restore to before intake and the hold the journal does not tell recovery whether deleting that evidence is authorized or whether one further subject is still outstanding fix journal a versioned signed decision manifest with the complete set of subject generations and per scope outcomes including hold references and effective dates record later hold changes in order keep identifying details in a separately protected retention bounded record an incomplete manifest must block destructive replay not default to full erasure
+:ROUND: r13
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: replay lacks the decision it is required to enforce the live request can cover several subjects and has a per inventory decision to erase retain or defer the external entry names one subject and records intake reference receipt time and legal basis not the full subject set retention exceptions or deferred dates replay nevertheless reconstructs the request as destroying and must distinguish what it retains trigger a request covers a partner and a separate contact identity with acceptance evidence retained for a dispute restore to before intake and the hold the journal does not tell recovery whether deleting that evidence is authorized or whether one further subject is still outstanding fix journal a versioned signed decision manifest with the complete set of subject generations and per scope outcomes including hold references and effective dates record later hold changes in order keep identifying details in a separately protected retention bounded record an incomplete manifest must block destructive replay not default to full erasure
+:SEVERITY: CRITICAL
+:STATE: resolved
+:REF: spec 7a72cbd (privacy.md); gap record: existing issues/2026-11-29-back-office-a-replayed-erasure-request-is-recreated-without-its-scope-so-what-it-retained-must-be-destroyed-before-readiness-passes.md, updated in 73ae1e4
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* bod-privacy-reliability-integration: replay tables or their multi event regression test checkpoint authentication and post restore consumer frontiers are unbuilt the customer projection import also lacks an authorized inserter freshness columns and the identity whose key protects the name trigger the first real customer arrives or the first gap spans several deliveries the team must either stop or invent a privilege encryption owner or replay behavior during implementation fix assign the producer consumer tables projection writer and cross repository tests to named milestones gate commercial processing on a real first customer import a forged checkpoint refusal and a multi account replay through both binaries under production equivalent roles keep the existing not ready verdict until these pass ddl compilation is not substitute evidence
+:PROPERTIES:
+:ID: r13/bod-privacy-reliability-integration/replay tables or their multi event regression test checkpoint authentication and post restore consumer frontiers are unbuilt the customer projection import also lacks an authorized inserter freshness columns and the identity whose key protects the name trigger the first real customer arrives or the first gap spans several deliveries the team must either stop or invent a privilege encryption owner or replay behavior during implementation fix assign the producer consumer tables projection writer and cross repository tests to named milestones gate commercial processing on a real first customer import a forged checkpoint refusal and a multi account replay through both binaries under production equivalent roles keep the existing not ready verdict until these pass ddl compilation is not substitute evidence
+:ROUND: r13
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: replay tables or their multi event regression test checkpoint authentication and post restore consumer frontiers are unbuilt the customer projection import also lacks an authorized inserter freshness columns and the identity whose key protects the name trigger the first real customer arrives or the first gap spans several deliveries the team must either stop or invent a privilege encryption owner or replay behavior during implementation fix assign the producer consumer tables projection writer and cross repository tests to named milestones gate commercial processing on a real first customer import a forged checkpoint refusal and a multi account replay through both binaries under production equivalent roles keep the existing not ready verdict until these pass ddl compilation is not substitute evidence
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate of issues/2026-10-27-back-office-the-commercial-event-contract-tables-belong-to-no-milestone.md and issues/2026-11-29-back-office-the-billing-customer-and-subscription-projection-imports-are-not-specified.md; below the bar
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* bod-privacy-reliability-integration: the history used to prove irreversible destruction can itself roll back subject key epoch exposures is append only in postgresql that prevents edits not loss under pitr the external erasure entry does not enumerate wrap exposures and the recovery manifest checks a live key and a destroyed epoch not completeness of the exposure history trigger a key is wrapped under e1 later under e2 and an e2 wrap enters a backup restore the primary to the e1 only state and replay the erasure once e1 is destroyed the restored exposure set can support a false destruction report while e2 and its backup wrap still exist fix preserve an independently recoverable history of epoch membership and retention extensions reconcile it with the selected recovery point and provider inventory before resuming rotation epoch retirement or destruction reporting exercise exactly this two epoch restore ordinary append only tests do not establish the property
+:PROPERTIES:
+:ID: r13/bod-privacy-reliability-integration/the history used to prove irreversible destruction can itself roll back subject key epoch exposures is append only in postgresql that prevents edits not loss under pitr the external erasure entry does not enumerate wrap exposures and the recovery manifest checks a live key and a destroyed epoch not completeness of the exposure history trigger a key is wrapped under e1 later under e2 and an e2 wrap enters a backup restore the primary to the e1 only state and replay the erasure once e1 is destroyed the restored exposure set can support a false destruction report while e2 and its backup wrap still exist fix preserve an independently recoverable history of epoch membership and retention extensions reconcile it with the selected recovery point and provider inventory before resuming rotation epoch retirement or destruction reporting exercise exactly this two epoch restore ordinary append only tests do not establish the property
+:ROUND: r13
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: the history used to prove irreversible destruction can itself roll back subject key epoch exposures is append only in postgresql that prevents edits not loss under pitr the external erasure entry does not enumerate wrap exposures and the recovery manifest checks a live key and a destroyed epoch not completeness of the exposure history trigger a key is wrapped under e1 later under e2 and an e2 wrap enters a backup restore the primary to the e1 only state and replay the erasure once e1 is destroyed the restored exposure set can support a false destruction report while e2 and its backup wrap still exist fix preserve an independently recoverable history of epoch membership and retention extensions reconcile it with the selected recovery point and provider inventory before resuming rotation epoch retirement or destruction reporting exercise exactly this two epoch restore ordinary append only tests do not establish the property
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec 8d41809 (privacy.md, reliability.md); gap record: existing issues/2026-11-30-back-office-a-restore-to-before-a-key-rotation-forgets-the-epoch-the-key-was-rewrapped-under.md, updated in 73ae1e4
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* bod-privacy-reliability-integration: the incident runbook contradicts the authoritative gates the degraded mode table uses time since the last business event for billing and immediate total refusal for an unreachable erasure head integration deliberately accepts an authenticated idle checkpoint privacy specifies separate running process grace periods for stopping ingestion and reads trigger a quiet account over a weekend is blocked despite valid signed checkpoints or a transient store outage takes down every console read immediately fix use one executable decision table for startup steady state fetch failure verified journal lag idle billing expired checkpoint and actual stream gap generate runbook entries and operator refusal codes from the same cases do not give a known mismatch the grace intended for an unavailable observation
+:PROPERTIES:
+:ID: r13/bod-privacy-reliability-integration/the incident runbook contradicts the authoritative gates the degraded mode table uses time since the last business event for billing and immediate total refusal for an unreachable erasure head integration deliberately accepts an authenticated idle checkpoint privacy specifies separate running process grace periods for stopping ingestion and reads trigger a quiet account over a weekend is blocked despite valid signed checkpoints or a transient store outage takes down every console read immediately fix use one executable decision table for startup steady state fetch failure verified journal lag idle billing expired checkpoint and actual stream gap generate runbook entries and operator refusal codes from the same cases do not give a known mismatch the grace intended for an unavailable observation
+:ROUND: r13
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: the incident runbook contradicts the authoritative gates the degraded mode table uses time since the last business event for billing and immediate total refusal for an unreachable erasure head integration deliberately accepts an authenticated idle checkpoint privacy specifies separate running process grace periods for stopping ingestion and reads trigger a quiet account over a weekend is blocked despite valid signed checkpoints or a transient store outage takes down every console read immediately fix use one executable decision table for startup steady state fetch failure verified journal lag idle billing expired checkpoint and actual stream gap generate runbook entries and operator refusal codes from the same cases do not give a known mismatch the grace intended for an unavailable observation
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: spec b30c84a (reliability.md, integration.md); gap: none, the schema already matches (bo_billing.assert_stream_freshness, test_checkpoint_freshness_and_normalization_contract); journal half duplicate of issues/2026-11-29-back-office-an-unreachable-erasure-journal-head-takes-the-service-down-in-reliability-and-only-after-an-hour-in-privacy.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* bod-privacy-reliability-integration: the proposed replay table cannot represent ordinary interleaved results and can accept contradictory ones each outcome is a single int8range constructing a multirange from those three columns for the final check does not let one outcome occupy two disjoint ranges the disjointness check also omits delivered versus already held overlap containment permits outcome ranges beyond the request trigger for 100 104 the consumer already holds 101 and 103 and receives 100 and 102 neither outcome fits its column widening the intervals can make the completion check pass while misclassifying coordinates fix store one outcome per coordinate or one multirange per outcome require pairwise disjointness exact union equal to the request and evidence linking each coordinate to a delivery an existing inbox row or the producer s signed loss declaration for that stream use the alternating example as a regression test
+:PROPERTIES:
+:ID: r13/bod-privacy-reliability-integration/the proposed replay table cannot represent ordinary interleaved results and can accept contradictory ones each outcome is a single int8range constructing a multirange from those three columns for the final check does not let one outcome occupy two disjoint ranges the disjointness check also omits delivered versus already held overlap containment permits outcome ranges beyond the request trigger for 100 104 the consumer already holds 101 and 103 and receives 100 and 102 neither outcome fits its column widening the intervals can make the completion check pass while misclassifying coordinates fix store one outcome per coordinate or one multirange per outcome require pairwise disjointness exact union equal to the request and evidence linking each coordinate to a delivery an existing inbox row or the producer s signed loss declaration for that stream use the alternating example as a regression test
+:ROUND: r13
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: the proposed replay table cannot represent ordinary interleaved results and can accept contradictory ones each outcome is a single int8range constructing a multirange from those three columns for the final check does not let one outcome occupy two disjoint ranges the disjointness check also omits delivered versus already held overlap containment permits outcome ranges beyond the request trigger for 100 104 the consumer already holds 101 and 103 and receives 100 and 102 neither outcome fits its column widening the intervals can make the completion check pass while misclassifying coordinates fix store one outcome per coordinate or one multirange per outcome require pairwise disjointness exact union equal to the request and evidence linking each coordinate to a delivery an existing inbox row or the producer s signed loss declaration for that stream use the alternating example as a regression test
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec bf79579 (integration.md); gap record: existing issues/2026-11-30-back-office-a-replay-request-gives-each-outcome-one-range-so-a-partial-answer-cannot-be-recorded-and-completion-is-only-containment.md, updated in 73ae1e4
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* bod-privacy-reliability-integration: the required plaintext search misses the sensitive search audit rule the rule covers decryption large exports and predicates using a blind index or fingerprint the operational search deliberately uses plaintext prefix fragment and domain predicates trigger an operator runs many small searches establishing which people are customers or partners none requires decryption uses the named predicate types or exceeds the export threshold filtering before ranking correctly limits what the operator may see it does not record whose information they looked up fix audit the search operation irrespective of its index implementation record actor purpose scope and result count without logging the raw search string detect cumulative enumeration across small queries and test it under a real support login
+:PROPERTIES:
+:ID: r13/bod-privacy-reliability-integration/the required plaintext search misses the sensitive search audit rule the rule covers decryption large exports and predicates using a blind index or fingerprint the operational search deliberately uses plaintext prefix fragment and domain predicates trigger an operator runs many small searches establishing which people are customers or partners none requires decryption uses the named predicate types or exceeds the export threshold filtering before ranking correctly limits what the operator may see it does not record whose information they looked up fix audit the search operation irrespective of its index implementation record actor purpose scope and result count without logging the raw search string detect cumulative enumeration across small queries and test it under a real support login
+:ROUND: r13
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: the required plaintext search misses the sensitive search audit rule the rule covers decryption large exports and predicates using a blind index or fingerprint the operational search deliberately uses plaintext prefix fragment and domain predicates trigger an operator runs many small searches establishing which people are customers or partners none requires decryption uses the named predicate types or exceeds the export threshold filtering before ranking correctly limits what the operator may see it does not record whose information they looked up fix audit the search operation irrespective of its index implementation record actor purpose scope and result count without logging the raw search string detect cumulative enumeration across small queries and test it under a real support login
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: spec db6273f (privacy.md); gap record issues/2026-11-30-back-office-no-plan-builds-sensitive-access-auditing-for-the-back-office.md (2d07995, open)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* bod-privacy-reliability-integration: the vault drill proves a different custody model from the launch model the launch vault wraps subject keys under its own rotating epochs the drill excludes a simulated kms schema and concludes a restored record is unreadable because its key material has disappeared the text also acknowledges that restored partner erasures are not compared with the back office journal trigger restore only the vault to before destination erasure while its wrapping epoch is still live an old wrap and an active looking record can return together the harness result does not establish that the deployed vault refuses resolution fix give the vault its own readiness watermark against authenticated erasure and retention decisions no reveal capability redemption or destination resolution before replay the deployment drill must restore a pre erasure wrap while its real epoch still works refuse the erased destination and still decrypt an independently retained statutory record
+:PROPERTIES:
+:ID: r13/bod-privacy-reliability-integration/the vault drill proves a different custody model from the launch model the launch vault wraps subject keys under its own rotating epochs the drill excludes a simulated kms schema and concludes a restored record is unreadable because its key material has disappeared the text also acknowledges that restored partner erasures are not compared with the back office journal trigger restore only the vault to before destination erasure while its wrapping epoch is still live an old wrap and an active looking record can return together the harness result does not establish that the deployed vault refuses resolution fix give the vault its own readiness watermark against authenticated erasure and retention decisions no reveal capability redemption or destination resolution before replay the deployment drill must restore a pre erasure wrap while its real epoch still works refuse the erased destination and still decrypt an independently retained statutory record
+:ROUND: r13
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: the vault drill proves a different custody model from the launch model the launch vault wraps subject keys under its own rotating epochs the drill excludes a simulated kms schema and concludes a restored record is unreadable because its key material has disappeared the text also acknowledges that restored partner erasures are not compared with the back office journal trigger restore only the vault to before destination erasure while its wrapping epoch is still live an old wrap and an active looking record can return together the harness result does not establish that the deployed vault refuses resolution fix give the vault its own readiness watermark against authenticated erasure and retention decisions no reveal capability redemption or destination resolution before replay the deployment drill must restore a pre erasure wrap while its real epoch still works refuse the erased destination and still decrypt an independently retained statutory record
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate of issues/2026-11-13-back-office-a-restored-vault-reports-an-erased-destination-live.md (evidence added in 73ae1e4)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* bod-privacy-reliability-integration: the write once codetracer policy has no implementable erasure for the licence holder lookup the inventory itself flags both the encrypted email and its lookup hmac on a class c row destroying the encryption key does not make a recomputable lookup hmac disappear trigger a licence holder is erased while the immutable policy is retained as issuance evidence the operator cannot delete or null the lookup and cannot truthfully verify its removal fix move the email to a deletable subject sidecar and its equality lookup to the bounded alias lifecycle leave only an opaque reference or a commitment on the immutable policy test lookup failure after retirement historical policy verification and replay after pitr
+:PROPERTIES:
+:ID: r13/bod-privacy-reliability-integration/the write once codetracer policy has no implementable erasure for the licence holder lookup the inventory itself flags both the encrypted email and its lookup hmac on a class c row destroying the encryption key does not make a recomputable lookup hmac disappear trigger a licence holder is erased while the immutable policy is retained as issuance evidence the operator cannot delete or null the lookup and cannot truthfully verify its removal fix move the email to a deletable subject sidecar and its equality lookup to the bounded alias lifecycle leave only an opaque reference or a commitment on the immutable policy test lookup failure after retirement historical policy verification and replay after pitr
+:ROUND: r13
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: the write once codetracer policy has no implementable erasure for the licence holder lookup the inventory itself flags both the encrypted email and its lookup hmac on a class c row destroying the encryption key does not make a recomputable lookup hmac disappear trigger a licence holder is erased while the immutable policy is retained as issuance evidence the operator cannot delete or null the lookup and cannot truthfully verify its removal fix move the email to a deletable subject sidecar and its equality lookup to the bounded alias lifecycle leave only an opaque reference or a commitment on the immutable policy test lookup failure after retirement historical policy verification and replay after pitr
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: d003/Q5
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* bod-privacy-reliability-integration: vault access is logged before disclosure but is not actually single use the first transaction durably logs opening an access the second returns the secret but the specification expressly says its redemption stamp rolls back with the caller trigger the same login opens a valid access redeems it reads the response rolls back then redeems it again within five minutes there is evidence of one opening but not of each disclosure fix have the trusted vault service commit consumption before releasing bytes to the client an ambiguous delivery requires a newly logged access not reuse of the old one test two redemptions after an intentional rollback of the first caller
+:PROPERTIES:
+:ID: r13/bod-privacy-reliability-integration/vault access is logged before disclosure but is not actually single use the first transaction durably logs opening an access the second returns the secret but the specification expressly says its redemption stamp rolls back with the caller trigger the same login opens a valid access redeems it reads the response rolls back then redeems it again within five minutes there is evidence of one opening but not of each disclosure fix have the trusted vault service commit consumption before releasing bytes to the client an ambiguous delivery requires a newly logged access not reuse of the old one test two redemptions after an intentional rollback of the first caller
+:ROUND: r13
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: vault access is logged before disclosure but is not actually single use the first transaction durably logs opening an access the second returns the secret but the specification expressly says its redemption stamp rolls back with the caller trigger the same login opens a valid access redeems it reads the response rolls back then redeems it again within five minutes there is evidence of one opening but not of each disclosure fix have the trusted vault service commit consumption before releasing bytes to the client an ambiguous delivery requires a newly logged access not reuse of the old one test two redemptions after an intentional rollback of the first caller
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: d003/Q3
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* bod-privacy-reliability-integration: version and approved redacted metadata keep full historical destination versions inside the vault check settlement rows exports logs and recovery envelopes with a synthetic account number that must never appear there
+:PROPERTIES:
+:ID: r13/bod-privacy-reliability-integration/version and approved redacted metadata keep full historical destination versions inside the vault check settlement rows exports logs and recovery envelopes with a synthetic account number that must never appear there
+:ROUND: r13
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: version and approved redacted metadata keep full historical destination versions inside the vault check settlement rows exports logs and recovery envelopes with a synthetic account number that must never appear there
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec f6ecb66 (privacy.md); below the bar, fixed directly; no gap: no table or column of that name exists in db/schema.sql
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* bod-privacy-reliability-integration: waiting one cache ttl does not drain an unwrap already in flight the vault checks the wrap before issuing a data key the requester facing claim waits a ttl from inaccessible at but the protocol gives a delayed response no absolute expiry or erasure generation check trigger an unwrap reads the last live wrap stalls and reaches core after both wrap deletion and the reporting wait core starts its permitted cache lifetime on receipt the subject has already been told that no live process has the key fix bind responses to a key generation and a nonextendable expiry measured from authorization not receipt drain or invalidate outstanding unwraps before confirming inaccessibility test a delayed response across the full ttl not just an item already present in cache
+:PROPERTIES:
+:ID: r13/bod-privacy-reliability-integration/waiting one cache ttl does not drain an unwrap already in flight the vault checks the wrap before issuing a data key the requester facing claim waits a ttl from inaccessible at but the protocol gives a delayed response no absolute expiry or erasure generation check trigger an unwrap reads the last live wrap stalls and reaches core after both wrap deletion and the reporting wait core starts its permitted cache lifetime on receipt the subject has already been told that no live process has the key fix bind responses to a key generation and a nonextendable expiry measured from authorization not receipt drain or invalidate outstanding unwraps before confirming inaccessibility test a delayed response across the full ttl not just an item already present in cache
+:ROUND: r13
+:CLUSTER: bod-privacy-reliability-integration
+:KEY: waiting one cache ttl does not drain an unwrap already in flight the vault checks the wrap before issuing a data key the requester facing claim waits a ttl from inaccessible at but the protocol gives a delayed response no absolute expiry or erasure generation check trigger an unwrap reads the last live wrap stalls and reaches core after both wrap deletion and the reporting wait core starts its permitted cache lifetime on receipt the subject has already been told that no live process has the key fix bind responses to a key generation and a nonextendable expiry measured from authorization not receipt drain or invalidate outstanding unwraps before confirming inaccessibility test a delayed response across the full ttl not just an item already present in cache
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec bdcd902 (privacy.md, metacraft-back-office-database.md); gap: metacraft-web BOA-M2b deliverable 'The unwrap interface' and its test test_unwrap_is_refused_for_an_erased_key
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: a local indirect jump hazard window is not proof that a stolen byte has no incoming edge
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s2/a local indirect jump hazard window is not proof that a stolen byte has no incoming edge
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: a local indirect jump hazard window is not proof that a stolen byte has no incoming edge
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: d001/questions-d001.md Q3
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: a privately admitted object can acquire an external writer without triggering capture
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s2/a privately admitted object can acquire an external writer without triggering capture
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: a privately admitted object can acquire an external writer without triggering capture
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: a reporter declaration releases executable memory belonging to unrelated components
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s2/a reporter declaration releases executable memory belonging to unrelated components
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: a reporter declaration releases executable memory belonging to unrelated components
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: d001/questions-d001.md Q4
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: clone classification conflates address space sharing with process and descriptor table identity
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s2/clone classification conflates address space sharing with process and descriptor table identity
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: clone classification conflates address space sharing with process and descriptor table identity
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: data refusal rule
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s2/data refusal rule
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: data refusal rule
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: exit hook write back is not a complete persistence boundary
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s2/exit hook write back is not a complete persistence boundary
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: exit hook write back is not a complete persistence boundary
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: d001/questions-d001.md Q7
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: finalization hashes can authenticate a different file version from the one recorded
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s2/finalization hashes can authenticate a different file version from the one recorded
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: finalization hashes can authenticate a different file version from the one recorded
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: d001/questions-d001.md Q5
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: inferring a fork cut from selected words cannot reconstruct the copied state
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s2/inferring a fork cut from selected words cannot reconstruct the copied state
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: inferring a fork cut from selected words cannot reconstruct the copied state
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: o
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s2/o
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: o
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: d001/questions-d001.md Q6
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: on change values do not identify which read observes a change
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s2/on change values do not identify which read observes a change
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: on change values do not identify which read observes a change
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: patching before the calling thread returns does not prevent concurrent execution
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s2/patching before the calling thread returns does not prevent concurrent execution
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: patching before the calling thread returns does not prevent concurrent execution
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec d7033dd57 (codetracer-pm latest)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: pid reuse merges distinct process incarnations
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s2/pid reuse merges distinct process incarnations
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: pid reuse merges distinct process incarnations
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: replay deliberately ignores guest page protections
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s2/replay deliberately ignores guest page protections
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: replay deliberately ignores guest page protections
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: several successful syscalls still replay without required output memory
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s2/several successful syscalls still replay without required output memory
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: several successful syscalls still replay without required output memory
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: the atomic scanner s data exclusion is activated too late
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s2/the atomic scanner s data exclusion is activated too late
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: the atomic scanner s data exclusion is activated too late
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec 0c38bb992 (codetracer-pm latest)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: the completion claim contradicts its own acceptance requirement
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s2/the completion claim contradicts its own acceptance requirement
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: the completion claim contradicts its own acceptance requirement
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: the dwarf fallback is not covered by its stated safety net
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s2/the dwarf fallback is not covered by its stated safety net
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: the dwarf fallback is not covered by its stated safety net
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: the mapping and its provenance are not tied to the same descriptor lifetime
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s2/the mapping and its provenance are not tied to the same descriptor lifetime
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: the mapping and its provenance are not tied to the same descriptor lifetime
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec eb916f0ca (codetracer-pm latest)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: tick sampling has no defined pre publication state
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s2/tick sampling has no defined pre publication state
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: tick sampling has no defined pre publication state
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s2: unrecognized signal frames fail open on ordinary stacks
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s2/unrecognized signal frames fail open on ordinary stacks
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s2
+:KEY: unrecognized signal frames fail open on ordinary stacks
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: a cross process ring has no specified last event handoff the spec identifies unmap during read thread exit with pending slots and consumer death but gives no teardown protocol the bounded producer wait only helps a producer that is still alive and trying to append trigger a short lived thread publishes its final event with a sideband payload and exits before the controller drains it releasing or reusing either backing area can lose the event or associate it with a later thread fix give each ring a generation and a lifecycle published sealed with final slot and sideband watermarks drained and acknowledged reusable define controller death behavior and the rule for marking the whole recording incomplete test thread exit process exit controller kill and reuse of the same logical or os thread id
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s3/a cross process ring has no specified last event handoff the spec identifies unmap during read thread exit with pending slots and consumer death but gives no teardown protocol the bounded producer wait only helps a producer that is still alive and trying to append trigger a short lived thread publishes its final event with a sideband payload and exits before the controller drains it releasing or reusing either backing area can lose the event or associate it with a later thread fix give each ring a generation and a lifecycle published sealed with final slot and sideband watermarks drained and acknowledged reusable define controller death behavior and the rule for marking the whole recording incomplete test thread exit process exit controller kill and reuse of the same logical or os thread id
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: a cross process ring has no specified last event handoff the spec identifies unmap during read thread exit with pending slots and consumer death but gives no teardown protocol the bounded producer wait only helps a producer that is still alive and trying to append trigger a short lived thread publishes its final event with a sideband payload and exits before the controller drains it releasing or reusing either backing area can lose the event or associate it with a later thread fix give each ring a generation and a lifecycle published sealed with final slot and sideband watermarks drained and acknowledged reusable define controller death behavior and the rule for marking the whole recording incomplete test thread exit process exit controller kill and reuse of the same logical or os thread id
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: a secondary teardown mismatch can replace the first failure as the diagnosis mw88k demonstrates the sequence fixed address allocation fails at slot 65 exitprocess invokes dll detach handlers their hooks try to consume slot 66 and report a different event type mismatch mw88n s zero count establishes that four null base fallthroughs did not fire it does not by itself exclude an earlier fixed address failure or teardown induced consume on another run trigger a later build shows the same slot 66 signature and is classified as an upstream hook order defect without recording which failure occurred first fix latch the first fatal transition including thread event api address and status before invoking teardown disable further guest stream consumption across all threads after that transition record cleanup separately and count pin attempts successes failures and fallthroughs separately do not transfer mw88k s historical cause to mw88p without a new first fault trace
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s3/a secondary teardown mismatch can replace the first failure as the diagnosis mw88k demonstrates the sequence fixed address allocation fails at slot 65 exitprocess invokes dll detach handlers their hooks try to consume slot 66 and report a different event type mismatch mw88n s zero count establishes that four null base fallthroughs did not fire it does not by itself exclude an earlier fixed address failure or teardown induced consume on another run trigger a later build shows the same slot 66 signature and is classified as an upstream hook order defect without recording which failure occurred first fix latch the first fatal transition including thread event api address and status before invoking teardown disable further guest stream consumption across all threads after that transition record cleanup separately and count pin attempts successes failures and fallthroughs separately do not transfer mw88k s historical cause to mw88p without a new first fault trace
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: a secondary teardown mismatch can replace the first failure as the diagnosis mw88k demonstrates the sequence fixed address allocation fails at slot 65 exitprocess invokes dll detach handlers their hooks try to consume slot 66 and report a different event type mismatch mw88n s zero count establishes that four null base fallthroughs did not fire it does not by itself exclude an earlier fixed address failure or teardown induced consume on another run trigger a later build shows the same slot 66 signature and is classified as an upstream hook order defect without recording which failure occurred first fix latch the first fatal transition including thread event api address and status before invoking teardown disable further guest stream consumption across all threads after that transition record cleanup separately and count pin attempts successes failures and fallthroughs separately do not transfer mw88k s historical cause to mw88p without a new first fault trace
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: context event order nested delivery policy and exactly once wait completion add a fixture where the callback itself performs a recorded operation explicitly refuse the case on unsupported engines
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s3/context event order nested delivery policy and exactly once wait completion add a fixture where the callback itself performs a recorded operation explicitly refuse the case on unsupported engines
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: context event order nested delivery policy and exactly once wait completion add a fixture where the callback itself performs a recorded operation explicitly refuse the case on unsupported engines
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: count payload or a successful event is truncated applying the example literally changes the guest s error branch or writes an invented count fix carry the recorded return tuple and the set of outputs actually written distinguish a valid error with no output a legitimate optional null destination and a malformed success payload test all three against the recording not merely against the old handler
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s3/count payload or a successful event is truncated applying the example literally changes the guest s error branch or writes an invented count fix carry the recorded return tuple and the set of outputs actually written distinguish a valid error with no output a legitimate optional null destination and a malformed success payload test all three against the recording not merely against the old handler
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: count payload or a successful event is truncated applying the example literally changes the guest s error branch or writes an invented count fix carry the recorded return tuple and the set of outputs actually written distinguish a valid error with no output a legitimate optional null destination and a malformed success payload test all three against the recording not merely against the old handler
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: detach and any future native reconstruction feature do not make a privilege necessary for one operation a prerequisite for all replay this correction does not alter the memo s conclusion about the limits of an in process cross os loader
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s3/detach and any future native reconstruction feature do not make a privilege necessary for one operation a prerequisite for all replay this correction does not alter the memo s conclusion about the limits of an in process cross os loader
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: detach and any future native reconstruction feature do not make a privilege necessary for one operation a prerequisite for all replay this correction does not alter the memo s conclusion about the limits of an in process cross os loader
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: exited state define how recording discovers a reachable cut how births and exits change membership and how outstanding writers are fenced when no cut can be established return snapshot unavailable never equality keep arbitrary tick comparisons restricted to replay versus replay as 3 1 already correctly requires
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s3/exited state define how recording discovers a reachable cut how births and exits change membership and how outstanding writers are fenced when no cut can be established return snapshot unavailable never equality keep arbitrary tick comparisons restricted to replay versus replay as 3 1 already correctly requires
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: exited state define how recording discovers a reachable cut how births and exits change membership and how outstanding writers are fenced when no cut can be established return snapshot unavailable never equality keep arbitrary tick comparisons restricted to replay versus replay as 3 1 already correctly requires
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: below the bar: 28800d45 (2026-11-30) already makes an unreachable barrier "snapshot unavailable"; the live classification of a free-running thread is held in ledger-waiting.json F09 as a proposed amendment
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: image generation logical thread site and per thread occurrence verify arguments that distinguish the effects where recording truly guarantees a global order carry and verify that order instead of taking the first match add a two thread same site different result test
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s3/image generation logical thread site and per thread occurrence verify arguments that distinguish the effects where recording truly guarantees a global order carry and verify that order instead of taking the first match add a two thread same site different result test
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: image generation logical thread site and per thread occurrence verify arguments that distinguish the effects where recording truly guarantees a global order carry and verify that order instead of taking the first match add a two thread same site different result test
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: below the bar: since 87b35a57 the recint mmap arm serves only the recorder stub pages and a recorder heap mapping stops replay by name (B12); held in ledger-waiting.json F29 as a proposed amendment
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: inconclusive at a pinned revision for q2 require an armed record side probe with a positive control unhooked syscall do not require a genuine recording to reproduce an incidental replay alarm count
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s3/inconclusive at a pinned revision for q2 require an armed record side probe with a positive control unhooked syscall do not require a genuine recording to reproduce an incidental replay alarm count
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: inconclusive at a pinned revision for q2 require an armed record side probe with a positive control unhooked syscall do not require a genuine recording to reproduce an incidental replay alarm count
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: linux strong reconstruction names a disk source but not the identity of the executable bytes the described live route rebuilds the unpatched guest from bootelf bin the executable and ld so re derived from disk no included contract binds that lookup to the recorded bytes or to an authorized artifact namespace trigger a package update replaces ld so at the same path between record and replay correct virtual addresses now contain different instructions divergence can appear much later as a misleading syscall or atomic mismatch fix capture an immutable content identity for every re derived image resolve it within the recording s authorized artifact set and verify the bytes actually mapped before the first instruction missing or mismatched images need a named preflight refusal test replacement at the same pathname and identical pathnames in two tenants
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s3/linux strong reconstruction names a disk source but not the identity of the executable bytes the described live route rebuilds the unpatched guest from bootelf bin the executable and ld so re derived from disk no included contract binds that lookup to the recorded bytes or to an authorized artifact namespace trigger a package update replaces ld so at the same path between record and replay correct virtual addresses now contain different instructions divergence can appear much later as a misleading syscall or atomic mismatch fix capture an immutable content identity for every re derived image resolve it within the recording s authorized artifact set and verify the bytes actually mapped before the first instruction missing or mismatched images need a named preflight refusal test replacement at the same pathname and identical pathnames in two tenants
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: linux strong reconstruction names a disk source but not the identity of the executable bytes the described live route rebuilds the unpatched guest from bootelf bin the executable and ld so re derived from disk no included contract binds that lookup to the recorded bytes or to an authorized artifact namespace trigger a package update replaces ld so at the same path between record and replay correct virtual addresses now contain different instructions divergence can appear much later as a misleading syscall or atomic mismatch fix capture an immutable content identity for every re derived image resolve it within the recording s authorized artifact set and verify the bytes actually mapped before the first instruction missing or mismatched images need a named preflight refusal test replacement at the same pathname and identical pathnames in two tenants
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: reviewer miss: MCR-Linux-Instruction0 §2.3 "re-derived from disk through the provenance gate"; MCR-Emulator-Replay-Contract "Provenance Of Guest Bytes (normative)" rule 3 requires a recorded whole-file digest and a named refusal
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: passing the streaming probe leaves two materially different capture failures admissible compiling the heartbeat path into the fixture fixes the measurement not the observed failure to deliver argv 1 under cooperative recording separately opt in whole run m8 capture can write recorder thread creation into the unattributed sentinel stream the memo explicitly says that configuration is not symmetric trigger a command line program records its default workload instead of the requested one or a single thread program produces an unexplained second stream both files can grow during execution and pass the streaming test fix keep the heartbeat test but add independent admission gates exact argument vector round trip against an unrecorded launch and zero unexplained thread streams in strict recordings mark affected configurations unsupported for strict use until their own gates pass do not discard every sentinel stream since that could hide a genuine guest thread
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s3/passing the streaming probe leaves two materially different capture failures admissible compiling the heartbeat path into the fixture fixes the measurement not the observed failure to deliver argv 1 under cooperative recording separately opt in whole run m8 capture can write recorder thread creation into the unattributed sentinel stream the memo explicitly says that configuration is not symmetric trigger a command line program records its default workload instead of the requested one or a single thread program produces an unexplained second stream both files can grow during execution and pass the streaming test fix keep the heartbeat test but add independent admission gates exact argument vector round trip against an unrecorded launch and zero unexplained thread streams in strict recordings mark affected configurations unsupported for strict use until their own gates pass do not discard every sentinel stream since that could hide a genuine guest thread
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: passing the streaming probe leaves two materially different capture failures admissible compiling the heartbeat path into the fixture fixes the measurement not the observed failure to deliver argv 1 under cooperative recording separately opt in whole run m8 capture can write recorder thread creation into the unattributed sentinel stream the memo explicitly says that configuration is not symmetric trigger a command line program records its default workload instead of the requested one or a single thread program produces an unexplained second stream both files can grow during execution and pass the streaming test fix keep the heartbeat test but add independent admission gates exact argument vector round trip against an unrecorded launch and zero unexplained thread streams in strict recordings mark affected configurations unsupported for strict use until their own gates pass do not discard every sentinel stream since that could hide a genuine guest thread
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: private or copy on write semantics and replacement policy in the mapping plan test shared and private twins through a write partial unmap and remap refuse a trace lacking information required for the requested mapping semantics
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s3/private or copy on write semantics and replacement policy in the mapping plan test shared and private twins through a write partial unmap and remap refuse a trace lacking information required for the requested mapping semantics
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: private or copy on write semantics and replacement policy in the mapping plan test shared and private twins through a write partial unmap and remap refuse a trace lacking information required for the requested mapping semantics
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: realloc by the pointer s allocator of origin across the bootstrap transition the external allocator implementation may already do this the included rationale does not establish it
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s3/realloc by the pointer s allocator of origin across the bootstrap transition the external allocator implementation may already do this the included rationale does not establish it
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: realloc by the pointer s allocator of origin across the bootstrap transition the external allocator implementation may already do this the included rationale does not establish it
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: recorder boundary
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s3/recorder boundary
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: recorder boundary
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: d001/questions-d001.md Q8
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: the address arithmetic contradicts the attribution used to justify the heap exclusion region 8 is 0x21105ba0000 0x21105bcc000 fire 3 starts at its exclusive end fire 6 starts later still at 0x211063c0000 neither interval contains region 8 yet the conclusion says the 44 pages span the segment created by fire 6 the stacks establish who called the allocator not which allocation contains those bytes trigger an implementer uses this diagnosis to exclude the 44 pages instead of investigating their contents and owner fix join the raw allocation and region captures by recording instance pid allocation base and lifetime check half open interval containment mechanically until that join succeeds label the 44 pages unattributed not recorder owned and withdraw the downstream exclusion rationale that depends on it
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s3/the address arithmetic contradicts the attribution used to justify the heap exclusion region 8 is 0x21105ba0000 0x21105bcc000 fire 3 starts at its exclusive end fire 6 starts later still at 0x211063c0000 neither interval contains region 8 yet the conclusion says the 44 pages span the segment created by fire 6 the stacks establish who called the allocator not which allocation contains those bytes trigger an implementer uses this diagnosis to exclude the 44 pages instead of investigating their contents and owner fix join the raw allocation and region captures by recording instance pid allocation base and lifetime check half open interval containment mechanically until that join succeeds label the 44 pages unattributed not recorder owned and withdraw the downstream exclusion rationale that depends on it
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: the address arithmetic contradicts the attribution used to justify the heap exclusion region 8 is 0x21105ba0000 0x21105bcc000 fire 3 starts at its exclusive end fire 6 starts later still at 0x211063c0000 neither interval contains region 8 yet the conclusion says the 44 pages span the segment created by fire 6 the stacks establish who called the allocator not which allocation contains those bytes trigger an implementer uses this diagnosis to exclude the 44 pages instead of investigating their contents and owner fix join the raw allocation and region captures by recording instance pid allocation base and lifetime check half open interval containment mechanically until that join succeeds label the 44 pages unattributed not recorder owned and withdraw the downstream exclusion rationale that depends on it
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec 8ebca34f6 (codetracer-pm latest)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: the boundary c check can exclude the guest state it is supposed to verify mw88d enumerates all process heaps and labels every matching writable allocation region recorder msvcrt heap mw88e adds a shape based exclusion for standalone 4 64 kib writable allocations this is not merely a hypothetical ownership error its measured recorder tppworker stack set includes the suspended program primary thread s stack trigger change a startup argument pointer on that stack or a byte in a qualifying page allocated by an initializer the comparison can still report zero differences fix derive exclusions from positive ownership evidence recorder allocation identity and lifetime or a specific recorder thread and its stack bounds keep guest allocations in the comparison even when they share a process heap with the recorder make two negative controls mandatory changing a known guest stack byte and changing a guest owned one page allocation must each fail the gate report compared and excluded byte counts by owner
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s3/the boundary c check can exclude the guest state it is supposed to verify mw88d enumerates all process heaps and labels every matching writable allocation region recorder msvcrt heap mw88e adds a shape based exclusion for standalone 4 64 kib writable allocations this is not merely a hypothetical ownership error its measured recorder tppworker stack set includes the suspended program primary thread s stack trigger change a startup argument pointer on that stack or a byte in a qualifying page allocated by an initializer the comparison can still report zero differences fix derive exclusions from positive ownership evidence recorder allocation identity and lifetime or a specific recorder thread and its stack bounds keep guest allocations in the comparison even when they share a process heap with the recorder make two negative controls mandatory changing a known guest stack byte and changing a guest owned one page allocation must each fail the gate report compared and excluded byte counts by owner
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: the boundary c check can exclude the guest state it is supposed to verify mw88d enumerates all process heaps and labels every matching writable allocation region recorder msvcrt heap mw88e adds a shape based exclusion for standalone 4 64 kib writable allocations this is not merely a hypothetical ownership error its measured recorder tppworker stack set includes the suspended program primary thread s stack trigger change a startup argument pointer on that stack or a byte in a qualifying page allocated by an initializer the comparison can still report zero differences fix derive exclusions from positive ownership evidence recorder allocation identity and lifetime or a specific recorder thread and its stack bounds keep guest allocations in the comparison even when they share a process heap with the recorder make two negative controls mandatory changing a known guest stack byte and changing a guest owned one page allocation must each fail the gate report compared and excluded byte counts by owner
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: below the bar: the boundary-C exclusions are named heuristics with stated residuals (MW88e §7.1, MW88h, MW91-E); held in ledger-waiting.json F03 with a proposed amendment
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: the loader worker mitigation can write to an unrelated field on an unknown windows layout the helper checks that four bytes at processparameters 0x40c are zero then writes 1 the memo itself notes that a moved field leaves the check ineffective when the replacement bytes are zero trigger a windows build moves loaderthreads and leaves a zero valued flag or padding at the old offset the helper reports success without proving it changed the intended field the fallback may not run as intended fix perform the write only for a verified architecture and ntdll layout identity with structure length checks on unknown layouts do not write use a separately verified fallback or refuse the affected guarantee record which path actually ran for replay compatibility
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s3/the loader worker mitigation can write to an unrelated field on an unknown windows layout the helper checks that four bytes at processparameters 0x40c are zero then writes 1 the memo itself notes that a moved field leaves the check ineffective when the replacement bytes are zero trigger a windows build moves loaderthreads and leaves a zero valued flag or padding at the old offset the helper reports success without proving it changed the intended field the fallback may not run as intended fix perform the write only for a verified architecture and ntdll layout identity with structure length checks on unknown layouts do not write use a separately verified fallback or refuse the affected guarantee record which path actually ran for replay compatibility
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: the loader worker mitigation can write to an unrelated field on an unknown windows layout the helper checks that four bytes at processparameters 0x40c are zero then writes 1 the memo itself notes that a moved field leaves the check ineffective when the replacement bytes are zero trigger a windows build moves loaderthreads and leaves a zero valued flag or padding at the old offset the helper reports success without proving it changed the intended field the fallback may not run as intended fix perform the write only for a verified architecture and ntdll layout identity with structure length checks on unknown layouts do not write use a separately verified fallback or refuse the affected guarantee record which path actually ran for replay compatibility
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: the specified terminal failure state disagrees with arm64 trap entry v2 correctly specifies that a partial effect failure is terminal leaves the event unconsumed and does not roll back earlier writes it also promises an unadvanced pc c1 says the arm64 interpreter has already advanced past svc before serving begins the observer design can feed a consumed syscall merkle emitter on an individual write trigger the first of two output writes succeeds and the second fails the debugger can show the following instruction or a consumed event digest for an event whose cursor has not moved fix retain trappc separately from resumepc define the pc exposed on terminal failure per backend and publish consumed event observations only on commit test the second write failure on both x86 and arm64 checking pc cursor partial bytes and diagnostic record
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s3/the specified terminal failure state disagrees with arm64 trap entry v2 correctly specifies that a partial effect failure is terminal leaves the event unconsumed and does not roll back earlier writes it also promises an unadvanced pc c1 says the arm64 interpreter has already advanced past svc before serving begins the observer design can feed a consumed syscall merkle emitter on an individual write trigger the first of two output writes succeeds and the second fails the debugger can show the following instruction or a consumed event digest for an event whose cursor has not moved fix retain trappc separately from resumepc define the pc exposed on terminal failure per backend and publish consumed event observations only on commit test the second write failure on both x86 and arm64 checking pc cursor partial bytes and diagnostic record
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: the specified terminal failure state disagrees with arm64 trap entry v2 correctly specifies that a partial effect failure is terminal leaves the event unconsumed and does not roll back earlier writes it also promises an unadvanced pc c1 says the arm64 interpreter has already advanced past svc before serving begins the observer design can feed a consumed syscall merkle emitter on an individual write trigger the first of two output writes succeeds and the second fails the debugger can show the following instruction or a consumed event digest for an event whose cursor has not moved fix retain trappc separately from resumepc define the pc exposed on terminal failure per backend and publish consumed event observations only on commit test the second write failure on both x86 and arm64 checking pc cursor partial bytes and diagnostic record
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: the streaming gate proves file growth not a readable committed prefix or bounded memory the writer retains the whole container in c data and writes a chunk s idx offset before its dat payload the successful gate observes file size between heartbeats it does not decode an event during that interval trigger kill the writer or exhaust its disk quota between the index and data writes a reader can see growth and an index referencing unavailable data separately a long recording can exhaust worker memory despite low ring occupancy fix specify a committed prefix watermark published only after referenced payloads are complete distinguish recoverable partial traces from completed traces bound resident writer memory independently of trace length acceptance should decode a known event while the producer is alive inject failure between publication steps and measure peak memory on a recording larger than the worker budget
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s3/the streaming gate proves file growth not a readable committed prefix or bounded memory the writer retains the whole container in c data and writes a chunk s idx offset before its dat payload the successful gate observes file size between heartbeats it does not decode an event during that interval trigger kill the writer or exhaust its disk quota between the index and data writes a reader can see growth and an index referencing unavailable data separately a long recording can exhaust worker memory despite low ring occupancy fix specify a committed prefix watermark published only after referenced payloads are complete distinguish recoverable partial traces from completed traces bound resident writer memory independently of trace length acceptance should decode a known event while the producer is alive inject failure between publication steps and measure peak memory on a recording larger than the worker budget
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: the streaming gate proves file growth not a readable committed prefix or bounded memory the writer retains the whole container in c data and writes a chunk s idx offset before its dat payload the successful gate observes file size between heartbeats it does not decode an event during that interval trigger kill the writer or exhaust its disk quota between the index and data writes a reader can see growth and an index referencing unavailable data separately a long recording can exhaust worker memory despite low ring occupancy fix specify a committed prefix watermark published only after referenced payloads are complete distinguish recoverable partial traces from completed traces bound resident writer memory independently of trace length acceptance should decode a known event while the producer is alive inject failure between publication steps and measure peak memory on a recording larger than the worker budget
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: windows releases suspended workers on consumer attached not snapshot complete the child stores ct stage0 complete immediately after setconsumerattached true the parent resumes workers when it sees the store mw88e says the exclusion walk and snapshot run after attachment the release store orders earlier work not that later snapshot trigger on a machine where the suspend fallback finds loader workers the parent resumes one while the child is walking heaps or hashing pages the result depends on scheduling even when all threads replay correctly fix make attached and snapshot done separate handshakes hold the identified writers prevent new writers from entering and release only after the snapshot and its ownership map are sealed exercise the fallback with an intentionally delayed walker and a worker poised to write mw88g explicitly retains this fallback
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s3/windows releases suspended workers on consumer attached not snapshot complete the child stores ct stage0 complete immediately after setconsumerattached true the parent resumes workers when it sees the store mw88e says the exclusion walk and snapshot run after attachment the release store orders earlier work not that later snapshot trigger on a machine where the suspend fallback finds loader workers the parent resumes one while the child is walking heaps or hashing pages the result depends on scheduling even when all threads replay correctly fix make attached and snapshot done separate handshakes hold the identified writers prevent new writers from entering and release only after the snapshot and its ownership map are sealed exercise the fallback with an intentionally delayed walker and a worker poised to write mw88g explicitly retains this fallback
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: windows releases suspended workers on consumer attached not snapshot complete the child stores ct stage0 complete immediately after setconsumerattached true the parent resumes workers when it sees the store mw88e says the exclusion walk and snapshot run after attachment the release store orders earlier work not that later snapshot trigger on a machine where the suspend fallback finds loader workers the parent resumes one while the child is walking heaps or hashing pages the result depends on scheduling even when all threads replay correctly fix make attached and snapshot done separate handshakes hold the identified writers prevent new writers from entering and release only after the snapshot and its ownership map are sealed exercise the fallback with an intentionally delayed walker and a worker poised to write mw88g explicitly retains this fallback
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec 00a7abd18 (codetracer-pm latest)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: x signal delivery distinguish auto from an explicit engine request return the resolved capture posture and replay engine before execution a service requiring strong must fail closed rather than substitute native replay generate the ui claims and dispatch tests from that same matrix
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s3/x signal delivery distinguish auto from an explicit engine request return the resolved capture posture and replay engine before execution a service requiring strong must fail closed rather than substitute native replay generate the ui claims and dispatch tests from that same matrix
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: x signal delivery distinguish auto from an explicit engine request return the resolved capture posture and replay engine before execution a service requiring strong must fail closed rather than substitute native replay generate the ui claims and dispatch tests from that same matrix
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: d001/questions-d001.md Q11
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: a recorded fault and restart has no replay representation
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s5/a recorded fault and restart has no replay representation
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: a recorded fault and restart has no replay representation
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec cbb9a3955 (codetracer-pm latest)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: a runnable worker can remain uncreated when all existing threads are waiting
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s5/a runnable worker can remain uncreated when all existing threads are waiting
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: a runnable worker can remain uncreated when all existing threads are waiting
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: automatic mapping does not preserve the claimed writer closure proof
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s5/automatic mapping does not preserve the claimed writer closure proof
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: automatic mapping does not preserve the claimed writer closure proof
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: deferred relative opens retain a handle number not the root object s lifetime
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s5/deferred relative opens retain a handle number not the root object s lifetime
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: deferred relative opens retain a handle number not the root object s lifetime
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec 23f9a2886 (codetracer-pm latest)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: faithful nonzero exits are classified as incomplete replay
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s5/faithful nonzero exits are classified as incomplete replay
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: faithful nonzero exits are classified as incomplete replay
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: instruction length is corrected but effective address semantics remain wrong
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s5/instruction length is corrected but effective address semantics remain wrong
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: instruction length is corrected but effective address semantics remain wrong
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: kernel input reconstruction overwrites target owned bits
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s5/kernel input reconstruction overwrites target owned bits
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: kernel input reconstruction overwrites target owned bits
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: legal invalid handle results are recorded but rejected on replay
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s5/legal invalid handle results are recorded but rejected on replay
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: legal invalid handle results are recorded but rejected on replay
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec 12908908b (codetracer-pm latest)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: mapped data file contents are not recording inputs
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s5/mapped data file contents are not recording inputs
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: mapped data file contents are not recording inputs
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: missing events can still authorize live syscalls
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s5/missing events can still authorize live syscalls
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: missing events can still authorize live syscalls
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: privately reconstructed views have no valid unmap path
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s5/privately reconstructed views have no valid unmap path
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: privately reconstructed views have no valid unmap path
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: reconstructing each foreign map independently destroys alias coherence
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s5/reconstructing each foreign map independently destroys alias coherence
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: reconstructing each foreign map independently destroys alias coherence
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: d001/questions-d001.md Q9
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: replay can repeat destructive opens against host files
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s5/replay can repeat destructive opens against host files
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: replay can repeat destructive opens against host files
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: required capacity and backend acceptance remain unestablished
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s5/required capacity and backend acceptance remain unestablished
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: required capacity and backend acceptance remain unestablished
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: special apcs are accepted without a matching capture and delivery protocol
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s5/special apcs are accepted without a matching capture and delivery protocol
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: special apcs are accepted without a matching capture and delivery protocol
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: d001/questions-d001.md Q10
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: successful processor and affinity changes do not reproduce their memory effects
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s5/successful processor and affinity changes do not reproduce their memory effects
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: successful processor and affinity changes do not reproduce their memory effects
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: teardown can seal a stream halfway through a multi event operation
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s5/teardown can seal a stream halfway through a multi event operation
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: teardown can seal a stream halfway through a multi event operation
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec c870784dc (codetracer-pm latest)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: the ex capture can read beyond the caller s buffer
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s5/the ex capture can read beyond the caller s buffer
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: the ex capture can read beyond the caller s buffer
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: the hold does not establish a complete patch publication boundary
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s5/the hold does not establish a complete patch publication boundary
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: the hold does not establish a complete patch publication boundary
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec 78a8d02cc (codetracer-pm latest)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: the linker map has authority without a binding to the validated dll
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s5/the linker map has authority without a binding to the validated dll
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: the linker map has authority without a binding to the validated dll
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: the reachability test does not prove exclusive entry through the detour
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s5/the reachability test does not prove exclusive entry through the detour
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: the reachability test does not prove exclusive entry through the detour
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: the witness cannot distinguish the wrong live window
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s5/the witness cannot distinguish the wrong live window
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: the witness cannot distinguish the wrong live window
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: valid events are intrinsically ambiguous and replay omits state restoration
+:PROPERTIES:
+:ID: r13/cov-codetracer-specs-spec-recording-backends-s5/valid events are intrinsically ambiguous and replay omits state restoration
+:ROUND: r13
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: valid events are intrinsically ambiguous and replay omits state restoration
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s1: a caller controlled string can identify the one enclosing memory limit the launcher is allowed to leave
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/a caller controlled string can identify the one enclosing memory limit the launcher is allowed to leave
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: a caller controlled string can identify the one enclosing memory limit the launcher is allowed to leave
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s1: a cloned disk can fail identity verification and still accept its previous owner s key
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/a cloned disk can fail identity verification and still accept its previous owner s key
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: a cloned disk can fail identity verification and still accept its previous owner s key
+:SEVERITY: CRITICAL
+:STATE: resolved
+:REF: spec 492ec7259 (Cloud-Image TM KG-11, F4); gap record issues/2026-11-30-a-relaunched-enrolled-reproos-cloud-disk-keeps-its-identity-because-the-identity-pin-gates-nothing.md (addendum 79d2c39d5, fix a3629f380)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-reprobuild-specs-spec-s1: a cold breach can make the next run impossible not merely delayed
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/a cold breach can make the next run impossible not merely delayed
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: a cold breach can make the next run impossible not merely delayed
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s1: a persistent expiry setting makes the safety guarantee depend on the next caller s git version
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/a persistent expiry setting makes the safety guarantee depend on the next caller s git version
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: a persistent expiry setting makes the safety guarantee depend on the next caller s git version
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s1: a pool can make one workspace s executable run in another workspace s security context
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/a pool can make one workspace s executable run in another workspace s security context
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: a pool can make one workspace s executable run in another workspace s security context
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s1: a signed release index alone does not prevent reinstalling a withdrawn image
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/a signed release index alone does not prevent reinstalling a withdrawn image
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: a signed release index alone does not prevent reinstalling a withdrawn image
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s1: an explicit task kill can stop unrelated work
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/an explicit task kill can stop unrelated work
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: an explicit task kill can stop unrelated work
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate of issues/2026-11-30-an-explicit-memory-cap-kill-mode-is-never-checked-against-the-enclosing-systemd-units-so-one-cap-kill-can-stop-the-user-manager.md (owner decision pending there)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-reprobuild-specs-spec-s1: an unavailable borrower is treated as a deleted borrower before irreversible gc
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/an unavailable borrower is treated as a deleted borrower before irreversible gc
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: an unavailable borrower is treated as a deleted borrower before irreversible gc
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s1: authoritative capacity including pending bytes conflates local and server knowledge
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/authoritative capacity including pending bytes conflates local and server knowledge
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: authoritative capacity including pending bytes conflates local and server knowledge
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s1: enrollment has an epoch but no specified authority for deciding which epoch is current
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/enrollment has an epoch but no specified authority for deciding which epoch is current
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: enrollment has an epoch but no specified authority for deciding which epoch is current
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s1: first boot does not establish who authorized the login key
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/first boot does not establish who authorized the login key
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: first boot does not establish who authorized the login key
+:SEVERITY: CRITICAL
+:STATE: awaiting-decision
+:REF: d004/Q1
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-reprobuild-specs-spec-s1: first device bootstrap and total key loss are not distinct product states
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/first device bootstrap and total key loss are not distinct product states
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: first device bootstrap and total key loss are not distinct product states
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s1: one failed refill is not evidence that upstream deleted a ref
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/one failed refill is not evidence that upstream deleted a ref
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: one failed refill is not evidence that upstream deleted a ref
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s1: one tenant can change another tenant s caps or exhaust the declaration table
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/one tenant can change another tenant s caps or exhaust the declaration table
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: one tenant can change another tenant s caps or exhaust the declaration table
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s1: persisting a directory path does not confine synchronization to that directory
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/persisting a directory path does not confine synchronization to that directory
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: persisting a directory path does not confine synchronization to that directory
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s1: reservation class revocation is undefined for existing connections and queued requests
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/reservation class revocation is undefined for existing connections and queued requests
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: reservation class revocation is undefined for existing connections and queued requests
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s1: root exit breaks both the descendant lifetime promise and the meaning of success
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/root exit breaks both the descendant lifetime promise and the meaning of success
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: root exit breaks both the descendant lifetime promise and the meaning of success
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s1: the 95 kill threshold is not the advertised hard cap
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/the 95 kill threshold is not the advertised hard cap
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: the 95 kill threshold is not the advertised hard cap
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s1: the architectural decision is defensible its quantitative reopening criterion is not reproducible
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/the architectural decision is defensible its quantitative reopening criterion is not reproducible
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: the architectural decision is defensible its quantitative reopening criterion is not reproducible
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s1: the artifact being published has no demonstrated negative test for interactive console access
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/the artifact being published has no demonstrated negative test for interactive console access
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: the artifact being published has no demonstrated negative test for interactive console access
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s1: the checked disk and the written disk are not bound atomically
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/the checked disk and the written disk are not bound atomically
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: the checked disk and the written disk are not bound atomically
+:SEVERITY: CRITICAL
+:STATE: resolved
+:REF: spec 7f72179d2 (Anywhere Safety Contract §4, §6); gap record issues/2026-11-30-anywhere-re-looks-up-the-target-disk-before-each-destructive-step-but-nothing-binds-the-write-to-the-disk-the-lookup-validated.md (addendum 02539895c)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-reprobuild-specs-spec-s1: the first real provider fixture has no defined acquisition step before the gate that needs it
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/the first real provider fixture has no defined acquisition step before the gate that needs it
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: the first real provider fixture has no defined acquisition step before the gate that needs it
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s1: the signing plan has no owner for the security of the builder and signer
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/the signing plan has no owner for the security of the builder and signer
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: the signing plan has no owner for the security of the builder and signer
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate of issues/2026-11-30-no-cloud-images-deliverable-confines-the-image-builder-or-the-future-signer-sup-4-kg-16.md (owner decision pending there)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-reprobuild-specs-spec-s1: the typed inventory omits facts needed to reproduce a required compatibility decision
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/the typed inventory omits facts needed to reproduce a required compatibility decision
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: the typed inventory omits facts needed to reproduce a required compatibility decision
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s1: there is no single implementable answer to which bytes and which identity are authoritative
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/there is no single implementable answer to which bytes and which identity are authoritative
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: there is no single implementable answer to which bytes and which identity are authoritative
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s1: verified contribution credits have no settlement contract or acceptance test
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s1/verified contribution credits have no settlement contract or acceptance test
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s1
+:KEY: verified contribution credits have no settlement contract or acceptance test
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate of issues/2026-11-29-roam-areq6-lets-attested-agentharboros-work-mint-subscription-credits-but-no-planned-change-acceptance-test-or-milestone-defines-it.md (owner decision pending there)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-reprobuild-specs-spec-s4: push gateway wiring and policy md 2 6 3 7 3
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s4/push gateway wiring and policy md 2 6 3 7 3
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: push gateway wiring and policy md 2 6 3 7 3
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s4: push gateway wiring and policy md 4 2 cases with no anchor at all appendix a
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s4/push gateway wiring and policy md 4 2 cases with no anchor at all appendix a
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: push gateway wiring and policy md 4 2 cases with no anchor at all appendix a
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s4: push gateway wiring and policy md 5 2 two pushes of the same branch 5 3 forwarding
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s4/push gateway wiring and policy md 5 2 two pushes of the same branch 5 3 forwarding
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: push gateway wiring and policy md 5 2 two pushes of the same branch 5 3 forwarding
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s4: push gateway wiring and policy md 6 2 the pool must stop pruning objects its borrowers depend on
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s4/push gateway wiring and policy md 6 2 the pool must stop pruning objects its borrowers depend on
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: push gateway wiring and policy md 6 2 the pool must stop pruning objects its borrowers depend on
+:SEVERITY: CRITICAL
+:STATE: resolved
+:REF: spec bdad43f43 (Push-Gateway §6.2 and status rows); code matches on reprobuild agents (maintainSharedBare, Shared-Clone-Pool-Integrity); release planned SPI-1..SPI-4
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-reprobuild-specs-spec-s4: push gateway wiring and policy md 7 1 7 6 implementation status
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s4/push gateway wiring and policy md 7 1 7 6 implementation status
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: push gateway wiring and policy md 7 1 7 6 implementation status
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s4: push gateway wiring and policy md implementation status 8 failure and degradation posture
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s4/push gateway wiring and policy md implementation status 8 failure and degradation posture
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: push gateway wiring and policy md implementation status 8 failure and degradation posture
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s4: remix experience journeys md coverage rule open items
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s4/remix experience journeys md coverage rule open items
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: remix experience journeys md coverage rule open items
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s4: remix experience journeys md decision data
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s4/remix experience journeys md decision data
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: remix experience journeys md decision data
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s4: remix protocol md activation and migrations automatic fallback
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s4/remix protocol md activation and migrations automatic fallback
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: remix protocol md activation and migrations automatic fallback
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s4: remix protocol md activation and migrations od 12
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s4/remix protocol md activation and migrations od 12
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: remix protocol md activation and migrations od 12
+:SEVERITY: CRITICAL
+:STATE: resolved
+:REF: does not hold at head: OD-12 settled by spec/ReproOS-Staged-Data-Stores.md (8a75b9463); leftover step-5 wording aligned in ae074bfe2
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-reprobuild-specs-spec-s4: remix protocol md activation and migrations restart reconciliation
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s4/remix protocol md activation and migrations restart reconciliation
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: remix protocol md activation and migrations restart reconciliation
+:SEVERITY: CRITICAL
+:STATE: resolved
+:REF: spec ae074bfe2 (Remix-Protocol restart reconciliation); plan afbbbce10 (Remix M6 restart test pointer case)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-reprobuild-specs-spec-s4: remix protocol md install planning m6 activation and migrations
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s4/remix protocol md install planning m6 activation and migrations
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: remix protocol md install planning m6 activation and migrations
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: already specified: reviewer miss (Remix-Protocol "Activation is not" implemented; G20; Remix M6)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-reprobuild-specs-spec-s4: remix protocol md manifest body activation and migrations
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s4/remix protocol md manifest body activation and migrations
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: remix protocol md manifest body activation and migrations
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s4: remix protocol md od 10
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s4/remix protocol md od 10
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: remix protocol md od 10
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s4: remix protocol md od 11
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s4/remix protocol md od 11
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: remix protocol md od 11
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s4: remix registry md admission duplicates
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s4/remix registry md admission duplicates
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: remix registry md admission duplicates
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s4: remix registry md publication is per generation read api
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s4/remix registry md publication is per generation read api
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: remix registry md publication is per generation read api
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s4: remix registry md quotas and abuse controls federation and mirrors
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s4/remix registry md quotas and abuse controls federation and mirrors
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: remix registry md quotas and abuse controls federation and mirrors
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s4: remix registry md what the registrar parses
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s4/remix registry md what the registrar parses
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: remix registry md what the registrar parses
+:SEVERITY: CRITICAL
+:STATE: resolved
+:REF: already specified: reviewer miss (threat model G19, planned in M3a; TM-6 refuses Edge exposure)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-reprobuild-specs-spec-s4: remix registry threat model md g20
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s4/remix registry threat model md g20
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s4
+:KEY: remix registry threat model md g20
+:SEVERITY: CRITICAL
+:STATE: resolved
+:REF: already specified: reviewer miss (threat model G20, falsifiers 7/8/12/13/14, M1-M7)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-reprobuild-specs-spec-s6: 12 4 production rollout gate 9 1 privilege split 12 5 development hosts
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s6/12 4 production rollout gate 9 1 privilege split 12 5 development hosts
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: 12 4 production rollout gate 9 1 privilege split 12 5 development hosts
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: already specified: reviewer miss (Add-On-Mode §12.4 shared condition 5, decision 199, tracked D5/D8 owner decisions)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-reprobuild-specs-spec-s6: 4 1 firewall ownership class 7 2 switch 10 1 firewall controls
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s6/4 1 firewall ownership class 7 2 switch 10 1 firewall controls
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: 4 1 firewall ownership class 7 2 switch 10 1 firewall controls
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: does not hold: linux.firewallRule refused in every add-on apply; design question is issues/2026-11-12-the-firewall-class-ignores-how-distributions-manage-nftables.md (owner decision)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-reprobuild-specs-spec-s6: 4 3 2 omarchy 7 8 pacman hook 10 4 evidence
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s6/4 3 2 omarchy 7 8 pacman hook 10 4 evidence
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: 4 3 2 omarchy 7 8 pacman hook 10 4 evidence
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s6: 4 3 2 omarchy acknowledgement 4 3 1 pacman backup takeover
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s6/4 3 2 omarchy acknowledgement 4 3 1 pacman backup takeover
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: 4 3 2 omarchy acknowledgement 4 3 1 pacman backup takeover
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: already specified: reviewer miss (Add-On-Mode §13 decision 179)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-reprobuild-specs-spec-s6: 4 4 linux addontool implementation 6 2 bootstrap 8 3 tool realisation
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s6/4 4 linux addontool implementation 6 2 bootstrap 8 3 tool realisation
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: 4 4 linux addontool implementation 6 2 bootstrap 8 3 tool realisation
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s6: 4 5 network guard disarming invariants
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s6/4 5 network guard disarming invariants
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: 4 5 network guard disarming invariants
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: below the bar: the guard protects the management path by design and promises nothing about new-address reachability; no edit
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-reprobuild-specs-spec-s6: 6 5 1 6 5 4 image synthesis and remote bootstrap 1 status
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s6/6 5 1 6 5 4 image synthesis and remote bootstrap 1 status
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: 6 5 1 6 5 4 image synthesis and remote bootstrap 1 status
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s6: 7 2 root snapshots ar4 5 2 retention 12 5 development host gate
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s6/7 2 root snapshots ar4 5 2 retention 12 5 development host gate
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: 7 2 root snapshots ar4 5 2 retention 12 5 development host gate
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate of issues/2026-11-19-ar4-root-snapshot-minor-findings-to-resolve-at-landing.md (patch waits for the AR4 landing; spec §7.2 states it)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* cov-reprobuild-specs-spec-s6: 8 3 foreign apt closures item 1 6 2 bootstrap 12 4 production admission
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s6/8 3 foreign apt closures item 1 6 2 bootstrap 12 4 production admission
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: 8 3 foreign apt closures item 1 6 2 bootstrap 12 4 production admission
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* cov-reprobuild-specs-spec-s6: reproos add on mode md 4 1 unitstate 6 4 uninstall 12 3 do no harm
+:PROPERTIES:
+:ID: r13/cov-reprobuild-specs-spec-s6/reproos add on mode md 4 1 unitstate 6 4 uninstall 12 3 do no harm
+:ROUND: r13
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: reproos add on mode md 4 1 unitstate 6 4 uninstall 12 3 do no harm
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate of issues/2026-11-12-unitstate-changes-are-never-undone-so-uninstall-is-not-byte-identical.md (owner decision pending there; addendum 85f3fea78)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* ctfs-seek-reader-and-format-evolution: async continuation algorithms md 4 2 4 4 5 3
+:PROPERTIES:
+:ID: r13/ctfs-seek-reader-and-format-evolution/async continuation algorithms md 4 2 4 4 5 3
+:ROUND: r13
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: async continuation algorithms md 4 2 4 4 5 3
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* ctfs-seek-reader-and-format-evolution: ctfs binary format md 2
+:PROPERTIES:
+:ID: r13/ctfs-seek-reader-and-format-evolution/ctfs binary format md 2
+:ROUND: r13
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: ctfs binary format md 2
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: d001/questions-d001.md Q2
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* ctfs-seek-reader-and-format-evolution: ctfs binary format md 2 1 2 14
+:PROPERTIES:
+:ID: r13/ctfs-seek-reader-and-format-evolution/ctfs binary format md 2 1 2 14
+:ROUND: r13
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: ctfs binary format md 2 1 2 14
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* ctfs-seek-reader-and-format-evolution: ctfs binary format md 2 1 2 3
+:PROPERTIES:
+:ID: r13/ctfs-seek-reader-and-format-evolution/ctfs binary format md 2 1 2 3
+:ROUND: r13
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: ctfs binary format md 2 1 2 3
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* ctfs-seek-reader-and-format-evolution: ctfs binary format md 2 2 13 2 14
+:PROPERTIES:
+:ID: r13/ctfs-seek-reader-and-format-evolution/ctfs binary format md 2 2 13 2 14
+:ROUND: r13
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: ctfs binary format md 2 2 13 2 14
+:SEVERITY: CRITICAL
+:STATE: resolved
+:REF: reviewer miss: §2 states durable-at-seal, §2.13 findings 1 and 3 record these writer defects, CKF-5 owns the fix and §2.14 kill tests gate it
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* ctfs-seek-reader-and-format-evolution: ctfs binary format md 2 3 2 14 2 16 m 1
+:PROPERTIES:
+:ID: r13/ctfs-seek-reader-and-format-evolution/ctfs binary format md 2 3 2 14 2 16 m 1
+:ROUND: r13
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: ctfs binary format md 2 3 2 14 2 16 m 1
+:SEVERITY: CRITICAL
+:STATE: resolved
+:REF: reviewer miss: §2.16 M-1 is the open frontier item and M-2 gates W2 on it ("CKF-5 enables W2 on an arm only together with a normative frontier mechanism")
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* ctfs-seek-reader-and-format-evolution: legacy ctfs format cleanup md remaining call sites external fixture corpora sequence
+:PROPERTIES:
+:ID: r13/ctfs-seek-reader-and-format-evolution/legacy ctfs format cleanup md remaining call sites external fixture corpora sequence
+:ROUND: r13
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: legacy ctfs format cleanup md remaining call sites external fixture corpora sequence
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* ctfs-seek-reader-and-format-evolution: seek based ctfs reader md 2 1 3 2 9 2
+:PROPERTIES:
+:ID: r13/ctfs-seek-reader-and-format-evolution/seek based ctfs reader md 2 1 3 2 9 2
+:ROUND: r13
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: seek based ctfs reader md 2 1 3 2 9 2
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec 018c1f808 (codetracer-pm latest)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* ctfs-seek-reader-and-format-evolution: seek based ctfs reader md 2 2 3 1 3 3 9 1 9 3
+:PROPERTIES:
+:ID: r13/ctfs-seek-reader-and-format-evolution/seek based ctfs reader md 2 2 3 1 3 3 9 1 9 3
+:ROUND: r13
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: seek based ctfs reader md 2 2 3 1 3 3 9 1 9 3
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec e3508b3ff; duplicate of issues/2026-11-28-the-seek-based-reader-finds-a-steps-call-by-range-containment-which-nested-calls-make-ambiguous.md (evidence 2a1e77744)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* ctfs-seek-reader-and-format-evolution: seek based ctfs reader md 3 10 4 4 9 10
+:PROPERTIES:
+:ID: r13/ctfs-seek-reader-and-format-evolution/seek based ctfs reader md 3 10 4 4 9 10
+:ROUND: r13
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: seek based ctfs reader md 3 10 4 4 9 10
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec 95d316ca1 (codetracer-pm latest)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* ctfs-seek-reader-and-format-evolution: seek based ctfs reader md 3 4 5 3 9 4
+:PROPERTIES:
+:ID: r13/ctfs-seek-reader-and-format-evolution/seek based ctfs reader md 3 4 5 3 9 4
+:ROUND: r13
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: seek based ctfs reader md 3 4 5 3 9 4
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: d001/questions-d001.md Q1
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* ctfs-seek-reader-and-format-evolution: seek based ctfs reader md 3 6 4 1 9 9 12 question 3
+:PROPERTIES:
+:ID: r13/ctfs-seek-reader-and-format-evolution/seek based ctfs reader md 3 6 4 1 9 9 12 question 3
+:ROUND: r13
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: seek based ctfs reader md 3 6 4 1 9 9 12 question 3
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* ctfs-seek-reader-and-format-evolution: seek based ctfs reader md 3 8 9 8
+:PROPERTIES:
+:ID: r13/ctfs-seek-reader-and-format-evolution/seek based ctfs reader md 3 8 9 8
+:ROUND: r13
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: seek based ctfs reader md 3 8 9 8
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* ctfs-seek-reader-and-format-evolution: seek based ctfs reader md 5 1 5 6 12 questions 1 4 8
+:PROPERTIES:
+:ID: r13/ctfs-seek-reader-and-format-evolution/seek based ctfs reader md 5 1 5 6 12 questions 1 4 8
+:ROUND: r13
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: seek based ctfs reader md 5 1 5 6 12 questions 1 4 8
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* ctfs-seek-reader-and-format-evolution: seek based ctfs reader md 9 2 9 9
+:PROPERTIES:
+:ID: r13/ctfs-seek-reader-and-format-evolution/seek based ctfs reader md 9 2 9 9
+:ROUND: r13
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: seek based ctfs reader md 9 2 9 9
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* ctfs-seek-reader-and-format-evolution: trace spans md 2 1 2 3 2 4 6 2
+:PROPERTIES:
+:ID: r13/ctfs-seek-reader-and-format-evolution/trace spans md 2 1 2 3 2 4 6 2
+:ROUND: r13
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: trace spans md 2 1 2 3 2 4 6 2
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* ctfs-seek-reader-and-format-evolution: trace spans md 2 2
+:PROPERTIES:
+:ID: r13/ctfs-seek-reader-and-format-evolution/trace spans md 2 2
+:ROUND: r13
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: trace spans md 2 2
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* ctfs-seek-reader-and-format-evolution: ui data loading guidelines md pattern 5 request deduplication
+:PROPERTIES:
+:ID: r13/ctfs-seek-reader-and-format-evolution/ui data loading guidelines md pattern 5 request deduplication
+:ROUND: r13
+:CLUSTER: ctfs-seek-reader-and-format-evolution
+:KEY: ui data loading guidelines md pattern 5 request deduplication
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* policies-ci-build-nix: 2 3 reprobuild
+:PROPERTIES:
+:ID: r13/policies-ci-build-nix/2 3 reprobuild
+:ROUND: r13
+:CLUSTER: policies-ci-build-nix
+:KEY: 2 3 reprobuild
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: duplicate of metacraft-pm issues/2026-11-29-the-sibling-build-recipe-chooses-its-build-engine-from-path-not-from-the-ci-legs-env-flavor.md (evidence a2361e4)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ci-build-nix: 3 consumer recipe shape
+:PROPERTIES:
+:ID: r13/policies-ci-build-nix/3 consumer recipe shape
+:ROUND: r13
+:CLUSTER: policies-ci-build-nix
+:KEY: 3 consumer recipe shape
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: below the bar (low, hypothetical trigger); proposed amendment in report.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ci-build-nix: 4 target structure
+:PROPERTIES:
+:ID: r13/policies-ci-build-nix/4 target structure
+:ROUND: r13
+:CLUSTER: policies-ci-build-nix
+:KEY: 4 target structure
+:SEVERITY: LOW
+:STATE: resolved
+:REF: below the bar (low; only a ../ path back into the tree defeats the ignore)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ci-build-nix: automated check
+:PROPERTIES:
+:ID: r13/policies-ci-build-nix/automated check
+:ROUND: r13
+:CLUSTER: policies-ci-build-nix
+:KEY: automated check
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: below the bar (low; warning-only is a stated rollout stage with a promotion condition); proposed amendment in report.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ci-build-nix: building artifacts from sibling repos
+:PROPERTIES:
+:ID: r13/policies-ci-build-nix/building artifacts from sibling repos
+:ROUND: r13
+:CLUSTER: policies-ci-build-nix
+:KEY: building artifacts from sibling repos
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: below the bar (low); proposed amendment in report.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ci-build-nix: choosing runs on labels
+:PROPERTIES:
+:ID: r13/policies-ci-build-nix/choosing runs on labels
+:ROUND: r13
+:CLUSTER: policies-ci-build-nix
+:KEY: choosing runs on labels
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: metacraft-dev-guidelines 89c4a2f (gap: metacraft-pm issues/2026-11-29-ci-workflow-standards-calls-docker-and-nested-kvm-universal-and-then-says-ephemeral-runners-lack-them.md, updated 49c1008)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ci-build-nix: ci runner mode
+:PROPERTIES:
+:ID: r13/policies-ci-build-nix/ci runner mode
+:ROUND: r13
+:CLUSTER: policies-ci-build-nix
+:KEY: ci runner mode
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: d002/Q1
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ci-build-nix: ci shared dev env md 3 3 ci runs the fleet s reprobuild
+:PROPERTIES:
+:ID: r13/policies-ci-build-nix/ci shared dev env md 3 3 ci runs the fleet s reprobuild
+:ROUND: r13
+:CLUSTER: policies-ci-build-nix
+:KEY: ci shared dev env md 3 3 ci runs the fleet s reprobuild
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: d002/Q5
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ci-build-nix: ci workflow standards md in house artifact store
+:PROPERTIES:
+:ID: r13/policies-ci-build-nix/ci workflow standards md in house artifact store
+:ROUND: r13
+:CLUSTER: policies-ci-build-nix
+:KEY: ci workflow standards md in house artifact store
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: below the bar (low; run ids are globally unique, so the stated collision does not occur)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ci-build-nix: ci workflow standards md resolving the sibling revision
+:PROPERTIES:
+:ID: r13/policies-ci-build-nix/ci workflow standards md resolving the sibling revision
+:ROUND: r13
+:CLUSTER: policies-ci-build-nix
+:KEY: ci workflow standards md resolving the sibling revision
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: duplicate of metacraft-pm issues/2026-11-28-the-record-store-example-resolves-siblings-from-a-commit-other-than-the-one-under-test.md (evidence a2361e4)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ci-build-nix: cross repo builds md 2 detection
+:PROPERTIES:
+:ID: r13/policies-ci-build-nix/cross repo builds md 2 detection
+:ROUND: r13
+:CLUSTER: policies-ci-build-nix
+:KEY: cross repo builds md 2 detection
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: d002/Q4
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ci-build-nix: ephemeral runner classes
+:PROPERTIES:
+:ID: r13/policies-ci-build-nix/ephemeral runner classes
+:ROUND: r13
+:CLUSTER: policies-ci-build-nix
+:KEY: ephemeral runner classes
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: below the bar (low; competent implementer's jobs run on the persistent runners); proposed amendment in report.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ci-build-nix: required workflow shape
+:PROPERTIES:
+:ID: r13/policies-ci-build-nix/required workflow shape
+:ROUND: r13
+:CLUSTER: policies-ci-build-nix
+:KEY: required workflow shape
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: d002/Q3
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-ci-build-nix: standard ci template
+:PROPERTIES:
+:ID: r13/policies-ci-build-nix/standard ci template
+:ROUND: r13
+:CLUSTER: policies-ci-build-nix
+:KEY: standard ci template
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: d002/Q2
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-locking-and-lock-files: ci and local builds can disagree about which dependency source was actually evaluated
+:PROPERTIES:
+:ID: r13/rb-locking-and-lock-files/ci and local builds can disagree about which dependency source was actually evaluated
+:ROUND: r13
+:CLUSTER: rb-locking-and-lock-files
+:KEY: ci and local builds can disagree about which dependency source was actually evaluated
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: below the bar: admitted producers off their pin refuse (SC-6), held pins refuse with ELockConflict, --locked reads the pinned tree; no edit
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-locking-and-lock-files: client hook enforcement is not a trustworthy server side correctness boundary
+:PROPERTIES:
+:ID: r13/rb-locking-and-lock-files/client hook enforcement is not a trustworthy server side correctness boundary
+:ROUND: r13
+:CLUSTER: rb-locking-and-lock-files
+:KEY: client hook enforcement is not a trustworthy server side correctness boundary
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* rb-locking-and-lock-files: develop mode source and variant resolution remain split incorrectly in the measured implementation
+:PROPERTIES:
+:ID: r13/rb-locking-and-lock-files/develop mode source and variant resolution remain split incorrectly in the measured implementation
+:ROUND: r13
+:CLUSTER: rb-locking-and-lock-files
+:KEY: develop mode source and variant resolution remain split incorrectly in the measured implementation
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* rb-locking-and-lock-files: explicit solver observability is advertised ahead of implementation
+:PROPERTIES:
+:ID: r13/rb-locking-and-lock-files/explicit solver observability is advertised ahead of implementation
+:ROUND: r13
+:CLUSTER: rb-locking-and-lock-files
+:KEY: explicit solver observability is advertised ahead of implementation
+:SEVERITY: LOW
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* rb-locking-and-lock-files: foreign platform refresh can preserve an obsolete solution while updating its source pins
+:PROPERTIES:
+:ID: r13/rb-locking-and-lock-files/foreign platform refresh can preserve an obsolete solution while updating its source pins
+:ROUND: r13
+:CLUSTER: rb-locking-and-lock-files
+:KEY: foreign platform refresh can preserve an obsolete solution while updating its source pins
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* rb-locking-and-lock-files: incremental resolution can report false unsat without a defined recovery policy
+:PROPERTIES:
+:ID: r13/rb-locking-and-lock-files/incremental resolution can report false unsat without a defined recovery policy
+:ROUND: r13
+:CLUSTER: rb-locking-and-lock-files
+:KEY: incremental resolution can report false unsat without a defined recovery policy
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate of issues/2026-11-12-the-incremental-re-solve-bound-ignores-that-freezing-makes-the-solve-incomplete.md (owner decision pending; Locking-And-Solver Open Questions)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-locking-and-lock-files: legacy participation records remain indistinguishable from actionable workspace locks
+:PROPERTIES:
+:ID: r13/rb-locking-and-lock-files/legacy participation records remain indistinguishable from actionable workspace locks
+:ROUND: r13
+:CLUSTER: rb-locking-and-lock-files
+:KEY: legacy participation records remain indistinguishable from actionable workspace locks
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec 051ef8722 (Unified-Locking: classify a locks/ body by its schema key); gap: HL-9 residue in milestones/Unified-Locking-And-Hooks.milestones.org and §12.6 obligation 2
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-locking-and-lock-files: lock generation s dependency and stage ordering require cross spec amendments not demonstrated in this bundle
+:PROPERTIES:
+:ID: r13/rb-locking-and-lock-files/lock generation s dependency and stage ordering require cross spec amendments not demonstrated in this bundle
+:ROUND: r13
+:CLUSTER: rb-locking-and-lock-files
+:KEY: lock generation s dependency and stage ordering require cross spec amendments not demonstrated in this bundle
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* rb-locking-and-lock-files: lock identity completeness is specified but the corpus does not prove cache isolation end to end
+:PROPERTIES:
+:ID: r13/rb-locking-and-lock-files/lock identity completeness is specified but the corpus does not prove cache isolation end to end
+:ROUND: r13
+:CLUSTER: rb-locking-and-lock-files
+:KEY: lock identity completeness is specified but the corpus does not prove cache isolation end to end
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec 3626f0e56 (Named-Lock-Files §7.2, Test-Corpus NLF-ID-6); plan 34857c0a8 + dcfca35d9 (NLF-M13)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-locking-and-lock-files: lock pins are not consistently authoritative in the described implementation
+:PROPERTIES:
+:ID: r13/rb-locking-and-lock-files/lock pins are not consistently authoritative in the described implementation
+:ROUND: r13
+:CLUSTER: rb-locking-and-lock-files
+:KEY: lock pins are not consistently authoritative in the described implementation
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec 52243cabc (Named-Lock-Files §6.1, verification notes); code matches (NLF-M3, renderLockPins, t_committed_lock_pins_versions)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-locking-and-lock-files: missing checkout members create an incomplete publication closure
+:PROPERTIES:
+:ID: r13/rb-locking-and-lock-files/missing checkout members create an incomplete publication closure
+:ROUND: r13
+:CLUSTER: rb-locking-and-lock-files
+:KEY: missing checkout members create an incomplete publication closure
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* rb-locking-and-lock-files: multi version safety cannot express provider conflicts or runtime instance equality
+:PROPERTIES:
+:ID: r13/rb-locking-and-lock-files/multi version safety cannot express provider conflicts or runtime instance equality
+:ROUND: r13
+:CLUSTER: rb-locking-and-lock-files
+:KEY: multi version safety cannot express provider conflicts or runtime instance equality
+:SEVERITY: HIGH
+:STATE: provisional
+:REF: reprobuild-pm issues/2026-11-30-a-runtime-loaded-plugin-under-one-lock-may-load-a-host-runtime-pinned-by-another-and-the-spec-calls-it-always-allowed.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-locking-and-lock-files: personal tier durability and publication success have inconsistent operational guarantees
+:PROPERTIES:
+:ID: r13/rb-locking-and-lock-files/personal tier durability and publication success have inconsistent operational guarantees
+:ROUND: r13
+:CLUSTER: rb-locking-and-lock-files
+:KEY: personal tier durability and publication success have inconsistent operational guarantees
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* rb-locking-and-lock-files: public tier pre receive validation trusts lock authored visibility labels
+:PROPERTIES:
+:ID: r13/rb-locking-and-lock-files/public tier pre receive validation trusts lock authored visibility labels
+:ROUND: r13
+:CLUSTER: rb-locking-and-lock-files
+:KEY: public tier pre receive validation trusts lock authored visibility labels
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: already specified at head: Unified-Locking §6 Decision 3 trusted/hardened decision (7d170c6fd), hardened list planned Distributed-Execution M8 H4
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* rb-locking-and-lock-files: the canonical solved graph identity omits explicitly modeled decisions unless derivability is proven
+:PROPERTIES:
+:ID: r13/rb-locking-and-lock-files/the canonical solved graph identity omits explicitly modeled decisions unless derivability is proven
+:ROUND: r13
+:CLUSTER: rb-locking-and-lock-files
+:KEY: the canonical solved graph identity omits explicitly modeled decisions unless derivability is proven
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* rb-locking-and-lock-files: unknown conditional dependency arms are allowed to escape lock validation
+:PROPERTIES:
+:ID: r13/rb-locking-and-lock-files/unknown conditional dependency arms are allowed to escape lock validation
+:ROUND: r13
+:CLUSTER: rb-locking-and-lock-files
+:KEY: unknown conditional dependency arms are allowed to escape lock validation
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* runquota-observation-store: database md capture is off by default
+:PROPERTIES:
+:ID: r13/runquota-observation-store/database md capture is off by default
+:ROUND: r13
+:CLUSTER: runquota-observation-store
+:KEY: database md capture is off by default
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: r5rbq O1, holds in part: spec commit reprobuild-pm 2a58800d (spec/RunQuota-Observation-Store.md) on latest; gap record issues/2026-11-29-a-daemon-backed-run-is-stored-complete-with-zero-drops-whatever-the-daemon-lost.md (07cacf20, open); crash half is a duplicate of the end-of-run seal record
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* runquota-observation-store: database md export and redaction
+:PROPERTIES:
+:ID: r13/runquota-observation-store/database md export and redaction
+:ROUND: r13
+:CLUSTER: runquota-observation-store
+:KEY: database md export and redaction
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate of issues/2026-11-29-a-default-export-leaves-extension-text-intact-which-the-store-spec-forbids.md (evidence added in reprobuild-pm 680ff7b6); spec § Redaction already states the ideal
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-observation-store: database md merge
+:PROPERTIES:
+:ID: r13/runquota-observation-store/database md merge
+:ROUND: r13
+:CLUSTER: runquota-observation-store
+:KEY: database md merge
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: duplicate of issues/2026-11-30-merging-a-store-with-its-own-redacted-export-keeps-whichever-row-arrived-first.md (evidence added in reprobuild-pm 680ff7b6) (owner decision on the merge rule open there)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-observation-store: database md scheduling
+:PROPERTIES:
+:ID: r13/runquota-observation-store/database md scheduling
+:ROUND: r13
+:CLUSTER: runquota-observation-store
+:KEY: database md scheduling
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: duplicate of issues/2026-11-29-a-daemon-backed-run-is-stored-complete-with-zero-drops-whatever-the-daemon-lost.md (evidence added in reprobuild-pm 680ff7b6) for the completeness half; missing busy-timeout test already acknowledged; growth half does not hold
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-observation-store: readme md the one thing to keep true
+:PROPERTIES:
+:ID: r13/runquota-observation-store/readme md the one thing to keep true
+:ROUND: r13
+:CLUSTER: runquota-observation-store
+:KEY: readme md the one thing to keep true
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: below the bar: spec already says shapes are memory-only and owned by RQE-M11 (in progress); fallback after restart is conservative full width
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-observation-store: runquota observation store md cpu profiles sizing data and replay
+:PROPERTIES:
+:ID: r13/runquota-observation-store/runquota observation store md cpu profiles sizing data and replay
+:ROUND: r13
+:CLUSTER: runquota-observation-store
+:KEY: runquota observation store md cpu profiles sizing data and replay
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: below the bar: >65.5 CPUs in one interval beyond the execution width; already acknowledged in the spec Implementation Status (6e036bc7, 0b4336e1)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-observation-store: runquota observation store md domain extensions sqlite in process declaration failure must not wedge the store
+:PROPERTIES:
+:ID: r13/runquota-observation-store/runquota observation store md domain extensions sqlite in process declaration failure must not wedge the store
+:ROUND: r13
+:CLUSTER: runquota-observation-store
+:KEY: runquota observation store md domain extensions sqlite in process declaration failure must not wedge the store
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate of issues/2026-11-29-an-extension-declarations-migration-ladder-runs-any-client-sql-with-the-daemons-rights-on-the-store.md (evidence added in reprobuild-pm 680ff7b6) (that record awaits an owner decision on how a ladder is constrained)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-observation-store: runquota observation store md implementation status capture completeness write path
+:PROPERTIES:
+:ID: r13/runquota-observation-store/runquota observation store md implementation status capture completeness write path
+:ROUND: r13
+:CLUSTER: runquota-observation-store
+:KEY: runquota observation store md implementation status capture completeness write path
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate of issues/2026-11-29-a-daemon-backed-run-is-stored-complete-with-zero-drops-whatever-the-daemon-lost.md (evidence added in reprobuild-pm 680ff7b6); the spec already states the ideal (§ Capture completeness, OS-2); the gap is that record
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-observation-store: runquota observation store md retention sizing data and replay
+:PROPERTIES:
+:ID: r13/runquota-observation-store/runquota observation store md retention sizing data and replay
+:ROUND: r13
+:CLUSTER: runquota-observation-store
+:KEY: runquota observation store md retention sizing data and replay
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec reprobuild-pm 80ac69e3; gap record issues/2026-11-29-retention-prunes-single-executions-so-a-complete-run-becomes-a-fragment-that-sizing-replays-as-complete.md (Expected now cites the spec; evidence added in 680ff7b6)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-observation-store: runquota observation store md sizing data and replay ambient samples
+:PROPERTIES:
+:ID: r13/runquota-observation-store/runquota observation store md sizing data and replay ambient samples
+:ROUND: r13
+:CLUSTER: runquota-observation-store
+:KEY: runquota observation store md sizing data and replay ambient samples
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: duplicate of issues/2026-11-30-sizing-total-bytes-adds-two-quantiles-so-it-can-report-0-when-the-combined-p99-is-100-gib.md (evidence added in reprobuild-pm 680ff7b6) (owner decision on total_bytes open there)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-observation-store: runquota observation store md sizing data and replay bounded answers
+:PROPERTIES:
+:ID: r13/runquota-observation-store/runquota observation store md sizing data and replay bounded answers
+:ROUND: r13
+:CLUSTER: runquota-observation-store
+:KEY: runquota observation store md sizing data and replay bounded answers
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: below the bar: only a cap on concurrent sizing queries is missing (each query is bounded in reads and replay work); proposed amendment in report.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-observation-store: runquota observation store md sizing data and replay macos measurement amendment
+:PROPERTIES:
+:ID: r13/runquota-observation-store/runquota observation store md sizing data and replay macos measurement amendment
+:ROUND: r13
+:CLUSTER: runquota-observation-store
+:KEY: runquota observation store md sizing data and replay macos measurement amendment
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: below the bar: capability record describes the querying host; matters only under opt-in --host-profile all, and answers list each host profile with its OS; proposed amendment in report.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-observation-store: runquota observation store md the execution spine completion observation messages implementation status
+:PROPERTIES:
+:ID: r13/runquota-observation-store/runquota observation store md the execution spine completion observation messages implementation status
+:ROUND: r13
+:CLUSTER: runquota-observation-store
+:KEY: runquota observation store md the execution spine completion observation messages implementation status
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: already specified at head by reprobuild-pm 58227fa4 (cap_exceeded and a total finish-to-termination mapping); code already matched (schema v9)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-observation-store: runquota observation store md the execution spine users sizing data and replay
+:PROPERTIES:
+:ID: r13/runquota-observation-store/runquota observation store md the execution spine users sizing data and replay
+:ROUND: r13
+:CLUSTER: runquota-observation-store
+:KEY: runquota observation store md the execution spine users sizing data and replay
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec reprobuild-pm a89be429; gap record issues/2026-11-30-a-run-records-no-owner-so-a-run-without-executions-escapes-the-per-owner-read-rule.md (confirmed by comparison)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-observation-store: runquota protocol and client libraries md sizing data
+:PROPERTIES:
+:ID: r13/runquota-observation-store/runquota protocol and client libraries md sizing data
+:ROUND: r13
+:CLUSTER: runquota-observation-store
+:KEY: runquota protocol and client libraries md sizing data
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec reprobuild-pm d77bb846; gap record issues/2026-11-30-an-after-list-that-lost-one-lease-id-is-stored-as-declared-so-replay-can-overlap-the-dropped-prerequisite.md (confirmed by comparison)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-observation-store: runquota protocol and client libraries md sizing data querypressure
+:PROPERTIES:
+:ID: r13/runquota-observation-store/runquota protocol and client libraries md sizing data querypressure
+:ROUND: r13
+:CLUSTER: runquota-observation-store
+:KEY: runquota protocol and client libraries md sizing data querypressure
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: already specified at head by reprobuild-pm 95a9fce4 + a9223bc2; duplicate of issues/2026-11-12-other-users-executions-are-readable-despite-must-not-be-able-to-read.md (evidence added in reprobuild-pm 680ff7b6)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-protocol-and-admission: class based capacity isolation is not yet a guaranteed authorization boundary
+:PROPERTIES:
+:ID: r13/runquota-protocol-and-admission/class based capacity isolation is not yet a guaranteed authorization boundary
+:ROUND: r13
+:CLUSTER: runquota-protocol-and-admission
+:KEY: class based capacity isolation is not yet a guaranteed authorization boundary
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: does not hold: classes are documented as cooperative; RQE-M19a (operator decisions 2026-11-21/23) moves claims to per-class sockets
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-protocol-and-admission: credential less peers receive an admission identity despite credential validation being mandatory
+:PROPERTIES:
+:ID: r13/runquota-protocol-and-admission/credential less peers receive an admission identity despite credential validation being mandatory
+:ROUND: r13
+:CLUSTER: runquota-protocol-and-admission
+:KEY: credential less peers receive an admission identity despite credential validation being mandatory
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec reprobuild-pm 488c7000; no code gap: runquotad already admits a credential-less peer as `?` (ownerKeyOf) and benchmark/retirement refuse it (benchmark_policy.nim)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-protocol-and-admission: daemon restart can discard live resource ownership and permit over admission
+:PROPERTIES:
+:ID: r13/runquota-protocol-and-admission/daemon restart can discard live resource ownership and permit over admission
+:ROUND: r13
+:CLUSTER: runquota-protocol-and-admission
+:KEY: daemon restart can discard live resource ownership and permit over admission
+:SEVERITY: CRITICAL
+:STATE: resolved
+:REF: already specified at head by reprobuild-pm ea19fd28 + 35c3a709; duplicate of issues/2026-11-12-restarting-the-daemon-under-live-builds-over-admits-and-reconnect-is-unspecified.md (evidence added in reprobuild-pm 680ff7b6); code planned as RQE-M27
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-protocol-and-admission: existing test gates do not establish the advertised multi user isolation guarantees
+:PROPERTIES:
+:ID: r13/runquota-protocol-and-admission/existing test gates do not establish the advertised multi user isolation guarantees
+:ROUND: r13
+:CLUSTER: runquota-protocol-and-admission
+:KEY: existing test gates do not establish the advertised multi user isolation guarantees
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: does not hold: runquota has real second-uid integration tests (t_shared_endpoint_second_uid, t_class_sockets, ...); the "cannot be a second uid" text was removed in 44772633
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-protocol-and-admission: flow control limits do not specify sufficient memory and queue resource bounds
+:PROPERTIES:
+:ID: r13/runquota-protocol-and-admission/flow control limits do not specify sufficient memory and queue resource bounds
+:ROUND: r13
+:CLUSTER: runquota-protocol-and-admission
+:KEY: flow control limits do not specify sufficient memory and queue resource bounds
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: d005/Q2
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-protocol-and-admission: foreign namespace orphan recovery releases reservations without proving child termination
+:PROPERTIES:
+:ID: r13/runquota-protocol-and-admission/foreign namespace orphan recovery releases reservations without proving child termination
+:ROUND: r13
+:CLUSTER: runquota-protocol-and-admission
+:KEY: foreign namespace orphan recovery releases reservations without proving child termination
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: d005/Q1
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-protocol-and-admission: host configuration reload lacks a specified atomic publication boundary
+:PROPERTIES:
+:ID: r13/runquota-protocol-and-admission/host configuration reload lacks a specified atomic publication boundary
+:ROUND: r13
+:CLUSTER: runquota-protocol-and-admission
+:KEY: host configuration reload lacks a specified atomic publication boundary
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: does not hold: RunQuota-Host-Configuration.md § Changing it under a running daemon specifies one recompute then its own admission pass, and the shrink table; admission runs under one daemon-wide lock
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-protocol-and-admission: lease terminal state ordering does not guarantee durable completion before resource release
+:PROPERTIES:
+:ID: r13/runquota-protocol-and-admission/lease terminal state ordering does not guarantee durable completion before resource release
+:ROUND: r13
+:CLUSTER: runquota-protocol-and-admission
+:KEY: lease terminal state ordering does not guarantee durable completion before resource release
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: does not hold: admission is kept apart from durable storage on purpose; drops are counted (OS-2); a lost finish takes the supervisor-lost path and cannot apply twice
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-protocol-and-admission: lost runquota connectivity silently degrades resource enforcement unless every launcher opts into strict mode
+:PROPERTIES:
+:ID: r13/runquota-protocol-and-admission/lost runquota connectivity silently degrades resource enforcement unless every launcher opts into strict mode
+:ROUND: r13
+:CLUSTER: runquota-protocol-and-admission
+:KEY: lost runquota connectivity silently degrades resource enforcement unless every launcher opts into strict mode
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: does not hold: warn-and-run with opt-in RUNQUOTA_STRICT is a dated operator decision (2026-11-23) after the resolved record 2026-11-24-a-client-refused-by-the-host-socket-...
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-protocol-and-admission: memory estimate and grant width contracts remain unresolved across client apis
+:PROPERTIES:
+:ID: r13/runquota-protocol-and-admission/memory estimate and grant width contracts remain unresolved across client apis
+:ROUND: r13
+:CLUSTER: runquota-protocol-and-admission
+:KEY: memory estimate and grant width contracts remain unresolved across client apis
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: duplicate of issues/2026-11-16-runquota-effective-memory-details-and-the-c-abi-client-estimate-are-undecided.md (evidence added in reprobuild-pm 680ff7b6) (owner decision open there)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-protocol-and-admission: process identity acquisition is not race free for externally owned processes
+:PROPERTIES:
+:ID: r13/runquota-protocol-and-admission/process identity acquisition is not race free for externally owned processes
+:ROUND: r13
+:CLUSTER: runquota-protocol-and-admission
+:KEY: process identity acquisition is not race free for externally owned processes
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: below the bar and duplicate of issues/2026-11-12-the-supervisor-lost-identity-check-is-not-race-free-and-is-meaningless-for-vm-or.md (evidence added in reprobuild-pm 680ff7b6) (the spec records the gap; failure over-holds only)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-protocol-and-admission: request correlation lacks a complete retry and duplicate execution contract
+:PROPERTIES:
+:ID: r13/runquota-protocol-and-admission/request correlation lacks a complete retry and duplicate execution contract
+:ROUND: r13
+:CLUSTER: runquota-protocol-and-admission
+:KEY: request correlation lacks a complete retry and duplicate execution contract
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: spec reprobuild-pm 38774990; no code gap: the Nim client numbers request ids in sequence (runquota_client.nim nextRequestId) and the daemon need not check; noted in issues/2026-11-30-thirty-two-silent-connections-stop-runquotad-serving-anyone-because-each-holds-a-worker-and-reads-with-no-deadline.md
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-protocol-and-admission: root process exit is incorrectly treated as process tree completion
+:PROPERTIES:
+:ID: r13/runquota-protocol-and-admission/root process exit is incorrectly treated as process tree completion
+:ROUND: r13
+:CLUSTER: runquota-protocol-and-admission
+:KEY: root process exit is incorrectly treated as process tree completion
+:SEVERITY: CRITICAL
+:STATE: awaiting-decision
+:REF: d005/Q1
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-protocol-and-admission: same owner nested leases are authorized by a guessable identifier not delegation
+:PROPERTIES:
+:ID: r13/runquota-protocol-and-admission/same owner nested leases are authorized by a guessable identifier not delegation
+:ROUND: r13
+:CLUSTER: runquota-protocol-and-admission
+:KEY: same owner nested leases are authorized by a guessable identifier not delegation
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: does not hold: same uid is not a trust boundary (environ readable, ptrace); a sub-lease takes nothing from the host ledger
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-protocol-and-admission: the ipc latency design lacks tests for slow reader and cancellation races
+:PROPERTIES:
+:ID: r13/runquota-protocol-and-admission/the ipc latency design lacks tests for slow reader and cancellation races
+:ROUND: r13
+:CLUSTER: runquota-protocol-and-admission
+:KEY: the ipc latency design lacks tests for slow reader and cancellation races
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* runquota-protocol-and-admission: vm cpu reports allow capacity accounting below actual consumption
+:PROPERTIES:
+:ID: r13/runquota-protocol-and-admission/vm cpu reports allow capacity accounting below actual consumption
+:ROUND: r13
+:CLUSTER: runquota-protocol-and-admission
+:KEY: vm cpu reports allow capacity accounting below actual consumption
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: does not hold: guest-reported VM charge is a documented trade-off capped by the VM shape, full shape when the link is lost; any client can under-declare (§ Security And Trust "RunQuota is not a security sandbox")
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-shared-memory-transport: runquota shared memory structures md conventions every segment obeys backing before mapping the published aggregate table
+:PROPERTIES:
+:ID: r13/runquota-shared-memory-transport/runquota shared memory structures md conventions every segment obeys backing before mapping the published aggregate table
+:ROUND: r13
+:CLUSTER: runquota-shared-memory-transport
+:KEY: runquota shared memory structures md conventions every segment obeys backing before mapping the published aggregate table
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* runquota-shared-memory-transport: runquota shared memory structures md reservation reclamation the combine round the admission policy
+:PROPERTIES:
+:ID: r13/runquota-shared-memory-transport/runquota shared memory structures md reservation reclamation the combine round the admission policy
+:ROUND: r13
+:CLUSTER: runquota-shared-memory-transport
+:KEY: runquota shared memory structures md reservation reclamation the combine round the admission policy
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* runquota-shared-memory-transport: runquota shared memory structures md structures not yet built multi word arbitration the lease segment
+:PROPERTIES:
+:ID: r13/runquota-shared-memory-transport/runquota shared memory structures md structures not yet built multi word arbitration the lease segment
+:ROUND: r13
+:CLUSTER: runquota-shared-memory-transport
+:KEY: runquota shared memory structures md structures not yet built multi word arbitration the lease segment
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: already specified: reviewer miss (Structures Not Yet Built; shm admission rejected, Shared-Memory-Decision)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-shared-memory-transport: runquota shared memory structures md structures not yet built the published aggregate table
+:PROPERTIES:
+:ID: r13/runquota-shared-memory-transport/runquota shared memory structures md structures not yet built the published aggregate table
+:ROUND: r13
+:CLUSTER: runquota-shared-memory-transport
+:KEY: runquota shared memory structures md structures not yet built the published aggregate table
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* runquota-shared-memory-transport: runquota shared memory structures md the combine round rule 3 request slot
+:PROPERTIES:
+:ID: r13/runquota-shared-memory-transport/runquota shared memory structures md the combine round rule 3 request slot
+:ROUND: r13
+:CLUSTER: runquota-shared-memory-transport
+:KEY: runquota shared memory structures md the combine round rule 3 request slot
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate of issues/2026-11-29-a-live-combiner-stolen-from-can-overwrite-a-later-requests-payload-and-strand-its-grant.md (addendum ce05a01c1; the layout change is a proposed amendment, see report)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-shared-memory-transport: runquota shared memory structures md the lease segment request slot the combine round
+:PROPERTIES:
+:ID: r13/runquota-shared-memory-transport/runquota shared memory structures md the lease segment request slot the combine round
+:ROUND: r13
+:CLUSTER: runquota-shared-memory-transport
+:KEY: runquota shared memory structures md the lease segment request slot the combine round
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: already specified: reviewer miss (Structures §Structures Not Yet Built; GenMC deferred to MP1 in RunQuota-Observation-Store MV1)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-shared-memory-transport: runquota shared memory structures md the observation ring coverage boundaries
+:PROPERTIES:
+:ID: r13/runquota-shared-memory-transport/runquota shared memory structures md the observation ring coverage boundaries
+:ROUND: r13
+:CLUSTER: runquota-shared-memory-transport
+:KEY: runquota shared memory structures md the observation ring coverage boundaries
+:SEVERITY: CRITICAL
+:STATE: resolved
+:REF: duplicate of issues/2026-11-16-shm-queue-ring-drain-stalls-for-good-on-a-producer-killed-between-reserve-and-publish.md (owner decision pending there)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-shared-memory-transport: runquota shared memory structures md the observation ring coverage boundaries layout
+:PROPERTIES:
+:ID: r13/runquota-shared-memory-transport/runquota shared memory structures md the observation ring coverage boundaries layout
+:ROUND: r13
+:CLUSTER: runquota-shared-memory-transport
+:KEY: runquota shared memory structures md the observation ring coverage boundaries layout
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: below the bar: stated coverage boundary; ring transport rejected (RunQuota-Shared-Memory-Decision); no edit
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-shared-memory-transport: runquota shared memory structures md the published aggregate table conventions every segment obeys
+:PROPERTIES:
+:ID: r13/runquota-shared-memory-transport/runquota shared memory structures md the published aggregate table conventions every segment obeys
+:ROUND: r13
+:CLUSTER: runquota-shared-memory-transport
+:KEY: runquota shared memory structures md the published aggregate table conventions every segment obeys
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* runquota-shared-memory-transport: runquota shared memory transport md 5 reservation reclamation
+:PROPERTIES:
+:ID: r13/runquota-shared-memory-transport/runquota shared memory transport md 5 reservation reclamation
+:ROUND: r13
+:CLUSTER: runquota-shared-memory-transport
+:KEY: runquota shared memory transport md 5 reservation reclamation
+:SEVERITY: CRITICAL
+:STATE: resolved
+:REF: spec 2caf7deec (Structures reaper lock, Transport §5 pointer); gap record issues/2026-11-29-two-shm-reapers-running-at-once-wipe-a-live-clients-fresh-registration-and-request.md (addendum 84acd9cda)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* runquota-shared-memory-transport: runquota shm preemption study md configurations measured and not measured
+:PROPERTIES:
+:ID: r13/runquota-shared-memory-transport/runquota shm preemption study md configurations measured and not measured
+:ROUND: r13
+:CLUSTER: runquota-shared-memory-transport
+:KEY: runquota shm preemption study md configurations measured and not measured
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:
+* runquota-shared-memory-transport: shm queue library md 6 done criteria 3 3 layer 3
+:PROPERTIES:
+:ID: r13/runquota-shared-memory-transport/shm queue library md 6 done criteria 3 3 layer 3
+:ROUND: r13
+:CLUSTER: runquota-shared-memory-transport
+:KEY: shm queue library md 6 done criteria 3 3 layer 3
+:SEVERITY: LOW
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T19:27:59
+:END:

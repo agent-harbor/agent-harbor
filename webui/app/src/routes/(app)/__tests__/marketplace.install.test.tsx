@@ -27,7 +27,7 @@ import type {
 } from '@agent-harbor/rest-client';
 
 const browseMarketplace = vi.hoisted(() => vi.fn());
-const listExtras = vi.hoisted(() => vi.fn());
+const listExtensions = vi.hoisted(() => vi.fn());
 const planExtensionInstall = vi.hoisted(() => vi.fn());
 const installExtension = vi.hoisted(() => vi.fn());
 const getExtensionGrants = vi.hoisted(() => vi.fn());
@@ -39,7 +39,7 @@ const reloadConfig = vi.hoisted(() => vi.fn());
 vi.mock('~/lib/api', () => ({
   apiClient: {
     browseMarketplace,
-    listExtras,
+    listExtensions,
     planExtensionInstall,
     installExtension,
     getExtensionGrants,
@@ -54,7 +54,7 @@ import Marketplace from '../marketplace';
 
 const CATALOG: MarketplaceBrowseResponse = {
   registry: '/srv/market',
-  extras: [
+  extensions: [
     {
       name: 'figma-wireframing',
       title: 'Figma Wireframing',
@@ -142,12 +142,12 @@ describe('verify_webui_marketplace_install_over_unified_model', () => {
   beforeEach(() => {
     browseMarketplace.mockResolvedValue(CATALOG);
     // Effective set is empty before install, then carries the installed Extension.
-    listExtras.mockResolvedValueOnce({
+    listExtensions.mockResolvedValueOnce({
       default: [],
       installed: [],
       clamped: [],
     } satisfies ExtensionsListResponse);
-    listExtras.mockResolvedValue({
+    listExtensions.mockResolvedValue({
       default: ['figma-wireframing'],
       installed: ['figma-wireframing'],
       clamped: [],
@@ -255,8 +255,8 @@ describe('verify_webui_marketplace_install_over_unified_model', () => {
   });
 
   it("revokes one of an installed Extension's grants", async () => {
-    listExtras.mockReset();
-    listExtras.mockResolvedValue({
+    listExtensions.mockReset();
+    listExtensions.mockResolvedValue({
       default: ['figma-wireframing'],
       installed: ['figma-wireframing'],
       clamped: [],

@@ -1378,7 +1378,10 @@ impl RecordingSummaryMaintainer {
         let pace = crate::background_pace::Pace::new(Some(self.pool.clone()));
         for (folded, (_, session_id)) in to_fold.into_iter().enumerate() {
             // The maintainer was dropped (its registry is gone): this pass,
-            // which may run for hours on a large hub, holds it no longer.
+            // which may run for hours on a large hub, holds it no longer. A
+            // caller holds its own reference for the pass, as the start's
+            // task does (an upgraded one) and [`Self::catch_up`] does: the
+            // registry's alone is not this pass's.
             if Arc::strong_count(self) <= 1 {
                 return Ok(());
             }
@@ -1446,8 +1449,13 @@ impl RecordingSummaryMaintainer {
     /// [`Self::backfill`], then [`Self::settle`]: every row matches its
     /// recording as the recordings directory is now.
     pub async fn catch_up(self: &Arc<Self>) -> anyhow::Result<()> {
-        self.backfill().await?;
-        self.settle().await;
+        // Its own reference for the pass: called with the registry's
+        // (`AhrEventWriterRegistry::recording_summaries` lends it), the
+        // backfill took a count of one for a dropped maintainer and folded
+        // nothing whenever the start's task was between passes.
+        let this = Arc::clone(self);
+        this.backfill().await?;
+        this.settle().await;
         Ok(())
     }
 }
@@ -2332,17 +2340,41 @@ pub(crate) async fn listed_summaries(
     if session_ids.is_empty() {
         return HashMap::new();
     }
-    match RecordingSummaries::listable(state.db.pool(), session_ids).await {
-        Ok(rows) => rows
-            .iter()
-            .filter_map(|row| Some((row.session_id.clone(), listed_summary_of(row)?)))
-            .collect(),
+    match RecordingSummaries::listed(state.db.pool(), session_ids).await {
+        // Parsed on the blocking pool: a list's page of rows, each fold state
+        // parsed one after another, held an async worker for 100-700 ms on
+        // production (0.6.18, 2026-11-30, two lists in flight on its workers).
+        Ok(rows) => match tokio::task::spawn_blocking(move || parse_listed(&rows)).await {
+            Ok(summaries) => summaries,
+            Err(error) => {
+                warn!("parsing the recording summaries failed: {error}");
+                HashMap::new()
+            }
+        },
         Err(error) => {
             warn!("reading the recording summaries failed: {error:#}");
             HashMap::new()
         }
     }
 }
+
+/// The summaries of the listable `rows` ([`listed_summaries`]). Blocking:
+/// one fold state parse per row.
+fn parse_listed(rows: &[RecordingSummaryRecord]) -> HashMap<String, LegacySessionEventSummary> {
+    #[cfg(test)]
+    PARSE_THREADS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .push(std::thread::current().name().unwrap_or_default().to_string());
+    rows.iter()
+        .filter_map(|row| Some((row.session_id.clone(), listed_summary_of(row)?)))
+        .collect()
+}
+
+/// The thread each [`parse_listed`] ran on (tests).
+#[cfg(test)]
+pub(crate) static PARSE_THREADS: std::sync::LazyLock<Mutex<Vec<String>>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// The sessions with a listable recording summary, newest recording first:
 /// those whose recording was modified at or after `modified_since` when it
@@ -3456,6 +3488,30 @@ mod tests {
         assert_eq!(folds_at_once(Some(2)), 1);
         assert_eq!(folds_at_once(Some(4)), FOLDS_AT_ONCE);
         assert_eq!(folds_at_once(None), FOLDS_AT_ONCE);
+    }
+
+    /// `catch_up` with only the registry's reference to the maintainer (the
+    /// start's task between passes, holding none) still folds: its backfill
+    /// read a count of one as a dropped maintainer and returned at once, so
+    /// `handlers::sessions::tests::the_backfill_builds_refolds_and_removes_recording_summaries`
+    /// failed about one run in three.
+    #[tokio::test]
+    async fn catch_up_through_the_registrys_reference_folds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        record(&registry, "sess", 3);
+        maintainer.settle().await;
+        drop(maintainer);
+        sqlx::query("UPDATE recording_summaries SET fold_version = 1 WHERE session_id = ?")
+            .bind("sess")
+            .execute(db.pool())
+            .await
+            .expect("make the row's version one that is not current");
+        let lent = registry.recording_summaries().expect("the registry's maintainer");
+        assert_eq!(Arc::strong_count(lent), 1, "the registry's reference alone");
+        lent.catch_up().await.expect("catch up");
+        let row = RecordingSummaries::get(db.pool(), "sess").await.expect("read").expect("row");
+        assert_eq!(row.fold_version, FOLD_VERSION, "folded again");
     }
 
     /// A row written with 16-byte windows resumes after an append without a

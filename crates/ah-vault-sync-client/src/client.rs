@@ -233,11 +233,31 @@ impl VaultSyncClient {
         Ok(report)
     }
 
-    /// Push every locally-sealed object (personal or shared) to the platform,
-    /// handling 409 by pulling + re-resolving (last-writer-wins).
+    /// Push the locally-sealed objects (personal or shared) the platform does
+    /// not have as they are here: those changed locally since the platform
+    /// last confirmed them ([`ah_vault::ObjectState::changed_since_sync`]),
+    /// and those it does not hold at all (one listing per pass). A 409 is
+    /// handled by fetching the remote copy and resolving
+    /// (last-writer-wins).
+    ///
+    /// Pushing every object on every pass made each one a 409 and a re-PUT
+    /// at the next version on every daemon pass, and every such bump made the
+    /// other hosts pull it and bump it again: on the fleet hub on 2026-12-01,
+    /// `PUT /api/v1/vault/objects/{id}` ran at 0.96/s, 51 % of it 409.
     pub async fn push(&self, vault: &mut Vault, report: &mut SyncReport) -> Result<()> {
         let state = vault.read_sync_state()?;
-        let ids: Vec<String> = state.objects.keys().cloned().collect();
+        let remote = self.transport.list_objects().await?;
+        let mut on_platform = std::collections::BTreeSet::new();
+        for object in remote.objects {
+            Self::validate_object_id_for_sync(&object.object_id)?;
+            on_platform.insert(object.object_id);
+        }
+        let ids: Vec<String> = state
+            .objects
+            .iter()
+            .filter(|(id, object)| object.changed_since_sync() || !on_platform.contains(*id))
+            .map(|(id, _)| id.clone())
+            .collect();
         self.push_objects(vault, &ids, report).await
     }
 
@@ -343,6 +363,18 @@ impl VaultSyncClient {
             }
             Err(e) => return Err(e),
         };
+        // The platform already holds this content (another host pushed the
+        // same plaintext, or this ledger predates `synced_version` and its
+        // copy was never marked): take the platform's copy and version, and
+        // push nothing. Re-pushing it at the next version would only make
+        // every other host pull it and bump it again.
+        if local_plain == remote_plain {
+            Self::install(vault, &remote_object, remote.version as u64)?;
+            if !report.unchanged.iter().any(|known| known == id) {
+                report.unchanged.push(id.to_string());
+            }
+            return Ok(());
+        }
         // A merged object: the merger decides, on the plaintexts.
         if let (Some(merger), WireObject::Personal(_)) = (self.merger_for(id), &remote_object) {
             match merger.on_conflict(id, &local_plain, &remote_plain) {

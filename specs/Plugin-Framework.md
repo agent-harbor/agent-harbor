@@ -1354,9 +1354,9 @@ read-only view of the sessions of the tenant it runs for.
 ◐ Implemented 2026-11-30 (milestone RSF-M3 of
 [Repository-State-Fetcher.md](Repository-State-Fetcher.md#promotion-monitor-plugin-capability-repositoriesread-rsf-m3);
 the direction decided 2026-11-26 by the operator, relayed via
-promotions/main-manager/fm-mgr; this section's wording approval: pending,
-except the option marking and the cap's scope below, each approved as
-marked there). The `repositories.read` capability gives a plugin a
+promotions/main-manager/fm-mgr; this section's wording: _Approved 2026-12-01 by ZK (the RSF-M3 amendments as built)._
+The option marking and the cap's scope below are each approved as marked
+there.) The `repositories.read` capability gives a plugin a
 read-only view of the Git-visible state of its tenant's repositories, as the
 repository state fetcher models them, and lets it ask the fetcher to keep
 the repositories its own options name.
@@ -1850,8 +1850,8 @@ one, so its consumers find no core provider.
 
 Protocol `1.7` is the [`repositories.read`](#repositories-read) capability
 (implemented 2026-11-30, RSF-M3; the direction decided 2026-11-26 by the
-operator; this wording approval: pending; planned as `1.6` and numbered `1.7`
-because the core providers took `1.6` first). It is one **additive minor**:
+operator; this wording: _Approved 2026-12-01 by ZK (the RSF-M3 amendments as built)._ Planned as
+`1.6` and numbered `1.7` because the core providers took `1.6` first.) It is one **additive minor**:
 the optional `repositories` key in the manifest's free-form `capabilities`,
 and the new `repositories/query` request with its `repositories/result`
 reply, which echoes the query's `requestId` and `plugin`; exactly one of

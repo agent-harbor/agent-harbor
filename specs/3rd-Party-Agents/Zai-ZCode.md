@@ -46,10 +46,16 @@ The desktop app's own launcher is also named `zcode` (the Nix `zcode` package,
 desktop `3.17.2` on the fleet hosts in November 2026, is an Electron wrapper),
 and its `--version` starts Electron, which exits with a Zygote failure on a
 host with no display. A `zcode` found on `PATH` is therefore not assumed to be
-the CLI: the real-binary adapter test skips (tracked) when a PATH-found `zcode`
-does not answer with a ZCode CLI version line and fails only when
-`AH_ZCODE_BINARY` pins a binary that does not, and the M15 health probe
-checks provenance the same way.
+the CLI. **Provenance comes from where the binary came from, never from what it
+prints.** (_Amended 2026-12-02, ☐ proposed._) The `zcode` Agent Harbor's own derivation builds from a pinned tag
+(M15), or the one `AH_ZCODE_BINARY` names, is the ZCode CLI by provenance. A
+`zcode` found only on `PATH` is a candidate: it is used only when it answers
+with a ZCode CLI version line (any other program can print one, so this
+identifies the version, not the program), and the health probe reports it as
+`provenance: unverified`, which an approval or a credential-bearing launch
+policy can refuse. The real-binary adapter test skips (tracked) when a
+PATH-found `zcode` does not answer with a ZCode CLI version line, and fails
+only when `AH_ZCODE_BINARY` pins a binary that does not.
 
 ### Vendor / packaging status
 
@@ -501,7 +507,8 @@ bootstrap` with Node 24.21.0 and pnpm 10.33.2 produce the runnable
 ### Known issues and quirks
 
 - Build-from-source only; Node 24 + pnpm; the `zcode` command name collides
-  with the community `zcode-app-cli` — the health probe must check provenance.
+  with the community `zcode-app-cli` — the health probe reports provenance as
+  § Identifying the first-party agent defines it.
 - No `--model` flag; model is file-configured.
 - `yolo` still refuses tools with `alwaysAsk`, untrusted project hooks or a
   hook block; a refused tool can still end with exit code `0` — AH must judge
@@ -562,8 +569,11 @@ Status per obligation (1, 2, 4, 5, 6 and 7 done in M12):
 7. **`matrix_native_tui.rs`** entry: real `zcode` asks a genuine
    `AskUserQuestion`, parked by the M12 pipe, answered by both human and
    Manager paths; tracked skip (`ci_skip_tracker`) when the binary is absent.
-   _Done (M12):_ `e2e_native_tui_question_real_agent_zcode` passes against
-   the real 0.18.0 TUI on the Manager (auto-answer) path. The review step's
+   _Manager path done (M12):_ `e2e_native_tui_question_real_agent_zcode`
+   passes against the real 0.18.0 TUI on the Manager (auto-answer) path. The
+   human path (the picker answered by keys a person types through the
+   recorder) has no passing run yet; the obligation is met when both do (_amended
+   2026-12-02, ☐ proposed_). The review step's
    Enter has to wait for the `Review answers` panel: written with the answer,
    it is lost, so the recorder pipe sends it once the panel is on screen.
 8. **Upkeep (CM3)**: register `zcode` with version detection off the git

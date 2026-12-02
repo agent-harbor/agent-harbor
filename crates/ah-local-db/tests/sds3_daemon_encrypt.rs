@@ -10,7 +10,7 @@
 
 use std::str::FromStr as _;
 
-use ah_local_db::history::migration::{InPlaceEncryption, encrypt_sqlite_in_place};
+use ah_local_db::daemon_db_conversion::{ConversionRequest, convert_database};
 use ah_vault_crypto::SymmetricKey;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions as _, Connection as _, Executor as _, Row as _};
@@ -58,12 +58,23 @@ async fn test_plaintext_daemon_sqlite_is_encrypted_with_sqlcipher_export() {
         "fixture is not plaintext SQLite"
     );
 
-    // Encrypt in place.
+    // Encrypt in place through the gated step (SDS-AREQ14): an escrow of
+    // the key outside the database's directory, and a new backup path.
     let key = SymmetricKey::from_bytes(DAEMON_KEY);
-    assert_eq!(
-        encrypt_sqlite_in_place(&path, &key).await.expect("encrypt in place"),
-        InPlaceEncryption::Encrypted
-    );
+    let elsewhere = tempfile::tempdir().expect("escrow tempdir");
+    let escrow = elsewhere.path().join("daemon-db.key.escrow");
+    std::fs::write(&escrow, DAEMON_KEY).expect("write the escrow");
+    let backup = elsewhere.path().join("daemon.sqlite.backup");
+    convert_database(&ConversionRequest {
+        database: &path,
+        backup: &backup,
+        key_escrow: ah_local_db::daemon_db_conversion::KeyEscrow::File(&escrow),
+        key: &key,
+        progress: &|_| {},
+        progress_interval: std::time::Duration::from_secs(30),
+    })
+    .await
+    .expect("encrypt in place");
 
     // The header is gone (page 1 is encrypted).
     let after = std::fs::read(&path).expect("read after");

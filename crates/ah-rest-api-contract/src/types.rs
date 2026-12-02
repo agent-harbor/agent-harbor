@@ -8257,6 +8257,40 @@ pub enum SessionEvent {
     /// Appended last so every earlier SSZ union index is unchanged; a reader
     /// that does not know it drops it and shows no count.
     PreventedHalts(SessionPreventedHaltsEvent),
+    /// A session runner's report to its local daemon: a heartbeat or the end
+    /// record of its execution. A carrier of the runner's control
+    /// connection, never a stored, uploaded or served event: it travels in a
+    /// frame of sequence number 0, which a reader that does not know it
+    /// drops. Appended last so every earlier SSZ union index is unchanged.
+    // Agent Session Supervision §3.3 (operator decision 2026-11-25);
+    // `ah_core::task_manager_wire::RUNNER_REPORT_CARRIER_SEQ`;
+    // Daemon-Hot-Upgrades § Daemon Recording Aggregator.
+    RunnerReport(SessionRunnerReportEvent),
+}
+
+/// See [`SessionEvent::RunnerReport`].
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRunnerReportEvent {
+    /// The report, as JSON. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub report_json: Vec<u8>,
+    /// Unix timestamp (milliseconds) at which the runner made the report.
+    pub timestamp: u64,
 }
 
 /// See [`SessionEvent::LlmUsageTiming`].
@@ -8479,6 +8513,7 @@ impl SessionEvent {
             SessionEvent::SessionPullRequestMergeObserved(event) => event.timestamp,
             SessionEvent::SessionPullRequestBaseBranch(event) => event.timestamp,
             SessionEvent::PreventedHalts(event) => event.timestamp,
+            SessionEvent::RunnerReport(event) => event.timestamp,
         }
     }
 
@@ -11386,16 +11421,35 @@ pub struct MarketplaceExtensionSummary {
 }
 
 /// Response for `GET /api/v1/marketplace/extensions`: the registry that was browsed
-/// plus the published-Extra catalog (already filtered by any `q` search term).
+/// plus the published-Extension catalog (already filtered by any `q` search term).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct MarketplaceBrowseResponse {
     /// The registry root that was enumerated.
     pub registry: String,
-    /// The published Extras, sorted by name (matching `q` when provided).
+    /// The published Extensions, sorted by name (matching `q` when provided).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<MarketplaceExtensionSummary>,
+    // Kept only for the deployed agent-harbor.com website, which reads it until
+    // its build that reads `extensions` is deployed; every client in this
+    // repository reads `extensions` (REST-Service/API.md § Marketplace, M9g
+    // deliverable 3). A plain comment, so the public OpenAPI does not cite them.
+    /// Deprecated: the same catalog under its old name, sent for clients that
+    /// still read it and removed once they have moved. Read `extensions`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extras: Vec<MarketplaceExtensionSummary>,
+}
+
+impl MarketplaceBrowseResponse {
+    /// A browse response carrying `catalog` under both names (see `extras`).
+    pub fn new(registry: String, catalog: Vec<MarketplaceExtensionSummary>) -> Self {
+        Self {
+            registry,
+            extras: catalog.clone(),
+            extensions: catalog,
+        }
+    }
 }
 
 // =============================================================================
@@ -12445,13 +12499,24 @@ pub struct CreateFeedbackRequest {
     #[serde(rename = "type", default)]
     pub feedback_type: FeedbackType,
 
-    /// The question or message to present to the user
-    #[validate(length(min = 1, message = "Question cannot be empty"))]
+    /// The question or message to present to the user. Required except on a
+    /// related-options request (`questions`), whose own questions carry the
+    /// text; there it defaults to the first question's text
+    /// ([`Self::display_question`]).
+    #[serde(default)]
     pub question: String,
 
-    /// Options for multiple choice (required when type is "options")
+    /// Options for multiple choice (an "options" request carries these or
+    /// `questions`, not both)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<FeedbackOption>>,
+
+    /// Up to four related questions asked together, whose options may
+    /// require choices in other questions (`specs/Agent-Feedback.md`
+    /// § "Related options"). Only on an "options" request, instead of
+    /// `options`; answered with `{ "answers": { "<header>": [...] } }`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub questions: Option<Vec<crate::related_options::FeedbackQuestion>>,
 
     /// Rich media or external resources to show with the feedback request.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -12517,14 +12582,40 @@ impl CreateFeedbackRequest {
         feedback_derived_mockup(self.attachments.as_deref(), self.options.as_deref())
     }
 
+    /// The text the request is listed under: its `question`, or on a
+    /// related-options request that gives none, its first question's text.
+    #[must_use]
+    pub fn display_question(&self) -> String {
+        if !self.question.trim().is_empty() {
+            return self.question.clone();
+        }
+        self.questions
+            .as_deref()
+            .and_then(<[_]>::first)
+            .map(|first| first.question.clone())
+            .unwrap_or_default()
+    }
+
     /// Validate feedback-type-specific request fields that cannot be expressed
     /// with field-level validators alone.
     pub fn validate_contract(&self) -> Result<(), String> {
-        if self.question.trim().is_empty() {
+        if let Some(questions) = &self.questions {
+            // Related options (specs/Agent-Feedback.md § "Related options"):
+            // the questions replace `options`, and a request in which some
+            // option can never be chosen is refused, naming it.
+            if !matches!(self.feedback_type, FeedbackType::Options) {
+                return Err("Only an options request can carry questions".to_string());
+            }
+            if self.options.as_ref().is_some_and(|options| !options.is_empty()) {
+                return Err("An options request carries options or questions, not both".to_string());
+            }
+            crate::related_options::RelatedOptions::resolve(questions)?;
+        } else if self.question.trim().is_empty() {
             return Err("Question cannot be empty".to_string());
         }
 
         if matches!(self.feedback_type, FeedbackType::Options)
+            && self.questions.is_none()
             && self.options.as_ref().is_none_or(Vec::is_empty)
         {
             return Err("Options feedback requires at least one option".to_string());
@@ -13596,6 +13687,10 @@ pub struct FeedbackResponse {
     /// Options for multiple choice (if type is "options")
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<FeedbackOption>>,
+    /// The related questions of a related-options request
+    /// (`specs/Agent-Feedback.md` § "Related options").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub questions: Option<Vec<crate::related_options::FeedbackQuestion>>,
     /// Rich media or external resources attached to the request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attachments: Option<Vec<FeedbackAttachment>>,
@@ -13710,6 +13805,26 @@ impl RespondToFeedbackRequest {
         feedback_type: FeedbackType,
         options: Option<&[FeedbackOption]>,
     ) -> Result<(), String> {
+        self.validate_for_request(feedback_type, options, None)
+    }
+
+    /// Validate a structured response payload against the request it answers,
+    /// including a related-options request's `questions`: its answers must
+    /// name only its questions and options and meet every requirement, and a
+    /// broken one is refused naming the requirement
+    /// (`specs/Agent-Feedback.md` § "Related options").
+    pub fn validate_for_request(
+        &self,
+        feedback_type: FeedbackType,
+        options: Option<&[FeedbackOption]>,
+        questions: Option<&[crate::related_options::FeedbackQuestion]>,
+    ) -> Result<(), String> {
+        if let Some(questions) = questions.filter(|_| feedback_type == FeedbackType::Options) {
+            crate::related_options::RelatedOptions::resolve(questions)?
+                .check_answers(&self.response)?;
+            self.annotations()?;
+            return Ok(());
+        }
         match feedback_type {
             FeedbackType::Question => {
                 let Some(text) = self.response.get("text").and_then(serde_json::Value::as_str)

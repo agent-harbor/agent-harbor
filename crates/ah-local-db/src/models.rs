@@ -5034,6 +5034,10 @@ pub struct FeedbackRequestRecord {
     /// speculatively while the request is pending, the session exploring each,
     /// and what the answer did to them. `None` when nothing is explored.
     pub exploration: Option<serde_json::Value>,
+    /// The JSON array of related questions an `options` request asks together
+    /// (`specs/Agent-Feedback.md` § "Related options"). `None` on every other
+    /// request.
+    pub questions: Option<serde_json::Value>,
 }
 
 impl FeedbackRequestRecord {
@@ -5067,6 +5071,9 @@ pub struct CreateFeedbackRequestParams {
     pub question: String,
     /// Options for multiple choice (FeedbackType::Options)
     pub options: Option<serde_json::Value>,
+    /// Related questions of an options request, instead of `options`
+    /// (`specs/Agent-Feedback.md` § "Related options").
+    pub questions: Option<serde_json::Value>,
     /// Rich media or links attached to the feedback request.
     pub attachments: Option<serde_json::Value>,
     /// Agent-supplied structured context.
@@ -5294,12 +5301,13 @@ impl<'a> FeedbackRequestStore<'a> {
              CAST(channel_delivery AS TEXT) AS channel_delivery, \
              CAST(relayed_from AS TEXT) AS relayed_from, \
              CAST(exploration AS TEXT) AS exploration, \
-             CAST(answered_at AS TEXT) AS answered_at"
+             CAST(answered_at AS TEXT) AS answered_at, \
+             CAST(questions AS TEXT) AS questions"
         } else {
             "id, task_id, feedback_type, question, options, attachments, context, \
              session_id, content_dir, timeout, status, response, response_comment, \
              created_at, updated_at, expires_at, responder_user_id, delivery_operation_id, \
-             origin, channel_delivery, relayed_from, exploration, answered_at"
+             origin, channel_delivery, relayed_from, exploration, answered_at, questions"
         }
     }
 
@@ -5426,6 +5434,7 @@ impl<'a> FeedbackRequestStore<'a> {
         let relay_key = relay.map(|(_, key)| key.to_string());
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let options_json = params.options.as_ref().map(serde_json::to_string).transpose()?;
+        let questions_json = params.questions.as_ref().map(serde_json::to_string).transpose()?;
         let attachments_json =
             params.attachments.as_ref().map(serde_json::to_string).transpose()?;
         let context_json = params.context.as_ref().map(serde_json::to_string).transpose()?;
@@ -5455,12 +5464,12 @@ impl<'a> FeedbackRequestStore<'a> {
                 org_id, task_id, feedback_type, question, options,
                 attachments, context, session_id, content_dir, timeout,
                 status, created_at, updated_at, expires_at,
-                origin, origin_channel, relayed_from, relay_key, delivery_state
+                origin, origin_channel, relayed_from, relay_key, delivery_state, questions
             )
             VALUES ({org_expression}, ?, ?, ?, {json_expression}, {json_expression},
                     {json_expression}, ?, ?, ?, 'pending', {timestamp_expression},
                     {timestamp_expression}, {timestamp_expression},
-                    {json_expression}, ?, {json_expression}, ?, 'pending')
+                    {json_expression}, ?, {json_expression}, ?, 'pending', {json_expression})
             RETURNING {projection},
                       NULL AS delivery_operation_state
             "#,
@@ -5484,6 +5493,7 @@ impl<'a> FeedbackRequestStore<'a> {
             .bind(&origin_channel)
             .bind(&relayed_from_json)
             .bind(&relay_key)
+            .bind(&questions_json)
             .fetch_one(&mut *transaction)
             .await?;
 
@@ -6531,7 +6541,8 @@ impl<'a> FeedbackRequestStore<'a> {
     /// session_id, content_dir, timeout, status, response, response_comment,
     /// created_at, updated_at, expires_at, responder_user_id,
     /// delivery_operation_id, origin, channel_delivery, relayed_from,
-    /// exploration, delivery_operation_state
+    /// exploration, answered_at, questions, delivery_operation_state (the last
+    /// two read by name)
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<FeedbackRequestRecord> {
         let feedback_type_str: String = row.try_get(2)?;
         let options_str: Option<String> = row.try_get(4)?;
@@ -6543,6 +6554,7 @@ impl<'a> FeedbackRequestStore<'a> {
         let channel_delivery_str: Option<String> = row.try_get(19)?;
         let relayed_from_str: Option<String> = row.try_get(20)?;
         let exploration_str: Option<String> = row.try_get(21)?;
+        let questions_str: Option<String> = row.try_get("questions")?;
 
         Ok(FeedbackRequestRecord {
             id: FeedbackRequestId(row.try_get(0)?),
@@ -6569,7 +6581,8 @@ impl<'a> FeedbackRequestStore<'a> {
             relayed_from: relayed_from_str.and_then(|s| serde_json::from_str(&s).ok()),
             exploration: exploration_str.and_then(|s| serde_json::from_str(&s).ok()),
             answered_at: row.try_get(22)?,
-            delivery_operation_state: row.try_get(23)?,
+            questions: questions_str.and_then(|s| serde_json::from_str(&s).ok()),
+            delivery_operation_state: row.try_get("delivery_operation_state")?,
         })
     }
 }
@@ -9895,6 +9908,7 @@ mod tests {
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "What is your favorite color?".to_string(),
@@ -10347,6 +10361,7 @@ mod tests {
         for idx in 0..128 {
             let feedback = feedback_store
                 .create(&CreateFeedbackRequestParams {
+                    questions: None,
                     task_id: "feedback-readback-task".to_string(),
                     feedback_type: FeedbackType::Question,
                     question: format!("Question {idx}?"),
@@ -10414,6 +10429,7 @@ mod tests {
 
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Options,
                 question: "Choose an option".to_string(),
@@ -10445,6 +10461,7 @@ mod tests {
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Confirmation,
                 question: "Do you approve?".to_string(),
@@ -10491,6 +10508,7 @@ mod tests {
         let tenant_ctx = TenantContext::default();
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let create = |expires_at: Option<String>| CreateFeedbackRequestParams {
+            questions: None,
             task_id: "test-task".to_string(),
             feedback_type: FeedbackType::Question,
             question: "Ship it?".to_string(),
@@ -10570,6 +10588,7 @@ mod tests {
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Test question".to_string(),
@@ -10610,6 +10629,7 @@ mod tests {
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Information,
                 question: "FYI: something happened".to_string(),
@@ -10641,6 +10661,7 @@ mod tests {
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Keep the guest checkout?".to_string(),
@@ -10694,6 +10715,7 @@ mod tests {
         let tenant_ctx = TenantContext::default();
         let store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let params = |question: &str| CreateFeedbackRequestParams {
+            questions: None,
             task_id: "test-task".to_string(),
             feedback_type: FeedbackType::Question,
             question: question.to_string(),
@@ -10863,6 +10885,7 @@ mod tests {
     /// A Telegram-originated question on `task_id`.
     fn telegram_feedback_params(task_id: &str, question: &str) -> CreateFeedbackRequestParams {
         CreateFeedbackRequestParams {
+            questions: None,
             task_id: task_id.to_string(),
             feedback_type: FeedbackType::Question,
             question: question.to_string(),
@@ -11332,6 +11355,7 @@ mod tests {
         // Create feedback for task 1
         feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "task-1".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Task 1 Question 1".to_string(),
@@ -11348,6 +11372,7 @@ mod tests {
             .unwrap();
         feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "task-1".to_string(),
                 feedback_type: FeedbackType::Confirmation,
                 question: "Task 1 Question 2".to_string(),
@@ -11366,6 +11391,7 @@ mod tests {
         // Create feedback for task 2
         feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "task-2".to_string(),
                 feedback_type: FeedbackType::Options,
                 question: "Task 2 Question 1".to_string(),
@@ -11403,6 +11429,7 @@ mod tests {
         // Create multiple feedback requests
         let fb1 = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Pending question 1".to_string(),
@@ -11419,6 +11446,7 @@ mod tests {
             .unwrap();
         let fb2 = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Pending question 2".to_string(),
@@ -11435,6 +11463,7 @@ mod tests {
             .unwrap();
         feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Question 3".to_string(),
@@ -11477,6 +11506,7 @@ mod tests {
         // Create various feedback requests
         feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "task-1".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Q1".to_string(),
@@ -11493,6 +11523,7 @@ mod tests {
             .unwrap();
         let fb2 = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "task-2".to_string(),
                 feedback_type: FeedbackType::Options,
                 question: "Q2".to_string(),
@@ -11551,6 +11582,7 @@ mod tests {
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "To be deleted".to_string(),
@@ -11579,6 +11611,7 @@ mod tests {
     #[test]
     fn test_feedback_record_is_terminal() {
         let record = FeedbackRequestRecord {
+            questions: None,
             id: FeedbackRequestId(1),
             task_id: "test-task".to_string(),
             feedback_type: FeedbackType::Question,

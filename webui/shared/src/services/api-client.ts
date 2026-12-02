@@ -365,7 +365,7 @@ export interface ApiClient {
    *
    * @returns Effect that yields the Extensions list response
    */
-  readonly listExtras: () => Effect.Effect<ExtensionsListResponse, Error>;
+  readonly listExtensions: () => Effect.Effect<ExtensionsListResponse, Error>;
 
   /**
    * Gets an Extension's parsed manifest summary (capability audit surface).
@@ -683,9 +683,9 @@ export function createApiClientService(client: RestApiClient) {
         catch: error => error as Error,
       }),
 
-    listExtras: () =>
+    listExtensions: () =>
       Effect.tryPromise({
-        try: () => client.listExtras(),
+        try: () => client.listExtensions(),
         catch: error => error as Error,
       }),
 

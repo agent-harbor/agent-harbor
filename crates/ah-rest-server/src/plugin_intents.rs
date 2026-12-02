@@ -140,6 +140,16 @@ pub enum IntentLine {
         intent: ViewerIntent,
         result: Box<IntentResultParams>,
     },
+    /// A granted popup or account switch about another session of the tenant,
+    /// the `any` path (`specs/Intents.md` § Where the layer runs). The caller
+    /// asks the session's origin daemon to deliver `intent` to that session's
+    /// live viewers, and answers with `result` through [`answer_session`].
+    DeliverSession {
+        tenant: String,
+        session_id: String,
+        intent: ViewerIntent,
+        result: Box<IntentResultParams>,
+    },
     /// Nothing can be answered: the line names no request id.
     Drop,
 }
@@ -293,6 +303,7 @@ pub fn decide(
             let viewed = viewer_session
                 .as_deref()
                 .is_some_and(|shown| intent_session(&intent) == Some(shown));
+            let other = intent_session(&intent).map(str::to_string);
             match (viewed, viewer_intent(&intent), request.viewer.clone()) {
                 (true, Some(viewer_intent), Some(viewer)) => {
                     info!(
@@ -315,6 +326,33 @@ pub fn decide(
                         }),
                     }
                 }
+                (false, Some(viewer_intent), _) => match other.clone() {
+                    Some(session_id) => {
+                        info!(
+                            plugin,
+                            tenant,
+                            extension = %linked.extension,
+                            capability,
+                            "intent origin=extension decision=run: granted, to the session's origin"
+                        );
+                        IntentLine::DeliverSession {
+                            tenant: tenant.to_string(),
+                            session_id,
+                            intent: viewer_intent,
+                            result: Box::new(IntentResultParams {
+                                request_id: request_id.to_string(),
+                                plugin: plugin.to_string(),
+                                ok: true,
+                                error: None,
+                                extra: serde_json::Map::new(),
+                            }),
+                        }
+                    }
+                    None => answer(
+                        INTENT_ERROR_UNAVAILABLE,
+                        format!("plugin {plugin} sent an intent that names no session"),
+                    ),
+                },
                 _ => answer(
                     INTENT_ERROR_UNAVAILABLE,
                     format!(
@@ -337,6 +375,87 @@ pub fn decide(
             INTENT_ERROR_NOT_GRANTED,
             format!("plugin {plugin}: {capability} is not offered to Extensions"),
         ),
+    }
+}
+
+/// The state the server registered at boot, through which the `any` path
+/// reaches a session's origin daemon (`answer_session`).
+static INTENT_STATE: std::sync::OnceLock<crate::state::AppState> = std::sync::OnceLock::new();
+
+/// Register the server's state for the `any` path. Called once at boot; a
+/// second call keeps the first state.
+pub fn register_intent_state(state: crate::state::AppState) {
+    let _ = INTENT_STATE.set(state);
+}
+
+/// Deliver a granted `any`-path intent about `session_id` and give its
+/// requester the answer: `result` (`ok`) when the session's origin daemon
+/// delivered it to a live viewer, or `unavailable` with the reason.
+pub async fn answer_session(
+    tenant: &str,
+    session_id: &str,
+    intent: &ViewerIntent,
+    result: IntentResultParams,
+) -> IntentResultParams {
+    let answer = match INTENT_STATE.get() {
+        None => Err("the server holds no state to reach the session's daemon with".to_string()),
+        Some(state) => session_daemon_answer(state, tenant, session_id, intent).await,
+    };
+    session_result(answer, result)
+}
+
+/// The origin daemon's answer to a `viewerIntent` for `session_id`: the request
+/// goes to the origin the session is registered with, as a prompt does. A
+/// session this server runs itself has no origin daemon to route through.
+async fn session_daemon_answer(
+    state: &crate::state::AppState,
+    tenant: &str,
+    session_id: &str,
+    intent: &ViewerIntent,
+) -> Result<ah_rest_api_contract::DaemonDiffAnswer, String> {
+    // The plugin's tenant names an organization. The single-tenant default `t1`
+    // is tenant zero, the org the session and the daemon channel are keyed by,
+    // so resolve it the way the session routes do ([`org_of_tenant`]).
+    let org = crate::plugin_sessions::org_of_tenant(tenant);
+    match crate::handlers::direct_sessions::direct_session_in_org(state, org, session_id).await {
+        Ok(Some(direct)) => state
+            .daemon_channels
+            .request_viewer_intent(org, &direct.origin_device_id, session_id, intent.clone())
+            .await
+            .map_err(|error| error.to_string()),
+        Ok(None) => Err(
+            "this server runs the session itself, and the any path reaches a session only through its origin daemon (not built)"
+                .to_string(),
+        ),
+        Err(error) => Err(format!("the session cannot be read: {error}")),
+    }
+}
+
+/// Map the origin's answer to the requester's result: `ok` only when a viewer
+/// took the intent. `no-viewer` and every other answer are `unavailable`.
+pub fn session_result(
+    answer: Result<ah_rest_api_contract::DaemonDiffAnswer, String>,
+    result: IntentResultParams,
+) -> IntentResultParams {
+    let refuse = |why: String| {
+        IntentResultParams::refused(
+            &result.request_id,
+            &result.plugin,
+            INTENT_ERROR_UNAVAILABLE,
+            why,
+        )
+    };
+    match answer {
+        Err(why) => refuse(why),
+        Ok(answer) if answer.status == 200 && answer.body["outcome"] == "delivered" => result,
+        Ok(answer) if answer.status == 200 && answer.body["outcome"] == "no-viewer" => refuse(
+            "no live viewer of the session is open, and an Extension's intent opens no page"
+                .to_string(),
+        ),
+        Ok(answer) => refuse(format!(
+            "the session's origin answered {} to the intent",
+            answer.status
+        )),
     }
 }
 
@@ -388,7 +507,9 @@ mod tests {
                 assert!(!result.ok, "nothing is delivered before M9e");
                 result.error.as_ref().map(|e| e.code.as_str())
             }
-            IntentLine::Deliver { .. } => panic!("an unlinked plugin delivers nothing"),
+            IntentLine::Deliver { .. } | IntentLine::DeliverSession { .. } => {
+                panic!("an unlinked plugin delivers nothing")
+            }
             IntentLine::Drop => None,
         }
     }
@@ -478,6 +599,7 @@ mod tests {
                 result.error.map(|e| e.code).unwrap_or_else(|| "ok".to_string())
             }
             IntentLine::Deliver { .. } => "deliver".to_string(),
+            IntentLine::DeliverSession { .. } => "deliver-session".to_string(),
             IntentLine::Drop => "drop".to_string(),
         }
     }
@@ -509,8 +631,8 @@ mod tests {
         let any = Linked {
             granted: vec![popup(IntentSessionReach::Any)],
         };
-        assert_eq!(outcome(&any, POPUP, Some(VIEWER)), INTENT_ERROR_UNAVAILABLE);
-        assert_eq!(outcome(&any, other, None), INTENT_ERROR_UNAVAILABLE);
+        assert_eq!(outcome(&any, POPUP, Some(VIEWER)), "deliver-session");
+        assert_eq!(outcome(&any, other, None), "deliver-session");
     }
 
     /// A linked plugin with no grant for the form, or a grant for another
@@ -595,5 +717,58 @@ mod tests {
             ),
             IntentLine::Drop
         );
+    }
+}
+
+#[cfg(test)]
+mod session_answer_tests {
+    use super::*;
+
+    fn requested() -> IntentResultParams {
+        IntentResultParams {
+            request_id: "r".to_string(),
+            plugin: "p".to_string(),
+            ok: true,
+            error: None,
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    fn answered(
+        status: u16,
+        body: serde_json::Value,
+    ) -> Result<ah_rest_api_contract::DaemonDiffAnswer, String> {
+        Ok(ah_rest_api_contract::DaemonDiffAnswer { status, body })
+    }
+
+    /// The `any` path is `ok` only when the origin's daemon delivered the
+    /// intent to a live viewer; `no-viewer`, a refusal and no route are
+    /// `unavailable`, so a granted popup never reports success it did not get.
+    #[test]
+    fn a_session_answer_is_ok_only_when_a_viewer_took_it() {
+        assert!(
+            session_result(
+                answered(200, serde_json::json!({"outcome": "delivered"})),
+                requested()
+            )
+            .ok
+        );
+
+        let no_viewer = session_result(
+            answered(200, serde_json::json!({"outcome": "no-viewer"})),
+            requested(),
+        );
+        assert!(!no_viewer.ok);
+        assert!(no_viewer.error.is_some());
+
+        let refused = session_result(
+            answered(404, serde_json::json!({"code": "session_not_found"})),
+            requested(),
+        );
+        assert!(!refused.ok);
+
+        let unreachable = session_result(Err("no reverse stream".to_string()), requested());
+        assert!(!unreachable.ok);
+        assert!(unreachable.error.is_some());
     }
 }

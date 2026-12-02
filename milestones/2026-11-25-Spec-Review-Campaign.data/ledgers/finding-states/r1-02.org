@@ -1,0 +1,4401 @@
+# Generated and edited by the spec-review pipeline; the property drawers are the data.
+* llm-request-capture-active-proxy: agent harbor authorship is incorrectly used to justify unrestricted retention
+:PROPERTIES:
+:ID: r1/llm-request-capture-active-proxy/agent harbor authorship is incorrectly used to justify unrestricted retention
+:ROUND: r1
+:CLUSTER: llm-request-capture-active-proxy
+:KEY: agent harbor authorship is incorrectly used to justify unrestricted retention
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* llm-request-capture-active-proxy: atomic removal does not make dispatch recoverable
+:PROPERTIES:
+:ID: r1/llm-request-capture-active-proxy/atomic removal does not make dispatch recoverable
+:ROUND: r1
+:CLUSTER: llm-request-capture-active-proxy
+:KEY: atomic removal does not make dispatch recoverable
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* llm-request-capture-active-proxy: ca rotation is not crash atomic across its stored components
+:PROPERTIES:
+:ID: r1/llm-request-capture-active-proxy/ca rotation is not crash atomic across its stored components
+:ROUND: r1
+:CLUSTER: llm-request-capture-active-proxy
+:KEY: ca rotation is not crash atomic across its stored components
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* llm-request-capture-active-proxy: completed exchange events cannot represent the promised reservation lifecycle
+:PROPERTIES:
+:ID: r1/llm-request-capture-active-proxy/completed exchange events cannot represent the promised reservation lifecycle
+:ROUND: r1
+:CLUSTER: llm-request-capture-active-proxy
+:KEY: completed exchange events cannot represent the promised reservation lifecycle
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* llm-request-capture-active-proxy: completion and observed quiescence do not establish an exact post tool snapshot
+:PROPERTIES:
+:ID: r1/llm-request-capture-active-proxy/completion and observed quiescence do not establish an exact post tool snapshot
+:ROUND: r1
+:CLUSTER: llm-request-capture-active-proxy
+:KEY: completion and observed quiescence do not establish an exact post tool snapshot
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* llm-request-capture-active-proxy: correction commit has no durable release boundary
+:PROPERTIES:
+:ID: r1/llm-request-capture-active-proxy/correction commit has no durable release boundary
+:ROUND: r1
+:CLUSTER: llm-request-capture-active-proxy
+:KEY: correction commit has no durable release boundary
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* llm-request-capture-active-proxy: demotion does not resolve the already divergent request
+:PROPERTIES:
+:ID: r1/llm-request-capture-active-proxy/demotion does not resolve the already divergent request
+:ROUND: r1
+:CLUSTER: llm-request-capture-active-proxy
+:KEY: demotion does not resolve the already divergent request
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* llm-request-capture-active-proxy: device authentication is not an account spending authorization contract
+:PROPERTIES:
+:ID: r1/llm-request-capture-active-proxy/device authentication is not an account spending authorization contract
+:ROUND: r1
+:CLUSTER: llm-request-capture-active-proxy
+:KEY: device authentication is not an account spending authorization contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* llm-request-capture-active-proxy: exec time routing reintroduces the fork to exec safety problem without a replacement contract
+:PROPERTIES:
+:ID: r1/llm-request-capture-active-proxy/exec time routing reintroduces the fork to exec safety problem without a replacement contract
+:ROUND: r1
+:CLUSTER: llm-request-capture-active-proxy
+:KEY: exec time routing reintroduces the fork to exec safety problem without a replacement contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* llm-request-capture-active-proxy: http shielding does not establish ahr wide secrecy
+:PROPERTIES:
+:ID: r1/llm-request-capture-active-proxy/http shielding does not establish ahr wide secrecy
+:ROUND: r1
+:CLUSTER: llm-request-capture-active-proxy
+:KEY: http shielding does not establish ahr wide secrecy
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* llm-request-capture-active-proxy: logical call deduplication can erase independently billable attempts
+:PROPERTIES:
+:ID: r1/llm-request-capture-active-proxy/logical call deduplication can erase independently billable attempts
+:ROUND: r1
+:CLUSTER: llm-request-capture-active-proxy
+:KEY: logical call deduplication can erase independently billable attempts
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* llm-request-capture-active-proxy: process identity lacks a birth and exec generation
+:PROPERTIES:
+:ID: r1/llm-request-capture-active-proxy/process identity lacks a birth and exec generation
+:ROUND: r1
+:CLUSTER: llm-request-capture-active-proxy
+:KEY: process identity lacks a birth and exec generation
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* llm-request-capture-active-proxy: project evidence is not bound to the execution host and execution time
+:PROPERTIES:
+:ID: r1/llm-request-capture-active-proxy/project evidence is not bound to the execution host and execution time
+:ROUND: r1
+:CLUSTER: llm-request-capture-active-proxy
+:KEY: project evidence is not bound to the execution host and execution time
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* llm-request-capture-active-proxy: rehydration changes the command after its routing signature is registered
+:PROPERTIES:
+:ID: r1/llm-request-capture-active-proxy/rehydration changes the command after its routing signature is registered
+:ROUND: r1
+:CLUSTER: llm-request-capture-active-proxy
+:KEY: rehydration changes the command after its routing signature is registered
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* llm-request-capture-active-proxy: remote mode lacks the specified observability and control return path
+:PROPERTIES:
+:ID: r1/llm-request-capture-active-proxy/remote mode lacks the specified observability and control return path
+:ROUND: r1
+:CLUSTER: llm-request-capture-active-proxy
+:KEY: remote mode lacks the specified observability and control return path
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* llm-request-capture-active-proxy: running an unmatched remote tool locally is not fail safe
+:PROPERTIES:
+:ID: r1/llm-request-capture-active-proxy/running an unmatched remote tool locally is not fail safe
+:ROUND: r1
+:CLUSTER: llm-request-capture-active-proxy
+:KEY: running an unmatched remote tool locally is not fail safe
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* llm-request-capture-active-proxy: signature based insertion collapses distinct invocations and can resurrect consumed ones
+:PROPERTIES:
+:ID: r1/llm-request-capture-active-proxy/signature based insertion collapses distinct invocations and can resurrect consumed ones
+:ROUND: r1
+:CLUSTER: llm-request-capture-active-proxy
+:KEY: signature based insertion collapses distinct invocations and can resurrect consumed ones
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* llm-request-capture-active-proxy: the fusion data model cannot represent its required multiplicity
+:PROPERTIES:
+:ID: r1/llm-request-capture-active-proxy/the fusion data model cannot represent its required multiplicity
+:ROUND: r1
+:CLUSTER: llm-request-capture-active-proxy
+:KEY: the fusion data model cannot represent its required multiplicity
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* llm-request-capture-active-proxy: the proposed reservation is not a guaranteed consumption bound
+:PROPERTIES:
+:ID: r1/llm-request-capture-active-proxy/the proposed reservation is not a guaranteed consumption bound
+:ROUND: r1
+:CLUSTER: llm-request-capture-active-proxy
+:KEY: the proposed reservation is not a guaranteed consumption bound
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* llm-request-capture-active-proxy: the watermark rule has no valid late correlation disposition
+:PROPERTIES:
+:ID: r1/llm-request-capture-active-proxy/the watermark rule has no valid late correlation disposition
+:ROUND: r1
+:CLUSTER: llm-request-capture-active-proxy
+:KEY: the watermark rule has no valid late correlation disposition
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* llm-request-capture-active-proxy: unconditional pty allocation changes tool semantics
+:PROPERTIES:
+:ID: r1/llm-request-capture-active-proxy/unconditional pty allocation changes tool semantics
+:ROUND: r1
+:CLUSTER: llm-request-capture-active-proxy
+:KEY: unconditional pty allocation changes tool semantics
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* llm-request-capture-active-proxy: unknown inference endpoints escape budget admission
+:PROPERTIES:
+:ID: r1/llm-request-capture-active-proxy/unknown inference endpoints escape budget admission
+:ROUND: r1
+:CLUSTER: llm-request-capture-active-proxy
+:KEY: unknown inference endpoints escape budget admission
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: a lost successful response irrecoverably loses the credential
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/a lost successful response irrecoverably loses the credential
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: a lost successful response irrecoverably loses the credential
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: a saved pid is not a durable process identity
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/a saved pid is not a durable process identity
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: a saved pid is not a durable process identity
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: authentication success is not bound to the intended provider account
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/authentication success is not bound to the intended provider account
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: authentication success is not bound to the intended provider account
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: authorizing a remote browser viewer does not confine what that browser can access
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/authorizing a remote browser viewer does not confine what that browser can access
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: authorizing a remote browser viewer does not confine what that browser can access
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: automatic recovery is not connected end to end
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/automatic recovery is not connected end to end
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: automatic recovery is not connected end to end
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: codex s prescribed implementation and tests enforce the retired login engine
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/codex s prescribed implementation and tests enforce the retired login engine
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: codex s prescribed implementation and tests enforce the retired login engine
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: commit approval and never destroy depend on labels not effects
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/commit approval and never destroy depend on labels not effects
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: commit approval and never destroy depend on labels not effects
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: credential mutation is outside the profile lock contract
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/credential mutation is outside the profile lock contract
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: credential mutation is outside the profile lock contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: human step up can outlive the pending email request
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/human step up can outlive the pending email request
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: human step up can outlive the pending email request
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: idle reaping supplies no admission bound
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/idle reaping supplies no admission bound
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: idle reaping supplies no admission bound
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: migratability unknown has no normative transfer policy
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/migratability unknown has no normative transfer policy
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: migratability unknown has no normative transfer policy
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: multi profile coverage has inconsistent acceptance rules
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/multi profile coverage has inconsistent acceptance rules
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: multi profile coverage has inconsistent acceptance rules
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: off origin navigation is promoted into a trusted sign in prompt
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/off origin navigation is promoted into a trusted sign in prompt
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: off origin navigation is promoted into a trusted sign in prompt
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: process death and durable abandonment are conflated
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/process death and durable abandonment are conflated
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: process death and durable abandonment are conflated
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: profile discovery references a nonexistent standard field and excludes the newer schema
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/profile discovery references a nonexistent standard field and excludes the newer schema
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: profile discovery references a nonexistent standard field and excludes the newer schema
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: profile names and os user permissions are not multi tenant authorization
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/profile names and os user permissions are not multi tenant authorization
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: profile names and os user permissions are not multi tenant authorization
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: rejection occurs after potentially overbroad forwarding has already disclosed mail
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/rejection occurs after potentially overbroad forwarding has already disclosed mail
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: rejection occurs after potentially overbroad forwarding has already disclosed mail
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: resume durable
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/resume durable
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: resume durable
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: surface ownership is local while the request is replicated
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/surface ownership is local while the request is replicated
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: surface ownership is local while the request is replicated
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: the default confirmation sender domain is not the promised registrable domain
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/the default confirmation sender domain is not the promised registrable domain
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: the default confirmation sender domain is not the promised registrable domain
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: the implemented transport is cookies only while downstream contracts promise full browser state
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/the implemented transport is cookies only while downstream contracts promise full browser state
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: the implemented transport is cookies only while downstream contracts promise full browser state
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: the privileged automation realm is not separated from untrusted page javascript
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/the privileged automation realm is not separated from untrusted page javascript
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: the privileged automation realm is not separated from untrusted page javascript
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: the secret free observation and logging guarantees are stronger than the specified filters
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/the secret free observation and logging guarantees are stronger than the specified filters
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: the secret free observation and logging guarantees are stronger than the specified filters
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: time window correlation does not establish that an email belongs to ah s login ceremony
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/time window correlation does not establish that an email belongs to ah s login ceremony
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: time window correlation does not establish that an email belongs to ah s login ceremony
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: timing out the rpc does not cancel its browser side effects
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/timing out the rpc does not cancel its browser side effects
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: timing out the rpc does not cancel its browser side effects
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: use race
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/use race
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: use race
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* login-capture-and-browser-automation: verification is bypassable and failed verification does not disable an active channel
+:PROPERTIES:
+:ID: r1/login-capture-and-browser-automation/verification is bypassable and failed verification does not disable an active channel
+:ROUND: r1
+:CLUSTER: login-capture-and-browser-automation
+:KEY: verification is bypassable and failed verification does not disable an active channel
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: a healthy no change refinement campaign cannot converge
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/a healthy no change refinement campaign cannot converge
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: a healthy no change refinement campaign cannot converge
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: a question fork can retain side effecting authority over shared state
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/a question fork can retain side effecting authority over shared state
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: a question fork can retain side effecting authority over shared state
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: agent authored html can manufacture a human response
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/agent authored html can manufacture a human response
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: agent authored html can manufacture a human response
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: approval does not have a durable external send lifecycle
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/approval does not have a durable external send lifecycle
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: approval does not have a durable external send lifecycle
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: ask has no defined task level provider and credential authorization
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/ask has no defined task level provider and credential authorization
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: ask has no defined task level provider and credential authorization
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: awaiting can pin a session indefinitely and message limits have no enforcement transition
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/awaiting can pin a session indefinitely and message limits have no enforcement transition
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: awaiting can pin a session indefinitely and message limits have no enforcement transition
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: direct spawn recovery has no specified idempotent identity
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/direct spawn recovery has no specified idempotent identity
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: direct spawn recovery has no specified idempotent identity
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: edited or stale drafts bypass the specified final policy boundary
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/edited or stale drafts bypass the specified final policy boundary
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: edited or stale drafts bypass the specified final policy boundary
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: estimated process local reservations cannot enforce the promised ceiling
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/estimated process local reservations cannot enforce the promised ceiling
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: estimated process local reservations cannot enforce the promised ceiling
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: explicit sandbox selection fails open
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/explicit sandbox selection fails open
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: explicit sandbox selection fails open
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: feedback is published before its content is complete and has no immutable approved revision
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/feedback is published before its content is complete and has no immutable approved revision
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: feedback is published before its content is complete and has no immutable approved revision
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: fixing token minting still leaves an alternate privileged spawn path
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/fixing token minting still leaves an alternate privileged spawn path
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: fixing token minting still leaves an alternate privileged spawn path
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: milestone completion is neither universally gated nor backed by mandatory fresh verification
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/milestone completion is neither universally gated nor backed by mandatory fresh verification
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: milestone completion is neither universally gated nor backed by mandatory fresh verification
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: multi day execution has no credential renewal contract
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/multi day execution has no credential renewal contract
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: multi day execution has no credential renewal contract
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: never submitting a result has no defined failure transition
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/never submitting a result has no defined failure transition
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: never submitting a result has no defined failure transition
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: program provenance does not protect program contents
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/program provenance does not protect program contents
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: program provenance does not protect program contents
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: pruning depends on a live loop rather than a durable response triggered transition
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/pruning depends on a live loop rather than a durable response triggered transition
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: pruning depends on a live loop rather than a durable response triggered transition
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: registered paths are not confined to the task
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/registered paths are not confined to the task
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: registered paths are not confined to the task
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: repository membership is used in place of task ownership
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/repository membership is used in place of task ownership
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: repository membership is used in place of task ownership
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: session creation and inbound admission are not serialized durably
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/session creation and inbound admission are not serialized durably
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: session creation and inbound admission are not serialized durably
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: sparse checkout is not a sufficient knowledge boundary
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/sparse checkout is not a sufficient knowledge boundary
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: sparse checkout is not a sufficient knowledge boundary
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: successful execution does not deliver work to the promised branch
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/successful execution does not deliver work to the promised branch
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: successful execution does not deliver work to the promised branch
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: task finalization can occur between orchestration steps
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/task finalization can occur between orchestration steps
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: task finalization can occur between orchestration steps
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: task scoped apis share workspace scoped control files
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/task scoped apis share workspace scoped control files
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: task scoped apis share workspace scoped control files
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: the documented default planning path is rejected by hosted deployments
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/the documented default planning path is rejected by hosted deployments
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: the documented default planning path is rejected by hosted deployments
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: the documented safety guarantees belong to incompatible architectures
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/the documented safety guarantees belong to incompatible architectures
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: the documented safety guarantees belong to incompatible architectures
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: the live validation recipe checks a different output path and supplies no live passing evidence
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/the live validation recipe checks a different output path and supplies no live passing evidence
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: the live validation recipe checks a different output path and supplies no live passing evidence
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: the primary cross task messaging use case has no usable sdk contract
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/the primary cross task messaging use case has no usable sdk contract
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: the primary cross task messaging use case has no usable sdk contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: the production role boundary is explicitly inactive
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/the production role boundary is explicitly inactive
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: the production role boundary is explicitly inactive
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* long-horizon-and-task-orchestration: the stated csp permits exfiltration of feedback content
+:PROPERTIES:
+:ID: r1/long-horizon-and-task-orchestration/the stated csp permits exfiltration of feedback content
+:ROUND: r1
+:CLUSTER: long-horizon-and-task-orchestration
+:KEY: the stated csp permits exfiltration of feedback content
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: a streamed success cannot always be converted into a 502 problem document
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/a streamed success cannot always be converted into a 502 problem document
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: a streamed success cannot always be converted into a 502 problem document
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: an edge controlled signature cannot establish identity independently of a compromised edge
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/an edge controlled signature cannot establish identity independently of a compromised edge
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: an edge controlled signature cannot establish identity independently of a compromised edge
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: audit durability and erasure remain unresolved release dependencies
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/audit durability and erasure remain unresolved release dependencies
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: audit durability and erasure remain unresolved release dependencies
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: billing has no specified end user tenant authorization and its exit condition does not add it
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/billing has no specified end user tenant authorization and its exit condition does not add it
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: billing has no specified end user tenant authorization and its exit condition does not add it
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: credential id cannot support the advertised per token blast radius query
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/credential id cannot support the advertised per token blast radius query
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: credential id cannot support the advertised per token blast radius query
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: credential lifecycle behavior lacks a concurrency and partial failure state machine
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/credential lifecycle behavior lacks a concurrency and partial failure state machine
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: credential lifecycle behavior lacks a concurrency and partial failure state machine
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: endpoint binding excludes environment supplied credentials
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/endpoint binding excludes environment supplied credentials
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: endpoint binding excludes environment supplied credentials
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: error normalization deliberately republishes unsanitized upstream data
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/error normalization deliberately republishes unsanitized upstream data
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: error normalization deliberately republishes unsanitized upstream data
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: funding release is bounded by bundle expiry but lease validity is not
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/funding release is bounded by bundle expiry but lease validity is not
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: funding release is bounded by bundle expiry but lease validity is not
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: gateway compromise reaches the identity domain s certificate boundary
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/gateway compromise reaches the identity domain s certificate boundary
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: gateway compromise reaches the identity domain s certificate boundary
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: idempotency lacks a tenant namespace replay authorization rule and crash contract
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/idempotency lacks a tenant namespace replay authorization rule and crash contract
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: idempotency lacks a tenant namespace replay authorization rule and crash contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: in memory leases permit over admission after restart or failover
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/in memory leases permit over admission after restart or failover
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: in memory leases permit over admission after restart or failover
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: lease reuse ignores requested source state and flavour
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/lease reuse ignores requested source state and flavour
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: lease reuse ignores requested source state and flavour
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: offboarding has no complete execution or connection fence
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/offboarding has no complete execution or connection fence
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: offboarding has no complete execution or connection fence
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: offline validation has no bounded key lifecycle contract
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/offline validation has no bounded key lifecycle contract
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: offline validation has no bounded key lifecycle contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: pat withdrawal removes the identity service without specifying its replacement contract
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/pat withdrawal removes the identity service without specifying its replacement contract
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: pat withdrawal removes the identity service without specifying its replacement contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: pre issued renewals invalidate the stated one period revocation bound
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/pre issued renewals invalidate the stated one period revocation bound
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: pre issued renewals invalidate the stated one period revocation bound
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: session errors cannot preserve the promised public refusal reasons
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/session errors cannot preserve the promised public refusal reasons
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: session errors cannot preserve the promised public refusal reasons
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: the access token to tenant contract is missing
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/the access token to tenant contract is missing
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: the access token to tenant contract is missing
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: the audit field allow list does not establish credential absence
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/the audit field allow list does not establish credential absence
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: the audit field allow list does not establish credential absence
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: the monitoring acceptance check is outside the ci build path
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/the monitoring acceptance check is outside the ci build path
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: the monitoring acceptance check is outside the ci build path
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: the parity check does not establish the promised programmatic capability
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/the parity check does not establish the promised programmatic capability
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: the parity check does not establish the promised programmatic capability
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: the promised transport limit behavior is not implemented through the actual ingress chain
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/the promised transport limit behavior is not implemented through the actual ingress chain
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: the promised transport limit behavior is not implemented through the actual ingress chain
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: the public sessions route targets an api that explicitly forbids public clients
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/the public sessions route targets an api that explicitly forbids public clients
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: the public sessions route targets an api that explicitly forbids public clients
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: the seen newer high water rule conflicts with staging future licences
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/the seen newer high water rule conflicts with staging future licences
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: the seen newer high water rule conflicts with staging future licences
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-gateway: timeout handling treats unknown outcomes as safely retryable failures
+:PROPERTIES:
+:ID: r1/metacraft-api-gateway/timeout handling treats unknown outcomes as safely retryable failures
+:ROUND: r1
+:CLUSTER: metacraft-api-gateway
+:KEY: timeout handling treats unknown outcomes as safely retryable failures
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-spikes: a claimed problem media type bypasses required field and status consistency guarantees
+:PROPERTIES:
+:ID: r1/metacraft-api-spikes/a claimed problem media type bypasses required field and status consistency guarantees
+:ROUND: r1
+:CLUSTER: metacraft-api-spikes
+:KEY: a claimed problem media type bypasses required field and status consistency guarantees
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-spikes: a credential logging defect dismissed as test only was subsequently promoted into production modules
+:PROPERTIES:
+:ID: r1/metacraft-api-spikes/a credential logging defect dismissed as test only was subsequently promoted into production modules
+:ROUND: r1
+:CLUSTER: metacraft-api-spikes
+:KEY: a credential logging defect dismissed as test only was subsequently promoted into production modules
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-spikes: an empty authoritative grant set can resurrect revoked privileges during rotation
+:PROPERTIES:
+:ID: r1/metacraft-api-spikes/an empty authoritative grant set can resurrect revoked privileges during rotation
+:ROUND: r1
+:CLUSTER: metacraft-api-spikes
+:KEY: an empty authoritative grant set can resurrect revoked privileges during rotation
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-spikes: billing has neither a functioning integration nor a sufficient authorization exit condition
+:PROPERTIES:
+:ID: r1/metacraft-api-spikes/billing has neither a functioning integration nor a sufficient authorization exit condition
+:ROUND: r1
+:CLUSTER: metacraft-api-spikes
+:KEY: billing has neither a functioning integration nor a sufficient authorization exit condition
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-spikes: do not retire the last credential is not a concurrency safe invariant as specified
+:PROPERTIES:
+:ID: r1/metacraft-api-spikes/do not retire the last credential is not a concurrency safe invariant as specified
+:ROUND: r1
+:CLUSTER: metacraft-api-spikes
+:KEY: do not retire the last credential is not a concurrency safe invariant as specified
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-spikes: file uploads fail open with plaintext despite the client side encryption contract
+:PROPERTIES:
+:ID: r1/metacraft-api-spikes/file uploads fail open with plaintext despite the client side encryption contract
+:ROUND: r1
+:CLUSTER: metacraft-api-spikes
+:KEY: file uploads fail open with plaintext despite the client side encryption contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-spikes: forwarding the original bearer creates cross service delegation beyond the assertion s audience
+:PROPERTIES:
+:ID: r1/metacraft-api-spikes/forwarding the original bearer creates cross service delegation beyond the assertion s audience
+:ROUND: r1
+:CLUSTER: metacraft-api-spikes
+:KEY: forwarding the original bearer creates cross service delegation beyond the assertion s audience
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-spikes: ip truncation does not establish that the audit record has no subject linked value to erase
+:PROPERTIES:
+:ID: r1/metacraft-api-spikes/ip truncation does not establish that the audit record has no subject linked value to erase
+:ROUND: r1
+:CLUSTER: metacraft-api-spikes
+:KEY: ip truncation does not establish that the audit record has no subject linked value to erase
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-spikes: organization selection lacks an implemented tested tenant binding contract
+:PROPERTIES:
+:ID: r1/metacraft-api-spikes/organization selection lacks an implemented tested tenant binding contract
+:ROUND: r1
+:CLUSTER: metacraft-api-spikes
+:KEY: organization selection lacks an implemented tested tenant binding contract
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-spikes: organization verbs exist in a test specific upstream not the packaged upstream
+:PROPERTIES:
+:ID: r1/metacraft-api-spikes/organization verbs exist in a test specific upstream not the packaged upstream
+:ROUND: r1
+:CLUSTER: metacraft-api-spikes
+:KEY: organization verbs exist in a test specific upstream not the packaged upstream
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-spikes: prefix enumeration does not enforce the prohibited route boundary
+:PROPERTIES:
+:ID: r1/metacraft-api-spikes/prefix enumeration does not enforce the prohibited route boundary
+:ROUND: r1
+:CLUSTER: metacraft-api-spikes
+:KEY: prefix enumeration does not enforce the prohibited route boundary
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-spikes: rank derived envoy base ids collide across configuration transitions
+:PROPERTIES:
+:ID: r1/metacraft-api-spikes/rank derived envoy base ids collide across configuration transitions
+:ROUND: r1
+:CLUSTER: metacraft-api-spikes
+:KEY: rank derived envoy base ids collide across configuration transitions
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-spikes: remove organization member is verified as deleting the shared identity
+:PROPERTIES:
+:ID: r1/metacraft-api-spikes/remove organization member is verified as deleting the shared identity
+:ROUND: r1
+:CLUSTER: metacraft-api-spikes
+:KEY: remove organization member is verified as deleting the shared identity
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-spikes: replay boundary
+:PROPERTIES:
+:ID: r1/metacraft-api-spikes/replay boundary
+:ROUND: r1
+:CLUSTER: metacraft-api-spikes
+:KEY: replay boundary
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-spikes: the 4 kib output truncation is not a bound on response consumption
+:PROPERTIES:
+:ID: r1/metacraft-api-spikes/the 4 kib output truncation is not a bound on response consumption
+:ROUND: r1
+:CLUSTER: metacraft-api-spikes
+:KEY: the 4 kib output truncation is not a bound on response consumption
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-spikes: the advertised per token blast radius query is actually per session or client
+:PROPERTIES:
+:ID: r1/metacraft-api-spikes/the advertised per token blast radius query is actually per session or client
+:ROUND: r1
+:CLUSTER: metacraft-api-spikes
+:KEY: the advertised per token blast radius query is actually per session or client
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-spikes: the audit implementation removes the fields that established service account dual attribution
+:PROPERTIES:
+:ID: r1/metacraft-api-spikes/the audit implementation removes the fields that established service account dual attribution
+:ROUND: r1
+:CLUSTER: metacraft-api-spikes
+:KEY: the audit implementation removes the fields that established service account dual attribution
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-spikes: the audit record can be destroyed by the component it is supposed to account for
+:PROPERTIES:
+:ID: r1/metacraft-api-spikes/the audit record can be destroyed by the component it is supposed to account for
+:ROUND: r1
+:CLUSTER: metacraft-api-spikes
+:KEY: the audit record can be destroyed by the component it is supposed to account for
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-spikes: the gateway limiter does not close the measured device code verification exposure
+:PROPERTIES:
+:ID: r1/metacraft-api-spikes/the gateway limiter does not close the measured device code verification exposure
+:ROUND: r1
+:CLUSTER: metacraft-api-spikes
+:KEY: the gateway limiter does not close the measured device code verification exposure
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-spikes: the implemented token bucket does not enforce the promised rolling window ceiling
+:PROPERTIES:
+:ID: r1/metacraft-api-spikes/the implemented token bucket does not enforce the promised rolling window ceiling
+:ROUND: r1
+:CLUSTER: metacraft-api-spikes
+:KEY: the implemented token bucket does not enforce the promised rolling window ceiling
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-spikes: the no credential audit invariant is knowingly false for allowed free text fields
+:PROPERTIES:
+:ID: r1/metacraft-api-spikes/the no credential audit invariant is knowingly false for allowed free text fields
+:ROUND: r1
+:CLUSTER: metacraft-api-spikes
+:KEY: the no credential audit invariant is knowingly false for allowed free text fields
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-spikes: the parity gate passes without satisfying the obligation it claims to check
+:PROPERTIES:
+:ID: r1/metacraft-api-spikes/the parity gate passes without satisfying the obligation it claims to check
+:ROUND: r1
+:CLUSTER: metacraft-api-spikes
+:KEY: the parity gate passes without satisfying the obligation it claims to check
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-spikes: the target authentication architecture is not the architecture the evidence exercises
+:PROPERTIES:
+:ID: r1/metacraft-api-spikes/the target authentication architecture is not the architecture the evidence exercises
+:ROUND: r1
+:CLUSTER: metacraft-api-spikes
+:KEY: the target authentication architecture is not the architecture the evidence exercises
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* metacraft-api-spikes: transport limit promises have no complete enforcement path
+:PROPERTIES:
+:ID: r1/metacraft-api-spikes/transport limit promises have no complete enforcement path
+:ROUND: r1
+:CLUSTER: metacraft-api-spikes
+:KEY: transport limit promises have no complete enforcement path
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* nim-shm-shared-memory-libraries: a bounded grace period does not make incomplete registration safe to reclaim
+:PROPERTIES:
+:ID: r1/nim-shm-shared-memory-libraries/a bounded grace period does not make incomplete registration safe to reclaim
+:ROUND: r1
+:CLUSTER: nim-shm-shared-memory-libraries
+:KEY: a bounded grace period does not make incomplete registration safe to reclaim
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: nsg-b1 F4: duplicate of reprobuild-pm issues/2026-11-29-a-registrar-suspended-between-its-slot-claim-and-its-anchor-store-loses-its-slot-to-the-reaper.md (evidence 61583571; record now confirmed)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* nim-shm-shared-memory-libraries: a permanently blocked ticket has no recovery lifecycle
+:PROPERTIES:
+:ID: r1/nim-shm-shared-memory-libraries/a permanently blocked ticket has no recovery lifecycle
+:ROUND: r1
+:CLUSTER: nim-shm-shared-memory-libraries
+:KEY: a permanently blocked ticket has no recovery lifecycle
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: Q-d116-2 (duplicate of reprobuild-pm/issues/2026-11-16-shm-queue-ring-drain-stalls-for-good-on-a-producer-killed-between-reserve-and-publish.md, evidence added at reprobuild-pm 7c9291cf5)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* nim-shm-shared-memory-libraries: a recycled path does not bind a producer to its intended action
+:PROPERTIES:
+:ID: r1/nim-shm-shared-memory-libraries/a recycled path does not bind a producer to its intended action
+:ROUND: r1
+:CLUSTER: nim-shm-shared-memory-libraries
+:KEY: a recycled path does not bind a producer to its intended action
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: new:2. Record reprobuild-pm issues/2026-11-29-a-gset-producer-that-attaches-after-a-reset-is-bound-to-whichever-action-the-chain-now-serves.md (1f79195c) is now "confirmed (the expectation is proposed; the fix starts with the owner accepting it)"; no Q covers it (Q-504 covers the admission transport, not gset)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* nim-shm-shared-memory-libraries: arena consumption is not bounded solely by distinct published elements
+:PROPERTIES:
+:ID: r1/nim-shm-shared-memory-libraries/arena consumption is not bounded solely by distinct published elements
+:ROUND: r1
+:CLUSTER: nim-shm-shared-memory-libraries
+:KEY: arena consumption is not bounded solely by distinct published elements
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: nim-shm-gset agents 3f76e51 (spec); gap: none, insertIntoShard already grows on arena exhaustion (siNeedGrow) and reset reclaims abandoned records; below the bar, in ledger-waiting.json
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* nim-shm-shared-memory-libraries: completeness accounting does not specify rejected observations
+:PROPERTIES:
+:ID: r1/nim-shm-shared-memory-libraries/completeness accounting does not specify rejected observations
+:ROUND: r1
+:CLUSTER: nim-shm-shared-memory-libraries
+:KEY: completeness accounting does not specify rejected observations
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: nim-shm-lease agents f941f93 (spec); gap: none, obsring.nim and test_shm_lease_obsring.nim already keep oversize out of the drop count
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* nim-shm-shared-memory-libraries: counter width and exhaustion contracts are missing and 32 bit seqlock wrap is wrongly dismissed
+:PROPERTIES:
+:ID: r1/nim-shm-shared-memory-libraries/counter width and exhaustion contracts are missing and 32 bit seqlock wrap is wrongly dismissed
+:ROUND: r1
+:CLUSTER: nim-shm-shared-memory-libraries
+:KEY: counter width and exhaustion contracts are missing and 32 bit seqlock wrap is wrongly dismissed
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: does not hold (combiner epoch already 47-bit with checked exhaustion; seqlock counter sized u64 in the structures spec); the one overstated 32-bit sentence corrected in nim-shm-lease agents 4cdadfe
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* nim-shm-shared-memory-libraries: exact once release semantics are missing from the reservation handle contract
+:PROPERTIES:
+:ID: r1/nim-shm-shared-memory-libraries/exact once release semantics are missing from the reservation handle contract
+:ROUND: r1
+:CLUSTER: nim-shm-shared-memory-libraries
+:KEY: exact once release semantics are missing from the reservation handle contract
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: nim-shm-lease agents c607759 (spec) + d255e34 (strict expected-failure test); gap: confirmed record reprobuild-pm/issues/2026-12-01-a-copied-shm-lease-reservation-releases-its-capacity-twice-and-a-later-claim-overcommits.md (reprobuild-pm 5dc8e7cdc)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* nim-shm-shared-memory-libraries: final collection has no specified close and quiesce boundary
+:PROPERTIES:
+:ID: r1/nim-shm-shared-memory-libraries/final collection has no specified close and quiesce boundary
+:ROUND: r1
+:CLUSTER: nim-shm-shared-memory-libraries
+:KEY: final collection has no specified close and quiesce boundary
+:SEVERITY: HIGH
+:STATE: checked
+:REF: record reprobuild-pm issues/2026-11-29-a-gset-insert-that-succeeds-while-the-final-union-is-read-can-be-missing-from-it-with-no-loss-marker.md (29206ed9) is now confirmed, no longer provisional; LF-1 fixes the outcome but the finalisation step is "Not specified how. Proposed:", and neither the report, the record nor a Q says whether that proposal is decided or needs the owner
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* nim-shm-shared-memory-libraries: marking the consumer gone does not by itself fence an already running shard link
+:PROPERTIES:
+:ID: r1/nim-shm-shared-memory-libraries/marking the consumer gone does not by itself fence an already running shard link
+:ROUND: r1
+:CLUSTER: nim-shm-shared-memory-libraries
+:KEY: marking the consumer gone does not by itself fence an already running shard link
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: nim-shm-gset agents 7c2725e (spec); gap: provisional record reprobuild-pm/issues/2026-12-01-a-gset-producer-already-growing-a-chain-can-link-a-shard-after-the-pool-retires-it-and-the-file-outlives-the-retirement.md (reprobuild-pm c5acafe98)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* nim-shm-shared-memory-libraries: overlap discipline
+:PROPERTIES:
+:ID: r1/nim-shm-shared-memory-libraries/overlap discipline
+:ROUND: r1
+:CLUSTER: nim-shm-shared-memory-libraries
+:KEY: overlap discipline
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-504 (via Q-599 row 9: SM-4 qualify or enforce). Spec half landed b30b9d81 (spec/RunQuota-Shared-Memory-Structures.md); record reprobuild-pm issues/2026-11-29-sm-4-promises-a-bounded-wait-that-holds-only-if-every-grant-is-released-and-nothing-states-that-obligation.md open (awaiting decision), b0458ed0
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* nim-shm-shared-memory-libraries: pid only registry reclamation has an unspecified aba hazard
+:PROPERTIES:
+:ID: r1/nim-shm-shared-memory-libraries/pid only registry reclamation has an unspecified aba hazard
+:ROUND: r1
+:CLUSTER: nim-shm-shared-memory-libraries
+:KEY: pid only registry reclamation has an unspecified aba hazard
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: new:3. Record reprobuild-pm issues/2026-11-29-a-gset-registry-scanner-that-pauses-can-clear-a-live-producer-whose-pid-reused-a-dead-one.md (0edb1cf0) is now "confirmed (the expectation is proposed; the fix starts with the owner accepting it)"; no Q covers it
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* nim-shm-shared-memory-libraries: process identities have no pid namespace contract
+:PROPERTIES:
+:ID: r1/nim-shm-shared-memory-libraries/process identities have no pid namespace contract
+:ROUND: r1
+:CLUSTER: nim-shm-shared-memory-libraries
+:KEY: process identities have no pid namespace contract
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: nsg-b1 F6: holds in part, below the bar, not filed (proposed README correction only)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* nim-shm-shared-memory-libraries: recycling and shared writable metadata are not tenant isolation boundaries
+:PROPERTIES:
+:ID: r1/nim-shm-shared-memory-libraries/recycling and shared writable metadata are not tenant isolation boundaries
+:ROUND: r1
+:CLUSTER: nim-shm-shared-memory-libraries
+:KEY: recycling and shared writable metadata are not tenant isolation boundaries
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d020 #12 holds in part, below the bar (lease part already specified: reviewer miss); spec commit metacraft-labs/nim-shm-gset f3b37e0 README.md landed on agents; gap record metacraft-labs/reprobuild-pm milestones/io-mon-Lossless-Event-Capture.milestones.org M5 (762c2a1c, Windows owner-only shards)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* nim-shm-shared-memory-libraries: required compatibility laws between key policy hooks are unstated
+:PROPERTIES:
+:ID: r1/nim-shm-shared-memory-libraries/required compatibility laws between key policy hooks are unstated
+:ROUND: r1
+:CLUSTER: nim-shm-shared-memory-libraries
+:KEY: required compatibility laws between key policy hooks are unstated
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: nim-shm-gset agents 862ca61 (spec); gap: none, the only non-default policy (tests/ac_index_model.nim) overrides primaryKeySpan and keyFormatVersion only and keeps byte-equality identity
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* nim-shm-shared-memory-libraries: reservation owner death is equated with resource release without a workload lifetime contract
+:PROPERTIES:
+:ID: r1/nim-shm-shared-memory-libraries/reservation owner death is equated with resource release without a workload lifetime contract
+:ROUND: r1
+:CLUSTER: nim-shm-shared-memory-libraries
+:KEY: reservation owner death is equated with resource release without a workload lifetime contract
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: nsg-b1 F5: duplicate of reprobuild-pm issues/2026-11-29-the-shared-memory-reaper-frees-a-grant-when-its-requester-dies-while-the-child-it-launched-still-runs.md (evidence 16b31163)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* nim-shm-shared-memory-libraries: the composition argument does not establish safety of release and slot reuse under stale combiners
+:PROPERTIES:
+:ID: r1/nim-shm-shared-memory-libraries/the composition argument does not establish safety of release and slot reuse under stale combiners
+:ROUND: r1
+:CLUSTER: nim-shm-shared-memory-libraries
+:KEY: the composition argument does not establish safety of release and slot reuse under stale combiners
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: duplicate (d020 #11) of metacraft-labs/reprobuild-pm issues/2026-11-29-a-live-combiner-stolen-from-can-overwrite-a-later-requests-payload-and-strand-its-grant.md (provisional; evidence added ca7a3cc5); spec commit metacraft-labs/reprobuild-pm 9791645b spec/RunQuota-Shared-Memory-Structures.md landed on latest
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* nim-shm-shared-memory-libraries: the proposed make eviction a seqlock round remedy does not prevent wrong key reads
+:PROPERTIES:
+:ID: r1/nim-shm-shared-memory-libraries/the proposed make eviction a seqlock round remedy does not prevent wrong key reads
+:ROUND: r1
+:CLUSTER: nim-shm-shared-memory-libraries
+:KEY: the proposed make eviction a seqlock round remedy does not prevent wrong key reads
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: nsg-b1 F7: below the bar; already specified in spec/RunQuota-Shared-Memory-Structures.md (key inside the seqlocked region, eviction is a round); only a verification/README wording correction proposed
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* nim-shm-shared-memory-libraries: the reset proof is not a regression barrier over the shipped reset implementation
+:PROPERTIES:
+:ID: r1/nim-shm-shared-memory-libraries/the reset proof is not a regression barrier over the shipped reset implementation
+:ROUND: r1
+:CLUSTER: nim-shm-shared-memory-libraries
+:KEY: the reset proof is not a regression barrier over the shipped reset implementation
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: nsg-b1 F10: holds, below the bar, not filed (reset has no production caller). Whether to file it anyway is Q-599 row 10 -> Q-504 (open)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* nim-shm-shared-memory-libraries: the single signaller idle token has an unhandled signaller death window
+:PROPERTIES:
+:ID: r1/nim-shm-shared-memory-libraries/the single signaller idle token has an unhandled signaller death window
+:ROUND: r1
+:CLUSTER: nim-shm-shared-memory-libraries
+:KEY: the single signaller idle token has an unhandled signaller death window
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: Q-d116-1 (duplicate of reprobuild-pm/issues/2026-11-29-a-grantor-or-ring-producer-that-dies-between-publishing-and-waking-leaves-its-waiter-parked-for-good.md, evidence added at reprobuild-pm 7c9291cf5)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* nim-shm-shared-memory-libraries: writer death can leave every reader retrying forever
+:PROPERTIES:
+:ID: r1/nim-shm-shared-memory-libraries/writer death can leave every reader retrying forever
+:ROUND: r1
+:CLUSTER: nim-shm-shared-memory-libraries
+:KEY: writer death can leave every reader retrying forever
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: nsg-b1 F8: does not hold (already specified: "Readers tolerate everything", RunQuota-Shared-Memory-Structures.md)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* partner-program: attribution inputs exist but no deterministic attribution decision exists
+:PROPERTIES:
+:ID: r1/partner-program/attribution inputs exist but no deterministic attribution decision exists
+:ROUND: r1
+:CLUSTER: partner-program
+:KEY: attribution inputs exist but no deterministic attribution decision exists
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* partner-program: authoritative outcomes cross the untrusted edge without a specified core authenticated receipt
+:PROPERTIES:
+:ID: r1/partner-program/authoritative outcomes cross the untrusted edge without a specified core authenticated receipt
+:ROUND: r1
+:CLUSTER: partner-program
+:KEY: authoritative outcomes cross the untrusted edge without a specified core authenticated receipt
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* partner-program: automatic renewals bypass the stated credit ceiling
+:PROPERTIES:
+:ID: r1/partner-program/automatic renewals bypass the stated credit ceiling
+:ROUND: r1
+:CLUSTER: partner-program
+:KEY: automatic renewals bypass the stated credit ceiling
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* partner-program: backup restoration lacks a financial reconciliation and replay barrier
+:PROPERTIES:
+:ID: r1/partner-program/backup restoration lacks a financial reconciliation and replay barrier
+:ROUND: r1
+:CLUSTER: partner-program
+:KEY: backup restoration lacks a financial reconciliation and replay barrier
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* partner-program: closed partners are promised dispute access without an executable closed partner request policy
+:PROPERTIES:
+:ID: r1/partner-program/closed partners are promised dispute access without an executable closed partner request policy
+:ROUND: r1
+:CLUSTER: partner-program
+:KEY: closed partners are promised dispute access without an executable closed partner request policy
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* partner-program: distinct provider events can reverse the same economic loss twice
+:PROPERTIES:
+:ID: r1/partner-program/distinct provider events can reverse the same economic loss twice
+:ROUND: r1
+:CLUSTER: partner-program
+:KEY: distinct provider events can reverse the same economic loss twice
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* partner-program: dunning has not followed the move from customer wide money to separate billing accounts and contracts
+:PROPERTIES:
+:ID: r1/partner-program/dunning has not followed the move from customer wide money to separate billing accounts and contracts
+:ROUND: r1
+:CLUSTER: partner-program
+:KEY: dunning has not followed the move from customer wide money to separate billing accounts and contracts
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* partner-program: final commission rounding is unspecified
+:PROPERTIES:
+:ID: r1/partner-program/final commission rounding is unspecified
+:ROUND: r1
+:CLUSTER: partner-program
+:KEY: final commission rounding is unspecified
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* partner-program: legacy mutation endpoints can bypass the new financial authorization contract
+:PROPERTIES:
+:ID: r1/partner-program/legacy mutation endpoints can bypass the new financial authorization contract
+:ROUND: r1
+:CLUSTER: partner-program
+:KEY: legacy mutation endpoints can bypass the new financial authorization contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* partner-program: no authorized onboarding path exists for an existing customer organization
+:PROPERTIES:
+:ID: r1/partner-program/no authorized onboarding path exists for an existing customer organization
+:ROUND: r1
+:CLUSTER: partner-program
+:KEY: no authorized onboarding path exists for an existing customer organization
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* partner-program: ownerless customer recovery has directly contradictory authorization rules
+:PROPERTIES:
+:ID: r1/partner-program/ownerless customer recovery has directly contradictory authorization rules
+:ROUND: r1
+:CLUSTER: partner-program
+:KEY: ownerless customer recovery has directly contradictory authorization rules
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* partner-program: proportional allocation is undefined for invoices containing negative lines
+:PROPERTIES:
+:ID: r1/partner-program/proportional allocation is undefined for invoices containing negative lines
+:ROUND: r1
+:CLUSTER: partner-program
+:KEY: proportional allocation is undefined for invoices containing negative lines
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* partner-program: rate selection lacks an explicit clock and precedence rule
+:PROPERTIES:
+:ID: r1/partner-program/rate selection lacks an explicit clock and precedence rule
+:ROUND: r1
+:CLUSTER: partner-program
+:KEY: rate selection lacks an explicit clock and precedence rule
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* partner-program: reseller exit is not a funded entitlement preserving handoff
+:PROPERTIES:
+:ID: r1/partner-program/reseller exit is not a funded entitlement preserving handoff
+:ROUND: r1
+:CLUSTER: partner-program
+:KEY: reseller exit is not a funded entitlement preserving handoff
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* partner-program: reseller introducer compensation has no compatible calculation rule
+:PROPERTIES:
+:ID: r1/partner-program/reseller introducer compensation has no compatible calculation rule
+:ROUND: r1
+:CLUSTER: partner-program
+:KEY: reseller introducer compensation has no compatible calculation rule
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* partner-program: signed reseller commands do not explicitly bind the contract they spend against
+:PROPERTIES:
+:ID: r1/partner-program/signed reseller commands do not explicitly bind the contract they spend against
+:ROUND: r1
+:CLUSTER: partner-program
+:KEY: signed reseller commands do not explicitly bind the contract they spend against
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* partner-program: the invoice api exposes another account wide capability without the portal s protection
+:PROPERTIES:
+:ID: r1/partner-program/the invoice api exposes another account wide capability without the portal s protection
+:ROUND: r1
+:CLUSTER: partner-program
+:KEY: the invoice api exposes another account wide capability without the portal s protection
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* partner-program: the release gate qualifies the retired prototype not the specified product
+:PROPERTIES:
+:ID: r1/partner-program/the release gate qualifies the retired prototype not the specified product
+:ROUND: r1
+:CLUSTER: partner-program
+:KEY: the release gate qualifies the retired prototype not the specified product
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* partner-program: the restore barrier is assigned to the projector rather than the serving portal
+:PROPERTIES:
+:ID: r1/partner-program/the restore barrier is assigned to the projector rather than the serving portal
+:ROUND: r1
+:CLUSTER: partner-program
+:KEY: the restore barrier is assigned to the projector rather than the serving portal
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* partner-program: the zero value invoice rule can suppress necessary credit and rebill accounting
+:PROPERTIES:
+:ID: r1/partner-program/the zero value invoice rule can suppress necessary credit and rebill accounting
+:ROUND: r1
+:CLUSTER: partner-program
+:KEY: the zero value invoice rule can suppress necessary credit and rebill accounting
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-admin-operations: a permitted future hour report invalidates the two most recent epochs assumption
+:PROPERTIES:
+:ID: r1/platform-admin-operations/a permitted future hour report invalidates the two most recent epochs assumption
+:ROUND: r1
+:CLUSTER: platform-admin-operations
+:KEY: a permitted future hour report invalidates the two most recent epochs assumption
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-admin-operations: a triage verifier holds platform wide token minting authority
+:PROPERTIES:
+:ID: r1/platform-admin-operations/a triage verifier holds platform wide token minting authority
+:ROUND: r1
+:CLUSTER: platform-admin-operations
+:KEY: a triage verifier holds platform wide token minting authority
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-admin-operations: administrator force off is not re evaluated during a long drain
+:PROPERTIES:
+:ID: r1/platform-admin-operations/administrator force off is not re evaluated during a long drain
+:ROUND: r1
+:CLUSTER: platform-admin-operations
+:KEY: administrator force off is not re evaluated during a long drain
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-admin-operations: auditing siem delivery can recursively generate more siem delivery
+:PROPERTIES:
+:ID: r1/platform-admin-operations/auditing siem delivery can recursively generate more siem delivery
+:ROUND: r1
+:CLUSTER: platform-admin-operations
+:KEY: auditing siem delivery can recursively generate more siem delivery
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-admin-operations: billing recovery omits the internal projection delivery failure branch
+:PROPERTIES:
+:ID: r1/platform-admin-operations/billing recovery omits the internal projection delivery failure branch
+:ROUND: r1
+:CLUSTER: platform-admin-operations
+:KEY: billing recovery omits the internal projection delivery failure branch
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-admin-operations: client aggregation and server idempotency use different identities
+:PROPERTIES:
+:ID: r1/platform-admin-operations/client aggregation and server idempotency use different identities
+:ROUND: r1
+:CLUSTER: platform-admin-operations
+:KEY: client aggregation and server idempotency use different identities
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-admin-operations: distinct reporters counts reporter epochs rather than distinct installations
+:PROPERTIES:
+:ID: r1/platform-admin-operations/distinct reporters counts reporter epochs rather than distinct installations
+:ROUND: r1
+:CLUSTER: platform-admin-operations
+:KEY: distinct reporters counts reporter epochs rather than distinct installations
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-admin-operations: epoch key destruction is not defined across backups and restores
+:PROPERTIES:
+:ID: r1/platform-admin-operations/epoch key destruction is not defined across backups and restores
+:ROUND: r1
+:CLUSTER: platform-admin-operations
+:KEY: epoch key destruction is not defined across backups and restores
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-admin-operations: import disables security enforcement without quarantining ordinary access
+:PROPERTIES:
+:ID: r1/platform-admin-operations/import disables security enforcement without quarantining ordinary access
+:ROUND: r1
+:CLUSTER: platform-admin-operations
+:KEY: import disables security enforcement without quarantining ordinary access
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-admin-operations: known deletion holds have no supported recovery operation
+:PROPERTIES:
+:ID: r1/platform-admin-operations/known deletion holds have no supported recovery operation
+:ROUND: r1
+:CLUSTER: platform-admin-operations
+:KEY: known deletion holds have no supported recovery operation
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-admin-operations: lease transfer lacks an exclusive ownership handoff
+:PROPERTIES:
+:ID: r1/platform-admin-operations/lease transfer lacks an exclusive ownership handoff
+:ROUND: r1
+:CLUSTER: platform-admin-operations
+:KEY: lease transfer lacks an exclusive ownership handoff
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-admin-operations: mfa is being used as standing write authorization
+:PROPERTIES:
+:ID: r1/platform-admin-operations/mfa is being used as standing write authorization
+:ROUND: r1
+:CLUSTER: platform-admin-operations
+:KEY: mfa is being used as standing write authorization
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-admin-operations: mutable keyset sorting does not provide the claimed no skip guarantee
+:PROPERTIES:
+:ID: r1/platform-admin-operations/mutable keyset sorting does not provide the claimed no skip guarantee
+:ROUND: r1
+:CLUSTER: platform-admin-operations
+:KEY: mutable keyset sorting does not provide the claimed no skip guarantee
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-admin-operations: no js contracts
+:PROPERTIES:
+:ID: r1/platform-admin-operations/no js contracts
+:ROUND: r1
+:CLUSTER: platform-admin-operations
+:KEY: no js contracts
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-admin-operations: one time scim secret issuance has no compatible idempotency contract
+:PROPERTIES:
+:ID: r1/platform-admin-operations/one time scim secret issuance has no compatible idempotency contract
+:ROUND: r1
+:CLUSTER: platform-admin-operations
+:KEY: one time scim secret issuance has no compatible idempotency contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-admin-operations: retry handling lacks a head of line avoidance contract
+:PROPERTIES:
+:ID: r1/platform-admin-operations/retry handling lacks a head of line avoidance contract
+:ROUND: r1
+:CLUSTER: platform-admin-operations
+:KEY: retry handling lacks a head of line avoidance contract
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-admin-operations: routine policy writes have no specified optimistic concurrency precondition
+:PROPERTIES:
+:ID: r1/platform-admin-operations/routine policy writes have no specified optimistic concurrency precondition
+:ROUND: r1
+:CLUSTER: platform-admin-operations
+:KEY: routine policy writes have no specified optimistic concurrency precondition
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-admin-operations: session draining does not establish a consistent final export boundary
+:PROPERTIES:
+:ID: r1/platform-admin-operations/session draining does not establish a consistent final export boundary
+:ROUND: r1
+:CLUSTER: platform-admin-operations
+:KEY: session draining does not establish a consistent final export boundary
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-admin-operations: some flows collect bound inputs after the challenge is issued
+:PROPERTIES:
+:ID: r1/platform-admin-operations/some flows collect bound inputs after the challenge is issued
+:ROUND: r1
+:CLUSTER: platform-admin-operations
+:KEY: some flows collect bound inputs after the challenge is issued
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-admin-operations: step up authorization does not explicitly bind the acting organization
+:PROPERTIES:
+:ID: r1/platform-admin-operations/step up authorization does not explicitly bind the acting organization
+:ROUND: r1
+:CLUSTER: platform-admin-operations
+:KEY: step up authorization does not explicitly bind the acting organization
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-admin-operations: the compromise containment procedure confuses requesting a password reset with revoking access
+:PROPERTIES:
+:ID: r1/platform-admin-operations/the compromise containment procedure confuses requesting a password reset with revoking access
+:ROUND: r1
+:CLUSTER: platform-admin-operations
+:KEY: the compromise containment procedure confuses requesting a password reset with revoking access
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-admin-operations: the documented local postgresql connection url is known to fail parsing
+:PROPERTIES:
+:ID: r1/platform-admin-operations/the documented local postgresql connection url is known to fail parsing
+:ROUND: r1
+:CLUSTER: platform-admin-operations
+:KEY: the documented local postgresql connection url is known to fail parsing
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-admin-operations: the incident pause mechanism is test only
+:PROPERTIES:
+:ID: r1/platform-admin-operations/the incident pause mechanism is test only
+:ROUND: r1
+:CLUSTER: platform-admin-operations
+:KEY: the incident pause mechanism is test only
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-admin-operations: the independent server side no personal data guarantee is not enforced
+:PROPERTIES:
+:ID: r1/platform-admin-operations/the independent server side no personal data guarantee is not enforced
+:ROUND: r1
+:CLUSTER: platform-admin-operations
+:KEY: the independent server side no personal data guarantee is not enforced
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-admin-operations: triage separation
+:PROPERTIES:
+:ID: r1/platform-admin-operations/triage separation
+:ROUND: r1
+:CLUSTER: platform-admin-operations
+:KEY: triage separation
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-billing-commercial: glossary md active team
+:PROPERTIES:
+:ID: r1/platform-billing-commercial/glossary md active team
+:ROUND: r1
+:CLUSTER: platform-billing-commercial
+:KEY: glossary md active team
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-billing-commercial: platform api md platform analytics
+:PROPERTIES:
+:ID: r1/platform-billing-commercial/platform api md platform analytics
+:ROUND: r1
+:CLUSTER: platform-billing-commercial
+:KEY: platform api md platform analytics
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-billing-commercial: platform commercial md 5 billing operational slos invoice holds ownership r3
+:PROPERTIES:
+:ID: r1/platform-billing-commercial/platform commercial md 5 billing operational slos invoice holds ownership r3
+:ROUND: r1
+:CLUSTER: platform-billing-commercial
+:KEY: platform commercial md 5 billing operational slos invoice holds ownership r3
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-billing-commercial: platform commercial md 5 dunning authorization matrix r4
+:PROPERTIES:
+:ID: r1/platform-billing-commercial/platform commercial md 5 dunning authorization matrix r4
+:ROUND: r1
+:CLUSTER: platform-billing-commercial
+:KEY: platform commercial md 5 dunning authorization matrix r4
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-billing-commercial: platform commercial md 5 dunning state machine 6 subscription status mapping and invoices
+:PROPERTIES:
+:ID: r1/platform-billing-commercial/platform commercial md 5 dunning state machine 6 subscription status mapping and invoices
+:ROUND: r1
+:CLUSTER: platform-billing-commercial
+:KEY: platform commercial md 5 dunning state machine 6 subscription status mapping and invoices
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-billing-commercial: platform commercial md 5 revenue reporting customer estimate vs finance truth
+:PROPERTIES:
+:ID: r1/platform-billing-commercial/platform commercial md 5 revenue reporting customer estimate vs finance truth
+:ROUND: r1
+:CLUSTER: platform-billing-commercial
+:KEY: platform commercial md 5 revenue reporting customer estimate vs finance truth
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-billing-commercial: platform commercial md 5 webhook events 6 billing projection inbox
+:PROPERTIES:
+:ID: r1/platform-billing-commercial/platform commercial md 5 webhook events 6 billing projection inbox
+:ROUND: r1
+:CLUSTER: platform-billing-commercial
+:KEY: platform commercial md 5 webhook events 6 billing projection inbox
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-billing-commercial: platform commercial md 5 webhook events 6 payment methods
+:PROPERTIES:
+:ID: r1/platform-billing-commercial/platform commercial md 5 webhook events 6 payment methods
+:ROUND: r1
+:CLUSTER: platform-billing-commercial
+:KEY: platform commercial md 5 webhook events 6 payment methods
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-billing-commercial: platform commercial md 6 billable seat state contract
+:PROPERTIES:
+:ID: r1/platform-billing-commercial/platform commercial md 6 billable seat state contract
+:ROUND: r1
+:CLUSTER: platform-billing-commercial
+:KEY: platform commercial md 6 billable seat state contract
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-billing-commercial: platform commercial md 6 entitlement snapshots entitlement usage counters enforcement recovery
+:PROPERTIES:
+:ID: r1/platform-billing-commercial/platform commercial md 6 entitlement snapshots entitlement usage counters enforcement recovery
+:ROUND: r1
+:CLUSTER: platform-billing-commercial
+:KEY: platform commercial md 6 entitlement snapshots entitlement usage counters enforcement recovery
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-billing-commercial: platform commercial md 6 managed executor billing segments 5 usage reporting
+:PROPERTIES:
+:ID: r1/platform-billing-commercial/platform commercial md 6 managed executor billing segments 5 usage reporting
+:ROUND: r1
+:CLUSTER: platform-billing-commercial
+:KEY: platform commercial md 6 managed executor billing segments 5 usage reporting
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-billing-commercial: platform commercial md 6 organization deletion is a saga resource ledger clearing
+:PROPERTIES:
+:ID: r1/platform-billing-commercial/platform commercial md 6 organization deletion is a saga resource ledger clearing
+:ROUND: r1
+:CLUSTER: platform-billing-commercial
+:KEY: platform commercial md 6 organization deletion is a saga resource ledger clearing
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-billing-commercial: platform commercial md 6 stripe subscription status entitlement mapping
+:PROPERTIES:
+:ID: r1/platform-billing-commercial/platform commercial md 6 stripe subscription status entitlement mapping
+:ROUND: r1
+:CLUSTER: platform-billing-commercial
+:KEY: platform commercial md 6 stripe subscription status entitlement mapping
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-billing-commercial: platform commercial md 6 subscription change intents
+:PROPERTIES:
+:ID: r1/platform-billing-commercial/platform commercial md 6 subscription change intents
+:ROUND: r1
+:CLUSTER: platform-billing-commercial
+:KEY: platform commercial md 6 subscription change intents
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-billing-commercial: platform commercial md 6 usage ledger dimensions subscription change intents schema level tenant integrity
+:PROPERTIES:
+:ID: r1/platform-billing-commercial/platform commercial md 6 usage ledger dimensions subscription change intents schema level tenant integrity
+:ROUND: r1
+:CLUSTER: platform-billing-commercial
+:KEY: platform commercial md 6 usage ledger dimensions subscription change intents schema level tenant integrity
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-billing-commercial: platform commercial md 6 variable cost reservations r5
+:PROPERTIES:
+:ID: r1/platform-billing-commercial/platform commercial md 6 variable cost reservations r5
+:ROUND: r1
+:CLUSTER: platform-billing-commercial
+:KEY: platform commercial md 6 variable cost reservations r5
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-billing-commercial: platform commercial md billing configuration price catalog invoice hold rules
+:PROPERTIES:
+:ID: r1/platform-billing-commercial/platform commercial md billing configuration price catalog invoice hold rules
+:ROUND: r1
+:CLUSTER: platform-billing-commercial
+:KEY: platform commercial md billing configuration price catalog invoice hold rules
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-billing-commercial: platform commercial md billing increments and idle behavior 6 hard safety lifecycle
+:PROPERTIES:
+:ID: r1/platform-billing-commercial/platform commercial md billing increments and idle behavior 6 hard safety lifecycle
+:ROUND: r1
+:CLUSTER: platform-billing-commercial
+:KEY: platform commercial md billing increments and idle behavior 6 hard safety lifecycle
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-billing-commercial: platform commercial md byos caps and quotas are one reconciled view
+:PROPERTIES:
+:ID: r1/platform-billing-commercial/platform commercial md byos caps and quotas are one reconciled view
+:ROUND: r1
+:CLUSTER: platform-billing-commercial
+:KEY: platform commercial md byos caps and quotas are one reconciled view
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-billing-commercial: platform commercial md byos third party grant metering 5 usage reporting
+:PROPERTIES:
+:ID: r1/platform-billing-commercial/platform commercial md byos third party grant metering 5 usage reporting
+:ROUND: r1
+:CLUSTER: platform-billing-commercial
+:KEY: platform commercial md byos third party grant metering 5 usage reporting
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-billing-commercial: platform commercial md canonical token kind enum
+:PROPERTIES:
+:ID: r1/platform-billing-commercial/platform commercial md canonical token kind enum
+:ROUND: r1
+:CLUSTER: platform-billing-commercial
+:KEY: platform commercial md canonical token kind enum
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-billing-commercial: platform commercial md enterprise sla promise 6 sla credit ledger
+:PROPERTIES:
+:ID: r1/platform-billing-commercial/platform commercial md enterprise sla promise 6 sla credit ledger
+:ROUND: r1
+:CLUSTER: platform-billing-commercial
+:KEY: platform commercial md enterprise sla promise 6 sla credit ledger
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-billing-commercial: platform commercial md pricing catalog stripe objects mapping 6 subscriptions
+:PROPERTIES:
+:ID: r1/platform-billing-commercial/platform commercial md pricing catalog stripe objects mapping 6 subscriptions
+:ROUND: r1
+:CLUSTER: platform-billing-commercial
+:KEY: platform commercial md pricing catalog stripe objects mapping 6 subscriptions
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-billing-commercial: platform commercial md r2 5 idempotency 6 billing outbox
+:PROPERTIES:
+:ID: r1/platform-billing-commercial/platform commercial md r2 5 idempotency 6 billing outbox
+:ROUND: r1
+:CLUSTER: platform-billing-commercial
+:KEY: platform commercial md r2 5 idempotency 6 billing outbox
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-billing-commercial: platform commercial md stripe objects mapping 6 seat billing contract
+:PROPERTIES:
+:ID: r1/platform-billing-commercial/platform commercial md stripe objects mapping 6 seat billing contract
+:ROUND: r1
+:CLUSTER: platform-billing-commercial
+:KEY: platform commercial md stripe objects mapping 6 seat billing contract
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-go-to-market: data locality claims conflate executor location with control plane and model provider location
+:PROPERTIES:
+:ID: r1/platform-go-to-market/data locality claims conflate executor location with control plane and model provider location
+:ROUND: r1
+:CLUSTER: platform-go-to-market
+:KEY: data locality claims conflate executor location with control plane and model provider location
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-go-to-market: day 1 profitability is not an enforceable launch condition
+:PROPERTIES:
+:ID: r1/platform-go-to-market/day 1 profitability is not an enforceable launch condition
+:ROUND: r1
+:CLUSTER: platform-go-to-market
+:KEY: day 1 profitability is not an enforceable launch condition
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-go-to-market: performance claims lack a shared measurement boundary
+:PROPERTIES:
+:ID: r1/platform-go-to-market/performance claims lack a shared measurement boundary
+:ROUND: r1
+:CLUSTER: platform-go-to-market
+:KEY: performance claims lack a shared measurement boundary
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-go-to-market: proxy injection does not substantiate the universal credential inaccessibility claim
+:PROPERTIES:
+:ID: r1/platform-go-to-market/proxy injection does not substantiate the universal credential inaccessibility claim
+:ROUND: r1
+:CLUSTER: platform-go-to-market
+:KEY: proxy injection does not substantiate the universal credential inaccessibility claim
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-go-to-market: superseded self hosted pricing remains an executable sales offer
+:PROPERTIES:
+:ID: r1/platform-go-to-market/superseded self hosted pricing remains an executable sales offer
+:ROUND: r1
+:CLUSTER: platform-go-to-market
+:KEY: superseded self hosted pricing remains an executable sales offer
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-go-to-market: synthetic confounded feedback is promoted into causal commercial conclusions
+:PROPERTIES:
+:ID: r1/platform-go-to-market/synthetic confounded feedback is promoted into causal commercial conclusions
+:ROUND: r1
+:CLUSTER: platform-go-to-market
+:KEY: synthetic confounded feedback is promoted into causal commercial conclusions
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-go-to-market: the attribution entitlement boundary is indeterminate
+:PROPERTIES:
+:ID: r1/platform-go-to-market/the attribution entitlement boundary is indeterminate
+:ROUND: r1
+:CLUSTER: platform-go-to-market
+:KEY: the attribution entitlement boundary is indeterminate
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-go-to-market: the canonical logo geometry contradicts itself
+:PROPERTIES:
+:ID: r1/platform-go-to-market/the canonical logo geometry contradicts itself
+:ROUND: r1
+:CLUSTER: platform-go-to-market
+:KEY: the canonical logo geometry contradicts itself
+:SEVERITY: LOW
+:STATE: checked
+:REF: 
+:UPDATED: 2026-12-01T03:53:21
+:END:
+* platform-go-to-market: the central positioning argument uses mutually inconsistent competitor assumptions
+:PROPERTIES:
+:ID: r1/platform-go-to-market/the central positioning argument uses mutually inconsistent competitor assumptions
+:ROUND: r1
+:CLUSTER: platform-go-to-market
+:KEY: the central positioning argument uses mutually inconsistent competitor assumptions
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-go-to-market: the flagship 9 always on promise does not specify who supplies the always on execution capacity
+:PROPERTIES:
+:ID: r1/platform-go-to-market/the flagship 9 always on promise does not specify who supplies the always on execution capacity
+:ROUND: r1
+:CLUSTER: platform-go-to-market
+:KEY: the flagship 9 always on promise does not specify who supplies the always on execution capacity
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-go-to-market: the hard cap claim outruns the unresolved financial guarantee
+:PROPERTIES:
+:ID: r1/platform-go-to-market/the hard cap claim outruns the unresolved financial guarantee
+:ROUND: r1
+:CLUSTER: platform-go-to-market
+:KEY: the hard cap claim outruns the unresolved financial guarantee
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-go-to-market: the hosted free tier limit lacks a customer visible state machine and conflicts with unconditional evidence promises
+:PROPERTIES:
+:ID: r1/platform-go-to-market/the hosted free tier limit lacks a customer visible state machine and conflicts with unconditional evidence promises
+:ROUND: r1
+:CLUSTER: platform-go-to-market
+:KEY: the hosted free tier limit lacks a customer visible state machine and conflicts with unconditional evidence promises
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-go-to-market: the launch gates do not enforce the earlier evidence requirements
+:PROPERTIES:
+:ID: r1/platform-go-to-market/the launch gates do not enforce the earlier evidence requirements
+:ROUND: r1
+:CLUSTER: platform-go-to-market
+:KEY: the launch gates do not enforce the earlier evidence requirements
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-go-to-market: the managed executor offer simultaneously promises incompatible billing models
+:PROPERTIES:
+:ID: r1/platform-go-to-market/the managed executor offer simultaneously promises incompatible billing models
+:ROUND: r1
+:CLUSTER: platform-go-to-market
+:KEY: the managed executor offer simultaneously promises incompatible billing models
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-go-to-market: the marketed component name violates the canonical terminology
+:PROPERTIES:
+:ID: r1/platform-go-to-market/the marketed component name violates the canonical terminology
+:ROUND: r1
+:CLUSTER: platform-go-to-market
+:KEY: the marketed component name violates the canonical terminology
+:SEVERITY: LOW
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-go-to-market: the offer still omits the review bottleneck identified by its primary team buyer
+:PROPERTIES:
+:ID: r1/platform-go-to-market/the offer still omits the review bottleneck identified by its primary team buyer
+:ROUND: r1
+:CLUSTER: platform-go-to-market
+:KEY: the offer still omits the review bottleneck identified by its primary team buyer
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-go-to-market: the site reverses the tested self serve purchase path and changes audience assignments without validation
+:PROPERTIES:
+:ID: r1/platform-go-to-market/the site reverses the tested self serve purchase path and changes audience assignments without validation
+:ROUND: r1
+:CLUSTER: platform-go-to-market
+:KEY: the site reverses the tested self serve purchase path and changes audience assignments without validation
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-go-to-market: the specification both prohibits and sells inference resale
+:PROPERTIES:
+:ID: r1/platform-go-to-market/the specification both prohibits and sells inference resale
+:ROUND: r1
+:CLUSTER: platform-go-to-market
+:KEY: the specification both prohibits and sells inference resale
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-go-to-market: the unattended work safety explanation omits the authorization boundary already identified as necessary
+:PROPERTIES:
+:ID: r1/platform-go-to-market/the unattended work safety explanation omits the authorization boundary already identified as necessary
+:ROUND: r1
+:CLUSTER: platform-go-to-market
+:KEY: the unattended work safety explanation omits the authorization boundary already identified as necessary
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-go-to-market: workflow consolidation is presented as procurement consolidation
+:PROPERTIES:
+:ID: r1/platform-go-to-market/workflow consolidation is presented as procurement consolidation
+:ROUND: r1
+:CLUSTER: platform-go-to-market
+:KEY: workflow consolidation is presented as procurement consolidation
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: a role reduction follows the full suspension transition
+:PROPERTIES:
+:ID: r1/platform-identity-access/a role reduction follows the full suspension transition
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: a role reduction follows the full suspension transition
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: authentication tables remain globally writable by the request role
+:PROPERTIES:
+:ID: r1/platform-identity-access/authentication tables remain globally writable by the request role
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: authentication tables remain globally writable by the request role
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: authentication throttling keys on the proxy connection rather than a defined client identity
+:PROPERTIES:
+:ID: r1/platform-identity-access/authentication throttling keys on the proxy connection rather than a defined client identity
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: authentication throttling keys on the proxy connection rather than a defined client identity
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: browser sessions have no specified path into org context authorization
+:PROPERTIES:
+:ID: r1/platform-identity-access/browser sessions have no specified path into org context authorization
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: browser sessions have no specified path into org context authorization
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: completed exceeds the explicitly verified scope
+:PROPERTIES:
+:ID: r1/platform-identity-access/completed exceeds the explicitly verified scope
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: completed exceeds the explicitly verified scope
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: device binding is metadata without a proof of possession contract
+:PROPERTIES:
+:ID: r1/platform-identity-access/device binding is metadata without a proof of possession contract
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: device binding is metadata without a proof of possession contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: device revocation is not representable by the prescribed storage permissions
+:PROPERTIES:
+:ID: r1/platform-identity-access/device revocation is not representable by the prescribed storage permissions
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: device revocation is not representable by the prescribed storage permissions
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: disaster recovery can restore revoked authority
+:PROPERTIES:
+:ID: r1/platform-identity-access/disaster recovery can restore revoked authority
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: disaster recovery can restore revoked authority
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: enabling sso can strand existing unlinked accounts
+:PROPERTIES:
+:ID: r1/platform-identity-access/enabling sso can strand existing unlinked accounts
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: enabling sso can strand existing unlinked accounts
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: human session epoch derivation and membership binding are incomplete
+:PROPERTIES:
+:ID: r1/platform-identity-access/human session epoch derivation and membership binding are incomplete
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: human session epoch derivation and membership binding are incomplete
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: mutation idempotency has an effect to completion crash window
+:PROPERTIES:
+:ID: r1/platform-identity-access/mutation idempotency has an effect to completion crash window
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: mutation idempotency has an effect to completion crash window
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: organization escrow exposes a global identity root
+:PROPERTIES:
+:ID: r1/platform-identity-access/organization escrow exposes a global identity root
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: organization escrow exposes a global identity root
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: organization reprovisioning conflicts with global user identity
+:PROPERTIES:
+:ID: r1/platform-identity-access/organization reprovisioning conflicts with global user identity
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: organization reprovisioning conflicts with global user identity
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: organization switching does not specify authentication assurance enforcement
+:PROPERTIES:
+:ID: r1/platform-identity-access/organization switching does not specify authentication assurance enforcement
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: organization switching does not specify authentication assurance enforcement
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: owner quorum cannot bootstrap a small organization
+:PROPERTIES:
+:ID: r1/platform-identity-access/owner quorum cannot bootstrap a small organization
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: owner quorum cannot bootstrap a small organization
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: product membership changes have no complete transition into cryptographic membership
+:PROPERTIES:
+:ID: r1/platform-identity-access/product membership changes have no complete transition into cryptographic membership
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: product membership changes have no complete transition into cryptographic membership
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: resource generations do not solve same generation scim ordering
+:PROPERTIES:
+:ID: r1/platform-identity-access/resource generations do not solve same generation scim ordering
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: resource generations do not solve same generation scim ordering
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: role representations and grant paths disagree
+:PROPERTIES:
+:ID: r1/platform-identity-access/role representations and grant paths disagree
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: role representations and grant paths disagree
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: security mutations can commit without durable audit evidence
+:PROPERTIES:
+:ID: r1/platform-identity-access/security mutations can commit without durable audit evidence
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: security mutations can commit without durable audit evidence
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: signed relaystate alone does not bind the login to its initiating browser
+:PROPERTIES:
+:ID: r1/platform-identity-access/signed relaystate alone does not bind the login to its initiating browser
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: signed relaystate alone does not bind the login to its initiating browser
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: team key distribution lacks authenticated trust bootstrap
+:PROPERTIES:
+:ID: r1/platform-identity-access/team key distribution lacks authenticated trust bootstrap
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: team key distribution lacks authenticated trust bootstrap
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: the guard counts owner rows rather than usable owners
+:PROPERTIES:
+:ID: r1/platform-identity-access/the guard counts owner rows rather than usable owners
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: the guard counts owner rows rather than usable owners
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: the prescribed null team predicate omits its required privilege check
+:PROPERTIES:
+:ID: r1/platform-identity-access/the prescribed null team predicate omits its required privilege check
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: the prescribed null team predicate omits its required privilege check
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: the promised revocation barrier is explicitly unimplemented
+:PROPERTIES:
+:ID: r1/platform-identity-access/the promised revocation barrier is explicitly unimplemented
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: the promised revocation barrier is explicitly unimplemented
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: the storage policy prevents team members from reading shared objects
+:PROPERTIES:
+:ID: r1/platform-identity-access/the storage policy prevents team members from reading shared objects
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: the storage policy prevents team members from reading shared objects
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: umk rotation does not revoke cached user identity keys
+:PROPERTIES:
+:ID: r1/platform-identity-access/umk rotation does not revoke cached user identity keys
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: umk rotation does not revoke cached user identity keys
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: unprivileged rewrap is not provided by the specified cryptography
+:PROPERTIES:
+:ID: r1/platform-identity-access/unprivileged rewrap is not provided by the specified cryptography
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: unprivileged rewrap is not provided by the specified cryptography
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: valid signatures do not establish current membership or prevent rollback
+:PROPERTIES:
+:ID: r1/platform-identity-access/valid signatures do not establish current membership or prevent rollback
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: valid signatures do not establish current membership or prevent rollback
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: vault selection requires a forbidden token shape
+:PROPERTIES:
+:ID: r1/platform-identity-access/vault selection requires a forbidden token shape
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: vault selection requires a forbidden token shape
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-identity-access: workspace moves leave contradictory resource ownership
+:PROPERTIES:
+:ID: r1/platform-identity-access/workspace moves leave contradictory resource ownership
+:ROUND: r1
+:CLUSTER: platform-identity-access
+:KEY: workspace moves leave contradictory resource ownership
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-partner-program: anonymization does not establish the promised competitive isolation
+:PROPERTIES:
+:ID: r1/platform-partner-program/anonymization does not establish the promised competitive isolation
+:ROUND: r1
+:CLUSTER: platform-partner-program
+:KEY: anonymization does not establish the promised competitive isolation
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-partner-program: attribution specifies billing direction not attribution ownership
+:PROPERTIES:
+:ID: r1/platform-partner-program/attribution specifies billing direction not attribution ownership
+:ROUND: r1
+:CLUSTER: platform-partner-program
+:KEY: attribution specifies billing direction not attribution ownership
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-partner-program: commission accrual collectibility and settlement are not separated
+:PROPERTIES:
+:ID: r1/platform-partner-program/commission accrual collectibility and settlement are not separated
+:ROUND: r1
+:CLUSTER: platform-partner-program
+:KEY: commission accrual collectibility and settlement are not separated
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-partner-program: commission funded discounts have no defined interaction with the floor
+:PROPERTIES:
+:ID: r1/platform-partner-program/commission funded discounts have no defined interaction with the floor
+:ROUND: r1
+:CLUSTER: platform-partner-program
+:KEY: commission funded discounts have no defined interaction with the floor
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-partner-program: customer migration is promised without a commercial or technical transition protocol
+:PROPERTIES:
+:ID: r1/platform-partner-program/customer migration is promised without a commercial or technical transition protocol
+:ROUND: r1
+:CLUSTER: platform-partner-program
+:KEY: customer migration is promised without a commercial or technical transition protocol
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-partner-program: emergency security remediation has no exception to ordinary upgrade and architecture rules
+:PROPERTIES:
+:ID: r1/platform-partner-program/emergency security remediation has no exception to ordinary upgrade and architecture rules
+:ROUND: r1
+:CLUSTER: platform-partner-program
+:KEY: emergency security remediation has no exception to ordinary upgrade and architecture rules
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-partner-program: flat fee bundles containing metered capabilities have no enforceable floor mechanism
+:PROPERTIES:
+:ID: r1/platform-partner-program/flat fee bundles containing metered capabilities have no enforceable floor mechanism
+:ROUND: r1
+:CLUSTER: platform-partner-program
+:KEY: flat fee bundles containing metered capabilities have no enforceable floor mechanism
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-partner-program: hosted billing makes software only referral classification ambiguous
+:PROPERTIES:
+:ID: r1/platform-partner-program/hosted billing makes software only referral classification ambiguous
+:ROUND: r1
+:CLUSTER: platform-partner-program
+:KEY: hosted billing makes software only referral classification ambiguous
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-partner-program: negotiated data use restrictions have no effective policy or customer control contract
+:PROPERTIES:
+:ID: r1/platform-partner-program/negotiated data use restrictions have no effective policy or customer control contract
+:ROUND: r1
+:CLUSTER: platform-partner-program
+:KEY: negotiated data use restrictions have no effective policy or customer control contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-partner-program: price changes have no treatment for committed terms or historical usage
+:PROPERTIES:
+:ID: r1/platform-partner-program/price changes have no treatment for committed terms or historical usage
+:ROUND: r1
+:CLUSTER: platform-partner-program
+:KEY: price changes have no treatment for committed terms or historical usage
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-partner-program: referred sales have no combined price definition
+:PROPERTIES:
+:ID: r1/platform-partner-program/referred sales have no combined price definition
+:ROUND: r1
+:CLUSTER: platform-partner-program
+:KEY: referred sales have no combined price definition
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-partner-program: refund and chargeback allocation cannot be implemented from attributable to the ah portion
+:PROPERTIES:
+:ID: r1/platform-partner-program/refund and chargeback allocation cannot be implemented from attributable to the ah portion
+:ROUND: r1
+:CLUSTER: platform-partner-program
+:KEY: refund and chargeback allocation cannot be implemented from attributable to the ah portion
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-partner-program: subprocessor objection rights do not constrain routing before the objection window closes
+:PROPERTIES:
+:ID: r1/platform-partner-program/subprocessor objection rights do not constrain routing before the objection window closes
+:ROUND: r1
+:CLUSTER: platform-partner-program
+:KEY: subprocessor objection rights do not constrain routing before the objection window closes
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-partner-program: subscribe on behalf has no customer ownership or delegation contract
+:PROPERTIES:
+:ID: r1/platform-partner-program/subscribe on behalf has no customer ownership or delegation contract
+:ROUND: r1
+:CLUSTER: platform-partner-program
+:KEY: subscribe on behalf has no customer ownership or delegation contract
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-partner-program: survival preserves affirmative source rights while leaving run off distribution rights unclear
+:PROPERTIES:
+:ID: r1/platform-partner-program/survival preserves affirmative source rights while leaving run off distribution rights unclear
+:ROUND: r1
+:CLUSTER: platform-partner-program
+:KEY: survival preserves affirmative source rights while leaving run off distribution rights unclear
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-partner-program: the billing formulas lack a canonical billable unit and quantity model
+:PROPERTIES:
+:ID: r1/platform-partner-program/the billing formulas lack a canonical billable unit and quantity model
+:ROUND: r1
+:CLUSTER: platform-partner-program
+:KEY: the billing formulas lack a canonical billable unit and quantity model
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-partner-program: the liability cap and payment carveout are inconsistent across billing models
+:PROPERTIES:
+:ID: r1/platform-partner-program/the liability cap and payment carveout are inconsistent across billing models
+:ROUND: r1
+:CLUSTER: platform-partner-program
+:KEY: the liability cap and payment carveout are inconsistent across billing models
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-partner-program: the stated customer price guarantee reverses the inequality
+:PROPERTIES:
+:ID: r1/platform-partner-program/the stated customer price guarantee reverses the inequality
+:ROUND: r1
+:CLUSTER: platform-partner-program
+:KEY: the stated customer price guarantee reverses the inequality
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: a permissive unregistered relation can evade both boot checking and the catalog guardrail
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/a permissive unregistered relation can evade both boot checking and the catalog guardrail
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: a permissive unregistered relation can evade both boot checking and the catalog guardrail
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: a permitted hosted upgrade can replace populated state without restoring it
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/a permitted hosted upgrade can replace populated state without restoring it
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: a permitted hosted upgrade can replace populated state without restoring it
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: a terminal session still has required work and future session events
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/a terminal session still has required work and future session events
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: a terminal session still has required work and future session events
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: account and organization deletion have no vault erasure lifecycle
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/account and organization deletion have no vault erasure lifecycle
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: account and organization deletion have no vault erasure lifecycle
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: acp requires the human token field the canonical identity model removes
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/acp requires the human token field the canonical identity model removes
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: acp requires the human token field the canonical identity model removes
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: attested boot does not establish freshness of persistent database state
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/attested boot does not establish freshness of persistent database state
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: attested boot does not establish freshness of persistent database state
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: creation has an unspecified crash state between placement and dispatch eligibility
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/creation has an unspecified crash state between placement and dispatch eligibility
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: creation has an unspecified crash state between placement and dispatch eligibility
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: foreign keys do not preserve organization ownership
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/foreign keys do not preserve organization ownership
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: foreign keys do not preserve organization ownership
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: hosted provisioning has no specified crash reconciler
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/hosted provisioning has no specified crash reconciler
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: hosted provisioning has no specified crash reconciler
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: list visibility is broader than resource addressing authorization
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/list visibility is broader than resource addressing authorization
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: list visibility is broader than resource addressing authorization
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: moving the database into a tee does not establish whole plane operator confidentiality
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/moving the database into a tee does not establish whole plane operator confidentiality
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: moving the database into a tee does not establish whole plane operator confidentiality
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: personal audit metadata is isolated by a shared synthetic organization rather than its user
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/personal audit metadata is isolated by a shared synthetic organization rather than its user
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: personal audit metadata is isolated by a shared synthetic organization rather than its user
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: sdk token lifetime is tied to command delivery rather than execution lifetime
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/sdk token lifetime is tied to command delivery rather than execution lifetime
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: sdk token lifetime is tied to command delivery rather than execution lifetime
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: signed counters lack an accounting acceptance contract
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/signed counters lack an accounting acceptance contract
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: signed counters lack an accounting acceptance contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: single use redemption has no lost response recovery
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/single use redemption has no lost response recovery
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: single use redemption has no lost response recovery
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: snapshot deletion requires a privilege the exact registry denies
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/snapshot deletion requires a privilege the exact registry denies
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: snapshot deletion requires a privilege the exact registry denies
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: some deletion jobs have no reachable completion path
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/some deletion jobs have no reachable completion path
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: some deletion jobs have no reachable completion path
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: successful security sensitive mutations can permanently lack audit evidence
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/successful security sensitive mutations can permanently lack audit evidence
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: successful security sensitive mutations can permanently lack audit evidence
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: the bundle supplies an incompatible schema without retiring it
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/the bundle supplies an incompatible schema without retiring it
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: the bundle supplies an incompatible schema without retiring it
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: the documented organization proof is replayable across transactions
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/the documented organization proof is replayable across transactions
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: the documented organization proof is replayable across transactions
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: the physical database split leaves global lease fencing invariants unassigned
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/the physical database split leaves global lease fencing invariants unassigned
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: the physical database split leaves global lease fencing invariants unassigned
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: the proposed multi tenant fixture can contain only one organization
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/the proposed multi tenant fixture can contain only one organization
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: the proposed multi tenant fixture can contain only one organization
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: the request principal can mutate other users authentication state
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/the request principal can mutate other users authentication state
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: the request principal can mutate other users authentication state
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: the rollback selector excludes the fixtures needed to test a flatten
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/the rollback selector excludes the fixtures needed to test a flatten
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: the rollback selector excludes the fixtures needed to test a flatten
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: the tenant request principal can rewrite its security evidence
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/the tenant request principal can rewrite its security evidence
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: the tenant request principal can rewrite its security evidence
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-tenancy-isolation: the written stable promotion rules contradict one another
+:PROPERTIES:
+:ID: r1/platform-tenancy-isolation/the written stable promotion rules contradict one another
+:ROUND: r1
+:CLUSTER: platform-tenancy-isolation
+:KEY: the written stable promotion rules contradict one another
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: a failed deployment gate does not explicitly invalidate existing third party activity
+:PROPERTIES:
+:ID: r1/platform-third-party-web-integration/a failed deployment gate does not explicitly invalidate existing third party activity
+:ROUND: r1
+:CLUSTER: platform-third-party-web-integration
+:KEY: a failed deployment gate does not explicitly invalidate existing third party activity
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: a signed tool manifest is incorrectly accepted as hard data scoping
+:PROPERTIES:
+:ID: r1/platform-third-party-web-integration/a signed tool manifest is incorrectly accepted as hard data scoping
+:ROUND: r1
+:CLUSTER: platform-third-party-web-integration
+:KEY: a signed tool manifest is incorrectly accepted as hard data scoping
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: ah identity is not bound to the partner account supplying data
+:PROPERTIES:
+:ID: r1/platform-third-party-web-integration/ah identity is not bound to the partner account supplying data
+:ROUND: r1
+:CLUSTER: platform-third-party-web-integration
+:KEY: ah identity is not bound to the partner account supplying data
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: budget reservations have no sent but unsettled state
+:PROPERTIES:
+:ID: r1/platform-third-party-web-integration/budget reservations have no sent but unsettled state
+:ROUND: r1
+:CLUSTER: platform-third-party-web-integration
+:KEY: budget reservations have no sent but unsettled state
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: confidential client transport b has no backend credential issuance sequence
+:PROPERTIES:
+:ID: r1/platform-third-party-web-integration/confidential client transport b has no backend credential issuance sequence
+:ROUND: r1
+:CLUSTER: platform-third-party-web-integration
+:KEY: confidential client transport b has no backend credential issuance sequence
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: disconnect converts unknown write outcomes into retryable work
+:PROPERTIES:
+:ID: r1/platform-third-party-web-integration/disconnect converts unknown write outcomes into retryable work
+:ROUND: r1
+:CLUSTER: platform-third-party-web-integration
+:KEY: disconnect converts unknown write outcomes into retryable work
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: explicitly approved flows conflict with the unconditional workspace taint prohibition
+:PROPERTIES:
+:ID: r1/platform-third-party-web-integration/explicitly approved flows conflict with the unconditional workspace taint prohibition
+:ROUND: r1
+:CLUSTER: platform-third-party-web-integration
+:KEY: explicitly approved flows conflict with the unconditional workspace taint prohibition
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: immediate channel rotation invalidates the freshly minted relay material
+:PROPERTIES:
+:ID: r1/platform-third-party-web-integration/immediate channel rotation invalidates the freshly minted relay material
+:ROUND: r1
+:CLUSTER: platform-third-party-web-integration
+:KEY: immediate channel rotation invalidates the freshly minted relay material
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: navigation only delivery does not make an attestation a path security boundary
+:PROPERTIES:
+:ID: r1/platform-third-party-web-integration/navigation only delivery does not make an attestation a path security boundary
+:ROUND: r1
+:CLUSTER: platform-third-party-web-integration
+:KEY: navigation only delivery does not make an attestation a path security boundary
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: no store is not a service worker revocation mechanism
+:PROPERTIES:
+:ID: r1/platform-third-party-web-integration/no store is not a service worker revocation mechanism
+:ROUND: r1
+:CLUSTER: platform-third-party-web-integration
+:KEY: no store is not a service worker revocation mechanism
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: provisional provider approvals already satisfy the default enable predicate
+:PROPERTIES:
+:ID: r1/platform-third-party-web-integration/provisional provider approvals already satisfy the default enable predicate
+:ROUND: r1
+:CLUSTER: platform-third-party-web-integration
+:KEY: provisional provider approvals already satisfy the default enable predicate
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: revocation lacks a defined cutoff for native provider execution and outstanding budget leases
+:PROPERTIES:
+:ID: r1/platform-third-party-web-integration/revocation lacks a defined cutoff for native provider execution and outstanding budget leases
+:ROUND: r1
+:CLUSTER: platform-third-party-web-integration
+:KEY: revocation lacks a defined cutoff for native provider execution and outstanding budget leases
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: rp id suffix separation is overstated as unconditional browser enforced isolation
+:PROPERTIES:
+:ID: r1/platform-third-party-web-integration/rp id suffix separation is overstated as unconditional browser enforced isolation
+:ROUND: r1
+:CLUSTER: platform-third-party-web-integration
+:KEY: rp id suffix separation is overstated as unconditional browser enforced isolation
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: the credential ui safety gate trusts an untrusted declaration of window topology
+:PROPERTIES:
+:ID: r1/platform-third-party-web-integration/the credential ui safety gate trusts an untrusted declaration of window topology
+:ROUND: r1
+:CLUSTER: platform-third-party-web-integration
+:KEY: the credential ui safety gate trusts an untrusted declaration of window topology
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: the default browser route has no specified architecture satisfying its mandatory security gates
+:PROPERTIES:
+:ID: r1/platform-third-party-web-integration/the default browser route has no specified architecture satisfying its mandatory security gates
+:ROUND: r1
+:CLUSTER: platform-third-party-web-integration
+:KEY: the default browser route has no specified architecture satisfying its mandatory security gates
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: the exact required csp blocks the required service worker
+:PROPERTIES:
+:ID: r1/platform-third-party-web-integration/the exact required csp blocks the required service worker
+:ROUND: r1
+:CLUSTER: platform-third-party-web-integration
+:KEY: the exact required csp blocks the required service worker
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: the grant lacks the resource owner s organization and entitlement context
+:PROPERTIES:
+:ID: r1/platform-third-party-web-integration/the grant lacks the resource owner s organization and entitlement context
+:ROUND: r1
+:CLUSTER: platform-third-party-web-integration
+:KEY: the grant lacks the resource owner s organization and entitlement context
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: the opener less completion route conflates three different origins and storage partitions
+:PROPERTIES:
+:ID: r1/platform-third-party-web-integration/the opener less completion route conflates three different origins and storage partitions
+:ROUND: r1
+:CLUSTER: platform-third-party-web-integration
+:KEY: the opener less completion route conflates three different origins and storage partitions
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: the shared native broker has no specified authenticated caller to grant binding
+:PROPERTIES:
+:ID: r1/platform-third-party-web-integration/the shared native broker has no specified authenticated caller to grant binding
+:ROUND: r1
+:CLUSTER: platform-third-party-web-integration
+:KEY: the shared native broker has no specified authenticated caller to grant binding
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* platform-third-party-web-integration: the transport a full page fallback destroys the key needed to finish authorization
+:PROPERTIES:
+:ID: r1/platform-third-party-web-integration/the transport a full page fallback destroys the key needed to finish authorization
+:ROUND: r1
+:CLUSTER: platform-third-party-web-integration
+:KEY: the transport a full page fallback destroys the key needed to finish authorization
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: artifact keys collide between matrix legs and reruns
+:PROPERTIES:
+:ID: r1/policies-ci-build-nix/artifact keys collide between matrix legs and reruns
+:ROUND: r1
+:CLUSTER: policies-ci-build-nix
+:KEY: artifact keys collide between matrix legs and reruns
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: cold name routing is treated as physical capacity reservation
+:PROPERTIES:
+:ID: r1/policies-ci-build-nix/cold name routing is treated as physical capacity reservation
+:ROUND: r1
+:CLUSTER: policies-ci-build-nix
+:KEY: cold name routing is treated as physical capacity reservation
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: committed source locks do not pin the ci implementation
+:PROPERTIES:
+:ID: r1/policies-ci-build-nix/committed source locks do not pin the ci implementation
+:ROUND: r1
+:CLUSTER: policies-ci-build-nix
+:KEY: committed source locks do not pin the ci implementation
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: configurable output directories are interpolated as unquoted shell syntax
+:PROPERTIES:
+:ID: r1/policies-ci-build-nix/configurable output directories are interpolated as unquoted shell syntax
+:ROUND: r1
+:CLUSTER: policies-ci-build-nix
+:KEY: configurable output directories are interpolated as unquoted shell syntax
+:SEVERITY: LOW
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: dev exec does not preserve command arguments
+:PROPERTIES:
+:ID: r1/policies-ci-build-nix/dev exec does not preserve command arguments
+:ROUND: r1
+:CLUSTER: policies-ci-build-nix
+:KEY: dev exec does not preserve command arguments
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: follows does not guarantee organization wide revision alignment
+:PROPERTIES:
+:ID: r1/policies-ci-build-nix/follows does not guarantee organization wide revision alignment
+:ROUND: r1
+:CLUSTER: policies-ci-build-nix
+:KEY: follows does not guarantee organization wide revision alignment
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: host capability attestation does not establish guest capabilities
+:PROPERTIES:
+:ID: r1/policies-ci-build-nix/host capability attestation does not establish guest capabilities
+:ROUND: r1
+:CLUSTER: policies-ci-build-nix
+:KEY: host capability attestation does not establish guest capabilities
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: log capture can hide test failure
+:PROPERTIES:
+:ID: r1/policies-ci-build-nix/log capture can hide test failure
+:ROUND: r1
+:CLUSTER: policies-ci-build-nix
+:KEY: log capture can hide test failure
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: mandatory durable preservation is implemented as permanent best effort
+:PROPERTIES:
+:ID: r1/policies-ci-build-nix/mandatory durable preservation is implemented as permanent best effort
+:ROUND: r1
+:CLUSTER: policies-ci-build-nix
+:KEY: mandatory durable preservation is implemented as permanent best effort
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: one repository s ci can obtain organization wide private repository authority
+:PROPERTIES:
+:ID: r1/policies-ci-build-nix/one repository s ci can obtain organization wide private repository authority
+:ROUND: r1
+:CLUSTER: policies-ci-build-nix
+:KEY: one repository s ci can obtain organization wide private repository authority
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: queue activation has a circular prerequisite
+:PROPERTIES:
+:ID: r1/policies-ci-build-nix/queue activation has a circular prerequisite
+:ROUND: r1
+:CLUSTER: policies-ci-build-nix
+:KEY: queue activation has a circular prerequisite
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: required integration tests can pass without running
+:PROPERTIES:
+:ID: r1/policies-ci-build-nix/required integration tests can pass without running
+:ROUND: r1
+:CLUSTER: policies-ci-build-nix
+:KEY: required integration tests can pass without running
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: runner selection requirements are mutually incompatible
+:PROPERTIES:
+:ID: r1/policies-ci-build-nix/runner selection requirements are mutually incompatible
+:ROUND: r1
+:CLUSTER: policies-ci-build-nix
+:KEY: runner selection requirements are mutually incompatible
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: secretless pr events have no valid sibling cloning path
+:PROPERTIES:
+:ID: r1/policies-ci-build-nix/secretless pr events have no valid sibling cloning path
+:ROUND: r1
+:CLUSTER: policies-ci-build-nix
+:KEY: secretless pr events have no valid sibling cloning path
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: sibling override options are passed as part of the flake expression
+:PROPERTIES:
+:ID: r1/policies-ci-build-nix/sibling override options are passed as part of the flake expression
+:ROUND: r1
+:CLUSTER: policies-ci-build-nix
+:KEY: sibling override options are passed as part of the flake expression
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: successful sibling builds have no specified artifact handoff
+:PROPERTIES:
+:ID: r1/policies-ci-build-nix/successful sibling builds have no specified artifact handoff
+:ROUND: r1
+:CLUSTER: policies-ci-build-nix
+:KEY: successful sibling builds have no specified artifact handoff
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: the benchmark label does not reserve benchmark execution
+:PROPERTIES:
+:ID: r1/policies-ci-build-nix/the benchmark label does not reserve benchmark execution
+:ROUND: r1
+:CLUSTER: policies-ci-build-nix
+:KEY: the benchmark label does not reserve benchmark execution
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: the migration template silently removes required platform coverage
+:PROPERTIES:
+:ID: r1/policies-ci-build-nix/the migration template silently removes required platform coverage
+:ROUND: r1
+:CLUSTER: policies-ci-build-nix
+:KEY: the migration template silently removes required platform coverage
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: the record store example selects the wrong commit s lock
+:PROPERTIES:
+:ID: r1/policies-ci-build-nix/the record store example selects the wrong commit s lock
+:ROUND: r1
+:CLUSTER: policies-ci-build-nix
+:KEY: the record store example selects the wrong commit s lock
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: the reusable workflow example does not forward required credentials
+:PROPERTIES:
+:ID: r1/policies-ci-build-nix/the reusable workflow example does not forward required credentials
+:ROUND: r1
+:CLUSTER: policies-ci-build-nix
+:KEY: the reusable workflow example does not forward required credentials
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: the sharding implementation is not executable as specified
+:PROPERTIES:
+:ID: r1/policies-ci-build-nix/the sharding implementation is not executable as specified
+:ROUND: r1
+:CLUSTER: policies-ci-build-nix
+:KEY: the sharding implementation is not executable as specified
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: the single token rule does not cover jobs longer than token lifetime
+:PROPERTIES:
+:ID: r1/policies-ci-build-nix/the single token rule does not cover jobs longer than token lifetime
+:ROUND: r1
+:CLUSTER: policies-ci-build-nix
+:KEY: the single token rule does not cover jobs longer than token lifetime
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: the trigger guard cannot detect a workflow that never triggers
+:PROPERTIES:
+:ID: r1/policies-ci-build-nix/the trigger guard cannot detect a workflow that never triggers
+:ROUND: r1
+:CLUSTER: policies-ci-build-nix
+:KEY: the trigger guard cannot detect a workflow that never triggers
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: tool presence silently changes the selected environment flavor
+:PROPERTIES:
+:ID: r1/policies-ci-build-nix/tool presence silently changes the selected environment flavor
+:ROUND: r1
+:CLUSTER: policies-ci-build-nix
+:KEY: tool presence silently changes the selected environment flavor
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-ci-build-nix: untrusted and privileged workloads have no mandatory execution boundary
+:PROPERTIES:
+:ID: r1/policies-ci-build-nix/untrusted and privileged workloads have no mandatory execution boundary
+:ROUND: r1
+:CLUSTER: policies-ci-build-nix
+:KEY: untrusted and privileged workloads have no mandatory execution boundary
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-documentation-governance: a legitimate correction violates the prescribed immutability mechanisms
+:PROPERTIES:
+:ID: r1/policies-documentation-governance/a legitimate correction violates the prescribed immutability mechanisms
+:ROUND: r1
+:CLUSTER: policies-documentation-governance
+:KEY: a legitimate correction violates the prescribed immutability mechanisms
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-documentation-governance: advancing a pin does not ensure that an old client upgrades before consuming a rename
+:PROPERTIES:
+:ID: r1/policies-documentation-governance/advancing a pin does not ensure that an old client upgrades before consuming a rename
+:ROUND: r1
+:CLUSTER: policies-documentation-governance
+:KEY: advancing a pin does not ensure that an old client upgrades before consuming a rename
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: metacraft-dev-guidelines 39af75e (policies/project-management-repositories.md); gap: none (reprobuild implements orphaned_previous_checkout)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-documentation-governance: approval is not bound to the revision being implemented
+:PROPERTIES:
+:ID: r1/policies-documentation-governance/approval is not bound to the revision being implemented
+:ROUND: r1
+:CLUSTER: policies-documentation-governance
+:KEY: approval is not bound to the revision being implemented
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-documentation-governance: current slice uniqueness does not protect historical reconstruction
+:PROPERTIES:
+:ID: r1/policies-documentation-governance/current slice uniqueness does not protect historical reconstruction
+:ROUND: r1
+:CLUSTER: policies-documentation-governance
+:KEY: current slice uniqueness does not protect historical reconstruction
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d008 #5: spec metacraft-dev-guidelines b2df16d (policies/systems-of-record.md, on latest); gap record none needed: metacraft-pm back-office db/schema.sql kit rule A3 already enforces it
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-documentation-governance: dashboard only changes have no reconciliation procedure
+:PROPERTIES:
+:ID: r1/policies-documentation-governance/dashboard only changes have no reconciliation procedure
+:ROUND: r1
+:CLUSTER: policies-documentation-governance
+:KEY: dashboard only changes have no reconciliation procedure
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: metacraft-dev-guidelines 3263ba4 (policies/managing-web-site-content.md); gap: metacraft-pm issues/2026-11-30-cloudflare-rulesets-waf-and-tls-settings-are-changed-in-the-dashboard-because-the-terraform-tokens-lack-their-scope.md (5fb93df)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-documentation-governance: deployment success does not prove that the intended revision is live
+:PROPERTIES:
+:ID: r1/policies-documentation-governance/deployment success does not prove that the intended revision is live
+:ROUND: r1
+:CLUSTER: policies-documentation-governance
+:KEY: deployment success does not prove that the intended revision is live
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: holds in part, below the bar; no spec commit and no ledger entry. d077 report lists only a proposed amendment (served-revision check) it did not make, "not confident of the ideal design", and names no operator question, so it is neither decided nor awaiting a decision
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-documentation-governance: documentation publication can outrun the released product
+:PROPERTIES:
+:ID: r1/policies-documentation-governance/documentation publication can outrun the released product
+:ROUND: r1
+:CLUSTER: policies-documentation-governance
+:KEY: documentation publication can outrun the released product
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-documentation-governance: existing requirement citations identify the wrong rules
+:PROPERTIES:
+:ID: r1/policies-documentation-governance/existing requirement citations identify the wrong rules
+:ROUND: r1
+:CLUSTER: policies-documentation-governance
+:KEY: existing requirement citations identify the wrong rules
+:SEVERITY: LOW
+:STATE: resolved
+:REF: metacraft-dev-guidelines bfea794 (five citations; doc-only, no gap)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-documentation-governance: per subject keying is not sufficient to specify per record erasure
+:PROPERTIES:
+:ID: r1/policies-documentation-governance/per subject keying is not sufficient to specify per record erasure
+:ROUND: r1
+:CLUSTER: policies-documentation-governance
+:KEY: per subject keying is not sufficient to specify per record erasure
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: metacraft-dev-guidelines f82d752 (policies/systems-of-record.md); gap: none (back-office already uses per-record keys)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-documentation-governance: preserving historical inputs is insufficient to reproduce historical computations
+:PROPERTIES:
+:ID: r1/policies-documentation-governance/preserving historical inputs is insufficient to reproduce historical computations
+:ROUND: r1
+:CLUSTER: policies-documentation-governance
+:KEY: preserving historical inputs is insufficient to reproduce historical computations
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d008 #6: below the bar (low), no record; spec metacraft-dev-guidelines 06234b1 (systems-of-record.md, on latest); code-version note in d008 ledger L9 (below bar)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-documentation-governance: private references are simultaneously permitted and prohibited
+:PROPERTIES:
+:ID: r1/policies-documentation-governance/private references are simultaneously permitted and prohibited
+:ROUND: r1
+:CLUSTER: policies-documentation-governance
+:KEY: private references are simultaneously permitted and prohibited
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-documentation-governance: root level discovery paths conflict with supported subpath hosting
+:PROPERTIES:
+:ID: r1/policies-documentation-governance/root level discovery paths conflict with supported subpath hosting
+:ROUND: r1
+:CLUSTER: policies-documentation-governance
+:KEY: root level discovery paths conflict with supported subpath hosting
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: metacraft-dev-guidelines bfcccd5 (policies/user-documentation.md); residual survey of basePath sites in ledger L6 (reports/d077/ledger-waiting.json)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-documentation-governance: the applicability rules contradict the mandatory checklist
+:PROPERTIES:
+:ID: r1/policies-documentation-governance/the applicability rules contradict the mandatory checklist
+:ROUND: r1
+:CLUSTER: policies-documentation-governance
+:KEY: the applicability rules contradict the mandatory checklist
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: metacraft-dev-guidelines 2dbbcc2 (policies/systems-of-record.md); gap: none (only consumer qualifies)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-documentation-governance: the default backup prescription conflicts with the personal data storage prohibition
+:PROPERTIES:
+:ID: r1/policies-documentation-governance/the default backup prescription conflicts with the personal data storage prohibition
+:ROUND: r1
+:CLUSTER: policies-documentation-governance
+:KEY: the default backup prescription conflicts with the personal data storage prohibition
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-919
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-documentation-governance: the detectable loss guarantee excludes an unspecified unanchored suffix
+:PROPERTIES:
+:ID: r1/policies-documentation-governance/the detectable loss guarantee excludes an unspecified unanchored suffix
+:ROUND: r1
+:CLUSTER: policies-documentation-governance
+:KEY: the detectable loss guarantee excludes an unspecified unanchored suffix
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: metacraft-dev-guidelines ec0bce9 (policies/systems-of-record.md); gap: none (back-office has ANCHOR_MAX_UNANCHORED_WINDOW)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-documentation-governance: the disclosure review procedure misses the repository names introduced by this migration
+:PROPERTIES:
+:ID: r1/policies-documentation-governance/the disclosure review procedure misses the repository names introduced by this migration
+:ROUND: r1
+:CLUSTER: policies-documentation-governance
+:KEY: the disclosure review procedure misses the repository names introduced by this migration
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: metacraft-dev-guidelines 92554c2 (policies/public-docs-referencing-specs.md); gap: none (review procedure text)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-documentation-governance: the discovery file size and completeness requirements cannot both scale
+:PROPERTIES:
+:ID: r1/policies-documentation-governance/the discovery file size and completeness requirements cannot both scale
+:ROUND: r1
+:CLUSTER: policies-documentation-governance
+:KEY: the discovery file size and completeness requirements cannot both scale
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: metacraft-dev-guidelines f07a842 (policies/user-documentation.md); gap: reprobuild-pm issues/2026-11-30-reprobuilds-llms-txt-is-about-4900-tokens-twice-the-2500-token-entry-point-budget.md (7b0b3295)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* policies-documentation-governance: the partial erasure workflow is missing
+:PROPERTIES:
+:ID: r1/policies-documentation-governance/the partial erasure workflow is missing
+:ROUND: r1
+:CLUSTER: policies-documentation-governance
+:KEY: the partial erasure workflow is missing
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d008 #7: spec metacraft-dev-guidelines 41b10e2 (systems-of-record.md, on latest); gap record none needed: metacraft-pm back-office/privacy.md "A legal hold blocks what it covers" and BOD-M12 decision 2026-11-05
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-documentation-governance: the provenance gate has no specified assertion to evidence contract
+:PROPERTIES:
+:ID: r1/policies-documentation-governance/the provenance gate has no specified assertion to evidence contract
+:ROUND: r1
+:CLUSTER: policies-documentation-governance
+:KEY: the provenance gate has no specified assertion to evidence contract
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-documentation-governance: the suppression journal lacks a crash consistent write and recovery protocol
+:PROPERTIES:
+:ID: r1/policies-documentation-governance/the suppression journal lacks a crash consistent write and recovery protocol
+:ROUND: r1
+:CLUSTER: policies-documentation-governance
+:KEY: the suppression journal lacks a crash consistent write and recovery protocol
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: d008 #8: spec metacraft-dev-guidelines 08ec67d (systems-of-record.md, on latest); gap record none needed: privacy.md "Journal-before-destroy" and BOD-M12 restore fence
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* policies-git-branching-landing: a matching digest does not authenticate reviewer approval
+:PROPERTIES:
+:ID: r1/policies-git-branching-landing/a matching digest does not authenticate reviewer approval
+:ROUND: r1
+:CLUSTER: policies-git-branching-landing
+:KEY: a matching digest does not authenticate reviewer approval
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-git-branching-landing: approval does not bind the actual submission candidate
+:PROPERTIES:
+:ID: r1/policies-git-branching-landing/approval does not bind the actual submission candidate
+:ROUND: r1
+:CLUSTER: policies-git-branching-landing
+:KEY: approval does not bind the actual submission candidate
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-git-branching-landing: asset consistency is checked but release eligibility and provenance are not
+:PROPERTIES:
+:ID: r1/policies-git-branching-landing/asset consistency is checked but release eligibility and provenance are not
+:ROUND: r1
+:CLUSTER: policies-git-branching-landing
+:KEY: asset consistency is checked but release eligibility and provenance are not
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-git-branching-landing: atomic creation of a dated name does not enforce one active promotion
+:PROPERTIES:
+:ID: r1/policies-git-branching-landing/atomic creation of a dated name does not enforce one active promotion
+:ROUND: r1
+:CLUSTER: policies-git-branching-landing
+:KEY: atomic creation of a dated name does not enforce one active promotion
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-git-branching-landing: branch deletion is not conditional on the tip that was checked
+:PROPERTIES:
+:ID: r1/policies-git-branching-landing/branch deletion is not conditional on the tip that was checked
+:ROUND: r1
+:CLUSTER: policies-git-branching-landing
+:KEY: branch deletion is not conditional on the tip that was checked
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-git-branching-landing: comment timestamps do not identify the terraform plan being approved
+:PROPERTIES:
+:ID: r1/policies-git-branching-landing/comment timestamps do not identify the terraform plan being approved
+:ROUND: r1
+:CLUSTER: policies-git-branching-landing
+:KEY: comment timestamps do not identify the terraform plan being approved
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-git-branching-landing: commit counts do not establish stabilization only scope
+:PROPERTIES:
+:ID: r1/policies-git-branching-landing/commit counts do not establish stabilization only scope
+:ROUND: r1
+:CLUSTER: policies-git-branching-landing
+:KEY: commit counts do not establish stabilization only scope
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-git-branching-landing: confidential material can become public before the review gate
+:PROPERTIES:
+:ID: r1/policies-git-branching-landing/confidential material can become public before the review gate
+:ROUND: r1
+:CLUSTER: policies-git-branching-landing
+:KEY: confidential material can become public before the review gate
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-git-branching-landing: dry run side effect guarantees do not constrain the hook
+:PROPERTIES:
+:ID: r1/policies-git-branching-landing/dry run side effect guarantees do not constrain the hook
+:ROUND: r1
+:CLUSTER: policies-git-branching-landing
+:KEY: dry run side effect guarantees do not constrain the hook
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-git-branching-landing: emergency recovery depends on the system it may need to repair
+:PROPERTIES:
+:ID: r1/policies-git-branching-landing/emergency recovery depends on the system it may need to repair
+:ROUND: r1
+:CLUSTER: policies-git-branching-landing
+:KEY: emergency recovery depends on the system it may need to repair
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-git-branching-landing: exceptional releases have no consistent return path
+:PROPERTIES:
+:ID: r1/policies-git-branching-landing/exceptional releases have no consistent return path
+:ROUND: r1
+:CLUSTER: policies-git-branching-landing
+:KEY: exceptional releases have no consistent return path
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-git-branching-landing: failure classification incorrectly rules out host specific regressions
+:PROPERTIES:
+:ID: r1/policies-git-branching-landing/failure classification incorrectly rules out host specific regressions
+:ROUND: r1
+:CLUSTER: policies-git-branching-landing
+:KEY: failure classification incorrectly rules out host specific regressions
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-git-branching-landing: gateway wiring alone cannot make certificates mandatory
+:PROPERTIES:
+:ID: r1/policies-git-branching-landing/gateway wiring alone cannot make certificates mandatory
+:ROUND: r1
+:CLUSTER: policies-git-branching-landing
+:KEY: gateway wiring alone cannot make certificates mandatory
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-git-branching-landing: ordinary fork maintenance has contradictory force push rules
+:PROPERTIES:
+:ID: r1/policies-git-branching-landing/ordinary fork maintenance has contradictory force push rules
+:ROUND: r1
+:CLUSTER: policies-git-branching-landing
+:KEY: ordinary fork maintenance has contradictory force push rules
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-git-branching-landing: publication promotes unverified execution inputs alongside content
+:PROPERTIES:
+:ID: r1/policies-git-branching-landing/publication promotes unverified execution inputs alongside content
+:ROUND: r1
+:CLUSTER: policies-git-branching-landing
+:KEY: publication promotes unverified execution inputs alongside content
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-git-branching-landing: reconciliation destroys the distinction between integration and release branches
+:PROPERTIES:
+:ID: r1/policies-git-branching-landing/reconciliation destroys the distinction between integration and release branches
+:ROUND: r1
+:CLUSTER: policies-git-branching-landing
+:KEY: reconciliation destroys the distinction between integration and release branches
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-git-branching-landing: the acceptance test does not test isolation
+:PROPERTIES:
+:ID: r1/policies-git-branching-landing/the acceptance test does not test isolation
+:ROUND: r1
+:CLUSTER: policies-git-branching-landing
+:KEY: the acceptance test does not test isolation
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-git-branching-landing: the authoritative policy permits an operation the safety procedure forbids
+:PROPERTIES:
+:ID: r1/policies-git-branching-landing/the authoritative policy permits an operation the safety procedure forbids
+:ROUND: r1
+:CLUSTER: policies-git-branching-landing
+:KEY: the authoritative policy permits an operation the safety procedure forbids
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-git-branching-landing: the claimed mainline guarantees are not established by the documented adoption state
+:PROPERTIES:
+:ID: r1/policies-git-branching-landing/the claimed mainline guarantees are not established by the documented adoption state
+:ROUND: r1
+:CLUSTER: policies-git-branching-landing
+:KEY: the claimed mainline guarantees are not established by the documented adoption state
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-git-branching-landing: the external failure exception is incompatible with the mandatory merge gate
+:PROPERTIES:
+:ID: r1/policies-git-branching-landing/the external failure exception is incompatible with the mandatory merge gate
+:ROUND: r1
+:CLUSTER: policies-git-branching-landing
+:KEY: the external failure exception is incompatible with the mandatory merge gate
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-git-branching-landing: the mandatory advancement recipe cannot handle the repository s own rewritten channels
+:PROPERTIES:
+:ID: r1/policies-git-branching-landing/the mandatory advancement recipe cannot handle the repository s own rewritten channels
+:ROUND: r1
+:CLUSTER: policies-git-branching-landing
+:KEY: the mandatory advancement recipe cannot handle the repository s own rewritten channels
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* policies-git-branching-landing: the scrub contract does not cover all published history
+:PROPERTIES:
+:ID: r1/policies-git-branching-landing/the scrub contract does not cover all published history
+:ROUND: r1
+:CLUSTER: policies-git-branching-landing
+:KEY: the scrub contract does not cover all published history
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:

@@ -205,6 +205,18 @@ NODESCRIPT
 # shell file's contents, so a new bundle gets a new cache and a new worker,
 # and an unchanged bundle keeps both.
 echo "📝 Generating sw.js..."
+# The worker uploads queued notes with the page's own queue module
+# (src/lib/notes/note-queue.ts), bundled as the global AHNotes rather than
+# written twice.
+# Through esbuild's API under `node`, not `npx esbuild`: the package's bin
+# launcher starts with `#!/usr/bin/env node`, which does not exist in the Nix
+# build sandbox (ah-webui-csr failed there with "bad interpreter"); the API
+# runs esbuild's native binary directly.
+node -e "require('esbuild').buildSync({
+  entryPoints: ['src/lib/notes/note-queue.ts'], bundle: true, format: 'iife',
+  globalName: 'AHNotes', target: 'es2020', logLevel: 'warning',
+  outfile: 'dist/sw-notes.js',
+})"
 node <<'NODESCRIPT'
 const crypto = require('crypto');
 const fs = require('fs');
@@ -225,10 +237,11 @@ for (const asset of assets) {
   hash.update(fs.readFileSync(path.join(root, asset)));
 }
 const shell = { version: hash.digest('hex').slice(0, 16), assets };
+const notes = fs.readFileSync('dist/sw-notes.js', 'utf-8');
 const source = fs.readFileSync('pwa/sw.js', 'utf-8');
 fs.writeFileSync(
   path.join(root, 'sw.js'),
-  `const AH_SHELL = ${JSON.stringify(shell)};\n${source}`,
+  `const AH_SHELL = ${JSON.stringify(shell)};\n${notes}\n${source}`,
   'utf-8',
 );
 console.log(`✅ Generated sw.js (shell ${shell.version}, ${assets.length} files)`);

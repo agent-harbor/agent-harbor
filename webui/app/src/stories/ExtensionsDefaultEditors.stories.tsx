@@ -19,11 +19,11 @@ import { ExtensionsDefaultEditors } from '../pages/settings/SettingsPageView';
 import { createStandInSettingsServices, type ScopeExtensionDefaults } from '../stand-ins/settings';
 
 /** The editors over the stand-in's per-scope sets. */
-function editors(extraDefaults?: ScopeExtensionDefaults) {
+function editors(extensionDefaults?: ScopeExtensionDefaults) {
   return (
     <div class="min-h-screen bg-surface-page p-6 text-primary">
       <ExtensionsDefaultEditors
-        services={createStandInSettingsServices(extraDefaults ? { extraDefaults } : {})}
+        services={createStandInSettingsServices(extensionDefaults ? { extensionDefaults } : {})}
       />
     </div>
   );

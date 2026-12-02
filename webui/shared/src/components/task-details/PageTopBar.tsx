@@ -325,7 +325,7 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
           box while focused, so the title keeps its room (TOP-37). Focused it
           has the 2 px brand ring (border + ring). */}
       <label
-        class="group flex h-7 w-7 cursor-text items-center justify-center gap-0 rounded-md border border-bdr-interactive bg-surface-input text-secondary transition-[width,border-color] focus-within:w-56 focus-within:justify-start focus-within:gap-2 focus-within:border-brand focus-within:px-2 focus-within:ring-1 focus-within:ring-brand has-[:disabled]:cursor-not-allowed has-[:disabled]:text-muted lg:w-72 lg:justify-start lg:gap-2 lg:px-2 lg:focus-within:w-72"
+        class="group flex h-7 w-7 cursor-text items-center justify-center gap-0 rounded-md border border-bdr-interactive bg-surface-input text-secondary transition-[width,border-color] focus-within:w-56 focus-within:justify-start focus-within:gap-2 focus-within:border-brand focus-within:px-2 focus-ring-within has-[:disabled]:cursor-not-allowed has-[:disabled]:text-muted lg:w-72 lg:justify-start lg:gap-2 lg:px-2 lg:focus-within:w-72"
         title={props.title ?? `Search (${isMac() ? '⌘K' : 'Ctrl K'})`}
       >
         <svg

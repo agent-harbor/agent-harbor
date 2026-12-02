@@ -8,7 +8,7 @@ last_updated: 2026-12-01
 
 <!-- cspell:words recoverably idempotency idempotent unreachability elicit elicitation preflight sandboxed namespaced stdin canonicalization attenuable attenuation attenuate attenuated attenuates macaroons macaroon biscuit backchannel ciba httpapi downscoped downscoping downscope unattended datatypes ndss -->
 
-> **Status:** ☐ Proposed 2026-12-01. **approval: pending.** A vendor-neutral open
+> **Status:** ✓ Approved 2026-12-01. _Approved 2026-12-01 by ZK (drop-in package)._ A vendor-neutral open
 > standard, written in this repository so that it can be reviewed here and then
 > moved to a neutral home (decision NS1, approved). Agent Harbor's broker is one
 > implementation of it ([Agent Harbor as a host](#agent-harbor-as-a-host)); the
@@ -256,7 +256,7 @@ vendor's behalf**:
    limits and `escalate` conditions on this call, runs it with the credential that
    tier uses (the connector's executor credential for a write-tier operation, the
    session credential for a read-tier one; the full vendor credential never enters the
-   session) with a cancel window of zero, and returns the vendor's response. In mode
+   session) with the capability's cancel window (a write is answered `428` with `runs_at` while it waits; a read is forwarded and logged; the policy is checked again when the window ends; the window is a setting), and returns the vendor's response or collects it on the re-send. In mode
    `hold` it holds the request (the core exchange). **Outside every entry** it refuses
    with `403`, `WWW-Authenticate: Bearer error="insufficient_scope"` (RFC 6750) and a
    body that names only the action and resource this request lacked and how to
@@ -382,6 +382,14 @@ outlives a capability that has become `denied`. A `deny` for a scope is not retr
 resources, the limits, the lifetime, the agent session and the agent's reason (shown
 as the agent's claim, never trusted), and for a held request the exact arguments. The
 buttons are the sudo broker's: approve once, approve for the session, deny.
+
+_Amendment (decision NS8), approved 2026-12-01 by ZK (NS8):_ the approver chooses the scope on the
+screen, within the ceiling the policy states for the entry (a default and a ceiling per
+entry); a further answer, **Always**, stores a standing approval where the approver holds
+the right to write it, which is the host's realization of `AllowPersist{User}`. That
+answer is not offered for the high-risk tags, for a `hold` entry or when any scope entry it would store carries such a tag. The host's mechanics:
+[The approver chooses the
+scope](Department-SaaS-Connectors.md#the-approver-chooses-the-scope).
 
 ## The hold, approve and resume exchange
 
@@ -530,7 +538,7 @@ This section is the only part of this document that names Agent Harbor.
 ## Decisions
 
 The operator ruled on NS1 to NS5 and NS7 on 2026-12-01; NS6 is the DI7 ruling.
-The document as a whole is still **approval: pending**.
+The document as a whole is approved: _Approved 2026-12-01 by ZK (drop-in package)._
 
 - **NS1: where the standard lives.** This repository now, then a neutral repository
   under an open foundation once it has a second implementer. _Approved 2026-12-01 by
@@ -559,6 +567,9 @@ The document as a whole is still **approval: pending**.
 - **NS7: first adopters.** One service we do not operate, asked to implement the
   vendor requirements, and one command-line tool, to test the optional declarations.
   _Approved 2026-12-01 by ZK (NS7)._
+- **NS8: who chooses the scope of an approval.** The approver chooses among this call,
+  the session and (where permitted) a standing answer; the policy states the default
+  and the ceiling (the DI9 ruling). _Approved 2026-12-01 by ZK (NS8)._
 
 ## Cross-References
 

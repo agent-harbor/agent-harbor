@@ -38,6 +38,7 @@ use std::time::Duration;
 use ah_connectivity::control_messages::{
     AttachErr, AttachOk, AttachSessionTerminal, ControlMessage,
 };
+use ah_core::dashboard_wire::ViewerIntent;
 use ah_rest_api_contract::{
     DaemonDiffAnswer, ListSessionFilesQuery, ListSessionFsSnapshotsQuery, LogQuery,
     ManagerDecisionDelivery, SessionFileDiffQuery, SessionFileQuery, SessionPromptRequest,
@@ -191,6 +192,15 @@ pub enum DaemonChannelRequest {
         session_id: String,
         request: ManagerDecisionDelivery,
     },
+    /// A decided intent for the session, which the origin's daemon delivers to
+    /// the live viewers of the session through its viewer registry (the `any`
+    /// path, `specs/Intents.md` § Where the layer runs). The origin answers
+    /// `{"outcome": "delivered"}` or `{"outcome": "no-viewer"}`.
+    ViewerIntent {
+        id: String,
+        session_id: String,
+        intent: ViewerIntent,
+    },
     /// Claim, or renew, the item `item_id` of the session for `claimant`,
     /// answered by its origin as its own `POST
     /// /api/v1/inbox/items/{itemId}/claim` answers it for a local caller
@@ -233,6 +243,7 @@ impl DaemonChannelRequest {
             | Self::SessionDeleted { session_id, .. }
             | Self::Prompt { session_id, .. }
             | Self::ManagerDecision { session_id, .. }
+            | Self::ViewerIntent { session_id, .. }
             | Self::ClaimItem { session_id, .. }
             | Self::ReleaseClaim { session_id, .. } => Some(session_id),
             Self::AttachInput { .. } | Self::AttachClose { .. } => None,
@@ -608,6 +619,23 @@ impl DaemonChannels {
                 session_id: session_id.to_string(),
                 request,
             }
+        })
+        .await
+    }
+
+    /// Ask `device_id` to deliver the decided `intent` to the live viewers of
+    /// `session_id`, through the viewer registry of that machine's daemon.
+    pub async fn request_viewer_intent(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        intent: ViewerIntent,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::ViewerIntent {
+            id,
+            session_id: session_id.to_string(),
+            intent,
         })
         .await
     }
@@ -1614,5 +1642,30 @@ mod tests {
         ] {
             assert!(failed[0].contains(field), "{field} missing: {}", failed[0]);
         }
+    }
+}
+
+#[cfg(test)]
+mod viewer_intent_wire_tests {
+    use super::*;
+    use ah_core::dashboard_wire::ViewerPopup;
+
+    /// The `any` path's request is the daemon-channel kind `viewerIntent`
+    /// (specs/REST-Service/API.md), carrying its session and its intent.
+    #[test]
+    fn a_viewer_intent_request_is_the_viewer_intent_kind_for_its_session() {
+        let request = DaemonChannelRequest::ViewerIntent {
+            id: "r1".to_string(),
+            session_id: "s1".to_string(),
+            intent: ViewerIntent::Popup {
+                popup: ViewerPopup::Cost,
+            },
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["kind"], "viewerIntent");
+        assert_eq!(json["sessionId"], "s1");
+        let back: DaemonChannelRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(back, request);
+        assert_eq!(back.session_id(), Some("s1"));
     }
 }
