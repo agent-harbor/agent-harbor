@@ -111,6 +111,18 @@ pub enum ContainError {
     /// alternative strategies (e.g., sending SIGSTOP on Unix).
     #[error("freeze not supported on this platform")]
     FreezeNotSupported,
+
+    /// A new execution was refused because the previous execution of the
+    /// same containment boundary is not confirmed gone, or the boundary holds
+    /// processes that are not this container's.
+    ///
+    /// Agent Session Supervision §4 step 6 and Task-Resource-Management §8.3:
+    /// no replacement starts before the old execution's exact process tree is
+    /// confirmed gone. The message names what is still present. Retrying is
+    /// correct once [`ContainedProcess::wait_empty`](crate::ContainedProcess::wait_empty)
+    /// has confirmed the previous execution gone.
+    #[error("previous execution not confirmed gone: {0}")]
+    NotConfirmedGone(String),
 }
 
 impl ContainError {
@@ -248,6 +260,10 @@ mod tests {
             (
                 ContainError::FreezeNotSupported,
                 "freeze not supported on this platform",
+            ),
+            (
+                ContainError::NotConfirmedGone("pid 7 alive".to_string()),
+                "previous execution not confirmed gone: pid 7 alive",
             ),
         ];
 

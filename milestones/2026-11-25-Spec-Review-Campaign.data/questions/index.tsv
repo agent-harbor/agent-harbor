@@ -488,31 +488,31 @@ Q-1087	codetracer-pm	inbox re050/new:19	Which file declares build tasks? (d070 Q
 Q-1088	codetracer-pm	inbox re050/new:20	Which language is `primary` for a native binary that links two languages? (d070 Q3, #14; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1089	codetracer-pm	inbox re050/new:21	How does a reader tell a qualified interning payload from a bare name? (d070 Q4, #10; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1090	codetracer-pm	inbox re050/new:22	Where do a Noir Studio snapshot's immutable bytes live, given that `/s/<id>` is also the page? (d070 Q5, #19; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
-Q-1091	agent-harbor	inbox re051/new:1	Hard round limit for the agentic design campaign (d071 Q1, finding F5)	open	needs-operator		
-Q-1092	agent-harbor	inbox re051/new:2	Autonomy class when no operator-latency samples exist (d071 Q2, finding F23)	open	needs-operator		
-Q-1093	agent-harbor	inbox re051/new:3	Does `:external_prereqs:` gate milestone admission? (d071 Q3, finding F27)	open	needs-operator		
-Q-1094	agent-harbor	inbox re051/new:4	What reopening a milestone does to its dependents and its verification (d071 Q4, finding F28)	open	needs-operator		
-Q-1095	nim-stackable-hooks	inbox re051/new:5	Must separately built stackable-hooks shims cooperate in one process? (d072 Q1, finding F11)	open	needs-operator		
-Q-1096	agent-harbor	inbox re051/new:6	Concurrent first consumers of a leased state (d073 Q1, finding F03)	open	needs-operator		
-Q-1097	platform	inbox re051/new:7	Does a run-edge's command die with `repro`? (d073 Q2, finding F07)	open	needs-operator		
-Q-1098	agent-harbor	inbox re051/new:8	Order of the certifying lock-update node (d073 Q3, finding F09)	open	needs-operator		
-Q-1099	reprobuild-pm	inbox re051/new:9	Provider used to clean up a leased record (d073 Q4, finding F11)	open	needs-operator		
-Q-1100	agent-harbor	inbox re051/new:10	Remote dev-session control API over plain HTTP (d073 Q5, finding F17)	open	needs-operator		
-Q-1101	codetracer-pm	inbox re051/new:11	Fail-first evidence for the class-initialisation rule (d074 Q1, finding #15)	open	needs-operator		
-Q-1102	agent-harbor	inbox re052/new:1	How is a Linux portable tarball authenticated? (agent-harbor, d076 F24)	open	needs-operator		
-Q-1103	agent-harbor	inbox re052/new:2	Should `time-to-answer` accept `auto`? (agent-harbor, d076 F1)	open	needs-operator		
-Q-1104	metacraft-dev-guidelines	inbox re052/new:3	Does licence verification check the start of a key's validity window? (metacraft-dev-guidelines, d077 F18)	open	needs-operator		
-Q-1105	metacraft-dev-guidelines	inbox re052/new:4	Who renews host-service certificates signed by the development root? (metacraft-dev-guidelines, d077 F19)	open	needs-operator		
-Q-1106	codetracer-pm	inbox re052/new:5	Which toolchain builds the shipping Linux x64 launcher? (codetracer-pm, d078 #9)	open	needs-operator		
-Q-1107	codetracer-pm	inbox re052/new:6	Does x86_64-darwin gate the Marketing promotion while no runner exists for it? (codetracer-pm, d078 #18)	open	needs-operator		
-Q-1108	codetracer-pm	inbox re052/new:7	Narrow CI App tokens to one repository, and pin secret-receiving actions to a commit SHA? (codetracer-pm, d078 #20 and #21)	open	needs-operator		
-Q-1109	codetracer-pm	inbox re052/new:8	May the Windows ARM64 production leg accept AMD64 Bash under x64 emulation? (codetracer-pm, d078 #25)	open	needs-operator		
-Q-1110	reprobuild-pm	inbox re052/new:9	Where does the root workspace repository's trust anchor come from? (reprobuild-pm, d079 F01)	open	needs-operator		
-Q-1111	reprobuild-pm	inbox re052/new:10	Should a freshly cloned `.envrc` be auto-trusted? (reprobuild-pm, d079 F02)	open	needs-operator		
-Q-1112	reprobuild-pm	inbox re052/new:11	Is the host Reprobuild executor part of the bootstrap's trusted base? (reprobuild-pm, d079 F07)	open	needs-operator		
-Q-1113	agent-harbor	inbox re053/new:1	Jules `--parallel` attempts (d080 F24)	open	needs-operator		
-Q-1114	agent-harbor	inbox re053/new:2	Two different voice triggers in one utterance (d082 F4)	open	needs-operator		
-Q-1115	agent-harbor	inbox re053/new:3	Resume summary after a checkpoint upgrade (d082 F20)	open	needs-operator		
+Q-1091	agent-harbor	inbox re051/new:1	Hard round limit for the agentic design campaign (d071 Q1, finding F5)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1092	agent-harbor	inbox re051/new:2	Autonomy class when no operator-latency samples exist (d071 Q2, finding F23)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1093	agent-harbor	inbox re051/new:3	Does `:external_prereqs:` gate milestone admission? (d071 Q3, finding F27)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1094	agent-harbor	inbox re051/new:4	What reopening a milestone does to its dependents and its verification (d071 Q4, finding F28)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1095	nim-stackable-hooks	inbox re051/new:5	Must separately built stackable-hooks shims cooperate in one process? (d072 Q1, finding F11)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1096	agent-harbor	inbox re051/new:6	Concurrent first consumers of a leased state (d073 Q1, finding F03)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1097	platform	inbox re051/new:7	Does a run-edge's command die with `repro`? (d073 Q2, finding F07)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1098	agent-harbor	inbox re051/new:8	Order of the certifying lock-update node (d073 Q3, finding F09)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1099	reprobuild-pm	inbox re051/new:9	Provider used to clean up a leased record (d073 Q4, finding F11)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1100	agent-harbor	inbox re051/new:10	Remote dev-session control API over plain HTTP (d073 Q5, finding F17)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1101	codetracer-pm	inbox re051/new:11	Fail-first evidence for the class-initialisation rule (d074 Q1, finding #15)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1102	agent-harbor	inbox re052/new:1	How is a Linux portable tarball authenticated? (agent-harbor, d076 F24)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1103	agent-harbor	inbox re052/new:2	Should `time-to-answer` accept `auto`? (agent-harbor, d076 F1)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1104	metacraft-dev-guidelines	inbox re052/new:3	Does licence verification check the start of a key's validity window? (metacraft-dev-guidelines, d077 F18)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1105	metacraft-dev-guidelines	inbox re052/new:4	Who renews host-service certificates signed by the development root? (metacraft-dev-guidelines, d077 F19)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1106	codetracer-pm	inbox re052/new:5	Which toolchain builds the shipping Linux x64 launcher? (codetracer-pm, d078 #9)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1107	codetracer-pm	inbox re052/new:6	Does x86_64-darwin gate the Marketing promotion while no runner exists for it? (codetracer-pm, d078 #18)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1108	codetracer-pm	inbox re052/new:7	Narrow CI App tokens to one repository, and pin secret-receiving actions to a commit SHA? (codetracer-pm, d078 #20 and #21)	answered	needs-operator	2026-12-01	2026-12-02
+Q-1109	codetracer-pm	inbox re052/new:8	May the Windows ARM64 production leg accept AMD64 Bash under x64 emulation? (codetracer-pm, d078 #25)	answered	needs-operator	2026-12-02	2026-12-02
+Q-1110	reprobuild-pm	inbox re052/new:9	Where does the root workspace repository's trust anchor come from? (reprobuild-pm, d079 F01)	answered	needs-operator	2026-12-02	2026-12-02
+Q-1111	reprobuild-pm	inbox re052/new:10	Should a freshly cloned `.envrc` be auto-trusted? (reprobuild-pm, d079 F02)	answered	needs-operator	2026-12-02	2026-12-02
+Q-1112	reprobuild-pm	inbox re052/new:11	Is the host Reprobuild executor part of the bootstrap's trusted base? (reprobuild-pm, d079 F07)	answered	needs-operator	2026-12-02	2026-12-02
+Q-1113	agent-harbor	inbox re053/new:1	Jules `--parallel` attempts (d080 F24)	open	needs-operator	2026-12-02	
+Q-1114	agent-harbor	inbox re053/new:2	Two different voice triggers in one utterance (d082 F4)	answered	needs-operator	2026-12-02	2026-12-02
+Q-1115	agent-harbor	inbox re053/new:3	Resume summary after a checkpoint upgrade (d082 F20)	open	needs-operator	2026-12-02	
 Q-1116	agent-harbor	inbox re053/new:4	Session that hangs before its first request (d084 Q1, finding 19)	open	needs-operator		
 Q-1117	agent-harbor	inbox re053/new:5	Evidence that an intervention prevented a halt (d084 Q2, finding 20)	open	needs-operator		
 Q-1118	agent-harbor	inbox re053/new:6	Completed, unlanded branch in the AREQ ledger (d084 Q3, finding 22)	open	needs-operator		
@@ -602,3 +602,13 @@ Q-1201	metacraft-pm	inbox d109/followup-1	Q-d109-2 How should the `.github/copil
 Q-1202	reprobuild-pm	inbox d111/followup-1	Q-d111-3 Where does the trust anchor that verifies a workspace's root repository come from? [duplicate of Q-1110]	dropped	needs-operator		
 Q-1203	codetracer	hosted CodeTracer sessions (no spec yet)	What keeps a hosted CodeTracer session alive while its browser tab is open?	answered	needs-operator	2026-11-30	2026-11-30
 Q-985a	reprobuild-pm	spec/Configurable-System.md §§ 2-3; spec/Home-Profile-Resource-Lifecycle.md; Q-985	How does a rename reach recorded state, and how is a real move expressed?	answered	needs-operator	2026-11-30	2026-12-01
+Q-1300	reproos	reprobuild-pm spec/ReproOS-Mobile.md; Marketing/ReproOS-Product-Vision.md; Status-Taxonomy-And-Roadmap.md	Which of the six new ReproOS capabilities are v1, and in what order do the rest land?	answered	needs-operator	2026-12-01	2026-12-01
+Q-1301	reproos	reprobuild-pm spec/ReproOS-Mobile.md § Platform	Which Android base does the ReproOS phone build from (AOSP, GrapheneOS-derived, LineageOS)?	answered	needs-operator	2026-12-01	2026-12-01
+Q-1302	reproos	reprobuild-pm spec/ReproOS-Mobile.md § Google services	What Google services does the ReproOS phone carry?	answered	needs-operator	2026-12-01	2026-12-01
+Q-1303	reproos	reprobuild-pm spec/ReproOS-Hardened-Mode.md § Isolation technique	Which isolation technology is hardened mode built on (Xen, KVM + minimal VMM, both)?	answered	needs-operator	2026-12-01	2026-12-01
+Q-1304	reproos	reprobuild-pm spec/ReproOS-Personal-Cloud.md § Hosting model	Who holds the cloud account behind a personal ReproOS server?	answered	needs-operator	2026-12-01	2026-12-01
+Q-1305	reproos	reprobuild-pm spec/ReproOS-Mobile-Device-Management.md § Stock iOS	Whose Apple signing identity signs modified apps on a user's iPhone?	answered	needs-operator	2026-12-01	2026-12-01
+Q-1306	reproos	reprobuild-pm spec/ReproOS-Mobile-Catalog.md § Tier 5	May the catalog use Google Play (binaries or listing metadata)?	answered	needs-operator	2026-12-01	2026-12-01
+Q-1307	reproos	reprobuild-pm spec/ReproOS-Mobile-Catalog.md § Modified apps	May the user-defined store patch and re-sign a proprietary APK for the user's own phone?	answered	needs-operator	2026-12-01	2026-12-01
+Q-1308	reproos	reprobuild-pm spec/ReproOS-Personal-Cloud.md § Domain names	Does a public personal-cloud site get a Metacraft-provided domain name?	answered	needs-operator	2026-12-01	2026-12-01
+Q-1309	reproos	reprobuild-pm spec/ReproOS-Roaming-Profiles.md § Group connectivity modes	Who chooses the decentralised group VPN technology, and by when?	answered	needs-operator	2026-12-01	2026-12-01

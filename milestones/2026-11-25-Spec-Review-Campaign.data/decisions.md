@@ -1,3 +1,7 @@
+<!-- cspell:ignore thier -->
+
+<!-- cspell:words Qubes decentralised dockable -->
+
 <!-- cspell:ignore GEID GEIDs -->
 
 <!-- cspell:words capchas -->
@@ -283,3 +287,54 @@ reviewed, cut into confirmation batches (cap 30) and confirmed, then the loop re
 - 2026-12-01 — Q-1088: in a multi-language native binary, the entry point's language is `primary`.
 - 2026-12-01 — Q-1089: `paths.dat` records state their kind and lengths explicitly; 0x1f never splits a record.
 - 2026-12-01 — Q-1090: a snapshot's page stays `/s/<id>`; its immutable bytes live at a separate bundle path.
+
+## 2026-12-01: new ReproOS specs, and questions about new specs come first (operator)
+
+The operator asked for six new ReproOS requirements to be captured in the specs (an Android-based mobile edition
+with an agent-driven build loop and a multi-screen dockable shell; the catalog extended to Android and iOS with
+desktop-described phone configuration and a user-defined store; personal cloud services from privacy-preserving
+ReproOS instances; an install-time hardened mode in the style of QubesOS; Input Magic on by default; groups
+connected through the Metacraft VPN or a decentralised VPN). Decision: the catalog covers Android and iOS with
+what is practical as cross-OS portability. Rule: questions raised while writing new specs or reviewing them go to
+the question broker with higher priority than the review backlog, because the operator wants new specs finalized for
+planning sooner. A spec-writing session works from `experiment/filing-briefs/new-specs-reproos.md`; the manager
+turns the new files into review bundles afterwards.
+
+- 2026-12-01 — Q-1091: the agentic design campaign has a hard cap on review rounds and cost, beside its stall rule.
+- 2026-12-01 — Q-1092: with no operator-latency samples, the Manager's autonomy class is Moderate.
+- 2026-12-01 — Q-1093: `:external_prereqs:` gates milestone admission; the scheduler and `ah milestone check` enforce it.
+- 2026-12-01 — Q-1094: reopening a milestone notifies its dependents and returns its own verification to pending.
+- 2026-12-01 — Q-1300: ReproOS v1 is the desktop edition; the other new capabilities follow in order (sent to spec-writing-d3).
+- 2026-12-01 — Q-1301: the ReproOS phone is built on plain AOSP by ReproOS itself, not the recommendation (sent to spec-writing-d3).
+- 2026-12-01 — Q-1302: the phone aims for the broadest app compatibility; repackaged apps are preferred, any deterministically managed source is supported, nothing from Google is forced, and the user decides (sent to spec-writing-d3).
+- 2026-12-01 — Q-1303: ReproOS hardened mode is built on KVM with a minimal Rust VMM (sent to spec-writing-d3).
+- 2026-12-01 — Q-1304: a personal ReproOS server's cloud account can be Metacraft-held or user-held, behind one provisioning interface (sent to spec-writing-d3).
+- 2026-12-01 — Q-1305: modified apps on a user's iPhone are signed with the user's own Apple identity (sent to spec-writing-d3).
+- 2026-12-01 — Q-1306: Play binaries may be fetched with the user's own Google account only as a disclosed opt-in; the default stays non-Play sources (sent to spec-writing-d3).
+- 2026-12-01 — Q-1307: the user-defined store may patch and re-sign a proprietary APK only for the user's own devices (sent to spec-writing-d3).
+- 2026-12-01 — Q-1308: a public personal-cloud site may use a Metacraft-provided domain or the user's own; the user's own domain is preferred (sent to spec-writing-d3).
+- 2026-12-01 — Q-1309: the decentralised group VPN technology is chosen by a research milestone started now (sent to spec-writing-d3).
+- 2026-12-01 — Q-1095: separately built stackable-hooks shims chain their hooks on one function; removing a hook unlinks only its own step, in any order (operator's design).
+- 2026-12-01 — Q-1096: concurrent first consumers of a leased state serialize materialization and refuse conflicts.
+- 2026-12-01 — Q-1097: a run-edge's command is bound to `repro` and dies with it.
+- 2026-12-01 — ReproOS goal (operator, extends Q-1307): "Please note that one of the goals of ReproOS would be to build open-source versions of app that are too difficult to patch due to thier licenses or other restrictions"; where a closed app cannot reasonably be patched, ReproOS builds an open-source alternative for its catalog (sent to spec-writing-d3).
+- 2026-12-01 — Q-1309 input (operator): "I also have some existing research on VPNs and metadata-resistant messaging in the chat history of my chatgpt account which can probably be accessed"; the manager retrieves it for the VPN research milestone; private, never quoted in reproos.
+- 2026-12-01 — Q-1099: a leased record is cleaned up by its own build's provider, and rooted.
+- 2026-12-01 — Q-1100: the remote dev-session control API serves only TLS off loopback; plain HTTP on loopback only (certificate details proposed by the drafter).
+- 2026-12-01 — Q-1101: the LqStress A/B is accepted as the fail-first evidence for the class-initialisation rule.
+- 2026-12-01 — Q-1102: a Linux portable tarball is authenticated by a signed `SHA256SUMS`.
+- 2026-12-01 — Q-1098: the certifying run refreshes the lock first; the existing before-and-after checks then cover the run.
+- 2026-12-01 — Q-1103: `time-to-answer` accepts `auto`.
+- 2026-12-01 — The operator approved reading their ChatGPT research on VPNs and metadata-resistant messaging read-only through a browser profile ("Read via a browser profile"); the manager retrieves it for VPN-12.
+- 2026-12-01 — Q-1104: licence verification checks status and `accepted_until` only; `valid_from` is dropped from the keyring entry model because it adds no real option (operator: keep it only "If so").
+- 2026-12-01 — Q-1105: host-service certificates from the development root are renewed by an agent-run renewal job.
+- 2026-12-01 — Q-1106: the shipping Linux x64 launcher is built from the digest-pinned Debian image with a pinned apt snapshot.
+- 2026-12-01 — Q-1107: x86_64-darwin is withdrawn; no Intel Mac build, and the Marketing promotion and download pages drop it (not the recommendation).
+- 2026-12-01 — VPN-12 input: the manager retrieved one ChatGPT conversation, "E2E Messengers P2P VPNs" (gmail profile), to private storage; a title-based search may miss others, and the operator was told.
+- 2026-12-02 — Q-1108: CI App tokens are scoped per job with `repositories:`, and secret-receiving actions are pinned by commit SHA.
+- 2026-12-02 — Q-1109: the Windows ARM64 leg requires a native ARM64 Bash; emulated AMD64 Bash does not count (not the recommendation).
+- 2026-12-02 — Q-1110: root workspace verification is optional; by default the user's URL over HTTPS or SSH is trusted, with `--trust` or a managed layer as the opt-in.
+- 2026-12-02 — Q-1111: a freshly cloned `.envrc` is auto-trusted only for allow-listed URL prefixes.
+- 2026-12-02 — Q-1112: the bootstrap trusted base is accounted for now.
+- 2026-12-02 — Q-1114: when two voice triggers fire, the earliest verified onset wins.
+- 2026-12-02 — Campaign commits carry only files under milestones/2026-11-25-Spec-Review-Campaign.data and the broker's brief; never repro.lock (coordinator). The stray repro.lock re-pin of d476d67261 is reverted.

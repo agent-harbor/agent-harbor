@@ -11,7 +11,8 @@
 //! nothing; DocuSign, which has no API base until the per-tenant host
 //! template is approved, is never reached; and the write tools whose slice
 //! is not built yet are listed in no mode and never run. Notion's write
-//! tools, built in M6 S1, are driven by `legal_write_functions.rs`.
+//! tools (M6 S1) and PandaDoc's (M6 S2) are driven by
+//! `legal_write_functions.rs`.
 //!
 //! What is a stand-in, and why:
 //!
@@ -75,9 +76,10 @@ fn invalid(answer: &Value) -> bool {
 
 /// Each connector lists exactly its packaged Extension's tiers in each mode:
 /// the read tier in `read-only` mode, and the read tier followed by the write
-/// tier in `write-gated` mode. `notion` has a write tier (§ Legal and
-/// knowledge connector handlers, "Write tools"; M6 S1); the other two have
-/// none yet, so their `write-gated` mode lists nothing more. No forbidden
+/// tier in `write-gated` mode. `notion` (M6 S1) and `docusign-pandadoc`
+/// (its two PandaDoc tools, M6 S2) have a write tier (§ Legal and knowledge
+/// connector handlers, "Write tools"); `google-workspace` has none yet, so
+/// its `write-gated` mode lists nothing more. No forbidden
 /// tool is listed, no manifest forbids the `"*"` catch-all, and nothing
 /// touches the network. What the write tools do when called is
 /// `legal_write_functions.rs`.
@@ -86,13 +88,15 @@ async fn each_legal_connector_lists_exactly_its_manifest_tiers_in_each_mode() {
     for (handler, extension) in CONNECTORS {
         let (read, write, forbidden) = manifest_tiers(extension);
         assert!(!read.is_empty(), "{extension}");
-        if handler == "notion" {
-            assert_eq!(write, notion::WRITE_TOOLS, "{extension}");
-        } else {
-            assert!(
+        match handler {
+            "notion" => assert_eq!(write, notion::WRITE_TOOLS, "{extension}"),
+            "docusign-pandadoc" => {
+                assert_eq!(write, docusign_pandadoc::WRITE_TOOLS, "{extension}");
+            }
+            _ => assert!(
                 write.is_empty(),
                 "{extension} has no write tier until its slice is built: {write:?}"
-            );
+            ),
         }
         assert!(
             !forbidden.iter().any(|tool| tool == "*"),
@@ -128,7 +132,8 @@ async fn each_legal_connector_lists_exactly_its_manifest_tiers_in_each_mode() {
 /// write tools (and `gdocs.suggestions.create` on an operator question). No
 /// manifest tier names them, no mode lists them, and a call with valid
 /// arguments is an unknown tool (-32602) that sends nothing, even with the
-/// credentials present. The Notion writes left this list with M6 S1.
+/// credentials present. The Notion writes left this list with M6 S1, and the
+/// PandaDoc writes with M6 S2; the DocuSign drafts and sends wait on S3.
 #[tokio::test]
 async fn decision_o_tools_are_in_no_tier_and_never_run() {
     /// One connector's decision-O tools: the handler, its Extension, the
@@ -157,12 +162,10 @@ async fn decision_o_tools_are_in_no_tier_and_never_run() {
                 ("DOCUSIGN_ACCESS_TOKEN", DOCUSIGN_TOKEN),
             ],
             |tool| match tool {
-                "pandadoc.documents.create_from_template" => json!({"name": "Initech MSA",
-                    "template_id": "tmplMSA2026", "recipients": [{"email": "legal@initech.example"}]}),
                 "docusign.envelopes.create_draft" => json!({"account_id": DOCUSIGN_ACCOUNT,
                     "template_id": "tmpl-nda", "email_subject": "Please sign: Initech NDA",
-                    "roles": [{"role_name": "Client", "name": "Peter Gibbons", "email": "legal@initech.example"}]}),
-                _ => json!({"document_id": "msFYActMfJHqNTKH8YSvF1", "message": "Please sign"}),
+                    "template_roles": [{"role_name": "Client", "name": "Peter Gibbons", "email": "legal@initech.example"}]}),
+                _ => json!({"account_id": DOCUSIGN_ACCOUNT, "envelope_id": "e-1"}),
             },
         ),
     ];
@@ -172,12 +175,7 @@ async fn decision_o_tools_are_in_no_tier_and_never_run() {
     );
     assert_eq!(
         docusign_pandadoc::BLOCKED_ON_DECISION_O,
-        [
-            "pandadoc.documents.create_from_template",
-            "docusign.envelopes.create_draft",
-            "pandadoc.documents.send",
-            "docusign.envelopes.send"
-        ]
+        ["docusign.envelopes.create_draft", "docusign.envelopes.send"]
     );
     for (handler, extension, tools, env, arguments) in cases {
         let (read, write, forbidden) = manifest_tiers(extension);

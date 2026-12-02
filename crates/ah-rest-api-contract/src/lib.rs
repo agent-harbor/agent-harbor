@@ -619,6 +619,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             Effect,
             PolicyContext,
             LimitField,
+            CapabilityLevel,
             RegistryEntry,
             EffectSetting,
             PolicyEntry,

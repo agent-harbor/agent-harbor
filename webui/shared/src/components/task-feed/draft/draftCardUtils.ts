@@ -215,6 +215,6 @@ export const requiredFeature = (text: string): { feature: string; versionReq?: s
  * task-create request so the server keeps using the layered `[extensions] default`.
  */
 export const extrasRequestHasEntries = (
-  extras: ExtensionsRequest | undefined,
-): extras is ExtensionsRequest =>
-  (extras?.with?.length ?? 0) > 0 || (extras?.without?.length ?? 0) > 0;
+  extensions: ExtensionsRequest | undefined,
+): extensions is ExtensionsRequest =>
+  (extensions?.with?.length ?? 0) > 0 || (extensions?.without?.length ?? 0) > 0;

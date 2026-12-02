@@ -20,7 +20,7 @@ import { createFixtureLaunch } from '../../../stand-ins/home-launch';
  * default-enabled Extension, a default-off Extension with a schema-driven option field,
  * and a `[[ui_plugins]]`-only workspace surface the dialog must filter out.
  */
-const OFFERED_EXTRAS: LaunchExtensionOption[] = [
+const OFFERED_EXTENSIONS: LaunchExtensionOption[] = [
   {
     name: 'spec-review',
     title: 'Spec Review',
@@ -94,7 +94,7 @@ export const WithExtensions: Story = {
     isOpen: true,
     onClose: () => console.log('Close'),
     onApply: (options: LaunchOptions) => console.log('Apply:', options),
-    extras: OFFERED_EXTRAS,
+    extensions: OFFERED_EXTENSIONS,
   },
 };
 

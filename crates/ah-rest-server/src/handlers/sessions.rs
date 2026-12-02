@@ -283,6 +283,19 @@ pub(crate) async fn caller_may_address_session(
         crate::roster::session_for(&topics, session_id, tenant_ctx.org_id().as_str(), None)?;
         crate::roster::team_of(&topics, session_id)
     });
+    // HF4: an id a request found to be no session of the organization moments
+    // ago (`crate::unknown_sessions`) is answered from memory, before any
+    // read: clients keep polling sessions that are gone, and each such
+    // request otherwise waited for the pools to answer `404`. The roster,
+    // asked first, holds every active session, so one created since is
+    // found there.
+    if held.is_none()
+        && crate::unknown_sessions::recently_unknown(tenant_ctx.org_id().as_str(), session_id)
+        && fleet_session_of(state, session_id).is_none()
+    {
+        return Ok(false);
+    }
+    let lookup_started = std::time::Instant::now();
     // HHP-M6: a row the roster does not hold, read once on the read pool
     // with its team (memoized for the request); a row with no organization,
     // or none at all, asks the store.
@@ -330,9 +343,24 @@ pub(crate) async fn caller_may_address_session(
             // one of its connected servers, which the session handlers answer
             // through the daemon's fleet (`handlers::fleet_sessions`); every
             // other session route still finds no such session here.
-            Ok(fleet_session_of(state, session_id).is_some())
+            if fleet_session_of(state, session_id).is_some() {
+                return Ok(true);
+            }
+            crate::unknown_sessions::remember(
+                tenant_ctx.org_id().as_str(),
+                session_id,
+                lookup_started,
+            );
+            Ok(false)
         }
-        None => Ok(false),
+        None => {
+            crate::unknown_sessions::remember(
+                tenant_ctx.org_id().as_str(),
+                session_id,
+                lookup_started,
+            );
+            Ok(false)
+        }
         Some(Some(owning_team)) => {
             Ok(team_ctx.team().is_some_and(|selected| selected.as_str() == owning_team))
         }
@@ -1643,6 +1671,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::AgentSessionReport(_) => "agent_session_report",
         SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
         SessionEvent::PreventedHalts(_) => "prevented_halts",
+        SessionEvent::RunnerReport(_) => "runner_report",
     }
 }
 
@@ -1882,6 +1911,9 @@ fn event_label(event: &SessionEvent) -> String {
         SessionEvent::PreventedHalts(event) => {
             format!("Prevented halts: {}", event.count)
         }
+        // A runner's report to its daemon (Agent Session Supervision §3.3) is
+        // never served; its content (PIDs, a cgroup path) is not shown.
+        SessionEvent::RunnerReport(_) => "Runner report".to_string(),
         SessionEvent::LlmUsage(event) => format!(
             "LLM usage: {} {} ({})",
             String::from_utf8_lossy(&event.model),
@@ -5492,7 +5524,7 @@ pub async fn list_sessions(
         )
         .await;
     }
-    apply_recording_reconciled_filters(&mut filtered_sessions, &filters);
+    filter_listed_off_worker(&mut filtered_sessions, &filters).await;
     let reconciled_store_candidate_count = filtered_sessions.len();
     let appended_legacy = append_legacy_recording_sessions(
         &state,
@@ -5534,7 +5566,7 @@ pub async fn list_sessions(
         &local_fleet_ids,
         &mut filtered_sessions,
     );
-    sort_sessions_newest_first(&mut filtered_sessions);
+    sort_listed_off_worker(&mut filtered_sessions).await;
 
     let removed_store_candidates =
         store_candidate_count.saturating_sub(reconciled_store_candidate_count);
@@ -5821,9 +5853,46 @@ fn session_list_next_page(
 /// that recorder reported its agent's end
 /// ([`reconcile_session_with_live_recorder_flag`]). So only those sessions'
 /// stored recording summaries are read (none, usually), never the page's.
+/// Run the session list's synchronous work over a whole store page on the
+/// blocking pool, not on an async worker (production 0.6.18, 2026-12-01: with
+/// tens of thousands of sessions, the list's per-row loops and its sort held
+/// a worker for hundreds of ms per poll, and with 2-3 workers two lists in
+/// flight stalled the whole hub; lists took 13 s at p50). A panic in `work`
+/// is raised again here, as if it ran inline.
+async fn off_worker<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(value) => value,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(error) => panic!("the session list's blocking section did not run: {error}"),
+    }
+}
+
+/// [`apply_recording_reconciled_filters`] over the whole list, off the async
+/// worker ([`off_worker`]).
+async fn filter_listed_off_worker(sessions: &mut Vec<Session>, filters: &FilterQuery) {
+    let mut owned = std::mem::take(sessions);
+    let filters = filters.clone();
+    *sessions = off_worker(move || {
+        apply_recording_reconciled_filters(&mut owned, &filters);
+        owned
+    })
+    .await;
+}
+
+/// [`sort_sessions_newest_first`] over the whole list, off the async worker
+/// ([`off_worker`]).
+async fn sort_listed_off_worker(sessions: &mut Vec<Session>) {
+    let mut owned = std::mem::take(sessions);
+    *sessions = off_worker(move || {
+        sort_sessions_newest_first(&mut owned);
+        owned
+    })
+    .await;
+}
+
 async fn reconcile_listed_sessions_with_live_recorder_processes(
     state: &AppState,
-    sessions: &mut [Session],
+    sessions: &mut Vec<Session>,
     live_recorder_session_ids: &HashSet<String>,
 ) {
     let interrupted: Vec<String> = sessions
@@ -5842,16 +5911,22 @@ async fn reconcile_listed_sessions_with_live_recorder_processes(
     } else {
         crate::recording_summaries::listed_summaries(state, &interrupted).await
     };
-    for session in sessions {
-        let execution_ended = summaries
-            .get(&session.id)
-            .is_some_and(LegacySessionEventSummary::recorder_ended_its_execution);
-        reconcile_session_with_live_recorder_flag(
-            session,
-            live_recorder_session_ids.contains(&session.id),
-            execution_ended,
-        );
-    }
+    let mut owned = std::mem::take(sessions);
+    let live = live_recorder_session_ids.clone();
+    *sessions = off_worker(move || {
+        for session in &mut owned {
+            let execution_ended = summaries
+                .get(&session.id)
+                .is_some_and(LegacySessionEventSummary::recorder_ended_its_execution);
+            reconcile_session_with_live_recorder_flag(
+                session,
+                live.contains(&session.id),
+                execution_ended,
+            );
+        }
+        owned
+    })
+    .await;
 }
 
 /// Reconcile a page of listed sessions with their recordings and with the
@@ -5863,7 +5938,7 @@ async fn reconcile_listed_sessions_with_legacy_recordings(
     state: &AppState,
     persisted_agent_config_states: &HashMap<String, PersistedAgentConfigState>,
     live_recorder_session_ids: &HashSet<String>,
-    sessions: &mut [Session],
+    sessions: &mut Vec<Session>,
 ) {
     if !allow_unscoped_sessions(state) || state.config.recordings_dir.is_none() {
         return;
@@ -5871,19 +5946,25 @@ async fn reconcile_listed_sessions_with_legacy_recordings(
     let session_ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
     let summaries = crate::recording_summaries::listed_summaries(state, &session_ids).await;
 
-    for session in sessions {
-        match summaries.get(&session.id) {
-            Some(summary) => reconcile_listed_session_with_summary(
-                session,
-                summary,
-                listed_agent_config_authority(
-                    persisted_agent_config_states.get(&session.id).copied(),
+    // Per row, over the whole page: off the async worker ([`off_worker`]).
+    let mut owned = std::mem::take(sessions);
+    let persisted = persisted_agent_config_states.clone();
+    let live = live_recorder_session_ids.clone();
+    *sessions = off_worker(move || {
+        for session in &mut owned {
+            match summaries.get(&session.id) {
+                Some(summary) => reconcile_listed_session_with_summary(
+                    session,
+                    summary,
+                    listed_agent_config_authority(persisted.get(&session.id).copied()),
+                    &live,
                 ),
-                live_recorder_session_ids,
-            ),
-            None => reconcile_with_live_recorder(session, live_recorder_session_ids, None),
+                None => reconcile_with_live_recorder(session, &live, None),
+            }
         }
-    }
+        owned
+    })
+    .await;
 }
 
 /// Reconcile one listed session with its recording's summary and the
@@ -6002,21 +6083,33 @@ async fn append_legacy_recording_sessions(
         .collect::<Vec<_>>();
     let mut summaries = crate::recording_summaries::listed_summaries(state, &unlisted).await;
 
-    for session_id in candidates {
-        if existing_ids.contains(session_id) {
-            continue;
+    // Per candidate: off the async worker ([`off_worker`]).
+    let mut owned = std::mem::take(sessions);
+    let candidates = candidates.to_vec();
+    let tenant_ctx = tenant_ctx.clone();
+    let filters = filters.clone();
+    let live = live_recorder_session_ids.clone();
+    *sessions = off_worker(move || {
+        for session_id in &candidates {
+            if existing_ids.contains(session_id) {
+                continue;
+            }
+            let Some(summary) = summaries.remove(session_id) else {
+                continue;
+            };
+            let Some(legacy) =
+                recording_only_session(&tenant_ctx, session_id, summary, &filters, |id| {
+                    live.contains(id)
+                })
+            else {
+                continue;
+            };
+            existing_ids.insert(session_id.clone());
+            owned.push(legacy);
         }
-        let Some(summary) = summaries.remove(session_id) else {
-            continue;
-        };
-        let Some(legacy) = recording_only_session(tenant_ctx, session_id, summary, filters, |id| {
-            live_recorder_session_ids.contains(id)
-        }) else {
-            continue;
-        };
-        existing_ids.insert(session_id.clone());
-        sessions.push(legacy);
-    }
+        owned
+    })
+    .await;
     sessions.len().saturating_sub(initial_len)
 }
 
@@ -14487,6 +14580,10 @@ mod session_logs_tests {
 
 pub(crate) type SessionSseStream = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>;
 
+#[cfg(test)]
+#[path = "session_events_lazy_tests.rs"]
+mod session_events_lazy_tests;
+
 /// Stream session events via SSE
 pub async fn stream_session_events(
     Extension(tenant_ctx): Extension<TenantContext>,
@@ -14702,45 +14799,155 @@ pub(crate) async fn build_session_event_sse(
     redact: RedactionPolicy,
     usage: Option<ProxyUsageFrames>,
 ) -> ServerResult<Sse<SessionSseStream>> {
-    // HHP-M4: a session with a topic is served from it (ids on every frame,
-    // the ring for recent history, one history read for the rest); the
-    // legacy stream below serves the rest.
-    if let Some(super::topic_event_stream::TopicStreams { timeline, warmth }) = Box::pin(
-        super::topic_event_stream::topic_event_stream(state, session_id, cursor.clone(), redact),
-    )
-    .await
-    {
-        let usage: SessionSseStream = match usage {
-            Some(usage) => usage.frames,
-            None => Box::pin(stream::pending()),
-        };
-        let timeline = timeline.map(Some).chain(stream::once(async { None }));
-        let merged: SessionSseStream = Box::pin(
-            stream::select(timeline, stream::select(warmth, usage).map(Some))
-                .take_while(|item| futures::future::ready(item.is_some()))
-                .filter_map(|item| async move { item }),
-        );
-        return Ok(Sse::new(merged)
-            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")));
-    }
-    let after = cursor.after.map_or(0, |id| usize::try_from(id.seq).unwrap_or(usize::MAX));
-    let keep = cursor.clone();
-    let keep_live = cursor.clone();
-    // The remote proxy's usage records (LRC-AREQ1) merged into a stream that
-    // follows the session live; the merged stream still ends when the
-    // timeline does.
+    // The remote proxy's usage records (LRC-AREQ1) ride the stream beside the
+    // timeline. A stream that follows the session live ends when its timeline
+    // does; one serving only a mirrored session's history keeps following the
+    // usage records when a remote proxy announced the session.
     let follows_usage = usage.as_ref().is_some_and(|usage| usage.announced);
     let usage: SessionSseStream = match usage {
         Some(usage) => usage.frames,
         None => Box::pin(stream::pending()),
     };
+    // The response is answered at once and the timeline is loaded inside it
+    // (M2f; LLM-Request-Capture.md LRC-AREQ1, "Remote proxy"): its history
+    // read can take long (a producer-numbered topic, and the legacy stream,
+    // read the session's whole history), and the usage records and the
+    // cache-warmth updates, which do not come from that history, flow while
+    // it loads.
+    //
+    // HHP-M4: a session with a topic is served from it (ids on every frame,
+    // the ring for recent history, one history read for the rest); the
+    // legacy stream serves the rest, and a topic that turns out unable to
+    // serve this follower.
+    if let Some(topic) = state.session_store.follower_topic(session_id).await {
+        let warmth = super::topic_event_stream::topic_warmth(&topic);
+        let state = state.clone();
+        let session_id = session_id.to_string();
+        let timeline: LazyTimeline = Box::pin(async move {
+            match super::topic_event_stream::follow_session_topic(
+                &state,
+                topic,
+                cursor.clone(),
+                redact,
+            )
+            .await
+            {
+                Some(frames) => (frames, TimelineEnd::Close),
+                None => {
+                    let live_receiver =
+                        state.session_store.subscribe_session_events(&session_id).await;
+                    legacy_session_timeline(
+                        &state,
+                        &session_id,
+                        cursor,
+                        redact,
+                        live_receiver,
+                        follows_usage,
+                    )
+                    .await
+                }
+            }
+        });
+        return Ok(sse_with_keep_alive(merge_lazy_timeline(
+            timeline,
+            Box::pin(stream::select(warmth, usage)),
+        )));
+    }
     // IMPORTANT: Subscribe to the live broadcaster BEFORE fetching history.
     // This closes the race where events are broadcast after we fetch history
     // but before we subscribe — which would cause those events to be lost.
     // With subscribe-first, any events broadcast during the history fetch
     // are captured by the subscription.
     let live_receiver = state.session_store.subscribe_session_events(session_id).await;
+    // The session's `cache_warmth` updates ride a live stream as their own
+    // SSE event type (module `crate::cache_warmth`).
+    let side: SessionSseStream = if live_receiver.is_some() {
+        Box::pin(stream::select(
+            cache_warmth_sse_stream(state, session_id),
+            usage,
+        ))
+    } else {
+        usage
+    };
+    let timeline: LazyTimeline = {
+        let state = state.clone();
+        let session_id = session_id.to_string();
+        Box::pin(async move {
+            legacy_session_timeline(
+                &state,
+                &session_id,
+                cursor,
+                redact,
+                live_receiver,
+                follows_usage,
+            )
+            .await
+        })
+    };
+    Ok(sse_with_keep_alive(merge_lazy_timeline(timeline, side)))
+}
 
+/// How a merged session stream ends once its timeline has ([`merge_lazy_timeline`]).
+pub(crate) enum TimelineEnd {
+    /// The stream ends with the timeline.
+    Close,
+    /// The stream keeps following the usage records after the timeline ends
+    /// (a mirrored session's history; LRC-AREQ1).
+    FollowUsage,
+}
+
+/// A session's timeline, loaded when the stream is first polled.
+pub(crate) type LazyTimeline =
+    Pin<Box<dyn std::future::Future<Output = (SessionSseStream, TimelineEnd)> + Send>>;
+
+/// The session stream: `side` (usage records, cache-warmth updates) from the
+/// first poll, merged with `timeline` once it has loaded. The stream ends as
+/// the timeline's [`TimelineEnd`] says.
+pub(crate) fn merge_lazy_timeline(
+    timeline: LazyTimeline,
+    side: SessionSseStream,
+) -> SessionSseStream {
+    enum Item {
+        Frame(Result<Event, Infallible>),
+        End(TimelineEnd),
+    }
+    let timeline = stream::once(timeline).flat_map(|(frames, end)| {
+        frames.map(Item::Frame).chain(stream::once(async move { Item::End(end) }))
+    });
+    Box::pin(
+        stream::select(timeline, side.map(Item::Frame))
+            .scan((), |(), item| {
+                futures::future::ready(match item {
+                    Item::Frame(frame) => Some(Some(frame)),
+                    Item::End(TimelineEnd::Close) => None,
+                    Item::End(TimelineEnd::FollowUsage) => Some(None),
+                })
+            })
+            .filter_map(|item| async move { item }),
+    )
+}
+
+fn sse_with_keep_alive(stream: SessionSseStream) -> Sse<SessionSseStream> {
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
+}
+
+/// The legacy session timeline (a session with no topic, or one its topic
+/// cannot serve): the stored history, SQL and the session's AHR file, then
+/// the live events (`live_receiver`, subscribed before the history read) or,
+/// with no live broadcaster, the recording's tail. Usage records and
+/// cache-warmth updates are merged by the caller.
+async fn legacy_session_timeline(
+    state: &AppState,
+    session_id: &str,
+    cursor: super::topic_event_stream::StreamCursor,
+    redact: RedactionPolicy,
+    live_receiver: Option<tokio::sync::broadcast::Receiver<SessionEvent>>,
+    follows_usage: bool,
+) -> (SessionSseStream, TimelineEnd) {
+    let after = cursor.after.map_or(0, |id| usize::try_from(id.seq).unwrap_or(usize::MAX));
+    let keep = cursor.clone();
+    let keep_live = cursor.clone();
     // Fetch historical events from both SQL and the per-session AHR file.
     // Remote VM/devcontainer sessions keep status rows in SQL while native
     // agent activity is uploaded to AHR, so these sources are complementary.
@@ -14788,15 +14995,12 @@ pub(crate) async fn build_session_event_sse(
         session_event_to_sse(prevented_halts_initial, redact)
     }));
 
-    let stream: SessionSseStream = if let Some(receiver) = live_receiver {
+    let (timeline, end): (SessionSseStream, TimelineEnd) = if let Some(receiver) = live_receiver {
         let mut replay_filter = replay_filter.unwrap_or_default();
         tracing::info!(
             session_id = %session_id,
             "SSE: subscribed successfully, sending historical + live events"
         );
-        // The session's `cache_warmth` updates ride the same live stream as
-        // their own SSE event type (module `crate::cache_warmth`).
-        let warmth_stream = cache_warmth_sse_stream(state, &session_id);
         let live_stream = BroadcastStream::new(receiver).flat_map(move |result| {
             let frames = match result {
                 Ok(event) => {
@@ -14834,14 +15038,9 @@ pub(crate) async fn build_session_event_sse(
             };
             stream::iter(frames)
         });
-        // The merged stream ends when the timeline stream does (the warmth
-        // stream never ends on its own).
-        let timeline =
-            history_stream.chain(live_stream).map(Some).chain(stream::once(async { None }));
-        Box::pin(
-            stream::select(timeline, stream::select(warmth_stream, usage).map(Some))
-                .take_while(|item| futures::future::ready(item.is_some()))
-                .filter_map(|item| async move { item }),
+        (
+            Box::pin(history_stream.chain(live_stream)),
+            TimelineEnd::Close,
         )
     } else if !history_is_terminal {
         if let Some(ahr_events_path) = ahr_events_path {
@@ -14863,12 +15062,9 @@ pub(crate) async fn build_session_event_sse(
                     .and_then(|topics| topics.get(&session_id))
                     .map(|topic| topic.watch_recorded()),
             );
-            let timeline =
-                history_stream.chain(tail_stream).map(Some).chain(stream::once(async { None }));
-            Box::pin(
-                stream::select(timeline, usage.map(Some))
-                    .take_while(|item| futures::future::ready(item.is_some()))
-                    .filter_map(|item| async move { item }),
+            (
+                Box::pin(history_stream.chain(tail_stream)),
+                TimelineEnd::Close,
             )
         } else {
             tracing::info!(
@@ -14882,22 +15078,21 @@ pub(crate) async fn build_session_event_sse(
             // with its history, as it always has: following a record that can
             // never come would hold the connection (and a graceful shutdown)
             // open for good.
-            if follows_usage {
-                Box::pin(history_stream.chain(usage))
+            let end = if follows_usage {
+                TimelineEnd::FollowUsage
             } else {
-                Box::pin(history_stream)
-            }
+                TimelineEnd::Close
+            };
+            (Box::pin(history_stream), end)
         }
     } else {
         tracing::info!(
             session_id = %session_id,
             "SSE: no live broadcaster, serving historical events only"
         );
-        Box::pin(history_stream)
+        (Box::pin(history_stream), TimelineEnd::Close)
     };
-
-    Ok(Sse::new(stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")))
+    (timeline, end)
 }
 
 /// The `cache_warmth` SSE frames of `session_id`: every later change of the
@@ -18510,7 +18705,11 @@ mod tests {
         }
     }
 
-    fn test_session(id: &str, status: SessionStatus, started_at: DateTime<Utc>) -> Session {
+    pub(super) fn test_session(
+        id: &str,
+        status: SessionStatus,
+        started_at: DateTime<Utc>,
+    ) -> Session {
         Session {
             cost: None,
             id: id.to_string(),
@@ -20076,6 +20275,40 @@ mod tests {
         .expect("remove a recording");
         crate::recording_summaries::catch_up(&state).await.expect("catch up");
         assert_eq!(row("backfilled-1").await, None, "a gone recording's");
+    }
+
+    /// 0.6.18 on production (2026-11-30): a list's recording summaries were
+    /// parsed (each row's fold state) on the async worker that ran the list,
+    /// holding it 100-700 ms. They are parsed on the blocking pool: on a
+    /// runtime whose threads are named as the server's
+    /// (`ah_hub_metrics::runtime`), every parse runs on an `ah-blocking-`
+    /// thread, none on an `ah-worker-`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_lists_recording_summaries_are_parsed_off_the_async_workers() {
+        let runtime =
+            ah_hub_metrics::runtime::multi_thread_builder(Some(1)).build().expect("runtime");
+        runtime.block_on(async {
+            let temp = tempfile::TempDir::new().expect("recordings tempdir");
+            let recordings_dir = temp.path().join("recordings");
+            let state = recordings_state(&recordings_dir).await;
+            let ids = ["parsed-0", "parsed-1"].map(str::to_string);
+            for id in &ids {
+                record_status(&state_registry(&state), id, SessionStatus::Running, 0);
+            }
+            summary_maintainer(&state).settle().await;
+            crate::recording_summaries::PARSE_THREADS.lock().unwrap().clear();
+            let summaries = crate::recording_summaries::listed_summaries(&state, &ids).await;
+            assert_eq!(summaries.len(), 2, "both recordings are listed");
+            let threads = crate::recording_summaries::PARSE_THREADS.lock().unwrap().clone();
+            assert!(!threads.is_empty(), "the list parsed its rows");
+            assert!(
+                threads
+                    .iter()
+                    .all(|thread| thread.starts_with(ah_hub_metrics::runtime::BLOCKING_PREFIX)),
+                "parsed on the blocking pool only: {threads:?}"
+            );
+        });
     }
 
     /// Deleting a session removes its recording summary at once, so neither
@@ -24526,6 +24759,100 @@ mod recorder_table_tests {
         assert!(
             u128::from(walks) <= windows,
             "{walks} walks in {elapsed:?} for 41 readers: they must share one per window"
+        );
+    }
+}
+
+#[cfg(test)]
+mod list_off_worker_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// Production 0.6.18 (2026-12-01): the session list's synchronous work
+    /// over a whole store page (the per-row reconciles, the legacy append,
+    /// the recording-reconciled filters and the sort) ran on the async
+    /// worker, so two lists in flight stalled a 2-3 worker hub. It now runs on
+    /// the blocking pool ([`off_worker`]).
+    ///
+    /// The premise is measured first: the list's filter and sort over the
+    /// page, inline, take at least 30 ms, else the page is too small to tell.
+    /// Then, on a 1-worker runtime, the same work runs spawned beside a probe
+    /// that sleeps 5 ms at a time, and the probe is never late by a third of
+    /// the work.
+    ///
+    /// Revert check: run [`off_worker`]'s work inline (on the worker), and the
+    /// probe is late by about the whole work.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_lists_whole_page_work_runs_off_the_async_worker() {
+        const SESSIONS: usize = 120_000;
+        let now = Utc::now();
+        let sessions = (0..SESSIONS)
+            .map(|index| {
+                let status = if index % 3 == 0 {
+                    SessionStatus::Completed
+                } else {
+                    SessionStatus::Running
+                };
+                let started = now - chrono::Duration::seconds(i64::try_from(index).expect("index"));
+                super::tests::test_session(&format!("off-worker-{index:06}"), status, started)
+            })
+            .collect::<Vec<_>>();
+        let filters = FilterQuery {
+            status: Some("running".to_string()),
+            ..FilterQuery::default()
+        };
+
+        let mut inline = sessions.clone();
+        let started = Instant::now();
+        apply_recording_reconciled_filters(&mut inline, &filters);
+        sort_sessions_newest_first(&mut inline);
+        let work = started.elapsed();
+        assert!(
+            work >= Duration::from_millis(30),
+            "premise: the filter and sort of {SESSIONS} sessions took {work:?}; too small to tell"
+        );
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let (worst, listed) = runtime.block_on(async move {
+            let stop = Arc::new(AtomicBool::new(false));
+            let probe = tokio::spawn({
+                let stop = Arc::clone(&stop);
+                async move {
+                    let mut worst = Duration::ZERO;
+                    while !stop.load(Ordering::Relaxed) {
+                        let asleep = Instant::now();
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        worst =
+                            worst.max(asleep.elapsed().saturating_sub(Duration::from_millis(5)));
+                    }
+                    worst
+                }
+            });
+            // Let the probe take its first tick before the work starts.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let listed = tokio::spawn(async move {
+                let mut sessions = sessions;
+                filter_listed_off_worker(&mut sessions, &filters).await;
+                sort_listed_off_worker(&mut sessions).await;
+                sessions
+            })
+            .await
+            .expect("the list's work");
+            stop.store(true, Ordering::Relaxed);
+            (probe.await.expect("the probe"), listed)
+        });
+        assert_eq!(listed, inline, "the same list, filtered and sorted");
+        assert!(
+            worst < work / 3,
+            "the async worker was held {worst:?} while the list's work ({work:?} inline) ran"
         );
     }
 }

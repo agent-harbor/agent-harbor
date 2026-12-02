@@ -72,7 +72,7 @@ export type ScopeExtensionDefaults = Partial<
   Record<ExtensionOptionsScope, ExtensionDefaultsResponse>
 >;
 
-export const STAND_IN_EXTRA_DEFAULTS: ScopeExtensionDefaults = {
+export const STAND_IN_EXTENSION_DEFAULTS: ScopeExtensionDefaults = {
   org: ORG_EXTRA_DEFAULTS,
   repo: REPO_EXTRA_DEFAULTS,
 };
@@ -143,12 +143,12 @@ export interface StandInSettingsOptions {
   badgeSave?: StandInHttpFailure;
   /** The snippet's clipboard: `refuses` rejects every write; default: one that accepts. */
   clipboard?: 'accepts' | 'refuses';
-  /** Each scope's Extensions defaults; unlisted scopes are empty. Default: {@link STAND_IN_EXTRA_DEFAULTS}. */
-  extraDefaults?: ScopeExtensionDefaults;
+  /** Each scope's Extensions defaults; unlisted scopes are empty. Default: {@link STAND_IN_EXTENSION_DEFAULTS}. */
+  extensionDefaults?: ScopeExtensionDefaults;
   /** The installed Extensions and the layered default set. */
-  extras?: ExtensionsListResponse;
+  extensions?: ExtensionsListResponse;
   /** The Extensions list read refused (the Extensions tab's error). */
-  extrasError?: StandInHttpFailure;
+  extensionsError?: StandInHttpFailure;
   preferences?: UserPreferences;
 }
 
@@ -174,10 +174,10 @@ const emptyPolicy = (scope: 'org' | 'workspace'): CapabilityPolicy => ({
 export function createStandInSettingsApi(options: StandInSettingsOptions = {}): SettingsApi {
   // Cloned, so a story's edits do not leak into the shared fixtures.
   const defaults: ScopeExtensionDefaults = structuredClone(
-    options.extraDefaults ?? STAND_IN_EXTRA_DEFAULTS,
+    options.extensionDefaults ?? STAND_IN_EXTENSION_DEFAULTS,
   );
-  let extras: ExtensionsListResponse = structuredClone(
-    options.extras ?? { default: ['spec-review'], installed: ['spec-review', 'repo-guard'] },
+  let extensions: ExtensionsListResponse = structuredClone(
+    options.extensions ?? { default: ['spec-review'], installed: ['spec-review', 'repo-guard'] },
   );
   let preferences: UserPreferences = { ...options.preferences };
   const readScope = (scope: ExtensionOptionsScope): ExtensionDefaultsResponse =>
@@ -195,20 +195,20 @@ export function createStandInSettingsApi(options: StandInSettingsOptions = {}): 
     startVoiceCall: noVoiceService,
     pushVoiceCallChunk: noVoiceService,
     finalizeVoiceCall: noVoiceService,
-    listExtras: () =>
-      options.extrasError
-        ? answer<ExtensionsListResponse>(options.extrasError)
-        : Promise.resolve(extras),
+    listExtensions: () =>
+      options.extensionsError
+        ? answer<ExtensionsListResponse>(options.extensionsError)
+        : Promise.resolve(extensions),
     addExtra: async ({ name }) => {
-      extras = { ...extras, installed: [...new Set([...extras.installed, name])] };
-      return { scope: 'user', reference: name, default: extras.default };
+      extensions = { ...extensions, installed: [...new Set([...extensions.installed, name])] };
+      return { scope: 'user', reference: name, default: extensions.default };
     },
     removeExtra: async name => {
-      extras = {
-        default: extras.default.filter(n => n !== name),
-        installed: extras.installed.filter(n => n !== name),
+      extensions = {
+        default: extensions.default.filter(n => n !== name),
+        installed: extensions.installed.filter(n => n !== name),
       };
-      return { scope: 'user', reference: name, default: extras.default };
+      return { scope: 'user', reference: name, default: extensions.default };
     },
     getExtensionDefaults: async scope => readScope(scope),
     setExtensionDefaults: async request => {
@@ -266,6 +266,26 @@ export function createStandInSettingsServices(
       },
     },
     clipboard,
+    // A hub with no Web Push key: the Notifications tab says it is not set up.
+    push: {
+      api: {
+        vapidKey: async () => null,
+        register: async () => 'stand-in',
+        list: async () => [],
+        remove: async () => undefined,
+        test: async () => 'accepted',
+      },
+      browser: {
+        supported: () => true,
+        permission: () => 'default',
+        requestPermission: async () => 'default',
+        subscription: async () => null,
+        subscribe: () => Promise.reject(new Error('The stand-in has no push service.')),
+        unsubscribe: async () => undefined,
+      },
+      deviceId: () => 'stand-in-device',
+      platform: 'web',
+    },
     voice: {
       startCapture: () =>
         Promise.reject(new VoiceCaptureUnavailableError('The stand-in has no microphone.')),

@@ -507,14 +507,20 @@ gains a fourth kind: `{ "kind": "intent", "url": "agent-harbor://..." }`.
     the per-viewer plugin-frame stream it already reads (the viewer routing of
     M9b part 1, Plugin-Framework.md § Per-viewer slot content). No new
     connection is opened.
-  - `any`, an intent about another session of the tenant: the server pushes it
-    to the user's daemon, which delivers it to that session's registered viewer
-    through the registry of
-    [Handling-AH-URL-Scheme.md § Intent delivery to session viewers](Handling-AH-URL-Scheme.md#intent-delivery-to-session-viewers-proposed),
-    or, with no live viewer, the session's task page at the matching panel.
-    Neither path is built yet. Milestone M9h builds both and the end-to-end
-    popup test of M9d; until it lands, the core answers a granted popup
-    `unavailable` with the reason that no surface it can reach shows the session.
+  - `any`, an intent about another session of the tenant: the server sends the
+    decided intent down the reverse stream of the device that runs that session,
+    the session's origin, as it routes a prompt or a Manager decision (the daemon-channel
+    kind `viewerIntent`, [REST-Service/API.md](REST-Service/API.md), Auto-Daemonization.md
+    § "Daemon as local proxy", item 6). The origin's daemon delivers it to the live
+    viewers of that session through its viewer registry
+    ([Handling-AH-URL-Scheme.md § Intent delivery to session viewers](Handling-AH-URL-Scheme.md#intent-delivery-to-session-viewers-proposed))
+    and answers `delivered` or `no-viewer`. The server answers the Extension
+    `ok` for `delivered`, and `unavailable` with the reason for `no-viewer`, for no
+    reverse stream from that origin, and for a session this server runs itself, which
+    has no origin daemon to route it through (not built). Amendment 2026-12-01 (M9h):
+    an Extension's intent opens no page itself, so the task-page fallback above applies
+    to the intent links the app opens, not to Extension intents, whose `no-viewer` is
+    `unavailable`.
 
 ## Testing strategy
 

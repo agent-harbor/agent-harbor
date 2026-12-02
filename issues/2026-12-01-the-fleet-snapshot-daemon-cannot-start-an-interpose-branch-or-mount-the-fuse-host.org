@@ -1,0 +1,57 @@
+#+TITLE: The fleet snapshot daemon cannot start an interpose branch (no agentharborfs-daemon, resolved by bare name) or mount the FUSE host (no fusermount3 on its PATH), and both surface only as a readiness timeout
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: nixos-ci-bare-001, ah 0.6.17-dev (channel release), system ah-fs-snapshots-daemon from /nix/store/py7ia9whh32l709008bmsh0xgahraxz6-agent-harbor-daemon-0.1.0 (infra agent-harbor-fleet-server); code read at agents 89fd6433c2 (rq-ahsbx, RQE-M25 layer run)
+  :area: crates/ah-fs-snapshots-daemon/src/interpose_manager.rs (DEFAULT_DAEMON_BIN, daemon_bin_from_env, the supervisor's spawn retry), crates/agentharborfs-fuse-host/src/main.rs (the main spawn_mount2, ~305), nix/packages.nix (ah-fs-snapshot-daemon-binary)
+  :END:
+
+* Observed
+
+  1. Interpose. ~ah branch create --fs-snapshots agentharborfs-interpose
+     --working-copy cow-overlay~ fails with "daemon did not become ready
+     within 5s". The daemon's journal shows the real cause every second:
+     "failed to spawn agentharborfs-daemon: No such file or directory". The
+     interpose manager spawns ~agentharborfs-daemon~ by bare name
+     (~AGENTHARBORFS_INTERPOSE_DAEMON_BIN~ or ~PATH~); the deployed daemon
+     package ships ~ah-fs-snapshots-daemon~ and ~agentharborfs-fuse-host~ but
+     no ~agentharborfs-daemon~, and the unit's PATH has none either. The
+     supervisor retries the ~ENOENT~ with backoff, so the client sees only the
+     timeout.
+  2. FUSE. ~ah sandbox --fs-snapshots agentharborfs-fuse~ fails with "mount
+     did not become ready within 15s" (journal: ~fuse_mount_startup_failed~).
+     The host runs as the user (uid 1004), so its mount needs the setuid
+     ~fusermount3~ (~/run/wrappers/bin~ on NixOS). The unit's PATH holds zfs,
+     btrfs, util-linux, coreutils, findutils, grep, sed and systemd only.
+     ~branch_view.rs~ calls ~ensure_fusermount_on_path()~ before its
+     ~spawn_mount2~ for exactly this reason; the host's main mount in
+     ~main.rs~ does not.
+
+* Expected
+
+  ~specs/FS-Snapshots/FS-Snapshots-Overview.md~ "How the daemon resolves the
+  FUSE host binary" (added by the fix of
+  ~2026-11-17-ah-branch-create-agentharborfs-fuse-on-linux-never-launches-the-host-…~):
+  the daemon resolves its helper beside itself (then ~libexec~), never the
+  ambient PATH, ships it in its own derivation, and fails fast with the real
+  cause. The interpose daemon is the same kind of helper of the same daemon
+  and needs the same rule; and the FUSE host's own mount must find
+  ~fusermount3~ the way its branch-view mount already does.
+
+* Fix and tests
+
+  - Interpose: resolve ~agentharborfs-daemon~ with the FUSE host's resolver
+    (env override, beside ~current_exe()~, ~../libexec~), resolve up front in
+    the mount request so an unresolvable binary fails at once with the
+    searched candidates; ship it in ~ah-fs-snapshot-daemon-binary~; extend
+    the spec subsection to both helpers. Tests: ~daemon_bin_candidates_*~
+    (search order), and a mount request with no binary anywhere returns the
+    resolution error immediately (today: 5 s timeout).
+  - FUSE: call ~ensure_fusermount_on_path()~ (shared, not duplicated) before
+    the main ~spawn_mount2~. Test: the host started with ~PATH~ lacking
+    ~fusermount3~ mounts as an unprivileged user (today: never ready).
+  - End to end, as the 2026-11-17 fix did: the daemon from a packaged
+    ~bin/~ layout with a scrubbed PATH serves both
+    ~--fs-snapshots agentharborfs-interpose~ and ~agentharborfs-fuse~.
