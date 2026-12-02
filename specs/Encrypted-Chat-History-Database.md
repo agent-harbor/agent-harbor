@@ -3460,8 +3460,30 @@ remove it; a path-preserving view (`ah branch exec`/`enter`) is not a sandbox
 and does not get it. `container=agent-harbor-sandbox`, which the same helper
 has always set, is also read as the marker. The marker only spares a
 sandboxed process a futile keystore call; the protection is that the key's
-storage is out of reach. The macOS launcher does not set it yet (Outstanding
-Tasks of SDS3); Windows is below.
+storage is out of reach. macOS sets it as Linux does (below, 2026-12-01);
+Windows is below.
+
+**Built on macOS (2026-12-01, SDS3 macOS driver, m3).** Every macOS sandbox
+launch path sets the marker after the caller's environment, at the step that
+starts the workload, so no caller can drop it: `ah_macos_launcher`'s
+`stand_in_command` (the `sandbox-exec` child that `ah agent start` and `ah
+sandbox`'s approach 2 run) sets it on the command over the inherited
+environment; `launch_in_sandbox` (the in-place `exec`) passes this process's
+environment without any earlier value and with the marker last, through
+`execve`; and the root snapshots daemon's sandbox launch
+(`handle_launch_agentharborfs_sandbox`, approach 1) adds it last to the
+request's environment, which is the workload's whole environment after the
+daemon clears its own. All three use
+`ah_domain_types::agent_harbor_state::mark_agent_sandbox_env` or the same
+constant. The daemon's elevated-command path (`handle_run_elevated`, the sudo
+broker) is not a sandbox and does not set it. Tests: `ah-macos-launcher`
+`tests/sandbox_marker.rs` (both paths, over an inherited `0` and a cleared
+environment); `ah-fs-snapshots-daemon`
+`the_sandboxed_workload_is_marked_over_the_requests_environment`; `ah-cli`
+`macos_sandbox_agent_harbor_state`
+`every_macos_launch_path_marks_its_workload_as_sandboxed` (`ah claude` and
+`ah sandbox`, both network postures, over a caller's `0`; `--no-sandbox` is
+the control).
 
 **The key file was not hidden (found by the measurement, fixed).**
 `daemon-db.key` was not in the sensitive-state set, so a sandboxed agent

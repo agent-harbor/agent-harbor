@@ -3407,7 +3407,9 @@ dependencies = [
 name = "ah-macos-launcher"
 version = "0.6.18"
 dependencies = [
+ "ah-domain-types",
  "ah-logging",
+ "ah-process-output",
  "ah-sandbox-macos",
  "anyhow",
  "clap",
