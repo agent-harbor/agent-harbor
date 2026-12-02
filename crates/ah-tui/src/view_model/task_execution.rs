@@ -2042,23 +2042,6 @@ pub fn process_activity_event_with_clock(
             status,
             ..
         } => {
-            // A recording can hold a call's result before the call itself (the
-            // recorder writes a `tool_use` once its snapshot is taken), so the
-            // result may already have made this call's row: complete it with
-            // what only the call carries.
-            if let Some(AgentActivityRow::ToolUse {
-                tool_name: row_tool_name,
-                command,
-                start_time,
-                ..
-            }) = activity_entries.iter_mut().rev().find(|entry| {
-                matches!(entry, AgentActivityRow::ToolUse { tool_execution_id: exec_id, .. } if exec_id == tool_execution_id)
-            }) {
-                *row_tool_name = tool_name.clone();
-                *command = command_from_tool_args(tool_name, tool_args);
-                *start_time = clock.now();
-                return true;
-            }
             // Add new tool use entry, carrying the actual command line for
             // shell/bash-like tools so the RAN card renders the real command
             // (`$ echo …`) instead of just the tool name (`$ Bash`).
@@ -2121,13 +2104,12 @@ pub fn process_activity_event_with_clock(
             modified = true;
         }
         SessionEvent::ToolResult {
-            tool_name,
+            tool_name: _,
             tool_output,
             tool_execution_id,
             status: result_status,
             ..
         } => {
-            let output_line = tool_output_last_line(tool_output);
             // Update existing tool use entry to mark as completed
             if let Some(AgentActivityRow::ToolUse {
                 ref mut completed,
@@ -2144,25 +2126,14 @@ pub fn process_activity_event_with_clock(
                 *end_time = Some(clock.now());
                 // The output's last line, unless the call already streamed one.
                 if last_line.is_none() {
-                    *last_line = Some(output_line);
+                    *last_line = Some(tool_output_last_line(tool_output));
                 }
                 modified = true;
             } else {
-                // The result came before its call (a recording writes a
-                // `tool_use` once its snapshot is taken): the result makes the
-                // call's row, and the call fills in its command when it comes.
-                activity_entries.push(AgentActivityRow::ToolUse {
-                    tool_name: tool_name.clone(),
-                    command: None,
-                    tool_execution_id: tool_execution_id.clone(),
-                    last_line: Some(output_line),
-                    completed: true,
-                    status: *result_status,
-                    pipeline: None,
-                    start_time: clock.now(),
-                    end_time: Some(clock.now()),
-                });
-                modified = true;
+                debug!(
+                    "Tool result for unknown tool execution ID: {}",
+                    tool_execution_id
+                );
             }
         }
         SessionEvent::Status { .. } => {
@@ -2990,14 +2961,11 @@ mod tests {
         }
     }
 
-    /// A tool's card shows the last line its output printed, and a result
-    /// that comes before its call (as a recording can hold them: the recorder
-    /// writes a `tool_use` once its snapshot is taken) still completes the
-    /// call's one row instead of being dropped
+    /// A tool's card shows the last line its output printed
     /// (`specs/Clickable-Identifiers.md` CLK-AREQ1: a path a tool printed is
     /// on the Agent Activity card, where its mark can be clicked).
     #[test]
-    fn a_tool_result_before_its_call_completes_one_row_with_the_last_output_line() {
+    fn a_tool_result_completes_its_call_row_with_the_last_output_line() {
         let output =
             "Chunk ID: 6ad9ea\nProcess exited with code 0\nOutput:\nhelpers live in src/bar.rs\n\n";
         let tool_use = SessionEvent::ToolUse {
@@ -3007,28 +2975,23 @@ mod tests {
             status: ToolStatus::Started,
             ts: Utc::now(),
         };
-        for order in [
-            [tool_use.clone(), tool_result_event(output)],
-            [tool_result_event(output), tool_use.clone()],
-        ] {
-            let mut rows = Vec::new();
-            for event in &order {
-                assert!(process_activity_event(&mut rows, event, 100));
-            }
-            assert_eq!(rows.len(), 1, "one row per call: {rows:?}");
-            let AgentActivityRow::ToolUse {
-                tool_name,
-                last_line,
-                completed,
-                ..
-            } = &rows[0]
-            else {
-                panic!("a tool row: {rows:?}");
-            };
-            assert_eq!(tool_name, "exec_command");
-            assert!(*completed);
-            assert_eq!(last_line.as_deref(), Some("helpers live in src/bar.rs"));
+        let mut rows = Vec::new();
+        for event in [tool_use, tool_result_event(output)] {
+            assert!(process_activity_event(&mut rows, &event, 100));
         }
+        assert_eq!(rows.len(), 1, "one row per call: {rows:?}");
+        let AgentActivityRow::ToolUse {
+            tool_name,
+            last_line,
+            completed,
+            ..
+        } = &rows[0]
+        else {
+            panic!("a tool row: {rows:?}");
+        };
+        assert_eq!(tool_name, "exec_command");
+        assert!(*completed);
+        assert_eq!(last_line.as_deref(), Some("helpers live in src/bar.rs"));
     }
 
     fn sandbox_completed_event(estimated_tokens: Option<usize>) -> SessionEvent {
