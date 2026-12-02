@@ -38,7 +38,13 @@ pub trait SocketIO {
     /// partial writes, each waiting for the recorder to drain the one before.
     /// Measured on macOS 15.5 against a reader that delays 1.5 s, a 187 KB
     /// write waits for all of it with the default buffer and returns in
-    /// 0.0 ms with 1 MiB. Every traced process start pays that wait.
+    /// 0.0 ms with 1 MiB.
+    ///
+    /// That wait is what a **stalled or oversubscribed** recorder costs the
+    /// traced process; it is not a per-exec saving. A traced process start
+    /// costs about 2 ms at the median, and the per-exec figures once claimed
+    /// for this (0.3-0.5 s, then 130 ms) were withdrawn as artifacts of a
+    /// swap-thrashing host (issue #701).
     ///
     /// A send buffer is a high-water mark, not an allocation: the kernel
     /// commits only what is actually queued. Platforms with no equivalent

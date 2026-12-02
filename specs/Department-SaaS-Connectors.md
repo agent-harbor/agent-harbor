@@ -4231,7 +4231,7 @@ chooses a wider answer within the ceiling.
 
 > **Status:** ✓ Amendment to decision DI7, on the operator's ruling of
 > 2026-12-01 (relayed by fm-mgr). _Approved 2026-12-01 by ZK (DI9)._ The
-> execution-profile route of **Always** is an open item (below).
+> execution-profile route of **Always** uses the Execution Profiles amendment (below), approved without expiry.
 
 The approval screen offers these answers to a held call or an access request:
 
@@ -4277,7 +4277,8 @@ the widest answer the approver may choose.
 
 **Always stores a standing approval.** It is **Approve during session** for every
 later session that the profile or the policy covers: a record of the capability,
-the scope entries and limits approved, and an expiry the approver sets. It
+the scope entries and limits approved, with **no expiry**: it lasts until someone
+removes it. It
 changes no effect and no ceiling. At each launch the standing approval is
 issued as a session grant, **inside the ceiling of that moment**, and is dropped,
 with a note to the operator, if the ceiling no longer allows it. **Always is
@@ -4288,16 +4289,14 @@ approver may write there:
   capability (`standing`). The approver needs `org.change` and presents the
   person credential, as for every write of the capability policy, and the screen
   shows the `preview` of the change first.
-- **The execution profile** ([Execution Profiles](Execution-Profiles.md)): the
-  profile has no field for this today. Its `capabilities` field is a closed
-  vocabulary of grants that intersect across layers and carries neither limits nor
-  an expiry. The amendment therefore adds a `standing-approvals` list to the
-  profile, merged as a grant (intersected across layers, never unioned), which can
-  only restate what the layers above already allow, and a change is a **new
-  revision** that applies from the next launch (a running session keeps the
-  revision it is bound to). This needs an amendment of Execution Profiles, which
-  is **an open item of DI9**, and a right to publish a revision of the profile,
-  which Execution Profiles does not name yet.
+- **The execution profile** ([Execution Profiles](Execution-Profiles.md#standing-approvals),
+  _Approved 2026-12-01 by ZK (standing approvals, without expiry)._): the standing approval is added to the profile's
+  `standing-approvals` grant, which can only restate what the layers above allow.
+  A change is a new revision that applies to launches resolving the profile live or
+  through a binding re-pinned to it (a running session keeps its revision), under
+  the merge and launch rules of that section. The approver needs the permission that
+  publishing a revision already needs, the permission to manage the team's
+  resources.
 
 An approver without the right sees the option disabled with the reason. A standing
 approval is audited like every policy change, with the capabilities whose effective
@@ -6083,7 +6082,7 @@ milestones M9 to M16, are approved as a whole. _Approved 2026-12-01 by ZK (drop-
   _Approved 2026-12-01 by ZK (DI9)._ The operator approved the three proposals named in
   the ruling (the key `approvalCeiling`; no **Always** for `money`, `send`, `publish`,
   `delete`, `admin` or `hold` entries; widening a ceiling is an `org.change` edit). The
-  Execution Profiles amendment for `standing-approvals` stays an open item.
+  Execution Profiles amendment for `standing-approvals` is approved (_Approved 2026-12-01 by ZK (standing approvals, without expiry)._).
 - **DI6: money.** A rule states a vendor's amount as `amount = { unit, currency |
 currency_field, minor_exponent }`; the step's amount is ISO 4217 minor units; limits,
   grants and caps apply in their own currency, and a call in another currency goes to

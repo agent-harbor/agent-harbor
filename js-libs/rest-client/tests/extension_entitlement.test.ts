@@ -36,7 +36,7 @@ describe('test_rest_client_extra_entitlement', () => {
       fetch: fetchMock as typeof fetch,
     });
 
-    const response = await client.listExtraCatalog();
+    const response = await client.listExtensionCatalog();
 
     expect(response).toEqual(catalog);
     expect(response[0]?.priceCents).toBe(1500);
@@ -103,7 +103,7 @@ describe('test_rest_client_extra_entitlement', () => {
       fetch: fetchMock as typeof fetch,
     });
 
-    const response = await client.createExtraCheckout('org-7', 'extra-figma-pro');
+    const response = await client.createExtensionCheckout('org-7', 'extra-figma-pro');
 
     expect(response).toEqual(session);
     expect(response.url).toBe('https://checkout.stripe.test/extra-figma-pro');
