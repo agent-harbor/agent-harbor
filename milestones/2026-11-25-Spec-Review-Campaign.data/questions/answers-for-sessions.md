@@ -2044,3 +2044,70 @@ read` and the chrome title `No known input required`." For `control-center-error
   > download page offers it.
 
   The session confirms the three platform names against the flake before applying.
+
+### Q-1108 — CI App tokens are scoped per job; secret-receiving actions are pinned by SHA (2026-12-02)
+
+- Decision: both rules. A job mints its App token (`actions/create-github-app-token`) with `repositories:` naming only
+  the repositories it reads, and every action that receives a secret is pinned to a full commit SHA. The operator's
+  question ("would this still work with a GitHub App, so PATs never have to be refreshed") was answered yes: the
+  token is already App-minted, so nothing needs refreshing.
+- Applies to: Inbox entry `re052/new:7` (`questions/inbox/re052-new.md`), and the batch entries it reconciles: `d078/Q3`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1108.md`:
+  - **Drafted wording (option 3), Cross-Repo-CI-Integration.md § GitHub App Token Provider:** "A job mints a token only for the repositories it reads: the mint passes `repositories:` naming them, and the token carries `contents:read` only. An action that receives the App's private key or any other secret is referenced by a full commit SHA with its version in a trailing comment (`actions/create-github-app-token@<sha> # v2.x.y`), and the reference changes only through dependency review." The launcher proposal then points to that section instead of restating the tag.
+
+### Q-1109 — the Windows ARM64 leg waits for a native ARM64 Bash (2026-12-02)
+
+- Decision: option 2, not the recommendation. The Windows ARM64 production leg runs a fully native ARM64 closure
+  (Python, Git, direnv, Bash and its MSYS utilities). Emulated AMD64 Bash does not satisfy it, so the leg is not added
+  until a native ARM64 Bash source exists; the plan records that as its external prerequisite.
+- Applies to: Inbox entry `re052/new:8` (`questions/inbox/re052-new.md`), and the batch entries it reconciles: `d078/Q4`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording (§ Native tools/environment, without Nix fallback, replacing the option-1 draft):
+
+  > On Windows ARM64 every tool in the manifest is an ARM64 image: Python, ctypes, the Python DLL, direnv, Git, and
+  > Bash with every MSYS utility it runs. A tool available only as an x64 image under emulation does not qualify.
+  > Until a native ARM64 Bash and its utilities have a source, the Windows ARM64 production leg is not added.
+
+### Q-1110 — root workspace verification is optional; HTTPS or SSH and the user's URL suffice by default (2026-12-02)
+
+- Decision (operator: "It's fine to have this source of security features, but they should be optional. Quite often, workspace init is used to close private or public Github repos and HTTPS and SSH are enough of a assurance that we are talking to the right servers. The user explicitly provided the URL, so some level of trust is implied"): by default `repro workspace init <url>` trusts the root repository at the URL the user
+  gave, authenticated only by its transport (HTTPS or SSH); nothing is pinned. Verification is an opt-in:
+  `init --trust <key-fingerprint>`, or an HL-1 user or system layer naming the anchor per root URL (for managed
+  machines). Once a root is pinned, any change to its signer list must be signed by the pinned set. Q-1202 is merged
+  here.
+- Applies to: Inbox entry `re052/new:9` (`questions/inbox/re052-new.md`), and the batch entries it reconciles: `d079/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. reprobuild-pm `spec/Workspace-Settings-Files.md` §7 ("Open design problem") and
+  `spec/Workspace-Manifests.md` § "Manifest Provenance and Verification"; WTA-M2.
+- Drafted wording (`Workspace-Settings-Files.md` §7, replacing "Open design problem…"):
+
+  > The root repository is trusted as the user named it: `repro workspace init <url>` relies on the transport
+  > (HTTPS or SSH) to reach the right server, and pins nothing. Verification of the root is an opt-in. With
+  > `repro workspace init <url> --trust <key-fingerprint>`, or with an HL-1 user or system layer that names an anchor
+  > for the root URL, the anchor is stored in `.repro/` and the root's `[verify]` signer list must be signed by it;
+  > from then on any change to that list must be signed by a key of the previously pinned set.
+
+### Q-1111 — Allow-listed orgs only (2026-12-02)
+
+- Decision: a freshly cloned `.envrc` is auto-trusted only for URL prefixes on a user-level allow-list; every other fresh clone needs explicit trust.
+- Applies to: Inbox entry `re052/new:10` (`questions/inbox/re052-new.md`), and the batch entries it reconciles: `d079/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1111.md`:
+
+  **Draft wording for (c):** "Auto-trust covers only a directory the same command created by cloning, and only when its `url_prefix` is in the user's `[foreign_env] auto_trust_prefixes` (HL-1 user or system layer; never the shared settings file). Every other `.envrc` stays blocked and is listed in the command's report."
+
+### Q-1112 — Account for it now (2026-12-02)
+
+- Decision: the bootstrap trusted base is accounted for now, in the spec and its plan, rather than deferred.
+- Applies to: Inbox entry `re052/new:11` (`questions/inbox/re052-new.md`), and the batch entries it reconciles: `d079/Q3`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1112.md`:
+
+  **Draft wording for (a)+(b)** (append to §"Trusted root"): "The bootstrap is executed by a host Reprobuild, so that executor, the compiler and runtime it was built with, and the kernel it runs on are part of the trusted base alongside `hex0-seed`. The seed-only property covers the binaries the chain produces. The executor leaves the trusted base only through diverse execution: the chain is run again by an executor built independently of the first, and every output must agree byte for byte."
+
+### Q-1114 — Earliest verified onset (2026-12-02)
+
+- Decision: when two voice triggers fire, the one with the earliest verified onset wins.
+- Applies to: Inbox entry `re053/new:2` (`questions/inbox/re053-new.md`), and the batch entries it reconciles: `d082/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1114.md`:
+
+  **Recommendation:** option 1. Drafted wording, appended to `specs/Voice-Apps.md` § Arbitration:
+
+  > Hits of different triggers within one utterance (one VAD segment) are one arbitration, and one utterance starts at most one session. The hub verifies the candidates in the order of their onsets; the first the verifier passes wins, and the others are dropped, their excerpts with them. A trigger word inside the winning excerpt is part of the request the winner receives.
+
+  Gap record once decided: ledger `L-F4` (an integration test of the hub's arbitration).
