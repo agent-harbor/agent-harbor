@@ -1638,6 +1638,16 @@ impl Vault {
             if value.get("name").and_then(|v| v.as_str()) != Some(name) {
                 continue;
             }
+            // An AWS provisioner's secret is for the minting process alone:
+            // this reader serves injectors and brokers, which never see it.
+            let injectable = value
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .and_then(crate::ServiceCredentialKind::parse)
+                .is_none_or(|k| k.is_injectable());
+            if !injectable {
+                continue;
+            }
             let secret = value.get("secret").and_then(|v| v.as_str()).ok_or(
                 VaultError::Malformed("a service credential has no `secret` field"),
             )?;
