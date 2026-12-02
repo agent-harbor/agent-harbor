@@ -183,6 +183,15 @@ pub enum ServiceCredentialKind {
     /// Opaque provider-native bearer token (`bearer_token`); the Figma PAT is
     /// the motivating example.
     BearerToken,
+    /// The long-lived material of an AWS provisioner (`aws_provisioner`; spelt
+    /// `aws-provisioner` in the contract and the CLI, which
+    /// [`Self::parse`] accepts too): an IAM user's access key, or a Roles
+    /// Anywhere certificate and key, from which `ah` mints each launch's
+    /// short-lived STS session (`specs/Cloud-VM-AWS-Account-Contract.md`,
+    /// AWC-AREQ2). It is never injected into a sandbox or a guest: the Extras
+    /// injector and the endpoint brokers refuse it
+    /// ([`Self::is_injectable`]).
+    AwsProvisioner,
 }
 
 impl ServiceCredentialKind {
@@ -192,7 +201,15 @@ impl ServiceCredentialKind {
             Self::ApiKey => "api_key",
             Self::OauthSubscription => "oauth_subscription",
             Self::BearerToken => "bearer_token",
+            Self::AwsProvisioner => "aws_provisioner",
         }
+    }
+
+    /// Whether a secret of this kind may be released to a sandbox or guest
+    /// (an Extra's `inject_as`, the connector broker). Only the minting
+    /// process may read an AWS provisioner's secret.
+    pub fn is_injectable(&self) -> bool {
+        !matches!(self, Self::AwsProvisioner)
     }
 
     /// Parse a snake_case token into a kind. Returns `None` for any spelling
@@ -202,6 +219,7 @@ impl ServiceCredentialKind {
             "api_key" => Some(Self::ApiKey),
             "oauth_subscription" => Some(Self::OauthSubscription),
             "bearer_token" => Some(Self::BearerToken),
+            "aws_provisioner" | "aws-provisioner" => Some(Self::AwsProvisioner),
             _ => None,
         }
     }
