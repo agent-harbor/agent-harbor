@@ -230,7 +230,8 @@ pub fn arm(preflight: &VetoPreflight, layout: &VetoLayout<'_>) -> Result<ArmedVe
             layout.session.display()
         )
     })?;
-    let self_test = EnforcementSelfTest::prepare(layout.session, PREFLIGHT_SHELL)
+    let shell = crate::preflight_shell()?;
+    let self_test = EnforcementSelfTest::prepare(layout.session, &shell)
         .map_err(|e| format!("prepare the enforcement canary: {e}"))?;
     // The writable set a session really has: its workspace, the private
     // `/tmp` and `/dev/shm` the sandbox gives it, and nothing else. The
@@ -276,12 +277,6 @@ pub fn arm(preflight: &VetoPreflight, layout: &VetoLayout<'_>) -> Result<ArmedVe
         policy_summary,
     })
 }
-
-/// `/bin/sh`, the shell the canary runs through. The production self-test
-/// runs through the agent's own shell; the harness's canary runs through the
-/// one every sandbox has, because what it measures is the shim and the
-/// policy, not the shell.
-const PREFLIGHT_SHELL: &str = "/bin/sh";
 
 /// An armed but not yet proven veto. [`finish`](ArmedVeto::finish) turns it
 /// into a [`LiveVeto`] once the canary came back refused.

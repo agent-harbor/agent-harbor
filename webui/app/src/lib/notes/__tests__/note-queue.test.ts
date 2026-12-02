@@ -90,6 +90,18 @@ describe('uploadPendingNotes', () => {
     expect((first.init.body as Blob).type).toBe('audio/wav');
   });
 
+  it('sends the page in focus, when the note has one, and nothing otherwise', async () => {
+    const store = memoryStore([
+      { ...note('a', '2026-11-27T10:00:00Z'), context: '/tasks/42' },
+      note('b', '2026-11-27T10:01:00Z'),
+    ]);
+    const { calls, fetchFn } = recordingFetch(() => 201);
+    await uploadPendingNotes(store, { fetch: fetchFn });
+    const headers = calls.map(c => c.init.headers as Record<string, string>);
+    expect(headers[0]!['X-AH-Note-Context']).toBe('/tasks/42');
+    expect('X-AH-Note-Context' in headers[1]!).toBe(false);
+  });
+
   it('deletes a note from the phone only after the hub acknowledges it', async () => {
     const store = memoryStore([note('a', '2026-11-27T10:00:00Z')]);
     const { fetchFn } = recordingFetch(() => 201);

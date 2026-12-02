@@ -1,4 +1,4 @@
-<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage -->
+<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage IIRC cachable implemened Decentralised ROSHM ROSMCAT ROSMOB chaind decentralised shuold thier -->
 
 <!-- cspell:words omnibox -->
 
@@ -1597,11 +1597,404 @@ read` and the chrome title `No known input required`." For `control-center-error
 
   This finding is waiting in the ledger (F13).
 
-### Q-1082 — block suggestions check coverage; name search gets prefix postings (2026-12-01)
+### Q-1082 — block suggestions check coverage; name search gets edge-prefix postings (2026-12-01)
 
-- Decision: options a1 and b2. Block suggestions offer only blocks within published coverage; name search gets prefix
-  postings, so as-you-type autocomplete works.
-- **Wording pending:** the operator asked "but doesn't the spec already define how the prefix postings should be done?". A fork is checking the spec; if it already defines prefix postings,
-  the drafted wording cites that definition instead of restating it. Do not apply the draft in `Q-1082.md` until the
-  fork's result is recorded here.
-- Applies to: Inbox entry `re050/new:14` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d069/Q5`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Decision: options a1 and b2. Block suggestions offer only blocks inside a published coverage window, read from the
+  coverage metadata the client already holds; name search gets edge-prefix postings so as-you-type autocomplete
+  works. The operator asked whether the spec already defined prefix postings; it does not (§ 5.0a covers hash
+  prefixes only), so the decision adds them, with `minPrefix` 2 and `prefixTopN` 20 published in `meta.json`.
+- Applies to: codetracer-pm `Search-And-Routing.md` § 3 (block suggestions), § 6 (after the shard layout), § 7 and § 8
+  (`prefixName` and `exactName` scores), Page-Descriptions § 9 and § 11, inbox re050 new:14 and d069 Q5.
+- Drafted wording (`Search-And-Routing.md` § 6, from the "Wording for the decision" section of `Q-1082.md`):
+
+  > **Prefix postings.** At build time each normalised term also contributes postings under every prefix of it from
+  > `minPrefix` characters (default 2, published in `meta.json`) up to the full term. A prefix's key is hashed and
+  > sharded exactly like a term, so a query for a typed fragment fetches the one shard its fragment hashes to. Each prefix
+  > keeps only its `prefixTopN` highest-weight postings (default 20, in `meta.json`), with curated labels outranking
+  > self-declared names (§ 6.2), so short prefixes stay bounded. A prefix posting is marked as such, and § 8's
+  > `prefixName` score applies to it; an exact term posting scores `exactName`. A fragment shorter than `minPrefix`
+  > fetches nothing and is shown as not attempted (§ 7, Page-Descriptions § 11's fourth outcome).
+
+  Prior art: edge n-gram indexing
+  (<https://www.elastic.co/guide/en/elasticsearch/reference/current/analysis-edgengram-tokenizer.html>).
+
+### Q-1078 — a truncated comparison says what it saw; the user can ask for the full one (2026-12-01)
+
+- Decision (operator: "OK, but why are we comparing only a prefix here? I think these UI decisions are not particular ly hard. The UI must be honest (it should state what is known - there is a match up to a certain bytes). If the limits are safety measures and a way to produce an useful result faster, the user should be given the option to invoke the full comparison by paying the price for waiting the result."): a project-definition module's "equal" over truncated input is shown as "equal over the
+  first N bytes", never as "equal"; a "different" found inside the prefix is shown as "different". The scratchpad
+  offers "compare in full", which runs the module on the whole values, with the wait shown.
+- Why only a prefix (the operator's question): `MaxExecutableInputBytes` (4096 bytes) and the depth bound 8 are a
+  sandbox safety and latency cap on the tree the host encodes into the module's memory (§ 7.1). The full comparison
+  lifts that cap at the user's request; whether a hard ceiling remains (memory, time) is for the session to state.
+- Applies to: codetracer-pm `spec/Architecture/Project-Definitions.md` § 7 and § 7.1 (and § 8, which gains the case),
+  codetracer `value_comparison.compareWithDefinition` (today it maps a truncated `0` to `cvEqual`), and the inbox
+  entries named in `Q-1078.md`.
+- Drafted wording (§ 7.1, after the truncation sentence):
+
+  > When the host truncated either value, a module's `0` means "equal over what was passed": the scratchpad shows
+  > "equal over the first N bytes", never "equal", and a non-zero result is shown as "different". The scratchpad then
+  > offers "Compare in full", which encodes both whole values, lifting `MaxExecutableInputBytes` and the depth bound
+  > for that one call, and shows the comparison as running until the module answers. A hard ceiling on memory and run
+  > time still applies to the full call; a value beyond it is reported as too large to compare in full.
+
+### Q-1084 — `--range` counts positions in the file by default; a flag selects GEIDs (2026-12-01)
+
+- Decision (operator: "Both can be supported. I think position in file makes more sense as a default because it's going to be faster and these are tools for dumping data primarily"): `--range S:E` selects by position in the file by default, the fastest form for a dumping
+  tool; a flag switches it to GEIDs, with threads merged by the recorded synchronization edges, then by GEID.
+  **The flag name `--range-by geid` (values `position`, the default, and `geid`) is the drafter's proposal.**
+- Applies to: codetracer-pm `spec/CLI/ct-mcr/trace/events.md` High-Level Rules and Options, codetracer-native-recorder
+  `ct_cli/src/ct_cli/trace_cmd.nim` `runTraceEvents` (which must state its position order), inbox re050 new:16 and
+  d069 Q7.
+- Drafted wording (events.md High-Level Rules and the Options table):
+
+  > **What `--range` counts.** By default `--range S:E` selects events by their position in the trace file: the
+  > order in which the file stores them, thread by thread, before any `--thread` filter. With `--range-by geid` it
+  > selects the events whose GEID is in `[S, E)`, merging threads by the recorded synchronization order and ordering
+  > events that no synchronization orders by GEID; every printed line then carries its GEID.
+
+  and a new Options row: `--range-by <position|geid>`, environment `CT_RANGE_BY`, default `position`, "What `--range`
+  counts".
+
+### Q-1086 — Refuse rr/mcr/ttd (2026-12-01)
+
+- Decision: a language with a dedicated recorder takes `db` or `materialized` as its backend; `ct record --backend rr|mcr|ttd` is refused for such a target.
+- Applies to: Inbox entry `re050/new:18` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d070/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1086.md`:
+
+  **Drafted wording for option 1** (replacing the ⚠ paragraph in Backend Selection): "**A language with a dedicated recorder takes `db` or `materialized`, and nothing else.** Both name that language's own recorder, which is what the desktop welcome screen sends. A native value (`rr`, `mcr`, `ttd`) names a mechanism that recorder does not have, and is refused by name, as on the native path." The code change goes to a new issue record or to the Native-Target-Recognition milestones file.
+
+### Q-1087 — One rule in §3.14 (2026-12-01)
+
+- Decision: Build-Output-Pane §3.14 owns the rule for which file declares build tasks; Edit-Mode-Toolbar §3.1 and §3.2 point to it.
+- Applies to: Inbox entry `re050/new:19` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d070/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1087.md`:
+
+  **Recommendation.** Option 3 states one rule in one place and strands nothing: Build-Output-Pane §3.14 owns the task sources; Edit-Mode-Toolbar §3.1/§3.2 points to it. Drafted wording for §3.14: "The task list lives in the PROJECT: a `tasks.json` (`.vscode/tasks.json`, then a root `tasks.json`) task with `group.kind == "build"` and `package.json` `scripts.build` first, then `.codetracer/build.yaml` under the folder Edit mode opened; with none of them there is no task, and the picker says how to add one." `NoBuildTasksText` then names `tasks.json` first. The finding as written (that the message misleads users today) does not hold: the message matches the reader in use.
+
+### Q-1081 — warming starts after the first input on indexable pages (2026-12-01)
+
+- Decision (operator: "After first input sounds good. Our debugger core is also designed to be high cachable, so I hope this is implemened properly. It's supposed to be downloaded only once per version per computer IIRC"): on an indexable transaction page, warming starts after the user's first input, so the
+  SEO rule governs.
+- **Check item for the session:** confirm that `Rendering-And-Delivery.md` states that the debugger core (its JS
+  bundle and the replay WASM) is content-addressed per version and served as immutable (versioned paths,
+  `Cache-Control: public, max-age=31536000, immutable`), so a browser downloads it once per version; and confirm that
+  the built site does so (inspect the response headers and asset paths). If the spec does not say it, add this
+  sentence to § 3.3 with the drafted row below: "The debugger core (bundle and replay WASM) is served from versioned,
+  content-addressed paths as immutable, so a browser downloads each version once." If the site does not do it,
+  record an issue.
+- Applies to: Inbox entry `re050/new:13` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d069/Q4`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1081.md`:
+
+  **Drafted wording, Rendering-And-Delivery §3.3, a row above "Transaction page":**
+
+  > | Indexable entity page (I0–I2, SEO §5) | **No warming at idle.** Pointer over or focus on the Debug action starts the same warming the page's class would get; nothing heavy loads before it (SEO §10.3) |
+
+  The other half of F12 (the sitemap rule of SEO §13) was a wording defect. It is corrected in
+  `045cc8fc`.
+
+### Q-1088 — Entry point decides (2026-12-01)
+
+- Decision: in a native binary with components in more than one language, `primary` is the language of the compilation unit holding the entry point; confidence keeps grading presence.
+- Applies to: Inbox entry `re050/new:20` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d070/Q3`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1088.md`:
+
+  **Drafted wording for option 1** (new paragraph after C1 in §5.3): "**C1n — in a native binary, the entry point names the primary.** When the binary's bytes yield claims for more than one language, `primary` is the language of the compilation unit that defines the entry point, if the debug information names it; the other languages stay in `components[]`. Without that information C1 applies." The recognizer change goes to the NTR-3 milestone as an item.
+
+### Q-1090 — Separate bundle path (2026-12-01)
+
+- Decision: a Noir Studio snapshot's page stays `/s/<id>`, and its immutable bytes are served from a separate path, `/s/<sourceBundleId>/bundle`.
+- Applies to: Inbox entry `re050/new:22` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d070/Q5`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1090.md`:
+
+  **Drafted wording for option 1.** §1b.0 Snapshot row, last column: "Opens the application, which reads one immutable static file, `/s/<sourceBundleId>/bundle`". §1b.1 line: "`/s/<sourceBundleId>/bundle` the immutable bundle it names". §1b.4 cache table: "| `/s/*/bundle` | **Immutable** | `public, max-age=31536000, immutable` |", and the entry document row covers `/s/<id>` itself. The code change goes to an issue record once decided.
+
+### Q-1089 — `paths.dat` records state their kind and lengths explicitly (2026-12-01)
+
+- Decision: each interning record says whether it is qualified or bare and carries explicit lengths, so a path that
+  contains byte 0x1f (which POSIX allows) reads back unchanged; no reader splits a record at 0x1f.
+- Applies to: Inbox entry `re050/new:21` (`questions/inbox/re050-new.md`), and the batch entries it reconciles: `d070/Q4`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. The drafted wording is in that record's "Decision needed" section; the session applies the
+  explicit-kind option from it and updates the Nim reader.
+
+### Q-1091 — Hard round/cost cap (2026-12-01)
+
+- Decision: the agentic design campaign keeps its stall rule as the normal end, and a hard cap on review rounds and cost (`--max-rounds`) ends a concept whose reviewer never converges.
+- Applies to: Inbox entry `re051/new:1` (`questions/inbox/re051-new.md`), and the batch entries it reconciles: `d071/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1091.md`:
+
+  **Drafted wording** (`ah-lib/workflows/design/campaign.md`, after the paragraph quoted above): "Each concept gets at most {{MAX_ROUNDS}} review rounds (`--max-rounds`). A concept that reaches it is presented as it stands, with the reviewer's open notes." Code: `design.ts` passes `MAX_ROUNDS` into the template.
+
+### Q-1092 — Moderate (2026-12-01)
+
+- Decision: when no operator-latency samples exist, the Manager uses the Moderate autonomy class.
+- Applies to: Inbox entry `re051/new:2` (`questions/inbox/re051-new.md`), and the batch entries it reconciles: `d071/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1092.md`:
+
+  **Drafted wording** (`default-autonomy.md` § 1, after the class list): "When the latency is `(not measured)` (no answered request in the sample window), use **Moderate**."
+
+### Q-1094 — Notify; verification pending (2026-12-01)
+
+- Decision: reopening a milestone notifies the milestones admitted on its completion, which keep running, and returns the reopened milestone's own verification entries to `pending`.
+- Applies to: Inbox entry `re051/new:4` (`questions/inbox/re051-new.md`), and the batch entries it reconciles: `d071/Q4`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1094.md`:
+
+  **Drafted wording** (`Task-Details-Review-Sidebar.md` § Reopen Milestone, appended): "Its `*** Verification` entries return to `status: pending`. Milestones admitted on its completion keep running; the reopen notice names them to their campaigns."
+
+### Q-1093 — `:external_prereqs:` gates admission (2026-12-01)
+
+- Decision: option 1, not the recommendation. A milestone is admitted only when every entry of its
+  `:external_prereqs:` is `completed` or `done`, as the property table already says. The scheduler resolves each
+  `<file>#<ID>` reference into the other plan file and checks its status; `ah milestone check` reports an unresolvable
+  or unfinished external prerequisite as blocking.
+- Applies to: Inbox entry `re051/new:3` (`questions/inbox/re051-new.md`), and the batch entries it reconciles: `d071/Q3`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. The scheduler (reading other plan files is not established today) and `ah milestone check` change;
+  FM9 in `milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org` is held back until
+  `Task-Details-Review-Sidebar.milestones.org#RS2` is green, and that plan's statement that `:depends_on:` alone is
+  authoritative changes.
+- Drafted wording (`ah-lib/specs/Milestones-Files.md` § Dependency gating, replacing its first two sentences):
+
+  > Dependency gating uses the extracted list, `:depends_on:` and `:external_prereqs:`. A milestone can start only
+  > when every dependency that names another extracted milestone is `completed` or `done`, and every
+  > `:external_prereqs:` entry (`<file>#<ID>`, resolved relative to the repository) names a milestone whose status is
+  > `completed` or `done`. An entry that does not resolve blocks admission and is reported by `ah milestone check`.
+
+### Q-1300 — ReproOS v1 is the desktop; the other capabilities follow in order (2026-12-01)
+
+- Decision: the recommended option. Sent to spec-writing-d3 on 2026-12-01.
+- Applies to: reprobuild-pm ReproOS vision and the new ReproOS specs (see `Q-1300.md`). Public/private: reproos is public, and this question rests on private reprobuild-pm sources; the answer goes to the private reprobuild-pm specs, and nothing private is cited in a public repository.
+- Drafted wording, verbatim from `Q-1300.md`:
+
+  **Drafted wording for option 1**, replacing the vision's mobile bullet:
+
+  > - The Android-based ReproOS phone (`ReproOS-Mobile.md`) and
+  >   managing existing Android and iOS phones from the desktop
+  >   (`ReproOS-Mobile-Catalog.md`). v1 is desktop +
+  >   workstation; the Android catalog and stock-Android management are the first mobile
+  >   step after it, the native phone follows, and iOS device management after that.
+  > - Hardened mode (`ReproOS-Hardened-Mode.md`) and personal
+  >   cloud services (`ReproOS-Personal-Cloud.md`) are
+  >   post-v1; the installer offers hardened mode only once it has passed its adversarial audit.
+
+### Q-1301 — the ReproOS phone is built on plain AOSP by ReproOS (2026-12-01)
+
+- Decision: option 1, not the recommendation. ReproOS builds plain AOSP itself, with its own keys, for maximum
+  independence. It takes on device trees, security-patch integration and all hardening, since Google no longer
+  maintains Pixel device trees in AOSP. Sent to spec-writing-d3 on 2026-12-01.
+- Applies to: reprobuild-pm `spec/ReproOS-Mobile.md` § "Platform" → "The Android base" and "Supported devices";
+  `milestones/ReproOS-Mobile.milestones.org` ROSMOB-M0 and ROSMOB-M1. Public/private: reproos is public, and this question rests on private reprobuild-pm sources; the answer goes to the private reprobuild-pm specs, and nothing private is cited in a public repository.
+- Drafted wording (replacing the decision block):
+
+  > The platform is built by ReproOS from plain AOSP, reproducibly and with ReproOS's own keys. ReproOS maintains the
+  > device trees, integrates each security patch release and builds its own hardening. Supported devices are those
+  > whose bootloader can be relocked with ReproOS's verified-boot key.
+
+### Q-1302 — broadest app compatibility; repackaged apps preferred; the user decides (2026-12-01)
+
+- Decision (operator: "ReproOS tries to have as broad app compatibility as possible. We prefer repackaging the app (just like we prefer native reprobuild packages in the desktop edition), but we do support any possible means of getting any app that we can deterministically install and manage on the device (similar to our stance regarding third-party desktop packages). Ultimately, the user decides what to install on their device."): the image forces nothing from Google. Apps that ReproOS repackages natively are
+  preferred; any other way of getting an app is supported when ReproOS can install and manage it deterministically
+  (Google's Play apps installed by the user, microG-dependent or store-sourced apps included), as on the desktop
+  with third-party packages. The user decides what is installed. Sent to spec-writing-d3 on 2026-12-01.
+- Applies to: reprobuild-pm `spec/ReproOS-Mobile.md` § "Platform" → "Google services" and the app-catalog sections;
+  the app compatibility corpus of ROSMOB-M1. Public/private: reproos is public, and this question rests on private reprobuild-pm sources; the answer goes to the private reprobuild-pm specs, and nothing private is cited in a public repository.
+- Drafted wording (§ "Google services"):
+
+  > The image carries no Google services. ReproOS aims for the broadest app compatibility: it prefers apps it
+  > repackages itself, as on the desktop, and supports any other way of getting an app that it can install and
+  > manage deterministically, including Google's own Play apps installed by the user. The user decides what is
+  > installed on their device.
+
+### Q-1303 — hardened mode is built on KVM with a minimal Rust VMM (2026-12-01)
+
+- Decision: the recommended option. Sent to spec-writing-d3 on 2026-12-01.
+- Applies to: the ReproOS hardened-mode spec named in `Q-1303.md`. Public/private: reproos is public, and this question rests on private reprobuild-pm sources; the answer goes to the private reprobuild-pm specs, and nothing private is cited in a public repository.
+- Drafted wording, verbatim from `Q-1303.md`:
+
+  **Drafted wording (option 2),** replacing the decision block: "Hardened mode runs each domain as a
+  KVM guest under its own confined minimal Rust virtual-machine monitor. The host kernel keeps only
+  what the host domain needs; network and USB drivers run in device domains. The specific monitor
+  is settled by ROSHM-M1's measurements."
+
+### Q-1304 — Both, one interface (2026-12-01)
+
+- Decision: both hosting models (Metacraft-held and user-held cloud accounts) exist behind one provisioning interface, with the default as the drafted wording gives. Sent to spec-writing-d3 on 2026-12-01.
+- Applies to: the ReproOS specs named in `Q-1304.md`. Public/private: reproos is public, and this question rests on private reprobuild-pm sources; the answer goes to the private reprobuild-pm specs, and nothing private is cited in a public repository.
+- Drafted wording, verbatim from `Q-1304.md`:
+
+  **Drafted wording (option 3):** "Both hosting models exist behind one infra resource. Metacraft-
+  hosted instances run only on confidential VMs of third-party providers and are the default; a
+  user may instead provision into their own provider account."
+
+### Q-1305 — Ben's own identity (2026-12-01)
+
+- Decision: modified apps on a user's iPhone are signed with the user's own Apple identity. Sent to spec-writing-d3 on 2026-12-01.
+- Applies to: the ReproOS specs named in `Q-1305.md`. Public/private: reproos is public, and this question rests on private reprobuild-pm sources; the answer goes to the private reprobuild-pm specs, and nothing private is cited in a public repository.
+- Drafted wording, verbatim from `Q-1305.md`:
+
+  **Drafted wording (option 1),** replacing the decision block: "Apps on a user's iPhone are
+  signed with the user's own Apple identity, held on the controller. A paid developer membership
+  is the supported path; a free personal team works with weekly refreshes and the limits in the
+  table."
+
+### Q-1307 — Own devices only (2026-12-01)
+
+- Decision: the user-defined store may patch and re-sign a proprietary APK only for the user's own devices, within the stated invariants. Sent to spec-writing-d3 on 2026-12-01.
+- Applies to: the ReproOS specs named in `Q-1307.md`. Public/private: reproos is public, and this question rests on private reprobuild-pm sources; the answer goes to the private reprobuild-pm specs, and nothing private is cited in a public repository.
+- Drafted wording, verbatim from `Q-1307.md`:
+
+  **Drafted wording (option 2):** "On `androidStock` the bridge path is a patched and re-signed APK
+  for the user's own devices. The patch may be published; the patched binary never leaves the
+  user's store; the agent refuses a patch that ROSMCAT-I2 forbids."
+
+- **Operator note, 2026-12-01:** "Please note that one of the goals of ReproOS would be to build open-source versions of
+  app that are too difficult to patch due to thier licenses or other restrictions". Goal: where a closed app cannot
+  reasonably be patched (its licence, integrity checks or other restrictions), ReproOS builds an open-source
+  alternative for its catalog. This extends the patched-APK rule above. Sent to spec-writing-d3.
+
+### Q-1306 — Play binaries through the user's own account, as a disclosed opt-in (2026-12-01)
+
+- Decision (operator: "3, but if there is real risk, we shuold make the risky choice an opt-in and disclose the risk"): the catalog's default sources stay non-Play (F-Droid, upstream releases, source builds,
+  APKs pulled from the user's own device). A user may opt in to fetching Play binaries through their own Google
+  account; the opt-in states the risk before it is enabled. Sent to spec-writing-d3 on 2026-12-01.
+- Applies to: reprobuild-pm `spec/ReproOS-Mobile-Catalog.md` Tier 5 (Google Play), the catalog's source settings, the
+  opt-in's consent screen. Public/private: reproos is public, and this question rests on private reprobuild-pm sources; the answer goes to the private reprobuild-pm specs, and nothing private is cited in a public repository.
+- Drafted wording (Mobile-Catalog Tier 5, replacing the decision):
+
+  > By default the catalog does not access Google Play: an app the user has from Play reaches the catalog as an APK
+  > pulled from the user's own device. A user may opt in to fetching apps from Google Play with their own Google
+  > account. Before the opt-in is enabled, ReproOS states its risks: it breaks Google Play's terms of service, it can
+  > get the user's Google account suspended, and it cannot obtain paid apps legitimately. The opt-in can be turned off
+  > at any time, and it applies only to the account the user names.
+
+### Q-1308 — Both; own domain preferred (2026-12-01)
+
+- Decision: a public personal-cloud site may use a Metacraft-provided domain name or the user's own domain, and the user's own domain is preferred. Sent to spec-writing-d3 on 2026-12-01.
+- Applies to: the ReproOS specs named in `Q-1308.md`. Public/private: reproos is public, and this question rests on private reprobuild-pm sources; the answer goes to the private reprobuild-pm specs, and nothing private is cited in a public repository.
+- Drafted wording, verbatim from `Q-1308.md`:
+
+  **Drafted wording (option 3):** "A public service uses a domain the user owns or, if the user
+  prefers, a name under Metacraft's dedicated personal-site domain; beside the latter the UI states
+  that Metacraft controls the name, though not the site."
+
+### Q-1309 — Research milestone now (2026-12-01)
+
+- Decision: the decentralised group VPN technology is chosen by a research milestone started now. Sent to spec-writing-d3 on 2026-12-01.
+- Applies to: the ReproOS specs named in `Q-1309.md`. Public/private: reproos is public, and this question rests on private reprobuild-pm sources; the answer goes to the private reprobuild-pm specs, and nothing private is cited in a public repository.
+- Drafted wording, verbatim from `Q-1309.md`:
+
+  **Drafted wording for option 1** (metacraft-pm `milestones/Shared-VPN-Service.milestones.org`,
+  new milestone): "Decentralised group transport study: evaluate candidates against ROAM-AREQ7's
+  observation and VPN-A6/A7, measure latency and bandwidth cost on the reference desk, and record
+  one recommendation for the operator. No implementation."
+
+- **Operator note, 2026-12-01:** "I also have some existing research on VPNs and metadata-resistant messaging in the chat
+  history of my chatgpt account which can probably be accessed". This is input for the VPN research milestone: the
+  manager retrieves it. It is private and is never quoted in the public reproos repository.
+- **Operator approval, 2026-12-01:** "Read via a browser profile": the operator approved reading their ChatGPT research
+  on VPNs and metadata-resistant messaging read-only through a browser profile. The manager retrieves it for VPN-12.
+
+### Q-1095 — separately built stackable-hooks shims chain their hooks (2026-12-01)
+
+- Decision (operator: "The stackable hooks cooperation protocol should be designed the apps to chaind their hooks. A removed hook then just removes one step from the chain"): nim-stackable-hooks gets a cross-image cooperation protocol. Shims built separately and
+  loaded into one process share one chain per hooked function: each hook calls the next step, and the last step is
+  the original function. Removing a hook unlinks only its own step, in any order, and the chain keeps working; the
+  patch is removed only with the last hook.
+- Applies to: Inbox entry `re051/new:5` (`questions/inbox/re051-new.md`), and the batch entries it reconciles: `d072/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. Deliverables: a ☐ Planned section in `docs/contributors/architecture.md`, a reprobuild-pm
+  milestone for the protocol, and a test that loads two separately built shims hooking one function and removes them
+  in both orders.
+- Drafted wording, option 1 from `Q-1095.md` (it already describes the chain; the session adds the operator's removal
+  rule where the draft is silent):
+
+  **Drafted wording for option 1** (`docs/contributors/architecture.md`, new section after "Core Components"):
+
+  > ## Cross-image cooperation ☐ Planned
+  >
+  > Shims built separately on this framework and loaded into one process share one hook chain per target function. The first shim to hook a target installs the patch. Every later shim joins that target's chain at its priority and installs no patch of its own. `callReal` reaches the original function whichever image installed the patch. A shim may leave the chain in any order. The patch is removed only when the last hook leaves. An image is unloaded only after no thread is executing any of its hook bodies. The chain is published through a process-wide registry whose ABI is versioned. A shim that finds an incompatible registry version does not install, and says so.
+
+### Q-1096 — Serialize, refuse conflicts (2026-12-01)
+
+- Decision: concurrent first consumers of a leased state serialize materialization under a per-record lock, and a conflicting request is refused with an error.
+- Applies to: Inbox entry `re051/new:6` (`questions/inbox/re051-new.md`), and the batch entries it reconciles: `d073/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1096.md`:
+
+  **Drafted wording** (new bullet in §4.6 after "The in-use lock"):
+
+  > - **The materialize lock** (`<record>.materialize`, exclusive, held across the provider calls of one create, update or replace). A consumer whose reuse decision is not "reuse" (no record, or a digest that does not match) takes it before calling the provider, then re-reads the record under it: a record another consumer completed meanwhile is reused. A consumer that would update or replace a state another consumer holds in use does not: it fails, naming the state and the holder. Lock order: in-use, then materialize, then record.
+
+### Q-1097 — Bind to repro (2026-12-01)
+
+- Decision: a run-edge's command dies with `repro` (a process-exit watch or Job Object), so the state's protection ends when the workload ends.
+- Applies to: Inbox entry `re051/new:7` (`questions/inbox/re051-new.md`), and the batch entries it reconciles: `d073/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1097.md`:
+
+  **Drafted wording** (replaces the paragraph "The hold is the `repro` process's, not the command's" in §4.6):
+
+  > The hold is the `repro` process's, and the command does not outlive it: `repro` starts a run-edge's command so that the command is killed when `repro` exits for any reason (Linux `PR_SET_PDEATHSIG` on a process group of its own, macOS a process-exit watch, Windows a Job Object closed with `repro`). So no command runs against a state whose hold has gone. A process the command detaches from that group is not a consumer (above).
+
+### Q-1099 — Own provider, rooted (2026-12-01)
+
+- Decision: a leased record is cleaned up by the provider of the build that made it, and the record is rooted so it stays reapable for its whole life.
+- Applies to: Inbox entry `re051/new:9` (`questions/inbox/re051-new.md`), and the batch entries it reconciles: `d073/Q4`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1099.md`:
+
+  **Drafted wording** (replaces the resolution-order sentence in §4.2):
+
+  > **Resolution order per record:** the provider artifact the record carries first — it is the build that made the resource — then a registration from this session whose attrs fingerprint matches the record's, then neither. A record roots the provider artifact it carries for as long as the record exists, so the artifact cannot be collected while a resource it made is unreaped.
+
+### Q-1101 — Accept the LqStress A/B (2026-12-01)
+
+- Decision: the LqStress A/B (5 of 10 base, 0 of 10 with the rule, 2 of 10 with the mutation) is accepted as the fail-first evidence for the class-initialisation rule.
+- Applies to: Inbox entry `re051/new:11` (`questions/inbox/re051-new.md`), and the batch entries it reconciles: `d074/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1101.md`:
+
+  **Drafted wording for option 1** (§10a.11.6, first bullet): "A fail-first row: a generic class initialised from many threads at once, stopping on 796c665572 by this cause with the rule disabled by the knob. Where no such program replays to the burst, an A/B on a runnable program that counts this stop per arm, with n stated, stands in for it." Status line: "The class-initialisation state rule (§10a.11) is on recorder `agents` (`5dd000ebfd`)."
+
+### Q-1102 — Signed SHA256SUMS (2026-12-01)
+
+- Decision: a Linux portable tarball is authenticated by a `SHA256SUMS` file signed with the existing release key.
+- Applies to: Inbox entry `re052/new:1` (`questions/inbox/re052-new.md`), and the batch entries it reconciles: `d076/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1102.md`:
+
+  **Drafted wording** (Packaging.md, channel 3, and the Content Security table of the repositories guide):
+
+  > Each release publishes `SHA256SUMS` for its portable tarballs and `SHA256SUMS.asc`, a detached signature with the release GPG key (`gpg-key.asc`). A client verifies the signature, then the tarball's digest, before unpacking. `latest/` carries the same two files as the version it points to.
+
+### Q-1100 — the remote dev-session control API requires TLS (2026-12-01)
+
+- Decision: option 2, not the recommendation. `--http-allow-remote` binding stays, but a non-loopback listener
+  serves only TLS; plain `http://` is allowed on loopback only, so the bearer token never crosses the network in
+  clear. **The certificate details are the drafter's proposal:** by default the session generates a self-signed
+  certificate and prints its SHA-256 fingerprint for the client to pin; `--tls-cert` and `--tls-key` supply a
+  user-provided certificate instead.
+- Applies to: Inbox entry `re051/new:10` (`questions/inbox/re051-new.md`), and the batch entries it reconciles: `d073/Q5`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. The control API server, the CLI flags, and the IDE clients that connect remotely (they pin the
+  fingerprint).
+- Drafted wording (replaces the Bind restriction paragraph's last two sentences):
+
+  > Any other host, including `0.0.0.0` and `::`, is refused unless the command also carries
+  > `--http-allow-remote`, and then the listener serves only TLS (`https://`); plain HTTP is never served on a
+  > non-loopback address. Without `--tls-cert` and `--tls-key`, the session generates a self-signed certificate at
+  > start and prints its SHA-256 fingerprint, which a remote client pins; with them, it uses the user's certificate.
+  > The bearer token therefore never crosses the network unencrypted.
+
+### Q-1098 — the certifying run refreshes the lock first, then checks (2026-12-01)
+
+- Decision: the revised option 1. The lock refresh (a re-pin that needs no solve) is the certifying run's first,
+  serial step; the existing before-and-after content-id, `ctime` and sibling checks then cover every edge.
+- Applies to: Inbox entry `re051/new:8` (`questions/inbox/re051-new.md`), and the batch entries it reconciles: `d073/Q3`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. (reprobuild-pm `Test-Certificates.md:564-596`).
+- Drafted wording, from the analysis section of `Q-1098.md`:
+
+  Drafted wording (replaces the ordering sentence at lines 564-568):
+
+  > A lock-update node. When a plan contains at least one certificate-producing node, the engine runs one
+  > lock-update node for the attested repository as the first step of the run, before any edge starts. The
+  > before-run content id and the reference time of the `ctime` rule are taken when it completes, so the whole run
+  > is judged by the before/after check of "One tested state".
+
+  "**It changes no build input.**" then stays true without qualification.
+
+### Q-1103 — `time-to-answer` accepts `auto` (2026-12-01)
+
+- Decision: `time-to-answer` accepts `auto`, with `ConsentBoundary` as the hard floor.
+- Applies to: Inbox entry `re052/new:2` (`questions/inbox/re052-new.md`), and the batch entries it reconciles: `d076/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1103.md`:
+
+  **Drafted wording** (Agent-Question-Automation.md, settings table and timeline):
+
+  > `manager.time-to-answer`: duration, `off`, or `auto` (default `10m`). Under `auto`, a draft whose confidence is _settled by spec_, in a category `auto-answer` permits, is sent as soon as it is prepared; every other draft waits as for `10m`.

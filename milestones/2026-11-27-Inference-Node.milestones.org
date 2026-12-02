@@ -363,3 +363,33 @@
       evict-and-reload cycle through RAM and disk against the recompute
       baseline, and the isolation test (a second tenant sees zero cached
       tokens and no time-to-first-token gap).
+
+** IN12: The LLM executor's node serves a safety classifier beside the hand-run LLM
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IN1
+   :complexity: small
+   :requires: gpu-host
+   :END:
+
+   _Approved 2026-12-01 by ZK (inference-node q25)._
+
+   Voice-Apps' child-safety output gate needs a local classifier
+   (Voice-Apps.md § Child Audiences, item d). Its model fits in the memory
+   the hand-run LLM leaves on one of the LLM executor's GPUs, so the node
+   arrives there ahead of IN7, with this one engine.
+
+*** Deliverables
+    - [ ] The catalog's =qwen3guard-gen-0.6b-q8= (Qwen3Guard-Gen 0.6B,
+          Q8_0 GGUF, about 0.8 GB), pinned by revision and sha256.
+    - [ ] Infra PR: the module on the LLM executor with one =llm= engine
+          serving it on the GPU with room, its GPU budget allowing the
+          hand-run LLM's use of that GPU, and the node's key (one per
+          node, as in IN7).
+    - [ ] Voice-apps gets the URL, model name and key path.
+
+*** Verification
+    - A request without the key gets 401; fixture prompts get the expected
+      "Safety:" verdicts; the hand-run LLM's =/health= and GPU memory are
+      unchanged.
+
