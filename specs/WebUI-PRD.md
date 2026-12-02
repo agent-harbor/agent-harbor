@@ -1947,6 +1947,11 @@ changes both chips and survives a reload, the popup shows both figures, and the
 cards show the compact chip in the same figure and nothing else about money.
 The chips apply [WUI-AREQ1](#wui-areq1): the real cost is the subscription-equivalent
 figure, and the popup labels the API-equivalent one.
+The cost popup also names the account in use, its current limits and when they
+reset, in the two rows the status row's cost popup has
+([SVSB-AREQ17](Session-Viewer-Status-Bar.md#svsb-areq17), operator
+2026-12-02: the runway's purpose was mainly to show which account is in use),
+and a click on its `Account` row opens the account popup (WPAR-AREQ3).
 
 <a id="wpar-areq2"></a>
 

@@ -1,0 +1,82 @@
+#+TITLE: The remote proxy's usage records are lost on a hub restart, or when no device recorder reads them before it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: the 25.3 hub and the fleet's remote proxy (macbook-2012), 2026-12-01; the hub-side account from hub-perf-lead, relayed by the selection-and-accounts manager
+  :area: the hub's ProxyUsageBus (crates/ah-rest-server, POST /api/v1/llm-proxy/usage and GET /api/v1/sessions/{id}/events); crates/llm-api-proxy/src/remote/usage_feed.rs (the sender)
+  :spec: specs/LLM-Request-Capture.md LRC-AREQ1; specs/REST-Service/API.md POST /api/v1/llm-proxy/usage
+  :owner: ah-status-row (the LRC owner; plan milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org, M2f), named by the selection-and-accounts manager 2026-12-01; a design question, not a code change for selection-and-accounts
+  :END:
+
+* Observed
+
+  In the hour 2026-12-01 12:00-13:00Z the proxy counted ~5,650 inference
+  exchanges (=increase(ah_llm_proxy_usage_exchanges_total[1h])=). The hub's
+  exchange records for that hour, read through =ah session traffic --export
+  jsonl= for every session the hub listed as running or ended in the hour (74
+  sessions, 2 unreadable), number 12 (=scripts/proxy_usage_coverage.py=,
+  LSM8 D11).
+
+  The usage feed did not lose them on the way. The proxy's journal for the
+  hour shows 7 failed posts (4 timed out, 3 connection refused), each
+  re-posted, and no queue-full or backlog drop. hub-perf-lead measured the
+  hub's =POST /api/v1/llm-proxy/usage= healthy from 11:57 to 14:08Z (all 2xx,
+  mean 0.1-0.3 s). On 2026-12-01 the hub answered 11,911 posts with 200 and
+  2 with 400; those two batches were final refusals and were dropped
+  (hub-perf-lead is identifying them).
+
+  hub-perf-lead's account of the hub side: the hub's =ProxyUsageBus= is in
+  memory and is emptied by each hub restart, about 6 on 2026-12-01. A record
+  becomes durable only when the session's device recorder reads it as an
+  =llm_usage= event over =GET /sessions/{id}/events=, which records it in the
+  session's history.
+
+* What is already specified
+
+  The LRC spec change 85892f0011 (on =agents=, 2026-11-30) numbers each
+  capture session's usage records. A record lost on a hub restart therefore
+  shows as a missing sequence number, and the reader marks the session's
+  total partial (M2f of milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org
+  tracks that gap). It does *not* recover the lost records, so the question
+  below stays open.
+
+* Expected
+
+  LRC-AREQ1: each LLM request a session makes yields exactly one usage record,
+  and it reaches the live viewer, the =.ahr= and the local daemon whichever
+  proxy serves the session. The spec does not say what happens to a record the
+  hub accepted but no recorder has read when the hub restarts, or to the
+  records of a session with no recorder reading. _Not specified. Proposed:_
+  one of
+
+  1. the hub persists the proxy's usage rows when it accepts them, so a
+     restart loses none and a session with no recorder still has them;
+  2. the proxy keeps each record until the hub reports it forwarded (read by
+     a recorder or persisted), and re-sends the rest after a hub restart;
+  3. accept the loss and document it: proxy usage records are best effort
+     between the hub's acceptance and a recorder's read, and the proxy's own
+     counters (=ah_llm_proxy_usage_*=) are the complete count.
+
+* Separate bugs on the read path
+
+  Reported by main-manager on 2026-12-01 and not evidenced in this issue.
+  Each is a defect of its own, and each needs its own record and fix
+  whichever option above is chosen, because a record a recorder cannot read
+  is lost under option 3 and delayed under options 1 and 2:
+
+  1. A device recorder's =GET /api/v1/sessions/{id}/events= stalls while the
+     hub loads the session's whole history before it serves the live tail
+     (compare issues/2026-11-26-the-cache-warmth-tracker-reads-a-sessions-whole-history-on-its-first-live-event.org,
+     the same pattern on another reader).
+  2. Recorders loop on =404= answers from the same route, so they read
+     nothing for those sessions, and the hub's in-memory records for them are
+     lost at the next restart.
+
+* Related
+
+  - issues/2026-12-01-the-remote-proxys-limit-observation-buffer-stays-full-against-a-slow-hub-and-drops-the-oldest-observations-silently.org (the proxy-side drops of the same hour, in the limit-observation sink)
+  - issues/2026-11-23-the-remote-proxy-drops-usage-records-when-the-hub-is-down-for-longer-than-its-fifteen-second-re-post-window.org (the sender's backlog, M2e)
+  - milestones/2026-11-15-Loss-Metrics.milestones.org LSM8 D11
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org M2f (the missing-sequence gap); LRC spec change 85892f0011

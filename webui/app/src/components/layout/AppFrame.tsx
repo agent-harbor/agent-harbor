@@ -20,6 +20,11 @@ import { Footer } from './Footer';
 export interface AppFrameProps {
   /** The global navigation; a page with its own top bar passes none. */
   navbar?: JSX.Element;
+  /**
+   * Rows of the shell's bottom band above the status bar, as the call bar
+   * (WebUI-PRD.md WCALL-AREQ4). The status bar itself stays one row.
+   */
+  band?: JSX.Element;
   children: JSX.Element;
 }
 
@@ -51,6 +56,7 @@ export function AppFrame(props: AppFrameProps): JSX.Element {
         <main id="main" class="min-h-0 flex-1 overflow-hidden">
           {props.children}
         </main>
+        {props.band}
         <Footer
           slotRef={setElement}
           startSlotRef={setStartElement}

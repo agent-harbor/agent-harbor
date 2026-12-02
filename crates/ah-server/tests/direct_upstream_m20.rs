@@ -4475,3 +4475,477 @@ async fn e2e_the_hubs_manager_answers_a_direct_session_at_its_origin() {
     relay.upstream.shutdown();
     relay.pool.shutdown();
 }
+
+// ---------------------------------------------------------------------------
+// OBS-M16 (l): the registrations a reconnect owes go in bulk
+// (`PUT /api/v1/direct-sessions`, specs/REST-Service/API.md as committed in
+// ada4c67d2151 and a0fa473cca2b on `hub-perf-direct-bulk-spec-wip`).
+//
+// Mocks: a loopback stand-in for the hub, because the hub's bulk route is the
+// hub owner's (roster's Build E) and does not exist yet. The stand-in answers
+// the way the spec says, and records what the daemon sent: how many requests
+// reached it and how large each was, which a real hub cannot say per test.
+// The daemon, its upload worker, the pool and the outbox files are real.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum BulkMode {
+    /// Every entry registered.
+    Accept,
+    /// An id containing `gone` is `gone`, one containing `refused` is
+    /// `refused`, the others registered.
+    Mixed,
+    /// A request of more than this many sessions is `413` with the limit.
+    Limit(usize),
+    /// No bulk route here: `404`.
+    Missing,
+    /// The first bulk request fails as a whole with `503`, writing nothing.
+    FailFirst,
+    /// Every bulk request is a whole-request `401` (an expired credential).
+    Unauthorized,
+    /// Every bulk request is a `400` (malformed: this daemon's bug).
+    Malformed,
+    /// Every bulk request is a whole-request `403`.
+    Forbidden,
+}
+
+#[derive(Default)]
+struct BulkCounts {
+    per_session: AtomicUsize,
+    bulk_requests: AtomicUsize,
+    /// The size of each bulk request the stand-in accepted.
+    accepted_sizes: Mutex<Vec<usize>>,
+    /// The health probe answers `503` while set (a staged outage).
+    unhealthy: std::sync::atomic::AtomicBool,
+}
+
+async fn start_bulk_server(mode: BulkMode, counts: Arc<BulkCounts>) -> String {
+    let per_session = counts.clone();
+    let health = counts.clone();
+    let bulk = counts;
+    let app = Router::new()
+        .route(
+            "/api/v1/healthz",
+            get(move || {
+                let counts = health.clone();
+                async move {
+                    if counts.unhealthy.load(Ordering::SeqCst) {
+                        StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    } else {
+                        axum::Json(serde_json::json!({"status": "ok"})).into_response()
+                    }
+                }
+            }),
+        )
+        .route("/api/v1/metrics/tokens", get(idle_sse))
+        .route("/api/v1/daemon-channel", get(idle_sse))
+        .route(
+            "/api/v1/sessions/:id/direct",
+            put(move || {
+                let counts = per_session.clone();
+                async move {
+                    counts.per_session.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::CREATED,
+                        axum::Json(serde_json::json!({"sessionId": "s", "origin": "o"})),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/v1/direct-sessions",
+            put(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let counts = bulk.clone();
+                async move {
+                    let nth = counts.bulk_requests.fetch_add(1, Ordering::SeqCst);
+                    let sessions = body["sessions"].as_array().cloned().unwrap_or_default();
+                    match mode {
+                        BulkMode::Missing => return StatusCode::NOT_FOUND.into_response(),
+                        BulkMode::Unauthorized => return StatusCode::UNAUTHORIZED.into_response(),
+                        BulkMode::Malformed => return StatusCode::BAD_REQUEST.into_response(),
+                        BulkMode::Forbidden => return StatusCode::FORBIDDEN.into_response(),
+                        BulkMode::FailFirst if nth == 0 => {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        BulkMode::Limit(limit) if sessions.len() > limit => {
+                            return (
+                                StatusCode::PAYLOAD_TOO_LARGE,
+                                axum::Json(serde_json::json!({
+                                    "code": "too_many_sessions",
+                                    "limit": limit,
+                                })),
+                            )
+                                .into_response();
+                        }
+                        _ => {}
+                    }
+                    counts.accepted_sizes.lock().unwrap().push(sessions.len());
+                    let results: Vec<serde_json::Value> = sessions
+                        .iter()
+                        .map(|session| {
+                            let id = session["id"].as_str().unwrap_or_default();
+                            if mode == BulkMode::Mixed && id.contains("gone") {
+                                serde_json::json!({
+                                    "id": id,
+                                    "outcome": "gone",
+                                    "code": "session_deleted",
+                                    "message": "the session was deleted on this server",
+                                })
+                            } else if mode == BulkMode::Mixed && id.contains("refused") {
+                                serde_json::json!({
+                                    "id": id,
+                                    "outcome": "refused",
+                                    "code": "session_conflict",
+                                    "message": "another origin holds the session",
+                                })
+                            } else {
+                                serde_json::json!({
+                                    "id": id,
+                                    "outcome": "registered",
+                                    "handle": {
+                                        "scope": "host",
+                                        "qualifier": "hub",
+                                        "name": id,
+                                        "display": format!("hub:{id}"),
+                                    },
+                                })
+                            }
+                        })
+                        .collect();
+                    axum::Json(serde_json::json!({ "sessions": results })).into_response()
+                }
+            }),
+        )
+        .route(
+            "/api/v1/sessions/:id/recording/append",
+            post(|headers: axum::http::HeaderMap| async move {
+                let last_seq = headers
+                    .get("x-ah-last-event-seq")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or_default();
+                axum::Json(ah_rest_api_contract::RecordingAppendResponse {
+                    acknowledged_seq: last_seq,
+                })
+                .into_response()
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    url
+}
+
+/// A daemon whose live `ids` are all owed to the stand-in when its server joins
+/// the pool, so the first connection's pass sees every one of them.
+struct BulkRun {
+    tmp: tempfile::TempDir,
+    upstream: DirectUpstream,
+    pool: ServerConnectionPool,
+}
+
+async fn bulk_run(ids: &[String], mode: BulkMode, counts: Arc<BulkCounts>) -> BulkRun {
+    let url = start_bulk_server(mode, counts).await;
+    let tmp = tempfile::tempdir().unwrap();
+    for id in ids {
+        write_events(tmp.path(), id, 1);
+    }
+    let pool = empty_pool();
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        fast_config(),
+    );
+    for id in ids {
+        upstream.session_started(id);
+    }
+    pool.reconcile(&catalog_of(&[("hub", &url)], None));
+    BulkRun {
+        tmp,
+        upstream,
+        pool,
+    }
+}
+
+impl BulkRun {
+    fn registered(&self, id: &str) -> bool {
+        read_outbox(self.tmp.path(), id, "hub").is_some_and(|outbox| outbox.is_registered())
+    }
+
+    fn abandoned(&self, id: &str) -> bool {
+        read_outbox(self.tmp.path(), id, "hub").is_some_and(|outbox| outbox.abandoned.is_some())
+    }
+
+    fn finish(self) {
+        self.upstream.shutdown();
+        self.pool.shutdown();
+    }
+}
+
+fn ids(count: usize) -> Vec<String> {
+    (0..count).map(|n| format!("s-{n:03}")).collect()
+}
+
+/// 250 live sessions on one reconnect are 3 requests (100, 100, 50), not 250.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reconnect_registers_250_sessions_in_three_requests() {
+    let _log = TestLog::new("bulk-250");
+    let counts = Arc::new(BulkCounts::default());
+    let all = ids(250);
+    let run = bulk_run(&all, BulkMode::Accept, counts.clone()).await;
+    assert!(
+        wait_until(Duration::from_secs(30), || all
+            .iter()
+            .all(|id| run.registered(id)))
+        .await,
+        "every session is registered"
+    );
+    assert_eq!(*counts.accepted_sizes.lock().unwrap(), vec![100, 100, 50]);
+    assert_eq!(counts.bulk_requests.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        counts.per_session.load(Ordering::SeqCst),
+        0,
+        "no per-session PUT"
+    );
+    run.finish();
+}
+
+/// Each entry's outcome is applied to its own session: registered ones are
+/// registered, a `gone` one and a `refused` one end their upload, and none
+/// fails the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mixed_answer_is_applied_session_by_session() {
+    let _log = TestLog::new("bulk-mixed");
+    let counts = Arc::new(BulkCounts::default());
+    let all: Vec<String> = ["s-a", "s-b", "s-gone-1", "s-refused-1", "s-c", "s-d"]
+        .iter()
+        .map(|id| (*id).to_string())
+        .collect();
+    let run = bulk_run(&all, BulkMode::Mixed, counts.clone()).await;
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            ["s-a", "s-b", "s-c", "s-d"].iter().all(|id| run.registered(id))
+                && run.abandoned("s-gone-1")
+                && run.abandoned("s-refused-1")
+        })
+        .await,
+        "registered ones registered, gone and refused ones given up"
+    );
+    assert!(!run.registered("s-gone-1") && !run.registered("s-refused-1"));
+    assert_eq!(
+        counts.bulk_requests.load(Ordering::SeqCst),
+        1,
+        "one request for all six"
+    );
+    assert_eq!(counts.per_session.load(Ordering::SeqCst), 0);
+    run.finish();
+}
+
+/// A `413` names a smaller limit: the daemon sends the same sessions again in
+/// chunks of that size, and writes nothing twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_413_with_a_smaller_limit_makes_the_daemon_chunk_to_it() {
+    let _log = TestLog::new("bulk-413");
+    let counts = Arc::new(BulkCounts::default());
+    let all = ids(100);
+    let run = bulk_run(&all, BulkMode::Limit(40), counts.clone()).await;
+    assert!(
+        wait_until(Duration::from_secs(20), || all
+            .iter()
+            .all(|id| run.registered(id)))
+        .await,
+        "every session is registered"
+    );
+    assert_eq!(*counts.accepted_sizes.lock().unwrap(), vec![40, 40, 20]);
+    assert_eq!(
+        counts.bulk_requests.load(Ordering::SeqCst),
+        4,
+        "the 413 and three chunks"
+    );
+    assert_eq!(counts.per_session.load(Ordering::SeqCst), 0);
+    run.finish();
+}
+
+/// A server without the route (`404`) is asked once on the connection; every
+/// session then registers on its own, and the bulk route is not tried again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_without_the_route_is_probed_once_and_gets_per_session_puts() {
+    let _log = TestLog::new("bulk-missing");
+    let counts = Arc::new(BulkCounts::default());
+    let all = ids(5);
+    let run = bulk_run(&all, BulkMode::Missing, counts.clone()).await;
+    assert!(
+        wait_until(Duration::from_secs(20), || all
+            .iter()
+            .all(|id| run.registered(id)))
+        .await,
+        "every session is registered on its own"
+    );
+    // More passes happen; none asks the bulk route again.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        counts.bulk_requests.load(Ordering::SeqCst),
+        1,
+        "one probe per connection"
+    );
+    assert_eq!(counts.per_session.load(Ordering::SeqCst), 5);
+    run.finish();
+}
+
+/// A failure of the whole request (`503`) writes nothing; the daemon asks
+/// again under its backoff and the sessions are registered by the next one,
+/// still in bulk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_whole_request_failure_writes_nothing_and_is_retried() {
+    let _log = TestLog::new("bulk-5xx");
+    let counts = Arc::new(BulkCounts::default());
+    let all = ids(8);
+    let run = bulk_run(&all, BulkMode::FailFirst, counts.clone()).await;
+    assert!(
+        wait_until(Duration::from_secs(20), || all
+            .iter()
+            .all(|id| run.registered(id)))
+        .await,
+        "every session is registered after the retry"
+    );
+    assert_eq!(
+        counts.bulk_requests.load(Ordering::SeqCst),
+        2,
+        "the failure and the retry"
+    );
+    assert_eq!(*counts.accepted_sizes.lock().unwrap(), vec![8]);
+    assert_eq!(
+        counts.per_session.load(Ordering::SeqCst),
+        0,
+        "no per-session fallback on a 5xx"
+    );
+    run.finish();
+}
+
+/// An expired credential (`401` to the whole request) is not a missing route:
+/// no session falls back to its own PUT (that would be one failing request per
+/// session), nothing is registered, and the daemon asks again only under its
+/// backoff.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_401_to_the_bulk_request_does_not_become_per_session_puts() {
+    let _log = TestLog::new("bulk-401");
+    let counts = Arc::new(BulkCounts::default());
+    let all = ids(33);
+    let run = bulk_run(&all, BulkMode::Unauthorized, counts.clone()).await;
+    assert!(
+        wait_until(Duration::from_secs(10), || counts
+            .bulk_requests
+            .load(Ordering::SeqCst)
+            >= 1)
+        .await,
+        "the bulk request is made"
+    );
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert_eq!(
+        counts.per_session.load(Ordering::SeqCst),
+        0,
+        "no per-session flood"
+    );
+    assert!(
+        all.iter().all(|id| !run.registered(id)),
+        "nothing registered"
+    );
+    let asked = counts.bulk_requests.load(Ordering::SeqCst);
+    assert!(
+        asked <= 8,
+        "asked again only under the backoff, not once per pass ({asked} requests in ~1.2 s)"
+    );
+    run.finish();
+}
+
+/// A `400` is this daemon's own bug: the sessions still register, each on its
+/// own, for this connection, and the bulk route is asked once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_400_to_the_bulk_request_registers_per_session_for_the_connection() {
+    let _log = TestLog::new("bulk-400");
+    let counts = Arc::new(BulkCounts::default());
+    let all = ids(4);
+    let run = bulk_run(&all, BulkMode::Malformed, counts.clone()).await;
+    assert!(
+        wait_until(Duration::from_secs(20), || all
+            .iter()
+            .all(|id| run.registered(id)))
+        .await,
+        "every session is registered on its own"
+    );
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        counts.bulk_requests.load(Ordering::SeqCst),
+        1,
+        "asked once per connection"
+    );
+    assert_eq!(counts.per_session.load(Ordering::SeqCst), 4);
+    run.finish();
+}
+
+/// A whole-request `403` (valid credential, not allowed) is not retried: one
+/// request on the connection, no per-session PUT, nothing abandoned, and the
+/// next connection asks once more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_403_to_the_bulk_request_ends_registering_for_the_connection_only() {
+    let _log = TestLog::new("bulk-403");
+    let counts = Arc::new(BulkCounts::default());
+    let all = ids(6);
+    let run = bulk_run(&all, BulkMode::Forbidden, counts.clone()).await;
+    assert!(
+        wait_until(Duration::from_secs(10), || counts
+            .bulk_requests
+            .load(Ordering::SeqCst)
+            >= 1)
+        .await
+    );
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert_eq!(
+        counts.bulk_requests.load(Ordering::SeqCst),
+        1,
+        "exactly one request"
+    );
+    assert_eq!(
+        counts.per_session.load(Ordering::SeqCst),
+        0,
+        "no per-session PUT"
+    );
+    assert!(
+        all.iter().all(|id| !run.registered(id) && !run.abandoned(id)),
+        "nothing registered, nothing given up for good"
+    );
+    // A new connection: the hub goes unreachable and comes back.
+    let connects = run.pool.status().iter().map(|status| status.connects).max().unwrap_or(0);
+    counts.unhealthy.store(true, Ordering::SeqCst);
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            run.pool
+                .status()
+                .iter()
+                .any(|status| status.state != ah_server::server_pool::ConnectionState::Online)
+        })
+        .await,
+        "the pool notices the outage"
+    );
+    counts.unhealthy.store(false, Ordering::SeqCst);
+    assert!(
+        wait_until(Duration::from_secs(30), || {
+            run.pool.status().iter().any(|status| status.connects > connects)
+        })
+        .await,
+        "the pool connects again"
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || counts
+            .bulk_requests
+            .load(Ordering::SeqCst)
+            >= 2)
+        .await,
+        "the next connection asks again"
+    );
+    run.finish();
+}
