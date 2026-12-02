@@ -3482,6 +3482,11 @@ Starting-point selection and warm-cache policy
 | `starting-point.tracked-refs`            | `[[...]]`                         | Refs kept warm (project, repo-url, ref, execution-environments, refresh-cadence, stale-after, retention)     | —                                      |
 | `starting-point.local-vm-image-launcher` | table                             | `enabled` (false), `qemu-base-dir` (path, `~/.ah-vm/qemu`)                                                   | disabled                               |
 
+`[status:proposed]` A `tracked-refs` entry for a `local-host` /
+`filesystem-snapshot` environment gains `checkout`,
+`debounce`, `rebuild`, `build-timeout`, `build-limits` and `resource-lease`
+([Session Starting Points § Planned Changes: Filesystem-Snapshot Maintenance for `local-sandbox` Starting Points](Session-Starting-Points.md#planned-changes-filesystem-snapshot-maintenance-for-local-sandbox-starting-points)).
+
 ### `[fleetctl]` Section and `[[fleet-followers]]`
 
 `fleetctl` driver defaults (`FleetCtlConfig`, `crates/ah-config-types/src/fleetctl.rs`):

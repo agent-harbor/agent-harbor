@@ -1,8 +1,10 @@
 ---
 title: Session Starting Points
 status: Draft, Partially Implemented
-last_updated: 2026-06-30
+last_updated: 2026-12-02
 ---
+
+<!-- cspell:words runquota -->
 
 # Session Starting Points
 
@@ -529,6 +531,11 @@ worker, started beside this one and, like it, only when configured
 schedule it reads the heads the workspace feed's commit sweep recorded, runs a
 pass after every sweep, and backs off failures with the same policy (one
 minute, doubled per further failure, at most thirty).
+
+The loop builds image-backed Layer-4 artifacts only (`devcontainer`/`oci-image`
+and `local-vm`/`local-vm-image`). Keeping a host filesystem-snapshot clean build
+current for `local-sandbox` jobs is proposed in
+[Planned Changes: Filesystem-Snapshot Maintenance for `local-sandbox` Starting Points](#planned-changes-filesystem-snapshot-maintenance-for-local-sandbox-starting-points).
 
 ### Image Artifact Cleanup
 
@@ -1182,7 +1189,10 @@ Current implementation notes:
 - The fully automated tracked-branch maintenance loop is not yet implemented.
   Current VM/devcontainer Layer 4 images are materialized on demand by
   explicit CLI/session paths, not continuously refreshed by the server for a
-  project-configured branch set.
+  project-configured branch set. Host filesystem-snapshot clean builds for
+  `local-sandbox` jobs are not maintained at all: the command-backed builder
+  refuses that target. Their maintenance is a proposed planned change
+  ([below](#planned-changes-filesystem-snapshot-maintenance-for-local-sandbox-starting-points)).
 - The cloud reusable-image adapter model is specified here as of 2026-06-30.
   REST task launch has a `cloud-vm-image` route for the supported cloud
   orchestrator ids. As of NSP10 (2026-11-15) an exactly selected `aws-ec2`
@@ -1245,3 +1255,343 @@ clones materialize only the selected closure. See
 monorepo included), declare how their caches are produced and combined (composable
 or whole-workspace only), let sessions contract them, and deliver them as bundles
 to targets without images. See [Named Starting Points](Named-Starting-Points.md).
+
+## Planned Changes: Filesystem-Snapshot Maintenance for `local-sandbox` Starting Points
+
+> **Status:** `[status:proposed]`. Not approved and not implemented. Every
+> requirement in this section is proposed until a developer approves it.
+
+Serves: [Direct-Sandbox-Launch § Starting a job from a starting point](REST-Service/Direct-Sandbox-Launch.md#starting-a-job-from-a-starting-point).
+That section makes freshness of a ref-resolved starting point the job of
+[tracked branch maintenance](#tracked-branch-maintenance) and forbids a launch
+to build inline. A runner pool that launches `local-sandbox` jobs with
+`"startingPoint": { "repo", "ref", "kind": "clean-build" }` therefore needs that
+loop to keep a host filesystem-snapshot clean build current, and today it
+cannot: the command-backed builder supports only `devcontainer`/`oci-image` and
+`local-vm`/`local-vm-image` and refuses every other target (`backend_for_request`,
+[`branch_maintenance_command_builder.rs:182-221`](../crates/ah-rest-server/src/branch_maintenance_command_builder.rs)).
+
+The change adds a third target to the **same** maintenance model: the same key,
+worker, service, catalog, backoff, status and child-command bridge. It adds no
+parallel loop. Where the existing paths already settle a question, this section
+says only that the answer applies unchanged.
+
+### What is maintained
+
+- ☐ `[status:proposed]` **Target.** A `starting-point.tracked-refs` entry whose
+  execution environment has `kind = "local-host"` and
+  `artifact-kind = "filesystem-snapshot"` is maintained as a **clean-build**
+  host starting point. Its key is the existing `BranchMaintenanceKey`
+  `(project, repo-url, ref, environment, architecture, artifact-kind)`
+  ([`branch_maintenance.rs:31-87`](../crates/ah-starting-point/src/branch_maintenance.rs)).
+  The environment name is `local-sandbox`. An entry whose `os`/`arch` is not
+  the host's (`StartingPointArchitecture::current()`) is rejected at startup.
+- ☐ `[status:proposed]` **Where it is written.** The starting point is created
+  in the store from which the `local-sandbox` substrate resolves jobs: the
+  daemon database, default tenant and branching snapshot provider that
+  `daemon_starting_points` opens
+  ([`crates/ah-cli/src/sandbox_jobs.rs:129-185`](../crates/ah-cli/src/sandbox_jobs.rs)).
+  When that function reports starting points unsupported, the server refuses a
+  `local-host` tracked ref at startup with the same reason. It never maintains
+  a store that no job reads.
+- ☐ `[status:proposed]` **Checkout.** `repo-url` stays the repository identity
+  that jobs name in `startingPoint.repo`. A `local-host` entry also names
+  `checkout`: an existing Git checkout of that repository on the filesystem the
+  branching provider snapshots. Maintenance fetches the tracked ref into the
+  checkout. Today resolution of a local path only runs `git rev-parse`
+  ([`branch_maintenance.rs:900-935`](../crates/ah-starting-point/src/branch_maintenance.rs)).
+  The published record's `repo_url` is `repo-url`, never the checkout path, so
+  that `ProviderStartingPointSource::resolve` finds it with `list(repo)`
+  ([`sandbox_jobs/starting_points.rs:230-279`](../crates/ah-rest-server/src/sandbox_jobs/starting_points.rs)).
+- ☐ `[status:proposed]` **One seed repository per pool.** A pool's starting
+  point is keyed by repository, commit and kind, like every host starting
+  point. Each pool uses its own seed repository, so one tracked-ref entry
+  maintains one seed. The filesystem (dataset) holding the checkout is
+  configuration. This spec does not name it.
+- ☐ `[status:proposed]` **Build command from the seed repository.** The
+  build command is `[starting-point] build-command` from the seed repository's
+  `<repo>/.agents/config.toml` (repo scope, [Configuration](Configuration.md)),
+  read at the resolved commit. The server's configuration names no command. A
+  commit whose file names none fails the build, and nothing is published.
+  `issues/2026-11-17-the-starting-point-catalog-takes-definitions-from-a-workspace-file-layer-of-any-trust-tier.org`
+  records why a command from an in-tree file is untrusted input. Here the
+  operator's tracked-ref entry, in the server's trusted configuration, is the
+  decision to run that repository's command, and only the command is read
+  from the file: no other key from it affects maintenance. The repository's
+  code runs in any case, because a build command evaluates the repository. The
+  sandbox described below is what confines it.
+- ☐ `[status:proposed]` **Records carry the ref.** A maintained clean build
+  records the tracked ref as its artifact's `source_ref` and `local-host` as its
+  execution environment. Today a host clean build records no `source_ref`
+  (`completed_starting_point_from_snapshot`,
+  [`host_fs.rs:1254-1289`](../crates/ah-starting-point/src/host_fs.rs)), so a
+  ref-form job launch can match it only by commit.
+- ☐ `[status:proposed]` **Catalog.** `DbLayer4ArtifactCatalog` matches such
+  records for `local-host` keys: clean-build kind, `filesystem-snapshot`
+  artifact and the key's provider kind. Today it considers image-backed Layer-4
+  records only (`record_matches_branch_maintenance_key` through
+  `image_backed_layer4_record`,
+  [`branch_maintenance_catalog.rs:90-97`](../crates/ah-rest-server/src/branch_maintenance_catalog.rs)).
+
+### What triggers a refresh
+
+- ☐ `[status:proposed]` **The existing triggers, unchanged.** The scheduled
+  pass runs every `refresh-cadence` (default 15 min,
+  [`branch_maintenance.rs:109-134`](../crates/ah-starting-point/src/branch_maintenance.rs),
+  started at [`server.rs:4564-4590`](../crates/ah-rest-server/src/server.rs)).
+  It polls the ref and builds only when no valid artifact exists for the
+  resolved commit (`find_valid_artifact`). The repository webhook
+  `POST /api/v1/starting-points/branch-maintenance/webhook` and the manual
+  `.../refresh` trigger a pass at once. Polling is the guaranteed path; the
+  webhook only shortens latency. A pool that wants a refresh within minutes
+  lowers `refresh-cadence` or wires the webhook.
+- ☐ `[status:proposed]` **Debounce.** A webhook or manual trigger for a key
+  starts its pass after `debounce` (default `30s`) passes with no further
+  trigger for that key, so a burst of pushes resolves the ref once. A trigger
+  that arrives while the key's build runs does not queue a build of its own.
+  It marks the key, and when the build ends exactly one follow-up pass runs and
+  resolves the head current at that moment, skipping intermediate commits. This
+  replaces, for every kind of key, the present behaviour in which each waiter
+  serialized on the key's lock runs a full refresh after the owner
+  ([`branch_maintenance.rs:446-454`](../crates/ah-starting-point/src/branch_maintenance.rs)).
+- ☐ `[status:proposed]` **Age.** As for image targets, `stale-after` (default
+  2 h) rebuilds an unchanged commit once its current build is older than that.
+  A job's `maxAgeSeconds` is compared with the starting point's creation time,
+  so an operator sets `stale-after` below the smallest `maxAgeSeconds` that its
+  pools use.
+
+### How the clean build runs
+
+- ☐ `[status:proposed]` **Bridge.** `CommandBackedLayer4ArtifactBuilder` gains
+  a `(LocalHost, FilesystemSnapshot)` arm. Like the existing arms, it spawns
+  this executable as a child with the server's secrets scrubbed and hands over
+  only the starting-point database
+  ([`branch_maintenance_command_builder.rs:243-268, 437-452`](../crates/ah-rest-server/src/branch_maintenance_command_builder.rs)).
+  The child is
+  `ah starting-points create <checkout> --json --commit <resolved> --source-ref <ref> --repo-url <repo-url> --sandbox static`.
+  The child reads the build command from the checked-out commit's
+  `.agents/config.toml`.
+  Its JSON summary is parsed with the same commit-mismatch check as
+  `parse_starting_point_summary` (lines 312-378).
+- ☐ `[status:proposed]` **Base.** The build starts from a fresh writable
+  branch of a snapshot, never from a live tree. The base is chosen in the order
+  `create_clean_build_zfs` already uses
+  ([`host_fs.rs:1004-1022`](../crates/ah-starting-point/src/host_fs.rs)),
+  which is the default advance rule of [Clean Starting Points](#clean-starting-points):
+  1. a clean clone of the target commit, when one exists;
+  2. otherwise the nearest published clean build whose commit is an ancestor
+     (incremental: check out the new commit, keep the untracked build outputs
+     and the warm cache, run the command);
+  3. otherwise a new clean clone (a build from scratch).
+
+  A force-pushed ref therefore rebuilds from scratch. `rebuild = "clean"` on
+  the entry always starts from a clean clone.
+
+- ☐ `[status:proposed]` **Sandbox.** Only the build command runs confined; the
+  child performs the snapshot operations outside the sandbox. The command runs
+  in the Linux static-mode sandbox used for `local-sandbox` jobs
+  ([Local Sandboxing on Linux §5.4.1](Sandboxing/Local-Sandboxing-on-Linux.md)).
+  The candidate workspace and a private `/tmp` are the only writable paths.
+  Agent Harbor's state is hidden. `HOME` is a fresh directory inside the
+  candidate. Network access is the job default, because fetching is the point
+  of a warm build. No repository credential is released, as for named
+  starting-point maintenance. Today a host clean build runs its command
+  unconfined ([`host_fs.rs:1066-1090`](../crates/ah-starting-point/src/host_fs.rs));
+  without `--sandbox static` that behaviour is unchanged for an interactive
+  `ah starting-points create`.
+- ☐ `[status:proposed]` **Identity.** The build runs as the daemon's own
+  account, the account to which the snapshots daemon delegates the dataset. It
+  is never elevated and holds no privilege that a job lacks. Snapshot and clone
+  operations go through the snapshots daemon as they do today. As with named
+  starting-point maintenance, a multi-tenant server does not run these builds.
+- ☐ `[status:proposed]` **Limits.** `build-timeout` (default `1h`) kills the
+  build's process tree and fails the build. `build-limits` sets the cgroup v2
+  `memory-max`, `cpu-max` and `pids-max` of the sandbox; when it is unset, the
+  static sandbox's defaults apply. A build that exceeds a limit fails.
+- ☐ `[status:proposed]` **Host lease.** When the entry sets
+  `resource-lease = { runquota = "<profile>" }`, the child acquires a lease
+  from the host's RunQuota daemon before it allocates the candidate, and holds
+  it until the build command exits. While it waits for the lease the key is
+  in flight (`waiting-for-lease`), not failed. When a configured lease cannot
+  be obtained, for example because no daemon runs, the build fails. It never
+  runs unleased.
+
+### Publication
+
+- ☐ `[status:proposed]` **Atomic switch.** The candidate is allocated under a
+  write-ahead intent. One transaction publishes it by inserting the
+  starting-point record together with its exact snapshot closure
+  (`allocate_zfs_starting_point_candidate`, `publish_zfs_starting_point`,
+  [`host_fs.rs:591-656`](../crates/ah-starting-point/src/host_fs.rs)). An
+  unpublished candidate is never listed. Job resolution takes the newest
+  matching record by creation time (`select_newest_for_ref`,
+  [`sandbox_jobs/starting_points.rs:155-168`](../crates/ah-rest-server/src/sandbox_jobs/starting_points.rs)),
+  so the commit of that transaction is the moment new launches switch, and the
+  record's creation time is its publication time. The other branching
+  providers (Btrfs, AgentHarborFS) follow the same rule: the record is
+  inserted only after the snapshot is complete.
+- ☐ `[status:proposed]` **Running jobs.** A job that is already running keeps
+  its own branch of the previous snapshot. That snapshot is in use, so it is
+  neither evicted nor deleted while the job's branch exists
+  (Direct-Sandbox-Launch, "Cleanup").
+
+### Retention and garbage collection
+
+- ☐ `[status:proposed]` **Old builds.** After each publication, maintenance
+  deletes the key's maintained clean builds beyond the newest
+  `retention.keep-successful` (default `2`) and, when `retention.max-age` is
+  set, those older than it. Keeping two lets a launch that resolved just before
+  the switch still branch. It deletes the clean clones it made as bases too,
+  except the newest. A starting point that is in use is skipped and retried on
+  the next pass. [LRU eviction](#lru-eviction) never chooses the current
+  maintained starting point.
+- ☐ `[status:proposed]` **Warm cache.** The warm cache the build writes, such
+  as the directory a job later uses as `XDG_CACHE_HOME`, must lie inside the
+  checkout. It is then captured, versioned, branched and retired with the
+  snapshot. Agent Harbor keeps no separate warm-cache store and does not set a
+  job's environment from it; the pool's launch request does.
+- ☐ `[status:proposed]` **Abandoned candidates.** A failed or crashed
+  candidate is never published, and the existing intent recovery reclaims it.
+
+### Failure handling
+
+- ☐ `[status:proposed]` A failed build publishes nothing. Causes include a
+  non-zero exit, a timeout, a limit, a lease, and a fetch, snapshot or
+  publication error. The previous starting point stays current. The failure
+  is recorded in the key's status with its diagnostic redacted, backs off
+  from one minute, doubled up to thirty
+  (`backoff_for_failure`, [`branch_maintenance.rs:779`](../crates/ah-starting-point/src/branch_maintenance.rs)),
+  and is logged at `warn`. There is no other fallback. Once the previous
+  starting point is older than a job's `maxAgeSeconds`, that launch answers
+  `422 starting-point-unavailable` as already specified. A pool therefore sees
+  cold-start refusals rather than stale or empty workspaces it cannot tell
+  apart from warm ones.
+
+### Concurrency
+
+- ☐ `[status:proposed]` The existing key lock allows one build per key.
+  Builds of different keys run one at a time per server
+  (`max-concurrent-builds`, default `1`). When a RunQuota lease is configured,
+  the lease arbitrates between servers on the host.
+
+### Observability
+
+- ☐ `[status:proposed]` **Status.** For each key,
+  `GET .../branch-maintenance/status` adds the current publication
+  (`snapshotId`, `sourceCommit`, `publishedAt`, `ageSeconds`), the last build
+  (`base`: `clean-clone` | `incremental` | `scratch`; `durationMs`,
+  `leaseWaitMs`, `logPath`) and the `waiting-for-lease` outcome.
+- ☐ `[status:proposed]` **Logs.** One `info` event when a build starts and one
+  when it ends, with the key, commit, base snapshot, outcome and duration. The
+  build command's full output goes to a log per attempt under the daemon state
+  directory, of which the last ten per key are kept. The status carries a
+  2 KiB excerpt of it (`output_excerpt`).
+- ☐ `[status:proposed]` **Metrics**, on the server's metrics listener:
+  `ah_hub_starting_point_maintenance_builds_total{outcome}`,
+  `ah_hub_starting_point_maintenance_build_duration_seconds`,
+  `ah_hub_starting_point_maintenance_lease_wait_seconds`, and the gauge
+  `ah_hub_starting_point_current_age_seconds{project,ref,environment}`. The
+  configured tracked refs bound the gauge's label set.
+
+### Configuration
+
+The new keys belong to a `starting-point.tracked-refs` entry. They apply only
+to `local-host` environments, and an entry that sets them for another
+environment is refused.
+
+```toml
+[[starting-point.tracked-refs]]
+project = "ci-seed"
+repo-url = "https://example.invalid/org/ci-seed"
+ref = "refs/heads/main"
+refresh-cadence = "5m"
+stale-after = "12h"
+retention = { keep-successful = 2 }
+checkout = "/path/on/the/snapshotted/filesystem/ci-seed"   # proposed
+debounce = "30s"                                           # proposed
+rebuild = "incremental"                                    # proposed: incremental | clean
+build-timeout = "1h"                                       # proposed
+build-limits = { memory-max = "16G", cpu-max = "8", pids-max = 4096 }  # proposed
+resource-lease = { runquota = "starting-point-build" }     # proposed, optional
+execution-environments = [
+  { kind = "local-host", name = "local-sandbox", os = "linux", arch = "x86_64", artifact-kind = "filesystem-snapshot" },
+]
+```
+
+### Gating tests
+
+Each test fails before the change, because the builder refuses the target or
+the behaviour is absent, and passes after it. The real-ZFS tests run on the ZFS
+test dataset through the snapshots daemon and fail, naming the remedy, when
+either is missing
+([Test Filesystem § Real-ZFS tests stay on the test dataset](Test-Filesystem.md#real-zfs-tests-stay-on-the-test-dataset)),
+as `e2e_nsp3_tracked_ref_move_refreshes_without_operator_steps` does. On hosts
+without ZFS the same scenarios run over the in-memory AgentHarborFS provider
+that the AH5 job tests use
+(`crates/ah-rest-server/src/sandbox_jobs/tests/starting_points_agentharborfs.rs`).
+
+- ☐ Unit, `crates/ah-rest-server/src/branch_maintenance_command_builder.rs`:
+  `command_builder_invokes_sandboxed_clean_build_for_local_host_filesystem_snapshot`
+  checks the exact argv, the checkout as working directory, the scrubbed
+  environment and the database handoff;
+  `command_builder_refuses_local_host_without_checkout`
+  checks that no command is spawned; `local_host_clean_build_reads_build_command_from_seed_repo_config`
+  (`crates/ah-cli/src/starting_points.rs`) checks that the command comes
+  from the commit's `.agents/config.toml` and that a commit without one fails
+  and publishes nothing. The existing
+  `command_builder_fails_closed_for_unsupported_environment_artifact_kind`
+  keeps its cloud case.
+- ☐ Unit, `crates/ah-starting-point/src/branch_maintenance.rs`:
+  `triggers_during_an_in_flight_build_coalesce_into_one_follow_up_pass` and
+  `a_burst_of_triggers_within_the_debounce_window_resolves_once`.
+- ☐ Unit, `crates/ah-rest-server/src/branch_maintenance_catalog.rs`:
+  `catalog_matches_published_host_clean_build_by_source_ref_and_provider`.
+- ☐ Unit, `crates/ah-starting-point/src/host_fs.rs`:
+  `maintained_clean_build_records_its_tracked_ref`.
+- ☐ Integration, real ZFS on Linux,
+  `crates/ah-rest-server/tests/local_sandbox_starting_point_maintenance_e2e.rs`.
+  The production server and daemon run against real Git with a bare `file://`
+  remote and no mocks. The test only pushes refs and waits on observable state.
+  - `e2e_local_sandbox_ref_move_publishes_clean_build_and_jobs_resolve_it`: a
+    push yields a new publication, and a ref-form job launch echoes the new
+    `sourceCommit` and sees the warm-cache file the build wrote. Vacuity guard:
+    the build counter moved. Negative control:
+    `e2e_local_sandbox_unrelated_ref_move_builds_nothing`.
+  - `e2e_local_sandbox_running_job_keeps_previous_starting_point`: a job
+    started before the publication reads the old content to its end, a job
+    started after reads the new, and the old snapshot is deleted only after the
+    first job exits.
+  - `e2e_local_sandbox_failed_build_keeps_previous_then_max_age_yields_422`.
+  - `e2e_local_sandbox_build_is_confined_and_inherits_no_secret`: the build
+    command's attempts to write `$HOME` outside the candidate and to read the
+    daemon database fail, and a server secret is absent from its environment.
+  - `e2e_local_sandbox_build_timeout_and_memory_limit_fail_the_build`.
+  - `e2e_local_sandbox_retention_keeps_in_use_and_retires_unused`.
+  - `e2e_local_sandbox_crash_before_publication_keeps_previous_and_reclaims_candidate`,
+    using an abort point before the publication transaction, as NSP3 does.
+  - `e2e_local_sandbox_build_holds_a_runquota_lease`, against a real RunQuota
+    daemon that the test starts.
+- ☐ Integration, AgentHarborFS on every OS:
+  `agentharborfs_ref_move_publishes_clean_build_and_jobs_resolve_it` and
+  `agentharborfs_failed_build_keeps_previous_starting_point`.
+
+### Open questions
+
+- **Decision needed (operator).** The Nix store paths that a warm build
+  realizes live outside the snapshot. Who holds their garbage-collection
+  roots? Option A: the build command writes roots into the checkout, and they
+  then point into clones that disappear. Option B: Agent Harbor registers a
+  root per publication and drops it on retirement. Option C: the host's
+  garbage-collection policy alone.
+- **Decision needed (developer).** Reading the build command from the seed
+  repository's `.agents/config.toml` treats the operator's tracked-ref entry as
+  consent to run that repository's command. The interim rule for named
+  starting points refuses commands from an untrusted in-tree layer (issue of
+  2026-11-17). Confirm that a tracked-ref entry is sufficient trust here, or
+  require the command to come from a commit the operator has accepted.
+- **Decision needed (developer).** The RunQuota client interface, the meaning
+  of the lease profile that `resource-lease` names, and whether a host that
+  provides RunQuota leases every maintenance build by default.
+- **Decision needed (developer).** Whether a clean rebuild should also run
+  periodically, every N incremental generations, to bound the drift of a seed
+  that only ever advances incrementally.
