@@ -356,13 +356,9 @@ impl AccountLimitsView {
             inner.probe.started_at = Some(Instant::now());
         }
         let view = Arc::clone(self);
-        let url =
-            crate::wait_facts_watch::read_only_url(&state.db.pool().connect_options().database_url);
+        let db = Arc::clone(&state.db);
         tokio::spawn(async move {
-            let version = match url {
-                Some(url) => view.read_data_version(&url).await,
-                None => None,
-            };
+            let version = view.read_data_version(&db).await;
             let mut inner = lock(&view.inner);
             inner.probe.running = false;
             let Some(version) = version else {
@@ -377,42 +373,22 @@ impl AccountLimitsView {
         });
     }
 
-    /// `PRAGMA data_version` on the probe's own read-only connection, opened
-    /// on first use with statement logging off; `None` when it cannot be read
-    /// (logged; the next probe tries again).
-    async fn read_data_version(&self, url: &str) -> Option<i64> {
+    /// `PRAGMA data_version` on the probe's own read-only connection
+    /// ([`ah_local_db::Database::side_read_connection`]: keyed like the
+    /// database's pools, statement logging off), opened on first use; `None`
+    /// when it cannot be read (logged; the next probe tries again).
+    ///
+    /// Production 0.6.18 HF9: the connection used to be built from the
+    /// database URL alone, so on an encrypted `daemon.sqlite` (SDS3) it opened
+    /// unkeyed and every probe failed with "file is not a database".
+    pub(crate) async fn read_data_version(&self, db: &ah_local_db::Database) -> Option<i64> {
         let existing = lock(&self.inner).probe.connection.clone();
         let connection = match existing {
             Some(connection) => connection,
             None => {
-                let options =
-                    match <sqlx::any::AnyConnectOptions as std::str::FromStr>::from_str(url) {
-                        Ok(options) => sqlx::ConnectOptions::disable_statement_logging(options),
-                        Err(error) => {
-                            tracing::warn!("account limits view: the probe's URL: {error:#}");
-                            return None;
-                        }
-                    };
-                let opened = sqlx::any::AnyPoolOptions::new()
-                    .max_connections(1)
-                    .min_connections(1)
-                    .idle_timeout(None)
-                    .max_lifetime(None)
-                    .acquire_timeout(Duration::from_secs(5))
-                    .connect_with(options)
-                    .await;
-                match opened {
-                    Ok(connection) => {
-                        lock(&self.inner).probe.connection = Some(connection.clone());
-                        connection
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            "account limits view: the freshness probe could not open the database: {error:#}"
-                        );
-                        return None;
-                    }
-                }
+                let connection = db.side_read_connection()?;
+                lock(&self.inner).probe.connection = Some(connection.clone());
+                connection
             }
         };
         match sqlx::query_scalar::<_, i64>("PRAGMA data_version").fetch_one(&connection).await {
@@ -577,4 +553,46 @@ fn registry_file_identity(state: &AppState) -> Option<FileIdentity> {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Production 0.6.18 HF9: the freshness probe over an encrypted database.
+#[cfg(test)]
+mod hf9_tests {
+    use super::AccountLimitsView;
+
+    /// Over an encrypted file database (SDS3) the probe reads
+    /// `data_version` on its keyed side connection, and sees another
+    /// connection's commit move it. Built from the URL alone (the revert
+    /// check: `side_read_connection` without its `PRAGMA key`) it read
+    /// nothing, "file is not a database", so no rebuild was ever confirmed.
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[tokio::test]
+    async fn the_freshness_probe_reads_an_encrypted_database() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let path = tmp.path().join("daemon.sqlite");
+        let db = ah_local_db::Database::open_sqlite_path_keyed(
+            &path,
+            &Default::default(),
+            ah_local_db::SymmetricKey::from_bytes([0x39; 32]),
+        )
+        .await
+        .expect("an encrypted file database");
+        assert!(
+            !ah_local_db::sqlite_file_is_plaintext(&path).expect("the header"),
+            "the fixture is encrypted"
+        );
+        let view = AccountLimitsView::default();
+        let before = view
+            .read_data_version(&db)
+            .await
+            .expect("the probe reads data_version over the encrypted database");
+        sqlx::query("CREATE TABLE hf9_fixture (id INTEGER PRIMARY KEY)")
+            .execute(db.pool())
+            .await
+            .expect("another connection's commit");
+        let after = view.read_data_version(&db).await.expect("the probe reads again");
+        assert_ne!(before, after, "the probe sees the commit");
+    }
 }
