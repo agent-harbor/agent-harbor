@@ -35,12 +35,22 @@
 
 * Fix
 
-  The watcher loads the daemon key for the file as every opener does
-  (=ah_local_db::daemon_db_key::key_for_open_async=; none for a plaintext
-  file) and keys its connection first in =after_connect=
-  (=ah_local_db::sqlcipher::key_daemon_connection=). Regression test:
+  The watcher reads through =ah_local_db::Database::side_read_connection=
+  (production 0.6.18 HF9): one read-only connection outside the pools,
+  keyed like the database's own pools (the key they were opened with, none
+  for a plaintext file, applied first in =after_connect= by
+  =ah_local_db::sqlcipher::key_daemon_connection=), =query_only=, its
+  statements not logged. The account-limits view's =data_version= probe
+  uses the same connection. It replaces SDS30's first fix (dc721a953c), which
+  loaded the key for the file at watch time
+  (=ah_local_db::daemon_db_key::key_for_open_async=); since SDS-AREQ14 no
+  start converts a file, so the pools' key cannot go stale under a live
+  process (agreed with SDS30's owner, 2026-12-02). Regression tests:
   =ah-cli= =sds3_keying_end_to_end= (no opener's log may hold "file is not a
-  database"; its failure now names the log and quotes the line).
+  database"; its failure names the log and quotes the line), and
+  =ah-local-db= =hf9_side_read_connection=
+  (=the_side_read_connection_is_keyed=: keyed reads succeed; the same file
+  opened unkeyed fails with code 26).
 
 * Found by
 

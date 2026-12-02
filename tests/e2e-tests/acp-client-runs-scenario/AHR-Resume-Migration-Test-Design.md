@@ -84,14 +84,15 @@ observable session transcript during Stage 1. Target agents are agents for
 which Agent Harbor can generate a native session file and launch a native resume
 command during Stage 2.
 
-| Agent        | Stage 1 source           | Stage 2 target                                  | Notes                                                                                                              |
-| ------------ | ------------------------ | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| Claude Code  | Required                 | Required                                        | JSONL session files under `.claude/projects`.                                                                      |
-| Codex        | Required                 | Required                                        | Rollout JSONL session files under `.codex/sessions`.                                                               |
-| OpenCode     | Required                 | Required                                        | Current versions use SQLite-backed storage; tests must seed the real database format used by the installed client. |
-| Goose        | Required                 | Required                                        | JSONL session writer exists; resume command behavior must be verified against the installed client.                |
-| Cursor Agent | Required for AHR capture | Target only after a native resume writer exists | Transparent request capture and snapshot indicator coverage are still required.                                    |
-| Gemini CLI   | Required for AHR capture | Target only after a native resume writer exists | Transparent request capture and snapshot indicator coverage are still required.                                    |
+| Agent        | Stage 1 source           | Stage 2 target                                  | Notes                                                                                                               |
+| ------------ | ------------------------ | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| Claude Code  | Required                 | Required                                        | JSONL session files under `.claude/projects`.                                                                       |
+| Codex        | Required                 | Required                                        | Rollout JSONL session files under `.codex/sessions`.                                                                |
+| OpenCode     | Required                 | Required                                        | Current versions use SQLite-backed storage; tests must seed the real database format used by the installed client.  |
+| Goose        | Required                 | Required                                        | Current versions persist to SQLite `sessions.db`; the writer synthesizes that database (`goose/session_writer.rs`). |
+| Qwen Code    | Required for AHR capture | Required                                        | `parentUuid`-chained JSONL under `~/.qwen/projects/`; writer `qwen_session/`; resume `qwen -r <id>`.                |
+| Cursor Agent | Required for AHR capture | Target only after a native resume writer exists | Transparent request capture and snapshot indicator coverage are still required.                                     |
+| Gemini CLI   | Required for AHR capture | Target only after a native resume writer exists | Transparent request capture and snapshot indicator coverage are still required.                                     |
 
 Unsupported target cells must not be represented by passing placeholder tests.
 If an agent is intentionally out of matrix for a release, the design/status

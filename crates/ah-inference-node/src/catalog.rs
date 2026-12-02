@@ -95,12 +95,21 @@ pub struct ModelEntry {
     /// A human-readable description.
     pub description: String,
     /// The engine that serves it (`llama-cpp`, `speaches`, `kokoro`,
-    /// `voice-talker`, `piper`).
+    /// `voice-talker`, `piper`, `vllm`, `sglang`, `vllm-omni`, `sglang-omni`).
     pub engine: String,
     /// What the model serves.
     pub capabilities: Vec<Capability>,
     /// The licence its source states (SPDX identifier where one exists).
     pub license: String,
+    /// Whether exposing this model to public / multi-tenant traffic requires
+    /// a valid commercial license attestation (IN-AREQ13). Defaults to `false`
+    /// for permissive SPDX licenses (`Apache-2.0`, `MIT`).
+    #[serde(default)]
+    pub public_hosting_requires_license: bool,
+    /// Optional attribution notice required by the model's license (e.g.
+    /// `"Built with Fish Audio"`), advertised in `GET /v1/node` (IN-AREQ13).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<String>,
     /// The source repository's immutable revision the files come from.
     pub revision: String,
     /// The model's files.
@@ -224,6 +233,14 @@ fn validate_entry(entry: &ModelEntry) -> Result<(), CatalogError> {
     }
     if entry.revision.trim().is_empty() {
         return Err(invalid(entry, "it names no source revision"));
+    }
+    if entry.license.trim().is_empty() {
+        return Err(invalid(entry, "it names no license"));
+    }
+    if let Some(attr) = &entry.attribution {
+        if attr.trim().is_empty() {
+            return Err(invalid(entry, "attribution must not be blank when set"));
+        }
     }
     if entry.files.is_empty() {
         return Err(invalid(entry, "it has no files"));
@@ -369,6 +386,23 @@ sha256 = "{SHA}"
             catalog.models().count() > 0,
             "the builtin catalog must name at least one model"
         );
+        let qwen_tts = catalog
+            .get("qwen3-tts-1.7b-customvoice")
+            .expect("qwen3-tts-1.7b-customvoice must be in the builtin catalog");
+        assert_eq!(qwen_tts.engine, "vllm-omni");
+        assert_eq!(qwen_tts.capabilities, vec![Capability::Tts]);
+        assert_eq!(qwen_tts.license, "Apache-2.0");
+        assert!(!qwen_tts.public_hosting_requires_license);
+        assert_eq!(qwen_tts.attribution, None);
+
+        let drama = catalog
+            .get("drama-3-int4")
+            .expect("drama-3-int4 must be in the builtin catalog");
+        assert_eq!(drama.engine, "sglang-omni");
+        assert_eq!(drama.capabilities, vec![Capability::Tts]);
+        assert_eq!(drama.license, "Fish-Audio-Community-1.0");
+        assert!(drama.public_hosting_requires_license);
+        assert_eq!(drama.attribution.as_deref(), Some("Built with Fish Audio"));
     }
 
     #[test]
