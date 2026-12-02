@@ -3299,7 +3299,7 @@
     - spec: specs/Department-SaaS-Connectors.md
       sections: Legal and knowledge connector handlers (the section's status; "Modes" now as built for `google-workspace-docs` only; an as-built note on `docusign-pandadoc-legal` in "The write-gated mode"; the "Write tools" status note; `pandadoc.documents.create_from_template`'s `tokens` bound; `pandadoc.documents.send`: the status rule, a new item on approval workflows, the result's `shared_link` removal; "What every write function does": the result's `raw`); Extension Manifest Schema ("The executor's write credential", the pending note on the legal credentials); Department Preset Bundles (the `legal-suite` sentence); Implementation; Key Integration Tests
       summary: Records slice S2 of the write tools (2026-11-30): `docusign-pandadoc-legal`'s write-gated mode, the two PandaDoc rules and `pandadoc-write-oauth` are built, test-first and ahead of the approval of their text, at the coordinating manager's direction; the DocuSign tools (S3) and the Google Workspace tool are not. Status and as-built text, plus four normative amendments to "Write tools", all agent-proposed and pending. (1) `pandadoc.documents.send`'s result: PandaDoc's send answer gives every recipient a `shared_link` (its documented 200 example does), a signing link that lets whoever holds it open and sign the document as that recipient; the subsection returned the provider's raw answer, which the receipt and the proposal artifact carry into the session's workspace. The function now removes `shared_link` from each recipient before building the result, so the link is in neither `record` nor `raw`. (2) The status rule: the function does not read the status first; the page documents `409 Conflict` for a document still `document.uploaded` and says nothing about a sent one. A template with an approval workflow answers the send with `document.waiting_approval`; the record reports it, and sending after approval is a new send (a new proposal). The subsection was silent on both. (3) `tokens` values are 1 to 4000 characters and not blank: the subsection said "at most 4000" while its general rule says no text argument may be blank; the text now states the bound the general rule implies. (4) The general item "What every write function does" said each result carries the provider's `raw` answer; with (1) that is no longer exact, so it now reads "the provider's `raw` answer (less any field a tool's own item below removes from it)" (added by the reviewer). Not amended: a recipient's `first_name` and `last_name` ("names of at most 100 characters"), which the function also refuses when blank; the general rule "Text arguments have the stated character bounds and may not be blank" already covers them, as an optional argument is checked when given. A consequence of the existing decision-C rule is stated: on a path that cannot broker, `docusign-pandadoc-legal` is now refused, naming its first session credential `docusign-oauth`.
-      commits: (uncommitted; the reviewer commits S2)
+      commits: b752ea9f82
       approval: pending
 
 *** Verification
@@ -4022,6 +4022,40 @@
       `run-unapproved`, `dup-tokens` and `executor-session-cred`. No record
       of clippy, `cargo fmt --check` or `nix build .#default` (a fixture
       file was added) on this tree; the reviewer runs them before committing.
+    - Reviewed (2026-12-02, independent reviewer): the diff checked against
+      "Write tools" and the PandaDoc blocks; every changed test diffed (the
+      DocuSign arguments now use their spec's shape, the gateway test's
+      unclassified examples are the DocuSign tools, no assertion weakened or
+      removed); the DocuSign tools are still in no tier, listed by no mode
+      and refused. Fixes: `cargo fmt` on the changed crates; the PandaDoc
+      request test folded into
+      `legal_write_functions_send_exactly_the_specified_requests` (as
+      `pandadoc_writes_send_exactly_the_specified_requests`, which it calls),
+      as the module documentation says a slice extends the shared tests, so
+      ah-mcp-connector now counts 102 tests where the implementer's run
+      counted 103; the general result item's `raw` amended (pending) to
+      allow the send's removed `shared_link`; the "Write tools" status line
+      rewrapped. A recipient's blank `first_name`/`last_name` refusal needs
+      no amendment: the general no-blank rule covers it. The seventh
+      mutation, on the manifest, moved `pandadoc.documents.send` into the
+      read tier and was caught by three tests
+      (`saas-m6-s2r-mut-send-read-tier.log`). Committed as `b752ea9f82`;
+      merged `origin/saas-m6` (`555988cfec`; the operator's approvals of S0,
+      S0b and S1 kept, S2's notes and amendments marked pending) and
+      `origin/agents` (`cc1c413aa3`). After the merge
+      (`~/.cache/saas-m6-s2r-*.log`): `just test-rust-package
+      ah-mcp-connector` 102/102; `just test-rust-package ah-extensions`
+      348/349, the one failure
+      `test_accounting_operations_practice_wraps_the_skill`, which fails the
+      same way on a clean `agents` checkout (`34ed1432b0`) and is not S2's
+      (`issues/2026-12-02-the-packaged-accounting-operations-skill-drifted-from-ah-lib-skills-accounting-operations.org`);
+      ah-cli `connector_builtin_approved_call` 8/8; ah-rest-server
+      `connector_catalog` and `connector_credentials` 9/9; `cargo clippy -p
+      ah-mcp-connector -p ah-extensions -p ah-cli -p ah-rest-server --tests
+      -- -D warnings` clean; `cargo fmt --check` clean on those crates (the
+      workspace-wide check fails only on
+      `crates/ah-rest-api-contract/tests/account_limits_bindings.rs`, as on
+      `agents`); `fleet-nix-build .#default` builds.
 *** Key Source Files
     - ah-lib/extensions/google-workspace-docs/extension.toml - Google Docs/Drive/Sheets connector
     - ah-lib/extensions/notion-knowledge/extension.toml - Notion knowledge & database sync connector
