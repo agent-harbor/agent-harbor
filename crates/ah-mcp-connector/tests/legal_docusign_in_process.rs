@@ -4,10 +4,10 @@
 //! The legal connector's DocuSign read in process (milestone M6): the
 //! DocuSign envelope listing, which no production build can reach yet (the
 //! per-tenant host template is pending approval), so it is shown here over a
-//! client the test constructs. The connector has no write function: every
-//! write the catalog lists for it (drafts from an approved template and
-//! sends) has the two-category column "`legal.approve` /
-//! `publication.approve`", which is operator decision O.
+//! client the test constructs. The DocuSign write tools (a draft envelope
+//! from a template and a send) have no write function yet: their slice of
+//! M6's write tools (S3) is not built. The PandaDoc writes (S2) are driven
+//! through the binary by `legal_write_functions.rs`.
 //!
 //! What is a stand-in, and why: **the DocuSign API is the framework's
 //! fixture-replay server** (`ReplayServer`), reached through the test-only
@@ -125,8 +125,11 @@ async fn docusign_lists_envelopes_by_the_documented_query_and_pages_by_position(
 }
 
 /// The handler given a DocuSign client (only possible through the test
-/// base override) reaches it for the read, lists no write tool in either
-/// mode, and runs none of the decision-O tools received as a call.
+/// base override) reaches it for the read, lists no DocuSign write tool in
+/// either mode (`write-gated` adds only the PandaDoc writes of M6 S2), and
+/// runs none of the DocuSign write tools, whose slice (M6 S3) is not built,
+/// received as a call. A PandaDoc write received as a plain call, not an
+/// approved execution, is the not-executed tool error and sends nothing.
 #[tokio::test]
 async fn the_handler_with_a_docusign_client_reads_but_has_no_write_tool() {
     let mut log = TestLog::new(SUITE, "handler");
@@ -146,8 +149,13 @@ async fn the_handler_with_a_docusign_client_reads_but_has_no_write_tool() {
             )),
         );
         let listed: Vec<String> = handler.tools().into_iter().map(|tool| tool.name).collect();
-        assert_eq!(listed, docusign_pandadoc::READ_TOOLS, "{mode:?}");
+        let mut expected = docusign_pandadoc::READ_TOOLS.to_vec();
+        if mode == AccessMode::WriteGated {
+            expected.extend(docusign_pandadoc::WRITE_TOOLS);
+        }
+        assert_eq!(listed, expected, "{mode:?}");
         for tool in docusign_pandadoc::BLOCKED_ON_DECISION_O {
+            assert!(!listed.iter().any(|name| name == tool), "{tool}");
             let write = handler
                 .call_tool(ToolCall::new(*tool, args(json!({"account_id": ACCOUNT}))))
                 .await;
@@ -156,6 +164,22 @@ async fn the_handler_with_a_docusign_client_reads_but_has_no_write_tool() {
                 matches!(write, Err(ToolError::Failed { .. })),
                 "{tool} must not run: {write:?}"
             );
+        }
+        if mode == AccessMode::WriteGated {
+            for tool in docusign_pandadoc::WRITE_TOOLS {
+                let write = handler
+                    .call_tool(ToolCall::new(
+                        *tool,
+                        args(json!({"document_id": "msFYActMfJHqNTKH8YSvF1"})),
+                    ))
+                    .await;
+                note(&mut log, tool, &write, &server);
+                assert!(
+                    matches!(&write, Err(ToolError::Failed { details: Some(details), .. })
+                        if details["executed"] == false),
+                    "{tool} runs only as an approved execution: {write:?}"
+                );
+            }
         }
     }
     assert!(server.requests().is_empty(), "no write call sent anything");

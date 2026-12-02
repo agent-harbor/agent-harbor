@@ -157,6 +157,37 @@ services used by the ViewModels." The numbered requirements (`WTA-AREQ3` to
 The Storybook page designs are the target design of the dashboard and the task
 details page.
 
+### WUI-PHONE-AREQ1: The shell on a phone
+
+_☐ Proposed 2026-12-01 (Phone-PWA PHN-M1, "a narrow-screen layout of the
+shell's navigation"), approval pending._
+
+The shell's narrow widths are already specified: the sidebars show one at a
+time below 808 px and open as full-screen overlays below 584 px
+([top-bar.md](Design-System/WebUI/top-bar.md) TOP-69, WUI-SH-12), and the bar
+hides the workspace name and Open in IDE below 640 px (TOP-40). A phone, and
+the installed app of [Phone-PWA.md](Phone-PWA.md) in particular, adds:
+
+- **Safe areas.** The installed app runs edge to edge
+  (`<meta name="viewport" content="…, viewport-fit=cover">`), so the top bar
+  keeps clear of the notch and the status bar, and anything fixed to the bottom
+  (the status bar, the install banner, an overlay's last row) keeps clear of the
+  home indicator, by `env(safe-area-inset-*)` padding. In a browser tab the
+  insets are zero and nothing changes.
+- **Touch targets.** On a touch screen (`pointer: coarse`) every control in the
+  top bar, the status bar and a sidebar overlay has a hit area of at least
+  44 × 44 px, as Apple's Human Interface Guidelines and WCAG 2.5.5 ask; the
+  drawn icon keeps its size and the hit area grows around it. With a mouse,
+  nothing changes.
+- **No sideways scrolling.** At 360 px wide (the narrowest common phone) the
+  page never scrolls sideways; only content that is wide by nature (a diff, a
+  terminal) scrolls inside its own panel.
+- _Observed by:_ Playwright on the Pixel 7 and iPhone 13 profiles of the phone
+  suite: the document is no wider than the viewport on the home, task-details,
+  notes and settings pages; each top-bar control's box is at least 44 px; a
+  sidebar toggle opens its overlay and Escape closes it; the viewport meta has
+  `viewport-fit=cover`.
+
 <a id="home-the-conversation-page"></a>
 
 ### Home: the Conversation Page
@@ -1869,6 +1900,11 @@ changes both chips and survives a reload, the popup shows both figures, and the
 cards show the compact chip in the same figure and nothing else about money.
 The chips apply [WUI-AREQ1](#wui-areq1): the real cost is the subscription-equivalent
 figure, and the popup labels the API-equivalent one.
+The cost popup also names the account in use, its current limits and when they
+reset, in the two rows the status row's cost popup has
+([SVSB-AREQ17](Session-Viewer-Status-Bar.md#svsb-areq17), operator
+2026-12-02: the runway's purpose was mainly to show which account is in use),
+and a click on its `Account` row opens the account popup (WPAR-AREQ3).
 
 <a id="wpar-areq2"></a>
 

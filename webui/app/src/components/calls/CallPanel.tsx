@@ -42,7 +42,7 @@ const MICROPHONE_LABEL: Record<CallMicrophoneState, string> = {
 };
 
 const button =
-  'inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-[13px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50';
+  'inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-[13px] font-semibold focus-ring disabled:cursor-not-allowed disabled:opacity-50';
 
 /** What the assistant's row says about its outcome. */
 function assistantOutcome(row: CallAssistantRow): string {

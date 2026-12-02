@@ -1638,6 +1638,16 @@ impl Vault {
             if value.get("name").and_then(|v| v.as_str()) != Some(name) {
                 continue;
             }
+            // An AWS provisioner's secret is for the minting process alone:
+            // this reader serves injectors and brokers, which never see it.
+            let injectable = value
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .and_then(crate::ServiceCredentialKind::parse)
+                .is_none_or(|k| k.is_injectable());
+            if !injectable {
+                continue;
+            }
             let secret = value.get("secret").and_then(|v| v.as_str()).ok_or(
                 VaultError::Malformed("a service credential has no `secret` field"),
             )?;
@@ -1731,17 +1741,19 @@ impl Vault {
         self.ensure_objects_dir()?;
         self.write_object(object)?;
         let mut state = self.read_sync_state()?;
-        state.set_version(&object.id, version);
+        state.mark_synced(&object.id, version);
         self.write_sync_state(&state)?;
         Ok(())
     }
 
     /// Set the recorded version for an object id without rewriting ciphertext.
-    /// Used by `push` to stamp the server-acknowledged version locally.
+    /// Used by `push` to stamp the server-acknowledged version locally, which
+    /// also records the copy as in step with the platform
+    /// ([`SyncState::mark_synced`]).
     pub fn set_object_version(&mut self, object_id: &str, version: u64) -> Result<()> {
         validate_object_id(object_id)?;
         let mut state = self.read_sync_state()?;
-        state.set_version(object_id, version);
+        state.mark_synced(object_id, version);
         self.write_sync_state(&state)
     }
 
@@ -1762,7 +1774,7 @@ impl Vault {
         self.ensure_objects_dir()?;
         self.write_shared_object(object)?;
         let mut state = self.read_sync_state()?;
-        state.set_version(&object.id, version);
+        state.mark_synced(&object.id, version);
         if let Some(os) = state.objects.get_mut(&object.id) {
             os.epoch = object.team_key_epoch;
         }

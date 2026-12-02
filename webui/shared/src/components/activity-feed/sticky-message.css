@@ -83,7 +83,7 @@
 }
 
 .af-sticky-bar:focus-visible::before {
-  outline: 2px solid var(--af-d-focus, var(--af-author));
+  outline: var(--focus-ring-width) solid var(--border-active);
   outline-offset: 1px;
 }
 

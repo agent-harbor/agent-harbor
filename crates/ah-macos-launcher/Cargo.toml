@@ -24,6 +24,8 @@ binary = ["clap", "ah-logging", "tracing", "tracing-subscriber"]
 
 [dependencies]
 
+# The agent-sandbox marker every workload gets (SDS3).
+ah-domain-types = { workspace = true }
 # Binary-only dependencies
 ah-logging = { workspace = true, optional = true }
 ah-sandbox-macos = { workspace = true }
@@ -32,3 +34,7 @@ clap = { workspace = true, optional = true }
 libc = "0.2"
 tracing = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
+
+[dev-dependencies]
+# Runs the sandboxed shell without std's Command::output (#681).
+ah-process-output = { workspace = true }

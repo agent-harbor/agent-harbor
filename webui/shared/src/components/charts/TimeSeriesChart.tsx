@@ -268,7 +268,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
           width={width()}
           height={height()}
           viewBox={`0 0 ${width()} ${height()}`}
-          class="block rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active"
+          class="block rounded focus-ring"
           onPointerMove={onPointer}
           onPointerLeave={() => setCursor(null)}
           onKeyDown={onKey}

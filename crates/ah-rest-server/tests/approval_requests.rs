@@ -4533,6 +4533,9 @@ async fn policy_write_refuses_limits_that_cannot_apply() {
                 limit_fields: Vec::new(),
                 tiers: vec!["read_only".to_string()],
                 has_trigger_operation: true,
+                level: None,
+                member_of: None,
+                members: Vec::new(),
             }])
             .expect("registry"),
     );

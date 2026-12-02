@@ -636,6 +636,16 @@ pub enum CredentialCommands {
         /// adopted, and only its objects are uploaded. Repeatable.
         #[arg(long, value_name = "ACCOUNT")]
         account: Vec<String>,
+        /// Seal a credential of this kind from standard input, then push. For
+        /// `aws-provisioner`: `--account <label>` names the vault credential
+        /// and `--from-stdin` is required; stdin carries one JSON document
+        /// (see `specs/Cloud-VM-AWS-Account-Contract.md`, Credential
+        /// details). The secret is never read from a file or an argument.
+        #[arg(long, value_enum, requires = "from_stdin")]
+        kind: Option<crate::credentials::aws_provisioner_cmd::PushKind>,
+        /// Read the credential's JSON document from standard input.
+        #[arg(long, requires = "kind")]
+        from_stdin: bool,
     },
     /// Pull sealed objects from a server into the local vault — the
     /// discoverable one-command form of `sync --pull` — and add the pulled
@@ -659,6 +669,12 @@ pub enum CredentialCommands {
     /// `SecretTier::TwoFactor` and synced fleet-wide. Never prints a seed/code.
     #[command(name = "2fa", subcommand)]
     Twofa(TwofaCommands),
+    /// The `aws-provisioner` vault credential (an IAM user's access key or a
+    /// Roles Anywhere certificate) from which launches mint short-lived AWS
+    /// sessions: `add`, `show` and `rotate`. `push` and `pull` sync it like any
+    /// sealed vault object. See `specs/Cloud-VM-AWS-Account-Contract.md`.
+    #[command(name = "aws", subcommand)]
+    Aws(crate::credentials::aws_provisioner_cmd::AwsCommands),
     /// Login mailboxes for forwarded provider login mail (Inbound Email M3B):
     /// `setup --mode manual`, `status`, `rotate`, `revoke` and `receive`.
     /// See `specs/Email-Login-Link-Forwarding.md`.
@@ -1971,7 +1987,21 @@ impl CredentialsArgs {
                 dry_run,
                 include_rotating,
                 account,
+                kind,
+                from_stdin,
             } => {
+                if let (Some(kind), true) = (kind, from_stdin) {
+                    // Seal the credential from stdin first (nothing is sealed
+                    // by a dry run), then push as usual.
+                    crate::credentials::aws_provisioner_cmd::seal_for_push(
+                        &credentials_config,
+                        kind,
+                        &account,
+                        passphrase.clone(),
+                        dry_run,
+                        self.json,
+                    )?;
+                }
                 crate::credentials::sync::run_sync_command(
                     config,
                     &credentials_config,
@@ -1984,7 +2014,9 @@ impl CredentialsArgs {
                         passphrase,
                         json: self.json,
                         include_rotating,
-                        accounts: account,
+                        // With `--kind` the `--account` is the new credential's
+                        // vault label, not a registry account to filter on.
+                        accounts: if kind.is_some() { Vec::new() } else { account },
                     },
                 )
                 .await
@@ -2082,6 +2114,14 @@ impl CredentialsArgs {
             }
             CredentialCommands::Twofa(command) => {
                 run_twofa_command(&credentials_config, command, self.json).await
+            }
+            CredentialCommands::Aws(command) => {
+                crate::credentials::aws_provisioner_cmd::run(
+                    &credentials_config,
+                    command,
+                    self.json,
+                )
+                .await
             }
         }
     }

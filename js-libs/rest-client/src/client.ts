@@ -132,7 +132,7 @@ import type {
   SetExtensionDefaultsRequest,
   ConfigReloadRequest,
   ConfigReloadResponse,
-  ExtraSku,
+  ExtensionSku,
   EntitlementCheck,
   MarketplaceBrowseResponse,
   EditorWindowFocusResponse,
@@ -6348,7 +6348,7 @@ export class ApiClient {
    *
    * @returns The effective default set and installed store
    */
-  async listExtras(): Promise<ExtensionsListResponse> {
+  async listExtensions(): Promise<ExtensionsListResponse> {
     return this.request('/extensions');
   }
 
@@ -6512,7 +6512,7 @@ export class ApiClient {
 
   /**
    * Browses the Extensions PUBLISHED in a Marketplace registry — the registry
-   * catalog counterpart to {@link listExtras} (which lists the local store).
+   * catalog counterpart to {@link listExtensions} (which lists the local store).
    *
    * Backed by `GET /api/v1/marketplace/extensions`. Each returned Extension carries its
    * available versions, publisher id, and the latest version's declared
@@ -6548,7 +6548,7 @@ export class ApiClient {
    *
    * @returns The paid Extension SKU catalog
    */
-  async listExtraCatalog(): Promise<ExtraSku[]> {
+  async listExtensionCatalog(): Promise<ExtensionSku[]> {
     return this.request('/catalog/extras');
   }
 
@@ -6580,7 +6580,7 @@ export class ApiClient {
    * @param sku - The self-serve `extra-*` SKU to purchase
    * @returns Checkout session URL and ID
    */
-  async createExtraCheckout(orgId: string, sku: string): Promise<CheckoutSessionResponse> {
+  async createExtensionCheckout(orgId: string, sku: string): Promise<CheckoutSessionResponse> {
     return this.requestWithCookies(
       `/orgs/${encodeURIComponent(orgId)}/extras/${encodeURIComponent(sku)}/checkout`,
       { method: 'POST' },

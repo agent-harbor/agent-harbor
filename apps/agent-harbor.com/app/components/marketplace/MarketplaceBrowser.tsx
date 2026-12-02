@@ -36,7 +36,7 @@ function apiBaseUrl(): string {
 type LoadState =
   | { status: 'loading' }
   | { status: 'error'; message: string }
-  | { status: 'ready'; extras: MarketplaceExtensionSummary[]; registry: string };
+  | { status: 'ready'; extensions: MarketplaceExtensionSummary[]; registry: string };
 
 export default function MarketplaceBrowser() {
   const [query, setQuery] = React.useState('');
@@ -48,7 +48,7 @@ export default function MarketplaceBrowser() {
 
     async function load() {
       try {
-        const response = await fetch(`${apiBaseUrl()}/marketplace/extras`, {
+        const response = await fetch(`${apiBaseUrl()}/marketplace/extensions`, {
           signal: controller.signal,
           headers: { Accept: 'application/json' },
         });
@@ -59,7 +59,7 @@ export default function MarketplaceBrowser() {
         if (!cancelled) {
           setState({
             status: 'ready',
-            extras: body.extras ?? [],
+            extensions: body.extensions ?? [],
             registry: body.registry ?? '',
           });
         }
@@ -110,7 +110,7 @@ export default function MarketplaceBrowser() {
               Registry: <span className="font-mono">{state.registry}</span>
             </p>
           )}
-          <MarketplaceCatalog extras={state.extras} query={query} />
+          <MarketplaceCatalog extensions={state.extensions} query={query} />
         </>
       )}
     </div>

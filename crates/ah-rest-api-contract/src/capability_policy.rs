@@ -17,7 +17,11 @@
 //! For an operation O of capability C in context X, the workspace effect is
 //! the first of:
 //!
-//! 1. the entry keyed by C, if it sets X;
+//! 1. the entry keyed by C, if it sets X, or else the entry of a capability
+//!    set that contains C (its connector capability, then its top-level
+//!    capability), walked as `specs/Department-SaaS-Connectors.md`
+//!    § "Capability sets" → "How a set's entry applies" says: an exclusion
+//!    stops the walk, and an entry whose `admitted` lacks C only tightens;
 //! 2. the strictest of the shorthand entries (`family:`, `class:`, `bundle:`,
 //!    `tier:`) that match O and set X;
 //! 3. the `*` entry, if it sets X;
@@ -273,6 +277,21 @@ pub struct RegistryEntry {
     /// one that has none.
     #[serde(default)]
     pub has_trigger_operation: bool,
+    /// Its level when it is a connector capability of a capability set
+    /// (`specs/Department-SaaS-Connectors.md` § "Capability sets": `top`,
+    /// `connector` or `tool`). Absent for a step capability of APR-AREQ4,
+    /// which has no levels, and for an entry built without the set structure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<CapabilityLevel>,
+    /// The set it is a direct member of: the top-level capability for a
+    /// connector capability, the connector capability for a tool capability
+    /// (the spec's `member_of`, serialised `memberOf` as every field here).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_of: Option<String>,
+    /// For a capability set (a top-level or connector capability), its direct
+    /// members, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<String>,
 }
 
 impl RegistryEntry {
@@ -289,6 +308,46 @@ impl RegistryEntry {
             limit_fields: capability.limit_fields().to_vec(),
             tiers: Vec::new(),
             has_trigger_operation: false,
+            level: None,
+            member_of: None,
+            members: Vec::new(),
+        }
+    }
+
+    /// Whether it is a capability set: a top-level or connector capability
+    /// (§ "Capability sets"). Only an entry keyed by a set takes `exclude`
+    /// and `admitted`.
+    pub fn is_set(&self) -> bool {
+        matches!(
+            self.level,
+            Some(CapabilityLevel::Top | CapabilityLevel::Connector)
+        )
+    }
+
+    /// The capability sets that contain it, innermost first, each with the
+    /// direct member of that set it belongs through: for a tool capability
+    /// `[(its connector capability, itself), (its top-level capability, its
+    /// connector capability)]`, for a connector capability `[(its top-level
+    /// capability, itself)]`, and nothing otherwise.
+    ///
+    /// It reads only this entry: a connector capability is its top-level
+    /// capability, a dot and one segment, which [`CapabilityRegistry::with`]
+    /// checks, so a tool capability's top-level capability is its
+    /// `member_of` without the last segment.
+    pub fn containing_sets(&self) -> Vec<(&str, &str)> {
+        let Some(parent) = self.member_of.as_deref() else {
+            return Vec::new();
+        };
+        match self.level {
+            Some(CapabilityLevel::Connector) => vec![(parent, self.name.as_str())],
+            Some(CapabilityLevel::Tool) => {
+                let mut out = vec![(parent, self.name.as_str())];
+                if let Some((top, _)) = parent.rsplit_once('.') {
+                    out.push((top, parent));
+                }
+                out
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -308,6 +367,111 @@ impl RegistryEntry {
             PolicyContext::ALL.to_vec()
         } else {
             vec![PolicyContext::Session]
+        }
+    }
+
+    /// The operations whose capability is this entry itself, each with the
+    /// contexts it runs in (§ "Capability sets", "Each operation's
+    /// capability": an operation has the innermost level that names it).
+    ///
+    /// - A step capability, a tool capability and an entry built without the
+    ///   set structure: [`Self::operations`] in [`Self::contexts`], as
+    ///   before capability sets.
+    /// - A top-level capability: none. Every call, poll and dispatch has a
+    ///   connector or tool capability beneath it; its tiers only say what
+    ///   its members run in.
+    /// - A connector capability: its webhook dispatch, when it has one,
+    ///   which runs in the `read_only` tier (§ "The tier attribute") as a
+    ///   trigger operation; otherwise none (its tiers are its tools').
+    ///
+    /// The effective policy and the spend rule of APR-AREQ9 resolve these,
+    /// so a set's entry gets no row and no spend check for an operation no
+    /// call carries.
+    pub fn own_operations(&self) -> Vec<(Operation<'_>, Vec<PolicyContext>)> {
+        match self.level {
+            Some(CapabilityLevel::Top) => Vec::new(),
+            Some(CapabilityLevel::Connector) if self.has_trigger_operation => vec![(
+                Operation::in_tier(&self.name, WEBHOOK_DISPATCH_TIER),
+                vec![PolicyContext::Trigger],
+            )],
+            Some(CapabilityLevel::Connector) => Vec::new(),
+            None | Some(CapabilityLevel::Tool) => {
+                let contexts = self.contexts();
+                self.operations().into_iter().map(|op| (op, contexts.clone())).collect()
+            }
+        }
+    }
+
+    /// Whether some operation has this capability itself
+    /// ([`Self::own_operations`]).
+    pub fn has_own_operations(&self) -> bool {
+        !self.own_operations().is_empty()
+    }
+
+    /// A member that joins the set `self` after the policy was written: a
+    /// connector capability of a top-level capability, a tool capability of
+    /// a connector capability, with no entry of its own and admitted by no
+    /// entry, so it resolves as a new connector or tool would (§ "When the
+    /// store changes"). `None` when `self` is not a set.
+    ///
+    /// It runs in the set's tiers and contexts. It refines nothing: a
+    /// refinement can only make it stricter, so leaving it out can only
+    /// make the spend rule refuse more, never less.
+    fn joining_member(&self) -> Option<RegistryEntry> {
+        let level = match self.level {
+            Some(CapabilityLevel::Top) => CapabilityLevel::Connector,
+            Some(CapabilityLevel::Connector) => CapabilityLevel::Tool,
+            _ => return None,
+        };
+        Some(RegistryEntry {
+            // Not a capability name (`*` is no name byte), so no policy key
+            // that validation accepts is keyed by it.
+            name: format!("{}.*", self.name),
+            family: self.family.clone(),
+            class: self.class,
+            bundle: self.bundle,
+            refines: None,
+            default_cancel_window_seconds: self.default_cancel_window_seconds,
+            limit_fields: self.limit_fields.clone(),
+            tiers: self.tiers.clone(),
+            has_trigger_operation: self.has_trigger_operation,
+            level: Some(level),
+            member_of: Some(self.name.clone()),
+            members: Vec::new(),
+        })
+    }
+}
+
+/// The tier of a webhook dispatch: it sends nothing to the provider
+/// (`specs/Department-SaaS-Connectors.md` § "The tier attribute").
+pub const WEBHOOK_DISPATCH_TIER: &str = "read_only";
+
+/// The level of a connector capability in its capability sets
+/// (`specs/Department-SaaS-Connectors.md` § "Capability sets: families,
+/// connectors and tools", "The three levels").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityLevel {
+    /// A family capability or a write's named capability: the set of its
+    /// connector capabilities.
+    Top,
+    /// `<top-level capability>.<connector segment>`: the set of one
+    /// connector's tool capabilities under it, and the capability of that
+    /// connector's webhook dispatch.
+    Connector,
+    /// `<connector capability>.<tool segment>`: the capability of one tool's
+    /// calls, and of a poll that names the tool.
+    Tool,
+}
+
+impl CapabilityLevel {
+    /// The wire spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CapabilityLevel::Top => "top",
+            CapabilityLevel::Connector => "connector",
+            CapabilityLevel::Tool => "tool",
         }
     }
 }
@@ -452,7 +616,104 @@ impl CapabilityRegistry {
                 })?;
             }
         }
+        for entry in self.entries.values() {
+            self.check_set_structure(entry)?;
+        }
         Ok(self)
+    }
+
+    /// Check the capability-set structure of `entry`
+    /// (`specs/Department-SaaS-Connectors.md` § "Capability sets"): an entry
+    /// with no level is in no set and has no members; a top-level capability
+    /// is in no set; a connector capability is a member of a top-level
+    /// capability, and a tool capability of a connector capability, whose
+    /// name it is with one more segment, which lists it, and whose class,
+    /// bundle, default cancel window and limit fields it takes; a tool
+    /// capability has no members; and every member a set lists names that
+    /// set as its own.
+    fn check_set_structure(&self, entry: &RegistryEntry) -> Result<(), String> {
+        let name = &entry.name;
+        let Some(level) = entry.level else {
+            if entry.member_of.is_some() || !entry.members.is_empty() {
+                return Err(format!(
+                    "capability '{name}' has no level, so it is in no capability set and has no members"
+                ));
+            }
+            return Ok(());
+        };
+        match (level, entry.member_of.as_deref()) {
+            (CapabilityLevel::Top, None) => {}
+            (CapabilityLevel::Top, Some(set)) => {
+                return Err(format!(
+                    "top-level capability '{name}' names '{set}' as its set; a top-level capability is in none"
+                ));
+            }
+            (_, None) => {
+                return Err(format!(
+                    "{} capability '{name}' names no set it is a member of",
+                    level.as_str()
+                ));
+            }
+            (_, Some(set_name)) => {
+                let expected = if level == CapabilityLevel::Connector {
+                    CapabilityLevel::Top
+                } else {
+                    CapabilityLevel::Connector
+                };
+                let set = self.entries.get(set_name).ok_or_else(|| {
+                    format!(
+                        "capability '{name}' is a member of '{set_name}', which is not registered"
+                    )
+                })?;
+                if set.level != Some(expected) {
+                    return Err(format!(
+                        "{} capability '{name}' is a member of '{set_name}', which is not a {} capability",
+                        level.as_str(),
+                        expected.as_str()
+                    ));
+                }
+                if !set.members.iter().any(|member| member == name) {
+                    return Err(format!(
+                        "capability '{name}' is a member of '{set_name}', which does not list it"
+                    ));
+                }
+                let one_more_segment = name
+                    .strip_prefix(set_name)
+                    .and_then(|rest| rest.strip_prefix('.'))
+                    .is_some_and(|segment| !segment.is_empty() && !segment.contains('.'));
+                if !one_more_segment {
+                    return Err(format!(
+                        "capability '{name}' is not the name of its set '{set_name}' with one more segment"
+                    ));
+                }
+                if set.class != entry.class
+                    || set.bundle != entry.bundle
+                    || set.default_cancel_window_seconds != entry.default_cancel_window_seconds
+                    || set.limit_fields != entry.limit_fields
+                {
+                    return Err(format!(
+                        "capability '{name}' must take the class, bundle, default cancel window and limit fields of its set '{set_name}'"
+                    ));
+                }
+            }
+        }
+        if level == CapabilityLevel::Tool && !entry.members.is_empty() {
+            return Err(format!(
+                "tool capability '{name}' has members; only a capability set has"
+            ));
+        }
+        for member in &entry.members {
+            let listed = self.entries.get(member).ok_or_else(|| {
+                format!("capability set '{name}' lists '{member}', which is not registered")
+            })?;
+            if listed.member_of.as_deref() != Some(name.as_str()) {
+                return Err(format!(
+                    "capability set '{name}' lists '{member}', which is a member of '{}'",
+                    listed.member_of.as_deref().unwrap_or("no set")
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The capability named `name`.
@@ -468,6 +729,106 @@ impl CapabilityRegistry {
     /// Whether some capability is of `family`.
     pub fn has_family(&self, family: &str) -> bool {
         self.entries.values().any(|entry| entry.family == family)
+    }
+
+    /// The operations' capabilities of the capability set `set`
+    /// (§ "Capability sets", "Admitted members"): its tool capabilities, and
+    /// the connector capabilities of its webhook dispatches (a connector
+    /// capability with a trigger operation). Empty for a name that is not a
+    /// set of this registry.
+    pub fn set_operations(&self, set: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        if let Some(entry) = self.entries.get(set).filter(|entry| entry.is_set()) {
+            self.collect_operations(entry, &mut out);
+        }
+        out
+    }
+
+    /// The operations' capabilities of the direct member `member` of a set:
+    /// a connector capability's ([`Self::set_operations`]), or a tool
+    /// capability itself. What excluding `member` takes out of `admitted`.
+    fn member_operations(&self, member: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        if let Some(entry) = self.entries.get(member) {
+            if entry.level == Some(CapabilityLevel::Tool) {
+                out.insert(entry.name.clone());
+            } else {
+                self.collect_operations(entry, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Add the operations' capabilities of the set `entry` to `out`: for a
+    /// connector capability its tool capabilities and, with a webhook
+    /// dispatch (its trigger operation), itself; for a top-level capability
+    /// those of each connector capability.
+    fn collect_operations(&self, entry: &RegistryEntry, out: &mut BTreeSet<String>) {
+        match entry.level {
+            Some(CapabilityLevel::Connector) => {
+                if entry.has_trigger_operation {
+                    out.insert(entry.name.clone());
+                }
+                out.extend(entry.members.iter().cloned());
+            }
+            Some(CapabilityLevel::Top) => {
+                for member in &entry.members {
+                    if let Some(connector) = self.entries.get(member) {
+                        self.collect_operations(connector, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The capability set of this registry an entry keyed `raw` is keyed by.
+    fn set_keyed(&self, raw: &str) -> Option<&RegistryEntry> {
+        match PolicyKey::parse(raw) {
+            Ok(PolicyKey::Capability(name)) => self.entries.get(&name).filter(|e| e.is_set()),
+            _ => None,
+        }
+    }
+
+    /// What an entry of the set `set` admits when a person has not chosen:
+    /// the set's operations' capabilities less those of the members `entry`
+    /// excludes, sorted.
+    fn default_admitted(&self, set: &RegistryEntry, entry: &PolicyEntry) -> Vec<String> {
+        let mut operations = self.set_operations(&set.name);
+        for excluded in entry.exclude.iter().flatten() {
+            for operation in self.member_operations(excluded) {
+                operations.remove(&operation);
+            }
+        }
+        operations.into_iter().collect()
+    }
+
+    /// Whether `name`, which this registry does not hold, is spelled as a
+    /// connector or tool capability of a registered top-level capability: the
+    /// top-level name followed by one or two segments of lowercase ASCII
+    /// letters, digits and `_` (§ "Capability sets", the naming rule). Such a
+    /// name is a capability of a connector that is not installed.
+    pub fn names_uninstalled_member(&self, name: &str) -> bool {
+        if self.entries.contains_key(name) {
+            return false;
+        }
+        self.entries
+            .values()
+            .filter(|entry| entry.level == Some(CapabilityLevel::Top))
+            .any(|top| {
+                name.strip_prefix(top.name.as_str())
+                    .and_then(|rest| rest.strip_prefix('.'))
+                    .is_some_and(|rest| {
+                        let segments: Vec<&str> = rest.split('.').collect();
+                        (1..=2).contains(&segments.len())
+                            && segments.iter().all(|segment| {
+                                !segment.is_empty()
+                                    && segment.bytes().all(|b| {
+                                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'
+                                    })
+                            })
+                    })
+            })
     }
 }
 
@@ -594,10 +955,18 @@ impl PolicyKey {
         )
     }
 
-    /// Whether the key matches operation `op` of capability `entry`.
+    /// Whether the key matches operation `op` of capability `entry`. A
+    /// capability key matches the capability and, when it is a capability
+    /// set, every member of it (APR-AREQ7's key table), as an organization
+    /// cap, a cap's bounds and its minimum cancel window apply them. The
+    /// workspace resolution does not use this for a set's key: a set's entry
+    /// applies to a member only as § "How a set's entry applies" walks it.
     pub fn matches(&self, entry: &RegistryEntry, op: Operation<'_>) -> bool {
         match self {
-            PolicyKey::Capability(name) => *name == entry.name,
+            PolicyKey::Capability(name) => {
+                *name == entry.name
+                    || entry.containing_sets().iter().any(|(set, _)| *set == name.as_str())
+            }
             PolicyKey::Family(family) => *family == entry.family,
             PolicyKey::Class(class) => *class == entry.class,
             PolicyKey::Bundle(bundle) => *bundle == entry.bundle,
@@ -685,6 +1054,21 @@ pub struct PolicyEntry {
     /// Seconds a step the policy settles waits, announced, before it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_window_seconds: Option<u64>,
+    /// For an entry keyed by a capability set: the direct members it excludes
+    /// (connector capabilities of a top-level capability, tool capabilities
+    /// of a connector capability). Neither this entry nor an entry of a set
+    /// above it applies to an excluded member
+    /// (`specs/Department-SaaS-Connectors.md` § "Capability sets",
+    /// "Excluding members").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude: Option<Vec<String>>,
+    /// For an entry keyed by a capability set: the operations' capabilities
+    /// of the set a person has accepted for the entry. The entry's effect
+    /// decides alone only for these; for any other member it can only make
+    /// the effect stricter (§ "Capability sets", "Admitted members", "How a
+    /// set's entry applies" step 3). Absent admits nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admitted: Option<Vec<String>>,
 }
 
 impl PolicyEntry {
@@ -713,6 +1097,18 @@ pub struct CapEntry {
     /// A step's cancel window is raised to at least this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_cancel_window_seconds: Option<u64>,
+    /// Not a field of a cap entry: the organization cap takes no exclusions
+    /// and no admissions (§ "Capability sets", "Excluding members", "How
+    /// this composes with the generic layer"). It is read only so that
+    /// [`validate_cap`] can refuse a cap that names it, instead of serde
+    /// dropping it unseen; it is never written and is not in the schema.
+    #[serde(default, skip_serializing)]
+    #[cfg_attr(feature = "utoipa", schema(ignore))]
+    pub exclude: Option<serde_json::Value>,
+    /// Not a field of a cap entry, as `exclude`.
+    #[serde(default, skip_serializing)]
+    #[cfg_attr(feature = "utoipa", schema(ignore))]
+    pub admitted: Option<serde_json::Value>,
 }
 
 /// A workspace policy's entries, by key as written.
@@ -945,6 +1341,20 @@ pub struct CapRef<'a> {
     pub entries: &'a PolicyCap,
 }
 
+/// How [`match_rules`] treats a capability key naming a set that contains the
+/// capability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetKeys {
+    /// Passed over: the workspace resolution walks the sets itself (§ "How a
+    /// set's entry applies").
+    Walked,
+    /// Ranked with the key of the capability itself, the strictest winning:
+    /// an organization cap entry keyed by a set caps every member, whatever
+    /// a member's own cap entry says (§ "How this composes with the generic
+    /// layer", "The organization cap").
+    Strictest,
+}
+
 /// Rules 1 to 3 of the precedence over `entries`: the effect the entries give
 /// operation `op` of `entry` in `context`, and the key that gave it.
 fn match_rules<'k, S>(
@@ -952,6 +1362,7 @@ fn match_rules<'k, S>(
     entry: &RegistryEntry,
     op: Operation<'_>,
     context: PolicyContext,
+    sets: SetKeys,
 ) -> Option<(Effect, &'k PolicyKey)>
 where
     S: Fn(PolicyContext) -> Option<Effect>,
@@ -967,7 +1378,14 @@ where
             continue;
         };
         match key {
-            PolicyKey::Capability(_) => exact = Some((effect, key)),
+            PolicyKey::Capability(name) => {
+                if *name != entry.name && sets == SetKeys::Walked {
+                    continue;
+                }
+                if exact.is_none_or(|(held, _)| effect > held) {
+                    exact = Some((effect, key));
+                }
+            }
             PolicyKey::All => all = Some((effect, key)),
             _ => {
                 // The strictest shorthand wins; among equally strict ones the
@@ -990,8 +1408,32 @@ fn parsed<V>(raw: &BTreeMap<String, V>) -> Vec<(PolicyKey, &str, &V)> {
         .collect()
 }
 
-/// The workspace effect (rules 1 to 5, and the refinement rule) of `op` in
-/// `context`, before any cap.
+/// The parsed admin entries of a workspace policy.
+type AdminEntries<'a> = [(PolicyKey, &'a str, &'a PolicyEntry)];
+
+/// The admin's entry keyed by the capability `name`, with its key as written.
+fn keyed<'a>(admin: &AdminEntries<'a>, name: &str) -> Option<(&'a str, &'a PolicyEntry)> {
+    admin
+        .iter()
+        .find(|(key, _, _)| matches!(key, PolicyKey::Capability(own) if own == name))
+        .map(|(_, raw, value)| (*raw, *value))
+}
+
+/// The resolution an admin's entry keyed `raw` gives.
+fn decided_by(raw: &str, effect: Effect) -> Resolution {
+    Resolution {
+        effect,
+        source: EffectSource::Entry {
+            key: raw.to_string(),
+        },
+        entry_key: Some(raw.to_string()),
+    }
+}
+
+/// The workspace effect of `op` in `context`, before any cap: rule 1 over
+/// the capability and the sets that contain it (§ "How a set's entry
+/// applies", steps 1 to 3), then rules 2 to 5 and the refinement rule
+/// (step 4).
 fn workspace_effect(
     registry: &CapabilityRegistry,
     policy: PolicyRef<'_>,
@@ -1001,78 +1443,219 @@ fn workspace_effect(
     depth: usize,
 ) -> Resolution {
     let admin = parsed(policy.effects);
-    let has_own_entry = admin.iter().any(|(key, _, value)| {
-        matches!(key, PolicyKey::Capability(name) if *name == entry.name)
-            && value.setting.in_context(context).is_some()
-    });
-    let own = match match_rules(
-        admin.iter().map(|(key, _, value)| (key, move |c| value.setting.in_context(c))),
+    // Step 1: the entry keyed by the capability itself, if it sets X.
+    if let Some((raw, value)) = keyed(&admin, &entry.name) {
+        if let Some(effect) = value.setting.in_context(context) {
+            return decided_by(raw, effect);
+        }
+    }
+    let walk = SetWalk {
+        registry,
+        policy,
+        admin: &admin,
         entry,
         op,
         context,
-    ) {
-        Some((effect, key)) => {
-            let written = admin
-                .iter()
-                .find(|(parsed, _, _)| parsed == key)
-                .map(|(_, raw, _)| raw.to_string())
-                .unwrap_or_else(|| key.to_string());
-            Resolution {
-                effect,
-                source: EffectSource::Entry {
-                    key: written.clone(),
-                },
-                entry_key: Some(written),
-            }
-        }
-        None => {
-            let preset_entries = policy.preset.entries();
-            match match_rules(
-                preset_entries.iter().map(|(key, effect)| (key, move |_| Some(*effect))),
-                entry,
-                op,
-                context,
-            ) {
-                Some((effect, key)) => Resolution {
-                    effect,
-                    source: EffectSource::Preset {
-                        preset: policy.preset,
-                        key: key.to_string(),
-                    },
-                    entry_key: None,
-                },
-                None => Resolution {
-                    effect: Effect::Approval,
-                    source: EffectSource::Default,
-                    entry_key: None,
-                },
-            }
-        }
+        depth,
     };
-    // A refinement is never looser than what it refines, unless the admin
-    // wrote an entry for the refinement itself.
-    let Some(parent) = entry.refines.as_deref().and_then(|name| registry.get(name)) else {
-        return own;
-    };
-    if has_own_entry || depth > 16 {
-        return own;
+    walk.from(&entry.containing_sets())
+}
+
+/// One resolution's walk through the sets that contain its capability.
+struct SetWalk<'w, 'p> {
+    registry: &'w CapabilityRegistry,
+    policy: PolicyRef<'p>,
+    admin: &'w AdminEntries<'p>,
+    entry: &'w RegistryEntry,
+    op: Operation<'w>,
+    context: PolicyContext,
+    depth: usize,
+}
+
+impl SetWalk<'_, '_> {
+    /// Steps 2 and 3 over `chain` (the containing sets, innermost first,
+    /// each with the member the capability belongs through), falling to
+    /// step 4 when they find nothing:
+    ///
+    /// - an entry that excludes that member stops the walk: neither it nor
+    ///   an entry of a set above applies, so step 4 decides;
+    /// - an entry that does not set the context is passed over;
+    /// - the first entry that sets it decides, when its `admitted` holds the
+    ///   capability; otherwise the capability takes the stricter of that
+    ///   entry's effect and what it would have without it (the walk
+    ///   continued above it, then step 4), as [`Self::stricter`] decides.
+    fn from(&self, chain: &[(&str, &str)]) -> Resolution {
+        for (index, (set, via)) in chain.iter().enumerate() {
+            let Some((raw, value)) = keyed(self.admin, set) else {
+                continue;
+            };
+            if value.exclude.iter().flatten().any(|member| member.as_str() == *via) {
+                break;
+            }
+            let Some(effect) = value.setting.in_context(self.context) else {
+                continue;
+            };
+            let found = decided_by(raw, effect);
+            if value.admitted.iter().flatten().any(|member| *member == self.entry.name) {
+                return found;
+            }
+            let without = self.from(&chain[index + 1..]);
+            return self.stricter(found, without);
+        }
+        self.outside_sets()
     }
-    let parent_op = Operation {
-        capability: &parent.name,
-        tier: op.tier,
-    };
-    let inherited = workspace_effect(registry, policy, parent, parent_op, context, depth + 1);
-    if inherited.effect > own.effect {
-        Resolution {
-            effect: inherited.effect,
-            source: EffectSource::Refines {
-                capability: parent.name.clone(),
-                from: Box::new(inherited.source),
-            },
-            entry_key: None,
+
+    /// Step 3's "stricter of" `found`, an entry whose `admitted` lacks the
+    /// capability, and `without`, what the capability has without it. That
+    /// entry "does not decide alone", so it never governs the step on its
+    /// own terms when `without` is at least as strict.
+    ///
+    /// - The stricter effect wins.
+    /// - On equal effects other than `unattended`, no limits or cancel
+    ///   window apply, so the result names `without` when an entry decided
+    ///   it, and `found` otherwise (a preset, `approval` or a refinement).
+    /// - On `unattended` against `unattended`, what the step may do is
+    ///   bounded by the deciding entry's limits (APR-AREQ9 item 5) and
+    ///   delayed by its cancel window, and the spec does not say which entry
+    ///   is stricter. One is at least as strict as the other when its limits
+    ///   are within the other's ([`CapabilityLimits::within`]; an entry
+    ///   with no limits, or a preset, bounds nothing) and its cancel window
+    ///   is at least as long. The strictly stricter one decides; when both
+    ///   are as strict as each other, `without` does, unless it came from no
+    ///   entry. When neither is (say lower per-step cap on one, lower period
+    ///   cap or shorter cancel window on the other), naming either would let
+    ///   the step past a bound the other sets, and no single entry holds
+    ///   both: the step is `approval`, so a person decides it. This is the
+    ///   safer reading of a case the spec leaves open.
+    fn stricter(&self, found: Resolution, without: Resolution) -> Resolution {
+        if without.effect != found.effect {
+            return if without.effect > found.effect {
+                without
+            } else {
+                found
+            };
         }
-    } else {
-        own
+        let effects = self.policy.effects;
+        let prefer_without = without.entry_key.is_some();
+        if found.effect != Effect::Unattended {
+            return if prefer_without { without } else { found };
+        }
+        let unbounded = CapabilityLimits::default();
+        let limits = |entry: Option<&PolicyEntry>| {
+            entry
+                .and_then(|entry| entry.limits.clone())
+                .unwrap_or_else(|| unbounded.clone())
+        };
+        let window = |entry: Option<&PolicyEntry>| {
+            entry
+                .and_then(|entry| entry.cancel_window_seconds)
+                .unwrap_or(self.entry.default_cancel_window_seconds)
+        };
+        let found_entry = found.entry_key.as_deref().and_then(|key| effects.get(key));
+        let without_entry = without.entry_key.as_deref().and_then(|key| effects.get(key));
+        let at_least_as_strict = |a: Option<&PolicyEntry>, b: Option<&PolicyEntry>| {
+            limits(a).within(&limits(b)).is_ok() && window(a) >= window(b)
+        };
+        match (
+            at_least_as_strict(without_entry, found_entry),
+            at_least_as_strict(found_entry, without_entry),
+        ) {
+            (true, true) if !prefer_without => found,
+            (true, _) => without,
+            (false, true) => found,
+            (false, false) => Resolution {
+                effect: Effect::Approval,
+                source: found.source,
+                entry_key: None,
+            },
+        }
+    }
+
+    /// Step 4: APR-AREQ7's rules 2 to 5, and, when the capability refines
+    /// another, the refinement rule: the stricter of those and the effect of
+    /// the same operation under the capability it refines.
+    fn outside_sets(&self) -> Resolution {
+        let SetWalk {
+            registry,
+            policy,
+            admin,
+            entry,
+            op,
+            context,
+            depth,
+        } = *self;
+        let own = match match_rules(
+            admin.iter().map(|(key, _, value)| (key, move |c| value.setting.in_context(c))),
+            entry,
+            op,
+            context,
+            SetKeys::Walked,
+        ) {
+            Some((effect, key)) => {
+                let written = admin
+                    .iter()
+                    .find(|(parsed, _, _)| parsed == key)
+                    .map(|(_, raw, _)| raw.to_string())
+                    .unwrap_or_else(|| key.to_string());
+                Resolution {
+                    effect,
+                    source: EffectSource::Entry {
+                        key: written.clone(),
+                    },
+                    entry_key: Some(written),
+                }
+            }
+            None => {
+                let preset_entries = policy.preset.entries();
+                match match_rules(
+                    preset_entries.iter().map(|(key, effect)| (key, move |_| Some(*effect))),
+                    entry,
+                    op,
+                    context,
+                    SetKeys::Walked,
+                ) {
+                    Some((effect, key)) => Resolution {
+                        effect,
+                        source: EffectSource::Preset {
+                            preset: policy.preset,
+                            key: key.to_string(),
+                        },
+                        entry_key: None,
+                    },
+                    None => Resolution {
+                        effect: Effect::Approval,
+                        source: EffectSource::Default,
+                        entry_key: None,
+                    },
+                }
+            }
+        };
+        // A refinement is never looser than what it refines. Step 1 has
+        // returned already when the admin wrote an entry for the refinement
+        // itself, and steps 2 and 3 when a set's entry decided it.
+        let Some(parent) = entry.refines.as_deref().and_then(|name| registry.get(name)) else {
+            return own;
+        };
+        if depth > 16 {
+            return own;
+        }
+        let parent_op = Operation {
+            capability: &parent.name,
+            tier: op.tier,
+        };
+        let inherited = workspace_effect(registry, policy, parent, parent_op, context, depth + 1);
+        if inherited.effect > own.effect {
+            Resolution {
+                effect: inherited.effect,
+                source: EffectSource::Refines {
+                    capability: parent.name.clone(),
+                    from: Box::new(inherited.source),
+                },
+                entry_key: None,
+            }
+        } else {
+            own
+        }
     }
 }
 
@@ -1090,6 +1673,7 @@ pub fn cap_effect(
         entry,
         op,
         context,
+        SetKeys::Strictest,
     )
     .map(|(effect, key)| {
         let written = parsed
@@ -1114,6 +1698,19 @@ pub fn resolve_effect(
     let entry = registry
         .get(op.capability)
         .ok_or_else(|| format!("'{}' is not a capability of the registry", op.capability))?;
+    Ok(resolve_entry(registry, policy, caps, entry, op, context))
+}
+
+/// [`resolve_effect`] for the capability `entry`, which need not be one of
+/// `registry`'s (a set's joining member is not).
+fn resolve_entry(
+    registry: &CapabilityRegistry,
+    policy: PolicyRef<'_>,
+    caps: &[CapRef<'_>],
+    entry: &RegistryEntry,
+    op: Operation<'_>,
+    context: PolicyContext,
+) -> Resolution {
     let mut resolution = workspace_effect(registry, policy, entry, op, context, 0);
     for cap in caps {
         if let Some((effect, key)) = cap_effect(cap.entries, entry, op, context) {
@@ -1130,7 +1727,7 @@ pub fn resolve_effect(
             }
         }
     }
-    Ok(resolution)
+    resolution
 }
 
 /// The cancel window of a step settled under `entry` of capability
@@ -1193,7 +1790,10 @@ pub struct OperationEffect {
     pub trigger: Option<ContextEffect>,
 }
 
-/// Every operation of `registry` resolved under `policy` and `caps`.
+/// Every operation of `registry` resolved under `policy` and `caps`: the
+/// operations each capability has of its own
+/// ([`RegistryEntry::own_operations`]), so a top-level capability gets no row
+/// and a connector capability only the row of its webhook dispatch.
 pub fn effective_effects(
     registry: &CapabilityRegistry,
     policy: PolicyRef<'_>,
@@ -1201,23 +1801,21 @@ pub fn effective_effects(
 ) -> Vec<OperationEffect> {
     let mut out = Vec::new();
     for entry in registry.entries() {
-        for op in entry.operations() {
+        for (op, contexts) in entry.own_operations() {
             let resolve = |context| {
-                resolve_effect(registry, policy, caps, op, context).map(|resolution| {
-                    ContextEffect {
-                        effect: resolution.effect,
-                        source: resolution.source,
-                    }
-                })
+                let resolution = resolve_entry(registry, policy, caps, entry, op, context);
+                ContextEffect {
+                    effect: resolution.effect,
+                    source: resolution.source,
+                }
             };
-            let Ok(session) = resolve(PolicyContext::Session) else {
-                continue;
-            };
-            let trigger = if entry.has_trigger_operation {
-                resolve(PolicyContext::Trigger).ok()
-            } else {
-                None
-            };
+            // The row always carries the `session` effect, which the type
+            // requires; a webhook dispatch, whose only context is `trigger`,
+            // carries it too, as the effect its operation would have there.
+            let session = resolve(PolicyContext::Session);
+            let trigger = contexts
+                .contains(&PolicyContext::Trigger)
+                .then(|| resolve(PolicyContext::Trigger));
             out.push(OperationEffect {
                 capability: entry.name.clone(),
                 tier: op.tier.map(str::to_string),
@@ -1444,58 +2042,346 @@ pub struct PendingSettlements {
 /// read or local capability; amounts in a named currency; and no capability of
 /// class `spend` resolves to `unattended` in either context without a per-step
 /// cap and a period cap on the entry that makes it so. The message names the
-/// capability and the key.
+/// capability and the key. The spend rule covers every operation a call
+/// carries ([`RegistryEntry::own_operations`]: none of a top-level
+/// capability's own, only the webhook dispatch of a connector capability)
+/// and the member that may join each spend set, which no entry admits.
+///
+/// An entry keyed by a capability set may also carry `exclude`, naming direct
+/// members of the set, and `admitted`, naming the set's operations'
+/// capabilities ([`CapabilityRegistry::set_operations`]); no other entry
+/// takes either. An entry that only excludes sets no effect and is accepted.
+/// An `admitted` may name an excluded member's capability: the exclusion
+/// decides it, and refusing it would make excluding a member that the fill
+/// had admitted a two-field write.
 pub fn validate_policy(
     registry: &CapabilityRegistry,
     policy: PolicyRef<'_>,
     caps: &[CapRef<'_>],
 ) -> Result<(), String> {
-    for (raw, value) in policy.effects {
-        let key = PolicyKey::parse(raw)?;
-        key.check(registry)?;
-        if !value.setting.sets_any() {
-            return Err(format!("entry '{raw}' sets no effect"));
-        }
-        if let Some(limits) = &value.limits {
-            check_limits_apply(registry, &key, raw, limits)?;
+    validate_policy_write(registry, &PolicyEffects::new(), policy, caps)
+}
+
+/// Check the `exclude` and `admitted` of the entry keyed `raw` (see
+/// [`validate_policy`]); a name that `previous`, the entry before the
+/// write, already held in the same list is kept unchecked.
+fn check_set_fields(
+    registry: &CapabilityRegistry,
+    raw: &str,
+    value: &PolicyEntry,
+    previous: Option<&PolicyEntry>,
+) -> Result<(), String> {
+    if value.exclude.is_none() && value.admitted.is_none() {
+        return Ok(());
+    }
+    let Some(set) = registry.set_keyed(raw) else {
+        let field = if value.exclude.is_some() {
+            "exclude"
+        } else {
+            "admitted"
+        };
+        return Err(format!(
+            "entry '{raw}' takes no {field}: only an entry keyed by a capability set (a top-level or connector capability) does"
+        ));
+    };
+    let held = |list: Option<&Vec<String>>, name: &str| {
+        list.is_some_and(|list| list.iter().any(|held| held == name))
+    };
+    for member in value.exclude.iter().flatten() {
+        if !set.members.contains(member) && !held(previous.and_then(|p| p.exclude.as_ref()), member)
+        {
+            return Err(format!(
+                "entry '{raw}' excludes '{member}', which is not a direct member of the capability set '{}'",
+                set.name
+            ));
         }
     }
-    for entry in registry.entries().filter(|entry| entry.class == CapabilityClass::Spend) {
-        for op in entry.operations() {
-            for context in entry.contexts() {
-                let resolution = resolve_effect(registry, policy, caps, op, context)?;
-                if resolution.effect != Effect::Unattended {
-                    continue;
-                }
-                let decided = resolution
-                    .entry_key
-                    .as_deref()
-                    .and_then(|key| policy.effects.get(key).map(|value| (key, value)));
-                let capped = decided.is_some_and(|(_, value)| {
-                    value.limits.as_ref().is_some_and(|limits| {
-                        limits.max_per_step_minor.is_some()
-                            && limits.period_cap.is_some()
-                            && limits.currency.as_deref().is_some_and(|c| !c.trim().is_empty())
-                    })
-                });
-                if !capped {
-                    let key = match (&decided, &resolution.source) {
-                        (Some((key, _)), _) => (*key).to_string(),
-                        (None, EffectSource::Preset { preset, key }) => {
-                            format!("{key} of preset {}", preset.as_str())
-                        }
-                        (None, source) => source.to_string(),
-                    };
-                    return Err(format!(
-                        "capability '{}' (class spend) would be unattended in the {} context through '{key}' without a per-step cap and a period cap in a named currency on that entry",
-                        entry.name,
-                        context.as_str()
-                    ));
-                }
+    if let Some(admitted) = &value.admitted {
+        let operations = registry.set_operations(&set.name);
+        for member in admitted {
+            if !operations.contains(member)
+                && !held(previous.and_then(|p| p.admitted.as_ref()), member)
+            {
+                return Err(format!(
+                    "entry '{raw}' admits '{member}', which is not one of the operations' capabilities of the capability set '{}'",
+                    set.name
+                ));
             }
         }
     }
     Ok(())
+}
+
+/// The spend rule of APR-AREQ9 and the entry checks, for [`validate_policy`]
+/// and [`validate_policy_write`].
+fn validate_entries(
+    registry: &CapabilityRegistry,
+    before: &PolicyEffects,
+    policy: PolicyRef<'_>,
+    caps: &[CapRef<'_>],
+) -> Result<(), String> {
+    for (raw, value) in policy.effects {
+        let key = PolicyKey::parse(raw)?;
+        let previous = before.get(raw);
+        if let Err(why) = key.check(registry) {
+            // An entry stored before the write, for a capability the
+            // registry no longer holds, is kept and matches nothing; the
+            // write may keep, change or delete it, but not create it.
+            let Some(previous) = previous else {
+                return Err(why);
+            };
+            check_kept_entry(raw, value, previous)?;
+            continue;
+        }
+        let excludes = value.exclude.as_ref().is_some_and(|exclude| !exclude.is_empty());
+        if !value.setting.sets_any() && !excludes {
+            return Err(format!("entry '{raw}' sets no effect"));
+        }
+        check_set_fields(registry, raw, value, previous)?;
+        if let Some(limits) = &value.limits {
+            check_limits_apply(registry, &key, raw, limits)?;
+        }
+    }
+    // The spend rule, over every operation a call carries
+    // ([`RegistryEntry::own_operations`]), and over the member that may join
+    // each spend set: installing a connector needs no `org.change` and
+    // re-validates no policy, so a new member, which no set's entry
+    // admits, must not resolve to an uncapped `unattended` through a
+    // shorthand, `*` or the preset either.
+    for entry in registry.entries().filter(|entry| entry.class == CapabilityClass::Spend) {
+        for (op, contexts) in entry.own_operations() {
+            for context in contexts {
+                let resolution = resolve_entry(registry, policy, caps, entry, op, context);
+                check_spend_capped(policy, &resolution, context, || {
+                    format!("capability '{}'", entry.name)
+                })?;
+            }
+        }
+        let Some(joining) = entry.joining_member() else {
+            continue;
+        };
+        // Its calls, not its own operations: a connector that joins a
+        // top-level capability has no entry, so its tools resolve through
+        // the same sets as it does, and that is what is checked here.
+        for op in joining.operations() {
+            for context in joining.contexts() {
+                let resolution = resolve_entry(registry, policy, caps, &joining, op, context);
+                check_spend_capped(policy, &resolution, context, || {
+                    format!(
+                        "a capability that joins the capability set '{}'",
+                        entry.name
+                    )
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The spend rule of APR-AREQ9 for one resolved operation of a capability
+/// of class `spend`: an `unattended` effect needs a per-step cap and a period
+/// cap in a named currency on the entry that decided it. `what` names the
+/// capability in the refusal.
+fn check_spend_capped(
+    policy: PolicyRef<'_>,
+    resolution: &Resolution,
+    context: PolicyContext,
+    what: impl FnOnce() -> String,
+) -> Result<(), String> {
+    if resolution.effect != Effect::Unattended {
+        return Ok(());
+    }
+    let decided = resolution
+        .entry_key
+        .as_deref()
+        .and_then(|key| policy.effects.get(key).map(|value| (key, value)));
+    let capped = decided.is_some_and(|(_, value)| {
+        value.limits.as_ref().is_some_and(|limits| {
+            limits.max_per_step_minor.is_some()
+                && limits.period_cap.is_some()
+                && limits.currency.as_deref().is_some_and(|c| !c.trim().is_empty())
+        })
+    });
+    if capped {
+        return Ok(());
+    }
+    let key = match (&decided, &resolution.source) {
+        (Some((key, _)), _) => (*key).to_string(),
+        (None, EffectSource::Preset { preset, key }) => {
+            format!("{key} of preset {}", preset.as_str())
+        }
+        (None, source) => source.to_string(),
+    };
+    Err(format!(
+        "{} (class spend) would be unattended in the {} context through '{key}' without a per-step cap and a period cap in a named currency on that entry",
+        what(),
+        context.as_str()
+    ))
+}
+
+/// Check a write to the entry keyed `raw`, which `previous` held before the
+/// write and whose capability the registry no longer holds (its connector
+/// is not installed): it still sets an effect or excludes, every name of its
+/// `exclude` and `admitted` was in the same list before (the set is gone, so
+/// no new name can be checked; § "Excluding members": a name the set does
+/// not have is refused), and its limits are well formed. Which limit
+/// fields apply cannot be checked without the capability; the entry matches
+/// nothing until its connector returns, when a write is checked in full.
+fn check_kept_entry(raw: &str, value: &PolicyEntry, previous: &PolicyEntry) -> Result<(), String> {
+    let excludes = value.exclude.as_ref().is_some_and(|exclude| !exclude.is_empty());
+    if !value.setting.sets_any() && !excludes {
+        return Err(format!("entry '{raw}' sets no effect"));
+    }
+    for (field, now, was) in [
+        ("exclude", &value.exclude, &previous.exclude),
+        ("admitted", &value.admitted, &previous.admitted),
+    ] {
+        for name in now.iter().flatten() {
+            if !was.iter().flatten().any(|held| held == name) {
+                return Err(format!(
+                    "entry '{raw}' names '{name}' in {field} anew, but its capability is not installed, so the name cannot be checked"
+                ));
+            }
+        }
+    }
+    if let Some(limits) = &value.limits {
+        check_limits_well_formed(raw, limits)?;
+    }
+    Ok(())
+}
+
+/// Check a workspace policy write: `after` is the policy the write would
+/// store and `before` the entries stored before it. It checks what
+/// [`validate_policy`] checks, except what `before` already held
+/// (§ "Capability sets", "When the store changes"): an entry keyed by a
+/// connector or tool capability whose connector is no longer installed is
+/// kept and matches nothing, and the write may keep, change or delete it
+/// (only creating one is refused); the names of an `exclude` or `admitted`
+/// list that were in that entry's list before are kept likewise. Call it on
+/// `after` as [`fill_admitted_on_create`] left it.
+pub fn validate_policy_write(
+    registry: &CapabilityRegistry,
+    before: &PolicyEffects,
+    after: PolicyRef<'_>,
+    caps: &[CapRef<'_>],
+) -> Result<(), String> {
+    validate_entries(registry, before, after, caps)
+}
+
+/// Settle `admitted` of every entry of a workspace policy write
+/// (§ "Capability sets", "Admitted members"; APR-AREQ11: a field the write
+/// leaves out keeps its value). `after` is the policy the write would store,
+/// `before` the entries stored before it, and `named_admitted` the keys
+/// whose entry the write names `admitted` for, `null` included
+/// ([`admitted_named_by`] reads them from the request). For each entry of
+/// `after` keyed by a capability set of `registry`:
+///
+/// - the write names `admitted`: a list is kept as named, and `null` (a
+///   merge patch deleting it, or a body naming it `null`) admits nothing,
+///   stored as an empty list;
+/// - the write does not name it and the entry was in `before`: it keeps
+///   `before`'s value, whatever the request body held;
+/// - the write creates the entry without naming it: it gets the set's
+///   operations' capabilities less those it excludes.
+///
+/// So after the upgrade fill ([`fill_admitted_upgrade`]) has run, no write
+/// leaves an entry keyed by an installed set without `admitted`, and no
+/// later fill can mistake an entry an administrator wrote for one written
+/// before `admitted` existed. Entries keyed by anything else are untouched.
+/// Returns, by key, what the creation fill admitted, for the audit record.
+/// Deterministic; call it before [`validate_policy_write`].
+pub fn fill_admitted_on_create(
+    registry: &CapabilityRegistry,
+    before: &PolicyEffects,
+    after: &mut PolicyEffects,
+    named_admitted: &BTreeSet<String>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut filled = BTreeMap::new();
+    for (raw, entry) in after.iter_mut() {
+        let Some(set) = registry.set_keyed(raw) else {
+            continue;
+        };
+        if named_admitted.contains(raw) {
+            entry.admitted.get_or_insert_with(Vec::new);
+        } else if let Some(previous) = before.get(raw) {
+            entry.admitted.clone_from(&previous.admitted);
+        } else {
+            let admitted = registry.default_admitted(set, entry);
+            entry.admitted = Some(admitted.clone());
+            filled.insert(raw.clone(), admitted);
+        }
+    }
+    filled
+}
+
+/// The keys whose entry a workspace policy write names `admitted` for, from
+/// the request's `effects` object: a `PUT` body's or a merge patch's
+/// (RFC 7396). An entry object with an `admitted` member names it, `null`
+/// included; a key whose value is not an object (a merge patch's `null`
+/// removing the entry) names nothing. Empty when `effects` is not an object.
+pub fn admitted_named_by(effects: &serde_json::Value) -> BTreeSet<String> {
+    effects
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, entry)| entry.as_object().is_some_and(|entry| entry.contains_key("admitted")))
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
+/// The one-time fill of the entries written before `admitted` existed
+/// (§ "Capability sets", "Entries written before `admitted` existed"), for
+/// one stored workspace policy. `upgraded` is the policy's persisted marker
+/// that this fill has run for it; when it is set nothing changes and the
+/// answer is `None`. Otherwise every entry of `effects` keyed by a
+/// capability set of `registry` that has no `admitted` gets the set's
+/// operations' capabilities less those it excludes, and the answer is what
+/// it admitted, by key (empty when no entry needed it). The caller then
+/// stores the marker with the policy, in the same transaction as the new
+/// revision when the answer is not empty (the upgrade's audited change,
+/// with no person), and alone when it is.
+///
+/// The marker is what makes it run once: an entry without `admitted` that a
+/// later write left so is not one written before `admitted` existed.
+/// [`fill_admitted_on_create`] leaves no such entry on an installed set,
+/// but an entry kept for a connector that is not installed during the
+/// upgrade, or a policy restored from before it, could still hold one.
+/// Deterministic.
+pub fn fill_admitted_upgrade(
+    registry: &CapabilityRegistry,
+    effects: &mut PolicyEffects,
+    upgraded: bool,
+) -> Option<BTreeMap<String, Vec<String>>> {
+    if upgraded {
+        return None;
+    }
+    let mut filled = BTreeMap::new();
+    for (raw, entry) in effects.iter_mut() {
+        if entry.admitted.is_some() {
+            continue;
+        }
+        if let Some(set) = registry.set_keyed(raw) {
+            let admitted = registry.default_admitted(set, entry);
+            entry.admitted = Some(admitted.clone());
+            filled.insert(raw.clone(), admitted);
+        }
+    }
+    Some(filled)
+}
+
+/// The operations' capabilities of the set `key` that `entry` does not
+/// admit and does not exclude, which `GET /api/v1/capabilities?workspace=`
+/// and the WebUI show on the set's row. Empty when `key` is not a set.
+pub fn not_admitted(registry: &CapabilityRegistry, key: &str, entry: &PolicyEntry) -> Vec<String> {
+    let Some(set) = registry.set_keyed(key) else {
+        return Vec::new();
+    };
+    let admitted: BTreeSet<&String> = entry.admitted.iter().flatten().collect();
+    registry
+        .default_admitted(set, entry)
+        .into_iter()
+        .filter(|operation| !admitted.contains(operation))
+        .collect()
 }
 
 /// Check that every limit field `limits` sets applies to some capability `key`
@@ -1527,6 +2413,12 @@ fn check_limits_apply(
             ));
         }
     }
+    check_limits_well_formed(raw, limits)
+}
+
+/// Check that `limits` of the entry keyed `raw` are well formed: amounts
+/// name their currency, and a period cap has a period.
+fn check_limits_well_formed(raw: &str, limits: &CapabilityLimits) -> Result<(), String> {
     let amounts = limits.max_per_step_minor.is_some() || limits.period_cap.is_some();
     if amounts && limits.currency.as_deref().is_none_or(|c| c.trim().is_empty()) {
         return Err(format!(
@@ -1547,7 +2439,23 @@ fn check_limits_apply(
 pub fn validate_cap(registry: &CapabilityRegistry, cap: &PolicyCap) -> Result<(), String> {
     for (raw, value) in cap {
         let key = PolicyKey::parse(raw)?;
-        key.check(registry)?;
+        if let Err(why) = key.check(registry) {
+            // A connector or tool capability whose connector is not installed
+            // is kept and matches nothing, so removing one connector does not
+            // void the cap of every other (§ "Capability sets", "When the
+            // store changes"); any other unknown key fails the cap closed.
+            let kept = matches!(&key, PolicyKey::Capability(name) if registry.names_uninstalled_member(name));
+            if !kept {
+                return Err(why);
+            }
+        }
+        for (field, named) in [("exclude", &value.exclude), ("admitted", &value.admitted)] {
+            if named.is_some() {
+                return Err(format!(
+                    "cap entry '{raw}' takes no {field}: the organization cap caps every member of a set, with no exclusion and no admission"
+                ));
+            }
+        }
         if !value.setting.sets_any()
             && value.limits.is_none()
             && value.min_cancel_window_seconds.is_none()
@@ -1612,6 +2520,10 @@ pub fn merge_patch(target: &mut serde_json::Value, patch: &serde_json::Value) {
 }
 
 #[cfg(test)]
+#[path = "capability_policy_set_tests.rs"]
+mod set_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::approvals::PeriodCap;
@@ -1666,6 +2578,9 @@ mod tests {
             },
             tiers: tiers.iter().map(|tier| tier.to_string()).collect(),
             has_trigger_operation: class == CapabilityClass::Read,
+            level: None,
+            member_of: None,
+            members: Vec::new(),
         }
     }
 
@@ -2147,6 +3062,7 @@ mod tests {
             setting: EffectSetting::both(effect),
             limits: Some(limits),
             cancel_window_seconds: None,
+            ..PolicyEntry::default()
         };
         let caps_in = |currency: &str| CapabilityLimits {
             max_per_step_minor: Some(10_000),
@@ -2210,6 +3126,7 @@ mod tests {
                     setting: EffectSetting::both(Effect::Unattended),
                     limits,
                     cancel_window_seconds: None,
+                    ..PolicyEntry::default()
                 },
             )]);
             let why = check(Preset::Standard, &written).unwrap_err();

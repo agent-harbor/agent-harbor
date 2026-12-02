@@ -129,7 +129,8 @@ pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 
         // session's channel and never written to an AHR, so no writer reaches
         // this arm; it is tagged as session info for the sake of a reader that
         // is handed one anyway.
-        | SessionEvent::PreventedHalts(_) => EVENT_TAG_SESSION_INFO,
+        | SessionEvent::PreventedHalts(_)
+        | SessionEvent::RunnerReport(_) => EVENT_TAG_SESSION_INFO,
     }
 }
 

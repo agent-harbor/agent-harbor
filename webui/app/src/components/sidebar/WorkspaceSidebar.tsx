@@ -179,7 +179,7 @@ function Row(props: {
         {props.leading}
         <button
           type="button"
-          class={`min-w-0 flex-1 cursor-pointer truncate text-left text-xs after:absolute after:inset-0 after:rounded-lg focus-visible:outline-none focus-visible:after:ring-2 focus-visible:after:ring-brand ${
+          class={`min-w-0 flex-1 cursor-pointer truncate text-left text-xs after:absolute after:inset-0 after:rounded-lg focus-ring-after ${
             props.mono ? 'font-mono' : ''
           } ${props.bold ? 'font-semibold' : ''} ${
             props.selected ? `text-heading ${props.bold ? '' : 'font-medium'}` : 'text-secondary'
@@ -214,7 +214,7 @@ function ProgressPie(props: {
   return (
     <button
       type="button"
-      class="relative z-10 -m-1 flex flex-none cursor-pointer items-center justify-center rounded p-1 hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50"
+      class="relative z-10 -m-1 flex flex-none cursor-pointer items-center justify-center rounded p-1 hover:bg-surface-hover focus-ring"
       aria-label={name()}
       title={`${props.label} · ${name()}: show the milestones`}
       onClick={event => {
@@ -245,7 +245,7 @@ function SubSessionCount(props: { count: number; open: boolean; onToggle: () => 
   return (
     <button
       type="button"
-      class="group relative z-10 -my-1 -mr-1 flex h-6 min-w-6 flex-none cursor-pointer items-center justify-center rounded-md px-0.5 hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+      class="group relative z-10 -my-1 -mr-1 flex h-6 min-w-6 flex-none cursor-pointer items-center justify-center rounded-md px-0.5 hover:bg-surface-hover focus-ring"
       aria-expanded={props.open}
       aria-label={`${props.count} sub-session${props.count === 1 ? '' : 's'}`}
       title={props.open ? 'Collapse the sub-tree' : 'Expand the sub-tree'}
@@ -708,8 +708,7 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
 }
 
 /** A row's clickable tag: above the row's stretched title button. */
-const TAG_BUTTON =
-  'relative z-10 cursor-pointer rounded hover:text-brand focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50';
+const TAG_BUTTON = 'relative z-10 cursor-pointer rounded hover:text-brand focus-ring';
 
 /**
  * The relative date a History row ends with (`3d`, `2w`; operator,

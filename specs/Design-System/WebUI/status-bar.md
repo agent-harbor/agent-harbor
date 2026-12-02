@@ -89,7 +89,8 @@ shown and clickable, "like Lazygit"). Top workflows:
 - **STAT-7** States, shared with the bar icon buttons (WUI-HF-8): rest (key
   `--text-secondary`, label at AA — the current label colour `--text-muted`
   #475c85 is **2.59:1** on the bar: fail WUI-HF-4), hover (`--surface-hover`
-  fill, both parts `--text-heading`), focus-visible (2 px brand ring, not
+  fill, both parts `--text-heading`), focus-visible (the focus ring, 3 px
+  `--focus-ring-width` in `--border-active`, not
   clipped by the row's `overflow-hidden`), active (pressed fill), disabled
   (not hidden: muted, no hover fill, `cursor-not-allowed`, still legible —
   one disabled style, not `opacity-40` for the inbox buttons and

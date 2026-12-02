@@ -441,7 +441,8 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
   glyph, the placeholder "Search specs, tasks, sessions…" at AA, and a
   `⌘K` / `Ctrl K` keycap at 11 px (today 10 px)
   ([TDP-AREQ20](../../WebUI-Task-Details-Page.md#tdp-areq20-the-search-box-completes-in-a-dropdown-below-it)).
-- **TOP-26** Focus: a visible focus ring (2 px brand) — not only a border
+- **TOP-26** Focus: a visible focus ring (3 px `--focus-ring-width` in
+  `--border-active`) — not only a border
   tint; clicking or focusing opens **no** modal or overlay.
 - **TOP-27** As the operator types, a dropdown anchored below the box,
   right-aligned to it, 448 px wide (≤ viewport − 16 px), ≤ 60 vh, shared
@@ -578,7 +579,8 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 - **TOP-50** One icon-button state set for every icon button in the bar,
   the crumbs and the status bar (`barIconButtonClass`): rest, hover
   (`--surface-hover` fill, heading glyph), pressed (brand glyph), focus-visible
-  (2 px brand ring), disabled (muted, no hover). The Storybook stand-in's
+  (the focus ring, 3 px `--focus-ring-width` in `--border-active`), disabled
+  (muted, no hover). The Storybook stand-in's
   `CrumbIcon` (rest `text-muted`) must match the page's buttons
   (WHOME-AREQ7: one definition).
 - **TOP-51** Every trigger has `aria-haspopup` and `aria-expanded` and shows
