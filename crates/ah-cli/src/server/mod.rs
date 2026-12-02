@@ -102,6 +102,7 @@ pub mod encrypt_database;
 pub mod export_key;
 pub mod first_start;
 pub mod healthcheck;
+pub mod import_census;
 pub mod tls_internal;
 
 use anyhow::Result;
@@ -267,6 +268,11 @@ pub enum ServerCommands {
     /// under the same daemon key (the fleet hub's snapshot unit runs it).
     #[command(name = "backup-database")]
     BackupDatabase(backup_database::BackupDatabaseArgs),
+    /// Count the imported sessions in `daemon.sqlite` per origin and agent
+    /// (FSA8's server census), opening the file read-only and keyed as
+    /// `backup-database` does. Changes nothing.
+    #[command(name = "import-census")]
+    ImportCensus(import_census::ImportCensusArgs),
     /// Convert an existing plaintext `daemon.sqlite` to encryption at rest
     /// under the daemon key: the gated, operator-run step (no start converts
     /// a database). Needs a new backup path, a key escrow outside the
@@ -377,6 +383,7 @@ impl ServerArgs {
             Some(ServerCommands::Maintenance(args)) => args.run().await,
             Some(ServerCommands::BootstrapToken(args)) => args.run().await,
             Some(ServerCommands::BackupDatabase(args)) => args.run().await,
+            Some(ServerCommands::ImportCensus(args)) => args.run().await,
             Some(ServerCommands::EncryptDatabase(args)) => args.run().await,
             Some(ServerCommands::ExportKey(args)) => args.run().await,
             Some(ServerCommands::BackupHistoryDatabase(args)) => args.run().await,
@@ -458,6 +465,20 @@ async fn run_server_start(
             let _ = writeln!(std::io::stderr(), "{note}");
         }
         return Ok(());
+    }
+    // Under a unit with `Delegate=yes` (the packaged per-user service), the
+    // daemon moves into the unit's `daemon` leaf, so the unit holds no
+    // process and a runner it forks can make its session cgroups beside it
+    // (`ah_proc_contain::linux::delegation`, Agent Session Supervision §5).
+    #[cfg(target_os = "linux")]
+    match ah_proc_contain::linux::delegation::enter_daemon_leaf(
+        &ah_proc_contain::linux::delegation::SystemctlDelegation,
+    ) {
+        Ok(Some(leaf)) => {
+            tracing::info!(leaf = %leaf.display(), "the daemon entered its cgroup leaf")
+        }
+        Ok(None) => {}
+        Err(reason) => tracing::warn!(%reason, "the daemon could not enter its cgroup leaf"),
     }
     let at_startup = args.at_startup;
     let result = apply_server_start_defaults(with_server_config(args, config)).run().await;
