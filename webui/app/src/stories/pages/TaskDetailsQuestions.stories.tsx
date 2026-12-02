@@ -392,9 +392,17 @@ export const RelatedOptionsTree: Story = {
  * laptop"), the cells that cannot be chosen greyed out, and the arrow keys
  * skipping them. The grid is drawn only where it fits the form, which needs
  * a real layout, so its behaviour is asserted by the component tests
- * (`RelatedOptionsForm.test.tsx`) rather than by a play function.
+ * (`RelatedOptionsForm.test.tsx`) rather than by a play function. The story
+ * pins a 1280 px viewport, well above the 600 px floor, so it draws the grid
+ * rather than the two questions in order.
  */
 export const RelatedOptionsMatrix: Story = {
+  parameters: {
+    viewport: {
+      options: { w1280: { name: '1280 px', styles: { width: '1280px', height: '900px' } } },
+    },
+  },
+  globals: { viewport: { value: 'w1280' } },
   render: () => relatedPage('matrix'),
 };
 
