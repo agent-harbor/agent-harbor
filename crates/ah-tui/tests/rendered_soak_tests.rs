@@ -1524,6 +1524,7 @@ proptest! {
             activity: vec![],
             delivery_status: vec![],
             working_dir: None,
+            handle: None,
         };
 
         let metadata = ah_tui::view_model::task_execution::TaskMetadataViewModel {

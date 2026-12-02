@@ -1142,10 +1142,16 @@ where
     async fn get_initial_tasks(&self) -> (Vec<TaskInfo>, Vec<TaskExecution>) {
         match self.client.list_sessions(None).await {
             Ok(response) => {
+                // SH-AREQ6: the handles in full when the list holds more than
+                // one scope, short otherwise.
+                let full = ah_rest_api_contract::SessionHandleView::listing_is_full(
+                    response.items.iter().filter_map(|session| session.handle.as_ref()),
+                );
                 let tasks: Vec<TaskExecution> = response
                     .items
                     .into_iter()
                     .map(|session| TaskExecution {
+                        handle: session.handle.as_ref().map(|handle| handle.shown(full)),
                         id: session.id,
                         repository: session.vcs.repo_url.unwrap_or_else(|| "unknown".to_string()),
                         branch: session.vcs.branch.unwrap_or_else(|| "main".to_string()),
