@@ -80,6 +80,79 @@
   =KeyboardOperation::english_description= gives today, not a copy of the
   retired string.
 
+* Also failing: found in the M8 slice B1 review (2026-12-02, gpu-server-002)
+
+  Seen on =saas-m8= @ 7905a94d7f with slice B1's uncommitted changes, Linux,
+  debug build, one =just test-rust-package-focused <pkg> --no-fail-fast
+  --test …= run per group of test binaries, on a heavily loaded shared host
+  (load 35-50 on 64 threads). B1 changes only the remote REST hand-off
+  request (=dispatch_remote_rest_task=), =ah agent start= against a server
+  (=dispatch_direct_remote=), the =--with= selector helper =ah task create=
+  shares, and records; none of these tests reaches those paths with a
+  selection or a third-party grant, so each sends what it sent before.
+
+  Not yet recorded anywhere:
+
+  - =direct_session_upgrade_marks the_hub_lists_the_upgrade_state_a_direct_sessions_daemon_reports=
+    (ah-rest-server): "has overflowed its stack", SIGABRT. Same class as the
+    stack-overflow issues under Related, which do not list it.
+  - =fleet_manager_substrate_rest e2e_a_daemons_scheduler_claims_a_hub_item_on_the_hub=
+    (line 625): "the hub's inbox item carries no manager block" (the item is a
+    =blocked_question= with no =manager= field).
+  - =roster_running_list running_list_is_constant_in_history= (line 419): 11
+    reads of the history tables with 10,000 ended sessions against 6 with
+    none. Its HHP Verification row is =pending=
+    (=milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org=), so
+    this may be the unfinished milestone rather than a regression.
+  - =direct_session_activity claude_stop_hook_projects_awaiting_input_into_session_show=
+    and =passthrough_claude_stop_hook_projects_awaiting_input_into_session_show=
+    (ah-cli, line 326): =ah session show --json= never reports the expected
+    =awaiting_input= before the deadline. (The 2026-11-08 passthrough-recorder
+    issue is about the later exit wait, not this assertion.)
+  - =account_limits_cli_hub e2e_al42_cli_output_carries_no_secret= (line 1017):
+    "B's catalog entry holds the hub's key".
+  - =access_point_adapter_lifetime server_shutdown_retires_the_adapters_before_the_server_exits=
+    (line 380): the stop took 10.86 s, beyond its 10 s bound (load).
+  - =autostart_beside_running_daemon_e2e test_startup_service_with_run_at_startup_off_exits_cleanly=
+    (line 342): "disable stops nothing that is running", calls listed.
+  - =cli_doc_flag_parity every_command_the_specs_document_is_a_command_the_binary_accepts=
+    (line 669): ="ah session run"= is on =DOCUMENTED_BUT_UNIMPLEMENTED= and
+    =ah= now accepts it; the list is stale.
+  - =fleet_connect_m4_e2e test_a_scoped_daemon_never_rewrites_the_real_users_registration=:
+    the scoped daemon never wrote its pid file (did not come up).
+  - =fleet_failure_never_fails_command_e2e e2e_enrollment_failure_never_fails_the_user_command=
+    (line 443): readiness after 31.9 s, past the mint's 30 s timeout (load).
+  - =guest_runtime_host_config a_workspace_cannot_choose_the_session_runtime_or_the_served_directories=
+    (line 122): "a workspace file must not widen the directories the executor
+    serves".
+  - =milestone_lint_hot_upgrade_packaging_docs verify_hot_upgrade_component_stance_is_complete=
+    (line 101): "Nix exposes =mock_server= via nix/packages.nix, but the
+    inventory test does not know which Packaging.md stance row owns it".
+
+  Host environment on gpu-server-002, not code: no =ah-fs-snapshots-daemon=
+  for =zfs_root/AH_test_zfs/test_dataset= (=nsp3_named_starting_point_maintenance_e2e=,
+  the =branch_exec= / =branch_tree= / =branch_view_live_ah_state= ZFS and
+  btrfs cases); no built Agent Harbor Electron app (every =browser_*= test);
+  =guest_transport= "ControlPath too long" under the shared cargo-target
+  directory.
+
+  Already recorded: =ah_task_remote_m4= (two, ssh "Too many authentication
+  failures"; 2026-11-18 ControlMaster issue); =rate_limit_wake_resumes_own_workspace=
+  btrfs (2026-11-16); =devcontainer_image_task_launch_live= (2026-11-13; its
+  task has no selection, so B1 sends the same request); =account_limits_hub_view=
+  al39 (2026-11-02); =acp_model_error_finishes_session_*= (2026-11-18);
+  =enabled_practices_ep2= goldens (2026-11-29); =credentials_status= (2026-11-26
+  and al39 class); =daemon_hot_upgrade_m3= (2026-11-03, 2026-11-18);
+  =daemon_rest= (2026-11-16, 2026-11-18, 2026-11-27); =daemon_deployed_version_activation=
+  (2026-11-18 nix-darwin sentence); =complete_rest_m18_cli verify_cli_rest_parity=
+  the =guest_session_*= pair and =launch_with_busy_database_writers=
+  (2026-11-17, 140 ah-cli tests);
+  =live_anti_halting_record= (2026-11-18, /bin/bash and /bin/zsh fixtures);
+  =milestone_lint_exclude_list= (six other milestone files fail plain
+  =ah lint=; the Department SaaS Connectors milestone is not among them);
+  and items 3, 4, 5, 6, 7 and the =acp_models=, =approval_surfaces=,
+  =email_first_message= entries above.
+
 * Already recorded, not repeated here
 
   - 503 "the session index is still opening" in =data_access_step_up= (13),

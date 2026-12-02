@@ -12588,6 +12588,139 @@ async fn direct_remote_refuses_unrepresentable_isolation_before_task_creation() 
     assert_eq!(rejected, 10);
 }
 
+/// The Direct API request carries the launch's Extension selection.
+#[test]
+#[serial_test::parallel(env)]
+fn direct_remote_task_request_carries_the_extension_selection() {
+    // Department SaaS Connectors M8 (platform TPWI rule 11, decision 13): the
+    // Direct API request delivers the launch's selection as its `extras`; one
+    // with no selection sends none, as before.
+    let mut args = vm_orch_test_args("local", "auto", "auto");
+    args.prompt = Some("do the thing".to_string());
+    assert_eq!(
+        args.build_direct_remote_task_request().unwrap().extras,
+        None
+    );
+
+    args.with_extras = vec![
+        "repo-stats@1.2.0:window=30d".to_string(),
+        "figma".to_string(),
+    ];
+    args.without_extras = vec!["spec-review".to_string()];
+    args.role_with_extras = vec!["reviewer:gamma:depth=2".to_string()];
+    args.role_without_extras = vec!["reviewer:delta".to_string()];
+    let extras = args
+        .build_direct_remote_task_request()
+        .unwrap()
+        .extras
+        .expect("the selection is delivered");
+    let mut pinned = ah_rest_api_contract::ExtrasWithEntry::from("repo-stats@1.2.0".to_string());
+    pinned.options = Some([("window".to_string(), "30d".to_string())].into_iter().collect());
+    let mut gamma = ah_rest_api_contract::ExtrasWithEntry::name("gamma");
+    gamma.options = Some([("depth".to_string(), "2".to_string())].into_iter().collect());
+    assert_eq!(
+        extras,
+        ah_rest_api_contract::ExtrasRequest {
+            with: vec![pinned, ah_rest_api_contract::ExtrasWithEntry::name("figma")],
+            without: vec!["spec-review".to_string()],
+            roles: [(
+                "reviewer".to_string(),
+                ah_rest_api_contract::RoleExtrasRequest {
+                    with: vec![gamma],
+                    without: vec!["delta".to_string()],
+                },
+            )]
+            .into_iter()
+            .collect(),
+        }
+    );
+}
+
+/// A selector that cannot be put into the request refuses the launch before
+/// anything reaches the server, naming it, rather than being dropped.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn direct_remote_refuses_an_undeliverable_selection_before_task_creation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let base = spawn_create_task_probe_server(hits.clone()).await;
+    for (with, role_with) in [
+        (vec!["repo-stats:no-equals-sign".to_string()], Vec::new()),
+        (Vec::new(), vec!["no-role-separator".to_string()]),
+    ] {
+        let mut args = vm_orch_test_args("local", "auto", "auto");
+        // The server target, as `--server` names it: a launch without one is
+        // a local launch, which resolves the selection here instead.
+        args.server = Some(base.clone());
+        args.prompt = Some("do the thing".to_string());
+        args.with_extras = with;
+        args.role_with_extras = role_with;
+        let error = args
+            .dispatch_direct_remote(&base)
+            .await
+            .expect_err("an undeliverable selection is refused");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("cannot be delivered") && message.contains("not started without it"),
+            "{message}"
+        );
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing reaches the server");
+}
+
+/// Decision 18 (D2) refuses a third-party session only a remote REST target:
+/// under `AH_THIRD_PARTY_GRANT` a Direct API start with no `--executor` (the
+/// task runs on the server) is refused before the server is contacted, while
+/// one naming `--executor` (a hosted or bring-your-own placement, which the
+/// decision allows) is sent.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn direct_remote_under_a_third_party_grant_is_refused_only_without_an_executor() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _guard = DIRECT_REMOTE_ENV_LOCK.lock().await;
+    // SAFETY: env access is serialized by `serial(env)` and the lock.
+    unsafe {
+        std::env::set_var(ah_config_types::session_trust::THIRD_PARTY_GRANT_ENV, "1");
+    }
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let base = spawn_create_task_probe_server(hits.clone()).await;
+
+    let mut args = vm_orch_test_args("local", "auto", "auto");
+    // The server target, as `--server` names it: a launch without one is a
+    // local launch, which resolves the selection here instead.
+    args.server = Some(base.clone());
+    args.prompt = Some("do the thing".to_string());
+    args.with_extras = vec!["repo-stats".to_string()];
+    let error = args
+        .dispatch_direct_remote(&base)
+        .await
+        .expect_err("a remote REST target is refused under the grant");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("third-party grant") && message.contains("decision 18"),
+        "{message}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing reaches the server");
+
+    args.executor = Some("exec-1".to_string());
+    args.dispatch_direct_remote(&base)
+        .await
+        .expect("a placement on a named executor is not refused by decision 18");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "the placement request is sent"
+    );
+
+    // SAFETY: still serialized.
+    unsafe {
+        std::env::remove_var(ah_config_types::session_trust::THIRD_PARTY_GRANT_ENV);
+    }
+}
+
 /// Omitting this field lets the remote executor default to in-place writes
 /// even when the caller selected an isolated working copy.
 #[test]

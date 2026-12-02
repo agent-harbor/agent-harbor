@@ -9184,7 +9184,10 @@ impl AgentStartArgs {
             delivery: None,
             output,
             task_executor,
-            extras: None,
+            // The launch's Extension selection, delivered unresolved for the
+            // server's own launch to resolve; `dispatch_direct_remote` caps
+            // it before anything is sent (Department SaaS Connectors M8).
+            extras: self.direct_remote_extras_request()?,
             manager,
             // Agentic-UX M9: `--executor <id>` rides the placement label the
             // hosted task path already reads
@@ -9233,6 +9236,71 @@ impl AgentStartArgs {
             origin_front_end: None,
             allowed_tools: None,
         })
+    }
+
+    /// The Extension selection a Direct API `agent start` sends the server as
+    /// its task's `extras`: `--with` (each a structured selector with its
+    /// pinned version and per-task options), `--without`, and the per-role
+    /// `--role-with` / `--role-without`. `None` when the launch names none.
+    ///
+    /// The selection is sent unresolved: the server resolves it at its own
+    /// launch of the task, against its own Extension store, and refuses the
+    /// task there when it cannot be honoured (platform TPWI § "Department SaaS
+    /// connector hosts through the out-of-uid broker", rule 11, decision 13;
+    /// `specs/REST-Service/API.md` "A task's Extensions are delivered or the
+    /// task is refused"). A selector that does not parse refuses the launch
+    /// here, before anything is sent, rather than being dropped.
+    pub(crate) fn direct_remote_extras_request(
+        &self,
+    ) -> anyhow::Result<Option<ah_rest_api_contract::ExtrasRequest>> {
+        use ah_rest_api_contract::{ExtrasRequest, RoleExtrasRequest};
+
+        let refuse = |flag: &str, selector: &str, error: String| {
+            anyhow::anyhow!(
+                "refusing to start the task on the server: its {flag} selection '{selector}' \
+                 cannot be delivered ({error}); the task is not started without it"
+            )
+        };
+        let mut request = ExtrasRequest::default();
+        for selector in &self.with_extras {
+            request.with.push(
+                crate::task::rest_extras_with_entry(selector)
+                    .map_err(|error| refuse("--with", selector, error))?,
+            );
+        }
+        for name in &self.without_extras {
+            let name = name.trim();
+            if !name.is_empty() {
+                request.without.push(name.to_string());
+            }
+        }
+        for selector in &self.role_with_extras {
+            let (role, _) = ah_extensions::role::parse_role_with(selector)
+                .map_err(|error| refuse("--role-with", selector, error))?;
+            // `parse_role_with` keeps only the reference; the role's selector
+            // (everything after the first `:`) is parsed again so its per-task
+            // options are delivered too.
+            let extra = selector.split_once(':').map(|(_, extra)| extra).unwrap_or_default();
+            let entry = crate::task::rest_extras_with_entry(extra)
+                .map_err(|error| refuse("--role-with", selector, error))?;
+            request
+                .roles
+                .entry(role)
+                .or_insert_with(RoleExtrasRequest::default)
+                .with
+                .push(entry);
+        }
+        for selector in &self.role_without_extras {
+            let (role, extra) = ah_extensions::role::parse_role_without(selector)
+                .map_err(|error| refuse("--role-without", selector, error))?;
+            request
+                .roles
+                .entry(role)
+                .or_insert_with(RoleExtrasRequest::default)
+                .without
+                .push(extra);
+        }
+        Ok((request != ExtrasRequest::default()).then_some(request))
     }
 
     /// Seal `--account`'s credential for the executor `--executor` names and put
@@ -9289,8 +9357,32 @@ impl AgentStartArgs {
     /// helper (same auth resolution as every other REST-backed command) and
     /// never touches the local daemon: no PID file is read or written, and
     /// `ah_server::ensure_daemon_running` is unreachable from here.
+    ///
+    /// It delivers the launch's Extension selection as the task's `extras`,
+    /// capped at 1 MiB as serialized, before anything is sent (decision 20).
+    /// A start with no `--executor` runs the task on the server itself, a
+    /// remote REST target, so it also refuses a session under a third-party
+    /// grant before anything is sent (decision 18). A start with
+    /// `--executor <id>` asks the server for a hosted or bring-your-own
+    /// placement, which decision 18 allows under a grant, so it is not refused
+    /// here. Platform TPWI § "Department SaaS connector hosts through the
+    /// out-of-uid broker", rule 11; Department SaaS Connectors M8 decisions D2
+    /// and D4.
     async fn dispatch_direct_remote(&self, base_url: &str) -> anyhow::Result<CreateTaskResponse> {
+        // The grant marker every launch-time refusal of a third-party session
+        // in this process reads (`refuse_third_party_connector_credentials_remotely`,
+        // the policy floor), checked before anything else touches the server.
+        let names_executor =
+            self.executor.as_deref().map(str::trim).is_some_and(|id| !id.is_empty());
+        if !names_executor {
+            ah_extensions::handoff::refuse_remote_rest_handoff_under_third_party_grant(
+                ah_config_types::session_trust::third_party_grant_presence_from_env(),
+                base_url,
+            )?;
+        }
         let mut request = self.build_direct_remote_task_request()?;
+        request.extras =
+            ah_extensions::handoff::remote_rest_handoff_extras(base_url, request.extras.as_ref())?;
         // Self-Hosted-Fleet M5: `base_url` (a URL, or a `--server` catalog name)
         // is resolved and authenticated by the resolver every REST-backed
         // command shares: the session `ah login` stored for it (renewed when

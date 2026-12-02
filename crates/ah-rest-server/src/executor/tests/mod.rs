@@ -11833,6 +11833,7 @@ async fn test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest() -
         &target_workspace_identity,
         None,
         false,
+        None,
     )?;
     // This daemon's own launch/workspace record never crosses the hop, and
     // a session under its task's launch envelope is not delegated at all:
@@ -11852,6 +11853,7 @@ async fn test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest() -
         &target_workspace_identity,
         None,
         false,
+        None,
     )?;
     assert!(
         !forwarded
@@ -11866,7 +11868,8 @@ async fn test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest() -
             &enveloped,
             &target_workspace_identity,
             None,
-            true
+            true,
+            None,
         )
         .is_err(),
         "a session under a launch envelope must not be delegated"
@@ -11880,6 +11883,7 @@ async fn test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest() -
         &target_workspace_identity,
         None,
         false,
+        None,
     )
     .expect_err("a session under a tool allow-list must not be delegated");
     assert!(refused.to_string().contains("tool allow-list"), "{refused}");
