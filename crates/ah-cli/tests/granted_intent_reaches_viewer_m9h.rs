@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 
 use ah_core::dashboard_wire::{ViewerIntent, ViewerPopup};
 use ah_extensions::{PublisherIdentity, Registry, load_extension};
-use ah_plugin_protocol::messages::INTENT_ERROR_UNAVAILABLE;
+use ah_plugin_protocol::messages::{INTENT_ERROR_NOT_GRANTED, INTENT_ERROR_UNAVAILABLE};
 use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result, anyhow, ensure};
 use oss_hub_harness::{Hub, TestLog, ah_bin};
@@ -482,7 +482,7 @@ fn click(session: &str) -> Value {
 
 /// Installs the fixture Extension on the hub through the one install path,
 /// approving every part it requests.
-async fn install_fixture(hub: &Hub, registry: &Path, log: &mut TestLog) -> Result<()> {
+async fn install_fixture(hub: &Hub, registry: &Path, log: &mut TestLog) -> Result<Value> {
     let body = json!({ "name": EXTENSION, "marketplace": registry });
     let (status, text) = hub_request(
         hub,
@@ -516,7 +516,7 @@ async fn install_fixture(hub: &Hub, registry: &Path, log: &mut TestLog) -> Resul
     .await?;
     log.record(format!("install -> {status} {text}"));
     ensure!(status.is_success(), "the install: {text}");
-    Ok(())
+    Ok(plan)
 }
 
 /// Waits until the hub knows the session.
@@ -600,7 +600,7 @@ async fn a_granted_intent_about_a_session_another_daemon_runs_reaches_the_viewer
     let _daemon = StopDaemon(&host);
     wait_for_session(&hub, &session_id, &mut log).await?;
 
-    install_fixture(&hub, &registry, &mut log).await?;
+    let plan = install_fixture(&hub, &registry, &mut log).await?;
     let mut frames = open_frames(&hub).await?;
     let mut seen = String::new();
     ensure!(
@@ -733,5 +733,59 @@ async fn a_granted_intent_about_a_session_another_daemon_runs_reaches_the_viewer
     );
 
     // The daemon stops when the guard drops; the hub when its child guard does.
+    // Case 3: the grant is revoked through the grant records (the route the M9d
+    // test uses). The viewer shows the session again, and the same click is then
+    // refused as not-granted: no viewer receives an intent.
+    let (revoked_part, access) = plan["parts"]
+        .as_array()
+        .context("the plan names its parts")?
+        .iter()
+        .find_map(|part| {
+            part["requested"]
+                .as_array()?
+                .iter()
+                .find(|access| access.to_string().contains("intent.session.open-popup"))
+                .map(|access| (part.clone(), access.clone()))
+        })
+        .context("the plan requests the popup intent")?;
+    let (status, body) = hub_request(
+        &hub,
+        reqwest::Method::POST,
+        &format!("/api/v1/extensions/{EXTENSION}/grants/revoke"),
+        Some(&json!({
+            "partType": revoked_part["partType"],
+            "partId": revoked_part["partId"],
+            "access": access,
+        })),
+    )
+    .await?;
+    log.record(format!("revoke -> {status} {body}"));
+    ensure!(status.is_success(), "the revoke: {body}");
+    viewer.show_session(session_id.as_str()).await.map_err(anyhow::Error::msg)?;
+    viewer.report_focus().await.map_err(anyhow::Error::msg)?;
+    let (status, body) = hub_request(
+        &hub,
+        reqwest::Method::POST,
+        "/api/v1/plugin/events",
+        Some(&click(&session_id)),
+    )
+    .await?;
+    log.record(format!(
+        "click {session_id} after revoke -> {status} {body}"
+    ));
+    ensure!(status.is_success(), "the click: {body}");
+    let refused = frame_marker(&format!(r#"data-error="{INTENT_ERROR_NOT_GRANTED}""#));
+    ensure!(
+        read_until_count(&mut frames, &mut seen, &refused, 1, DEADLINE).await,
+        "after the revoke the click must be {INTENT_ERROR_NOT_GRANTED}; {}",
+        log.context()
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    ensure!(
+        intents.try_recv().is_err(),
+        "a revoked grant delivers no intent to the viewer; {}",
+        log.context()
+    );
+
     Ok(())
 }
