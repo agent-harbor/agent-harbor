@@ -45,7 +45,21 @@ import { createTaskDetailsPageVM } from '../task-details/task-details-page-vm';
 import type { TaskDetailsPageOptions } from '../task-details/task-details-page-vm';
 import { TaskDetailsPageView } from '../task-details/TaskDetailsPageView';
 
-afterEach(cleanup);
+afterEach(async () => {
+  cleanup();
+  // These tests mount the real xterm.js. `disposeTerminal` disposes a terminal
+  // only after xterm has parsed what was written to it and the next animation
+  // frame has run (lib/terminal-dispose.ts), so an unmounted terminal is still
+  // live for a few ticks. Let that finish while jsdom's window exists:
+  // otherwise xterm's write timer fires after the environment is torn down
+  // and throws "requestAnimationFrame is not a function" as an unhandled error.
+  for (let tick = 0; tick < 3; tick++) {
+    await new Promise(resolve => setTimeout(resolve, 0));
+    if (typeof requestAnimationFrame === 'function') {
+      await new Promise(resolve => requestAnimationFrame(() => resolve(undefined)));
+    }
+  }
+});
 beforeAll(() => {
   if (!window.matchMedia) {
     window.matchMedia = ((query: string) => ({
@@ -307,41 +321,40 @@ const panelOf = (sessionId: string) =>
 const watchOnlyBox = () => screen.getByTestId('terminal-watch-only-toggle');
 
 describe('watch only is kept per session (TDP-AREQ26)', () => {
-  it("starts the Manager's terminal watch-only; the column's box is the shown session's", async () => {
+  it("starts the Manager's terminal interactive; the column's box is the shown session's", async () => {
     const fixture = reframedFixture();
     const asker = fixture.session.id;
     renderPage(fixture, { openFeedbackId: REFRAMED }, inboxFor(fixture));
     await waitFor(() => expect(managerShown()).toBe(true));
     await waitFor(() => expect(panelOf(MANAGER)).not.toBeNull(), XTERM_WAIT);
 
-    // The Manager's terminal starts watch-only, and the box shows its value.
-    expect(panelOf(MANAGER)!.getAttribute('data-readonly')).toBe('true');
-    expect(watchOnlyBox().getAttribute('aria-checked')).toBe('true');
-    // Unticking it applies to the Manager's terminal, the one shown.
-    fireEvent.click(watchOnlyBox());
-    await waitFor(() => expect(panelOf(MANAGER)?.getAttribute('data-readonly')).toBe('false'));
+    // The Manager's terminal starts interactive, like every other terminal
+    // (operator, q5), and the box shows its value.
+    expect(panelOf(MANAGER)!.getAttribute('data-readonly')).toBe('false');
     expect(watchOnlyBox().getAttribute('aria-checked')).toBe('false');
+    // Ticking it applies to the Manager's terminal, the one shown.
+    fireEvent.click(watchOnlyBox());
+    await waitFor(() => expect(panelOf(MANAGER)?.getAttribute('data-readonly')).toBe('true'));
+    expect(watchOnlyBox().getAttribute('aria-checked')).toBe('true');
 
-    // The column shows the asker: the box shows and changes the asker's value.
+    // The column shows the asker: the box shows and changes the asker's value,
+    // which the Manager's choice did not touch.
     fireEvent.click(screen.getByTestId('manager-asker-pair-asker'));
     await waitFor(() => expect(managerShown()).toBe(false));
     await waitFor(() => expect(panelOf(asker)).not.toBeNull(), XTERM_WAIT);
     expect(panelOf(asker)!.getAttribute('data-readonly')).toBe('false');
     expect(watchOnlyBox().getAttribute('aria-checked')).toBe('false');
-    fireEvent.click(watchOnlyBox());
-    await waitFor(() => expect(panelOf(asker)?.getAttribute('data-readonly')).toBe('true'));
-    expect(watchOnlyBox().getAttribute('aria-checked')).toBe('true');
-    expect(panelOf(MANAGER)!.getAttribute('data-readonly')).toBe('false');
+    expect(panelOf(MANAGER)!.getAttribute('data-readonly')).toBe('true');
 
     // Each value survives switching back and forth.
     fireEvent.click(screen.getByRole('button', { name: "Show the Manager's transcript" }));
     await waitFor(() => expect(managerShown()).toBe(true));
-    expect(watchOnlyBox().getAttribute('aria-checked')).toBe('false');
-    expect(panelOf(MANAGER)!.getAttribute('data-readonly')).toBe('false');
-    expect(panelOf(asker)!.getAttribute('data-readonly')).toBe('true');
+    expect(watchOnlyBox().getAttribute('aria-checked')).toBe('true');
+    expect(panelOf(MANAGER)!.getAttribute('data-readonly')).toBe('true');
+    expect(panelOf(asker)!.getAttribute('data-readonly')).toBe('false');
     fireEvent.click(screen.getByTestId('manager-asker-pair-asker'));
     await waitFor(() => expect(managerShown()).toBe(false));
-    expect(watchOnlyBox().getAttribute('aria-checked')).toBe('true');
+    expect(watchOnlyBox().getAttribute('aria-checked')).toBe('false');
   });
 });
 

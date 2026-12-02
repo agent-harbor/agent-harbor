@@ -1627,8 +1627,8 @@ sessions. Then I can interact with the top bar to switch the currently displayed
     shows "Open <session>" instead. The page's session set is the focused session and, while a
     reframed question is shown, the Manager: at most two.
   - Watch only is kept per session: the column's box shows and changes the value of the session
-    whose terminal the column shows. The Manager's terminal starts watch-only unless the
-    operator has turned it off for that session (proposed, ah-manager-questions q5).
+    whose terminal the column shows. The Manager's terminal starts interactive, like every
+    other terminal. _Approved 2026-12-02 by ZK (ah-manager-questions q5)._
   - When no Manager is live, the pill shows only the asker, and the embedded view stays in the
     column.
 - **Composing.** While the Manager composes a reframed question, the original item's row shows

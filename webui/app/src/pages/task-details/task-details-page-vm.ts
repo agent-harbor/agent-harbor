@@ -1155,11 +1155,12 @@ export function createTaskDetailsPageVM(
       sessionId === focusedSessionId()
         ? focusedSessionIsTerminal()
         : isTerminalStatus(statusOfSession(sessionId) ?? ''),
-    // The Manager's terminal starts watch-only: the operator is answering the
-    // asker's question beside it, and a stray keystroke into the Manager's
-    // terminal mid-composition is the failure to avoid. A focused session
-    // starts with the last choice made for one.
-    watchOnlyDefault: sessionId => sessionId === managerViewSession()() || focusedWatchOnlyChoice(),
+    // The Manager's terminal starts interactive, like every other terminal
+    // (operator, 2026-12-02, ah-manager-questions q5); its watch-only box is
+    // its own from then on. A focused session starts with the last choice
+    // made for one.
+    watchOnlyDefault: sessionId =>
+      sessionId === managerViewSession()() ? false : focusedWatchOnlyChoice(),
     terminalWsUrl: (sessionId, options) => {
       const build = services.api.getSessionTerminalWsUrl?.bind(services.api);
       return build ? build(sessionId, options) : '';
