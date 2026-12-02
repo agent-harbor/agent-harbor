@@ -1742,7 +1742,7 @@ The payload is a `QueueWriteRequest` (`ah-notification-routing`'s
 operation: `append`, `supersede`, `retract` (the three mutations of
 `AgentEventQueue`), or `mirror_to_feed` (the workspace-feed entry that mirrors a
 `session.*` event); the readers' cursor operations (`drain`, `claim`,
-`advance_cursor`); the forwarded read (`read`, next paragraph); and the monitor's presence operations (`heartbeat`,
+`advance_cursor`); the forwarded reads (`read` and `peek`, next paragraph); and the monitor's presence operations (`heartbeat`,
 `record_delivery`, `withdraw`). The answer is a `QueueWriteReply` or a refusal with a kind.
 The control socket is the route because it already attests its peer: the daemon
 refuses the request to any peer the kernel does not attest unsandboxed, since the
@@ -1788,6 +1788,19 @@ database route reads them, the lifecycle first.
   reader then reads the file, as before. On a hub whose queue is in
   PostgreSQL (by its queue-location marker) it retries and says why once, and
   never reads the file.
+
+`peek` (amended 2026-12-01, following from FHA-AREQ3 (operator,
+2026-12-01)) is the same kind of forwarded read for a reader that claims what it delivers: the
+injection readers' drain endpoints a launcher binds (`tui-inject`,
+`proxy-inject`). It names the organization, the session, the reader, the
+readers whose deliveries the batch skips (`floors`) and a batch size, and is
+answered with exactly what the queue's own peek answers (the reader's
+position, where the batch starts, the batch and how many more wait), read in
+one snapshot so the claim that follows compares against the inputs the batch
+was read from. It has the same gate, the same page caps, no side effects and
+no wait; the claim and the release that follow it already forward. With
+`read` and `peek` every operation a launcher's drain endpoint serves reaches a
+hub's queue through the daemon.
 
 **What the daemon checks.** It performs the write only on the database it owns
 (`wrong_database` otherwise), only at the protocol version it speaks, and it
