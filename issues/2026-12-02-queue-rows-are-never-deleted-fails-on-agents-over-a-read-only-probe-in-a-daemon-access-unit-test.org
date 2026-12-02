@@ -1,0 +1,58 @@
+#+TITLE: queue_rows_are_never_deleted fails on agents over a read-only probe in a daemon_access unit test
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: agent-harbor @ 7bc5fe83e61 (origin/agents)
+  :area: crates/ah-notification-routing/tests/agent_session_queue.rs, crates/llm-api-proxy/src/daemon_access.rs
+  :found_by: hub-ha-state (FHA-M4), while running ah-notification-routing's package tests
+  :END:
+
+* Observed
+
+  =ah-notification-routing='s =queue_rows_are_never_deleted= fails on
+  =origin/agents= (=7bc5fe83e61=), run alone with
+  =just test-rust-package-focused ah-notification-routing queue_rows_are_never_deleted=:
+
+  #+begin_example
+  panicked at crates/ah-notification-routing/tests/agent_session_queue.rs:1369:5:
+  these sources delete queue rows, which breaks the foreign-write watch's rowid
+  attribution: [".../crates/llm-api-proxy/src/daemon_access.rs"]
+  #+end_example
+
+  The flagged statement is not a deletion of queue rows. It is in a unit test
+  of =daemon_access.rs= (around line 268, added with RA-M7b slice 1,
+  =3826af62c17=) that proves the proxy's read-only pool refuses a write:
+
+  #+begin_src rust
+  assert!(
+      sqlx::query("DELETE FROM agent_session_events").execute(&pool).await.is_err(),
+      "the read pool refused a write"
+  );
+  #+end_src
+
+  The guard walks =crates/= for =.rs= and =.sql= files and skips =tests/=
+  directories ("Tests may delete what they made"), but it does not skip an
+  inline =#[cfg(test)]= module in a =src/= file, so a unit test that names the
+  statement in order to have it refused trips it.
+
+* Expected
+
+  The guard fails only for code that can delete queue rows in a running
+  process, which is what would break the foreign-write watch's rowid
+  attribution (=queue_signal::ForeignQueueWrites=, RA-M7a). A test that proves
+  a pool refuses the statement passes it.
+
+* Possible fixes (not chosen here)
+
+  - The probe uses a write that names no queue table, or one the scan does not
+    match (an =UPDATE= of the table, or a =DELETE= on another table): the
+    property it proves, "the read pool refuses a write", is the same.
+  - The guard also skips =#[cfg(test)]= modules of =src/= files. Harder to do
+    exactly with a text scan.
+
+  The probe's owner (RA-M7b, =ra-db-routing=) and the guard's (RA-M7a,
+  =ra-cli-start=) should choose. FHA-M4 (=hub-ha-state=) does not change
+  either file. Its PostgreSQL watch does not depend on the rule this guard
+  protects, because PostgreSQL's =seq= identity is never reused.
