@@ -591,3 +591,49 @@ describe('themes', () => {
     });
   }
 });
+
+/**
+ * The rows after a pending fork point are dimmed (activity-feed.md FEED-40):
+ * their text stays at least 3:1 on the page in every theme. The dimmed rule's
+ * `opacity` (1 when it sets none) is blended over the page with each text
+ * token, or with the rule's own `color` when it sets one.
+ *
+ * `it.fails`: today's rule fades the whole row to 45 %, which takes primary
+ * text to 2.55..2.92:1 in the light themes and secondary and muted text under
+ * 3:1 in every theme (WBG-M7 in
+ * milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org). The fix flips it to
+ * `it`.
+ */
+describe('dimmed fork rows (FEED-40)', () => {
+  const FEED_CSS = readFileSync(
+    resolve(__dirname, '../../../shared/src/components/activity-feed/activity-feed.css'),
+    'utf8',
+  ).replace(/\/\*[\s\S]*?\*\//g, '');
+  const rule = /\.af\[data-dimmed\]\s*\{([^}]*)\}/.exec(FEED_CSS);
+  const declared = (property: string) =>
+    rule
+      ? new RegExp(`(?:^|;)\\s*${property}\\s*:\\s*([^;]+)`).exec(rule[1]!)?.[1]?.trim()
+      : undefined;
+
+  it('has a dimmed rule', () => {
+    expect(rule).not.toBeNull();
+  });
+
+  it.fails('keeps every text token at 3:1 on the page in every theme', () => {
+    const opacity = Number(declared('opacity') ?? '1');
+    const ownColour = declared('color');
+    const failures: string[] = [];
+    for (const theme of THEMES) {
+      const tokens = effectiveTokens(theme);
+      const page = parseMixedColour(resolveVar(tokens, tokens['--surface-page']!));
+      const texts = ownColour ? [ownColour] : TEXT.map(name => `var(${name})`);
+      for (const text of texts) {
+        const fg = parseMixedColour(resolveVar(tokens, text));
+        const shown = fg.map((c, i) => c * opacity + page[i]! * (1 - opacity)) as Rgb;
+        const ratio = contrast(shown, page);
+        if (ratio < 3) failures.push(`${theme.id} ${text}: ${ratio.toFixed(2)} < 3`);
+      }
+    }
+    expect(failures).toEqual([]);
+  });
+});

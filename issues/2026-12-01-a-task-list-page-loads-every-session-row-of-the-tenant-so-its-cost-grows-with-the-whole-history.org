@@ -1,0 +1,86 @@
+#+TITLE: A task-list page loads every session row of the tenant, so its cost grows with the whole history
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor @ fa5ce87ce
+  :area: crates/ah-rest-server/src/handlers/tasks.rs, crates/ah-local-db/src/models.rs
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review, batch d117), checked by an independent reader 2026-12-01
+  :END:
+
+* Observed
+
+  =GET /api/v1/tasks= takes its page before it projects, when no =status=
+  or =loop_type= filter is given (=paged_before_projection=). It then
+  makes two reads that cover the whole tenant rather than the page:
+
+  - =TaskStore::session_records_by_task= selects every session row of the
+    organization (and team) that has a task, with no predicate on the
+    page's task ids, and groups them into a map. Only the page's entries
+    are used.
+  - =task_responses_from_records= calls
+    =SessionStore::list_sessions_for_team= with the default
+    =FilterQuery=. That lists every session of the tenant, and the result
+    is filtered in memory to the loop-state session ids of the page.
+
+  These reads load rows only, not events or recordings, so their cost is
+  far below the projection's cost that =f6c24ed0b7= removed. But they
+  still grow with the tenant's whole session history, while the page size
+  stays fixed at 50. With a =status= or =loop_type= filter, the whole
+  candidate set is projected before paging, as the fix left it.
+
+* Expected
+
+  =specs/REST-Service/API.md= § List Tasks (as of =a83731aec=): the server
+  reads the sessions only of the tasks it returns, or of those a filter
+  must examine, never every session of the tenant. An unfiltered page
+  costs the same however long the tenant's history is.
+
+* Evidence
+
+  Measured by search on 2026-12-01 against =fa5ce87ce= (=origin/agents=).
+  No build and no test ran.
+
+  #+begin_example
+  $ git grep -n 'session_records_by_task()\|\.list_sessions_for_team(\|let paged_before_projection' fa5ce87ce -- crates/ah-rest-server/src/handlers/tasks.rs
+  fa5ce87ce:crates/ah-rest-server/src/handlers/tasks.rs:3006:    let paged_before_projection = filters.status.is_none() && filters.loop_type.is_none();
+  fa5ce87ce:crates/ah-rest-server/src/handlers/tasks.rs:3019:        .session_records_by_task()
+  fa5ce87ce:crates/ah-rest-server/src/handlers/tasks.rs:3487:        .list_sessions_for_team(
+  $ git grep -n 'WHERE CAST(org_id AS TEXT) = ? AND task_id IS NOT NULL' fa5ce87ce -- crates/ah-local-db/src/models.rs
+  fa5ce87ce:crates/ah-local-db/src/models.rs:752:            WHERE CAST(org_id AS TEXT) = ? AND task_id IS NOT NULL
+  fa5ce87ce:crates/ah-local-db/src/models.rs:820:            WHERE CAST(org_id AS TEXT) = ? AND task_id IS NOT NULL{team_clause}
+  #+end_example
+
+  Line 820 is the query of =session_records_by_task= (=models.rs:796=).
+  Its only predicates are the organization, the presence of a task and
+  the team. At =tasks.rs:3487= the call passes =&FilterQuery::default()=,
+  and the result is then filtered in memory with
+  =.filter(|session| candidate_ids.contains(&session.id))=.
+
+  =notes/ux-hunt-queue-handoff.md= ("Tasks listing, landed") records the
+  same leftover: "=session_records_by_task= and =list_sessions_for_team=
+  still read every session row of the tenant (rows only, no events or
+  recordings)". An independent reader, given only the finding and the
+  documents, upheld it (kind design, severity medium). The specification
+  now states the bound (=a83731aec=, branch =spec-review/d117=).
+
+* Related
+
+  - =issues/2026-11-14-get-api-v1-tasks-projects-every-task-before-it-takes-the-page.org=,
+    closed by =ec9c39a85= after =f6c24ed0b7=. It is the larger half of the
+    same cost: events and recordings projected for every task.
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. No failing test was
+  added: Rust has no expected-failure marker, and building the
+  =ah-rest-server= integration tests is a heavy build that this filing did
+  not run. The regression test the fix owes, beside
+  =crates/ah-rest-server/tests/task_list_api.rs=: with page size 50 and a
+  tenant whose history grows from 100 to 10,000 sessions on other tasks,
+  the number of session rows the listing reads, counted by the store,
+  does not grow. A control with the page's own tasks shows that their
+  sessions are still returned.

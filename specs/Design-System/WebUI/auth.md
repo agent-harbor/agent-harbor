@@ -170,6 +170,13 @@ and role".
   organization admin to send a new one"); no Accept button.
 - **AUTH-45** Success: success message and redirect; if the redirect is
   delayed, a "Go to dashboard" link.
+- **AUTH-46** Signed in as another account: when the signed-in account's
+  email is not the invited email, the card says so and names both
+  ("This invitation is for `alice@example.com`; you are signed in as
+  `bob@example.com`"), and its primary action is "Sign in as
+  `alice@example.com`", which signs out and returns to this invitation with
+  its token. When the server refuses an acceptance because of the account,
+  the card shows this state, not a generic error.
 
 ### 2.6 Email verification (`Pages/Auth/VerifyEmail`)
 

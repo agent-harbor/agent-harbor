@@ -240,9 +240,13 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
 - **CARD-23** **Go** is the primary action: the shared primary button style
   (filled brand in both themes when enabled), label "Go" or "Send" at
   ≥ 12 px (today 10 px), with the Enter hint as a tooltip or a muted kbd
-  glyph; while the agent works it becomes **Stop** (a stop glyph and the
-  word, the danger or neutral style, not the brand style), and while
-  submitting it shows a spinner without changing width.
+  glyph; while submitting it shows a spinner without changing width. While
+  the agent works, **Stop** (a stop glyph and the word, the danger or
+  neutral style, not the brand style) takes Go's place when the text area
+  is empty; once the operator types, Go returns as the primary action and
+  sends the instruction as queued (CARD-33), and Stop stays beside it as a
+  secondary button, so neither pointer nor keyboard needs the other's
+  action.
 - **CARD-24** Disabled Go (empty text) is visibly disabled (≤ 50 % opacity
   or a muted fill) yet its label is ≥ 3:1, with a `not-allowed` cursor and a
   tooltip "Type an instruction first".
@@ -293,9 +297,11 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
   "Submitted successfully" pill appear above the card: they must not cover
   the feed's last row, use status tokens, and disappear within 2 s
   (confirmed) or stay with a Retry (failed).
-- **CARD-33 Agent working** (`--session-processing`): Go becomes Stop
-  (CARD-23); typing is still allowed (the instruction is queued) and the
-  card says so in the placeholder or a muted note.
+- **CARD-33 Agent working** (`--session-processing`): Stop and Go as
+  CARD-23 says; typing is still allowed, and an instruction sent now (Go or
+  Enter) is queued: it shows as a pending row at the end of the feed and
+  the agent receives it when its current turn ends, or at once if the turn
+  has already ended. The card says so in the placeholder or a muted note.
 - **CARD-34 Disabled** (`--disabled`: the session ended or the viewer has
   no write access): the text area and buttons are disabled with one short
   reason visible in the card ("Session ended — branch to continue", "View

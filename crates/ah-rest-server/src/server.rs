@@ -93,6 +93,7 @@ mod task_names {
     pub(super) const OPERATION_ORPHAN_SWEEPER: &str = "operation orphan sweeper";
     pub(super) const WORKSPACE_FEED_COMMIT_SWEEP: &str = "workspace feed commit sweep";
     pub(super) const REPOSITORY_FETCHER: &str = "repository state fetcher";
+    pub(super) const PLUGIN_REPOSITORY_INTERESTS: &str = "plugin repository interest renewal";
     pub(super) const BADGE_PERIODIC_MERGE_DETECTOR: &str = "badge periodic merge detector";
     pub(super) const VCS_ACTIVITY_CONSUMER: &str = "VCS activity metrics consumer";
     pub(super) const OPERATION_PROGRESS_DRIVER: &str = "operation progress driver";
@@ -639,6 +640,19 @@ impl Server {
             crate::repository_fetcher::start_repository_fetcher(&state)
         {
             dependency_tasks.push(task_names::REPOSITORY_FETCHER, fetcher.abort_handle());
+            // RSF-M3: the plugin host's `repositories/query` lines (protocol
+            // 1.7, `repositories.read`) are answered from this fetcher's
+            // model, per tenant, and its `repositories/register` lines hold
+            // interests in it for the repositories a plugin's options name,
+            // renewed while they name them (`crate::plugin_repositories`).
+            // Registered weakly; without it every granted request answers
+            // `unavailable`.
+            crate::plugin_repositories::register_plugin_repositories_service(&service);
+            let renewal = crate::plugin_repositories::spawn_interest_renewal();
+            dependency_tasks.push(
+                task_names::PLUGIN_REPOSITORY_INTERESTS,
+                renewal.abort_handle(),
+            );
             // Enabled-Practices EP17, RSF-M2: the workspace feed's commit
             // producer, a consumer of the fetcher. A startup pass, then one
             // whenever the fetcher reports a change to an enrolled
@@ -1001,6 +1015,10 @@ impl Server {
             crate::hosted_share_backends::install_share_backends(&mut state, &cell.share_backends);
         }
         let state = state;
+
+        // The `any` path of a plugin intent reaches a session's origin daemon
+        // through this state (`plugin_intents::answer_session`).
+        crate::plugin_intents::register_intent_state(state.clone());
 
         let acp_gateway = match AcpGateway::bind(config.acp.clone(), state.clone()).await {
             // A real-hosted deployment re-verifies ACP callers' live org
@@ -1390,6 +1408,21 @@ impl Server {
             .route(
                 "/voice/always-on/:stream_id",
                 delete(handlers::voice::finalize_always_on),
+            )
+            // Rough-note drafts (specs/Communication-Channels.md § Rough Notes).
+            .route(
+                "/voice/notes",
+                post(handlers::voice_notes::upload_note)
+                    .get(handlers::voice_notes::list_notes)
+                    .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+            )
+            .route(
+                "/voice/notes/:note_id/audio",
+                get(handlers::voice_notes::get_note_audio),
+            )
+            .route(
+                "/voice/notes/:note_id",
+                delete(handlers::voice_notes::delete_note),
             )
             .route("/voice/calls", post(handlers::voice::start_voice_call))
             .route(
@@ -6284,6 +6317,7 @@ mod tests {
         let mut expected = names.to_vec();
         expected.push(task_names::WORKSPACE_FEED_COMMIT_SWEEP);
         expected.push(task_names::REPOSITORY_FETCHER);
+        expected.push(task_names::PLUGIN_REPOSITORY_INTERESTS);
         expected.push(task_names::BADGE_PERIODIC_MERGE_DETECTOR);
         expected.sort_unstable();
         expected

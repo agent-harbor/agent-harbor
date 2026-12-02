@@ -46,8 +46,10 @@ import websockets
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent / "keys"))
 
 import guard  # noqa: E402
+from inference_node_key import auth_headers  # noqa: E402
 
 SR = 24000
 AUDIBLE_RMS = 300  # the conductor's --audible-rms: a 20 ms window above it is audible
@@ -147,7 +149,9 @@ async def sweep(args) -> dict:
            "started": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
     clients_max = 0
     replies = []
-    async with websockets.connect(args.talker, max_size=32 * 1024 * 1024, open_timeout=30) as ws:
+    # The inference node's key on the upgrade, when this host has one (IN-AREQ9; keys/inference_node_key.py).
+    async with websockets.connect(args.talker, max_size=32 * 1024 * 1024, open_timeout=30,
+                                  additional_headers=auth_headers(args.talker)) as ws:
         events: asyncio.Queue = asyncio.Queue()
 
         async def read():
@@ -221,7 +225,9 @@ async def transcribe(args, out: Path, replies: list[dict]) -> None:
             form.add_field("response_format", "json")
             form.add_field("language", "en")
             try:
-                async with session.post(url, data=form, timeout=aiohttp.ClientTimeout(total=60)) as resp:
+                # The inference node's key, when this host has one (IN-AREQ9; keys/inference_node_key.py).
+                async with session.post(url, data=form, headers=auth_headers(url),
+                                        timeout=aiohttp.ClientTimeout(total=60)) as resp:
                     body = await resp.json(content_type=None)
             except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
                 r["stt_error"] = str(e) or type(e).__name__

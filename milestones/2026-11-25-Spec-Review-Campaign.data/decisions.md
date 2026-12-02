@@ -1,3 +1,15 @@
+<!-- cspell:ignore thier -->
+
+<!-- cspell:words Qubes decentralised dockable -->
+
+<!-- cspell:ignore GEID GEIDs -->
+
+<!-- cspell:words capchas -->
+
+<!-- cspell:ignore runquota wslock CTFS debugserver sigaltstack filemap clasess uncapturable -->
+
+<!-- cspell:words uncapturable -->
+
 <!-- cspell:ignore runquota wslock CTFS debugserver sigaltstack filemap clasess -->
 
 # Decisions
@@ -122,6 +134,16 @@ The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM
   was not flipped as briefed: the existing test asserts a correct refusal, so a separate test was added.
 - **Heavy-build lock rule updated** (main-manager, 2026-11-30, dotfiles `26fc3dc`): one step per hold, at most 90 minutes (`flock ~/.promote-heavy.lock timeout 90m <one step>`); changed-file-only commits and pushes take no lock; whole-workspace hooks do and are never made light with `--no-verify`. Added to the confirmation brief; the running session (`r10mc`, docs only) was told.
 
+## 2026-11-30: confirm the whole deferred backlog, most severe first (operator)
+
+The operator: confirming only 10 findings per batch is wasteful; the full backlog is in scope, ordered
+by severity. The filing bound (10 unconfirmed issues per project) limits records, not checks or spec edits.
+`tools/make_deferred_batches.py` builds 118 batches of at most 30 findings (2,860 unchecked findings, newest
+round per cluster, duplicates of checked findings dropped) under `~/spec-review-run-deferred`, ordered
+CRITICAL and HIGH (64 batches), MEDIUM (41), then the rest (13). `tools/deferred_driver.py` launches them on
+the three bare hosts (at most 9 sessions at once, 2 per project) and collects reports. Holds get their spec
+edit and gap plan eagerly; policy choices go to the question broker (`experiment/filing-briefs/question-broker.md`).
+
 ## 2026-11-30: operator answers through the question broker (`questions/`)
 
 - 2026-11-30 — Q-001: the bound of unconfirmed provisional issues is tracked **per reviewed bundle**; it stops a further review of a bundle while that bundle's earlier findings are being addressed, and does not cap filing (operator: "they should be tracked per bundle, because this is what ends up being reviewed"). Supersedes the per-tracker readings (D5; Q-008 and Q-010 reopened).
@@ -207,3 +229,100 @@ reviewed, cut into confirmation batches (cap 30) and confirmed, then the loop re
 - 2026-11-30 — Q-970: a user gets one ReproOS integration host, shared by their desktop sessions.
 - 2026-11-30 — Q-972: the nim-shm-queue downstream lane treats exactly the case-B failure as a machine-checked known failure until case B is decided.
 - 2026-11-30 — Q-975 (general principle; the question itself stays open): the operator: "codetracer recordings may contain sensitive information. it's inevitable that they will store credentials and other stuff. we can never close all possible ways for this to happen. We need to store everything that's necessary for replay and we can only potentially tag the recordings with warnings that are surfaced to the user when certain clasess of sensitive information are detected. A team may establish policies regarding the sharing/propagation of such sensitive information which are enforced by our cloud products."
+- 2026-11-30 — Q-962: reprobuild records its previous builds' hook bodies and migrates bodies proven older on its own, shell entry included; unknown bodies are still refused; the EVM installer stops passing `--re-anchor`.
+- 2026-11-30 — Q-976: the live correlation index keeps a worst-case insert bound (G6) through a keyed hash and a chain cap.
+- 2026-11-30 — Q-965: every supported agent's LLM traffic is captured; an uncapturable agent is unsupported; `--no-monitoring` stays a diagnostics mode without source facts.
+- 2026-11-30 — Q-987: captcha caps can be set per organization and per user, both enforced in one server ledger (operator: "I think agent harbor should support both per-org caps and per-user caps"); the overcharge suspension is the drafter's proposal.
+- 2026-11-30 — Q-987 widened: every spend or usage cap Agent Harbor offers (model spend, captcha, compute and so on) can be set per organization and per user, both enforced on the server (operator: "the caps are not just for capchas. I meant for most kind of caps").
+- 2026-11-30 — Q-977: the recording stores fine-grained steps as ordinary steps; whether "Next" moves by line or within a line is a replay-engine movement policy.
+- 2026-11-30 — Q-978: a reader never declares a writer dead while its process exists; liveness by process identity, never by heartbeat age alone; writers self-fence before each seal (protocol details for the spec owner).
+- 2026-11-30 — Q-1203: a hosted CodeTracer session stays alive while a visible tab has recent input; idle or hidden tabs suspend it after a configurable idle budget.
+- 2026-12-01 — Q-969: ReproOS specs name only the requirements and contracts an agentic harness must meet; Agent Harbor is the default harness and implements them (workspaces, LLM proxy, sandbox); ReproOS duplicates none of those duties and gets no host-mediated egress.
+- 2026-12-01 — Q-988: the relaunch watchdog restarts a supervisor after any exit while the campaign is incomplete.
+- 2026-12-01 — Q-985, Q-985a: a rename naming the same object transfers automatically ("moved"); `moved from <old path>` and a kept `@id` trigger the resource type's efficient move operation instead of destroy-then-create, across the DSL.
+- 2026-12-01 — Q-1051: the composer shows no launch receipt line; launching opens tabs, and a multi-agent launch opens one composite tab with each session as a sub-tab.
+- 2026-12-01 — Q-1053: with a fleet server unreadable, the empty-inbox statement names the unread server.
+- 2026-12-01 — Q-1055: the P3 layout gate also judges the `panel` size.
+- 2026-12-01 — Q-975 (partial; the question stays open on bundling): a content hash per source path is recorded at capture, and a missing source is loaded from disk only on a hash match, never written into the container.
+- 2026-12-01 — Q-1052: the GPUI window and the terminal control-center tab scroll and draw the whole launch form like the web; the fold, the held overview and the D75/D84 layout-judge allowances are retired.
+- 2026-12-01 — Q-1054: a session belongs to the branch it works on (its workspace and branch decide), not to `planId` or `sessionIds`; the codetracer-pm Agent Harbor front-end design follows WHOME-AREQ2 (Active Branches) instead of Initiatives.
+- 2026-12-01 — Q-975: a missing trace source is loaded from disk only when its content matches a hash recorded at capture, and replay never writes it into the container; completion before upload stays with `ct-mcr/export.md`.
+- 2026-12-01 — Q-989: an import inserts row by row in one transaction; refused rows are skipped and counted, foreign keys checked immediately, the original kept in quarantine.
+- 2026-12-01 — Q-1057: a typed sudo password is cleared once the action it was typed for is sent.
+- 2026-12-01 — Q-1058: DeepReview becomes offering C8, worded after codetracer.com where the site covers it.
+- 2026-12-01 — Standing rule (operator, Q-1058): the live codetracer.com site is more vetted than the marketing and website specs; sessions editing them compare with the live site and lean toward it, without resetting the specs to the implementation, and record every difference.
+- 2026-12-01 — Q-1058 correction: DeepReview is a CodeTracer offering (C8 in CodeTracer's offering map), not an Agent Harbor one (operator: "Deep Review is a CodeTracer feature btw, now Agent Harbor's feature"; "now" read as "not", pending confirmation).
+- 2026-12-01 — Q-1060: a session paused at a budget cap resumes by itself once no cap blocks it; no approval needed.
+- 2026-12-01 — Q-1062: the hosted Admin Console runs the SSR build and works without JavaScript.
+- 2026-12-01 — Q-1063: paid tiers get admission caps on new metered spend, settable per organization and per user.
+- 2026-12-01 — Q-1064: the org-switch token epoch is kept per tenant, created on first use.
+- 2026-12-01 — Q-1065: every resource has an explicit owner chosen at creation, a team or the creator's personal profile, like GitHub; no team-less organization resources; existing no-team rows migrate to their creator's personal profile.
+- 2026-12-01 — Q-1066: at a Partner's exit, Schelling Point honours the resold customers' remitted terms.
+- 2026-12-01 — Q-1067: a reload sends a tab manifest so every open tab is restored.
+- 2026-12-01 — Q-1068: a workflow run stuck on an input-only blocker fails; its budgets can be raised.
+- 2026-12-01 — Q-1069: hosted billing alone does not put a SKU in the 20% tier.
+- 2026-12-01 — Q-1070: a metered capability in a flat bundle declares its included quantity; overage at no less than Schedule A.
+- 2026-12-01 — Q-1071: the no-undercut floor is enforced against the current Schedule A, after an advance notice period to Partners (period proposed by the drafter); whether committed terms keep their price stays open for the spec owner.
+- 2026-12-01 — Q-1072: each content item's training regime follows the SKU that served it (per-item attribution); the Partner relays a white-labeled customer's opt-out.
+- 2026-12-01 — Q-1074: the `prefix_references` change stays additive (no `user_version` bump now); the residual is stated and the bump folded into the next incompatible schema change.
+- 2026-12-01 — Q-1075: a record with undeclared products is never restored, for every restore; peer publishing waives nothing.
+- 2026-12-01 — Q-1076: the system shared store is public-only, like Nix's; private realizations go to the per-user store.
+- 2026-12-01 — Q-1077: M70 is a sandboxed gate plus a separate real-host qualification the user starts, as built.
+- 2026-12-01 — Q-1079: `chain-snapshot@3` with the six facts is introduced at the next full producer re-run.
+- 2026-12-01 — Q-1080: search index paths are `/idx/hash/{format}/{gen}/` with a `current.json` pointer, and the same for names.
+- 2026-12-01 — Q-1073: the DPA governs a new LLM sub-processor, and a new provider serves no existing SKU configuration until the Partner enables it.
+- 2026-12-01 — Q-1082: block suggestions check published coverage; name search gets prefix postings (wording pending a check of the existing spec).
+- 2026-12-01 — Q-1083: the anonymous job `GET` returns state only; `acceptedAt` comes in the `POST` response.
+- 2026-12-01 — Q-1082 (wording): name search gets edge-prefix postings (`minPrefix` 2, `prefixTopN` 20, in `meta.json`); the spec had none.
+- 2026-12-01 — Q-1078: a comparison over truncated input says "equal over the first N bytes", never "equal"; the user can ask for the full comparison and wait for it.
+- 2026-12-01 — Q-1084: `--range` defaults to positions in the file; a flag (name proposed) selects GEIDs, merged by synchronization, then GEID.
+- 2026-12-01 — Q-1086: `ct record --backend rr|mcr|ttd` is refused for a language with a dedicated recorder.
+- 2026-12-01 — Q-1087: Build-Output-Pane §3.14 owns the build-task source rule.
+- 2026-12-01 — Q-1082 (wording): name search gets edge-prefix postings (`minPrefix` 2, `prefixTopN` 20, in `meta.json`); the spec had none.
+- 2026-12-01 — Q-1078: a comparison over truncated input says "equal over the first N bytes", never "equal"; the user can ask for the full comparison and wait for it.
+- 2026-12-01 — Q-1084: `--range` defaults to positions in the file; a flag (name proposed) selects GEIDs, merged by synchronization, then GEID.
+- 2026-12-01 — Q-1086: `ct record --backend rr|mcr|ttd` is refused for a language with a dedicated recorder.
+- 2026-12-01 — Q-1087: Build-Output-Pane §3.14 owns the build-task source rule.
+- 2026-12-01 — Q-1081: on indexable pages, warming starts after the first input; the session confirms the debugger core is versioned, content-addressed and cached immutable (once per version per browser).
+- 2026-12-01 — Q-1088: in a multi-language native binary, the entry point's language is `primary`.
+- 2026-12-01 — Q-1089: `paths.dat` records state their kind and lengths explicitly; 0x1f never splits a record.
+- 2026-12-01 — Q-1090: a snapshot's page stays `/s/<id>`; its immutable bytes live at a separate bundle path.
+
+## 2026-12-01: new ReproOS specs, and questions about new specs come first (operator)
+
+The operator asked for six new ReproOS requirements to be captured in the specs (an Android-based mobile edition
+with an agent-driven build loop and a multi-screen dockable shell; the catalog extended to Android and iOS with
+desktop-described phone configuration and a user-defined store; personal cloud services from privacy-preserving
+ReproOS instances; an install-time hardened mode in the style of QubesOS; Input Magic on by default; groups
+connected through the Metacraft VPN or a decentralised VPN). Decision: the catalog covers Android and iOS with
+what is practical as cross-OS portability. Rule: questions raised while writing new specs or reviewing them go to
+the question broker with higher priority than the review backlog, because the operator wants new specs finalized for
+planning sooner. A spec-writing session works from `experiment/filing-briefs/new-specs-reproos.md`; the manager
+turns the new files into review bundles afterwards.
+
+- 2026-12-01 — Q-1091: the agentic design campaign has a hard cap on review rounds and cost, beside its stall rule.
+- 2026-12-01 — Q-1092: with no operator-latency samples, the Manager's autonomy class is Moderate.
+- 2026-12-01 — Q-1093: `:external_prereqs:` gates milestone admission; the scheduler and `ah milestone check` enforce it.
+- 2026-12-01 — Q-1094: reopening a milestone notifies its dependents and returns its own verification to pending.
+- 2026-12-01 — Q-1300: ReproOS v1 is the desktop edition; the other new capabilities follow in order (sent to spec-writing-d3).
+- 2026-12-01 — Q-1301: the ReproOS phone is built on plain AOSP by ReproOS itself, not the recommendation (sent to spec-writing-d3).
+- 2026-12-01 — Q-1302: the phone aims for the broadest app compatibility; repackaged apps are preferred, any deterministically managed source is supported, nothing from Google is forced, and the user decides (sent to spec-writing-d3).
+- 2026-12-01 — Q-1303: ReproOS hardened mode is built on KVM with a minimal Rust VMM (sent to spec-writing-d3).
+- 2026-12-01 — Q-1304: a personal ReproOS server's cloud account can be Metacraft-held or user-held, behind one provisioning interface (sent to spec-writing-d3).
+- 2026-12-01 — Q-1305: modified apps on a user's iPhone are signed with the user's own Apple identity (sent to spec-writing-d3).
+- 2026-12-01 — Q-1306: Play binaries may be fetched with the user's own Google account only as a disclosed opt-in; the default stays non-Play sources (sent to spec-writing-d3).
+- 2026-12-01 — Q-1307: the user-defined store may patch and re-sign a proprietary APK only for the user's own devices (sent to spec-writing-d3).
+- 2026-12-01 — Q-1308: a public personal-cloud site may use a Metacraft-provided domain or the user's own; the user's own domain is preferred (sent to spec-writing-d3).
+- 2026-12-01 — Q-1309: the decentralised group VPN technology is chosen by a research milestone started now (sent to spec-writing-d3).
+- 2026-12-01 — Q-1095: separately built stackable-hooks shims chain their hooks on one function; removing a hook unlinks only its own step, in any order (operator's design).
+- 2026-12-01 — Q-1096: concurrent first consumers of a leased state serialize materialization and refuse conflicts.
+- 2026-12-01 — Q-1097: a run-edge's command is bound to `repro` and dies with it.
+- 2026-12-01 — ReproOS goal (operator, extends Q-1307): "Please note that one of the goals of ReproOS would be to build open-source versions of app that are too difficult to patch due to thier licenses or other restrictions"; where a closed app cannot reasonably be patched, ReproOS builds an open-source alternative for its catalog (sent to spec-writing-d3).
+- 2026-12-01 — Q-1309 input (operator): "I also have some existing research on VPNs and metadata-resistant messaging in the chat history of my chatgpt account which can probably be accessed"; the manager retrieves it for the VPN research milestone; private, never quoted in reproos.
+- 2026-12-01 — Q-1099: a leased record is cleaned up by its own build's provider, and rooted.
+- 2026-12-01 — Q-1100: the remote dev-session control API serves only TLS off loopback; plain HTTP on loopback only (certificate details proposed by the drafter).
+- 2026-12-01 — Q-1101: the LqStress A/B is accepted as the fail-first evidence for the class-initialisation rule.
+- 2026-12-01 — Q-1102: a Linux portable tarball is authenticated by a signed `SHA256SUMS`.
+- 2026-12-01 — Q-1098: the certifying run refreshes the lock first; the existing before-and-after checks then cover the run.
+- 2026-12-01 — Q-1103: `time-to-answer` accepts `auto`.
+- 2026-12-01 — The operator approved reading their ChatGPT research on VPNs and metadata-resistant messaging read-only through a browser profile ("Read via a browser profile"); the manager retrieves it for VPN-12.

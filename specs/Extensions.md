@@ -632,6 +632,13 @@ manifest. Typed part adapters, trusted configuration writes, persisted approval
 provenance, launch projection, and broker enforcement remain EX18 integration
 work; the compatibility `privileged` flag is not an input to this resolver.
 
+A gated executor (a connector that ships route, command or tool maps; see
+[Drop-In Gated Executors](Department-SaaS-Connectors.md#drop-in-gated-executors))
+requests, besides the names above, `gate.operations`, whose scope is the
+canonical set of operations, tiers and capabilities its maps reach, so that a
+route moved to a more permissive tier changes the envelope that update
+authorization compares. _(Approved 2026-12-01 by ZK (drop-in package).)_
+
 ### Per-plugin update authorization
 
 Update automation is a durable delegation, distinct from install, enablement,
@@ -2168,6 +2175,17 @@ domain-fronting, a shared-CDN edge IP reused by an unintended origin (the
 shared-IP class), or a guest that does its own **DoH/DoT** resolution can still
 reach an origin the allowlist did not intend. Tier 3 (SNI inspection in the
 netns) closes that gap and is the ultimate hardening step.
+
+For the hosts of a gated executor (a connector that ships route maps; see
+[Drop-In Gated Executors](Department-SaaS-Connectors.md#drop-in-gated-executors)),
+the resolver answers with the netns loopback address (and an empty answer for
+`AAAA` and `HTTPS` records), and an in-netns relay, which reads only the TLS
+server name, carries the connection to the session's broker. That path is the
+SNI-aware tier-3 hop for those hosts alone, and it applies to a session that has
+a gate listener (not a `third_party_no_store` session); for those hosts the
+broker does terminate TLS, so "no TLS MITM is required" above holds for every
+other host. The allowed-IP set gains no address for them. _(Agent-proposed within the operator's
+ruling of 2026-12-01 (DI2), approved with the drop-in package.)_
 
 ## Cross-References
 

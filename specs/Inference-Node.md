@@ -41,6 +41,9 @@ These are the documented consumers. The node adds no purpose of its own.
 | Self-hosted models for restricted data | sensitive data sources                                   | [Sensitive-Data-Sources.md](Sensitive-Data-Sources.md) SDS-AREQ3                         |
 | Embeddings on a GPU host               | the semantic index                                       | [Semantic-Index.md](Semantic-Index.md) SI-AREQ2                                          |
 | Privacy-preserving inference           | AgentHarborOS                                            | platform `specs/AgentHarborOS-Privacy-Preserving-Inference.md` (proposed)                |
+| A local safety classifier              | the voice apps' child-safety output gate                 | [Voice-Apps.md](Voice-Apps.md) § Child Audiences, item d                                 |
+
+_The safety-classifier row: approved 2026-12-01 by ZK (inference-node q25)._
 
 ## Why not an off-the-shelf server
 

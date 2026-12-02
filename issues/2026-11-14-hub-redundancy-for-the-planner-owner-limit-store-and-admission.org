@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: filed
+  :status: planned
+  :planned_in: milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org (FHA-M11; requirements FHA-AREQ3, FHA-AREQ8 in specs/Durable-Execution-State-and-HA.md § 10)
   :recorded: 2026-11-14
   :observed_in: agent-harbor @ fb6c91225
   :area: specs/Credentials-Management.md (Placement, planner owner), specs/Durable-Execution-State-and-HA.md, the fleet hub

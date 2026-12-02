@@ -1,0 +1,23 @@
+#+TITLE: Clients know one hub and one LLM proxy
+
+* Issue
+  :PROPERTIES:
+  :status: planned
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor @ b085e3cb023
+  :area: crates/ah-config-types/src/llm_proxy.rs, crates/ah-cli/src/llm_proxy_client.rs, hub clients
+  :planned_in: milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org (FHA-M12, FHA-M13)
+  :END:
+
+* Observed
+
+  =[llm-proxy] url= is a single origin, and launches fetch the proxy registration from the hub, so they fail while the hub is down. Only the account-limits reader honours =fallback_urls= (AL49).
+
+* Expected
+
+  Every hub client tries an ordered URL list. The proxy client fails over between proxies with their pins, and launches use a cached registration (FHA-AREQ7, FHA-AREQ9).
+
+* Plan
+
+  [[file:../milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org][Hub-HA-On-PostgreSQL]], FHA-M12, FHA-M13; requirements in
+  =specs/Durable-Execution-State-and-HA.md= § 10.

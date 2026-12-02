@@ -79,22 +79,69 @@ function microphone(rate = 48_000) {
   };
 }
 
-function harness(overrides: { upload?: () => Promise<unknown> } = {}) {
-  const store = memoryStore();
+function harness(
+  overrides: {
+    upload?: () => Promise<unknown>;
+    store?: NoteStore & { notes: Map<string, PendingNote> };
+    persisted?: boolean;
+    uploadFrom?: (store: NoteStore) => Promise<unknown>;
+  } = {},
+) {
+  const store = overrides.store ?? memoryStore();
   const mic = microphone();
   let clock = Date.parse('2026-11-29T10:00:00Z');
   const vibrate = vi.fn();
   const upload = vi.fn(overrides.upload ?? (async () => ({})));
+  const calls: string[] = [];
+  const ensurePersistence = vi.fn(async () => {
+    calls.push('persist');
+    return overrides.persisted ?? true;
+  });
+  const uploadFrom = vi.fn(overrides.uploadFrom ?? (async () => ({})));
+  let onlineListener: (() => void) | undefined;
   const capture = createNoteCapture({
     startCapture: mic.start,
-    store,
+    store: {
+      ...store,
+      put: async note => {
+        calls.push('put');
+        await store.put(note);
+      },
+    },
     upload,
+    uploadFrom,
     now: () => clock,
     newId: () => '0f8c2a4e-1111-4c3b-9d0e-2a1b3c4d5e6f',
     vibrate,
+    ensurePersistence,
+    whenOnline: fn => {
+      onlineListener = fn;
+      return () => (onlineListener = undefined);
+    },
     surface: 'phone-shortcut',
   });
-  return { capture, store, mic, vibrate, upload, advance: (ms: number) => (clock += ms) };
+  return {
+    capture,
+    store,
+    mic,
+    vibrate,
+    upload,
+    uploadFrom,
+    calls,
+    goOnline: () => onlineListener?.(),
+    advance: (ms: number) => (clock += ms),
+  };
+}
+
+/** A queue whose writes fail, as a full quota does. */
+function failingStore(): NoteStore & { notes: Map<string, PendingNote> } {
+  const store = memoryStore();
+  return {
+    ...store,
+    put: async () => {
+      throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+    },
+  };
 }
 
 describe('createNoteCapture', () => {
@@ -182,5 +229,64 @@ describe('createNoteCapture', () => {
     await h.capture.start();
     expect(h.capture.state()).toBe('recording');
     expect(h.capture.elapsedMs()).toBe(0);
+  });
+});
+
+describe('queue durability (Phone-PWA.md § Voice Notes on the Phone)', () => {
+  async function recordOne(h: ReturnType<typeof harness>) {
+    await h.capture.start();
+    h.mic.feed(new Float32Array(4_800).fill(0.1));
+    await h.capture.stop();
+  }
+
+  it('asks for persistent storage before it queues the note', async () => {
+    const h = harness();
+    await recordOne(h);
+    expect(h.calls).toEqual(['persist', 'put']);
+  });
+
+  it('counts the notes waiting, and says whether storage is persistent', async () => {
+    const h = harness({ persisted: false });
+    await recordOne(h);
+    expect(h.capture.state()).toBe('noted');
+    expect(h.capture.waiting()).toBe(1);
+    expect(h.capture.persisted()).toBe(false);
+  });
+
+  it('a failed queue write is not Noted: it says so and keeps the note in memory', async () => {
+    const h = harness({
+      store: failingStore(),
+      uploadFrom: async () => {
+        throw new Error('offline');
+      },
+    });
+    await recordOne(h);
+    expect(h.capture.state()).toBe('unsaved');
+    expect(h.capture.saveError()).toContain('QuotaExceededError');
+    expect(h.vibrate).not.toHaveBeenCalled();
+    // It tried at once, and will again when the network returns.
+    expect(h.uploadFrom).toHaveBeenCalledOnce();
+  });
+
+  it('uploads the unsaved note when the network returns, and then it is Noted', async () => {
+    const memory: PendingNote[] = [];
+    let online = false;
+    const h = harness({
+      store: failingStore(),
+      uploadFrom: async store => {
+        if (!online) throw new Error('offline');
+        for (const note of await store.list()) {
+          memory.push(note);
+          await store.remove(note.id);
+        }
+      },
+    });
+    await recordOne(h);
+    expect(h.capture.state()).toBe('unsaved');
+    online = true;
+    h.goOnline();
+    await vi.waitFor(() => expect(h.capture.state()).toBe('noted'));
+    expect(memory).toHaveLength(1);
+    expect(h.vibrate).toHaveBeenCalled();
   });
 });

@@ -132,7 +132,7 @@ import type {
   SetExtensionDefaultsRequest,
   ConfigReloadRequest,
   ConfigReloadResponse,
-  ExtraSku,
+  ExtensionSku,
   EntitlementCheck,
   MarketplaceBrowseResponse,
   EditorWindowFocusResponse,
@@ -392,6 +392,16 @@ import type {
 } from './types.js';
 import { SESSION_WATCH_CHANGE_EVENT, SESSION_WATCH_SNAPSHOT_EVENT } from './types.js';
 import { llmTrafficFilterQuery } from './llm-traffic.js';
+import {
+  readVoiceRingLost,
+  readVoiceRingWon,
+  readVoiceRings,
+  voiceRingResponseRequest,
+  type VoiceRing,
+  type VoiceRingRespondResult,
+  type VoiceRingResponse,
+  type VoiceSurface,
+} from './voice-rings.js';
 import type {
   LlmTrafficAvailability,
   LlmTrafficExchangeDetail,
@@ -4915,6 +4925,83 @@ export class ApiClient {
   }
 
   // ===========================================================================
+  // Rings of calls (REST-Service/API.md § Voice Input, TTS, and Calls)
+  // ===========================================================================
+
+  /** What rings now (`GET /api/v1/voice/rings`); malformed rings are dropped. */
+  async listVoiceRings(): Promise<VoiceRing[]> {
+    return readVoiceRings(await this.request<unknown>('/voice/rings'));
+  }
+
+  /**
+   * The URL of the ring stream (`GET /api/v1/voice/rings/events`), for an
+   * `EventSource`: first a `ring_started` for every ring still ringing, then
+   * every change. Read its frames with `parseVoiceRingEvent`.
+   */
+  voiceRingEventsUrl(): string {
+    return `${this.baseUrl}/voice/rings/events`;
+  }
+
+  /**
+   * The URL of an answered call's event stream
+   * (`GET /api/v1/voice/calls/{callId}/events`), for an `EventSource`: the
+   * call so far first, then each event as it happens.
+   */
+  voiceCallEventsUrl(callId: string): string {
+    return `${this.baseUrl}/voice/calls/${encodeURIComponent(callId)}/events`;
+  }
+
+  /**
+   * The URL of an answered call's media socket
+   * (`GET /api/v1/voice/calls/{callId}/media?surface=<id>`), for the surface
+   * that answered only. It is an http(s) URL relative to the client's base;
+   * the caller turns it into ws(s) for a `WebSocket`.
+   */
+  voiceCallMediaUrl(callId: string, surfaceId: string): string {
+    return `${this.baseUrl}/voice/calls/${encodeURIComponent(callId)}/media?surface=${encodeURIComponent(surfaceId)}`;
+  }
+
+  /** Hangs up an answered call (`POST /api/v1/voice/calls/{callId}/hangup`, `user_requested`). */
+  async hangUpVoiceCall(callId: string): Promise<void> {
+    await this.request<unknown>(`/voice/calls/${encodeURIComponent(callId)}/hangup`, {
+      method: 'POST',
+    });
+  }
+
+  /**
+   * Responds to a ring from `surface`: a call request through its `accept`
+   * or `decline` route, an urgent call through `respond`. The first response
+   * wins; a later one gets the hub's `409`, which is returned as
+   * `{won: false, outcome, by}` because losing the race is an answer, not a
+   * failure. Every other refusal throws `ApiClientError`.
+   *
+   * @param laterUntil - For `later`: the ISO time the ring is deferred until
+   * @throws Error before sending for Later without a time, or Text me on a
+   *   call request (neither of which the hub accepts)
+   */
+  async respondToVoiceRing(
+    ring: Pick<VoiceRing, 'ringId' | 'kind'>,
+    response: VoiceRingResponse,
+    surface: VoiceSurface,
+    laterUntil?: string,
+  ): Promise<VoiceRingRespondResult> {
+    const { path, body } = voiceRingResponseRequest(ring, response, surface, laterUntil);
+    try {
+      const won = readVoiceRingWon(
+        await this.request<unknown>(path, { method: 'POST', body: JSON.stringify(body) }),
+      );
+      if (!won) throw new Error(`the hub's answer to ${path} names no outcome`);
+      return won;
+    } catch (error) {
+      if (error instanceof ApiClientError && error.status === 409) {
+        const lost = readVoiceRingLost(error.apiError);
+        if (lost) return lost;
+      }
+      throw error;
+    }
+  }
+
+  // ===========================================================================
   // Session Sharing (Session-Sharing M6/M7)
   // ===========================================================================
 
@@ -6261,7 +6348,7 @@ export class ApiClient {
    *
    * @returns The effective default set and installed store
    */
-  async listExtras(): Promise<ExtensionsListResponse> {
+  async listExtensions(): Promise<ExtensionsListResponse> {
     return this.request('/extensions');
   }
 
@@ -6425,7 +6512,7 @@ export class ApiClient {
 
   /**
    * Browses the Extensions PUBLISHED in a Marketplace registry — the registry
-   * catalog counterpart to {@link listExtras} (which lists the local store).
+   * catalog counterpart to {@link listExtensions} (which lists the local store).
    *
    * Backed by `GET /api/v1/marketplace/extensions`. Each returned Extension carries its
    * available versions, publisher id, and the latest version's declared
@@ -6461,7 +6548,7 @@ export class ApiClient {
    *
    * @returns The paid Extension SKU catalog
    */
-  async listExtraCatalog(): Promise<ExtraSku[]> {
+  async listExtensionCatalog(): Promise<ExtensionSku[]> {
     return this.request('/catalog/extras');
   }
 
@@ -6493,7 +6580,7 @@ export class ApiClient {
    * @param sku - The self-serve `extra-*` SKU to purchase
    * @returns Checkout session URL and ID
    */
-  async createExtraCheckout(orgId: string, sku: string): Promise<CheckoutSessionResponse> {
+  async createExtensionCheckout(orgId: string, sku: string): Promise<CheckoutSessionResponse> {
     return this.requestWithCookies(
       `/orgs/${encodeURIComponent(orgId)}/extras/${encodeURIComponent(sku)}/checkout`,
       { method: 'POST' },

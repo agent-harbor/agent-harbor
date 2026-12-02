@@ -2646,6 +2646,11 @@ select option {
   .chip-brand {
     --chip-tone: var(--brand-primary);
   }
+  /* What the Manager did with a question (TDP-AREQ26): the Manager's hue,
+     the live-agents pill's purple. */
+  .chip-manager {
+    --chip-tone: var(--lane-7);
+  }
   /* A status chip: the state's tint and its text token (>= 4.5:1 on it). */
   .chip-active {
     --chip-tone: var(--status-active);

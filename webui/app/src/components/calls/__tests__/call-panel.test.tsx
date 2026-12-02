@@ -1,0 +1,142 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The call panel and the call bar (specs/WebUI-PRD.md WCALL-AREQ4) over a
+ * scripted call: the state and the time, the microphone always shown, the
+ * transcript apart from the assistant's rows, the decisions, the timings only
+ * when turned on, and Hang up.
+ *
+ * Mocks: the call's services are the stand-in (stand-ins/calls.ts), a
+ * scripted event stream, because the units under test are the components;
+ * the stream itself is call.test.ts's and the hub's.
+ */
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
+
+import { createCallVM } from '~/lib/voice/calls/call';
+import { STORY_ANSWERED_AT, createStandInCall, type StandInCallOptions } from '~/stand-ins/calls';
+import { CallBar, CallPanel, type CallMicrophoneState } from '../CallPanel';
+
+afterEach(cleanup);
+
+function mount(
+  options: StandInCallOptions = {},
+  view: { microphone?: CallMicrophoneState; showTimings?: boolean; onCollapse?: () => void } = {},
+) {
+  const call = createStandInCall(options);
+  const vm = createCallVM(call.services, {
+    callId: 'call-1',
+    title: 'The fes-m13 landing failed twice',
+    answeredAt: STORY_ANSWERED_AT,
+  });
+  render(() => (
+    <CallPanel
+      vm={vm}
+      brief="Plain words first."
+      facts={['fes-m13']}
+      microphone={view.microphone}
+      showTimings={view.showTimings}
+      onCollapse={view.onCollapse}
+    />
+  ));
+  return { call, vm };
+}
+
+// The file's first test pays the cold module load; on a loaded host that
+// exceeds Vitest's default 5 s, which says nothing about the panel.
+describe('CallPanel', { timeout: 20_000 }, () => {
+  it('vcp_1d_shows_the_state_the_time_and_the_microphone', () => {
+    const { call } = mount();
+    expect(screen.getByTestId('call-state').textContent).toBe('Listening · 4:07');
+    expect(screen.getByTestId('call-microphone').textContent).toBe('Microphone on');
+    call.emit({ event: 'state', state: 'user_speaking' });
+    call.advance(1);
+    expect(screen.getByTestId('call-state').textContent).toBe("You're speaking · 4:08");
+  });
+
+  it('vcp_1d_the_microphone_state_is_shown_even_when_muted', () => {
+    mount({}, { microphone: 'muted' });
+    expect(screen.getByTestId('call-microphone').textContent).toBe('Microphone muted');
+  });
+
+  it('vcp_1d_the_transcript_and_the_assistant_are_apart', () => {
+    mount();
+    const transcript = screen.getByTestId('call-transcript');
+    const assistant = screen.getByTestId('call-assistant');
+    expect(transcript.textContent).not.toContain('upload_dialog.spec.ts timed out');
+    expect(assistant.textContent).toContain('upload_dialog.spec.ts timed out');
+    expect(assistant.textContent).toContain('Found (6.8 s)');
+    expect(screen.getAllByTestId('call-transcript-line')[1]?.dataset['role']).toBe('user');
+  });
+
+  it('shows the brief with its facts, and the decision once (not again as its read-back)', () => {
+    mount();
+    expect(screen.getByTestId('call-brief').textContent).toContain('Plain words first.');
+    expect(screen.getByTestId('call-facts').textContent).toContain('fes-m13');
+    expect(screen.getAllByTestId('call-decision')).toHaveLength(1);
+    expect(screen.queryByTestId('call-readback')).toBeNull();
+  });
+
+  it('a read-back not yet confirmed shows as a read-back', () => {
+    const { call } = mount({ events: [] });
+    call.emit({ event: 'readback', turn: 4, text: 'Merge on Friday.' });
+    expect(screen.getByTestId('call-readback').textContent).toContain('Merge on Friday.');
+  });
+
+  it('vcp_1d_timings_only_when_turned_on', () => {
+    mount();
+    expect(screen.queryByTestId('call-timings')).toBeNull();
+    cleanup();
+    mount({}, { showTimings: true });
+    expect(screen.getByTestId('call-timings').textContent).toContain(
+      'first audio: 0.42 s (prepared)',
+    );
+  });
+
+  it('Hang up ends the call and says so; a second press does nothing', async () => {
+    const { call } = mount();
+    fireEvent.click(screen.getByTestId('call-hang-up'));
+    await waitFor(() => expect(screen.getByTestId('call-ended').textContent).toBe('You hung up.'));
+    expect((screen.getByTestId('call-hang-up') as HTMLButtonElement).disabled).toBe(true);
+    expect(call.log.filter(entry => entry.startsWith('hangup'))).toHaveLength(1);
+  });
+
+  it('a failed hang-up is shown, and the call goes on', async () => {
+    mount({ hangUpFails: true });
+    fireEvent.click(screen.getByTestId('call-hang-up'));
+    await waitFor(() => expect(screen.getByTestId('call-hang-up-error')).toBeTruthy());
+    expect(screen.queryByTestId('call-ended')).toBeNull();
+  });
+
+  it('Collapse is offered only with a place to collapse to', () => {
+    const onCollapse = vi.fn();
+    mount({}, { onCollapse });
+    fireEvent.click(screen.getByTestId('call-collapse'));
+    expect(onCollapse).toHaveBeenCalledTimes(1);
+    cleanup();
+    mount();
+    expect(screen.queryByTestId('call-collapse')).toBeNull();
+  });
+});
+
+describe('CallBar', { timeout: 20_000 }, () => {
+  it('vcp_1d_the_bar_shows_title_state_microphone_time_and_reopens_the_panel', () => {
+    const call = createStandInCall();
+    const vm = createCallVM(call.services, {
+      callId: 'call-1',
+      title: 'The fes-m13 landing failed twice',
+      answeredAt: STORY_ANSWERED_AT,
+    });
+    const onOpen = vi.fn();
+    render(() => <CallBar vm={vm} onOpen={onOpen} />);
+    const bar = screen.getByTestId('call-bar');
+    expect(bar.textContent).toContain('The fes-m13 landing failed twice');
+    expect(screen.getByTestId('call-bar-state').textContent).toBe('Listening');
+    expect(screen.getByTestId('call-microphone').textContent).toBe('Microphone on');
+    expect(screen.getByTestId('call-bar-elapsed').textContent).toBe('4:07');
+    fireEvent.click(screen.getByTestId('call-bar-open'));
+    expect(onOpen).toHaveBeenCalledTimes(1);
+  });
+});

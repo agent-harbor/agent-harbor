@@ -41,6 +41,16 @@
 //! * A sub-agent of a session the ledger lists (recorded by a direct session
 //!   the server holds) is imported linked to that session
 //!   (`parentSessionIds`), and `ah session list` folds it under it.
+//! * A second run over unchanged sources converts nothing: an uploaded
+//!   session is unchanged by its fingerprint, and an excluded one keeps its
+//!   stored verdict (proved by making its file unreadable), until `--all` or
+//!   a change judges it again.
+//! * A run whose uploads fail still completes, and the next default run
+//!   retries only the failed sessions.
+//! * A conversion over `[import] conversion-time-limit-secs` (stalled by the
+//!   import's fault injection, `stall-conversion:<text>`) is abandoned, the
+//!   run completes and logs its plan and progress, and the next run retries
+//!   the session.
 //! * On Unix, the `session_import` token path end to end: a real hub
 //!   (`ah server start`) and a real enrolled executor
 //!   (`ah server enrollment-agent`), the import asking the enrollment daemon
@@ -1746,4 +1756,233 @@ async fn a_refused_configured_credential_falls_back_to_the_enrollments_token() {
         "one switch per run, shared by its sessions"
     );
     daemon.abort();
+}
+
+// =============================================================================
+// Runs that convert only what changed (issue 2026-12-01: the hourly import
+// reconverted every excluded session on every run)
+// =============================================================================
+
+/// Every session in scope, without `--all` (which judges excluded sessions
+/// again): what an hourly run sees when no earlier run completed.
+const SINCE_EPOCH: &[&str] = &["--since", "2000-01-01"];
+
+/// The gate of the issue: a second run over the same sources converts
+/// nothing, an uploaded session and an excluded one alike. The excluded
+/// session's file is then made unreadable with its length and time kept: a
+/// run that trusts the stored verdict reports it excluded again without
+/// reading it, `--all` judges it again (and cannot read it), and once the
+/// file changes it is converted and judged again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_run_over_unchanged_sources_converts_nothing() {
+    let mut log = FailureLog::new(SUITE, "second_run_converts_nothing");
+    let server = TestServer::start().await;
+    let host = Host::new();
+    host.configure(&server.base_url, Some(OWNER_KEY), "");
+    let plain = host.claude("11111111-1111-4111-8111-111111111111", "/home/dev/fsa6", 2);
+    let mock = host.codex("44444444-4444-4444-8444-444444444444", "mock-agent");
+
+    let first = host.upload(&mut log, SINCE_EPOCH).await;
+    log.note(&format!("first run: {first:#}"));
+    assert_eq!(first["converted"], 2, "{first:#}");
+    assert_eq!(result_for(&first, &plain)["action"], "created", "{first:#}");
+    assert_eq!(
+        result_for(&first, &mock)["detail"],
+        "test-pollution:mock-agent-originator",
+        "{first:#}"
+    );
+
+    let second = host.upload(&mut log, SINCE_EPOCH).await;
+    log.note(&format!("second run: {second:#}"));
+    assert_eq!(
+        second["converted"], 0,
+        "nothing changed, nothing converted: {second:#}"
+    );
+    assert_eq!(
+        result_for(&second, &plain)["action"],
+        "unchanged",
+        "{second:#}"
+    );
+    let excluded = result_for(&second, &mock);
+    assert_eq!(excluded["action"], "excluded", "{second:#}");
+    assert_eq!(excluded["detail"], "test-pollution:mock-agent-originator");
+    assert_eq!(
+        excluded["native_session_id"],
+        result_for(&first, &mock)["native_session_id"],
+        "the stored verdict keeps the native id: {second:#}"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let set_mode = |mode: u32| {
+            std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        set_mode(0o000);
+        if std::fs::File::open(&mock).is_ok() {
+            // Root reads it anyway; the remaining checks need a refused read.
+            log.note("running as a user who can read a mode-000 file; skipped");
+            set_mode(0o644);
+            return;
+        }
+        let trusted = host.upload(&mut log, SINCE_EPOCH).await;
+        assert_eq!(trusted["converted"], 0, "{trusted:#}");
+        assert_eq!(
+            result_for(&trusted, &mock)["action"],
+            "excluded",
+            "{trusted:#}"
+        );
+
+        let rejudged = host.upload(&mut log, &["--all"]).await;
+        assert_eq!(
+            result_for(&rejudged, &mock)["action"],
+            "unconvertible",
+            "--all converts the session again, and cannot read it: {rejudged:#}"
+        );
+        set_mode(0o644);
+    }
+
+    // A changed file is converted and judged again.
+    append_lines(
+        &mock,
+        &[codex_lines("44444444-4444-4444-8444-444444444444", "mock-agent")[1].clone()],
+    );
+    quiet(&mock);
+    let changed = host.upload(&mut log, SINCE_EPOCH).await;
+    log.note(&format!("after the change: {changed:#}"));
+    assert_eq!(
+        changed["converted"], 1,
+        "only the changed session: {changed:#}"
+    );
+    assert_eq!(
+        result_for(&changed, &mock)["action"],
+        "excluded",
+        "{changed:#}"
+    );
+}
+
+/// A run whose uploads fail (the server refuses the credential) still
+/// completes: the next default run looks only at what changed since, plus the
+/// failed sessions, which it uploads; the run after that has nothing in scope.
+/// Before, a failed upload withheld the completion, so every later run was a
+/// full one: the excluded mock session, which no run uploads, was converted
+/// again by each of them. The same server throughout: the state is per server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_with_failed_uploads_completes_and_the_next_retries_only_those() {
+    let mut log = FailureLog::new(SUITE, "failed_uploads_are_retried");
+    let server = TestServer::start().await;
+    let host = Host::new();
+    host.configure(&server.base_url, Some("not-the-owner-key"), "");
+    let first_session = host.claude("11111111-1111-4111-8111-111111111111", "/home/dev/fsa6", 2);
+    let second_session = host.claude("22222222-2222-4222-8222-222222222222", "/home/dev/fsa6", 1);
+    let mock = host.codex("44444444-4444-4444-8444-444444444444", "mock-agent");
+
+    let output = host.upload_output(&mut log, &[], &[]).await;
+    assert!(!output.status.success(), "the failed uploads fail the run");
+    let failed: Value = serde_json::from_slice(&output.stdout).expect("the report is JSON");
+    assert_eq!(count(&failed, "actions", "failed"), 2, "{failed:#}");
+    assert_eq!(
+        result_for(&failed, &mock)["action"],
+        "excluded",
+        "{failed:#}"
+    );
+
+    // The credential is right now: only the failed sessions are in scope,
+    // though their files are older than the failed run.
+    host.configure(&server.base_url, Some(OWNER_KEY), "");
+    let retried = host.upload(&mut log, &[]).await;
+    log.note(&format!("retry run: {retried:#}"));
+    assert_eq!(count(&retried, "actions", "created"), 2, "{retried:#}");
+    assert_eq!(result_for(&retried, &first_session)["action"], "created");
+    assert_eq!(result_for(&retried, &second_session)["action"], "created");
+    assert!(
+        retried["sessions"].as_array().is_some_and(|sessions| sessions
+            .iter()
+            .all(|session| session["path"] != mock.to_string_lossy().as_ref())),
+        "the excluded session, unchanged since the failed run, is out of scope: {retried:#}"
+    );
+    assert_eq!(
+        count(&retried, "left_out", "unchanged-since-cutoff"),
+        1,
+        "{retried:#}"
+    );
+
+    let quiet_run = host.upload(&mut log, &[]).await;
+    log.note(&format!("quiet run: {quiet_run:#}"));
+    assert_eq!(quiet_run["converted"], 0, "{quiet_run:#}");
+    assert_eq!(
+        quiet_run["sessions"].as_array().map(Vec::len),
+        Some(0),
+        "nothing changed and nothing failed: {quiet_run:#}"
+    );
+}
+
+/// `[import] conversion-time-limit-secs`: a conversion that does not return
+/// (the import's fault injection stalls it) is abandoned at the limit and
+/// reported `unconvertible`, the run goes on and completes, and logs what it
+/// planned per source and its progress. The next run, without the stall,
+/// tries the session once more and uploads it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversion_over_the_time_limit_is_abandoned_and_retried_by_the_next_run() {
+    let mut log = FailureLog::new(SUITE, "conversion_time_limit");
+    let server = TestServer::start().await;
+    let host = Host::new();
+    host.configure(
+        &server.base_url,
+        Some(OWNER_KEY),
+        "conversion-time-limit-secs = 2\n",
+    );
+    let stalled = host.claude("33333333-3333-4333-8333-333333333333", "/home/dev/fsa6", 1);
+    let plain = host.claude("11111111-1111-4111-8111-111111111111", "/home/dev/fsa6", 1);
+
+    let started = std::time::Instant::now();
+    let output = host
+        .upload_output(
+            &mut log,
+            &[],
+            &[
+                ("AH_SESSION_IMPORT_FAULT", "stall-conversion:33333333-3333"),
+                ("RUST_LOG", "info"),
+            ],
+        )
+        .await;
+    assert!(
+        output.status.success(),
+        "an abandoned conversion does not fail the run"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(120),
+        "the stalled conversion did not hold the run: {:?}",
+        started.elapsed()
+    );
+    let first: Value = serde_json::from_slice(&output.stdout).expect("the report is JSON");
+    log.note(&format!("first run: {first:#}"));
+    let abandoned = result_for(&first, &stalled);
+    assert_eq!(abandoned["action"], "unconvertible", "{first:#}");
+    assert_eq!(
+        abandoned["detail"], "the conversion took longer than 2 s",
+        "{first:#}"
+    );
+    assert_eq!(result_for(&first, &plain)["action"], "created", "{first:#}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("session import: planned 2 claude-code session file(s)"),
+        "the run logs what it plans per source: {stderr}"
+    );
+    assert!(
+        stderr.contains("session import done: 2/2 session(s) done"),
+        "the run logs its progress: {stderr}"
+    );
+
+    let second = host.upload(&mut log, &[]).await;
+    log.note(&format!("second run: {second:#}"));
+    assert_eq!(
+        result_for(&second, &stalled)["action"],
+        "created",
+        "the next run tries the abandoned session once more: {second:#}"
+    );
+    assert_eq!(
+        second["converted"], 1,
+        "and converts nothing else: {second:#}"
+    );
 }

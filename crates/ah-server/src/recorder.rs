@@ -553,6 +553,25 @@ impl RecordingAggregator {
         self
     }
 
+    /// Judge at startup only `candidates`, the recordings the daemon's start
+    /// found before it served anything
+    /// ([`capture_startup_reconciliation_candidates`]), instead of those
+    /// present when this aggregator was built: the daemon's REST API answers
+    /// before it builds its aggregator, and a session launched in between is
+    /// not left over from a previous run (`specs/Auto-Daemonization.md`, the
+    /// start's recovery of sessions awaiting a recorder). Call it before the
+    /// aggregator is cloned; on a shared one it changes nothing.
+    #[must_use]
+    pub fn with_startup_reconciliation_candidates(mut self, candidates: BTreeSet<String>) -> Self {
+        match Arc::get_mut(&mut self.inner) {
+            Some(inner) => inner.startup_reconciliation_candidates = candidates,
+            None => tracing::warn!(
+                "the startup reconciliation candidates were given to a shared aggregator; it keeps the ones it found when it was built"
+            ),
+        }
+        self
+    }
+
     /// Borrow the underlying registry. Useful for callers that want to
     /// finalize sessions explicitly; not used by `handle_connection`.
     pub fn registry(&self) -> &AhrEventWriterRegistry {
@@ -1887,6 +1906,63 @@ impl RecordingAggregator {
         }
     }
 
+    /// Store a runner's report (a heartbeat or its end record) in the
+    /// session's obligation (`specs/Agent-Session-Supervision.md` §3.3,
+    /// operator decision 2026-11-25; `SessionObligationStore::record_runner_report`).
+    ///
+    /// Only a report on the session's recorder control connection counts: the
+    /// kernel attests that connection's peer outside every sandbox, while any
+    /// process may open an event producer in the session's name, and a forged
+    /// heartbeat would keep a dead runner looking alive. A report that names
+    /// another session, or that does not read as a report, is dropped. Nothing
+    /// of it is written to the recording or sent upstream.
+    async fn store_runner_report(&self, session_id: &str, report_json: &[u8], source: FrameSource) {
+        if source != FrameSource::RecorderControl {
+            debug!(
+                session_id = %session_id,
+                "dropping a runner report from an event producer; only the recorder control \
+                 connection may report"
+            );
+            return;
+        }
+        let report =
+            match ah_domain_types::session_supervision::RunnerReport::from_json(report_json) {
+                Ok(report) => report,
+                Err(error) => {
+                    warn!(session_id = %session_id, %error, "dropping a malformed runner report");
+                    return;
+                }
+            };
+        if report.session_id != session_id {
+            warn!(
+                session_id = %session_id,
+                reported = %report.session_id,
+                "dropping a runner report that names another session"
+            );
+            return;
+        }
+        let Some(index) = &self.inner.recordings_index else {
+            return;
+        };
+        let Some(tenant) = session_tenant(index.db().pool(), session_id).await else {
+            debug!(session_id = %session_id, "no session row; the runner report is not stored");
+            return;
+        };
+        let store = ah_local_db::SessionObligationStore::new(index.db().pool(), &tenant);
+        match store.record_runner_report(&report).await {
+            Ok(outcome) => debug!(
+                session_id = %session_id,
+                kind = ?report.kind,
+                epoch = ?report.execution_epoch,
+                ?outcome,
+                "runner report"
+            ),
+            Err(error) => {
+                warn!(session_id = %session_id, %error, "could not store the runner report");
+            }
+        }
+    }
+
     /// Hand a recorder's terminal frame to the controller's follower hub.
     async fn publish_terminal_frame(&self, session_id: &str, frame: TaskManagerMessage) {
         if let Some(controller) = self.prompt_controller.as_ref() {
@@ -1915,16 +1991,32 @@ impl RecordingAggregator {
         // write into another session's terminal.
         let terminal = source == FrameSource::RecorderControl;
         match msg {
+            // A runner's report travels only in a carrier frame (below); one
+            // sent as an event of its own is dropped, never written, uploaded
+            // or served (Agent Session Supervision §3.3: it carries PIDs and a
+            // cgroup path, which product events keep out).
+            TaskManagerMessage::SessionEvent(SessionEvent::RunnerReport(_)) => {
+                debug!(session_id = %session_id, "dropping a runner report sent as an event");
+            }
             TaskManagerMessage::SessionEvent(event) => {
                 self.write_event_observed(session_id, &event).await;
                 self.persist_selected_model(session_id, &event).await;
             }
             TaskManagerMessage::SessionEventSeq(payload) if payload.is_usage_timing_carrier() => {
-                // A usage-timing carrier (`USAGE_TIMING_CARRIER_SEQ`): kept for
-                // the record that follows, never written, uploaded or counted
-                // against the session's sequence numbers.
-                if let Ok(carrier @ SessionEvent::LlmUsageTiming(_)) = payload.decode_event() {
-                    let _ = usage_timing.fold(carrier);
+                // A carrier (sequence number 0): never written, uploaded or
+                // counted against the session's sequence numbers.
+                match payload.decode_event() {
+                    // A usage-timing carrier (`USAGE_TIMING_CARRIER_SEQ`): kept
+                    // for the record that follows.
+                    Ok(carrier @ SessionEvent::LlmUsageTiming(_)) => {
+                        let _ = usage_timing.fold(carrier);
+                    }
+                    // A runner's report (`RUNNER_REPORT_CARRIER_SEQ`; Agent
+                    // Session Supervision §3.3): only from the attested runner.
+                    Ok(SessionEvent::RunnerReport(report)) => {
+                        self.store_runner_report(session_id, &report.report_json, source).await;
+                    }
+                    _ => {}
                 }
             }
             TaskManagerMessage::SessionEventSeq(payload) => {
@@ -1950,6 +2042,16 @@ impl RecordingAggregator {
                             let Some(event) = usage_timing.fold(event) else {
                                 continue;
                             };
+                            // A runner's report under a number of its own is
+                            // dropped, as above.
+                            if matches!(event, SessionEvent::RunnerReport(_)) {
+                                debug!(
+                                    session_id = %session_id,
+                                    seq,
+                                    "dropping a runner report outside its carrier"
+                                );
+                                continue;
+                            }
                             self.write_event_observed(session_id, &event).await;
                             self.persist_selected_model(session_id, &event).await;
                             if index == 0 {
@@ -2514,7 +2616,15 @@ async fn read_lifecycle_off_worker(events_path: std::path::PathBuf) -> Option<Re
         .flatten()
 }
 
-fn capture_startup_reconciliation_candidates(recordings_dir: &std::path::Path) -> BTreeSet<String> {
+/// The session recordings in `recordings_dir` now: the sessions a daemon's
+/// startup reconciliation may judge as left over by a previous run. A daemon
+/// takes this stock before it serves anything (its REST API, its sockets) and
+/// hands it to its aggregator
+/// ([`RecordingAggregator::with_startup_reconciliation_candidates`]), so a
+/// session launched while it starts is not one of them.
+pub fn capture_startup_reconciliation_candidates(
+    recordings_dir: &std::path::Path,
+) -> BTreeSet<String> {
     let Ok(entries) = std::fs::read_dir(recordings_dir) else {
         return BTreeSet::new();
     };
@@ -6350,6 +6460,75 @@ mod tests {
             statuses,
             vec![SessionStatus::Running, SessionStatus::Interrupted],
             "startup reconciliation should append exactly one interrupted marker"
+        );
+    }
+
+    /// Issue `issues/2026-11-29-a-session-launched-while-the-daemon-starts-is-marked-interrupted-by-the-startup-grace-even-after-it-failed.org`:
+    /// the daemon's REST API answers before its recording aggregator is
+    /// built, so a task posted as soon as `/healthz` answers launches a
+    /// session whose recording exists when the aggregator takes stock. The
+    /// start takes stock before it serves anything
+    /// ([`capture_startup_reconciliation_candidates`]), and the grace judges
+    /// only those sessions: the one launched during the start is left as it
+    /// is. Vacuity guard: a stock taken when the aggregator is built lists
+    /// both sessions; control: the previous run's session is still marked.
+    ///
+    /// @tag ah-server daemon-startup
+    /// @spec specs/Auto-Daemonization.md
+    #[tokio::test]
+    async fn startup_reconciliation_leaves_a_session_launched_during_the_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = "sess-left-by-the-previous-run";
+        let previous = RecordingAggregator::new(tmp.path().to_path_buf());
+        previous.write_event(left, &SessionEvent::status(SessionStatus::Running, 1));
+        previous.registry().flush_session(left);
+        drop(previous);
+
+        // The start takes stock before its REST API answers.
+        let candidates = capture_startup_reconciliation_candidates(tmp.path());
+
+        // A task posted as soon as `/healthz` answers: its session records
+        // before the aggregator exists.
+        let launched = "sess-launched-during-the-start";
+        let rest = RecordingAggregator::new(tmp.path().to_path_buf());
+        rest.write_event(launched, &SessionEvent::status(SessionStatus::Running, 2));
+        rest.registry().flush_session(launched);
+        drop(rest);
+        assert_eq!(
+            capture_startup_reconciliation_candidates(tmp.path()),
+            BTreeSet::from([launched.to_string(), left.to_string()]),
+            "vacuity guard: a stock taken when the aggregator is built lists both"
+        );
+
+        let aggregator = RecordingAggregator::with_disconnect_grace_for_tests(
+            tmp.path().to_path_buf(),
+            Duration::ZERO,
+        )
+        .with_startup_reconciliation_candidates(candidates);
+        assert_eq!(
+            aggregator.mark_stale_recordings_interrupted_for_tests().await,
+            1,
+            "only the previous run's session is judged"
+        );
+
+        let statuses = |session_id: &str| -> Vec<SessionStatus> {
+            reconstruct_session_events(&events_ahr_path(tmp.path(), session_id))
+                .unwrap()
+                .iter()
+                .filter_map(|event| match event {
+                    SessionEvent::Status(status) => Some(status.status.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            statuses(left),
+            vec![SessionStatus::Running, SessionStatus::Interrupted]
+        );
+        assert_eq!(
+            statuses(launched),
+            vec![SessionStatus::Running],
+            "the session launched during the start was marked interrupted"
         );
     }
 

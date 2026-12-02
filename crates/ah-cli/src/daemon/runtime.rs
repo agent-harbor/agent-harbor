@@ -1251,18 +1251,36 @@ static KEYED_DATABASES: std::sync::Mutex<KeyedDatabases> = std::sync::Mutex::new
 /// daemon key"): key `daemon.sqlite` before a caller outside the unified
 /// server opens it. The fleet hub's access point (`ah server start
 /// --fleet-listen --db-path`) opens the file for its fleet service before it
-/// runs the unified server; opened first, that pool would be "another
-/// process's" to the conversion, which would then never run. The unified
-/// server's own keying is the same call and does nothing a second time.
+/// runs the unified server; opened first, a new file would be created
+/// without the daemon key installed for it. The unified server's own keying
+/// is the same call and does nothing a second time. (Until 2026-12-01 this
+/// keying also converted a plaintext file; no start converts one now,
+/// SDS-AREQ14.)
 pub(crate) async fn key_daemon_database_before_opening() -> Result<()> {
     key_daemon_database().await
 }
 
 /// [`key_daemon_database`]'s one keying of `path`.
+///
+/// An existing plaintext file is left as it is, and the key is not loaded
+/// for it: no start converts an existing database, on any platform
+/// (SDS-AREQ14, `specs/Encrypted-Chat-History-Database.md` § "Converting an
+/// existing database is a gated step"). It is converted only by `ah server
+/// encrypt-database`, which an operator runs with a backup and a key escrow.
 async fn key_daemon_database_at(path: std::path::PathBuf) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating the directory of {}", path.display()))?;
+    }
+    if ah_local_db::sqlite_file_is_plaintext(&path)
+        .with_context(|| format!("reading the header of {}", path.display()))?
+    {
+        warn!(
+            path = %path.display(),
+            "daemon.sqlite is plaintext and stays plaintext: a start never converts an existing \
+             database; an operator converts it with `ah server encrypt-database` (SDS-AREQ14)"
+        );
+        return Ok(());
     }
     let loader = crate::chat_history_cmd::host_daemon_database_key_loader(&path);
     let loaded = tokio::task::spawn_blocking(move || loader.load_or_provision())
@@ -1298,12 +1316,14 @@ async fn key_daemon_database_at(path: std::path::PathBuf) -> Result<()> {
             info!(path = %path.display(), "daemon.sqlite is encrypted under the daemon key (SDS3)");
         }
         // Logged here as well as by `open_daemon_database`: the daemon's log
-        // filter need not include `ah_local_db`'s target.
+        // filter need not include `ah_local_db`'s target. Reached when the
+        // file became plaintext after the check above (another process
+        // created it meanwhile).
         ah_local_db::DaemonDatabaseKeying::LeftPlaintext(reason) => warn!(
             path = %path.display(),
             %reason,
-            "daemon.sqlite is open in another process and stays plaintext until a later daemon \
-             start finds it unused (SDS3)"
+            "daemon.sqlite is plaintext and stays plaintext: a start never converts an existing \
+             database; an operator converts it with `ah server encrypt-database` (SDS-AREQ14)"
         ),
     }
     Ok(())
@@ -1539,6 +1559,20 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         exec_in_place: _,
         metrics_listen,
     } = config;
+
+    // The sessions a previous run left in the recordings directory, taken
+    // before this start serves anything: its REST API answers well before the
+    // recording aggregator is built below, and a session launched in between
+    // (a task posted as soon as `/healthz` answers) is not a leftover for the
+    // startup grace to judge (`specs/Auto-Daemonization.md`, the start's
+    // recovery of sessions awaiting a recorder).
+    let startup_reconciliation_candidates = task_manager_sock_path.as_ref().map(|_| {
+        ah_server::recorder::capture_startup_reconciliation_candidates(
+            &recordings_dir
+                .clone()
+                .unwrap_or_else(ah_server::recorder::default_recordings_dir),
+        )
+    });
 
     // Account limits (AL11): the REST refresh routes run on the refresh
     // scheduler, which starts after the REST server; both hold this shared
@@ -2025,6 +2059,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // shutdown_).
     let activity = crate::daemon::idle::DaemonActivity::new();
     startup.step("binding the REST listener and building the REST stack");
+    // The supervised-launch gate the control socket serves; none without the
+    // REST stack, whose task executor performs the launch.
+    let mut supervised_launch_gate: Option<
+        std::sync::Arc<ah_server::supervised_launch::SupervisedLaunchGate>,
+    > = None;
     let (rest_endpoint, rest_join, rest_started_at, credential_minters) = if no_rest {
         (None, None, None, None)
     } else {
@@ -2492,23 +2531,16 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // just before the REST server is built).
         let cloud_vm_image_backend =
             ah_rest_server::cloud_vm_image_launcher::CloudVmImageBackendSlot::new();
-        let deps = match per_host_database_path {
-            Some(per_host_database_path) => {
-                ah_rest_server::dependencies::DefaultServerDependencies::new_single_owner_postgres(
-                    server_config.clone(),
-                    cloud_vm_image_backend.clone(),
-                    per_host_database_path,
-                )
-                .await
-            }
-            None => {
-                ah_rest_server::dependencies::DefaultServerDependencies::new_with_cloud_vm_image_backend(
-                    server_config.clone(),
-                    cloud_vm_image_backend.clone(),
-                )
-                .await
-            }
-        }
+        // Agent Session Supervision §3.3: the `[supervision]` keys of the
+        // runners this daemon starts, from the host's own layers, once.
+        let runner_supervision = crate::daemon::supervision_settings::runner_supervision_settings();
+        let deps = ah_rest_server::dependencies::DefaultServerDependencies::new_daemon(
+            server_config.clone(),
+            cloud_vm_image_backend.clone(),
+            per_host_database_path,
+            runner_supervision,
+        )
+        .await
         .context("constructing REST server dependencies")?;
         let mut state = deps.into_state();
         // ServerConfig already carries the concrete address assigned to the
@@ -2524,6 +2556,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             session_capability_minter_for(std::sync::Arc::clone(&state.sdk_tokens), session_bound);
         // AQ6: and a directly launched sandboxed agent's browser session.
         let browser_session_minter = browser_session_minter_for(state.clone(), session_bound);
+        // Agent Session Supervision §3.2: the control socket's supervised
+        // launch, performed by this REST stack's task executor.
+        supervised_launch_gate = Some(std::sync::Arc::new(
+            ah_server::supervised_launch::SupervisedLaunchGate::new(std::sync::Arc::new(
+                ah_rest_server::supervised_launch::SupervisedLaunchService::new(state.clone()),
+            )),
+        ));
         recording_index_db = Some(ah_local_db::Database::clone(&state.db));
         prompt_subscriber_controller = state.task_controller.clone();
         state.tray_metrics = Some(tray_metrics.clone());
@@ -3889,6 +3928,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // shared by every control connection (`specs/Handling-AH-URL-Scheme.md`
     // § "The primary dashboard", decision L6).
     let dashboards_for_loop = ah_server::dashboards::DashboardService::for_this_daemon();
+    let supervised_launch_for_loop = supervised_launch_gate.clone();
+    // The control socket's closure moves `dashboards_for_loop`; the direct upstream
+    // delivers `viewerIntent` into the same registry through this clone.
+    let dashboards_for_upstream = dashboards_for_loop.clone();
     // SDS5: the handler is given the kernel's account of each peer, so the
     // control socket can mint UI credentials for attested peers only.
     handlers.push(
@@ -3905,6 +3948,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 let upstream = upstream_for_control.clone();
                 let desktop = desktop_service_for_loop.clone();
                 let dashboards = dashboards_for_loop.clone();
+                let supervised_launch = supervised_launch_for_loop.clone();
                 let (ui_credential_minter, session_capability_minter, browser_session_minter) =
                     match credential_minters.clone() {
                         Some((ui, session, browser)) => (Some(ui), Some(session), Some(browser)),
@@ -3918,7 +3962,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         .with_fleet_status(Some(fleet_status))
                         .with_queue_writer(Some(queue_writer))
                         .with_session_writer(Some(session_writer))
-                        .with_dashboards(Some(dashboards));
+                        .with_dashboards(Some(dashboards))
+                        .with_supervised_launch(supervised_launch);
                 async move {
                     if let Err(err) = ah_server::rpc::server::serve_daemon_control_socket(
                         tm,
@@ -4083,9 +4128,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     crate::daemon::account_limits_import::daemon_device_id()
                         .map_err(|err| format!("{err:#}"))
                 },
-                Arc::new(ah_server::direct_upstream::AppStateLocalSessions::new(
-                    state,
-                )),
+                Arc::new(
+                    ah_server::direct_upstream::AppStateLocalSessions::new(state)
+                        .with_dashboards(dashboards_for_upstream),
+                ),
                 ah_server::direct_upstream::DirectUpstreamConfig {
                     reverse_stream,
                     daemon: registered_daemon(reverse_stream),
@@ -4117,6 +4163,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 Some(tray_metrics.clone()),
                 uploader,
                 recording_index_db.clone(),
+            )
+            .with_startup_reconciliation_candidates(
+                startup_reconciliation_candidates.unwrap_or_default(),
             )
             .with_prompt_subscriber_controller(prompt_subscriber_controller.clone())
             .with_direct_upstream(direct_upstream)

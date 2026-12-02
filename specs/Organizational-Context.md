@@ -549,11 +549,10 @@ entry points:
 
 The request-category vocabulary is the `RequestCategory` enum in
 `ah-rest-api-contract::org` (`crates/ah-rest-api-contract/src/org.rs`),
-the shared typed spelling of the nine categories tabled above
-(`task.create`, `task.steer`, `feedback.answer`, `product.decision`,
-`requirements.change`, `publication.approve`, `spend.approve`,
-`legal.approve`, `org.change`). The `"*"` wildcard is a resolver concept, not a
-`RequestCategory` value.
+the shared typed spelling of every category in the table of
+[Request categories](#request-categories), and the one list a grant, an
+escalation key or a template is checked against. The `"*"` wildcard is a
+resolver concept, not a `RequestCategory` value.
 
 ### The server-side `GranteeResolver` seam
 

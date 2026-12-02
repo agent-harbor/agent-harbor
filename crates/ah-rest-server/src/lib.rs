@@ -178,6 +178,7 @@ pub mod plugin_frames;
 pub mod plugin_host_supervisor;
 pub mod plugin_intent_grants;
 pub mod plugin_intents;
+pub mod plugin_repositories;
 pub mod plugin_sessions;
 pub mod plugin_tenancy;
 pub mod plugin_webhook;
@@ -235,6 +236,7 @@ pub mod startup_reconciliation;
 pub mod state;
 pub mod sub_session_workspace;
 pub mod sudo_approvals;
+pub mod supervised_launch;
 /// Session-Leadership-Migration M1 — server-side `switch-os` handoff
 /// orchestration: confirm-after-flush, Dormant transition, target-executor
 /// provisioning via the durable-lease + orchestrator path, source-lease
@@ -284,6 +286,7 @@ pub mod vcs_activity_consumer;
 /// dependencies).
 pub mod vm_session_launcher;
 pub mod voice_engine;
+pub mod voice_notes;
 pub mod voice_rings;
 pub(crate) mod wait_facts_watch;
 pub mod wait_state;

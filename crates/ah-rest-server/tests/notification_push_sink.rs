@@ -512,7 +512,15 @@ async fn push_subscription_api_is_per_user_and_idempotent() {
         .unwrap();
     assert_eq!(test.status(), 202);
     assert_eq!(test.json::<Value>().await.unwrap()["status"], "accepted");
-    requests(&push_service, 1).await;
+    let got = requests(&push_service, 1).await;
+    // The test push is a `notification` the PWA's service worker shows with
+    // its title (Phone-PWA.md § Push), not a kind it would replace with its
+    // generic fallback.
+    let plain = decrypt_for_subscriber(&got[0].body, &sub.private, &sub.auth)
+        .expect("the subscriber can decrypt the test push");
+    let payload: Value = serde_json::from_slice(&plain).expect("the test push is JSON");
+    assert_eq!(payload["kind"], "notification");
+    assert_eq!(payload["title"], "Agent Harbor test notification");
 
     // Malformed subscriptions are refused up front.
     let bad = http

@@ -1233,14 +1233,17 @@ As implemented (amended in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, 
 
 ### Promotion monitor (plugin capability `repositories.read`, RSF-M3)
 
-☐ Planned. Decided 2026-11-26 by operator, relayed via
-promotions/main-manager/fm-mgr; the wording below is approval pending.
+◐ The read-only query and interest registration are implemented (RSF-M3,
+2026-11-30); the promotion monitor's use of them is planned. Decided
+2026-11-26 by operator. _Approved 2026-12-01 by ZK (RSF-M3 wording on plugin protocol 1.7)._ The "as implemented"
+amendments below: _Approved 2026-12-01 by ZK (the RSF-M3 amendments as built)._
 
 The promotion monitor (the Agent Harbor PMON plugin) reads Git-visible facts,
 such as branches, tips, default branch, freshness and ahead/behind, from the
 fetcher's model instead of fetching on its own. It does this through a new host
-capability, `repositories.read`, in plugin protocol 1.6
-([Plugin-Framework.md](Plugin-Framework.md#host-capabilities)).
+capability, `repositories.read`, in plugin protocol 1.7
+([Plugin-Framework.md](Plugin-Framework.md#repositories-read); planned as
+1.6, numbered 1.7 because the core providers took 1.6 first).
 
 - **Tenant-scoped.** The server answers each query from the fetcher's model of
   the calling plugin's tenant. The tenant maps to an organization, and the
@@ -1269,10 +1272,88 @@ capability, `repositories.read`, in plugin protocol 1.6
   A repository the fetcher has not fetched yet answers "not fetched yet", not
   an empty repository.
 
-Open for the operator (approval pending): how a manifest marks which option
-fields name repositories (proposed: a `repository-url` format on the option's
-schema), and whether the 200 cap counts per tenant or across tenants
-(proposed: per tenant, like every other grant).
+As implemented, the details the text above left open (amended in
+RSF-M3; _Approved 2026-12-01 by ZK (the RSF-M3 amendments as built)._):
+
+- **The query** is one `repositories/query` naming the URL (at most 2048
+  bytes) and up to 64 relations, answered by one `repositories/result`
+  (`ah_plugin_protocol::repositories`; the core's side in
+  `ah-rest-server/src/plugin_repositories.rs`). A URL with no canonical form
+  (a local path, `file://`) is refused as `invalid`: the capability names
+  forge repositories, so a local-path remote of the model is never reachable
+  through it.
+- **A relation's revisions** are a branch of that remote as the model names
+  it (resolved to its tip from `repository_remote_branches`) or a full commit
+  id (40 or 64 hexadecimal digits). Only such a commit id or a tip read from
+  the model reaches `MirrorReader::ahead_behind` or `contains`, so a plugin
+  can pass no revision expression and no option to Git; any other revision
+  answers unknown. Each relation is answered per remote, and a remote no
+  round has confirmed answers every relation unknown without opening its
+  mirror.
+- **What a remote shows:** `state`, `error` (the stored error with the user
+  info of every `scheme://user[:password]@host` URL in it removed, the
+  redaction `ah workspace repos` applies, now
+  `ah_git_remote_identity::redact_user_info_in_text`), `confirmedAt`,
+  `defaultBranch`, `defaultTip`, and `branches`, at most 1000 by name with
+  `branchesTruncated` when there are more. Not its URLs, identifier, mirror
+  kind, tier or schedule.
+- **"Not fetched yet"** is `fetched: false` on an answer: no remote of that
+  canonical form in the tenant's model, or none confirmed by a round yet (a
+  remote whose rounds all failed is listed with its state and error).
+  **"Unavailable"** is the `unavailable` refusal where no fetcher runs (it is
+  disabled, or the server has no state directory); since RSF-M2 a
+  multi-tenant server with a state directory runs one.
+- **Codes:** `not-granted`, `shared-tier`, `invalid`, `unavailable`, `failed`
+  (the reason in the server log only).
+
+Decided: an option field names a repository when the option's schema marks
+it with `"format": "repository-url"`. _Approved 2026-11-30 by ZK (option fields that name repositories are marked format: repository-url)._ The 200 cap counts per tenant: per
+plugin per tenant, the consumer `plugin-<id>`'s live interests in that
+tenant's organization's model, so one tenant at 200 does not limit another.
+_Approved 2026-11-30 by ZK (the 200-repository cap counts per tenant)._
+
+Interest as implemented, the details the decisions left open (amended in
+RSF-M3; _Approved 2026-12-01 by ZK (the RSF-M3 amendments as built)._):
+
+- **The request** is one `repositories/register` naming the URL, answered
+  by one `repositories/register-result` with the canonical form or an error
+  (`not-granted`, `shared-tier`, `invalid`, `not-named`, `limit`,
+  `unavailable`, `failed`). It needs the `repositories.read` grant; there is
+  no separate grant for interest.
+- **"Named by the options"** is checked by the core against the option
+  values the plugin host was last given for that tenant (the host
+  enablement file: the projection of `extensions.<plugin>.options` plus
+  every `plugin/options` sent since) and the option declarations of the
+  plugin's manifest in that tenant's `hello`: each configured value the
+  option's type accepts (else its default, as the host resolves it), and in
+  it the string values at the places of a `json` option's schema marked
+  `format: repository-url` (through `properties`, `additionalProperties`,
+  `items`, `prefixItems` and `anyOf`/`oneOf`/`allOf`; `$ref` is not
+  followed, and a key `patternProperties` may govern is not read), compared
+  by canonical form. A `string` option has no schema and cannot be marked; a
+  plugin wraps a single URL in a `json` option whose schema is
+  `{ "type": "string", "format": "repository-url" }`. The format is an
+  annotation at option validation (neither the Rust nor the TypeScript
+  validator asserts formats); a URL with no canonical form is refused when
+  registered (`invalid`) and is never named.
+- **Registration** is `register_url(org, canonical key, url)` (the URL as the
+  plugin wrote it; there is no credential reference, so a private
+  repository is fetched only if the tenant's enrolment also names it) and
+  `FetcherService::register_interest` under `plugin-<id>` keyed by the
+  canonical form, for one hour. A plugin id that cannot make a consumer name
+  (1 to 64 lowercase letters, digits, `-` and `_` with the prefix) is
+  `invalid`.
+- **The count** is the consumer's live interests in the tenant's
+  organization (`RepositoryFetcher::live_interests_of`), not counting the
+  repository asked (renewing one held is not a new one); registrations are
+  serialized in the server so two cannot both pass the cap.
+- **Renewal and release** (`reconcile_plugin_interests`): every 15 minutes
+  and after a configuration reload changes a plugin's options, each interest
+  this server registered is renewed for another hour while the options name
+  the repository and released when they stop (also when the plugin is
+  disabled, since its options are then gone). Which interests a server
+  registered is kept in memory: after a restart the stored ones lapse within
+  the hour unless the plugin registers them again.
 
 ### Later consumers (not in the first milestones)
 
@@ -1327,7 +1408,13 @@ per-tenant credentials, `credentials.rs` and the anonymous `base_runner`, the
 reader relations in `reader.rs`, the server's `server_fetcher_parts` and
 `StoreCredentials` in `ah-rest-server/src/repository_fetcher.rs`, and the
 workspace feed's producer on the fetcher in `ah-rest-server/src/workspace_feed.rs`
-and `workspace_feed_sweep.rs`; RSF-M3 planned). Crate `crates/ah-repository-fetcher` (the
+and `workspace_feed_sweep.rs`; RSF-M3 in progress: the `repositories.read`
+query and interest registration in `ah-plugin-protocol/src/repositories.rs`
+(and `repository_url_values` in `plugin_options.rs`) and
+`ah-rest-server/src/plugin_repositories.rs`, answered by the plugin host
+supervisor from the fetcher service `server.rs` registers, with the interest
+renewal task beside it, and the JavaScript host's `ctx.repositories.query`
+and `ctx.repositories.registerInterest`). Crate `crates/ah-repository-fetcher` (the
 git runner, URL policies, egress vetting and pinning moved from
 `ah-rest-server/src/workspace_feed.rs`, with `HostResolver` and the outbound
 allow-list passed in; the mirror-location abstraction with the daemon-owned

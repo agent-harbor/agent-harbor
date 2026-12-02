@@ -488,7 +488,29 @@ chosen per platform:
 
 `ah <agent>` in the foreground asks for a runner this way and then becomes
 the viewer: it execs `ah session attach --launched <id>` in the same
-terminal. An `ah <agent>` started by an agent (a sub-session) and a daemon
+terminal.
+
+For a **supervised** launch, the daemon is the one that asks: the front-end
+asks the daemon to launch the session (reaching or starting the daemon through
+auto-daemonization), the daemon commits the launch obligation, starts the
+runner in the parenting model of the table above (on Linux with a user
+manager, the transient unit of rule 1 below, which the daemon now starts; the
+daemon's own double fork otherwise), owns it from then on, and answers once
+the agent has a verified process identity
+([Agent-Session-Supervision.md §3.2](Agent-Session-Supervision.md#32-the-daemon-launches-supervised-sessions),
+operator decision 2026-11-25). The front-end starts no runner itself, and the
+launcher of rules 2 and 3 below is then the daemon. The runner's lifetime is
+still independent of the daemon's: a unit of the user manager, or a double
+fork, is not the daemon's child for long. _Amendment (Agent Session
+Supervision M4 P3, 2026-11-25)._ As built (M4 P3b, 2026-11-26), the daemon's
+task executor starts the runner as its own child in the daemon's unit, the
+shape [Agent-Session-Supervision.md §5](Agent-Session-Supervision.md#5-recovery-classification-and-continuation-input)
+"Implementation" describes for a daemon-forked runner; the transient unit of
+rule 1 for a daemon-started runner is not built yet, and a daemon restart
+under `KillMode=control-group` would still reach such a runner. The daemon
+passes the runner its execution epoch (`--execution-epoch`) and its
+`[supervision]` settings as arguments. _Amendment (Agent Session Supervision
+M4 P3b, 2026-11-26)._ An `ah <agent>` started by an agent (a sub-session) and a daemon
 spawned from inside an agent's tree (issue
 `2026-11-03-a-daemon-auto-spawned-inside-an-agent-session-dies-when-that-session-ends`)
 go through the same path, so no session's command-tree supervisor adopts
@@ -501,7 +523,11 @@ The runner's start, agreed with LU-M3 on 2026-11-04:
    `systemd-run --user --unit=ah-runner-<session-id>-<runner_generation> --collect`.
    The generation is part of the name because the old and the new runner of
    one session run side by side during an agent upgrade (§ Stop and resume
-   step 4).
+   step 4). The unit is started with `--property=Delegate=yes`: the runner
+   creates the session cgroup its agent runs in, inside its own unit
+   ([Agent-Session-Supervision.md §5](Agent-Session-Supervision.md#5-recovery-classification-and-continuation-input),
+   "Implementation"). _Amendment (Agent Session Supervision M4 P2,
+   2026-11-24), approved by the operator on 2026-11-25._
 2. **The environment goes through a file, not the command line.** The
    launcher writes the runner's environment to a file in the session's run
    directory, created `0600` and exclusively (`O_EXCL`). The runner reads it
@@ -1012,10 +1038,13 @@ carried across the restart ([OD-4](#od-4-a-half-typed-prompt-at-the-checkpoint))
   the input region with the captured text. A resume summary sent at once (a
   recovery, or an upgrade with `--now`; § The resume summary) is sent
   first, and the draft is typed after that turn ends.
-- **Failure.** A draft that could not be read whole, or whose comparison
-  fails, is not lost: every viewer shows `Unsent input could not be
-restored: ah session restart-capture <id> --draft`, the command that prints
-  it.
+- **Failure.** A draft whose comparison fails is not lost: every viewer
+  shows `Unsent input could not be restored: ah session restart-capture <id>
+--draft`, the command that prints the captured text. A draft that could not
+  be read whole was never captured, so no command can print it: an upgrade
+  leaves it in the running agent (it aborts with `draft-unreadable` before any
+  key is typed, § Stop and resume), and a recovery, whose agent is already
+  gone, restores none and logs that the draft was not readable.
 - **Privacy.** The draft is the person's own text, so it is not redacted
   (that would corrupt it) and not part of the uploaded capture or the
   summary: it is kept in a separate 0600 file in the session's state

@@ -124,6 +124,9 @@ ah-fs-snapshots = { workspace = true }
 # (`resume_machinery::ProductionZfsCloneRemounter`).
 ah-fs-snapshots-daemon = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
+# `repositories.read` (RSF-M3): canonicalize a plugin's forge URL and remove
+# user info from the fetcher's error text (`plugin_repositories`).
+ah-git-remote-identity = { workspace = true }
 # SDS9: the history adapters the daemon runs (`history_sync`).
 ah-history-adapters = { workspace = true }
 # Hub Hot-Path Performance HHP-M1: request timing and the `/metrics` export.

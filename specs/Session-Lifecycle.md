@@ -197,6 +197,80 @@ provider's); otherwise it is detected from the workspace's path.
   the provider's reason. The session stays `Dormant` (a parked one stays due), and the server
   keeps serving. A resume never ends the server.
 
+**The history a resume continues.** The regenerated session holds the conversation the history
+recorded: the user turns, the agent's messages, and each tool call with its result, the two
+folded into one call by their `tool_execution_id`, under the id the agent gave the call. A call
+recorded twice (started, completed) is one call. A call with no recorded result is dangling and
+handled as the agent's session writer declares. A result whose call the history lacks is left out.
+
+**A lost execution's own transcript.** The history is a projection of the agent's transcript that
+the recorder writes as the agent works. An execution lost mid-turn, its process killed with the
+server under it, can leave a transcript holding turns the history never received, and in the
+worst case the history holds none of them. So a relaunch names the workspace the lost execution
+ran in (`ah <agent> --resume-recover-cwd <dir>`), and the launcher of an agent that can read its
+transcript there resumes the more complete of that transcript and the seeded session.
+
+- Only a transcript positively attributed to one of the session's executions is a candidate. The
+  agent's home is shared: the AH-managed one by every session of the agent, and with
+  `--home-isolation host` the user's own. The directory can therefore hold other sessions'
+  transcripts and the user's own, and none of them is ever taken. Without an attribution nothing
+  is recovered, even when the history is empty, and the relaunch is launched as before.
+- Attributions are kept in `$AH_HOME/session-execution-transcripts.jsonl`, one line per
+  attribution in the format of `recorded-native-sessions.jsonl`. Two writers add to it:
+  - the launcher, for every Claude Code launch of an Agent Harbor session, without changing what
+    Claude Code is given (`--session-id` stays the monitor bootstrap's alone,
+    [Agent-Notification-Channel.md](Agent-Notification-Channel.md)):
+    - a launch whose conversation is named before the agent starts is attributed at once:
+      `<id>.jsonl` under the launch's project key, where `<id>` is the id the monitor bootstrap
+      pins, the session the launch resumes in place, or the id a fork names;
+    - a fresh launch lets Claude Code name its conversation, and its transcript is attributed when
+      it appears, on positive evidence only. It must be:
+      - new since before the agent started;
+      - attributed by no one yet;
+      - opened by a first user message recorded in the launch's working directory whose text ends
+        with the launch's prompt. The launcher puts text only in front of a prompt, so a message
+        that goes on past the prompt is another session's;
+      - the only such transcript when it is seen.
+
+      It is attributed at once. The launcher can be killed a moment after its agent starts (a
+      server restart under a live session), and an attribution that waited would be lost with
+      it. For a settle window of three seconds the launcher keeps watching: a second match in
+      that time means the first was not proven, and the attribution is revoked
+      (`$AH_HOME/session-execution-revocations.jsonl`). A revoked transcript is never a
+      candidate again. A revocation newer than every attribution of the session leaves it with
+      none, so nothing is recovered. Two candidates seen at once, or a launch without a prompt,
+      attribute nothing. Each candidate's head is read once per change, and only up to its first
+      user message.
+
+      The evidence is not proof. Another conversation started in the same working directory
+      whose first message ends with the same prompt, and which appears before this launch's own
+      transcript, is attributed to this launch. It is revoked if this launch's own transcript
+      appears within the settle window, and only if the launcher is still alive then. If this
+      launch's transcript appears later, or the launcher is killed first, the attribution stands,
+      and a relaunch can resume that conversation when the seed does not rule it out. The case
+      needs the same directory, the same prompt and another session started within seconds
+      before this launch's agent writes its first message;
+
+    - a launch that continues a session it does not name (`--continue`, the resume picker) is not
+      attributed;
+
+  - the recorder, whenever its attribution follows a main session (`specs/AHR-Event-Fusion.md`
+    § "Native Session Ownership Invariant", rule 3), forks included.
+
+- For Claude Code, the candidate is the most recently attributed transcript of the session that
+  lies under the lost workspace's project key in the configuration directory this launch uses,
+  holds a conversation and is no larger than 256 MiB.
+- The candidate wins only when it holds every user message, tool call and tool result the seed
+  holds, and more than the seed. A recorded turn is never dropped: a seed holding a turn the
+  transcript lacks, such as one delivered while the session was dormant, is kept. A seed message
+  counts as held when it is contained in a transcript user message, so a first turn the launch
+  composed around the recorded prompt (a prompt snapshot's task fragments) holds that prompt.
+- A winning transcript is installed verbatim, except for its records' `cwd` and `sessionId`, as a
+  new session with a fresh id under the relaunch's project key, and the relaunch resumes that id.
+  The lost transcript is not changed. The relaunch is then a continuation: its prompt is the
+  wake-up as given, and the snapshot's first turn is not composed around it. A relaunch that
+  recovers nothing composes its first turn as any launch does.
+
 **The relaunch runs as the first launch did.** It gets the same sandbox, tool allow-list,
 Extensions, model and the task's LLM provider (endpoint and credential), through the same code
 path.

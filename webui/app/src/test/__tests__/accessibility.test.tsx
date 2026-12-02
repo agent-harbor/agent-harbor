@@ -214,7 +214,7 @@ function setupMocks(
     interaction: () => ({}),
     submit: vi.fn(),
     removeDraft: vi.fn(),
-    launchExtras: () => [],
+    launchExtensions: () => [],
     launchFleet: () => undefined,
     launchAccounts: () => undefined,
     applyLaunchOptions: vi.fn(),
