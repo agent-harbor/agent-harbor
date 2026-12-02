@@ -2613,6 +2613,14 @@ compaction delivers each record once, live.
   [LLM-Traffic-Sources.md](LLM-Traffic-Sources.md#sources) are still delivered by
   the device.
 
+- **The stream answers before the history loads.** The hub answers
+  `GET /api/v1/sessions/{id}/events` at once and reads the session's history
+  inside the stream, so the remote proxy's usage records (and the
+  cache-warmth updates) reach the reader while the history loads; the
+  timeline's events follow its history, in order. A session's history can
+  take long to read (a topic numbered by its producer is read whole), and a
+  recorder that waited for it before seeing any record stalled (M2f of the
+  Status Row plan).
 - **Record numbers (`seq`)**: every usage record carries its capture
   session's `seq`, so a reader can tell a lost record from one that never
   existed. (Manager-accepted amendment of 2026-12-02, settled with the proxy's
