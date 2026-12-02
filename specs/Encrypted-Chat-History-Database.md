@@ -2381,7 +2381,12 @@ list`, `search`, `show` and `status` (its record counts, storage totals
           the upgrade leaves it in the previous format (still searchable), the
           rebuild leaves it unindexed (not searchable) and moves its cursor
           past it. An interrupted rebuild is finished by the server in the
-          background, never in a store's open. Deferred records are counted
+          background, never in a store's open; so is a rebuild a store's
+          open would start (a segment index of another format): the open
+          records it and serves, and the server drops the old tables one
+          per transaction (each drop walks and frees every page of its
+          table), then creates the new ones and reindexes in bounded
+          batches. Deferred records are counted
           (`ah_hub_history_segment_upgrade_records` /
           `ah_hub_history_segment_reindex_records` and
           `ah_hub_history_segment_reindex_bytes`, state `deferred`) and each

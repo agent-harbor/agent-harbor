@@ -676,6 +676,30 @@ mod tests {
 /// rebuild runs, so an interrupted rebuild resumes where it stopped.
 const META_REBUILD_CURSOR: &str = "segment-index-rebuild-cursor";
 
+/// A rebuild of the segment tables a store's open left to the background
+/// (0.6.18 HF-rebuild-bg): its value is the segment-index meta the rebuilt
+/// tables will record. While it is set, the old tables are dropped one per
+/// transaction ([`super::Fts5HistoryStore::reindex_step`]), then the new ones
+/// are created and the rebuild cursor takes over.
+const META_REBUILD_PENDING: &str = "segment-index-rebuild-pending";
+
+/// The tables a rebuild drops, the largest first: each is dropped in its own
+/// transaction, so a stopped rebuild keeps every drop it committed. Dropping a
+/// table walks and frees every one of its pages; production's open dropped
+/// them all in ONE transaction (~48 GB of FTS pages), which never committed
+/// before the hub restarted.
+const REBUILD_DROPPED_TABLES: [&str; 9] = [
+    super::fts_segment_upgrade::PREVIOUS_WORDS,
+    "history_words",
+    "history_subs",
+    "history_vocab_subs",
+    "history_vocab",
+    "history_segments",
+    "conversations_words",
+    "conversations_subs",
+    "chat_session_tokens",
+];
+
 /// The most records one rebuild transaction indexes.
 const REBUILD_BATCH_RECORDS: i64 = 64;
 
@@ -722,6 +746,13 @@ pub(crate) async fn meta_get(
         .await?
         .map(|row| row.try_get::<String, _>("value"))
         .transpose()?)
+}
+
+/// [`meta_set`] in its own short write transaction on `pool`.
+async fn meta_set_now(pool: &sqlx::AnyPool, key: &str, value: &str) -> ChatHistoryResult<()> {
+    let mut tx = crate::chat_history::ImmediateTx::begin(pool).await?;
+    let result = meta_set(tx.conn(), key, value).await;
+    tx.finish(result).await
 }
 
 pub(crate) async fn meta_set(
@@ -774,17 +805,27 @@ impl super::Fts5HistoryStore {
         &self,
         wanted: Option<HistoryIndexFeatures>,
     ) -> ChatHistoryResult<SegmentIndexReport> {
-        let (recorded, resuming, upgrading) = {
+        let (recorded_raw, resuming, upgrading, pending) = {
             let mut conn = self.pool.acquire().await?;
             let recorded = meta_get(&mut conn, META_SEGMENT_INDEX).await?;
             let resuming = meta_get(&mut conn, META_REBUILD_CURSOR).await?.is_some();
             let upgrading = super::fts_segment_upgrade::upgrade_open(&mut conn).await?;
-            (
-                recorded.as_deref().and_then(parse_meta),
-                resuming,
-                upgrading,
-            )
+            let pending = meta_get(&mut conn, META_REBUILD_PENDING).await?;
+            (recorded, resuming, upgrading, pending)
         };
+        let recorded = recorded_raw.as_deref().and_then(parse_meta);
+        // A rebuild an earlier open left to the background is still running:
+        // the store serves as it is (0.6.18 HF-rebuild-bg).
+        if wanted.is_none() {
+            if let Some(target) = pending.as_deref().and_then(parse_meta) {
+                self.set_index_features(target.1);
+                return Ok(SegmentIndexReport {
+                    resuming: true,
+                    upgrading,
+                    ..SegmentIndexReport::default()
+                });
+            }
+        }
         let current = recorded
             .filter(|(format, _)| *format == super::segments::SEGMENT_FORMAT)
             .map(|(_, features)| features);
@@ -874,6 +915,21 @@ impl super::Fts5HistoryStore {
                     ..SegmentIndexReport::default()
                 })
             }
+            // Another format or unreadable features, on a store that has a
+            // segment index, and nothing asks for features (a store's open):
+            // the rebuild is left to the background, its drops one table per
+            // transaction (0.6.18 HF-rebuild-bg). Production's open ran it
+            // inline, its drops in one transaction that never committed.
+            (current, _) if wanted.is_none() && recorded_raw.is_some() => {
+                let features = current.unwrap_or_default();
+                meta_set_now(&self.pool, META_REBUILD_PENDING, &meta_value(features)).await?;
+                self.set_index_features(features);
+                Ok(SegmentIndexReport {
+                    resuming: true,
+                    upgrading,
+                    ..SegmentIndexReport::default()
+                })
+            }
             // Other features, another format, or no segment index yet (a new
             // store, or one whose coding sessions still have token rows).
             (current, _) => {
@@ -888,41 +944,61 @@ impl super::Fts5HistoryStore {
         &self,
         features: HistoryIndexFeatures,
     ) -> ChatHistoryResult<SegmentIndexReport> {
+        let legacy = {
+            let mut conn = self.pool.acquire().await?;
+            legacy_token_records(&mut conn).await?
+        };
+        meta_set_now(&self.pool, META_REBUILD_PENDING, &meta_value(features)).await?;
+        while self.rebuild_drop_step().await? {}
+        let mut report = Box::pin(self.reindex_records(features)).await?;
+        report.rebuilt = true;
+        report.token_rows_retired = legacy;
+        Ok(report)
+    }
+
+    /// One step of a pending rebuild's table phase (0.6.18 HF-rebuild-bg):
+    /// drop the next old table that still exists, in its own transaction;
+    /// once none is left, create the tables for the pending features and
+    /// hand over to the rebuild cursor, in one short transaction. Returns
+    /// whether a step ran (`false`: no rebuild is pending).
+    async fn rebuild_drop_step(&self) -> ChatHistoryResult<bool> {
         let mut tx = crate::chat_history::ImmediateTx::begin(&self.pool).await?;
         let result = Box::pin(async {
-            // The token rows and the conversations' external-content FTS5
-            // tables the segments replace (operator decision 2026-11-25:
-            // one kind of index for coding sessions and chat history).
-            let legacy = legacy_token_records(tx.conn()).await?;
-            super::fts_segment_upgrade::drop_previous_tables(tx.conn()).await?;
-            for table in [
-                "history_words",
-                "history_subs",
-                "history_vocab_subs",
-                "history_vocab",
-                "history_segments",
-                "conversations_words",
-                "conversations_subs",
-                "chat_session_tokens",
-            ] {
-                sqlx::query(&format!("DROP TABLE IF EXISTS {table}"))
-                    .execute(&mut *tx.conn())
-                    .await?;
+            let Some(target) = meta_get(tx.conn(), META_REBUILD_PENDING).await? else {
+                return Ok(false);
+            };
+            for table in REBUILD_DROPPED_TABLES {
+                let exists = sqlx::query(
+                    "SELECT 1 AS one FROM sqlite_master WHERE type = 'table' AND name = ?",
+                )
+                .bind(table)
+                .fetch_optional(&mut *tx.conn())
+                .await?
+                .is_some();
+                if exists {
+                    sqlx::query(&format!("DROP TABLE {table}")).execute(&mut *tx.conn()).await?;
+                    REBUILD_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(true);
+                }
             }
+            // Every old table is gone: the new ones, and the cursor.
+            let features = parse_meta(&target).map(|(_, features)| features).unwrap_or_default();
+            super::fts_segment_upgrade::drop_previous_tables(tx.conn()).await?;
             for statement in schema_for(features) {
                 sqlx::query(statement).execute(&mut *tx.conn()).await?;
             }
             reset_vocabulary_mirror(tx.conn()).await?;
             meta_set(tx.conn(), META_SEGMENT_INDEX, &meta_value(features)).await?;
             meta_set(tx.conn(), META_REBUILD_CURSOR, "").await?;
-            Ok(legacy)
+            sqlx::query("DELETE FROM history_meta WHERE key = ?")
+                .bind(META_REBUILD_PENDING)
+                .execute(&mut *tx.conn())
+                .await?;
+            self.set_index_features(features);
+            Ok(true)
         })
         .await;
-        let legacy = tx.finish(result).await?;
-        let mut report = Box::pin(self.reindex_records(features)).await?;
-        report.rebuilt = true;
-        report.token_rows_retired = legacy;
-        Ok(report)
+        tx.finish(result).await
     }
 
     /// Index every record after the rebuild cursor, then every adapter
@@ -948,7 +1024,8 @@ impl super::Fts5HistoryStore {
     /// A database error.
     pub async fn reindex_pending(&self) -> ChatHistoryResult<bool> {
         let mut conn = self.pool.acquire().await?;
-        Ok(meta_get(&mut conn, META_REBUILD_CURSOR).await?.is_some())
+        Ok(meta_get(&mut conn, META_REBUILD_CURSOR).await?.is_some()
+            || meta_get(&mut conn, META_REBUILD_PENDING).await?.is_some())
     }
 
     /// How many records the rebuild has still to index: those after its
@@ -960,8 +1037,11 @@ impl super::Fts5HistoryStore {
     /// A database error.
     pub async fn reindex_records_left(&self) -> ChatHistoryResult<u64> {
         let mut conn = self.pool.acquire().await?;
-        let Some(cursor) = meta_get(&mut conn, META_REBUILD_CURSOR).await? else {
-            return Ok(0);
+        // A rebuild still dropping its old tables indexes every record next.
+        let cursor = match meta_get(&mut conn, META_REBUILD_CURSOR).await? {
+            Some(cursor) => cursor,
+            None if meta_get(&mut conn, META_REBUILD_PENDING).await?.is_some() => String::new(),
+            None => return Ok(0),
         };
         if cursor.starts_with("c:") {
             return Ok(0);
@@ -983,6 +1063,13 @@ impl super::Fts5HistoryStore {
     ///
     /// A database error, or a record whose payload does not decode.
     pub async fn reindex_step(&self) -> ChatHistoryResult<Option<SegmentIndexReport>> {
+        // A pending rebuild drops its old tables first, one per step.
+        if Box::pin(self.rebuild_drop_step()).await? {
+            return Ok(Some(SegmentIndexReport {
+                rebuilt: true,
+                ..SegmentIndexReport::default()
+            }));
+        }
         let features = self.index_features();
         let mut tx = crate::chat_history::ImmediateTx::begin(&self.pool).await?;
         let result = Box::pin(async {
@@ -1184,6 +1271,15 @@ async fn reindex_record_batch(
 /// Records the rebuild decoded in this process (tests: a deferred record
 /// must never be decoded).
 static REINDEX_DECODES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Tables a rebuild dropped in this process (tests: an open drops none).
+static REBUILD_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Tests only: how many tables a rebuild dropped (process-wide).
+#[doc(hidden)]
+pub fn rebuild_drops_for_tests() -> u64 {
+    REBUILD_DROPS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Tests only: how many records the rebuild decoded (process-wide).
 #[doc(hidden)]
