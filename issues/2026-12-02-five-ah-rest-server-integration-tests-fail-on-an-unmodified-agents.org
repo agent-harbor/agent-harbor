@@ -1,0 +1,44 @@
+#+TITLE: Five =ah-rest-server= integration tests fail on an unmodified =origin/agents=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: agent-harbor @ 44b8fd1abd (origin/agents), Linux x86_64 (NixOS); the same five fail on wip/clk2 (a merge of origin/agents 0ced2d3d3a)
+  :area: crates/ah-rest-server/tests/{task_create_extensions_consume,workspace_template_catalog,fleet_manager_substrate_rest,direct_session_upgrade_marks,account_limits_breakage}.rs
+  :END:
+
+* Observed
+
+  The Clickable Identifiers CLK2 campaign found these five failing in its =ah-rest-server= run and
+  ran them alone on a clean worktree of =origin/agents= 44b8fd1abd, in the dev shell, with an
+  ephemeral PostgreSQL (=scripts/with-ephemeral-postgres.sh=, =cargo nextest run -p ah-rest-server=
+  filtered to the five), 2026-12-02:
+
+  #+begin_example
+  FAIL    ah-rest-server::task_create_extensions_consume a_third_party_task_with_an_executor_only_connector_is_refused_at_launch
+  FAIL    ah-rest-server::workspace_template_catalog test_list_extensions_refuses_a_missing_or_unserved_category
+  FAIL    ah-rest-server::fleet_manager_substrate_rest e2e_a_daemons_scheduler_claims_a_hub_item_on_the_hub
+  SIGABRT ah-rest-server::direct_session_upgrade_marks the_hub_lists_the_upgrade_state_a_direct_sessions_daemon_reports
+  TIMEOUT ah-rest-server::account_limits_breakage test_al22_drift_on_each_path_submits_one_validated_event
+  Summary [60.100s] 5 tests run: 0 passed, 4 failed, 1 timed out, 26 skipped
+  #+end_example
+
+  - =task_create_extensions_consume.rs:1240=: the fixture is refused as a manifest: "connector
+    'ledger-executor': derived capability 'ledger.categorize.ledger_executor.ledger-executor_bills_categorize'
+    breaks the registry's naming rule: segment 'ledger-executor_bills_categorize' is not lowercase
+    ASCII letters, digits and '_'".
+  - =workspace_template_catalog.rs:122=: =GET /api/v1/extensions= for a missing or unserved category
+    answers 200, the test expects 400.
+  - =fleet_manager_substrate_rest.rs:625=: "the hub's inbox item carries no manager block".
+  - =direct_session_upgrade_marks=: "fatal runtime error: stack overflow, aborting" after 14 s.
+  - =account_limits_breakage= =test_al22_...=: runs past nextest's 60 s limit.
+
+* Expected
+
+  Each passes, as its own test file states.
+
+* Notes
+
+  None of the five touches code the CLK2 campaign changed; they are recorded here so that runs of
+  the package suite on other branches can tell them apart from their own failures.

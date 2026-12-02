@@ -1,0 +1,44 @@
+#+TITLE: Nineteen =ah-tui= scenario goldens predate the Agent Activity verbosity label and edit grouping
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: agent-harbor @ 44b8fd1abd (origin/agents), Linux x86_64 (NixOS); identical on wip/clk2 367b846fca
+  :area: crates/ah-tui/tests/scenario_tests.rs, crates/ah-tui/tests/scenarios/, crates/ah-tui/tests/__goldens__/
+  :END:
+
+* Observed
+
+  =cargo nextest run -p ah-tui -E 'binary_id(=ah-tui::scenario_tests)'= on a clean worktree of
+  =origin/agents= 44b8fd1abd, in the dev shell, 2026-12-02:
+
+  #+begin_example
+  Summary [2.774s] 42 tests run: 23 passed, 19 failed, 0 skipped
+  #+end_example
+
+  The 19 are =scenarios::command_execution::{test_command_failure, test_command_start_chunk_end_flow,
+  test_command_with_thoughts}=, =scenarios::file_operations::{test_file_edit,
+  test_file_edit_with_thoughts, test_large_file_edit, test_multiple_file_edits}=,
+  =scenarios::thought_card::{test_interleaved_thoughts_and_commands, test_long_thought,
+  test_multiple_thoughts, test_single_thought, test_thought_with_reasoning}= and
+  =scenarios::user_input::{test_conversation_flow, test_long_user_input, test_mixed_authors,
+  test_multiline_user_input, test_multiple_user_inputs, test_user_input,
+  test_user_input_custom_author}=. Each writes a =<name>.txt.new= beside its golden. The
+  =.txt.new= files the CLK2 tree wrote are byte-identical to those of =origin/agents=.
+
+  Diffing each =.txt.new= against its =.txt=:
+
+  - in all 19 the only change on the title line is the verbosity label the header now ends with
+    (=║ Agent Activity  user_input  · Default ...║= where the golden has no =· Default=);
+  - =multiple_file_edits= also shows the three edits as one group card (=EDITED 3 FILES=,
+    =● main.rs, lib.rs, +1=, =3 rows · Enter expands=) where the golden has the separate
+    =EDITED= card of =src/lib.rs=.
+
+* Expected
+
+  The goldens describe the current Agent Activity view. d13a756071 ("refresh dual-UI goldens for
+  the header verbosity label", AFP-AREQ4) refreshed the seven dual-UI goldens for the label but
+  not these nineteen scenario goldens, and the grouping of consecutive edits was not reflected in
+  =multiple_file_edits.txt=. Whoever owns the activity presentation should confirm the grouped
+  card is the intended view for that scenario before the goldens are regenerated.
