@@ -2005,17 +2005,17 @@
     - spec: specs/Department-SaaS-Connectors.md
       sections: Credential Vault Acquisition and Egress Brokering (status; item 1, "A task the REST server launches"); Delivered by M2, and what is not (item 3); Outbound Secret Shielding for Department Data ("Every launch path hands the patterns to the session's proxy", which replaces "Paths that cannot shield refuse"); Implementation; Key Integration Tests
       summary: Rewritten 2026-11-30 to the operator's ruling of that day, which did not approve the earlier text (only the local launch hands the patterns to the proxy; the REST server's task launches and remote executors refuse pattern-declaring connectors). Every launch path hands the patterns to the session's LLM proxy, and the side that starts the agent derives them from the session's own Extension selection (the set it resolved, or the selection a hand-off delivered, as SaaS M8 delivers it), never by a second transport, resolving them with one shared function (`connector_shield_patterns`, an unknown name refusing wherever it is found); a hand-off that cannot deliver the selection refuses the task (REST-Service/API.md "A task's Extensions are delivered or the task is refused"; § `--with` Selection item 2), so a connector never runs unshielded. Built (S1): a task the REST server launches itself (including one another server hands to it over REST) hands its pattern-declaring connectors to its launcher in `AH_BROKERED_CONNECTOR_EXTENSIONS`, which adds their patterns to its proxy's `--shield-department-pattern` flags or refuses an unshielded route; a role's set still refuses them. Dated gap (2026-11-30), refused until M8 delivers the selection and S2/S3 lift the refusal: a task an image starting point may hand off (remote REST access point or delegated cloud VM; refused before provisioning when the starting point resolves to an image or does not resolve), `ah agent start --executor` (drops the selection today), and a launch on a remote executor (`--sandbox-type devcontainer` or `vm`; the executor daemon's `execute_agent` runs no department shielding and receives no manifests, and a hosted placement delivers no selection, so none of its connectors runs). Item 3 and the M7d hand-off text say the same; Key Integration Tests lists the S1 tests.
-      commits: (the reviewer fills them in)
+      commits: 23cf94f590
       approval: pending
     - spec: specs/Outbound-Secret-Shielding.md
       sections: Department pattern registry
       summary: Rewritten 2026-11-30 to the operator's ruling. New "Every launch path" item: the side that starts the agent derives the patterns from the session's own Extension selection and passes them to the proxy it wraps the agent in, through one shared resolution; a hand-off that cannot deliver the selection refuses the task (SaaS M8). The local launch and a task the REST server launches itself do so; as of 2026-11-30 a task an image starting point hands off, a launch on a remote executor and a role's set refuse such connectors before any side effect (`ah agent start --executor` drops the selection), until M7f S2 and S3. Key Integration Tests already lists the unscannable-body and over-8-MiB blocking tests (unchanged).
-      commits: (the reviewer fills them in)
+      commits: 23cf94f590
       approval: pending
     - spec: specs/Configuration.md
       sections: Outbound Secret Shielding
       summary: Rewritten 2026-11-30 to the operator's ruling: every launch path derives the patterns from the session's own Extension selection and hands them to the session's proxy; the local launch and a task the REST server launches itself do; as of 2026-11-30 a task an image starting point hands off, a launch on a remote executor and a role's set refuse such connectors until their hand-off delivers the selection.
-      commits: (the reviewer fills them in)
+      commits: 23cf94f590
       approval: pending
 
 *** Implementation Details
