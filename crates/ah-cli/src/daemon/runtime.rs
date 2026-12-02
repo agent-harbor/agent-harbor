@@ -1565,6 +1565,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // the device daemon's sync worker (started beside the scheduler) and
     // served by the REST list and stream as `sync_status`. Empty in a server.
     let account_limits_sync = ah_rest_server::account_limits::sync::SyncStatusHandle::default();
+    // Account limits (AL40): a device daemon answers the account limits reads
+    // through its hub, and the sync worker (OBS-M16 (g)) listens to the same
+    // relay's stream, so one value is shared by the REST server's config and
+    // the worker. A server (the hub itself) has none.
+    let account_limits_hub_relay =
+        account_limits_scheduler.then(crate::daemon::account_limits_sync::hub_relay_setup);
     // Self-Hosted-Fleet M14: the REST API's view of the connected servers
     // (the local WebUI's fleet target and executor picker, and a task
     // created on a server through this daemon). The upstream broker starts
@@ -2425,8 +2431,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             // Account limits (AL40): a device daemon answers the account limits
             // reads through its hub (the `sync-server`), with its own store as
             // the marked fallback; a server (the hub itself) serves its store.
-            account_limits_hub: account_limits_scheduler
-                .then(crate::daemon::account_limits_sync::hub_relay_setup),
+            account_limits_hub: account_limits_hub_relay.clone(),
             breakage_reports: breakage_reports.clone(),
             fleet_upstream: fleet_upstream.clone(),
             badge_observation_delivery: badge_observation_delivery.clone(),
@@ -4502,6 +4507,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             &ah_server::recorder::default_daemon_db_path(),
             account_limits_sync.clone(),
             account_limits_manual_refresh.clone(),
+            account_limits_hub_relay.clone(),
         )
         .await
     } else {
