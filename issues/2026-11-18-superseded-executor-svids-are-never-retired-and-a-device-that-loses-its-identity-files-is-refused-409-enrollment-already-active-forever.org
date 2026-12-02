@@ -181,3 +181,31 @@
     preconditions there.
   - specs/Identity-Lifetimes.md §3.4 "Superseded serials that do not
     expire": the open decision this issue asks to settle.
+
+* Client side (2026-12-01)
+
+  The daemon no longer retries the 409 forever (OBS-M16: 1,358 self-enroll
+  requests in 3 h on the fleet hub, every one =409 enrollment_already_active=).
+  The refusal is terminal for the re-mint episode, the row names the holding
+  executor and the remedy (stop the other daemon, or have an org owner revoke
+  it), and a hold (=$STATE/<name>/held.json=) keeps reconciliation passes from
+  minting until a sign-in, a daemon start or an hour passes
+  (Executor-Enrollment.md §2.4.2, "A device whose enrollment is held
+  elsewhere"). This issue's two defects are the hub's and stay open: the
+  unbounded serial set, and a device that lost its identity still needs an
+  owner's revoke to enroll again.
+
+  Fleet evidence of the same day: on nixos-ci-bare-002 a second daemon
+  (another session's demo binary, its own state directory, the same
+  =device_id= from machine id and user) was at re-mint attempt 5,677;
+  bare-001, gpu-server-001 and xps-nixos main daemons showed the 409; arch
+  logged 27 failures an hour.
+
+  Open question, not decided by the spec: should a daemon running with a
+  non-default state directory run the fleet enrollment pool at all?
+  Executor-Enrollment.md §2.2 expects one shared state directory per host
+  (relocated with =enrollment.state-dir=, not per invocation), and §3.9 lets
+  a legacy one-process-per-server layout give each process its own. But
+  §2.4.3 derives =device_id= from the machine id and the user, not from the
+  state directory, so a second daemon with its own state directory self-enrolls
+  as the same device and gets this 409.
