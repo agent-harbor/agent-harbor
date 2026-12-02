@@ -5,8 +5,8 @@
 A follow-up to [VA-P2b and VA-P2c on F](results/va-p2f-2026-12-01.md), chosen by ZK on 2026-12-02.
 Plan: VA-P2 of [2026-11-27-Voice-Apps](../../../milestones/2026-11-27-Voice-Apps.milestones.org).
 
-**Draft: the thresholds below await approval.** The rules and the agent are frozen in the commit
-that carries this sentence, before the new test set G is drafted.
+**The thresholds below were approved 2026-12-02 by ZK** (voice-apps q14). The rules and the agent
+were frozen at 351c13b653, before the new test set G was drafted.
 
 ## Question
 
@@ -91,7 +91,7 @@ For the rules on {text as written, large-v3 transcript}, and for the agent on th
 
 Reported, not gated: rules-then-agent, both ways as on F (both must accept; either may accept).
 
-## Thresholds (proposed)
+## Thresholds (approved 2026-12-02 by ZK, voice-apps q14)
 
 A candidate is **viable**, on G's large-v3 transcripts, when all of these hold:
 
