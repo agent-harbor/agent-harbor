@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: planned
+  :status: done
+  :fixed_by: d564429f1ae (merged to agents as 08b6d8936d87)
   :recorded: 2026-12-02
   :observed_in: agent-harbor @ 7bc5fe83e61 (origin/agents)
   :area: crates/ah-notification-routing/tests/agent_session_queue.rs, crates/llm-api-proxy/src/daemon_access.rs
@@ -51,8 +52,9 @@
   =#[cfg(test)]= item of a source file. It finds the item's extent by matching
   braces, ignoring comments, strings, raw strings and character literals, and
   scans the whole file when it cannot follow one, so a file it cannot parse is
-  checked rather than excused. A unit test covers the stripper. ra-cli-start
-  lands it after its self-enroll 409 commit; this issue closes when that lands.
+  checked rather than excused. A unit test covers the stripper. It landed on
+  =agents= as =d564429f1ae= (merged as =08b6d8936d87=), which closes this
+  issue.
 
 * Possible fixes considered
 
