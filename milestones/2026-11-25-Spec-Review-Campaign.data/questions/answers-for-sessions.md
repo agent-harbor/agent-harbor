@@ -2143,3 +2143,44 @@ read` and the chrome title `No known input required`." For `control-center-error
   > exiting 0 or a file written, leaves the incident open and is not a prevented halt.
 
   and Prevented-Halts-Metric.md: "Only `AntiHaltingResumeConfirmed` counts as a prevented halt."
+
+### Q-1113 — Jules `--parallel` returns every session id (2026-12-02)
+
+- Decision: a Jules submission with `--parallel N` returns all N session ids.
+- Applies to: Inbox entry `re053/new:1` (`questions/inbox/re053-new.md`), and the batch entries it reconciles: `d080/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, from the facts section of `Q-1113.md`:
+
+  Drafted wording (`docs/JULES_CLOUD_ADAPTER.md` § submitTask, and the `TaskSubmitResult` contract):
+
+  > With `parallel: N` (at most 5), Jules starts N sessions for the same task. `submitTask` returns all of them:
+  > `TaskSubmitResult.sessionIds` lists every session id (one entry when N is 1), and `sessionId` stays as the first for
+  > compatibility. Each session is an ordinary Agent Harbor cloud session: status, results and pull work per id, and the
+  > user picks the best one. `ah task cloud submit --parallel N` prints one "Session ID" line per session.
+
+### Q-1115 — the resume summary is sent at once when a schedule or watcher would not be re-armed (2026-12-02)
+
+- Decision: after an upgrade at an idle checkpoint, the resume summary is sent immediately when, after the items the
+  agent re-arms by itself are omitted, it still names a schedule or a watcher; otherwise it waits for the next
+  prompt. **This amends OD-17's "never starts a turn"**: OD-17 gains this one exception (the drafter's note that
+  "nothing changes" in OD-17 is superseded).
+- Applies to: Inbox entry `re053/new:3` (`questions/inbox/re053-new.md`), and the batch entries it reconciles: `d082/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. `specs/Live-Upgrades.md` § The resume summary and OD-17; ledger `L-F20`.
+- Drafted wording, from `Q-1115.md`:
+
+  **Recommendation:** option 1. Drafted wording, a new rule in `specs/Live-Upgrades.md` § The resume summary, after the checkpoint-upgrade rule:
+
+  > - When the summary of a checkpoint upgrade still names a schedule or a watcher after the items the agent re-arms by itself are omitted, it is sent as soon as the first rule allows, as a recovery's is: the agent may have work due before anyone prompts it. This is the one case in which an upgrade at an idle prompt starts a turn.
+
+  and OD-17 gains: "except that a checkpoint upgrade whose resume summary still names a schedule or a watcher the
+  agent does not re-arm itself sends it at once (§ The resume summary)."
+
+### Q-1120 — Resume from continuation (2026-12-02)
+
+- Decision: a capped full listing reaches the tail by resuming from its continuation, since unchanged tail conversations keep their relative order.
+- Applies to: Inbox entry `re053/new:8` (`questions/inbox/re053-new.md`), and the batch entries it reconciles: `d084/Q5`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Recommendation and drafted wording, verbatim from `Q-1120.md`: Option 1. Unchanged tail conversations keep their relative order, so a continuation through them is sound, and the reorder concern of §6.6 applies only to the front, which every run re-lists anyway. Drafted wording for §5.4: "A full listing that stops at the provider's cap keeps its continuation (Grok's page token, ChatGPT's offset) and its scan generation in `chat_sync_listings`; the next run lists the front as usual and then resumes the generation where it stopped. The generation is complete only when it reaches a page that ends the listing; until then no conversation is inferred deleted and `W` does not move. A continuation the provider no longer accepts restarts the generation from the front."
+
+### Q-1121 — v2 AAD with session_kind (2026-12-02)
+
+- Decision: the chat-history blob AAD moves to v2 and binds `session_kind`.
+- Applies to: Inbox entry `re053/new:9` (`questions/inbox/re053-new.md`), and the batch entries it reconciles: `d084/Q6`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Recommendation and drafted wording, verbatim from `Q-1121.md`: Option 1. Drafted wording for §3.1: `aad: "AH/chat-history/blob/v2|{session_id}|{origin_kind}|{session_kind}|{provider}|{schema_version}"`, with "A row sealed under `v1` is opened with the `v1` AAD and re-sealed under `v2` on its next write."
