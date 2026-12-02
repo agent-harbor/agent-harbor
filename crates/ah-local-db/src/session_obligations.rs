@@ -19,7 +19,7 @@ use ah_activation_store::{
 };
 use ah_domain_types::session_supervision::{
     CompletionProof, InstructionAttribution, InstructionDeliveryEvidence, InstructionDeliveryState,
-    ProfileAuthority, RecoveryAttemptState, RecoveryInstruction, TerminalObservation,
+    ProfileAuthority, RecoveryAttemptState, RecoveryInstruction, RunnerReport, TerminalObservation,
 };
 pub use ah_domain_types::{ActivationPayloadIdentity, ActivationPayloadSource};
 use ah_domain_types::{
@@ -508,6 +508,27 @@ impl ExecutionIdentity {
 pub struct PrerequisiteReadyProof {
     pub command_digest: String,
     pub ready_generation: u64,
+}
+
+/// What [`SessionObligationStore::record_runner_report`] did with a report
+/// (Agent Session Supervision §3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunnerReportRecording {
+    /// It is now the obligation's latest report.
+    Stored,
+    /// It is the report already stored.
+    Unchanged,
+    /// It names no execution epoch (a runner not launched under one).
+    NoEpoch,
+    /// No obligation names its session.
+    NoObligation,
+    /// The obligation is terminal.
+    Terminal,
+    /// The obligation's execution epoch is another one.
+    OtherEpoch { current: u64 },
+    /// An `ended` report of the same epoch is stored and a heartbeat does not
+    /// replace it.
+    EndAlreadyRecorded,
 }
 
 /// Managed launch admission. This is complete before allocation begins.
@@ -2828,6 +2849,146 @@ impl SessionObligationStore {
             .ok_or_else(|| Error::generic("obligation vanished after live acknowledgement"))?;
         tx.commit().await?;
         Ok(row)
+    }
+
+    /// Store a runner's report (a heartbeat or its end record) as the
+    /// obligation's latest (Agent Session Supervision §3.3, operator decision
+    /// 2026-11-25): `latest_heartbeat_json`, with `latest_heartbeat_at` set to
+    /// the database time it arrived.
+    ///
+    /// Only a report of the obligation's current execution epoch is stored,
+    /// for an obligation that is not terminal, and an `ended` report is never
+    /// replaced by a heartbeat of its epoch
+    /// ([`RunnerReport::may_replace`]). Storing changes neither `revision`
+    /// nor the observed state: a report is evidence for reconciliation, not a
+    /// transition, and a heartbeat every five seconds must not make a
+    /// concurrent claim's compare-and-swap fail. The update is itself
+    /// conditioned on the epoch and on the report it replaces, so a claim
+    /// that advanced the epoch in between wins.
+    ///
+    /// # Errors
+    ///
+    /// An invalid report, a database error, or a lost race with another
+    /// writer of the same column.
+    pub async fn record_runner_report(
+        &self,
+        report: &RunnerReport,
+    ) -> Result<RunnerReportRecording> {
+        let json = report.to_json().map_err(|error| Error::generic(error.to_string()))?;
+        let Some(epoch) = report.execution_epoch else {
+            return Ok(RunnerReportRecording::NoEpoch);
+        };
+        let epoch = as_i64(epoch, "execution_epoch")?;
+        let (org_id, mut tx) = self.begin_operation().await?;
+        let org_bind = uuid_bind(tx.as_mut());
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT execution_epoch, desired_progress, latest_heartbeat_json \
+                 FROM session_obligations WHERE org_id = {org_bind} AND session_id = ?"
+            ),
+        );
+        let row = sqlx::query(&sql)
+            .bind(org_id.as_str())
+            .bind(&report.session_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(RunnerReportRecording::NoObligation);
+        };
+        let current: i64 = row.try_get("execution_epoch")?;
+        let desired: String = row.try_get("desired_progress")?;
+        let stored: Option<String> = row.try_get("latest_heartbeat_json")?;
+        let verdict = if desired == "terminal" {
+            Some(RunnerReportRecording::Terminal)
+        } else if current != epoch {
+            Some(RunnerReportRecording::OtherEpoch {
+                current: as_u64(current, "execution_epoch")?,
+            })
+        } else if stored.as_deref() == Some(json.as_str()) {
+            Some(RunnerReportRecording::Unchanged)
+        } else if stored
+            .as_deref()
+            .and_then(|text| RunnerReport::from_json(text.as_bytes()).ok())
+            .is_some_and(|kept| !report.may_replace(&kept))
+        {
+            Some(RunnerReportRecording::EndAlreadyRecorded)
+        } else {
+            None
+        };
+        if let Some(verdict) = verdict {
+            tx.commit().await?;
+            return Ok(verdict);
+        }
+        let now = db_now_conn(&mut tx).await?;
+        let replaced = if stored.is_some() {
+            "latest_heartbeat_json = ?"
+        } else {
+            "latest_heartbeat_json IS NULL"
+        };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE session_obligations SET latest_heartbeat_json = ?, \
+                 latest_heartbeat_at = ? WHERE org_id = {org_bind} AND session_id = ? \
+                 AND execution_epoch = ? AND desired_progress <> 'terminal' AND {replaced}"
+            ),
+        );
+        let mut update = sqlx::query(&sql)
+            .bind(&json)
+            .bind(&now)
+            .bind(org_id.as_str())
+            .bind(&report.session_id)
+            .bind(epoch);
+        if let Some(stored) = &stored {
+            update = update.bind(stored);
+        }
+        let changed = update.execute(&mut *tx).await?.rows_affected();
+        if changed != 1 {
+            return Err(cas_lost("record runner report", &report.session_id));
+        }
+        tx.commit().await?;
+        Ok(RunnerReportRecording::Stored)
+    }
+
+    /// The latest runner report stored for `session_id`
+    /// ([`Self::record_runner_report`]) and when it arrived; `None` when there
+    /// is no obligation or no report.
+    ///
+    /// # Errors
+    ///
+    /// A database error, or a stored report that no longer reads as one.
+    pub async fn latest_runner_report(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(RunnerReport, Option<String>)>> {
+        let (org_id, mut tx) = self.begin_operation().await?;
+        let org_bind = uuid_bind(tx.as_mut());
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT latest_heartbeat_json, latest_heartbeat_at FROM session_obligations \
+                 WHERE org_id = {org_bind} AND session_id = ?"
+            ),
+        );
+        let row = sqlx::query(&sql)
+            .bind(org_id.as_str())
+            .bind(session_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let text: Option<String> = row.try_get("latest_heartbeat_json")?;
+        let at: Option<String> = row.try_get("latest_heartbeat_at")?;
+        text.map(|text| {
+            RunnerReport::from_json(text.as_bytes())
+                .map(|report| (report, at))
+                .map_err(|error| Error::generic(error.to_string()))
+        })
+        .transpose()
     }
 
     pub async fn get(&self, session_id: &str) -> Result<Option<SessionObligation>> {

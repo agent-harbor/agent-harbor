@@ -219,7 +219,7 @@
 
 *** Deliverables
     - [X] Storybook stories first (the operator's rule; agent-upgrades, 2026-11-27): the ring toast, urgent and call request, ringing, answered elsewhere, missed and microphone blocked, in the TaskDetails page stories (=Pages/TaskDetails/Ring*=, and =Calls/Ring toast=), before any app code
-    - [ ] The ring toast in the app shell (WCALL-AREQ1), from the ring stream, on every page. =AppShellView= rings from the calls services it is given, on pages with the shell's bar and with their own (=app-shell-rings.test.tsx=); the live shell passes the browser's services (=createBrowserCallsServices=) together with the call's page (VCP-M1d), since an answer opens the microphone and must have a page to take the call
+    - [X] The ring toast in the app shell (WCALL-AREQ1), from the ring stream, on every page. =AppShellView= rings from the calls services it is given, on pages with the shell's bar and with their own (=app-shell-rings.test.tsx=); the live shell passes the browser's ring and answered-call services (=components/calls/live-services.ts=), and an answer opens the call in the shell (VCP-M1d)
     - [ ] One ring across tabs and devices (WCALL-AREQ2): one tab per browser plays the tone and shows the system notification
     - [ ] Permissions (WCALL-AREQ3), and Answer from a notification through =/calls/{id}?answer=1=
     - [X] The product =IncomingCall= in =components/calls/=, its props a superset of the labs component's; the toast wraps it
@@ -247,7 +247,8 @@
     - [ ] The call panel (WCALL-AREQ4): state, microphone, activation mode, brief, transcript apart from the assistant's activity, read-back and decisions, Hang up. Done over the call's ViewModel (=lib/voice/calls/call.ts=): all but the activation mode, which comes with the media socket
     - [ ] The product =CallPanel= in =components/calls/=, its props a superset of the labs component's. Built over the call ViewModel rather than the labs component's flat props; the labs page reaches it in VCP-M1h by feeding the same ViewModel from its conductor socket
     - [ ] Storybook stories first: the call bar above the status bar and the call panel in each call state, in the TaskDetails page stories, before any app code. The panel's states and the bar are in =Calls/Call panel=; the bar in the TaskDetails page's bottom band follows with the shell's placement
-    - [ ] The call bar: the call continues across in-app navigation
+    - [ ] The call bar: the call continues across in-app navigation. The shell holds the answered call (=ActiveCall=), its panel at the right and its bar, so a page change keeps it; the bar's place in the bottom band above the status bar (TDP-AREQ21) is still to do: it is fixed at the window's bottom for now
+    - [X] The call's media on the surface that answered: the microphone up as 16 kHz PCM16 frames and the talker's 24 kHz audio down, over =GET …/media?surface==; muting; the answer's microphone released once the media has its own; the media closed when the call ends (=lib/voice/calls/media.ts=, =answered.ts=; =media.test.ts=, =answered.test.ts=, =active-call.test.tsx=)
     - [X] The developer view of per-turn timings, off by default (=showTimings=)
 
 *** Verification

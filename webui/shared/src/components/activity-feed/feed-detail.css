@@ -118,7 +118,7 @@
 .af-d-disclosure:focus-visible,
 .af-d-action:focus-visible,
 [data-feed-row]:focus-visible {
-  outline: 2px solid var(--af-d-focus);
+  outline: var(--focus-ring-width) solid var(--border-active);
   outline-offset: 1px;
 }
 
@@ -200,7 +200,7 @@
 }
 
 .af-d-link:focus-visible {
-  outline: 2px solid var(--af-d-focus);
+  outline: var(--focus-ring-width) solid var(--border-active);
   outline-offset: 1px;
 }
 

@@ -1010,3 +1010,568 @@ async fn test_hub_takes_the_postgres_password_from_pgpassfile() -> Result<()> {
     );
     Ok(())
 }
+
+/// Every file under `dir` whose name starts with `history.sqlite` (the SDS3
+/// store and its `-wal`, `-shm`, `.migrating` and `.lock` companions).
+fn history_sqlite_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                pending.push(path);
+            } else if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(ah_local_db::history::HISTORY_DATABASE_FILE_NAME)
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// The titles of the hits of a `GET /api/v1/history/search` answer.
+fn hit_titles(body: &Value) -> Vec<String> {
+    let mut titles: Vec<String> = body["hits"]
+        .as_array()
+        .map(|hits| {
+            hits.iter()
+                .filter_map(|hit| hit["conversation"]["title"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    titles.sort();
+    titles
+}
+
+/// FHA-M3 (`milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org`,
+/// verification `postgres_mode_opens_no_sqlite_history`): a hub started with
+/// `AH_HUB_POSTGRES_URL` serves the history and its search from the
+/// PostgreSQL content store, and no `history.sqlite` (nor any companion file
+/// of it) is created anywhere under its state, home or runtime directories.
+///
+/// The history is written into the hub's PostgreSQL database through the
+/// content store (`PgContentStore`, the scope of the single owner), as the
+/// hub's own writers do; the routes read it back. Only the `session-history`
+/// source is read through the routes, the one an owner credential reads with
+/// no data-source grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn postgres_mode_opens_no_sqlite_history() -> Result<()> {
+    use ah_local_db::chat_history::HistoryScope;
+    use ah_local_db::history::conversation::{
+        Conversation, ConversationTranscript, ConversationUnit, HistoryAuthorRole, HistoryMessage,
+        InboundMessage, SESSION_HISTORY_SOURCE,
+    };
+    use ah_local_db::history::{HistoryStore as _, PgContentStore, SyncPage};
+
+    let mut log = TestLog::create(SUITE, "postgres_mode_opens_no_sqlite_history")?;
+    let tmp = tempfile::tempdir().context("create tempdir")?;
+    let root = canonical_root(&tmp)?;
+    let state_dir = root.join("hub-state");
+    let runtime_dir = root.join("hub-run");
+    let database = HubDatabase::create().await?;
+    log.record(format!("hub database {}", database.name));
+
+    let init = run_bootstrap_token(&root, &state_dir, &runtime_dir, &["--init"])?;
+    assert!(
+        init.status.success(),
+        "--init: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let shown = run_bootstrap_token(&root, &state_dir, &runtime_dir, &[])?;
+    let token = String::from_utf8_lossy(&shown.stdout).trim().to_string();
+
+    let platform = start_platform_bootstrap_hub(
+        &root,
+        &mut log,
+        &BootstrapHub {
+            state_dir: &state_dir,
+            runtime_dir: &runtime_dir,
+            extra_env: &[("AH_HUB_POSTGRES_URL", database.url.as_str())],
+        },
+    )
+    .await
+    .with_context(|| format!("start the hub on PostgreSQL; database {}", database.name))?;
+    let http = reqwest::Client::new();
+    let redeemed: Value = redeem(&http, &platform.rest_base, &token).await?.json().await?;
+    let api_key = redeemed["api_key"].as_str().context("api_key")?.to_string();
+    let auth = format!("ApiKey {api_key}");
+
+    // The history, written into the hub's PostgreSQL database (the hub has
+    // migrated it by now) through the content store of the single owner.
+    let db = ah_local_db::Database::open_single_owner_postgres(
+        &database.url,
+        &ah_local_db::PoolConfig::default(),
+    )
+    .await
+    .context("open the hub's database in single-owner mode")?;
+    let store = PgContentStore::new(db.clone(), HistoryScope::single_user())
+        .context("the PostgreSQL content store")?;
+    let session = |id: &str, title: &str, body: &str, hour: u32| ConversationTranscript {
+        conversation: Conversation {
+            id: format!("claude-code:{id}"),
+            source: SESSION_HISTORY_SOURCE.to_string(),
+            partition: None,
+            platform: "claude-code".to_string(),
+            platform_conversation_id: Some(id.to_string()),
+            unit: ConversationUnit::SlidingWindow,
+            title: title.to_string(),
+            participants: vec!["self".to_string(), "claude-code".to_string()],
+            first_activity: Some(format!("2026-11-30T{hour:02}:00:00.000Z")),
+            last_activity: Some(format!("2026-11-30T{hour:02}:30:00.000Z")),
+            message_count: 1,
+            url: None,
+        },
+        messages: vec![HistoryMessage {
+            message: InboundMessage {
+                channel_type: "fixture".to_string(),
+                platform_message_id: "1.0".to_string(),
+                platform_chat_id: id.to_string(),
+                platform_user_id: "self".to_string(),
+                author_display: Some("self".to_string()),
+                body: body.to_string(),
+                timestamp: 1_796_000_000 + i64::from(hour) * 3600,
+                thread_ref: None,
+            },
+            role: HistoryAuthorRole::SelfUser,
+            platform_time: None,
+            edited_at: None,
+            reply_to: None,
+            reactions: Vec::new(),
+            attachments: Vec::new(),
+            model: None,
+        }],
+    };
+    store
+        .write_sync_page(SyncPage {
+            source: SESSION_HISTORY_SOURCE.to_string(),
+            partition: None,
+            account: None,
+            conversations: vec![
+                session(
+                    "fha-m3-heron",
+                    "Heron detector training",
+                    "train the heron detector on the pond photos",
+                    9,
+                ),
+                session(
+                    "fha-m3-lantern",
+                    "Lantern renderer fix",
+                    "the lantern shader flickers on resize",
+                    10,
+                ),
+            ],
+            position: None,
+            complete: true,
+        })
+        .await
+        .context("write the history into PostgreSQL")?;
+
+    let get = |path: String| {
+        let http = http.clone();
+        let auth = auth.clone();
+        let url = format!("{}{path}", platform.rest_base);
+        async move {
+            let response = http
+                .get(&url)
+                .header(reqwest::header::AUTHORIZATION, &auth)
+                .send()
+                .await
+                .with_context(|| format!("GET {url}"))?;
+            let status = response.status();
+            let body: Value = response.json().await.unwrap_or(Value::Null);
+            anyhow::Ok((status, body))
+        }
+    };
+
+    // The routes serve it: the sources, the listing, the search.
+    let (status, sources) = get("/api/v1/history/sources?source=session-history".into()).await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "sources: {sources} {}",
+        log.context()
+    );
+    let (status, listing) =
+        get("/api/v1/history/conversations?source=session-history".into()).await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "listing: {listing} {}",
+        log.context()
+    );
+    let listed: Vec<&str> = listing["conversations"]
+        .as_array()
+        .context("the listing's conversations")?
+        .iter()
+        .filter_map(|c| c["title"].as_str())
+        .collect();
+    assert_eq!(
+        listed,
+        ["Lantern renderer fix", "Heron detector training"],
+        "the listing comes from PostgreSQL, newest first"
+    );
+    for (q, expected) in [
+        ("heron", vec!["Heron detector training".to_string()]),
+        ("lant*", vec!["Lantern renderer fix".to_string()]),
+        // A substring inside a word: FTS5's trigram table on SQLite,
+        // `pg_trgm` here.
+        ("hader", vec!["Lantern renderer fix".to_string()]),
+        ("absent-word", Vec::new()),
+    ] {
+        let (status, body) = get(format!(
+            "/api/v1/history/search?source=session-history&q={q}"
+        ))
+        .await?;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "search {q}: {body} {}",
+            log.context()
+        );
+        assert_eq!(hit_titles(&body), expected, "search {q:?} on PostgreSQL");
+    }
+    let lantern = listing["conversations"][0]["id"].as_str().context("an id")?.to_string();
+    let (status, transcript) = get(format!(
+        "/api/v1/history/conversations/{lantern}?source=session-history"
+    ))
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "transcript: {transcript} {}",
+        log.context()
+    );
+
+    // And no `history.sqlite` exists anywhere the hub keeps files: its state
+    // directory, its home (beside the per-host SQLite file) or its runtime
+    // directory.
+    let stray = history_sqlite_files(&root);
+    assert!(
+        stray.is_empty(),
+        "a hub in PostgreSQL mode must open no history.sqlite; found {stray:?} {}",
+        log.context()
+    );
+    assert!(
+        platform.db_path.exists(),
+        "the per-host SQLite file is still there (the check looked in the right place): {}",
+        platform.db_path.display()
+    );
+
+    db.pool().close().await;
+    drop(platform);
+    database.drop_it().await;
+    Ok(())
+}
+
+/// One Claude Code transcript line of the synthetic session `session`.
+fn claude_line(session: &str, fields: Value) -> String {
+    let mut record = json!({
+        "parentUuid": null, "isSidechain": false, "userType": "external",
+        "cwd": "/home/dev/fha-m3", "sessionId": session, "version": "9.9.6",
+        "gitBranch": "fha-m3-branch",
+    });
+    for (key, value) in fields.as_object().expect("object") {
+        record[key] = value.clone();
+    }
+    record.to_string()
+}
+
+/// Turns `first..first + turns` of a synthetic Claude Code session, each
+/// answer carrying `word`.
+fn claude_turns(session: &str, first: usize, turns: usize, word: &str) -> String {
+    let base = chrono::DateTime::parse_from_rfc3339("2026-11-30T08:00:00Z").expect("base");
+    let at = |second: usize| {
+        (base + chrono::Duration::seconds(second as i64))
+            .with_timezone(&chrono::Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    };
+    let mut lines = String::new();
+    for turn in first..first + turns {
+        lines.push_str(&claude_line(
+            session,
+            json!({"type": "user", "uuid": format!("u{turn}"), "timestamp": at(turn * 2),
+                   "message": {"role": "user", "content": format!("Question {turn}?")}}),
+        ));
+        lines.push('\n');
+        lines.push_str(&claude_line(
+            session,
+            json!({"type": "assistant", "uuid": format!("a{turn}"),
+                   "parentUuid": format!("u{turn}"), "timestamp": at(turn * 2 + 1),
+                   "message": {"role": "assistant", "model": "claude-synthetic-6",
+                               "content": [{"type": "text",
+                                            "text": format!("Answer {turn} about the {word}.")}]}}),
+        ));
+        lines.push('\n');
+    }
+    lines
+}
+
+/// Make `path` look written ten minutes ago, past the import's quiet period.
+fn make_quiet(path: &std::path::Path) -> Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(600))?;
+    Ok(())
+}
+
+/// `ah session import --upload --server test --json <extra>` on a host whose
+/// home is `home` and whose `AH_HOME` is `ah_home`: its JSON report.
+fn run_import(
+    log: &mut TestLog,
+    home: &std::path::Path,
+    ah_home: &std::path::Path,
+    tmpdir: &std::path::Path,
+    extra: &[&str],
+) -> Result<Value> {
+    let mut args = vec![
+        "session", "import", "--upload", "--server", "test", "--json",
+    ];
+    args.extend_from_slice(extra);
+    let output = std::process::Command::new(ah_bin())
+        .args(&args)
+        .current_dir(tmpdir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("AH_HOME", ah_home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_RUNTIME_DIR", home.join("run"))
+        .env("TMPDIR", tmpdir)
+        .env("RUST_LOG", "warn")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .output()
+        .context("run ah session import --upload")?;
+    log.record(format!(
+        "ah {}: {}\nstdout: {}\nstderr: {}",
+        args.join(" "),
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    ));
+    anyhow::ensure!(
+        output.status.success(),
+        "ah session import --upload {extra:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).context("the import report is JSON")
+}
+
+/// FHA-M3 step 2 (`milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org`):
+/// the fleet's hourly import (`ah session import --upload`,
+/// `specs/Fleet-Session-Archive.md` §3) lands on a hub in single-owner
+/// PostgreSQL mode, which is what a hub's cutover to PostgreSQL must keep
+/// working.
+///
+/// A real `ah server start` with `AH_HUB_POSTGRES_URL`, and the real `ah`
+/// importing a synthetic Claude Code transcript from an isolated home with
+/// the hub's owner API key:
+///
+/// - the first run registers the session and uploads its recording
+///   (`created`); the session is found by `GET /api/v1/search/sessions` by a
+///   word of its transcript and listed by `GET /api/v1/history/conversations`;
+/// - a second run is idempotent (`unchanged`, nothing uploaded);
+/// - after the transcript grows, a run appends only the new events
+///   (`appended`, the same session) and the new word is found;
+/// - the session's index entry is a row of the hub's PostgreSQL
+///   `conversations`, and no `history.sqlite` exists under the test's root.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn postgres_mode_takes_the_hourly_session_import() -> Result<()> {
+    let mut log = TestLog::create(SUITE, "postgres_mode_takes_the_hourly_session_import")?;
+    let tmp = tempfile::tempdir().context("create tempdir")?;
+    let root = canonical_root(&tmp)?;
+    let state_dir = root.join("hub-state");
+    let runtime_dir = root.join("hub-run");
+    let database = HubDatabase::create().await?;
+    log.record(format!("hub database {}", database.name));
+
+    let init = run_bootstrap_token(&root, &state_dir, &runtime_dir, &["--init"])?;
+    assert!(
+        init.status.success(),
+        "--init: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let shown = run_bootstrap_token(&root, &state_dir, &runtime_dir, &[])?;
+    let token = String::from_utf8_lossy(&shown.stdout).trim().to_string();
+    let platform = start_platform_bootstrap_hub(
+        &root,
+        &mut log,
+        &BootstrapHub {
+            state_dir: &state_dir,
+            runtime_dir: &runtime_dir,
+            extra_env: &[("AH_HUB_POSTGRES_URL", database.url.as_str())],
+        },
+    )
+    .await
+    .with_context(|| format!("start the hub on PostgreSQL; database {}", database.name))?;
+    let http = reqwest::Client::new();
+    let redeemed: Value = redeem(&http, &platform.rest_base, &token).await?.json().await?;
+    let api_key = redeemed["api_key"].as_str().context("api_key")?.to_string();
+    let auth = format!("ApiKey {api_key}");
+
+    // The importing host: an isolated home holding one Claude Code
+    // transcript, and its `ah` configuration naming the hub.
+    let host = root.join("import-host");
+    let (home, ah_home, host_tmp) = (host.join("home"), host.join("ah-home"), host.join("tmp"));
+    for dir in [&home, &ah_home, &host_tmp] {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(
+        ah_home.join("config.toml"),
+        format!(
+            "[servers.test]\nurl = \"{}\"\nauth_mode = \"api_key\"\napi_key = \"{api_key}\"\n\n\
+             [import]\nlow-priority = false\nmax-upload-bytes-per-second = 0\n",
+            platform.rest_base
+        ),
+    )?;
+    let native_id = "fa3a0000-1111-4111-8111-111111111111";
+    let transcript = home.join(format!(
+        ".claude/projects/-home-dev-fha-m3/{native_id}.jsonl"
+    ));
+    std::fs::create_dir_all(transcript.parent().context("parent")?)?;
+    std::fs::write(&transcript, claude_turns(native_id, 0, 3, "fhamthreeheron"))?;
+    make_quiet(&transcript)?;
+
+    let get = |path: String| {
+        let http = http.clone();
+        let auth = auth.clone();
+        let url = format!("{}{path}", platform.rest_base);
+        async move {
+            let response = http
+                .get(&url)
+                .header(reqwest::header::AUTHORIZATION, &auth)
+                .send()
+                .await
+                .with_context(|| format!("GET {url}"))?;
+            let status = response.status();
+            let body: Value = response.json().await.unwrap_or(Value::Null);
+            anyhow::Ok((status, body))
+        }
+    };
+    // The session ids a session search answers (the index is written as the
+    // recording is finalized; give it a little time).
+    let found_by = |word: &'static str, session: String| {
+        let get = &get;
+        async move {
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                let (status, body) = get(format!("/api/v1/search/sessions?q={word}")).await?;
+                anyhow::ensure!(status == StatusCode::OK, "search {word}: {status} {body}");
+                let hits: Vec<String> = body["hits"]
+                    .as_array()
+                    .map(|hits| {
+                        hits.iter()
+                            .filter_map(|hit| hit["session_id"].as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if hits.contains(&session) || std::time::Instant::now() > deadline {
+                    return anyhow::Ok(hits);
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    };
+
+    // --- The first run: register, append, finalize --------------------------
+    let first = run_import(&mut log, &home, &ah_home, &host_tmp, &[])?;
+    let result = first["sessions"]
+        .as_array()
+        .and_then(|sessions| sessions.iter().find(|s| s["path"].as_str() == transcript.to_str()))
+        .cloned()
+        .with_context(|| format!("no result for the transcript: {first:#}"))?;
+    assert_eq!(result["action"], "created", "{first:#} {}", log.context());
+    let session_id = result["session_id"].as_str().context("session id")?.to_string();
+    let uploaded = result["frames_uploaded"].as_u64().unwrap_or(0);
+    assert!(uploaded > 0, "the recording was uploaded: {result:#}");
+
+    let hits = found_by("fhamthreeheron", session_id.clone()).await?;
+    assert!(
+        hits.contains(&session_id),
+        "the imported session is found by a word of its transcript; hits {hits:?} {}",
+        log.context()
+    );
+    let (status, listing) =
+        get("/api/v1/history/conversations?source=session-history".into()).await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "listing: {listing} {}",
+        log.context()
+    );
+    assert!(
+        listing.to_string().contains(&session_id),
+        "the imported session is listed by the history: {listing:#}"
+    );
+
+    // --- A second run is idempotent -----------------------------------------
+    let second = run_import(&mut log, &home, &ah_home, &host_tmp, &["--all"])?;
+    assert_eq!(second["frames_uploaded"], 0, "{second:#}");
+    assert_eq!(
+        second["actions"]["unchanged"].as_u64(),
+        Some(1),
+        "{second:#}"
+    );
+    assert_eq!(
+        second["actions"]["created"].as_u64().unwrap_or(0),
+        0,
+        "{second:#}"
+    );
+
+    // --- A grown transcript appends only its new events ----------------------
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&transcript)?;
+        file.write_all(claude_turns(native_id, 3, 2, "fhamthreelantern").as_bytes())?;
+    }
+    make_quiet(&transcript)?;
+    let third = run_import(&mut log, &home, &ah_home, &host_tmp, &["--all"])?;
+    let grown = third["sessions"]
+        .as_array()
+        .and_then(|sessions| sessions.iter().find(|s| s["path"].as_str() == transcript.to_str()))
+        .cloned()
+        .with_context(|| format!("no result for the transcript: {third:#}"))?;
+    assert_eq!(grown["action"], "appended", "{third:#} {}", log.context());
+    assert_eq!(grown["session_id"].as_str(), Some(session_id.as_str()));
+    assert_eq!(grown["acknowledged_before"].as_u64(), Some(uploaded));
+    let hits = found_by("fhamthreelantern", session_id.clone()).await?;
+    assert!(
+        hits.contains(&session_id),
+        "the appended events are searchable; hits {hits:?} {}",
+        log.context()
+    );
+
+    // The index entry is a row of the hub's PostgreSQL database, and nothing
+    // opened a SQLite history.
+    let pg = database.pool().await?;
+    let entries: i64 = sqlx::query(
+        "SELECT count(*) FROM conversations WHERE source = 'session-history' AND id = $1",
+    )
+    .bind(session_id.clone())
+    .fetch_one(&pg)
+    .await?
+    .try_get(0)?;
+    assert_eq!(entries, 1, "the session's index entry is in PostgreSQL");
+    let stray = history_sqlite_files(&root);
+    assert!(stray.is_empty(), "no history.sqlite: {stray:?}");
+
+    pg.close().await;
+    drop(platform);
+    database.drop_it().await;
+    Ok(())
+}

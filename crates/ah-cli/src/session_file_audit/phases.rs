@@ -16,17 +16,18 @@
 //!   transcript — is counted where it is present, so FSA3 can see which
 //!   formats lack what.
 //! - **Index text** (§4): the text the server's index would receive. The
-//!   turns are built from the AHR timeline as §4 lists them and fed to the
-//!   chat-history index's own tokenizer and blind-index builder
-//!   (`ah_local_db::chat_history::build_session_blind_index`, the function
-//!   `EncryptedChatHistoryStore::upsert_session` indexes with), under a
-//!   throw-away key. A session with text to index whose index comes out
-//!   empty is this phase's failure.
+//!   turns are built from the AHR timeline as §4 lists them, and their
+//!   distinct words are counted with the chat-history search tokenizer
+//!   (`ah_local_db::chat_history::tokenize_words`, which verifies and ranks
+//!   search hits). A session with text to index that yields no word is this
+//!   phase's failure.
 //!
 //! Only counts and flags leave this module, never text.
 
 use ah_core::{ObservedEventKind, ObservedEventTimeline};
-use ah_local_db::chat_history::{ChatRole, ChatTurn, SymmetricKey, build_session_blind_index};
+use std::collections::BTreeSet;
+
+use ah_local_db::chat_history::{ChatRole, ChatTurn, tokenize_words};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -233,8 +234,9 @@ pub(crate) fn has_path_parent(agent: SessionFileAgent, path: &std::path::Path) -
 pub(crate) struct IndexSummary {
     pub(crate) turns: u64,
     pub(crate) text_bytes: u64,
-    /// Distinct blind-index entries (words and trigrams).
-    pub(crate) tokens: u64,
+    /// Distinct words of the title and turns, as the search tokenizer yields
+    /// them.
+    pub(crate) distinct_words: u64,
     /// URLs found anywhere in the text.
     pub(crate) urls: u64,
 }
@@ -304,14 +306,16 @@ pub(crate) fn index_turns(
     (title, turns)
 }
 
-/// Run the index builder over the session's §4 text.
+/// Measure the session's §4 text: its turns, bytes, distinct words and URLs.
 pub(crate) fn measure_index(title: &str, turns: &[ChatTurn]) -> IndexSummary {
-    let key = SymmetricKey::generate();
-    let entries = build_session_blind_index(&key, title, turns);
+    let words: BTreeSet<String> = std::iter::once(title)
+        .chain(turns.iter().map(|turn| turn.content.as_str()))
+        .flat_map(tokenize_words)
+        .collect();
     IndexSummary {
         turns: turns.len() as u64,
         text_bytes: turns.iter().map(|turn| turn.content.len() as u64).sum(),
-        tokens: entries.len() as u64,
+        distinct_words: words.len() as u64,
         urls: turns.iter().map(|turn| count_urls(&turn.content)).sum(),
     }
 }
@@ -555,18 +559,17 @@ mod tests {
         let summary = measure_index(&title, &turns);
         assert_eq!(summary.turns, 3);
         assert_eq!(summary.urls, 3);
-        assert!(summary.tokens > 0);
+        assert!(summary.distinct_words > 0);
     }
 
     /// FSA2 round E review: the PR a session is linked to (a metadata-only
     /// `SessionInfo`, from a Claude Code `pr-link` record) is in the index
-    /// text, and every word of its URL is in the session's blind index, so a
+    /// text, and every word of its URL is among the session's words, so a
     /// search for the PR URL finds the session even when no message, call
     /// or output names it. A `SessionInfo` without a PR adds no turn.
     #[test]
     #[serial_test::parallel(env)]
     fn index_text_holds_the_linked_pull_request() {
-        use ah_local_db::chat_history::{BlindTokenKind, compute_blind_token, tokenize_words};
         const URL: &str = "https://example.invalid/demo/pull/7";
         let mut timeline = ObservedEventTimeline::new(
             AgentType::ClaudeCode,
@@ -595,17 +598,20 @@ mod tests {
         assert_eq!(turns.len(), 2, "{turns:?}");
         assert_eq!(turns[1].role, ChatRole::System);
         assert_eq!(turns[1].content, URL);
-        assert_eq!(measure_index(&title, &turns).urls, 1);
+        let summary = measure_index(&title, &turns);
+        assert_eq!(summary.urls, 1);
 
-        let key = SymmetricKey::generate();
-        let entries = build_session_blind_index(&key, &title, &turns);
+        let session_words: BTreeSet<String> = std::iter::once(title.as_str())
+            .chain(turns.iter().map(|turn| turn.content.as_str()))
+            .flat_map(tokenize_words)
+            .collect();
+        assert_eq!(summary.distinct_words, session_words.len() as u64);
         let words = tokenize_words(URL);
         assert!(words.contains(&"pull".to_string()), "{words:?}");
         for word in words {
-            let token = compute_blind_token(&key, BlindTokenKind::Word, &word);
             assert!(
-                entries.contains(&(token, BlindTokenKind::Word)),
-                "the URL word {word} is indexed"
+                session_words.contains(&word),
+                "the URL word {word} is among the session's words"
             );
         }
     }

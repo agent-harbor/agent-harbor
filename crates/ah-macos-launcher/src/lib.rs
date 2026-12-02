@@ -7,12 +7,12 @@
 //! Seatbelt profiles, chroot, and exec.
 
 #[cfg(target_os = "macos")]
-use ah_sandbox_macos::{SbplBuilder, apply_builder};
+use ah_sandbox_macos::{SbplBuilder, apply_builder, apply_profile};
 #[cfg(target_os = "macos")]
 use anyhow::Context;
 use anyhow::{Result, bail};
 #[cfg(target_os = "macos")]
-use libc::{chdir, chroot, execv};
+use libc::{chdir, chroot, execve};
 #[cfg(target_os = "macos")]
 use std::ffi::CString;
 #[cfg(target_os = "macos")]
@@ -21,6 +21,13 @@ use std::fs;
 use std::io;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
+
+/// The agent-sandbox marker this launcher sets in every workload it starts,
+/// on both launch paths ([`launch_in_sandbox`], [`stand_in_command`]), after
+/// the caller's environment, so neither an inherited value nor a cleared
+/// environment removes it (`specs/Encrypted-Chat-History-Database.md` § "The
+/// sandbox marker"; the Linux setup helper does the same).
+pub use ah_domain_types::agent_harbor_state::{AGENT_SANDBOX_ENV, AGENT_SANDBOX_ENV_VALUE};
 
 /// Executable mmap policy
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +79,25 @@ pub struct LauncherConfig {
     pub mmap_exec_allowlist: Vec<String>,
     /// Command to exec (first is program)
     pub command: Vec<String>,
+    /// A complete SBPL profile to apply **verbatim**, in place of the one
+    /// [`LauncherConfig`]'s allow/deny fields describe.
+    ///
+    /// The fields above build a profile out of a vocabulary of allowances,
+    /// which is the right shape for launching an agent: the caller names what
+    /// the workload needs and the builder fills in the rest. A caller whose
+    /// requirement is the *whole* profile — every rule it carries and, more
+    /// importantly, every rule it does not — cannot express that as a set of
+    /// allowances, because it is asserting something about the complement.
+    /// `tests/safety-harness` is such a caller: its layer 2 says "nothing
+    /// outside one directory is writable", it proves that claim by probing
+    /// it, and the profile it proves is the artifact its evidence log
+    /// records. So it hands the text over and this launcher applies exactly
+    /// that, with `sandbox_init(3)`, before `exec`ing the workload.
+    ///
+    /// When it is `Some`, every allow/deny field above is ignored (`root`,
+    /// `workdir` and `command` still apply); `sandbox_init` rejects a
+    /// malformed profile, so a typo is a refusal rather than a hole.
+    pub profile: Option<String>,
 }
 
 impl LauncherConfig {
@@ -94,7 +120,15 @@ impl LauncherConfig {
             mmap_exec_policy: MmapExecPolicy::Allow,
             mmap_exec_allowlist: Vec::new(),
             command,
+            profile: None,
         }
+    }
+
+    /// Apply `profile` verbatim instead of building one from the allow/deny
+    /// fields. See [`LauncherConfig::profile`].
+    pub fn profile(mut self, profile: impl Into<String>) -> Self {
+        self.profile = Some(profile.into());
+        self
     }
 
     /// Set the root directory
@@ -221,7 +255,15 @@ pub fn launch_in_sandbox(config: LauncherConfig) -> Result<()> {
         }
     }
 
-    apply_builder(seatbelt_profile(&config)).context("applying seatbelt profile failed")?;
+    match config.profile.as_deref() {
+        // A profile the caller owns end to end, applied exactly as given.
+        Some(profile) => {
+            apply_profile(profile).context("applying the caller's seatbelt profile failed")?
+        }
+        None => {
+            apply_builder(seatbelt_profile(&config)).context("applying seatbelt profile failed")?
+        }
+    }
 
     let path = resolve_program(&config)?;
     let prog_c: CString = CString::new(path.to_string_lossy().into_owned())?;
@@ -231,12 +273,43 @@ pub fn launch_in_sandbox(config: LauncherConfig) -> Result<()> {
     // Build argv pointer array
     let mut ptrs: Vec<*const i8> = c_args.iter().map(|c| c.as_ptr()).collect();
     ptrs.push(std::ptr::null());
-    let rc = unsafe { execv(prog_c.as_ptr(), ptrs.as_ptr()) };
+    let c_env = workload_environment()?;
+    let mut env_ptrs: Vec<*const i8> = c_env.iter().map(|c| c.as_ptr()).collect();
+    env_ptrs.push(std::ptr::null());
+    // SAFETY: `prog_c`, every argument and every `NAME=value` entry are
+    // NUL-terminated strings alive until `execve` returns (it returns only on
+    // failure), and both pointer arrays end with a null pointer.
+    let rc = unsafe { execve(prog_c.as_ptr(), ptrs.as_ptr(), env_ptrs.as_ptr()) };
     if rc != 0 {
         let err = io::Error::last_os_error();
         bail!("execv returned unexpectedly with rc={} ({})", rc, err);
     }
     bail!("execv returned unexpectedly")
+}
+
+/// The environment [`launch_in_sandbox`] hands its workload: this process's,
+/// without any [`AGENT_SANDBOX_ENV`], then the marker, as `NAME=value`
+/// strings for `execve(2)`.
+#[cfg(target_os = "macos")]
+fn workload_environment() -> Result<Vec<CString>> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut entries = Vec::new();
+    for (name, value) in std::env::vars_os() {
+        if name == AGENT_SANDBOX_ENV {
+            continue;
+        }
+        let mut entry = name.as_bytes().to_vec();
+        entry.push(b'=');
+        entry.extend_from_slice(value.as_bytes());
+        // A NUL inside a variable cannot be passed to `execve`; the process
+        // could not have received one either, so this is unreachable in
+        // practice, and refusing is safer than dropping the variable.
+        entries.push(CString::new(entry).context("an environment variable holds a NUL byte")?);
+    }
+    entries.push(CString::new(format!(
+        "{AGENT_SANDBOX_ENV}={AGENT_SANDBOX_ENV_VALUE}"
+    ))?);
+    Ok(entries)
 }
 
 /// Apple's `sandbox-exec(1)`: applies an SBPL profile to itself and `exec`s
@@ -268,12 +341,16 @@ pub fn stand_in_command(config: LauncherConfig) -> Result<std::process::Command>
         );
     }
     let program = resolve_program(&config)?;
-    let profile = seatbelt_profile(&config).build();
+    let profile = config.profile.clone().unwrap_or_else(|| seatbelt_profile(&config).build());
     let mut command = std::process::Command::new(SANDBOX_EXEC);
     command.arg("-p").arg(profile).arg(program).args(&config.command[1..]);
     if let Some(workdir) = config.workdir.as_deref() {
         command.current_dir(workdir);
     }
+    // Over the environment the child inherits from the caller; `sandbox-exec`
+    // passes it on to the workload unchanged. A caller that edits the
+    // returned command's environment afterwards must keep the marker.
+    command.env(AGENT_SANDBOX_ENV, AGENT_SANDBOX_ENV_VALUE);
     Ok(command)
 }
 

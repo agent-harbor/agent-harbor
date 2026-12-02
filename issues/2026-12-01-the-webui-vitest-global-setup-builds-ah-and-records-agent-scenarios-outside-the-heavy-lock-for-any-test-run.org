@@ -1,0 +1,53 @@
+#+TITLE: The WebUI vitest global setup builds ah and records agent scenarios outside the heavy lock, for any test run
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor branch =status-bar-m9g= on host arch (2026-11-30), with =agents= at =ce965cf7cf=
+  :area: =webui/app/vite/ah-recording-global-setup.ts=, =webui/app/vite/ah-recording-plugin.ts=, =webui/app/vitest.config.ts=
+  :END:
+
+* Observed
+
+  =webui/app/vitest.config.ts= sets =globalSetup: ['./vite/ah-recording-global-setup.ts']=.
+  Before any worker starts, that setup records every scenario
+  =stories/fixtures/recorded/index.ts= imports (=codex_all_events=,
+  =claude_code_all_events=, =webui_feed_coverage=, =webui_feed_runs=) that is
+  not in the cache (=target/webui-recordings/<key>/=). A cache miss runs
+  =just record-webui-fixtures <name>=, which builds =ah= and the recorder
+  and drives a real agent session. The cache key hashes the recorder, the
+  exporter, the driver, the keyframe builder and the versions of =ah= and the
+  agent CLI, so a merge that touches any of them misses the cache.
+
+  It does this whatever the run selects. On 2026-11-30, =yarn vitest run
+  src/architecture/page-architecture.test.ts= (a test that only parses source
+  files and imports no recording) printed =RUN= and then sat in the setup
+  recording =codex_all_events= for over 15 minutes, until a 900 s timeout
+  killed it; a second attempt did the same, and left a stale
+  =codex_all_events-<key>.lock= and two empty =.tmp-<pid>= directories in
+  =target/webui-recordings/= and a scratch directory under =/tmp/nix-shell.*=.
+  The test itself took 7 ms once the global setup was disabled (a temporary,
+  uncommitted config with =globalSetup: []=).
+
+* Expected
+
+  Building =ah= and running an agent are heavy steps. On the shared hosts
+  each runs under the heavy-build lock, one step per hold
+  (=flock ~/.promote-heavy.lock timeout 90m <step>=; dotfiles =26fc3dc=,
+  =docs/old-school-tmux-home-fleet-development.md=). A unit test run, which
+  agents start freely and outside that lock, should not start them as a side
+  effect. WTA-AREQ13 asks for recordings made once and cached, not for every
+  test run to make them.
+
+* What closes it
+
+  One of:
+  - the global setup records only the scenarios that the selected test files
+    import, so a run that imports none records nothing; or
+  - recording becomes its own explicit step (a =just= recipe the caller runs
+    under the lock), and the test run fails fast with that command when a
+    scenario it needs is not cached, instead of recording it.
+
+  In either case, a test run that is stopped part-way should not leave a lock
+  that the next run has to wait on.

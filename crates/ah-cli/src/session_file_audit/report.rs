@@ -75,7 +75,8 @@ pub(crate) struct Counts {
     /// Converted sessions with no indexable text at all.
     pub(crate) sessions_without_index_text: u64,
     pub(crate) index_text_bytes: u64,
-    pub(crate) index_tokens: u64,
+    /// Distinct words of each session's index text, summed over sessions.
+    pub(crate) index_distinct_words: u64,
     pub(crate) index_urls: u64,
 }
 
@@ -109,7 +110,7 @@ impl Counts {
         if let Some(index) = &audit.index {
             self.sessions_without_index_text += u64::from(index.turns == 0);
             self.index_text_bytes += index.text_bytes;
-            self.index_tokens += index.tokens;
+            self.index_distinct_words += index.distinct_words;
             self.index_urls += index.urls;
         }
     }
@@ -188,7 +189,7 @@ impl Counts {
         self.index_failures += other.index_failures;
         self.sessions_without_index_text += other.sessions_without_index_text;
         self.index_text_bytes += other.index_text_bytes;
-        self.index_tokens += other.index_tokens;
+        self.index_distinct_words += other.index_distinct_words;
         self.index_urls += other.index_urls;
     }
 }
@@ -514,9 +515,9 @@ pub(crate) fn format_report(report: &AuditReport) -> String {
         totals.subagent_sessions
     ));
     out.push_str(&format!(
-        "Index text: {} in {} tokens, {} URLs; {} sessions without text\n",
+        "Index text: {} with {} distinct words (per session, summed), {} URLs; {} sessions without text\n",
         human_bytes(totals.index_text_bytes),
-        totals.index_tokens,
+        totals.index_distinct_words,
         totals.index_urls,
         totals.sessions_without_index_text
     ));

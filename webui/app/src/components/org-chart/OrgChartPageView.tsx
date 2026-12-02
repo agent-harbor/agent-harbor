@@ -49,7 +49,7 @@ export const OrgChartPageView = (props: OrgChartPageViewProps) => {
             <label class="flex items-center gap-2 text-sm text-secondary">
               Workspace
               <select
-                class="rounded border border-bdr-subtle bg-surface-page px-2 py-1 text-heading focus-visible:ring-2 focus-visible:ring-brand-primary"
+                class="rounded border border-bdr-subtle bg-surface-page px-2 py-1 text-heading focus-ring"
                 value={state().workspaceId}
                 data-testid="workspace-select"
                 onChange={event => void props.vm.selectWorkspace(event.currentTarget.value)}

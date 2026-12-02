@@ -344,9 +344,19 @@ async fn assert_same_index_reads(stores: &Stores, ids: &[&str]) {
             origin_filter: ChatOriginFilter::All,
             ..ChatSearchQuery::default()
         };
+        // Since SDS30 the SDS8 store scores BM25 over the entries it scans
+        // and the SDS3 store over its index's candidates: the scores, and the
+        // order they give, differ by design; the hits must not.
+        let found = |mut hits: Vec<ah_local_db::chat_history::ChatSearchHit>| {
+            for hit in &mut hits {
+                hit.bm25_score = 0.0;
+            }
+            hits.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+            hits
+        };
         assert_eq!(
-            left.search_unified(&query, SessionKindFilter::All).await.expect("search"),
-            right.search_unified(&query, SessionKindFilter::All).await.expect("search"),
+            found(left.search_unified(&query, SessionKindFilter::All).await.expect("search")),
+            found(right.search_unified(&query, SessionKindFilter::All).await.expect("search")),
             "chat-history search {text:?}"
         );
     }
