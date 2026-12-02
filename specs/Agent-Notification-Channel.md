@@ -1781,9 +1781,16 @@ database route reads them, the lifecycle first.
 - _Long-poll._ With a wait (at most 30 s), the daemon answers at once when
   events past `after` exist, and otherwise holds the request on its change
   signals until one does, or the wait ends, and then answers, with the
-  lifecycle either way. A reader that follows a session therefore reads only
-  when the queue changes, as RA-M7a's held waits do. At most 4 waits per peer
-  process are held at once; a fifth is answered at once.
+  lifecycle either way. Each answer carries the daemon's change version; a
+  reader that sends back the version it was last handed is held first and,
+  when nothing changed, answered `unchanged` without its queue being read. The
+  daemon reads the session's record once before holding such a request: a
+  session's end is written outside the queue and moves no change signal, so a
+  followed session's end is seen within one wait, as RA-M7a's held waits see
+  it. A reader that follows a session therefore reads the queue only when it
+  changes, and in full every 90 s at most, against a change the signals do not
+  carry. At most 4 waits per peer process are held at once; a fifth is
+  answered at once.
 - _Version skew._ An older daemon answers `unsupported`. On a SQLite host the
   reader then reads the file, as before. On a hub whose queue is in
   PostgreSQL (by its queue-location marker) it retries and says why once, and
