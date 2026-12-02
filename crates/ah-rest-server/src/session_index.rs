@@ -739,6 +739,63 @@ fn start_segment_upgrade(state: &AppState, store: ah_local_db::history::Fts5Hist
     tokio::spawn(async move { run_segment_upgrade(&service, &store).await });
 }
 
+/// An interrupted rebuild of the segment tables, finished in the background
+/// after the store opened (0.6.18 HF-reindex): a bounded transaction at a
+/// time, each under the rebuild turn, records too large for one transaction
+/// deferred. On production the open resumed it inline, and its batch (64
+/// whole records, a giant among them) never committed before the hub
+/// restarted: no history open returned, and nothing was indexed.
+async fn run_segment_reindex(
+    service: &SessionIndexService,
+    store: &ah_local_db::history::Fts5HistoryStore,
+) {
+    match store.reindex_pending().await {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            warn!(error = %error, "session index: could not read the rebuild state");
+            return;
+        }
+    }
+    let started = Instant::now();
+    info!("session index: finishing the interrupted rebuild of the index");
+    let gauge = &ah_hub_metrics::hub().history_segment_reindex_records;
+    let left_at_start = store.reindex_records_left().await.unwrap_or(0);
+    gauge.with(&["left"]).set(left_at_start as f64);
+    gauge.with(&["done"]).set(0.0);
+    gauge.with(&["deferred"]).set(0.0);
+    let bytes = &ah_hub_metrics::hub().history_segment_reindex_bytes;
+    bytes.with(&["deferred"]).set(0.0);
+    let progress = |total: &ah_local_db::history::SegmentIndexReport| {
+        gauge.with(&["done"]).set(total.records as f64);
+        gauge.with(&["deferred"]).set(total.deferred as f64);
+        bytes.with(&["deferred"]).set(total.deferred_bytes as f64);
+        let left = left_at_start.saturating_sub(total.records + total.deferred);
+        gauge.with(&["left"]).set(left as f64);
+    };
+    let turn = move || async move { (service.rebuild_turn().await, service.index_work.enter()) };
+    match store.finish_reindex_in_turns(turn, progress).await {
+        Ok(done) => {
+            gauge.with(&["left"]).set(0.0);
+            info!(
+                records = done.records,
+                deferred = done.deferred,
+                deferred_bytes = done.deferred_bytes,
+                segments = done.segments,
+                elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "session index: the interrupted rebuild of the index finished"
+            );
+        }
+        Err(error) => {
+            count_history_write_failure("rebuild", &error);
+            warn!(
+                error = %error,
+                "session index: the interrupted rebuild stopped; the next open resumes it"
+            );
+        }
+    }
+}
+
 /// The segment format upgrade, run to its end: each step takes the rebuild
 /// turn (0.6.18 HF-history-wal, hub-perf-lead's option A), so it alternates
 /// with the session index's rebuilds (a catch-up, a finalize) instead of
@@ -749,6 +806,7 @@ async fn run_segment_upgrade(
     service: &SessionIndexService,
     store: &ah_local_db::history::Fts5HistoryStore,
 ) {
+    run_segment_reindex(service, store).await;
     match store.segment_upgrade_pending().await {
         Ok(true) => {}
         Ok(false) => return,

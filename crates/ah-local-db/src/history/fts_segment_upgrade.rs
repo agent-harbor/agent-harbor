@@ -134,6 +134,14 @@ pub fn set_upgrade_record_max_frame_bytes_for_tests(bytes: i64) {
     UPGRADE_RECORD_MAX.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The size above which a record is too large to index in one
+/// transaction, by its stored payload frame: the upgrade defers it
+/// ([`deferred_for_size`]) and so does a rebuild of the segment tables
+/// (`fts_segments::reindex_record_batch`, 0.6.18 HF-reindex).
+pub(crate) fn record_frame_limit() -> i64 {
+    UPGRADE_RECORD_MAX.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether the record `key` is too large for the upgrade's one-transaction
 /// rebuild ([`UPGRADE_RECORD_MAX_FRAME_BYTES`]). An adapter conversation (one
 /// segment) never is.

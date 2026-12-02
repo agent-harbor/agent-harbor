@@ -145,6 +145,10 @@ pub struct HubMetrics {
     pub wait_state_sweep_sessions: Family<Gauge>,
     // history.sqlite's segment upgrade and its writes (0.6.18 HF-history-wal).
     pub history_segment_upgrade_records: Family<Gauge>,
+    // history.sqlite's interrupted segment-index rebuild, finished in the
+    // background (0.6.18 HF-reindex).
+    pub history_segment_reindex_records: Family<Gauge>,
+    pub history_segment_reindex_bytes: Family<Gauge>,
     pub history_write_failures_total: Family<Counter>,
     /// Sampling callbacks run before each render.
     pub collectors: Collectors,
@@ -542,6 +546,21 @@ impl HubMetrics {
                 &["state"],
                 Gauge::default,
             ),
+            history_segment_reindex_records: Family::new(
+                "ah_hub_history_segment_reindex_records",
+                "history.sqlite's interrupted segment-index rebuild, finished in the background, by \
+                 state: done (indexed this process), deferred (too large for one transaction, left \
+                 unindexed), left (not reached yet).",
+                &["state"],
+                Gauge::default,
+            ),
+            history_segment_reindex_bytes: Family::new(
+                "ah_hub_history_segment_reindex_bytes",
+                "history.sqlite's interrupted segment-index rebuild, stored payload bytes by state: \
+                 deferred (the records left unindexed, too large for one transaction).",
+                &["state"],
+                Gauge::default,
+            ),
             history_write_failures_total: Family::new(
                 "ah_hub_history_write_failures_total",
                 "Session-index writes to history.sqlite that failed, by path (append, rebuild, \
@@ -703,6 +722,8 @@ impl HubMetrics {
             &self.wait_state_operator_wait_check_bytes_total,
             &self.wait_state_sweep_sessions,
             &self.history_segment_upgrade_records,
+            &self.history_segment_reindex_records,
+            &self.history_segment_reindex_bytes,
             &self.history_write_failures_total,
             &BuildInfo,
         ]

@@ -2371,6 +2371,24 @@ list`, `search`, `show` and `status` (its record counts, storage totals
         - _Test._ `ah-local-db` `sds3_segment_format_upgrade` (four feature
           sets) and `ah-rest-server`'s
           `a_segment_format_upgrade_never_makes_the_index_still_opening`.
+        - _Records too large for one transaction (0.6.18 hotfixes,
+          2026-12-02; a TEMPORARY gap)._ A record is rebuilt in one
+          transaction, so a giant session's record made a multi-gigabyte
+          write transaction that never committed before a production hub
+          restarted. Both the background upgrade and an interrupted rebuild
+          of the segment tables now DEFER a record whose stored payload frame
+          exceeds 8 MiB (`UPGRADE_RECORD_MAX_FRAME_BYTES`, one rule for both):
+          the upgrade leaves it in the previous format (still searchable), the
+          rebuild leaves it unindexed (not searchable) and moves its cursor
+          past it. An interrupted rebuild is finished by the server in the
+          background, never in a store's open. Deferred records are counted
+          (`ah_hub_history_segment_upgrade_records` /
+          `ah_hub_history_segment_reindex_records` and
+          `ah_hub_history_segment_reindex_bytes`, state `deferred`) and each
+          is logged once (event `history_record_deferred`). They are found
+          again by the same size predicate and indexed once records can be
+          indexed in bounded slices, an open decision:
+          `issues/2026-12-02-the-segment-index-rebuild-defers-records-too-large-for-one-transaction.org`.
 
   - **Own sources are derived from the records in `history.sqlite` too.**
     Keeping a conversation row in `conversations` for every coding entry

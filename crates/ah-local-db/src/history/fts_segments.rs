@@ -695,6 +695,16 @@ pub struct SegmentIndexReport {
     /// Coding records whose token rows the rebuild removed (a store from
     /// before the segment index).
     pub token_rows_retired: u64,
+    /// Records a rebuild left unindexed because they are too large to index
+    /// in one transaction (`fts_segment_upgrade::UPGRADE_RECORD_MAX_FRAME_BYTES`,
+    /// 0.6.18 HF-reindex). Their cursor moved past them.
+    pub deferred: u64,
+    /// The stored (compressed) payload bytes of the deferred records.
+    pub deferred_bytes: u64,
+    /// Whether an interrupted rebuild is left to the background
+    /// ([`super::Fts5HistoryStore::finish_reindex_in_turns`]): an open does
+    /// not resume it (0.6.18 HF-reindex).
+    pub resuming: bool,
     /// Whether the store is being upgraded from the previous segment format:
     /// it serves now, and its records are rebuilt by
     /// [`super::Fts5HistoryStore::finish_segment_upgrade`]
@@ -802,6 +812,28 @@ impl super::Fts5HistoryStore {
             }
         }
         match (current, resuming) {
+            // A rebuild to the recorded features was interrupted, and nothing
+            // asks for other features (a store's open): the store serves now
+            // and the server finishes the rebuild in the background, a bounded
+            // transaction at a time (0.6.18 HF-reindex,
+            // [`super::Fts5HistoryStore::finish_reindex_in_turns`]). Production's
+            // open resumed it inline: its batch read 64 whole records, a giant
+            // among them, in one transaction that never committed before the
+            // hub restarted, so no open since 2026-12-01 returned.
+            (Some(features), true) if wanted.is_none() => {
+                let mut conn = self.pool.acquire().await?;
+                super::fts_segment_upgrade::ensure_format_column(
+                    &mut conn,
+                    super::segments::SEGMENT_FORMAT,
+                )
+                .await?;
+                self.set_index_features(features);
+                Ok(SegmentIndexReport {
+                    resuming: true,
+                    upgrading,
+                    ..SegmentIndexReport::default()
+                })
+            }
             // A rebuild to the recorded features was interrupted: finish it
             // first, then honour `wanted`.
             (Some(features), true) => {
@@ -902,55 +934,127 @@ impl super::Fts5HistoryStore {
         &self,
         features: HistoryIndexFeatures,
     ) -> ChatHistoryResult<SegmentIndexReport> {
+        // Writes that run while the rebuild does use the new features.
+        self.set_index_features(features);
+        self.finish_reindex_in_turns(|| std::future::ready(()), |_| {}).await
+    }
+
+    /// Whether a rebuild of the segment tables is left to finish (its cursor
+    /// is recorded): an open leaves it to [`Self::finish_reindex_in_turns`]
+    /// (0.6.18 HF-reindex).
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn reindex_pending(&self) -> ChatHistoryResult<bool> {
+        let mut conn = self.pool.acquire().await?;
+        Ok(meta_get(&mut conn, META_REBUILD_CURSOR).await?.is_some())
+    }
+
+    /// How many records the rebuild has still to index: those after its
+    /// cursor, by the primary key alone (no row is read); 0 when no rebuild
+    /// is left or it has reached the adapter conversations.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn reindex_records_left(&self) -> ChatHistoryResult<u64> {
+        let mut conn = self.pool.acquire().await?;
+        let Some(cursor) = meta_get(&mut conn, META_REBUILD_CURSOR).await? else {
+            return Ok(0);
+        };
+        if cursor.starts_with("c:") {
+            return Ok(0);
+        }
+        let after = cursor.strip_prefix("r:").unwrap_or(&cursor).to_string();
+        let left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM chat_sessions WHERE session_id > ?")
+                .bind(after)
+                .fetch_one(&mut *conn)
+                .await?;
+        Ok(u64::try_from(left).unwrap_or(0))
+    }
+
+    /// One bounded transaction of the rebuild: the next batch after the
+    /// cursor, committed with the cursor past it; `None` once the rebuild is
+    /// over (its cursor cleared) or there is none.
+    ///
+    /// # Errors
+    ///
+    /// A database error, or a record whose payload does not decode.
+    pub async fn reindex_step(&self) -> ChatHistoryResult<Option<SegmentIndexReport>> {
+        let features = self.index_features();
+        let mut tx = crate::chat_history::ImmediateTx::begin(&self.pool).await?;
+        let result = Box::pin(async {
+            let Some(cursor) = meta_get(tx.conn(), META_REBUILD_CURSOR).await? else {
+                return Ok(None);
+            };
+            let batch = match cursor.strip_prefix("c:") {
+                None => {
+                    let after = cursor.strip_prefix("r:").unwrap_or(&cursor).to_string();
+                    reindex_record_batch(tx.conn(), features, &after).await?
+                }
+                Some(seq) => {
+                    let after: i64 = seq.parse().unwrap_or(0);
+                    reindex_conversation_batch(tx.conn(), features, after).await?
+                }
+            };
+            match batch {
+                Some((next, batch)) => {
+                    meta_set(tx.conn(), META_REBUILD_CURSOR, &next).await?;
+                    Ok(Some(batch))
+                }
+                None => {
+                    sqlx::query("DELETE FROM history_meta WHERE key = ?")
+                        .bind(META_REBUILD_CURSOR)
+                        .execute(&mut *tx.conn())
+                        .await?;
+                    Ok(None)
+                }
+            }
+        })
+        .await;
+        tx.finish(result).await
+    }
+
+    /// Finish the rebuild ([`Self::reindex_step`] until none is left), each
+    /// step run while holding what `turn` resolves to, with SQLite's writer
+    /// left free between steps; `progress` gets the running totals after
+    /// each. A server passes its one-rebuild-at-a-time turn and runs this in
+    /// the background after the store opened (0.6.18 HF-reindex).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::reindex_step`]. What was indexed stays indexed: the next
+    /// run goes on from the cursor.
+    pub async fn finish_reindex_in_turns<Turn, Held>(
+        &self,
+        mut turn: impl FnMut() -> Turn,
+        mut progress: impl FnMut(&SegmentIndexReport),
+    ) -> ChatHistoryResult<SegmentIndexReport>
+    where
+        Turn: std::future::Future<Output = Held>,
+    {
         let mut report = SegmentIndexReport {
             rebuilt: true,
             ..SegmentIndexReport::default()
         };
-        // Writes that run while the rebuild does use the new features.
-        self.set_index_features(features);
         loop {
-            let mut tx = crate::chat_history::ImmediateTx::begin(&self.pool).await?;
-            let result = Box::pin(async {
-                let Some(cursor) = meta_get(tx.conn(), META_REBUILD_CURSOR).await? else {
-                    return Ok(None);
-                };
-                let batch = match cursor.strip_prefix("c:") {
-                    None => {
-                        let after = cursor.strip_prefix("r:").unwrap_or(&cursor).to_string();
-                        reindex_record_batch(tx.conn(), features, &after).await?
-                    }
-                    Some(seq) => {
-                        let after: i64 = seq.parse().unwrap_or(0);
-                        reindex_conversation_batch(tx.conn(), features, after).await?
-                    }
-                };
-                match batch {
-                    Some((next, batch)) => {
-                        meta_set(tx.conn(), META_REBUILD_CURSOR, &next).await?;
-                        Ok(Some(batch))
-                    }
-                    None => {
-                        sqlx::query("DELETE FROM history_meta WHERE key = ?")
-                            .bind(META_REBUILD_CURSOR)
-                            .execute(&mut *tx.conn())
-                            .await?;
-                        Ok(None)
-                    }
-                }
-            })
-            .await;
-            match tx.finish(result).await? {
-                Some(batch) => {
-                    report.records += batch.records;
-                    report.segments += batch.segments;
-                    if batch.records > 0 {
-                        tokio::time::sleep(super::fts_session_index::SQLITE_WRITER_YIELD).await;
-                    }
-                }
-                None => break,
+            let held = turn().await;
+            let step = Box::pin(self.reindex_step()).await;
+            drop(held);
+            let Some(batch) = step? else {
+                return Ok(report);
+            };
+            report.records += batch.records;
+            report.segments += batch.segments;
+            report.deferred += batch.deferred;
+            report.deferred_bytes += batch.deferred_bytes;
+            progress(&report);
+            if batch.records + batch.deferred > 0 {
+                tokio::time::sleep(super::fts_session_index::SQLITE_WRITER_YIELD).await;
             }
         }
-        Ok(report)
     }
 }
 
@@ -981,9 +1085,32 @@ async fn reindex_record_batch(
     features: HistoryIndexFeatures,
     after: &str,
 ) -> ChatHistoryResult<Option<(String, SegmentIndexReport)>> {
+    // Ids and stored sizes only (0.6.18 HF-reindex): SQLite takes a blob's
+    // length from the record header, so no payload is read here. Production's
+    // batch selected `org_id` and `payload_frame` of 64 records at once, and
+    // `org_id` is `chat_sessions`' LAST column, after the inline
+    // `summary_frame`, `payload_frame` and `source_frame`: any per-row read of
+    // a column that follows an inline blob reads the row's whole overflow
+    // chain. With a giant among the 64 that one query read gigabytes, in the
+    // rebuild's write transaction, before anything was written.
+    //
+    // A deferred record is left UNINDEXED (not searchable) until records can
+    // be indexed in bounded slices (the open question of
+    // `issues/2026-12-02-the-segment-index-rebuild-defers-records-too-large-for-one-transaction.org`).
+    // Nothing marks it: it is found again by the same size predicate, which
+    // covers a record an append has indexed in part since,
+    //     SELECT session_id FROM chat_sessions
+    //     WHERE length(payload_frame) > <record_frame_limit()>;
+    // and, among those, the ones with no segment at all by
+    //     ... AND NOT EXISTS (SELECT 1 FROM history_segments g
+    //                         WHERE g.session_id = chat_sessions.session_id).
+    // Indexing a record again is idempotent (`insert_segments` keeps the
+    // ranges it has), so the slices pass may take the whole first set. The
+    // format upgrade defers by the same rule (`deferred_for_size`), whose
+    // records stay searchable in the previous format instead.
     let rows = sqlx::query(
-        "SELECT session_id, org_id, session_kind, payload_frame FROM chat_sessions \
-         WHERE session_id > ? ORDER BY session_id LIMIT ?",
+        "SELECT session_id, session_kind, length(payload_frame) AS frame_bytes \
+         FROM chat_sessions WHERE session_id > ? ORDER BY session_id LIMIT ?",
     )
     .bind(after)
     .bind(REBUILD_BATCH_RECORDS)
@@ -992,17 +1119,48 @@ async fn reindex_record_batch(
     if rows.is_empty() {
         return Ok(Some(("c:0".to_string(), SegmentIndexReport::default())));
     }
+    let limit = super::fts_segment_upgrade::record_frame_limit();
     let mut bytes = 0usize;
     let mut last = after.to_string();
     let mut batch = SegmentIndexReport::default();
     for row in &rows {
         let session_id: String = row.try_get("session_id")?;
-        let org_id: String = row.try_get("org_id")?;
-        let kind: Option<String> = row.try_get("session_kind")?;
-        let frame: Vec<u8> = row.try_get("payload_frame")?;
+        let frame_bytes: Option<i64> = row.try_get("frame_bytes")?;
+        last.clone_from(&session_id);
+        // Too large to index in one transaction: left unindexed, and the
+        // cursor moves past it, so a stopped rebuild resumes beyond it.
+        if let Some(size) = frame_bytes.filter(|size| *size > limit) {
+            let kind: Option<String> = row.try_get("session_kind")?;
+            batch.deferred += 1;
+            batch.deferred_bytes += u64::try_from(size).unwrap_or(0);
+            // On the hub-perf target: the one a production hub's journal keeps.
+            tracing::warn!(
+                target: crate::PERF_TARGET,
+                event = "history_record_deferred",
+                phase = "reindex",
+                session_id = %session_id,
+                session_kind = kind.as_deref().unwrap_or(""),
+                frame_bytes = size,
+                limit_bytes = limit,
+                "history.sqlite: a record too large for one transaction is left unindexed"
+            );
+            continue;
+        }
+        let record = sqlx::query(
+            "SELECT org_id, session_kind, payload_frame FROM chat_sessions WHERE session_id = ?",
+        )
+        .bind(&session_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        let org_id: String = record.try_get("org_id")?;
+        let kind: Option<String> = record.try_get("session_kind")?;
+        let frame: Vec<u8> = record.try_get("payload_frame")?;
+        REINDEX_DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let json = crate::chat_history::decompress_framed(&frame)?;
+        drop(frame);
         bytes += json.len();
         let payload: crate::chat_history::ChatConversationPayload = serde_json::from_slice(&json)?;
+        drop(json);
         batch.segments += insert_segments(
             conn,
             features,
@@ -1016,12 +1174,21 @@ async fn reindex_record_batch(
         )
         .await? as u64;
         batch.records += 1;
-        last = session_id;
         if bytes >= REBUILD_BATCH_BYTES {
             break;
         }
     }
     Ok(Some((format!("r:{last}"), batch)))
+}
+
+/// Records the rebuild decoded in this process (tests: a deferred record
+/// must never be decoded).
+static REINDEX_DECODES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Tests only: how many records the rebuild decoded (process-wide).
+#[doc(hidden)]
+pub fn reindex_decodes_for_tests() -> u64 {
+    REINDEX_DECODES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// One rebuild batch of adapter conversations after `seq`; `None` once they

@@ -1,0 +1,60 @@
+#+TITLE: The segment index's rebuild and upgrade defer records too large for one transaction, which stay unindexed or in the previous format
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: agent-harbor @ a16940e6d6 (hub-hff4) + hf-reindex (hub-hff5)
+  :area: crates/ah-local-db/src/history/fts_segments.rs, crates/ah-local-db/src/history/fts_segment_upgrade.rs, crates/ah-rest-server/src/session_index.rs
+  :kind: temporary-gap
+  :severity: medium
+  :source: 0.6.18 hub hot-path campaign (hub-perf-ingest), production history.sqlite stall of 2026-12-01/02
+  :END:
+
+* Observed
+
+  A record of =history.sqlite= is (re)indexed in ONE write transaction, to
+  keep it in one segment format at a time. A giant coding session's record
+  (production's largest recordings are hundreds of MB) made a
+  multi-gigabyte transaction that never committed before the hub restarted.
+  The interrupted rebuild of the segment tables, resumed inline by every
+  history open, also read its batch's 64 records whole at once:
+  =org_id= is =chat_sessions='s LAST column, after the inline
+  =summary_frame=, =payload_frame= and =source_frame=, so any per-row read
+  of a column after an inline blob reads the row's whole overflow chain.
+  No history open returned, and search went stale.
+
+* The hotfixes (temporary)
+
+  - The format upgrade (hub-hff4) and the rebuild (hub-hff5) DEFER a
+    record whose stored payload frame exceeds 8 MiB
+    (=UPGRADE_RECORD_MAX_FRAME_BYTES=, the same rule and measure for both).
+  - Upgrade-deferred records stay in the previous format and remain
+    searchable. Rebuild-deferred records are left UNINDEXED (not
+    searchable) and the rebuild's cursor moves past them.
+  - The rebuild is finished by the server in the background under its
+    one-rebuild turn, never in a store's open. A one-shot CLI open no
+    longer finishes it.
+  - Visible: =ah_hub_history_segment_upgrade_records{state=deferred}=,
+    =ah_hub_history_segment_reindex_records{state=deferred}= and
+    =ah_hub_history_segment_reindex_bytes{state=deferred}=, and one
+    =ah_hub_perf= log line per deferral (event =history_record_deferred=,
+    with the phase, session kind and frame size; no content).
+
+* Finding the deferred records again
+
+  No marker is written. They are found by the size predicate, which also
+  covers a record an append has since indexed in part:
+  : SELECT session_id FROM chat_sessions WHERE length(payload_frame) > <limit>;
+  the rebuild-deferred ones among them have no segment at all:
+  : ... AND NOT EXISTS (SELECT 1 FROM history_segments g WHERE g.session_id = chat_sessions.session_id);
+  the upgrade-deferred ones keep =history_segments.format = 2=. Indexing a
+  record again is idempotent, so the fix below may take the whole first set
+  without a manual step.
+
+* Open decision
+
+  Index a large record in bounded slices (several transactions), which
+  relaxes rule 3 of the format upgrade ("a record is never split across
+  formats") or needs a per-record "partially indexed" state that a search
+  accounts for. Until then the deferred records above are the gap.
