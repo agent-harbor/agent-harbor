@@ -173,8 +173,9 @@ modals are where they configure something larger. Top workflows:
   (Share, spend, context) are `role="dialog"` **without** `aria-modal` and
   do not trap Tab beyond their content (today the spend/context panel is
   `aria-modal` — fix).
-- **POP-18** Every focusable element in a popup shows the 2 px brand focus
-  ring (WUI-HF-9), not clipped by the popup's `overflow-hidden`; no
+- **POP-18** Every focusable element in a popup shows the focus ring (3 px
+  `--focus-ring-width` in `--border-active`, 6 px in large-screen mode;
+  WUI-HF-9), not clipped by the popup's `overflow-hidden`; no
   `focus:outline-none` without a replacement.
 
 ### 2.4 Modals (centred dialogs)

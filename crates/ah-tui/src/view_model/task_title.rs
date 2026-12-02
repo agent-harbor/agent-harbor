@@ -260,6 +260,12 @@ fn first_non_empty_activity_line(activity: &[String]) -> Option<String> {
 }
 
 pub(crate) fn format_title_from_execution(task: &TaskExecution) -> String {
+    // A session is named by its handle wherever it is named
+    // (`specs/Session-Handles.md` SH-AREQ6); the prompt stays in the card's
+    // activity.
+    if let Some(handle) = task.handle.as_deref().filter(|handle| !handle.is_empty()) {
+        return handle.to_string();
+    }
     let total_sessions = task.agents.iter().map(|agent| agent.count).sum::<usize>();
 
     let is_arena = total_sessions == 2
@@ -355,6 +361,39 @@ mod tests {
         }
     }
 
+    /// SH-AREQ6: a dashboard card of a named session is titled with the
+    /// handle its list chose (`host:name` when the dashboard shows several
+    /// scopes), not with its prompt; one without a handle keeps the prompt.
+    #[test]
+    fn sh_areq6_tui_dashboard_shows_the_handle() {
+        let (mut log, log_path) = create_test_log("sh_areq6_tui_dashboard_shows_the_handle");
+        let mut task = TaskExecution {
+            id: "s-1".to_string(),
+            repository: "agent-harbor".to_string(),
+            branch: "main".to_string(),
+            agents: vec![make_agent_choice()],
+            state: TaskState::Running,
+            timestamp: "2026-11-30T12:00:00Z".to_string(),
+            activity: vec!["Implement session renames".to_string()],
+            delivery_status: vec![],
+            working_dir: None,
+            handle: Some("nixos-ci-bare-003:session-handles@agent-upgrades".to_string()),
+        };
+        let named = format_title_from_execution(&task);
+        task.handle = None;
+        let unnamed = format_title_from_execution(&task);
+        let _ = writeln!(log, "named={named:?} unnamed={unnamed:?}");
+        let log_hint = format_log_hint(&log_path, &mut log);
+        assert_eq!(
+            named, "nixos-ci-bare-003:session-handles@agent-upgrades",
+            "the handle is the card's title (log: {log_hint})"
+        );
+        assert_eq!(
+            unnamed, "Implement session renames",
+            "without a handle the prompt titles the card (log: {log_hint})"
+        );
+    }
+
     #[test]
     fn test_task_title_derived_from_activity_prompt() {
         let (mut log, log_path) = create_test_log("task_title_from_activity");
@@ -372,6 +411,7 @@ mod tests {
             ],
             delivery_status: vec![],
             working_dir: None,
+            handle: None,
         };
 
         let title = format_title_from_execution(&task);
@@ -504,6 +544,7 @@ mod tests {
             activity: vec![],
             delivery_status: vec![],
             working_dir: None,
+            handle: None,
         };
 
         let title = format_title_from_execution(&task);

@@ -314,7 +314,11 @@ pub trait RevocationRecovery: Send + Sync + 'static {
 /// [`RemintRefusal::Transient`] and keeps the existing rate-limited retry.
 /// A `403 self_enroll_forbidden` is [`RemintRefusal::PolicyDenied`]: the episode
 /// ends, the policy's name is recorded where `ah login status` will read it,
-/// and the mint endpoint is left alone.
+/// and the mint endpoint is left alone. A `409 enrollment_already_active` is
+/// [`RemintRefusal::EnrollmentHeld`], terminal for the same reason: the hub
+/// answers it for as long as another identity of this device is valid, which
+/// no retry changes (Executor-Enrollment.md §2.4.2, "A device whose enrollment
+/// is held elsewhere").
 #[derive(Debug)]
 pub enum RemintRefusal {
     /// A later attempt may succeed. Retried under
@@ -329,6 +333,15 @@ pub enum RemintRefusal {
         /// The server's own words, carried verbatim into the diagnostic.
         detail: String,
     },
+    /// The hub holds a live enrollment of this device under `executor_id`
+    /// (`409 enrollment_already_active`): another daemon on this host has it,
+    /// or this daemon lost the identity files. Retrying cannot change the
+    /// answer until that daemon stops or an org owner revokes the executor, so
+    /// the episode stops and the remedy is recorded.
+    EnrollmentHeld {
+        /// The executor the hub says holds this device's enrollment.
+        executor_id: String,
+    },
 }
 
 /// The sentence a recorded [`RemintRefusal::PolicyDenied`] starts with.
@@ -339,6 +352,9 @@ pub enum RemintRefusal {
 /// from drifting into two different sentences.
 pub const POLICY_DENIED_MARKER: &str = "self-enrollment is withheld by organization policy";
 
+/// The sentence a recorded [`RemintRefusal::EnrollmentHeld`] starts with.
+pub const ENROLLMENT_HELD_MARKER: &str = "this device's enrollment is held by executor";
+
 impl std::fmt::Display for RemintRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -346,6 +362,12 @@ impl std::fmt::Display for RemintRefusal {
             Self::PolicyDenied { policy, detail } => {
                 write!(f, "{POLICY_DENIED_MARKER} `{policy}`: {detail}")
             }
+            Self::EnrollmentHeld { executor_id } => write!(
+                f,
+                "{ENROLLMENT_HELD_MARKER} `{executor_id}`: another daemon on this host or a lost \
+                 identity holds it. Stop that daemon, or have an org owner revoke \
+                 `{executor_id}`; `ah login`, `ah enroll` or a daemon restart then tries again"
+            ),
         }
     }
 }
@@ -1860,6 +1882,24 @@ async fn recover_refused_identity(
                 s.record_error(format!(
                     "self-enrollment is withheld by organization policy `{policy}`: {detail}"
                 ));
+                drop(s);
+                return RecoveryDecision::Terminal;
+            }
+            // Another identity of this device is live on the hub: every mint
+            // until it goes is answered the same 409, so the episode stops
+            // with the remedy on the row (`remint_auto_enrollment` records it).
+            Err(refusal @ RemintRefusal::EnrollmentHeld { .. }) => {
+                let diagnostic = refusal.to_string();
+                warn!(
+                    component = "ah-enrollment-pool",
+                    enrollment = %name,
+                    attempt = *remint_attempts,
+                    error = %diagnostic,
+                    "this device's enrollment is held by another executor identity; this \
+                     enrollment is terminal until a sign-in, an enroll or a daemon restart"
+                );
+                let mut s = status.write().await;
+                s.record_error(diagnostic);
                 drop(s);
                 return RecoveryDecision::Terminal;
             }

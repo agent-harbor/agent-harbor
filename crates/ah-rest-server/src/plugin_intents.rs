@@ -413,11 +413,14 @@ async fn session_daemon_answer(
     session_id: &str,
     intent: &ViewerIntent,
 ) -> Result<ah_rest_api_contract::DaemonDiffAnswer, String> {
-    match crate::handlers::direct_sessions::direct_session_in_org(state, tenant, session_id).await
-    {
+    // The plugin's tenant names an organization. The single-tenant default `t1`
+    // is tenant zero, the org the session and the daemon channel are keyed by,
+    // so resolve it the way the session routes do ([`org_of_tenant`]).
+    let org = crate::plugin_sessions::org_of_tenant(tenant);
+    match crate::handlers::direct_sessions::direct_session_in_org(state, org, session_id).await {
         Ok(Some(direct)) => state
             .daemon_channels
-            .request_viewer_intent(tenant, &direct.origin_device_id, session_id, intent.clone())
+            .request_viewer_intent(org, &direct.origin_device_id, session_id, intent.clone())
             .await
             .map_err(|error| error.to_string()),
         Ok(None) => Err(

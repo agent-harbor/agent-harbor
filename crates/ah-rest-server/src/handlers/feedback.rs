@@ -166,6 +166,7 @@ pub(crate) fn record_to_response(record: &FeedbackRequestRecord) -> FeedbackResp
         feedback_type,
         question: record.question.clone(),
         options,
+        questions: parse_record_questions(record),
         attachments,
         context: record.context.clone(),
         content_dir: record.content_dir.clone(),
@@ -226,6 +227,16 @@ fn parse_record_options(
 ) -> Option<Vec<ah_rest_api_contract::FeedbackOption>> {
     record.options.as_ref().and_then(|value| {
         serde_json::from_value::<Vec<ah_rest_api_contract::FeedbackOption>>(value.clone()).ok()
+    })
+}
+
+/// The related questions recorded on a request (`specs/Agent-Feedback.md`
+/// § "Related options"); `None` on a request that asks none.
+pub(crate) fn parse_record_questions(
+    record: &FeedbackRequestRecord,
+) -> Option<Vec<ah_rest_api_contract::FeedbackQuestion>> {
+    record.questions.as_ref().and_then(|value| {
+        serde_json::from_value::<Vec<ah_rest_api_contract::FeedbackQuestion>>(value.clone()).ok()
     })
 }
 
@@ -882,13 +893,17 @@ pub(crate) async fn create_task_feedback(
 
     // Convert options from Vec<FeedbackOption> to serde_json::Value
     let options_json = serialize_optional_json(request.options.as_ref(), "options")?;
+    let questions_json = serialize_optional_json(request.questions.as_ref(), "questions")?;
     let attachments_json = serialize_optional_json(request.attachments.as_ref(), "attachments")?;
 
     let params = CreateFeedbackRequestParams {
         task_id: task_id.clone(),
         feedback_type: contract_to_db_feedback_type(&request.feedback_type),
-        question: request.question.clone(),
+        // A related-options request may leave `question` out; it is listed
+        // under its first question's text.
+        question: request.display_question(),
         options: options_json,
+        questions: questions_json,
         attachments: attachments_json,
         context: request.context.clone(),
         session_id: request.session_id.clone(),
@@ -1147,8 +1162,12 @@ pub async fn respond_to_feedback(
 
     let feedback_type = db_to_contract_feedback_type(&existing.feedback_type);
     let options = parse_record_options(&existing);
+    // A related-options request's answers are checked against its questions'
+    // requirements, and a broken one is refused naming the requirement
+    // (specs/Agent-Feedback.md § "Related options").
+    let questions = parse_record_questions(&existing);
     request
-        .validate_for_feedback(feedback_type, options.as_deref())
+        .validate_for_request(feedback_type, options.as_deref(), questions.as_deref())
         .map_err(ServerError::BadRequest)?;
 
     // Annotations (`response.annotations`) are resolved against the request

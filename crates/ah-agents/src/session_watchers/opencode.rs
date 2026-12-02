@@ -4271,7 +4271,8 @@ mod tests {
     }
 
     /// OpenCode's store belongs to OpenCode: every read (the one-shot
-    /// selection and listing, and the watcher's poll) leaves its directory as
+    /// selection and listing, the watcher's poll, and the import's
+    /// whole-session read) leaves its directory as
     /// it was, creating no `-wal` or `-shm` and writing none
     /// (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`, FSA2m class M6).
     #[test]
@@ -4303,6 +4304,14 @@ mod tests {
                 )
                 .expect("poll the store");
                 assert!(!scan.events.is_empty(), "the poll read the session");
+                // `ah session import`'s whole-session read of the same store.
+                let records = crate::session_watchers::store_records::opencode_sqlite_records(
+                    db_path,
+                    Some("ses_sqlite"),
+                )
+                .expect("read the session's records")
+                .expect("the session is in the store");
+                assert!(!records.records.is_empty(), "the import read the session");
             },
         );
     }

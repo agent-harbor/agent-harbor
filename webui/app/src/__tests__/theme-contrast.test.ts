@@ -238,8 +238,9 @@ const SYNTAX_TEXT = [
   '--syntax-token-comment',
 ];
 const LANES = Array.from({ length: 12 }, (_, i) => `--lane-${i + 1}`);
-/** The `:root` tokens that are layout, not colour: the same in every theme. */
-const NOT_THEMED = /^--(card-|content-|center-column-|window-|motion-)/;
+/** The `:root` tokens that are layout, not colour: the same in every theme (the focus ring
+ * width is one token for every theme; large-screen mode widens it, Design-System.md). */
+const NOT_THEMED = /^--(card-|content-|center-column-|window-|motion-|focus-ring-)/;
 /** Derived tokens, one rule for every theme: the syntax colours are the command line's. */
 const DERIVED = /^--syntax-/;
 
