@@ -18,8 +18,9 @@
 //!   ([`answered_by_operator`]).
 
 use ah_local_db::{
-    Database, FeedbackRequestFilter, FeedbackRequestRecord, FeedbackRequestStore, FeedbackStatus,
-    SessionDeliveryStore, SessionDeliveryStoreError, TenantContext,
+    Database, FeedbackRequestFilter, FeedbackRequestOrder, FeedbackRequestRecord,
+    FeedbackRequestStore, FeedbackStatus, SessionDeliveryStore, SessionDeliveryStoreError,
+    TenantContext,
 };
 use ah_rest_api_contract::Session;
 
@@ -122,24 +123,35 @@ pub async fn read_operator_answers(
     session_id: &str,
     limit: usize,
 ) -> Result<Vec<OperatorAnswer>, DraftInputError> {
+    read_operator_answers_within(db, tenant, session_id, limit, ANSWERED_READ_LIMIT).await
+}
+
+/// [`read_operator_answers`], reading at most `read_limit` of the session's
+/// answered requests.
+async fn read_operator_answers_within(
+    db: &Database,
+    tenant: &TenantContext,
+    session_id: &str,
+    limit: usize,
+    read_limit: i64,
+) -> Result<Vec<OperatorAnswer>, DraftInputError> {
     let feedback = FeedbackRequestStore::for_database(db, tenant);
+    // The store orders by answer time, newest first, before it applies the
+    // read limit, so a session with more answered requests than the limit
+    // keeps its newest answers, which are the ones a draft needs most. The
+    // order is by `answered_at`, set once by the answer, not by `updated_at`,
+    // which moves with delivery bookkeeping. Reading in that order also lets
+    // the walk stop at `limit`, so an evaluation reads at most a few
+    // deliveries, not one per answered request.
     let answered = feedback
         .list(&FeedbackRequestFilter {
-            task_id: None,
             status: Some(FeedbackStatus::Answered),
-            feedback_type: None,
             session_id: Some(session_id.to_string()),
-            origin_channel: None,
-            limit: Some(ANSWERED_READ_LIMIT),
-            offset: None,
+            limit: Some(read_limit),
+            order: FeedbackRequestOrder::NewestAnswered,
+            ..FeedbackRequestFilter::default()
         })
         .await?;
-    // Newest answer first: `answered_at` is set once, by the answer, where
-    // `updated_at` moves with delivery bookkeeping. Sorting before the
-    // attribution check lets the walk stop at `limit`, so an evaluation reads
-    // at most a few deliveries, not one per answered request.
-    let mut answered = answered;
-    answered.sort_by_key(|record| std::cmp::Reverse(answered_at(record)));
     let deliveries = SessionDeliveryStore::for_database(db, tenant.org_id().as_str());
     let mut answers = Vec::new();
     for record in &answered {
@@ -216,21 +228,6 @@ fn operator_answer(record: &FeedbackRequestRecord) -> OperatorAnswer {
     }
 }
 
-/// The time `record` was answered, for ordering. A record from before
-/// `answered_at` was kept falls back to its last change.
-fn answered_at(record: &FeedbackRequestRecord) -> Option<chrono::DateTime<chrono::Utc>> {
-    let raw = record.answered_at.as_deref().unwrap_or(&record.updated_at);
-    chrono::DateTime::parse_from_rfc3339(raw)
-        .map(|time| time.with_timezone(&chrono::Utc))
-        .ok()
-        .or_else(|| {
-            // SQLite and PostgreSQL text forms without the `T`.
-            chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S%.f")
-                .ok()
-                .map(|naive| naive.and_utc())
-        })
-}
-
 fn epoch_ms_rfc3339(ms: u64) -> Option<String> {
     chrono::DateTime::<chrono::Utc>::from_timestamp_millis(i64::try_from(ms).ok()?)
         .map(|time| time.to_rfc3339())
@@ -250,6 +247,70 @@ fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_local_db::{
+        CreateFeedbackRequestParams, CreateTaskParams, FeedbackType, TaskId, TaskStore,
+    };
+
+    /// A session with more answered requests than the read limit is shown its
+    /// newest answers, newest first, even though the store's natural order
+    /// (creation, which is also id order) differs from the order they were
+    /// answered in. Runs against the real migrated schema (in-memory SQLite);
+    /// nothing is mocked.
+    #[tokio::test]
+    async fn the_newest_answers_survive_the_read_limit() {
+        let db = Database::open_in_memory().await.expect("open the database");
+        let tenant = TenantContext::default();
+        TaskStore::new(db.pool(), &tenant)
+            .create(&CreateTaskParams {
+                id: Some(TaskId("task".to_string())),
+                prompt: "port the cache".to_string(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await
+            .expect("create the task");
+        let feedback = FeedbackRequestStore::for_database(&db, &tenant);
+        let mut ids = Vec::new();
+        for n in 0..6 {
+            let record = feedback
+                .create(&CreateFeedbackRequestParams {
+                    task_id: "task".to_string(),
+                    feedback_type: FeedbackType::Question,
+                    question: format!("q{n}"),
+                    options: None,
+                    attachments: None,
+                    context: None,
+                    session_id: Some("session".to_string()),
+                    content_dir: None,
+                    timeout: None,
+                    expires_at: None,
+                    origin: None,
+                })
+                .await
+                .expect("create a request");
+            ids.push(record.id);
+        }
+        // Answered in an order unrelated to creation; the store stamps
+        // `answered_at` at millisecond resolution, so the pauses keep the
+        // answer times distinct.
+        for n in [3, 0, 5, 1, 4, 2] {
+            feedback
+                .respond(ids[n], serde_json::json!(format!("a{n}")), None, None)
+                .await
+                .expect("answer a request");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        // Newest answered: q2, q4, q1, q5, q0, q3. Creation order would have
+        // read q5, q4, q3, q2 under the limit of four, and dropped q1.
+        let answers = read_operator_answers_within(&db, &tenant, "session", 3, 4)
+            .await
+            .expect("read the answers");
+        let questions: Vec<_> = answers.iter().map(|a| a.question.as_str()).collect();
+        assert_eq!(questions, ["q2", "q4", "q1"]);
+        let answers: Vec<_> = answers.iter().map(|a| a.answer.as_str()).collect();
+        assert_eq!(answers, ["a2", "a4", "a1"]);
+    }
 
     #[test]
     fn one_line_flattens_and_cuts() {

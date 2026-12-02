@@ -920,6 +920,7 @@ pub use models::{
     FeedbackDeliveryPrecondition,
     FeedbackRequestFilter,
     FeedbackRequestId,
+    FeedbackRequestOrder,
     FeedbackRequestRecord,
     FeedbackRequestStore,
     FeedbackStatus,

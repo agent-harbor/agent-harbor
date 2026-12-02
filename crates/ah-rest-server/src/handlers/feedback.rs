@@ -941,6 +941,7 @@ pub async fn list_feedback_for_task(
         origin_channel: None,
         limit: filters.limit,
         offset: filters.offset,
+        ..FeedbackRequestFilter::default()
     };
 
     let records = store.list(&filter).await?;
@@ -982,6 +983,7 @@ pub(crate) async fn feedback_of_sessions(
             origin_channel: None,
             limit: None,
             offset: None,
+            ..FeedbackRequestFilter::default()
         };
         records.extend(store.list(&filter).await?);
     }
