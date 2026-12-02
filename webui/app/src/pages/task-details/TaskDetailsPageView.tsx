@@ -1529,7 +1529,15 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                                   <TerminalPanel
                                     {...sessionTerminalProps(views)}
                                     {...watchOnlyReason(views)}
-                                    inputEnabled={active()}
+                                    // An active viewer (TSIZE) only while it is
+                                    // on screen: kept hidden while the column
+                                    // shows the asker or another view, it must
+                                    // not hold the PTY at its size.
+                                    inputEnabled={
+                                      active() &&
+                                      reframedState.managerTranscriptShown() &&
+                                      centerView() === 'terminal'
+                                    }
                                     // The form beside it holds the focus.
                                     autoFocus={false}
                                     onOpenFileLink={handleOpenTerminalFileLink}

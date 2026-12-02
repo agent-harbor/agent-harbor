@@ -17,7 +17,8 @@
  * task-details-reframed-terminal-keys.test.tsx. Each xterm is counted by its
  * `.xterm` element. One stand-in is wrapped (a mock, justified):
  * - The stand-in's terminal socket and LLM traffic are wrapped, not replaced:
- *   the wrapper records which session each socket and read is for (the
+ *   the wrapper records which session each socket and read is for, and what
+ *   the page sent on each socket (the
  *   stand-in serves one recording to every session), and serves each
  *   session a different part of the recorded traffic so the test can tell
  *   whose traffic a view shows.
@@ -25,7 +26,7 @@
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
 import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
-import { Suspense } from 'solid-js';
+import { Suspense, createSignal } from 'solid-js';
 import type { InboxItem } from '@agent-harbor/rest-client';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
@@ -92,6 +93,8 @@ function inboxFor(fixture: TaskDetailsFixture): InboxItem[] {
 interface OpenedSocket {
   sessionId: string;
   closed: boolean;
+  /** What the page sent on it, parsed. */
+  sent: Record<string, unknown>[];
 }
 
 function renderPage(
@@ -109,11 +112,16 @@ function renderPage(
       const opened = {
         sessionId: /\/sessions\/([^/]+)\/terminal/.exec(url)?.[1] ?? url,
         closed: false,
+        sent: [] as Record<string, unknown>[],
       };
       sockets.push(opened);
       const socket = createSocket(url);
       return {
         ...socket,
+        send: data => {
+          opened.sent.push(JSON.parse(String(data)) as Record<string, unknown>);
+          socket.send(data);
+        },
         close: () => {
           opened.closed = true;
           socket.close();
@@ -334,5 +342,75 @@ describe('watch only is kept per session (TDP-AREQ26)', () => {
     fireEvent.click(screen.getByTestId('manager-asker-pair-asker'));
     await waitFor(() => expect(managerShown()).toBe(false));
     expect(watchOnlyBox().getAttribute('aria-checked')).toBe('true');
+  });
+});
+
+/**
+ * jsdom lays nothing out, so a terminal pane never has a size and its viewer
+ * reports nothing (TSIZE). This gives every element a size unless it is
+ * hidden (the `hidden` class, as the page hides a kept viewer), the layout
+ * the browser computes; it stands in for layout only, not for the panel.
+ */
+function layOutUnlessHidden(): () => void {
+  const keys = ['offsetWidth', 'offsetHeight', 'clientWidth', 'clientHeight'] as const;
+  const saved = keys.map(
+    key => [key, Object.getOwnPropertyDescriptor(HTMLElement.prototype, key)] as const,
+  );
+  for (const key of keys) {
+    Object.defineProperty(HTMLElement.prototype, key, {
+      configurable: true,
+      get(this: HTMLElement) {
+        if (!this.isConnected || this.closest('.hidden, [hidden]')) return 0;
+        return key.startsWith('offsetW') || key.startsWith('clientW') ? 960 : 480;
+      },
+    });
+  }
+  return () => {
+    for (const [key, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(HTMLElement.prototype, key, descriptor);
+      // `clientWidth` and `clientHeight` are `Element`'s: drop the override.
+      else Reflect.deleteProperty(HTMLElement.prototype, key);
+    }
+  };
+}
+
+describe('a hidden terminal is not an active viewer (TSIZE)', () => {
+  let restoreLayout: () => void = () => undefined;
+  beforeEach(() => {
+    restoreLayout = layOutUnlessHidden();
+  });
+  afterEach(() => restoreLayout());
+
+  it("stops counting the Manager's kept terminal while it is hidden, and on a hidden page", async () => {
+    const fixture = reframedFixture();
+    const [pageShown, setPageShown] = createSignal(true);
+    const { socketsOf } = renderPage(
+      fixture,
+      { openFeedbackId: REFRAMED, active: pageShown },
+      inboxFor(fixture),
+    );
+    await waitFor(() => expect(managerShown()).toBe(true));
+    // The last viewer report on the Manager's socket.
+    const managerViewer = () =>
+      socketsOf(MANAGER)
+        .flatMap(socket => socket.sent)
+        .filter(frame => frame['type'] === 'viewer')
+        .at(-1);
+    await waitFor(() => expect(managerViewer()?.['active']).toBe(true), XTERM_WAIT);
+
+    // The column shows the asker: the Manager's terminal is kept, hidden, and
+    // stops counting.
+    fireEvent.click(screen.getByTestId('manager-asker-pair-asker'));
+    await waitFor(() => expect(managerShown()).toBe(false));
+    await waitFor(() => expect(managerViewer()?.['active']).toBe(false));
+    expect(socketsOf(MANAGER)).toHaveLength(1);
+
+    // Shown again, it counts again; on a hidden page it does not.
+    fireEvent.click(screen.getByRole('button', { name: "Show the Manager's transcript" }));
+    await waitFor(() => expect(managerShown()).toBe(true));
+    await waitFor(() => expect(managerViewer()?.['active']).toBe(true));
+    setPageShown(false);
+    await waitFor(() => expect(managerViewer()?.['active']).toBe(false));
+    expect(socketsOf(MANAGER)).toHaveLength(1);
   });
 });

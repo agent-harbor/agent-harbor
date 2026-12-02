@@ -980,13 +980,14 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
 
       // The keyboard list of the links on screen (TLINK-AREQ5).
       focusTerminal = () => term.focus?.();
-      // Shown after being warm: the same terminal starts taking focus.
+      // Shown after being warm: the same terminal starts taking focus, unless
+      // the form beside it holds the focus (`autoFocus` off).
       runWithOwner(owner, () =>
         createEffect(
           on(
             () => props.inputEnabled !== false,
             enabled => {
-              if (enabled && !readOnly()) term.focus?.();
+              if (enabled && !readOnly() && props.autoFocus !== false) term.focus?.();
             },
             { defer: true },
           ),
