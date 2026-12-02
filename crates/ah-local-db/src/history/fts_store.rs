@@ -373,6 +373,10 @@ pub struct Fts5HistoryStore {
     /// every clone, so a rebuild ([`Self::apply_index_features`]) is seen by
     /// all of them.
     pub(super) index_features: Arc<std::sync::RwLock<super::segments::HistoryIndexFeatures>>,
+    /// Where the segment upgrade's pass is: the last key a step took, so a
+    /// record deferred for size is passed, not found again (0.6.18
+    /// HF-history-wal). Shared by the store's clones.
+    pub(super) upgrade_after: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl std::fmt::Debug for Fts5HistoryStore {
@@ -479,6 +483,7 @@ impl Fts5HistoryStore {
             open_report: Arc::default(),
             repair_report: Arc::default(),
             index_features: Arc::default(),
+            upgrade_after: Arc::default(),
         };
         ensure_wal(&store.pool).await;
         store.ensure_schema().await?;
@@ -497,6 +502,38 @@ impl Fts5HistoryStore {
     /// The underlying pool, for the migration and tests.
     pub fn pool(&self) -> &AnyPool {
         &self.pool
+    }
+
+    /// Start `history.sqlite`'s WAL checkpointer: a passive checkpoint every
+    /// `interval` and the HF10 reset (`crate::wal_reset`), as `daemon.sqlite`
+    /// has ([`crate::Database::spawn_wal_checkpointer`]), recorded under the
+    /// pool label `history` (0.6.18 HF-history-wal). Without it, only SQLite's
+    /// auto-checkpoint ran, inside commits, and nothing ever reset the log:
+    /// production's `history.sqlite-wal` reached 1.44 GiB with the main file
+    /// unchanged for a day. One per process: the server starts it when it
+    /// opens its history store.
+    pub fn spawn_wal_checkpointer(
+        &self,
+        interval: std::time::Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        self.spawn_wal_checkpointer_with(
+            interval,
+            Some(crate::wal_reset::ResetPolicy::production()),
+        )
+    }
+
+    /// [`Self::spawn_wal_checkpointer`] under `reset` (tests set it).
+    pub fn spawn_wal_checkpointer_with(
+        &self,
+        interval: std::time::Duration,
+        reset: Option<crate::wal_reset::ResetPolicy>,
+    ) -> tokio::task::JoinHandle<()> {
+        crate::connection::spawn_wal_checkpointer_on(
+            self.pool.clone(),
+            crate::group_commit::HISTORY_POOL,
+            interval,
+            reset,
+        )
     }
 
     /// Create the schema if it is not already present, and bring the

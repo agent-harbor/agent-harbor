@@ -71,8 +71,77 @@ const IMPORT_EXTENSION_FIELD: &str = "ah_import";
 const THINKING_REASONING: &[u8] = b"session-file:thinking";
 
 /// Sessions a search or an excerpt indexes before it answers; the rest of the
-/// backlog is indexed in the background.
-pub const CATCH_UP_BUDGET: usize = 32;
+/// backlog is indexed in the background. 4, not 32 (0.6.18 HF-history-wal,
+/// agent-upgrades' decision): after the stopgap's deploy every session with
+/// events since 2026-12-01 01:58Z is stale, and each inline rebuild re-reads
+/// its whole recording before the first search answers.
+pub const CATCH_UP_BUDGET: usize = 4;
+
+/// The background catch-up's read rate, bytes of recording per second
+/// (0.6.18 HF-history-wal): each rebuild re-reads its session's whole
+/// recording, and the backlog after the stopgap is every session with
+/// events since 2026-12-01 01:58Z, so it is paced to a constant 8 MiB/s on
+/// production's 4-core host instead of reading as fast as one rebuild can.
+pub const CATCH_UP_BYTES_PER_SEC: u64 = 8 << 20;
+
+/// The rate in force ([`CATCH_UP_BYTES_PER_SEC`]; a test lowers it).
+static CATCH_UP_RATE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(CATCH_UP_BYTES_PER_SEC);
+
+/// Tests only: the background catch-up's byte rate (process-wide).
+#[doc(hidden)]
+pub fn set_catch_up_bytes_per_sec_for_tests(rate: u64) {
+    CATCH_UP_RATE.store(rate.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Paces a run of rebuilds to [`CATCH_UP_RATE`] bytes per second on average:
+/// after each, it sleeps until the bytes read so far are due at the rate.
+struct BytePacer {
+    started: Instant,
+    bytes: u64,
+}
+
+impl BytePacer {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            bytes: 0,
+        }
+    }
+
+    async fn read(&mut self, bytes: u64) {
+        self.bytes += bytes;
+        let rate = CATCH_UP_RATE.load(std::sync::atomic::Ordering::Relaxed) as f64;
+        let due = Duration::from_secs_f64(self.bytes as f64 / rate);
+        if let Some(rest) = due.checked_sub(self.started.elapsed()) {
+            tokio::time::sleep(rest).await;
+        }
+    }
+}
+
+/// The size of `session_id`'s recording, which a rebuild reads whole; 0
+/// without one.
+fn recording_bytes(state: &AppState, session_id: &str) -> u64 {
+    state
+        .config
+        .recordings_dir
+        .as_ref()
+        .and_then(|dir| std::fs::metadata(events_ahr_path(dir, session_id)).ok())
+        .map_or(0, |metadata| metadata.len())
+}
+
+/// The ids of `org_id`'s running sessions: the background catch-up indexes
+/// them first (what users look at now).
+async fn running_session_ids(state: &AppState, org_id: &str) -> HashSet<String> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT id FROM sessions WHERE status = 'running' AND (org_id = ? OR org_id IS NULL)",
+    )
+    .bind(org_id)
+    .fetch_all(state.db.pool())
+    .await
+    .map(|ids| ids.into_iter().collect())
+    .unwrap_or_default()
+}
 
 /// Entry rebuilds that run at once on a server (§4 "How a rebuild writes").
 const MAX_CONCURRENT_REBUILDS: usize = 1;
@@ -116,6 +185,9 @@ pub struct SessionIndexService {
     background: Mutex<HashSet<String>>,
     /// The one rebuild that may run at a time ([`Self::rebuild_turn`]).
     rebuilds: tokio::sync::Semaphore,
+    /// How many rebuilds and segment-upgrade steps run now, and the most
+    /// that ever ran at once ([`Self::index_work_peak`]).
+    index_work: IndexWork,
     /// Sessions with a rebuild scheduled and not yet finished
     /// ([`schedule_rebuild`]): at most one each.
     rebuild_pending: Mutex<HashSet<String>>,
@@ -130,6 +202,35 @@ pub struct SessionIndexService {
     append_queue: Mutex<HashMap<String, QueuedAppend>>,
     #[cfg(feature = "test-support")]
     hooks: Mutex<test_hooks::Hooks>,
+}
+
+/// The index work running now: entry rebuilds and steps of the segment
+/// format upgrade (0.6.18 HF-history-wal, hub-perf-lead's option A). Both
+/// take the rebuild turn, so at most one runs at a time and the background
+/// work costs at most about one core on a hub at its CPU quota. Two atomics,
+/// read by the turn's test.
+#[derive(Default)]
+struct IndexWork {
+    running: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+/// One piece of index work, counted while it lives.
+struct IndexWorkMark<'a>(&'a IndexWork);
+
+impl IndexWork {
+    fn enter(&self) -> IndexWorkMark<'_> {
+        use std::sync::atomic::Ordering;
+        let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(now, Ordering::SeqCst);
+        IndexWorkMark(self)
+    }
+}
+
+impl Drop for IndexWorkMark<'_> {
+    fn drop(&mut self) {
+        self.0.running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// A session's live-append frames waiting for its flusher.
@@ -148,6 +249,7 @@ impl Default for SessionIndexService {
             open_failed_at: Mutex::default(),
             background: Mutex::default(),
             rebuilds: tokio::sync::Semaphore::new(MAX_CONCURRENT_REBUILDS),
+            index_work: IndexWork::default(),
             rebuild_pending: Mutex::default(),
             rebuilding: Mutex::default(),
             append_queue: Mutex::default(),
@@ -166,6 +268,12 @@ impl SessionIndexService {
     /// `None` only if the semaphore was closed, which nothing does.
     pub async fn rebuild_turn(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
         self.rebuilds.acquire().await.ok()
+    }
+
+    /// The most rebuilds and segment-upgrade steps that ever ran at once on
+    /// this server (0.6.18 HF-history-wal): 1 while they take turns.
+    pub fn index_work_peak(&self) -> usize {
+        self.index_work.peak.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -594,7 +702,11 @@ async fn open_index_store(state: &AppState) -> Result<IndexStore, ChatHistoryErr
         ah_local_db::history::open_history_backend_with(store, state.config.history_index_features)
             .await?;
     if let ah_local_db::history::HistoryBackend::Paged(store) = &backend {
-        start_segment_upgrade(store.clone());
+        // `history.sqlite`'s WAL checkpointer (0.6.18 HF-history-wal): this
+        // open runs once per process, and the process cache serves the rest.
+        let _wal_checkpointer =
+            store.spawn_wal_checkpointer(crate::dependencies::HUB_WAL_CHECKPOINT_INTERVAL);
+        start_segment_upgrade(state, store.clone());
     }
     Ok(backend.into_index_with(state.config.history_index_features))
 }
@@ -606,31 +718,76 @@ async fn open_index_store(state: &AppState) -> Result<IndexStore, ChatHistoryErr
 /// formats until the rebuild ends, so it never answers "still opening"
 /// because of it. Nothing when there is no upgrade. A rebuild that fails or
 /// stops (the process ends) resumes on the next open.
-fn start_segment_upgrade(store: ah_local_db::history::Fts5HistoryStore) {
-    tokio::spawn(async move {
-        match store.segment_upgrade_pending().await {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(error) => {
-                warn!(error = %error, "session index: could not read the segment upgrade state");
-                return;
-            }
+/// Count a failed session-index write to `history.sqlite` by `path` and
+/// cause (`ah_hub_history_write_failures_total`, 0.6.18 HF-history-wal):
+/// `busy` when the write lock stayed held past the busy timeout (SQLite's
+/// "database is locked"), `other` otherwise. Before it, such failures were
+/// warn lines outside the journal: production's index took no writes for a
+/// day behind a never-committing upgrade transaction, and nothing counted it.
+fn count_history_write_failure(path: &'static str, error: &dyn std::fmt::Display) {
+    let text = error.to_string().to_ascii_lowercase();
+    let cause = if text.contains("database is locked") || text.contains("busy") {
+        "busy"
+    } else {
+        "other"
+    };
+    ah_hub_metrics::hub().history_write_failures_total.with(&[path, cause]).inc();
+}
+
+fn start_segment_upgrade(state: &AppState, store: ah_local_db::history::Fts5HistoryStore) {
+    let service = Arc::clone(&state.session_index);
+    tokio::spawn(async move { run_segment_upgrade(&service, &store).await });
+}
+
+/// The segment format upgrade, run to its end: each step takes the rebuild
+/// turn (0.6.18 HF-history-wal, hub-perf-lead's option A), so it alternates
+/// with the session index's rebuilds (a catch-up, a finalize) instead of
+/// running beside them. Production's upgrade had run unpaced beside every
+/// rebuild: with the catch-up stopgap's backlog the two would take about two
+/// cores of the hub's three-core quota.
+async fn run_segment_upgrade(
+    service: &SessionIndexService,
+    store: &ah_local_db::history::Fts5HistoryStore,
+) {
+    match store.segment_upgrade_pending().await {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            warn!(error = %error, "session index: could not read the segment upgrade state");
+            return;
         }
-        let started = Instant::now();
-        info!("session index: rebuilding the records of the previous segment format");
-        match store.finish_segment_upgrade().await {
-            Ok(done) => info!(
-                records = done.records,
-                segments = done.segments,
-                elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                "session index: segment format upgrade finished"
-            ),
-            Err(error) => warn!(
+    }
+    let started = Instant::now();
+    info!("session index: rebuilding the records of the previous segment format");
+    // 0.6.18 HF-history-wal: done / deferred / left, from one count at the
+    // start (the upgrade's partial index) and each step's totals.
+    let gauge = &ah_hub_metrics::hub().history_segment_upgrade_records;
+    let left_at_start = store.segment_upgrade_records_left().await.unwrap_or(0);
+    gauge.with(&["left"]).set(left_at_start as f64);
+    gauge.with(&["done"]).set(0.0);
+    gauge.with(&["deferred"]).set(0.0);
+    let progress = |total: &ah_local_db::history::SegmentUpgradeStep| {
+        gauge.with(&["done"]).set(total.records as f64);
+        gauge.with(&["deferred"]).set(total.deferred as f64);
+        let left = left_at_start.saturating_sub(total.records + total.deferred);
+        gauge.with(&["left"]).set(left as f64);
+    };
+    let turn = move || async move { (service.rebuild_turn().await, service.index_work.enter()) };
+    match store.finish_segment_upgrade_in_turns(turn, progress).await {
+        Ok(done) => info!(
+            records = done.records,
+            segments = done.segments,
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "session index: segment format upgrade finished"
+        ),
+        Err(error) => {
+            count_history_write_failure("upgrade", &error);
+            warn!(
                 error = %error,
                 "session index: the segment format upgrade stopped; the next open resumes it"
-            ),
+            );
         }
-    });
+    }
 }
 
 /// The store for eager indexing, or `None` when eager indexing is off or the
@@ -1084,6 +1241,7 @@ pub async fn index_session_full(
     #[cfg(feature = "test-support")]
     state.session_index.observe_turn_wait(session_id);
     let _turn = state.session_index.rebuild_turn().await;
+    let _work = state.session_index.index_work.enter();
     let row = row_metadata(state, org_id, session_id, has_session_row).await?;
     let events_path =
         state.config.recordings_dir.as_ref().map(|dir| events_ahr_path(dir, session_id));
@@ -1514,6 +1672,7 @@ pub async fn index_appended_frames(
             schedule_rebuild(state, org_id, session_id);
         }
         Err(error) => {
+            count_history_write_failure("append", &error);
             warn!(session_id, error = %error, "session index: appending events failed");
         }
     }
@@ -1595,6 +1754,7 @@ async fn create_entry_from_frames(
         session_id: session_id.to_string(),
     };
     let _turn = state.session_index.rebuild_turn().await;
+    let _work = state.session_index.index_work.enter();
     let created: IndexResult<bool> = async {
         let exists = {
             let mut tx = state.db.begin_tenant_tx(org_id).await?;
@@ -1659,6 +1819,7 @@ pub async fn index_finalized_recording(state: &AppState, org_id: &str, session_i
         return;
     };
     if let Err(error) = index_session_full(state, &store, org_id, session_id, true).await {
+        count_history_write_failure("rebuild", &error);
         warn!(session_id, error = %error, "session index: indexing a finalized recording failed");
     }
 }
@@ -1758,6 +1919,7 @@ pub async fn catch_up(state: &AppState, org_id: &str, budget: usize) -> IndexRes
         )
         .await
         {
+            count_history_write_failure("rebuild", &error);
             warn!(session_id = %item.session_id, error = %error, "session index: catch-up failed");
         }
     }
@@ -1804,6 +1966,7 @@ pub async fn catch_up_unlisted(state: &AppState, org_id: &str, budget: usize) ->
         )
         .await
         {
+            count_history_write_failure("rebuild", &error);
             warn!(session_id = %item.session_id, error = %error, "session index: catch-up failed");
         }
     }
@@ -1875,7 +2038,7 @@ fn spawn_background_catch_up(state: &AppState, store: IndexStore, org_id: &str) 
     tokio::spawn(tracing::Instrument::instrument(
         async move {
             let started = Instant::now();
-            let total = backlog(
+            let mut initial = backlog(
                 &state,
                 &store,
                 &org_id,
@@ -1883,26 +2046,38 @@ fn spawn_background_catch_up(state: &AppState, store: IndexStore, org_id: &str) 
                 CATCH_UP_COUNT_LIMIT,
             )
             .await
-            .map(|items| items.len())
-            .unwrap_or(0);
+            .unwrap_or_default();
+            let total = initial.len();
             info!(org_id = %org_id, backlog = total, "session index: background catch-up started");
+            // Running sessions first (0.6.18 HF-history-wal), the rest in the
+            // backlog's order (most recently started first).
+            let running = running_session_ids(&state, &org_id).await;
+            initial.sort_by_key(|item| !running.contains(&item.session_id));
+            let mut pacer = BytePacer::new();
             let mut tried: HashSet<String> = HashSet::new();
             let (mut indexed, mut failed) = (0usize, 0usize);
             let mut left = 0usize;
+            let mut first = Some(initial);
             loop {
-                let batch = match backlog(
-                    &state,
-                    &store,
-                    &org_id,
-                    SessionIndexBacklogScope::MissingOrStale,
-                    BACKGROUND_BATCH + tried.len(),
-                )
-                .await
-                {
-                    Ok(batch) => batch,
-                    Err(error) => {
-                        warn!(error = %error, "session index: background catch-up stopped");
-                        break;
+                // The whole backlog as it started, running sessions first; then
+                // batches, for what became stale meanwhile.
+                let batch = if let Some(initial) = first.take() {
+                    initial
+                } else {
+                    match backlog(
+                        &state,
+                        &store,
+                        &org_id,
+                        SessionIndexBacklogScope::MissingOrStale,
+                        BACKGROUND_BATCH + tried.len(),
+                    )
+                    .await
+                    {
+                        Ok(batch) => batch,
+                        Err(error) => {
+                            warn!(error = %error, "session index: background catch-up stopped");
+                            break;
+                        }
                     }
                 };
                 let batch_len = batch.len();
@@ -1931,9 +2106,12 @@ fn spawn_background_catch_up(state: &AppState, store: IndexStore, org_id: &str) 
                         Ok(()) => indexed += 1,
                         Err(error) => {
                             failed += 1;
+                            count_history_write_failure("rebuild", &error);
                             warn!(session_id = %item.session_id, error = %error, "session index: background catch-up failed");
                         }
                     }
+                    // Paced by the recording it read (0.6.18 HF-history-wal).
+                    pacer.read(recording_bytes(&state, &item.session_id)).await;
                     tried.insert(item.session_id);
                     left = total.saturating_sub(tried.len());
                     if tried.len().is_multiple_of(CATCH_UP_PROGRESS_EVERY) {
@@ -2053,6 +2231,293 @@ mod tests {
         ) -> ah_local_db::chat_history::ChatHistoryResult<ah_local_db::SymmetricKey> {
             Ok(ah_local_db::SymmetricKey::from_bytes([0x23; 32]))
         }
+    }
+
+    /// A server with a recordings directory, `n` running sessions each with
+    /// a recording of about `kib` KiB, none indexed: the catch-up's backlog.
+    async fn state_with_recordings(
+        dir: &std::path::Path,
+        prefix: &str,
+        n: usize,
+        kib: usize,
+    ) -> (AppState, Vec<String>, u64) {
+        let config = crate::ServerConfig {
+            deployment_mode: DeploymentMode::SingleUser,
+            recordings_dir: Some(dir.to_path_buf()),
+            ..crate::ServerConfig::default()
+        };
+        let mut state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        state.chat_history_keys = Arc::new(FixedKey);
+        let writers = crate::ahr_events::AhrEventWriterRegistry::new(
+            dir.to_path_buf(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        let mut ids = Vec::new();
+        let mut bytes = 0;
+        for i in 0..n {
+            let id = format!("{prefix}-0000-4000-8000-{i:012}");
+            sqlx::query("INSERT INTO sessions (id, status, started_at) VALUES (?, 'running', ?)")
+                .bind(&id)
+                .bind(format!("2026-11-20T00:{i:02}:00Z"))
+                .execute(state.db.pool())
+                .await
+                .expect("session row");
+            // Text that does not compress away, in batches of events.
+            let mut written = 0;
+            let mut seq = 0u64;
+            while written < kib * 1024 {
+                let events: Vec<ah_rest_api_contract::SessionEvent> = (0..64)
+                    .map(|j| {
+                        seq += 1;
+                        let text: String = (0..40)
+                            .map(|k| {
+                                format!("w{:x} ", (seq * 7919 + j * 31 + k * 104_729) % 1_000_003)
+                            })
+                            .collect();
+                        ah_rest_api_contract::SessionEvent::log(
+                            ah_rest_api_contract::SessionLogLevel::Info,
+                            text,
+                            None,
+                            seq * 1_000_000,
+                        )
+                    })
+                    .collect();
+                writers.append_events(&id, &events).expect("recording");
+                written =
+                    std::fs::metadata(events_ahr_path(dir, &id)).map_or(0, |m| m.len() as usize);
+            }
+            writers.flush_session(&id);
+            bytes += std::fs::metadata(events_ahr_path(dir, &id)).map_or(0, |m| m.len());
+            ids.push(id);
+        }
+        (state, ids, bytes)
+    }
+
+    async fn wait_for_background(state: &AppState, org: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        while state
+            .session_index
+            .background
+            .lock()
+            .map(|running| running.contains(org))
+            .unwrap_or(false)
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the background catch-up never finished"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// 0.6.18 HF-history-wal (agent-upgrades' decision for hub-hff4): the
+    /// background catch-up reads recordings at a constant rate of bytes per
+    /// second (`CATCH_UP_BYTES_PER_SEC`, 8 MiB/s on production, the on-disk
+    /// recording bytes each rebuild reads whole), so the backlog the stopgap
+    /// leaves (every session with events since 2026-12-01 01:58Z: 8.80 GiB of
+    /// recordings) does not become a read storm. Here at 8 KiB/s over 192 KiB
+    /// (six 32 KiB recordings), the observed rate stays within 10% of it. The
+    /// rate is set well below what the rebuilds reach unpaced in a debug test
+    /// build (~40 KB/s measured on a loaded host), so pacing binds.
+    ///
+    /// Revert check: no pacing (`BytePacer::read` returns at once), and the
+    /// observed rate is far above the rate.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(catch_up_rate)]
+    async fn the_background_catch_up_reads_recordings_at_its_byte_rate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, ids, bytes) = state_with_recordings(dir.path(), "7a0c5e1f", 6, 32).await;
+        let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+        const RATE: u64 = 8 << 10;
+        set_catch_up_bytes_per_sec_for_tests(RATE);
+        let started = Instant::now();
+        catch_up(&state, &org, 0).await.expect("catch-up");
+        wait_for_background(&state, &org).await;
+        let elapsed = started.elapsed();
+        set_catch_up_bytes_per_sec_for_tests(CATCH_UP_BYTES_PER_SEC);
+        assert!(
+            bytes >= 192 << 10,
+            "the backlog's recordings: {bytes} bytes"
+        );
+        let observed = bytes as f64 / elapsed.as_secs_f64();
+        assert!(
+            observed <= RATE as f64 * 1.1,
+            "the catch-up read {bytes} bytes of {} recordings in {elapsed:?}: {observed:.0} B/s, \
+             over the rate {RATE} B/s by more than 10%",
+            ids.len()
+        );
+        // Every session was indexed: nothing is left stale.
+        let store = index_store(&state).await.expect("store");
+        let left = backlog(
+            &state,
+            &store,
+            &org,
+            SessionIndexBacklogScope::MissingOrStale,
+            100,
+        )
+        .await
+        .expect("backlog");
+        assert!(
+            left.is_empty(),
+            "left: {:?}",
+            left.iter().map(|item| &item.session_id).collect::<Vec<_>>()
+        );
+    }
+
+    /// 0.6.18 HF-history-wal, hub-perf-lead's option A: the segment format
+    /// upgrade takes the rebuild turn for each of its steps, so with a
+    /// catch-up and the upgrade both pending, at most one of them runs at
+    /// any instant (the server's index-work peak stays 1), and both finish.
+    /// Production's upgrade ran beside every rebuild: with the stopgap's
+    /// catch-up backlog that is about two cores of the hub's three-core
+    /// quota, where taking turns keeps the background work to about one.
+    ///
+    /// Here `history.sqlite` holds 192 records in the previous segment
+    /// format (three upgrade steps of 64) and six sessions with 64 KiB
+    /// recordings are missing from the index; the upgrade and the catch-up
+    /// start together.
+    ///
+    /// Revert check: the upgrade's steps run outside the turn, and the peak
+    /// shows the two running at once.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(catch_up_rate)]
+    async fn the_segment_upgrade_and_the_catch_up_take_turns() {
+        const RECORDS: usize = 192;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let recordings = dir.path().join("recordings");
+        std::fs::create_dir_all(&recordings).expect("recordings dir");
+        let (state, ids, _) = state_with_recordings(&recordings, "7a0c5e22", 6, 64).await;
+        let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+        // A history.sqlite being upgraded: records written, then rewritten in
+        // the previous segment format, and opened again.
+        let path = dir.path().join("history.sqlite");
+        let key = || ah_local_db::SymmetricKey::from_bytes([0x5A; 32]);
+        let store = ah_local_db::history::Fts5HistoryStore::open(&path, key())
+            .await
+            .expect("history.sqlite");
+        let mut conn = state.db.pool().acquire().await.expect("conn");
+        for n in 0..RECORDS {
+            let doc = ah_local_db::SessionIndexDocument {
+                org_id: org.clone(),
+                session_id: format!("00000000-0000-4000-8000-{n:012}"),
+                metadata: ah_local_db::SessionIndexMetadata {
+                    title: format!("Upgraded {n}"),
+                    agent: "codex".to_string(),
+                    created_at: "2026-11-01T10:00:00Z".to_string(),
+                    updated_at: "2026-11-02T11:00:00Z".to_string(),
+                    ..ah_local_db::SessionIndexMetadata::default()
+                },
+                entries: vec![ah_local_db::SessionIndexEntry {
+                    event_idx: Some(1),
+                    kind: ah_local_db::IndexedTurnKind::UserMessage,
+                    text: format!("the heron waded the estuary {n}"),
+                    created_at: None,
+                }],
+                urls: Vec::new(),
+                source_seq: 1,
+            };
+            store.replace_session_index(&mut conn, &doc).await.expect("a record");
+        }
+        drop(conn);
+        store
+            .rewrite_in_previous_segment_format_for_tests()
+            .await
+            .expect("the previous format");
+        drop(store);
+        let store = ah_local_db::history::Fts5HistoryStore::open(&path, key())
+            .await
+            .expect("reopen history.sqlite");
+        assert!(store.segment_upgrade_pending().await.expect("pending"));
+        assert_eq!(
+            store.segment_upgrade_records_left().await.expect("left"),
+            RECORDS as u64
+        );
+        *state.session_index.store.lock().await = Some(Arc::new(store.clone()) as IndexStore);
+        assert_eq!(state.session_index.index_work_peak(), 0);
+
+        // Both at once: the upgrade, and a catch-up of the six sessions.
+        set_catch_up_bytes_per_sec_for_tests(u64::MAX / 2);
+        let upgrade = {
+            let (service, store) = (Arc::clone(&state.session_index), store.clone());
+            tokio::spawn(async move { run_segment_upgrade(&service, &store).await })
+        };
+        catch_up(&state, &org, 0).await.expect("catch-up");
+        wait_for_background(&state, &org).await;
+        tokio::time::timeout(Duration::from_secs(120), upgrade)
+            .await
+            .expect("the upgrade finished")
+            .expect("the upgrade task");
+        set_catch_up_bytes_per_sec_for_tests(CATCH_UP_BYTES_PER_SEC);
+
+        // Both finished.
+        assert_eq!(
+            store.segment_upgrade_records_left().await.expect("left"),
+            0,
+            "the upgrade rebuilt every record"
+        );
+        assert!(!store.segment_upgrade_pending().await.expect("pending"));
+        let index: IndexStore = Arc::new(store.clone());
+        let left = backlog(
+            &state,
+            &index,
+            &org,
+            SessionIndexBacklogScope::MissingOrStale,
+            100,
+        )
+        .await
+        .expect("backlog");
+        assert!(
+            left.is_empty(),
+            "the catch-up indexed all {} sessions; left: {:?}",
+            ids.len(),
+            left.iter().map(|item| &item.session_id).collect::<Vec<_>>()
+        );
+        // Never both at once.
+        assert_eq!(
+            state.session_index.index_work_peak(),
+            1,
+            "at most one rebuild or upgrade step ran at any instant"
+        );
+    }
+
+    /// 0.6.18 HF-history-wal: a search indexes at most `CATCH_UP_BUDGET` (4)
+    /// stale sessions before it answers; the rest is the background's. The
+    /// background is held (already running for the tenant) so what the
+    /// search itself did is counted.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(catch_up_rate)]
+    async fn a_search_rebuilds_at_most_four_stale_sessions_inline() {
+        assert_eq!(CATCH_UP_BUDGET, 4);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, ids, _) = state_with_recordings(dir.path(), "7a0c5e20", 10, 16).await;
+        let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+        state.session_index.background.lock().expect("background").insert(org.clone());
+        let store = index_store(&state).await.expect("store");
+        let stale = |state: &AppState| {
+            let (state, store, org) = (state.clone(), store.clone(), org.clone());
+            async move {
+                backlog(
+                    &state,
+                    &store,
+                    &org,
+                    SessionIndexBacklogScope::MissingOrStale,
+                    100,
+                )
+                .await
+                .expect("backlog")
+                .len()
+            }
+        };
+        assert_eq!(stale(&state).await, ids.len());
+        catch_up(&state, &org, CATCH_UP_BUDGET).await.expect("catch-up");
+        assert_eq!(
+            ids.len() - stale(&state).await,
+            CATCH_UP_BUDGET,
+            "the search rebuilt exactly the budget inline"
+        );
     }
 
     /// The background catch-up reports its progress: how many sessions it

@@ -128,6 +128,11 @@ pub struct HubMetrics {
     // The cache-warmth tracker's size (0.6.18 HF-warmth2).
     pub cache_warmth_tracked_sessions: Family<Gauge>,
     pub cache_warmth_tracked_requests: Family<Gauge>,
+    pub cache_warmth_allocator_trims_total: Family<Counter>,
+    pub cache_warmth_install_queue_depth: Family<Gauge>,
+    pub cache_warmth_install_queue_events: Family<Gauge>,
+    pub allocator_trim_seconds: Family<Histogram>,
+    pub allocator_trims_skipped_total: Family<Counter>,
     // The session store's in-memory event cache (HF-mem, 0.6.18).
     pub session_event_cache_sessions: Family<Gauge>,
     pub session_event_cache_events: Family<Gauge>,
@@ -138,6 +143,9 @@ pub struct HubMetrics {
     pub wait_state_operator_wait_checks_total: Family<Counter>,
     pub wait_state_operator_wait_check_bytes_total: Family<Counter>,
     pub wait_state_sweep_sessions: Family<Gauge>,
+    // history.sqlite's segment upgrade and its writes (0.6.18 HF-history-wal).
+    pub history_segment_upgrade_records: Family<Gauge>,
+    pub history_write_failures_total: Family<Counter>,
     /// Sampling callbacks run before each render.
     pub collectors: Collectors,
 }
@@ -436,6 +444,40 @@ impl HubMetrics {
                 &[],
                 Gauge::default,
             ),
+            cache_warmth_allocator_trims_total: Family::new(
+                "ah_hub_cache_warmth_allocator_trims_total",
+                "Times the cache-warmth tracker gave the allocator's free memory back to the \
+                 system after installing a large history (HF-hydrate-bound).",
+                &[],
+                Counter::default,
+            ),
+            cache_warmth_install_queue_depth: Family::new(
+                "ah_hub_cache_warmth_install_queue_depth",
+                "Cache-warmth installs waiting for the tracker's worker, each holding a whole \
+                 history read (HF-hydrate-bound).",
+                &[],
+                Gauge::default,
+            ),
+            cache_warmth_install_queue_events: Family::new(
+                "ah_hub_cache_warmth_install_queue_events",
+                "History events the waiting cache-warmth installs hold (HF-hydrate-bound).",
+                &[],
+                Gauge::default,
+            ),
+            allocator_trim_seconds: Family::new(
+                "ah_hub_allocator_trim_seconds",
+                "Duration of one malloc_trim(0) (HF-hydrate-bound): it walks every arena chunk \
+                 under the arena lock, stalling allocation meanwhile.",
+                &[],
+                || Histogram::new(JOB_BOUNDS),
+            ),
+            allocator_trims_skipped_total: Family::new(
+                "ah_hub_allocator_trims_skipped_total",
+                "Allocator trims the cache-warmth tracker was due but skipped, by reason (rss: the \
+                 process's resident memory under the safety valve's threshold; HF-hydrate-bound).",
+                &["reason"],
+                Counter::default,
+            ),
             account_limits_view_stale_serves_total: Family::new(
                 "ah_hub_account_limits_view_stale_serves_total",
                 "Reads of the account limits answered from a view without this process's \
@@ -490,6 +532,21 @@ impl HubMetrics {
                  row was written meanwhile, no replay; overtaken; unreadable), and ids the full \
                  queue dropped (dropped: the oldest, derived on a later read).",
                 &["result"],
+                Counter::default,
+            ),
+            history_segment_upgrade_records: Family::new(
+                "ah_hub_history_segment_upgrade_records",
+                "history.sqlite's segment-format upgrade, by state: done (rebuilt this process), \
+                 deferred (too large for one transaction, left in the previous format), left (not \
+                 reached yet).",
+                &["state"],
+                Gauge::default,
+            ),
+            history_write_failures_total: Family::new(
+                "ah_hub_history_write_failures_total",
+                "Session-index writes to history.sqlite that failed, by path (append, rebuild, \
+                 upgrade) and cause (busy: the write lock was held past the busy timeout; other).",
+                &["path", "cause"],
                 Counter::default,
             ),
             wait_state_operator_wait_checks_total: Family::new(
@@ -627,6 +684,11 @@ impl HubMetrics {
             &self.ended_cards_dropped_total,
             &self.cache_warmth_tracked_sessions,
             &self.cache_warmth_tracked_requests,
+            &self.cache_warmth_allocator_trims_total,
+            &self.cache_warmth_install_queue_depth,
+            &self.cache_warmth_install_queue_events,
+            &self.allocator_trim_seconds,
+            &self.allocator_trims_skipped_total,
             &self.account_limits_view_rebuilds_total,
             &self.account_limits_view_wait_seconds,
             &self.account_limits_view_probes_total,
@@ -640,6 +702,8 @@ impl HubMetrics {
             &self.wait_state_operator_wait_checks_total,
             &self.wait_state_operator_wait_check_bytes_total,
             &self.wait_state_sweep_sessions,
+            &self.history_segment_upgrade_records,
+            &self.history_write_failures_total,
             &BuildInfo,
         ]
     }

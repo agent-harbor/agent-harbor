@@ -279,11 +279,26 @@ pub(crate) async fn insert_segments(
     ranges: &[SegmentRange],
 ) -> ChatHistoryResult<usize> {
     // A range left as it is keeps its format: a record still in the previous
-    // format is rebuilt first, so it is never split across the two.
+    // format is rebuilt first, so it is never split across the two. A record
+    // too large to rebuild in one transaction (0.6.18 HF-history-wal,
+    // `UPGRADE_RECORD_MAX_FRAME_BYTES`) is not: its new segments are written
+    // in the previous format too, so it stays in one format, in that one.
+    let mut keep_previous = false;
     if super::fts_segment_upgrade::is_previous(conn, session_id).await? {
-        super::fts_segment_upgrade::upgrade_record(conn, features, session_id, title, turns, kinds)
+        if super::fts_segment_upgrade::deferred_for_size(conn, session_id).await? {
+            keep_previous = true;
+        } else {
+            super::fts_segment_upgrade::upgrade_record(
+                conn, features, session_id, title, turns, kinds,
+            )
             .await?;
+        }
     }
+    let format = if keep_previous {
+        super::fts_segment_upgrade::PREVIOUS_FORMAT
+    } else {
+        super::segments::SEGMENT_FORMAT
+    };
     let mut added = 0usize;
     let mut vocabulary = BTreeSet::new();
     for range in ranges {
@@ -297,7 +312,7 @@ pub(crate) async fn insert_segments(
         .bind(source)
         .bind(i64::from(range.start))
         .bind(i64::from(range.end))
-        .bind(i64::from(super::segments::SEGMENT_FORMAT))
+        .bind(i64::from(format))
         .execute(&mut *conn)
         .await?;
         if inserted.rows_affected() == 0 {
@@ -311,8 +326,15 @@ pub(crate) async fn insert_segments(
                 .await?
                 .try_get("seg")?;
         let text = render_segment(title, turns, *range, features);
-        let words = render_segment_words(title, turns, kinds, *range, features);
-        index_text(conn, features, seg, &text, &words).await?;
+        if keep_previous {
+            // The full-trigram row (the same in both formats) and the
+            // previous format's one word row of the segment's whole text.
+            index_text(conn, features, seg, &text, &[]).await?;
+            super::fts_segment_upgrade::insert_previous_word_row(conn, seg, &text).await?;
+        } else {
+            let words = render_segment_words(title, turns, kinds, *range, features);
+            index_text(conn, features, seg, &text, &words).await?;
+        }
         if features.vocabulary_trigrams {
             vocabulary_words(&text.title, &mut vocabulary);
             vocabulary_words(&text.body, &mut vocabulary);
@@ -346,8 +368,18 @@ pub(crate) async fn delete_segments(
     // rebuilds it first, so it is never split across the two formats.
     let mut previous = super::fts_segment_upgrade::is_previous(conn, session_id).await?;
     if previous {
-        let all = limit >= rows.len() && rows.iter().all(|(_, range)| remove(*range));
-        if !all {
+        // Whether the caller removes EVERY segment, over however many calls
+        // its `limit` takes (0.6.18 HF-history-wal): a batched replace
+        // (`replace_entry_in_batches`) removes them all a batch at a time, and
+        // removing format-2 segments never splits a record; nothing new is
+        // written until none is left. With `limit >= rows.len()` here, its
+        // first batch of any multi-batch format-2 record rebuilt the WHOLE
+        // record first, in that batch's one transaction.
+        let all = rows.iter().all(|(_, range)| remove(*range));
+        // A record too large to rebuild in one transaction (0.6.18
+        // HF-history-wal) stays in the previous format: its removed segments
+        // go as a whole record's do, their previous word rows left behind.
+        if !all && !super::fts_segment_upgrade::deferred_for_size(conn, session_id).await? {
             super::fts_segment_upgrade::upgrade_record(
                 conn, features, session_id, title, turns, kinds,
             )

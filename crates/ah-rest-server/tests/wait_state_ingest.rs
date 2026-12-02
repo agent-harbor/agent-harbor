@@ -151,8 +151,8 @@ async fn settled_row(state: &AppState) -> Option<SessionWaitStateRecord> {
         .await
         .expect("fold the recordings");
     if let Some(source) = ah_rest_server::wait_state::history_source(state) {
-        let mut skipped = std::collections::HashSet::new();
-        while ah_rest_server::wait_state::backfill_pass(state.db.pool(), &source, &mut skipped)
+        let mut backfill = ah_rest_server::wait_state::Backfill::for_server(state);
+        while ah_rest_server::wait_state::backfill_pass(state.db.pool(), &source, &mut backfill)
             .await
             .expect("a backfill pass")
             .found_work()

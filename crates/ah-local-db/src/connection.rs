@@ -1941,6 +1941,106 @@ fn sqlite_read_only_pool(connect_options: AnyConnectOptions, key: Option<Databas
 
 /// The WAL file of `pool`'s main database (`<file>-wal`), from
 /// `PRAGMA database_list`; `None` for an in-memory database.
+/// The WAL checkpointer of [`Database::spawn_wal_checkpointer`] on any SQLite
+/// file pool `pool`, its checkpoints and resets recorded under the pool label
+/// `label` (`ah_hub_db_checkpoint_*`, `ah_hub_db_wal_bytes`): a passive
+/// checkpoint every `interval`, and a `TRUNCATE` reset under `reset`. The
+/// task ends when the pool closes. 0.6.18 HF-history-wal: `history.sqlite`'s
+/// own pool ([`crate::history::Fts5HistoryStore::spawn_wal_checkpointer`])
+/// had none, and production's history WAL reached 1.44 GiB with its main
+/// file not checkpointed for a day.
+pub fn spawn_wal_checkpointer_on(
+    pool: AnyPool,
+    label: &'static str,
+    interval: Duration,
+    reset: Option<crate::wal_reset::ResetPolicy>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let wal_path = sqlite_wal_path(&pool).await;
+        let mut schedule = reset
+            .map(|policy| crate::wal_reset::ResetSchedule::new(policy, std::time::Instant::now()));
+        let mut ticks = tokio::time::interval(interval);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticks.tick().await;
+        loop {
+            ticks.tick().await;
+            if pool.is_closed() {
+                return;
+            }
+            let started = std::time::Instant::now();
+            let outcome = crate::wal_reset::checkpoint(&pool, "PASSIVE").await;
+            let elapsed = started.elapsed();
+            let wal_bytes = wal_path
+                .as_deref()
+                .and_then(|path| std::fs::metadata(path).ok())
+                .map_or(0, |metadata| metadata.len());
+            let row = outcome.as_ref().copied().unwrap_or_default();
+            // Recorded as `ah_hub_db_checkpoint_duration_seconds`, the
+            // frames, and `ah_hub_db_wal_bytes` by the subscriber's
+            // metrics layer (`crate::group_commit`).
+            tracing::trace!(
+                target: crate::PERF_TARGET,
+                event = crate::group_commit::DB_CHECKPOINT_EVENT,
+                pool = label,
+                mode = "passive",
+                elapsed_secs = elapsed.as_secs_f64(),
+                ok = outcome.is_ok(),
+                busy = row.busy,
+                log = row.log,
+                checkpointed = row.checkpointed,
+                wal_bytes,
+                "SQLite WAL checkpoint"
+            );
+            match &outcome {
+                Ok(_) if elapsed >= Duration::from_secs(1) => tracing::info!(
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    "SQLite passive WAL checkpoint was slow"
+                ),
+                Ok(_) => {}
+                Err(error) => tracing::debug!(%error, "SQLite passive WAL checkpoint failed"),
+            }
+            let Some(schedule) = schedule.as_mut() else {
+                continue;
+            };
+            if !schedule.due(std::time::Instant::now(), wal_bytes) {
+                continue;
+            }
+            let started = std::time::Instant::now();
+            let outcome = crate::wal_reset::reset(&pool).await;
+            let elapsed = started.elapsed();
+            let row = outcome.as_ref().copied().unwrap_or_default();
+            let reset = match &outcome {
+                Ok(row) if row.reset() => "ok",
+                Ok(_) => "busy",
+                Err(_) => "error",
+            };
+            schedule.record(std::time::Instant::now(), reset == "ok");
+            let wal_after = wal_path
+                .as_deref()
+                .and_then(|path| std::fs::metadata(path).ok())
+                .map_or(0, |metadata| metadata.len());
+            tracing::trace!(
+                target: crate::PERF_TARGET,
+                event = crate::group_commit::DB_CHECKPOINT_EVENT,
+                pool = label,
+                mode = "truncate",
+                elapsed_secs = elapsed.as_secs_f64(),
+                ok = outcome.is_ok(),
+                busy = row.busy,
+                log = row.log,
+                checkpointed = row.checkpointed,
+                wal_bytes = wal_after,
+                reset,
+                backoff_secs = schedule.backoff().as_secs_f64(),
+                "SQLite WAL reset"
+            );
+            if let Err(error) = &outcome {
+                tracing::debug!(%error, "SQLite WAL reset failed");
+            }
+        }
+    })
+}
+
 async fn sqlite_wal_path(pool: &AnyPool) -> Option<std::path::PathBuf> {
     use sqlx::Row;
     let rows = sqlx::query("PRAGMA database_list").fetch_all(pool).await.ok()?;
@@ -2807,92 +2907,12 @@ impl Database {
         if self.backend != DatabaseBackend::Sqlite || self.sqlite_read_pool.is_none() {
             return None;
         }
-        let pool = self.pool.clone();
-        Some(tokio::spawn(async move {
-            let wal_path = sqlite_wal_path(&pool).await;
-            let mut schedule = reset.map(|policy| {
-                crate::wal_reset::ResetSchedule::new(policy, std::time::Instant::now())
-            });
-            let mut ticks = tokio::time::interval(interval);
-            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            ticks.tick().await;
-            loop {
-                ticks.tick().await;
-                if pool.is_closed() {
-                    return;
-                }
-                let started = std::time::Instant::now();
-                let outcome = crate::wal_reset::checkpoint(&pool, "PASSIVE").await;
-                let elapsed = started.elapsed();
-                let wal_bytes = wal_path
-                    .as_deref()
-                    .and_then(|path| std::fs::metadata(path).ok())
-                    .map_or(0, |metadata| metadata.len());
-                let row = outcome.as_ref().copied().unwrap_or_default();
-                // Recorded as `ah_hub_db_checkpoint_duration_seconds`, the
-                // frames, and `ah_hub_db_wal_bytes` by the subscriber's
-                // metrics layer (`crate::group_commit`).
-                tracing::trace!(
-                    target: crate::PERF_TARGET,
-                    event = crate::group_commit::DB_CHECKPOINT_EVENT,
-                    pool = crate::group_commit::MAIN_POOL,
-                    mode = "passive",
-                    elapsed_secs = elapsed.as_secs_f64(),
-                    ok = outcome.is_ok(),
-                    busy = row.busy,
-                    log = row.log,
-                    checkpointed = row.checkpointed,
-                    wal_bytes,
-                    "SQLite WAL checkpoint"
-                );
-                match &outcome {
-                    Ok(_) if elapsed >= Duration::from_secs(1) => tracing::info!(
-                        elapsed_ms = elapsed.as_millis() as u64,
-                        "SQLite passive WAL checkpoint was slow"
-                    ),
-                    Ok(_) => {}
-                    Err(error) => tracing::debug!(%error, "SQLite passive WAL checkpoint failed"),
-                }
-                let Some(schedule) = schedule.as_mut() else {
-                    continue;
-                };
-                if !schedule.due(std::time::Instant::now(), wal_bytes) {
-                    continue;
-                }
-                let started = std::time::Instant::now();
-                let outcome = crate::wal_reset::reset(&pool).await;
-                let elapsed = started.elapsed();
-                let row = outcome.as_ref().copied().unwrap_or_default();
-                let reset = match &outcome {
-                    Ok(row) if row.reset() => "ok",
-                    Ok(_) => "busy",
-                    Err(_) => "error",
-                };
-                schedule.record(std::time::Instant::now(), reset == "ok");
-                let wal_after = wal_path
-                    .as_deref()
-                    .and_then(|path| std::fs::metadata(path).ok())
-                    .map_or(0, |metadata| metadata.len());
-                tracing::trace!(
-                    target: crate::PERF_TARGET,
-                    event = crate::group_commit::DB_CHECKPOINT_EVENT,
-                    pool = crate::group_commit::MAIN_POOL,
-                    mode = "truncate",
-                    elapsed_secs = elapsed.as_secs_f64(),
-                    ok = outcome.is_ok(),
-                    busy = row.busy,
-                    log = row.log,
-                    checkpointed = row.checkpointed,
-                    wal_bytes = wal_after,
-                    reset,
-                    backoff_secs = schedule.backoff().as_secs_f64(),
-                    "SQLite WAL reset"
-                );
-                if let Err(error) = &outcome {
-                    tracing::debug!(%error, "SQLite WAL reset failed");
-                }
-            }
-        }))
+        Some(spawn_wal_checkpointer_on(
+            self.pool.clone(),
+            crate::group_commit::MAIN_POOL,
+            interval,
+            reset,
+        ))
     }
 
     /// The account limits tables' change notification of this database

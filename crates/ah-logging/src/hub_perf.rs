@@ -134,6 +134,7 @@ fn pool_label(pool: Option<&str>) -> &'static str {
         Some("main") => "main",
         Some("read") => "read",
         Some("worker") => "worker",
+        Some("history") => "history",
         _ => "other",
     }
 }

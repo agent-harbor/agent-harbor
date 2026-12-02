@@ -185,7 +185,7 @@ const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
 /// How often the hub checkpoints its SQLite WAL passively
 /// (`Database::spawn_wal_checkpointer`). At production's ingest rate (tens of
 /// KB/s) the WAL gains well under a MB between two checkpoints.
-const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Genesis tenant relations that no hosted serving path touches: the
 /// base-local `agents` and `runtimes` (SQLite local-mode stores only) and the

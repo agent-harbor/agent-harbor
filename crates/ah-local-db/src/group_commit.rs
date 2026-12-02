@@ -42,6 +42,8 @@ pub(crate) const DB_CHECKPOINT_EVENT: &str = "db_checkpoint";
 /// The pool label of the writer pool (the one the committer and the
 /// checkpointer use), as `ah_hub_metrics` names it.
 pub(crate) const MAIN_POOL: &str = "main";
+/// The pool label of `history.sqlite` (0.6.18 HF-history-wal).
+pub(crate) const HISTORY_POOL: &str = "history";
 
 /// The most bumps one transaction takes; more wait for the next commit.
 const MAX_GROUP: usize = 512;

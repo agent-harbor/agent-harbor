@@ -134,11 +134,9 @@ fn state_history(state: &AppState) -> HistoryReader {
                 let mut held = paging.lock().await;
                 // HF-sse-producer: a producer-numbered gap is streamed a block
                 // at a time, never read whole.
-                if held.is_none() {
-                    if numbering == Numbering::Producer {
-                        let stream = ProducerStream::open(&state, &session_id).await;
-                        *held = Some(GapPaging::Producer(Some(Box::new(stream))));
-                    }
+                if held.is_none() && numbering == Numbering::Producer {
+                    let stream = ProducerStream::open(&state, &session_id).await;
+                    *held = Some(GapPaging::Producer(Some(Box::new(stream))));
                 }
                 if let Some(GapPaging::Producer(stream)) = held.as_mut() {
                     let taken = stream.take()?;

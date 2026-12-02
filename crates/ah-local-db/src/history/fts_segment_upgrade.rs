@@ -99,6 +99,82 @@ pub(crate) const NEUTRAL_CLASSES: ClassMask = TextClass::Observed.bit();
 /// The most records one background rebuild transaction rebuilds.
 pub(crate) const UPGRADE_BATCH_RECORDS: usize = 64;
 
+/// The largest record the upgrade rebuilds (0.6.18 HF-history-wal), measured
+/// by its stored payload frame, compressed (`length(payload_frame)`: SQLite
+/// reads a blob's size from the row header, nothing is decoded). A record is
+/// rebuilt in ONE transaction to keep it in one format at a time (module
+/// docs, rule 3), so a giant record (production's 3-4 M-event sessions)
+/// made one multi-gigabyte write transaction. It never committed before the
+/// hub restarted, held `history.sqlite`'s write lock for the process's life,
+/// and grew the WAL ~8.6 GiB/h. Records over this size are DEFERRED: the
+/// background pass leaves them in the previous format (served by its word
+/// table, kept while any is left), and a write to one keeps it there.
+/// Bounded, resumable rebuilds of such records are a spec change for later.
+pub(crate) const UPGRADE_RECORD_MAX_FRAME_BYTES: i64 = 8 << 20;
+
+/// The limit in force ([`UPGRADE_RECORD_MAX_FRAME_BYTES`]; a test lowers it,
+/// [`set_upgrade_record_max_frame_bytes_for_tests`], so a small fixture
+/// counts as a giant).
+static UPGRADE_RECORD_MAX: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(UPGRADE_RECORD_MAX_FRAME_BYTES);
+
+/// Whole-record rebuilds ([`upgrade_record`], one transaction each) this
+/// process ran: the tests count them on the paths that must not run one.
+static UPGRADE_RECORD_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Tests only: how many whole-record rebuilds ran (process-wide).
+#[doc(hidden)]
+pub fn whole_record_rebuilds_for_tests() -> u64 {
+    UPGRADE_RECORD_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tests only: the size above which a record is deferred (process-wide).
+#[doc(hidden)]
+pub fn set_upgrade_record_max_frame_bytes_for_tests(bytes: i64) {
+    UPGRADE_RECORD_MAX.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the record `key` is too large for the upgrade's one-transaction
+/// rebuild ([`UPGRADE_RECORD_MAX_FRAME_BYTES`]). An adapter conversation (one
+/// segment) never is.
+pub(crate) async fn deferred_for_size(
+    conn: &mut AnyConnection,
+    key: &str,
+) -> ChatHistoryResult<bool> {
+    if fts_segments::conversation_id_of_key(key).is_some() {
+        return Ok(false);
+    }
+    let size: Option<i64> =
+        sqlx::query_scalar("SELECT length(payload_frame) FROM chat_sessions WHERE session_id = ?")
+            .bind(key)
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten();
+    let limit = UPGRADE_RECORD_MAX.load(std::sync::atomic::Ordering::Relaxed);
+    Ok(size.is_some_and(|size| size > limit))
+}
+
+/// Index the segment `seg` of a record kept in the previous format: its
+/// format-2 word row (rowid `seg`, the segment's whole text), as the previous
+/// format wrote it. The full-trigram row is written by the caller
+/// (`fts_segments::index_text`, the same in both formats).
+pub(crate) async fn insert_previous_word_row(
+    conn: &mut AnyConnection,
+    seg: i64,
+    text: &super::segments::SegmentText,
+) -> ChatHistoryResult<()> {
+    sqlx::query(&format!(
+        "INSERT INTO {PREVIOUS_WORDS} (rowid, title, body, parts) VALUES (?, ?, ?, ?)"
+    ))
+    .bind(seg)
+    .bind(&text.title)
+    .bind(&text.body)
+    .bind(&text.parts)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// About the most payload bytes one background rebuild transaction renders.
 const UPGRADE_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
@@ -233,6 +309,7 @@ pub(crate) async fn upgrade_record(
     turns: &[ChatTurn],
     kinds: &[IndexedTurnKind],
 ) -> ChatHistoryResult<usize> {
+    UPGRADE_RECORD_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let segments = previous_segments(conn, key).await?;
     for (seg, range) in &segments {
         let words = render_segment_words(title, turns, kinds, *range, features);
@@ -276,8 +353,12 @@ pub struct SegmentUpgradeStep {
     pub records: u64,
     /// Segments rebuilt.
     pub segments: u64,
-    /// Whether the upgrade is over: no segment was left in the previous
-    /// format, and its tables are dropped (or there was no upgrade).
+    /// Records left in the previous format because they are too large to
+    /// rebuild in one transaction ([`UPGRADE_RECORD_MAX_FRAME_BYTES`]).
+    pub deferred: u64,
+    /// Whether the pass is over: every record but the deferred ones is
+    /// rebuilt. The previous format's tables are dropped only when no
+    /// record is left in it (none deferred), or there was no upgrade.
     pub finished: bool,
 }
 
@@ -288,16 +369,20 @@ pub(crate) async fn upgrade_batch(
     conn: &mut AnyConnection,
     features: HistoryIndexFeatures,
     max_records: usize,
-) -> ChatHistoryResult<SegmentUpgradeStep> {
+    after: Option<&str>,
+) -> ChatHistoryResult<(SegmentUpgradeStep, Option<String>)> {
     let mut step = SegmentUpgradeStep::default();
     if !upgrade_open(conn).await? {
         step.finished = true;
-        return Ok(step);
+        return Ok((step, None));
     }
+    // From the key after the last one this pass took: a deferred record stays
+    // in the previous format, so the pass must move past it, not find it again.
     let keys: Vec<String> = sqlx::query(
-        "SELECT DISTINCT session_id FROM history_segments WHERE format = 2 \
+        "SELECT DISTINCT session_id FROM history_segments WHERE format = 2 AND session_id > ? \
          ORDER BY session_id LIMIT ?",
     )
+    .bind(after.unwrap_or(""))
     .bind(i64::try_from(max_records.max(1)).unwrap_or(i64::MAX))
     .fetch_all(&mut *conn)
     .await?
@@ -305,12 +390,25 @@ pub(crate) async fn upgrade_batch(
     .map(|row| row.try_get::<String, _>("session_id"))
     .collect::<Result<_, _>>()?;
     if keys.is_empty() {
-        drop_previous_tables(conn).await?;
+        // The tables go only when no record is left in the previous format.
+        let left = sqlx::query("SELECT 1 AS one FROM history_segments WHERE format = 2 LIMIT 1")
+            .fetch_optional(&mut *conn)
+            .await?
+            .is_some();
+        if !left {
+            drop_previous_tables(conn).await?;
+        }
         step.finished = true;
-        return Ok(step);
+        return Ok((step, None));
     }
+    let mut last = None;
     let mut bytes = 0usize;
     for key in keys {
+        last = Some(key.clone());
+        if deferred_for_size(conn, &key).await? {
+            step.deferred += 1;
+            continue;
+        }
         let rebuilt = if let Some(id) = fts_segments::conversation_id_of_key(&key) {
             let row = sqlx::query("SELECT title, body FROM conversations WHERE id = ?")
                 .bind(id)
@@ -356,7 +454,7 @@ pub(crate) async fn upgrade_batch(
             break;
         }
     }
-    Ok(step)
+    Ok((step, last))
 }
 
 /// Segments whose record is gone have nothing to render their rows from and
@@ -472,9 +570,45 @@ impl super::Fts5HistoryStore {
         max_records: usize,
     ) -> ChatHistoryResult<SegmentUpgradeStep> {
         let features = self.index_features();
+        let after = self
+            .upgrade_after
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let mut tx = crate::chat_history::ImmediateTx::begin(&self.pool).await?;
-        let result = Box::pin(upgrade_batch(tx.conn(), features, max_records)).await;
-        tx.finish(result).await
+        let result = Box::pin(upgrade_batch(
+            tx.conn(),
+            features,
+            max_records,
+            after.as_deref(),
+        ))
+        .await;
+        let (step, last) = tx.finish(result).await?;
+        // The pass's cursor: past the keys this step took, deferred ones
+        // included; a finished pass starts the next from the first key.
+        *self.upgrade_after.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            if step.finished { None } else { last };
+        Ok(step)
+    }
+
+    /// How many records are still in the previous segment format (deferred
+    /// ones included): one count on the upgrade's partial index
+    /// (`idx_history_segments_previous`); 0 when no upgrade is open.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn segment_upgrade_records_left(&self) -> ChatHistoryResult<u64> {
+        let mut conn = self.pool.acquire().await?;
+        if !upgrade_open(&mut conn).await? {
+            return Ok(0);
+        }
+        let left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT session_id) FROM history_segments WHERE format = 2",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        Ok(u64::try_from(left).unwrap_or(0))
     }
 
     /// Rebuild every record still in the previous segment format, a bounded
@@ -488,11 +622,49 @@ impl super::Fts5HistoryStore {
     /// A database error, or a record whose payload does not decode. What was
     /// rebuilt stays rebuilt: the next run goes on from there.
     pub async fn finish_segment_upgrade(&self) -> ChatHistoryResult<SegmentUpgradeStep> {
+        self.finish_segment_upgrade_with(|_| {}).await
+    }
+
+    /// [`Self::finish_segment_upgrade`], calling `progress` with the running
+    /// totals after each committed step (the server's upgrade gauge).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::finish_segment_upgrade`].
+    pub async fn finish_segment_upgrade_with(
+        &self,
+        progress: impl FnMut(&SegmentUpgradeStep),
+    ) -> ChatHistoryResult<SegmentUpgradeStep> {
+        self.finish_segment_upgrade_in_turns(|| std::future::ready(()), progress).await
+    }
+
+    /// [`Self::finish_segment_upgrade_with`], each step run while holding
+    /// what `turn` resolves to, dropped when the step has committed (0.6.18
+    /// HF-history-wal, hub-perf-lead's option A): a server passes its
+    /// one-rebuild-at-a-time turn, so the upgrade and the session index's
+    /// rebuilds alternate instead of running at once.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::finish_segment_upgrade`].
+    pub async fn finish_segment_upgrade_in_turns<Turn, Held>(
+        &self,
+        mut turn: impl FnMut() -> Turn,
+        mut progress: impl FnMut(&SegmentUpgradeStep),
+    ) -> ChatHistoryResult<SegmentUpgradeStep>
+    where
+        Turn: std::future::Future<Output = Held>,
+    {
         let mut total = SegmentUpgradeStep::default();
         loop {
-            let step = self.upgrade_segments_step(UPGRADE_BATCH_RECORDS).await?;
+            let held = turn().await;
+            let step = self.upgrade_segments_step(UPGRADE_BATCH_RECORDS).await;
+            drop(held);
+            let step = step?;
             total.records += step.records;
             total.segments += step.segments;
+            total.deferred += step.deferred;
+            progress(&total);
             if step.finished {
                 total.finished = true;
                 return Ok(total);

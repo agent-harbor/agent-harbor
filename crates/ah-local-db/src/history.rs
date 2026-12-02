@@ -60,7 +60,10 @@ pub mod sessions;
 
 pub use adapter_store::MAX_MESSAGES_PER_CONVERSATION;
 pub use backup::{HistoryBackup, HistoryBackupError, HistoryBackupResult, backup_history_database};
-pub use fts_segment_upgrade::SegmentUpgradeStep;
+pub use fts_segment_upgrade::{
+    SegmentUpgradeStep, set_upgrade_record_max_frame_bytes_for_tests,
+    whole_record_rebuilds_for_tests,
+};
 pub use fts_segments::SegmentIndexReport;
 pub use fts_sessions::OpenRepairReport;
 pub use fts_store::{

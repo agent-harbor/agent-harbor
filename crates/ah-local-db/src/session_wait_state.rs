@@ -630,14 +630,13 @@ impl SessionWaitStateStore {
         )
         .await?;
         let row = sqlx::query(&sql).bind(session_id).fetch_optional(pool).await?;
-        Ok(row
-            .map(|row| -> crate::Result<_> {
-                Ok((
-                    row.try_get::<Option<i64>, _>("state_since")?,
-                    row.try_get::<Option<String>, _>("entered_at")?,
-                ))
-            })
-            .transpose()?)
+        row.map(|row| -> crate::Result<_> {
+            Ok((
+                row.try_get::<Option<i64>, _>("state_since")?,
+                row.try_get::<Option<String>, _>("entered_at")?,
+            ))
+        })
+        .transpose()
     }
 
     /// The rows of `session_ids` that exist, in no particular order.

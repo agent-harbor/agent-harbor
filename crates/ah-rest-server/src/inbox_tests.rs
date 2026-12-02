@@ -2174,14 +2174,19 @@ async fn test_wait_state_backfill_progress_and_no_lost_live_event() {
     let raced = wait_row(&state, "backfill-racer").await.expect("the live row");
     assert!(!raced.needs_input, "the live resume is kept");
 
-    // Passes of eight, newest first, until done.
+    // Passes of eight, newest first, until done. The inbox's reads queued
+    // the partial session for its derivation, and a pass keeps
+    // `LAZY_MIN_SLOTS` of its replays for that queue while it holds work
+    // (HF-waitstate2): the first pass builds that many fewer of the newest.
     let mut backfill = crate::wait_state::Backfill::for_server(&state);
+    let reserved =
+        crate::wait_state::LAZY_MIN_SLOTS.min(crate::wait_state::lazy_queue(&state).len());
     let first = crate::wait_state::backfill_pass(pool, &source, &mut backfill)
         .await
         .expect("a pass");
     assert_eq!(first.built, crate::wait_state::BACKFILL_BATCH);
     for (index, id) in ids.iter().enumerate() {
-        let newest = index >= HISTORIES - crate::wait_state::BACKFILL_BATCH;
+        let newest = index >= HISTORIES - (crate::wait_state::BACKFILL_BATCH - reserved);
         assert_eq!(
             wait_row(&state, id).await.is_some(),
             newest,
