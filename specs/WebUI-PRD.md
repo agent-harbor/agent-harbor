@@ -216,7 +216,7 @@ areas).
     Storybook stories at 390 × 844 and 412 × 915 of the home, task-details, notes
     and settings pages, over stand-ins with no network, show the safe-area
     padding by setting `--safe-area-inset-*` in the story; their ids are listed
-    in the WebUI Design Brief's Stories list.
+    in the WebUI Design Brief's `phone` review group.
 
 <a id="home-the-conversation-page"></a>
 
