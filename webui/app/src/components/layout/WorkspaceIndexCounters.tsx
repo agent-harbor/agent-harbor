@@ -48,7 +48,7 @@ const DENSE_COUNTER_WIDTH = 'lg:w-[3.25rem]';
 const COUNTER_CLASS =
   'inline-flex h-6 flex-none items-center justify-start gap-1 rounded px-1 font-mono text-[11px] ' +
   'tabular-nums text-secondary transition-colors hover:bg-surface-hover hover:text-heading ' +
-  'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary';
+  ' focus-ring';
 
 function IssueGlyph(): JSX.Element {
   return (

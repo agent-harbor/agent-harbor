@@ -1211,7 +1211,7 @@ function AccountRow(props: {
         <th scope="row" class="px-3 py-2 text-left font-normal">
           <button
             type="button"
-            class="flex w-full min-w-0 items-center gap-2 rounded-sm text-left focus-visible:ring-2 focus-visible:ring-brand-primary focus-visible:outline-none"
+            class="flex w-full min-w-0 items-center gap-2 rounded-sm text-left focus-ring"
             aria-expanded={props.open ? 'true' : 'false'}
             aria-controls={detailId()}
             data-testid={`account-limits-toggle-${testId()}`}

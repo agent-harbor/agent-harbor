@@ -367,7 +367,7 @@ export function TenantDetail(props: TenantDetailProps) {
                           e.currentTarget.value = '';
                         }
                       }}
-                      class="appearance-none cursor-pointer rounded-lg border border-bdr bg-surface-hover text-primary px-3 py-1.5 pr-8 text-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:opacity-50"
+                      class="appearance-none cursor-pointer rounded-lg border border-bdr bg-surface-hover text-primary px-3 py-1.5 pr-8 text-sm focus:border-brand focus:outline-none focus-ring disabled:opacity-50"
                       aria-label="Change tenant status"
                     >
                       <option value="">Change Status...</option>

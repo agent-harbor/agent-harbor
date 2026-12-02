@@ -76,7 +76,7 @@ const AnnotationPanel: Component<{ annotation: AnnotationContext }> = props => {
                   placeholder="Comment on this mark"
                   aria-label={`Comment on mark ${index + 1}`}
                   data-testid="feedback-annotation-comment"
-                  class="h-7 min-w-0 flex-1 rounded border border-bdr-interactive bg-surface-input px-2 text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                  class="h-7 min-w-0 flex-1 rounded border border-bdr-interactive bg-surface-input px-2 text-primary focus-ring"
                 />
                 <button
                   type="button"
@@ -132,7 +132,7 @@ const FullScreenButton: Component<{
 }> = props => (
   <button
     type="button"
-    class="mt-1 inline-flex min-h-6 cursor-pointer items-center gap-1 rounded px-1.5 text-xs text-brand hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+    class="mt-1 inline-flex min-h-6 cursor-pointer items-center gap-1 rounded px-1.5 text-xs text-brand hover:bg-surface-hover focus-ring"
     aria-label={`View ${props.label} full screen`}
     data-testid={props.testId ?? 'feedback-attachment-fullscreen'}
     onClick={() => props.onClick()}
@@ -482,7 +482,7 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
               onInput={e => setTextResponse(e.currentTarget.value)}
               placeholder="Type your answer…"
               rows={3}
-              class="block min-h-[5.5rem] w-full rounded-md border border-bdr-interactive bg-surface-input p-2 font-[inherit] text-sm text-primary placeholder:text-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+              class="block min-h-[5.5rem] w-full rounded-md border border-bdr-interactive bg-surface-input p-2 font-[inherit] text-sm text-primary placeholder:text-muted focus-ring"
               data-testid="feedback-response-textarea"
             />
           </div>
