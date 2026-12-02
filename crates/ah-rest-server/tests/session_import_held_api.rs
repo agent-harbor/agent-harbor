@@ -18,6 +18,13 @@
 //! * `held_lookup_is_bounded_and_validated`: 500 keys are answered, 501 are
 //!   refused with `400` naming the bound, a malformed key and a missing
 //!   device id are `400`, and no credential is `401`.
+//! * `held_lookup_is_confined_to_the_tokens_tenant_and_executor`: on a
+//!   multi-tenant server a `session_import` token sees its own executor's key
+//!   in its own tenant only (the same key under another executor, or the same
+//!   executor in another tenant, is not held); a user's JWT, the API key and
+//!   an ownerless token are refused.
+//! * `held_lookup_refuses_a_recording_upload_token`: a `recording_upload`
+//!   token, which names one session, is refused on the lookup.
 //! * `held_lookup_plans_are_key_lookups_on_sqlite` and
 //!   `held_lookup_plans_are_key_lookups_on_postgres`: the statements the route
 //!   runs (`ImportedSessions::by_key_sql`, `RecordingsIndexStore::GET_SQL`)
@@ -44,6 +51,7 @@ use ah_recorder::format::{RecAgentEvent, Record};
 use ah_rest_api_contract::{
     RECORDING_GENERATION_HEADER, SESSION_IMPORT_HELD_MAX_KEYS, SessionEvent, SessionLogLevel,
 };
+use ah_rest_server::recording_upload_auth::RecordingUploadGrant;
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig,
     ahr_events::events_ahr_path,
@@ -52,6 +60,7 @@ use ah_rest_server::{
         RECORDING_UPLOAD_TOKEN_TTL, RecordingUploadTokens, SessionImportGrant,
     },
 };
+use jsonwebtoken::{EncodingKey, Header, encode};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -61,6 +70,8 @@ use tokio::{net::TcpListener, task::JoinHandle};
 const AHR_FRAMES_CONTENT_TYPE: &str = "application/vnd.ah.ahr-frames";
 const TEST_JWT_SECRET: &str = "held-lookup-test-secret-do-not-use-in-production";
 const OWNER_KEY: &str = "held-owner-api-key";
+const ORG_A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+const ORG_B: &str = "bbbbbbbb-0000-4000-8000-000000000002";
 
 // =============================================================================
 // Harness
@@ -84,6 +95,11 @@ impl Drop for Harness {
 /// A real single-user server with a recordings directory, the owner key and
 /// the test session secret (which also derives the recording-upload signer).
 async fn spawn_server() -> Harness {
+    spawn_server_in(DeploymentMode::SingleUser).await
+}
+
+/// [`spawn_server`] in deployment `mode`.
+async fn spawn_server_in(mode: DeploymentMode) -> Harness {
     let tmp = TempDir::new().expect("tempdir");
     let recordings_dir = tmp.path().join("recordings");
     std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
@@ -92,7 +108,7 @@ async fn spawn_server() -> Harness {
     let config = ServerConfig {
         bind_addr: addr,
         recordings_dir: Some(recordings_dir.clone()),
-        deployment_mode: DeploymentMode::SingleUser,
+        deployment_mode: mode,
         jwt_secret: Some(TEST_JWT_SECRET.to_string()),
         api_key: Some(OWNER_KEY.to_string()),
         api_keys: Some(HashMap::new()),
@@ -141,6 +157,7 @@ async fn spawn_server() -> Harness {
 enum Auth {
     None,
     ApiKey,
+    Jwt(String),
     Token(String),
 }
 
@@ -149,6 +166,7 @@ impl Auth {
         match self {
             Auth::None => request,
             Auth::ApiKey => request.header("Authorization", format!("ApiKey {OWNER_KEY}")),
+            Auth::Jwt(token) => request.header("Authorization", format!("Bearer {token}")),
             Auth::Token(token) => {
                 request.header("Authorization", format!("AhRecordingToken {token}"))
             }
@@ -160,17 +178,42 @@ impl Auth {
 /// signer, on behalf of no user (a single-user server).
 fn import_token(executor_id: &str) -> Auth {
     let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    tenant_import_token(executor_id, &org, None)
+}
+
+/// A `session_import` token of `executor_id` in `org_id` on behalf of
+/// `owner`, minted with the server's own signer.
+fn tenant_import_token(executor_id: &str, org_id: &str, owner: Option<&str>) -> Auth {
     Auth::Token(
         RecordingUploadTokens::from_session_secret(TEST_JWT_SECRET)
             .mint_session_import(
                 SessionImportGrant {
                     executor_id,
-                    org_id: &org,
-                    owner_user_id: None,
+                    org_id,
+                    owner_user_id: owner,
                 },
                 RECORDING_UPLOAD_TOKEN_TTL,
             )
             .expect("mint"),
+    )
+}
+
+/// A user's access token for `org_id`, signed with the server's JWT secret.
+fn user_jwt(org_id: &str) -> Auth {
+    let claims = json!({
+        "sub": "test-user",
+        "exp": (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
+        "org_id": org_id,
+        "project_id": null,
+        "roles": ["owner"],
+    });
+    Auth::Jwt(
+        encode(
+            &Header::default(),
+            &claims,
+            &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes()),
+        )
+        .expect("jwt"),
     )
 }
 
@@ -499,6 +542,101 @@ async fn held_lookup_is_bounded_and_validated() {
     assert_eq!(status, StatusCode::OK, "an empty batch: {answer}");
     assert_eq!(answer["sessions"], json!([]));
     assert!(answer["origin_node"].as_str().is_some_and(|node| !node.is_empty()));
+}
+
+/// A multi-tenant server answers a token only for its own executor in its own
+/// tenant, and refuses every other credential on the lookup.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_lookup_is_confined_to_the_tokens_tenant_and_executor() {
+    let h = spawn_server_in(DeploymentMode::MultiTenant).await;
+    let token_a = tenant_import_token("exec-a", ORG_A, Some("alice"));
+    let registered = import(&h, &token_a, "shared-key", b"tenant-a\n", None, true).await;
+    let before = snapshot(&h).await;
+
+    let (status, answer) = held(&h, &token_a, None, &["shared-key"]).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["origin_node"], "exec-a");
+    assert_eq!(answer["sessions"][0]["held"], true, "{answer}");
+    assert_eq!(
+        answer["sessions"][0]["session_id"],
+        registered["session_id"]
+    );
+
+    // The same key under another executor of the tenant, and under the same
+    // executor id in another tenant, is not this caller's session.
+    for (other, what) in [
+        (
+            tenant_import_token("exec-b", ORG_A, Some("alice")),
+            "another executor of the tenant",
+        ),
+        (
+            tenant_import_token("exec-a", ORG_B, Some("bob")),
+            "the same executor id in another tenant",
+        ),
+    ] {
+        let (status, answer) = held(&h, &other, None, &["shared-key"]).await;
+        assert_eq!(status, StatusCode::OK, "{what}: {answer}");
+        assert_eq!(answer["sessions"][0]["held"], false, "{what}: {answer}");
+        assert!(
+            answer["sessions"][0].get("session_id").is_none(),
+            "{what}: {answer}"
+        );
+    }
+
+    // A user's credential names no executor, and a device id does not make
+    // it one: a multi-tenant server accepts only the token (as for the
+    // registration, `session_import_api.rs`).
+    let device = ah_device_id::DeviceId::random();
+    for (credential, expected, what) in [
+        (user_jwt(ORG_A), StatusCode::FORBIDDEN, "a user's JWT"),
+        (
+            Auth::ApiKey,
+            StatusCode::UNAUTHORIZED,
+            "the single-user API key",
+        ),
+        (
+            tenant_import_token("exec-a", ORG_A, None),
+            StatusCode::FORBIDDEN,
+            "a token on behalf of no user",
+        ),
+    ] {
+        let (status, answer) = held(&h, &credential, Some(device.as_str()), &["shared-key"]).await;
+        assert_eq!(status, expected, "{what}: {answer}");
+    }
+    assert_eq!(snapshot(&h).await, before, "the lookups wrote nothing");
+}
+
+/// A `recording_upload` token names one session and is accepted only on its
+/// recording routes: the held lookup refuses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_lookup_refuses_a_recording_upload_token() {
+    let h = spawn_server().await;
+    let device = ah_device_id::DeviceId::random();
+    let registered = import(
+        &h,
+        &Auth::ApiKey,
+        "uploaded",
+        b"uploaded\n",
+        Some(device.as_str()),
+        true,
+    )
+    .await;
+    let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    let session_id = registered["session_id"].as_str().expect("session id");
+    let upload = Auth::Token(
+        RecordingUploadTokens::from_session_secret(TEST_JWT_SECRET)
+            .mint(
+                RecordingUploadGrant {
+                    session_id,
+                    executor_id: registered["origin_node"].as_str().expect("origin node"),
+                    org_id: &org,
+                },
+                RECORDING_UPLOAD_TOKEN_TTL,
+            )
+            .expect("mint"),
+    );
+    let (status, answer) = held(&h, &upload, Some(device.as_str()), &["uploaded"]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
 }
 
 // =============================================================================

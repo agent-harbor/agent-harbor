@@ -18,7 +18,8 @@
 //!   unfinished, one never uploaded, and one the server refused (missing,
 //!   with the import's retry marker); counts per agent and in total, the
 //!   bounded missing sample, the JSON shape, the table, and the same answer in
-//!   one request or in batches of two;
+//!   one request or in batches of two; the counts leave the import state and
+//!   the native store as they were;
 //! * a host with no sessions (one empty lookup, all zero);
 //! * a host whose sessions are all held, and one whose sessions none are;
 //! * a server that cannot be reached: a non-zero exit, a message that says
@@ -254,6 +255,34 @@ impl Host {
         serde_json::from_slice(&output.stdout).expect("the report is JSON")
     }
 
+    /// Every file under the import's state (`$AH_HOME/session-import`) and
+    /// the native store, with its bytes and modification time: what a count
+    /// must leave as it was.
+    fn import_files(&self) -> std::collections::BTreeMap<PathBuf, (Vec<u8>, SystemTime)> {
+        let mut files = std::collections::BTreeMap::new();
+        let mut pending = vec![
+            self.ah_home.join("session-import"),
+            self.home.join(".claude"),
+        ];
+        while let Some(dir) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries {
+                let path = entry.expect("entry").path();
+                let meta = std::fs::symlink_metadata(&path).expect("metadata");
+                if meta.is_dir() {
+                    files.insert(path.clone(), (Vec::new(), meta.modified().expect("mtime")));
+                    pending.push(path);
+                } else {
+                    let bytes = std::fs::read(&path).unwrap_or_default();
+                    files.insert(path, (bytes, meta.modified().expect("mtime")));
+                }
+            }
+        }
+        files
+    }
+
     fn claude_dir(&self) -> PathBuf {
         self.home.join(".claude/projects/-home-dev-hss1")
     }
@@ -404,6 +433,13 @@ async fn the_count_sorts_every_session_into_its_category() {
     quiet(&appended);
     host.claude(NEVER, CWD, 1);
 
+    let files_before = host.import_files();
+    assert!(
+        files_before
+            .keys()
+            .any(|path| path.starts_with(host.ah_home.join("session-import"))),
+        "the earlier runs left an import state to compare"
+    );
     let report = host.count(&mut log, &["--missing-sample", "1"]).await;
     log.note(&format!("count: {report:#}"));
     assert_eq!(report["schema"], "ah.session-import-count.v1");
@@ -477,6 +513,14 @@ async fn the_count_sorts_every_session_into_its_category() {
     );
     assert!(text.contains("1 failed upload(s) to retry"), "{text}");
     assert!(text.contains(NEVER), "{text}");
+
+    // Three counts later, the import state (journal, run lock, conversion
+    // markers) and the native store are as they were.
+    assert!(
+        host.import_files() == files_before,
+        "a count wrote to the import state or the native store; log {}",
+        log.path().display()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -692,7 +692,10 @@ for each session file:
       (the `issued_svids` row) as a claim. The token names no session, and
       it has the same lifetime as a recording-upload token.
     - The tenant middleware accepts a `session_import` token on
-      `POST /api/v1/sessions/import`, and on the append and finalize routes
+      `POST /api/v1/sessions/import`, on the read-only
+      `POST /api/v1/sessions/import/held`, which looks keys up only under
+      the token's executor ("Which of a host's sessions the server holds"
+      below; operator, 2026-12-02), and on the append and finalize routes
       of a session under recording generations whose `imported_sessions`
       row has the token's executor id as `origin_node` and the token's
       organization. Every other route refuses it.
@@ -1032,9 +1035,12 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
     node is derived the same way. With a token it is the token's executor.
     With another credential on a single-user server it is the request's
     `device_id`, scoped as self-enrollment scopes it. A multi-tenant server
-    accepts only the token. The caller names no origin node, so a host can
-    ask only about the sessions it imported itself. Native ids and paths
-    are the host's own business, and the question is per host.
+    accepts only the token. The caller names no origin node. A token asks
+    only about its own executor's keys, in its own tenant, and learns only
+    the values its registrations are answered with. A single-user server's
+    owner names a device, as the registration lets it, and holds every
+    session on that server anyway. Native ids and paths are the host's own
+    business, and the question is per host.
   - **Bound.** At most 500 keys per request
     (`SESSION_IMPORT_HELD_MAX_KEYS`); a larger batch is refused with `400`,
     which names the bound. Each key is one lookup by the table's unique key

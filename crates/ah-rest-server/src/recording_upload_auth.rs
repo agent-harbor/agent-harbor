@@ -40,8 +40,9 @@
 //! It names no session. Its claims carry the executor id and organization of
 //! the SVID, as for `recording_upload`, plus the SVID's `owner_user_id`, the
 //! user the imported sessions belong to. The tenant middleware accepts it, in
-//! both deployment modes, on `POST /api/v1/sessions/import`
-//! ([`session_import_route`]) and on the recording routes; the recording
+//! both deployment modes, on `POST /api/v1/sessions/import` and the read-only
+//! `POST /api/v1/sessions/import/held` ([`session_import_route`]) and on the
+//! recording routes; the recording
 //! handlers then admit it only for a session that executor imported
 //! ([`authorize_recording_upload`]).
 //!

@@ -115,6 +115,10 @@ to SDS30, and merge =origin/agents= before starting backend work.
   description: 500 keys are answered; 501 are refused with =400= naming the bound. A malformed key or a missing device id is =400=, and a request with no credential is =401=.
   status: passing
   file: crates/ah-rest-server/tests/session_import_held_api.rs
+- test_name: held_lookup_is_confined_to_the_tokens_tenant_and_executor
+  description: On a multi-tenant server a =session_import= token sees only its own executor's keys in its own tenant. The same key under another executor, or under the same executor id in another tenant, is not held. A user's JWT, the API key and a token on behalf of no user are refused.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_held_api.rs
 - test_name: held_lookup_plans_are_key_lookups_on_sqlite
   description: On SQLite with 3,000 imports, =EXPLAIN QUERY PLAN= of the statements the route runs shows only keyed searches: the unique key of =imported_sessions= and the primary keys, with no table scan.
   status: passing
