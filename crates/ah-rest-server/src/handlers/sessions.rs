@@ -14580,6 +14580,10 @@ mod session_logs_tests {
 
 pub(crate) type SessionSseStream = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>;
 
+#[cfg(test)]
+#[path = "session_events_lazy_tests.rs"]
+mod session_events_lazy_tests;
+
 /// Stream session events via SSE
 pub async fn stream_session_events(
     Extension(tenant_ctx): Extension<TenantContext>,
@@ -14795,45 +14799,155 @@ pub(crate) async fn build_session_event_sse(
     redact: RedactionPolicy,
     usage: Option<ProxyUsageFrames>,
 ) -> ServerResult<Sse<SessionSseStream>> {
-    // HHP-M4: a session with a topic is served from it (ids on every frame,
-    // the ring for recent history, one history read for the rest); the
-    // legacy stream below serves the rest.
-    if let Some(super::topic_event_stream::TopicStreams { timeline, warmth }) = Box::pin(
-        super::topic_event_stream::topic_event_stream(state, session_id, cursor.clone(), redact),
-    )
-    .await
-    {
-        let usage: SessionSseStream = match usage {
-            Some(usage) => usage.frames,
-            None => Box::pin(stream::pending()),
-        };
-        let timeline = timeline.map(Some).chain(stream::once(async { None }));
-        let merged: SessionSseStream = Box::pin(
-            stream::select(timeline, stream::select(warmth, usage).map(Some))
-                .take_while(|item| futures::future::ready(item.is_some()))
-                .filter_map(|item| async move { item }),
-        );
-        return Ok(Sse::new(merged)
-            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")));
-    }
-    let after = cursor.after.map_or(0, |id| usize::try_from(id.seq).unwrap_or(usize::MAX));
-    let keep = cursor.clone();
-    let keep_live = cursor.clone();
-    // The remote proxy's usage records (LRC-AREQ1) merged into a stream that
-    // follows the session live; the merged stream still ends when the
-    // timeline does.
+    // The remote proxy's usage records (LRC-AREQ1) ride the stream beside the
+    // timeline. A stream that follows the session live ends when its timeline
+    // does; one serving only a mirrored session's history keeps following the
+    // usage records when a remote proxy announced the session.
     let follows_usage = usage.as_ref().is_some_and(|usage| usage.announced);
     let usage: SessionSseStream = match usage {
         Some(usage) => usage.frames,
         None => Box::pin(stream::pending()),
     };
+    // The response is answered at once and the timeline is loaded inside it
+    // (M2f; LLM-Request-Capture.md LRC-AREQ1, "Remote proxy"): its history
+    // read can take long (a producer-numbered topic, and the legacy stream,
+    // read the session's whole history), and the usage records and the
+    // cache-warmth updates, which do not come from that history, flow while
+    // it loads.
+    //
+    // HHP-M4: a session with a topic is served from it (ids on every frame,
+    // the ring for recent history, one history read for the rest); the
+    // legacy stream serves the rest, and a topic that turns out unable to
+    // serve this follower.
+    if let Some(topic) = state.session_store.follower_topic(session_id).await {
+        let warmth = super::topic_event_stream::topic_warmth(&topic);
+        let state = state.clone();
+        let session_id = session_id.to_string();
+        let timeline: LazyTimeline = Box::pin(async move {
+            match super::topic_event_stream::follow_session_topic(
+                &state,
+                topic,
+                cursor.clone(),
+                redact,
+            )
+            .await
+            {
+                Some(frames) => (frames, TimelineEnd::Close),
+                None => {
+                    let live_receiver =
+                        state.session_store.subscribe_session_events(&session_id).await;
+                    legacy_session_timeline(
+                        &state,
+                        &session_id,
+                        cursor,
+                        redact,
+                        live_receiver,
+                        follows_usage,
+                    )
+                    .await
+                }
+            }
+        });
+        return Ok(sse_with_keep_alive(merge_lazy_timeline(
+            timeline,
+            Box::pin(stream::select(warmth, usage)),
+        )));
+    }
     // IMPORTANT: Subscribe to the live broadcaster BEFORE fetching history.
     // This closes the race where events are broadcast after we fetch history
     // but before we subscribe — which would cause those events to be lost.
     // With subscribe-first, any events broadcast during the history fetch
     // are captured by the subscription.
     let live_receiver = state.session_store.subscribe_session_events(session_id).await;
+    // The session's `cache_warmth` updates ride a live stream as their own
+    // SSE event type (module `crate::cache_warmth`).
+    let side: SessionSseStream = if live_receiver.is_some() {
+        Box::pin(stream::select(
+            cache_warmth_sse_stream(state, session_id),
+            usage,
+        ))
+    } else {
+        usage
+    };
+    let timeline: LazyTimeline = {
+        let state = state.clone();
+        let session_id = session_id.to_string();
+        Box::pin(async move {
+            legacy_session_timeline(
+                &state,
+                &session_id,
+                cursor,
+                redact,
+                live_receiver,
+                follows_usage,
+            )
+            .await
+        })
+    };
+    Ok(sse_with_keep_alive(merge_lazy_timeline(timeline, side)))
+}
 
+/// How a merged session stream ends once its timeline has ([`merge_lazy_timeline`]).
+pub(crate) enum TimelineEnd {
+    /// The stream ends with the timeline.
+    Close,
+    /// The stream keeps following the usage records after the timeline ends
+    /// (a mirrored session's history; LRC-AREQ1).
+    FollowUsage,
+}
+
+/// A session's timeline, loaded when the stream is first polled.
+pub(crate) type LazyTimeline =
+    Pin<Box<dyn std::future::Future<Output = (SessionSseStream, TimelineEnd)> + Send>>;
+
+/// The session stream: `side` (usage records, cache-warmth updates) from the
+/// first poll, merged with `timeline` once it has loaded. The stream ends as
+/// the timeline's [`TimelineEnd`] says.
+pub(crate) fn merge_lazy_timeline(
+    timeline: LazyTimeline,
+    side: SessionSseStream,
+) -> SessionSseStream {
+    enum Item {
+        Frame(Result<Event, Infallible>),
+        End(TimelineEnd),
+    }
+    let timeline = stream::once(timeline).flat_map(|(frames, end)| {
+        frames.map(Item::Frame).chain(stream::once(async move { Item::End(end) }))
+    });
+    Box::pin(
+        stream::select(timeline, side.map(Item::Frame))
+            .scan((), |(), item| {
+                futures::future::ready(match item {
+                    Item::Frame(frame) => Some(Some(frame)),
+                    Item::End(TimelineEnd::Close) => None,
+                    Item::End(TimelineEnd::FollowUsage) => Some(None),
+                })
+            })
+            .filter_map(|item| async move { item }),
+    )
+}
+
+fn sse_with_keep_alive(stream: SessionSseStream) -> Sse<SessionSseStream> {
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
+}
+
+/// The legacy session timeline (a session with no topic, or one its topic
+/// cannot serve): the stored history, SQL and the session's AHR file, then
+/// the live events (`live_receiver`, subscribed before the history read) or,
+/// with no live broadcaster, the recording's tail. Usage records and
+/// cache-warmth updates are merged by the caller.
+async fn legacy_session_timeline(
+    state: &AppState,
+    session_id: &str,
+    cursor: super::topic_event_stream::StreamCursor,
+    redact: RedactionPolicy,
+    live_receiver: Option<tokio::sync::broadcast::Receiver<SessionEvent>>,
+    follows_usage: bool,
+) -> (SessionSseStream, TimelineEnd) {
+    let after = cursor.after.map_or(0, |id| usize::try_from(id.seq).unwrap_or(usize::MAX));
+    let keep = cursor.clone();
+    let keep_live = cursor.clone();
     // Fetch historical events from both SQL and the per-session AHR file.
     // Remote VM/devcontainer sessions keep status rows in SQL while native
     // agent activity is uploaded to AHR, so these sources are complementary.
@@ -14881,15 +14995,12 @@ pub(crate) async fn build_session_event_sse(
         session_event_to_sse(prevented_halts_initial, redact)
     }));
 
-    let stream: SessionSseStream = if let Some(receiver) = live_receiver {
+    let (timeline, end): (SessionSseStream, TimelineEnd) = if let Some(receiver) = live_receiver {
         let mut replay_filter = replay_filter.unwrap_or_default();
         tracing::info!(
             session_id = %session_id,
             "SSE: subscribed successfully, sending historical + live events"
         );
-        // The session's `cache_warmth` updates ride the same live stream as
-        // their own SSE event type (module `crate::cache_warmth`).
-        let warmth_stream = cache_warmth_sse_stream(state, &session_id);
         let live_stream = BroadcastStream::new(receiver).flat_map(move |result| {
             let frames = match result {
                 Ok(event) => {
@@ -14927,14 +15038,9 @@ pub(crate) async fn build_session_event_sse(
             };
             stream::iter(frames)
         });
-        // The merged stream ends when the timeline stream does (the warmth
-        // stream never ends on its own).
-        let timeline =
-            history_stream.chain(live_stream).map(Some).chain(stream::once(async { None }));
-        Box::pin(
-            stream::select(timeline, stream::select(warmth_stream, usage).map(Some))
-                .take_while(|item| futures::future::ready(item.is_some()))
-                .filter_map(|item| async move { item }),
+        (
+            Box::pin(history_stream.chain(live_stream)),
+            TimelineEnd::Close,
         )
     } else if !history_is_terminal {
         if let Some(ahr_events_path) = ahr_events_path {
@@ -14956,12 +15062,9 @@ pub(crate) async fn build_session_event_sse(
                     .and_then(|topics| topics.get(&session_id))
                     .map(|topic| topic.watch_recorded()),
             );
-            let timeline =
-                history_stream.chain(tail_stream).map(Some).chain(stream::once(async { None }));
-            Box::pin(
-                stream::select(timeline, usage.map(Some))
-                    .take_while(|item| futures::future::ready(item.is_some()))
-                    .filter_map(|item| async move { item }),
+            (
+                Box::pin(history_stream.chain(tail_stream)),
+                TimelineEnd::Close,
             )
         } else {
             tracing::info!(
@@ -14975,22 +15078,21 @@ pub(crate) async fn build_session_event_sse(
             // with its history, as it always has: following a record that can
             // never come would hold the connection (and a graceful shutdown)
             // open for good.
-            if follows_usage {
-                Box::pin(history_stream.chain(usage))
+            let end = if follows_usage {
+                TimelineEnd::FollowUsage
             } else {
-                Box::pin(history_stream)
-            }
+                TimelineEnd::Close
+            };
+            (Box::pin(history_stream), end)
         }
     } else {
         tracing::info!(
             session_id = %session_id,
             "SSE: no live broadcaster, serving historical events only"
         );
-        Box::pin(history_stream)
+        (Box::pin(history_stream), TimelineEnd::Close)
     };
-
-    Ok(Sse::new(stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")))
+    (timeline, end)
 }
 
 /// The `cache_warmth` SSE frames of `session_id`: every later change of the
