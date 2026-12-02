@@ -108,19 +108,19 @@
       description: Normal Just in the pinned contract-specific Nix shell executes 64 helper cases, 205 source mutations, 22 existing runtime mutations, 15 retry mutations and two CI-wrapper controls; production upload behavior and narinfo restrictions remain unchanged.
       status: passing
     - test_name: publisher_lock_open_modes_split_competing_creation_without_truncation
-      file: crates/ah-extras/src/publisher_lock_tests.rs
+      file: crates/ah-extensions/src/publisher_lock_tests.rs
       description: Actual competing creation preserves bytes and one held lock; a removed winner stays missing instead of being recreated. Native runtime mutation controls qualify these open modes, not Darwin resolution.
       status: passing
     - test_name: publisher_lock_preserves_contents_parent_identity_and_exclusive_handle
-      file: crates/ah-extras/src/publisher_lock_tests.rs
+      file: crates/ah-extensions/src/publisher_lock_tests.rs
       description: Held-parent and file identity, original contents, and an independent exclusive-lock contention/release positive control remain intact.
       status: passing
     - test_name: test_active_proxy_signed_capture_and_security_dimensions
-      file: crates/ah-extras/tests/active_proxy_packaging.rs
+      file: crates/ah-extensions/tests/active_proxy_packaging.rs
       description: Real mixed signed packages retain captured requests and reject tampering; code-only and security changes traverse the shared update comparator.
       status: passing
     - test_name: test_active_proxy_capture_rejects_mismatched_declared_digests
-      file: crates/ah-extras/tests/active_proxy_packaging.rs
+      file: crates/ah-extensions/tests/active_proxy_packaging.rs
       description: Direct unsigned capture rejects independently mismatched executable, resource and composition-fixture digests before any outer signature/hash check; restored manifests each capture successfully.
       status: passing
     - test_name: test_active_proxy_strict_schema_and_inert_install
@@ -128,7 +128,7 @@
       description: Malformed parts fail before mutation and a runnable hermetic probe with independent positive control proves inspection/install never execute code.
       status: passing
     - test_name: test_active_proxy_strict_schema_and_legacy_authority
-      file: crates/ah-extras/tests/active_proxy_packaging.rs
+      file: crates/ah-extensions/tests/active_proxy_packaging.rs
       description: Strict nested/routing metadata and supported constraints reject; genuine legacy v1 remains audit-only, never account grant authority.
       status: passing
     - test_name: test_active_proxy_openapi_preserves_runtime_resource_schema
@@ -1572,11 +1572,11 @@
 
 *** Verification
     - test_name: test_publisher_lock_failure_reports_stage_and_keeps_generation_hidden
-      file: crates/ah-extras/tests/verified_payload.rs
+      file: crates/ah-extensions/tests/verified_payload.rs
       description: A directory obstructs the actual lock-file open; diagnostics preserve the I/O cause, the failed reservation stays hidden and immutable, and a later signed generation verifies.
       status: passing native Windows; macOS execution pending
     - test_name: concurrent_cross_generation_registration_never_rekeys_or_loses_publishers
-      file: crates/ah-extras/tests/verified_payload.rs
+      file: crates/ah-extensions/tests/verified_payload.rs
       description: Exactly one competing key for one account and every distinct account survive real concurrent signed publication; no unexpected I/O errors are accepted.
       status: failing on fresh diagnostic macOS CI at publisher lock-file open; filesystem cause and correction remain open
 
@@ -1701,9 +1701,9 @@
     current full root/platform/Unix/required-CI acceptance is inferred.
 
 *** Key Source Files
-    - crates/ah-extras/src/market.rs - Registry publication I/O diagnostics.
-    - crates/ah-extras/src/payload.rs - Held-handle and materialization diagnostics.
-    - crates/ah-extras/tests/verified_payload.rs - Real filesystem negative and signed positive controls.
+    - crates/ah-extensions/src/market.rs - Registry publication I/O diagnostics.
+    - crates/ah-extensions/src/payload.rs - Held-handle and materialization diagnostics.
+    - crates/ah-extensions/tests/verified_payload.rs - Real filesystem negative and signed positive controls.
 
 *** Outstanding Tasks
     - [x] Finish scoped native author tests, actual formatting and the accurately
@@ -2073,23 +2073,23 @@
 
 *** Verification
     - test_name: capability_envelopes_are_canonical_and_fail_closed
-      file: crates/ah-extras/tests/capability_grants.rs
+      file: crates/ah-extensions/tests/capability_grants.rs
       description: Tests the real public canonical parser and comparison core, not an installer.
       status: passing
     - test_name: update_policy_matrix_is_atomic_across_plugin_types
-      file: crates/ah-extras/tests/update_policy.rs
+      file: crates/ah-extensions/tests/update_policy.rs
       description: Tests all three policies and changed/add/remove/narrow/widen part decisions.
       status: passing
     - test_name: update_metadata_only_release_requires_package_consent
-      file: crates/ah-extras/tests/update_policy.rs
+      file: crates/ah-extensions/tests/update_policy.rs
       description: A normal upgrade changing only release bookkeeping still obeys each package policy, with or without unchanged plugin parts.
       status: passing
     - test_name: update_identical_part_names_keep_independent_typed_policies
-      file: crates/ah-extras/tests/update_policy.rs
+      file: crates/ah-extensions/tests/update_policy.rs
       description: Each pair of plugin types can share a textual part ID while retaining independent overrides and atomic approval.
       status: passing
     - test_name: update_snapshot_rejects_publisher_account_and_key_mismatch_independently
-      file: crates/ah-extras/tests/update_policy.rs
+      file: crates/ah-extensions/tests/update_policy.rs
       description: Complete-snapshot construction rejects part identity drift in either publisher account or signing key independently.
       status: passing
     - test_name: just test-rust-package-focused ah-extras --locked --retries 0 --build-jobs 1
@@ -2150,12 +2150,12 @@
     foreign targets were preserved. Removed build outputs can be regenerated.
 
 *** Key Source Files
-    - crates/ah-extras/src/capability.rs - Validated capability identity, canonical envelopes and four-way resolution.
-    - crates/ah-extras/src/update_policy.rs - Whole-Extra pure policy decisions and hard blockers.
-    - crates/ah-extras/src/lib.rs - Public library module exports.
-    - crates/ah-extras/tests/capability_grants.rs - Public capability validation and resolution tests.
-    - crates/ah-extras/tests/update_policy.rs - Public update-policy matrix and reviewer probes.
-    - crates/ah-extras/tests/support/mod.rs - Unique retained diagnostics for each new test.
+    - crates/ah-extensions/src/capability.rs - Validated capability identity, canonical envelopes and four-way resolution.
+    - crates/ah-extensions/src/update_policy.rs - Whole-Extra pure policy decisions and hard blockers.
+    - crates/ah-extensions/src/lib.rs - Public library module exports.
+    - crates/ah-extensions/tests/capability_grants.rs - Public capability validation and resolution tests.
+    - crates/ah-extensions/tests/update_policy.rs - Public update-policy matrix and reviewer probes.
+    - crates/ah-extensions/tests/support/mod.rs - Unique retained diagnostics for each new test.
 
 *** Supplementary verification: Independent review, 2026-09-16
     Review was against root =5e5361099837531b66e3821834f096a338de5c70=.
@@ -2172,8 +2172,8 @@
     compiler/setup failures, timeouts, ignored tests, and no-test selections were
     not counted as kills. This is a bounded trust-boundary experiment, not an
     exhaustive mutation score or proof of whole-workspace regression freedom.
-    M01–M05 changed =crates/ah-extras/src/capability.rs=; M06–M11 changed
-    =crates/ah-extras/src/update_policy.rs=. Each row names one observed killing
+    M01–M05 changed =crates/ah-extensions/src/capability.rs=; M06–M11 changed
+    =crates/ah-extensions/src/update_policy.rs=. Each row names one observed killing
     test (some mutants had additional assertion failures). Full logs are under
     =D:/ah/repro-support/=; each failing test also reported its unique retained
     log path and byte size under the private target's =test-logs/extras-capabilities=.
@@ -2499,27 +2499,27 @@
 
 *** Verification
     - test_name: signed_mixed_payload_roundtrips_every_declared_byte_without_execution
-      file: crates/ah-extras/tests/verified_payload.rs
+      file: crates/ah-extensions/tests/verified_payload.rs
       description: Real Ed25519 publish/fetch round-trip includes every declared code/asset/readme byte and no undeclared root secret or plugin execution.
       status: passing (native Windows)
     - test_name: portable_executable_metadata_is_strict_and_authenticated
-      file: crates/ah-extras/tests/verified_payload.rs
+      file: crates/ah-extensions/tests/verified_payload.rs
       description: Strict portable metadata rejects malformed marker sets; changing executable intent cannot retain the old signature.
       status: passing (native Windows)
     - test_name: unix_signed_executable_intent_survives_staging_and_rejects_mode_drift
-      file: crates/ah-extras/tests/verified_payload.rs
+      file: crates/ah-extensions/tests/verified_payload.rs
       description: Unix modes survive signed staging as safe0644/0755, special bits do not survive, and live executable-bit drift fails closed.
       status: pending (requires Unix execution)
     - test_name: verify_generated_metadata_is_bounded_after_compact_input_expands
-      file: crates/ah-extras/tests/verified_payload.rs
+      file: crates/ah-extensions/tests/verified_payload.rs
       description: Native compact metadata expands past the verifier limit and is refused before signing; a nearby valid artifact signs, verifies and stages successfully.
       status: passing (native Windows)
     - test_name: verify_revocation_reads_fail_closed_for_nonregular_oversized_and_malformed_lists
-      file: crates/ah-extras/tests/verified_payload.rs
+      file: crates/ah-extensions/tests/verified_payload.rs
       description: A real signed artifact cannot verify or stage under corrupt, linked, oversized or misspelled revocation policy; absent policy remains supported.
       status: passing (native Windows)
     - test_name: verify_duplicate_publisher_ids_fail_before_verification_or_publication_effects
-      file: crates/ah-extras/tests/verified_payload.rs
+      file: crates/ah-extensions/tests/verified_payload.rs
       description: Duplicate account records never become first-match trust and cannot reserve a version or stage bytes.
       status: passing (native Windows)
 
@@ -2841,15 +2841,15 @@
       description: A real identity-point forgery passes pinned dalek ordinary verification for both domains but fails both production Extra verification APIs; genuine signatures still pass.
       status: passing (author native Windows)
     - test_name: test_account_signature_rejects_same_key_relabel_and_accepts_both_real_publishers
-      file: crates/ah-extras/tests/account_signatures.rs
+      file: crates/ah-extensions/tests/account_signatures.rs
       description: The real registry accepts two legitimate same-key publishers but refuses relabeled account evidence before staging.
       status: passing (author native Windows)
     - test_name: test_account_signature_selector_rejects_unknown_duplicate_missing_and_downgrade
-      file: crates/ah-extras/tests/account_signatures.rs
+      file: crates/ah-extensions/tests/account_signatures.rs
       description: Strict sidecar selection refuses ambiguous or unsupported schemes and cross-domain/downgrade signatures without a try-both fallback.
       status: passing (author native Windows)
     - test_name: test_account_signature_registry_rejects_weak_key_forgery_in_legacy_and_v2
-      file: crates/ah-extras/tests/account_signatures.rs
+      file: crates/ah-extensions/tests/account_signatures.rs
       description: Both real filesystem registry paths reject weak-key forgeries before staging and retain genuine positive controls.
       status: passing (author native Windows)
     - test_name: just test-rust-package-focused ah-extras --locked --retries 0
@@ -3010,7 +3010,7 @@
     Those normal selection exclusions are not runtime skips or suite passes.
 
     Both production files were restored exactly before final verification:
-    =crates/ah-extras/src/market.rs= SHA256
+    =crates/ah-extensions/src/market.rs= SHA256
     =29D50D9B51139A03002C1098264EB6C560E6E2A5B21F266F7180B94023F0A4B8=;
     =crates/ah-vault-crypto/src/sign.rs= SHA256
     =ECE26B07F6F22565C2FA2D250998685B20825E4DD57F03FA8156DCF68AA8F50F=.
@@ -3078,9 +3078,9 @@
 *** Key Source Files
     - crates/ah-vault-crypto/src/sign.rs - Legacy and account-bound signature framing and strict Extra verification.
     - crates/ah-vault-crypto/tests/extra_signatures.rs - Independent vectors, field/domain rejection, and weak-key controls.
-    - crates/ah-extras/src/market.rs - Strict scheme selection and immutable account-authentication evidence.
-    - crates/ah-extras/tests/account_signatures.rs - Real registry authentication, legacy and staging regressions.
-    - crates/ah-extras/tests/verified_payload.rs - Historical incomplete-payload fixture retains genuine v1 envelope.
+    - crates/ah-extensions/src/market.rs - Strict scheme selection and immutable account-authentication evidence.
+    - crates/ah-extensions/tests/account_signatures.rs - Real registry authentication, legacy and staging regressions.
+    - crates/ah-extensions/tests/verified_payload.rs - Historical incomplete-payload fixture retains genuine v1 envelope.
 
 *** Outstanding Tasks
     - [x] Perform independent review and semantic mutation testing on the

@@ -1,0 +1,48 @@
+#+TITLE: The snapshot daemon runs FUSE and interpose hosts as whatever uid the request names, root included
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor agents (rq-ahsbx, read from the source while drafting per-principal dataset scoping); not exercised
+  :area: crates/ah-fs-snapshots-daemon/src/server.rs (dispatch of MountAgentHarborFsFuse ~2210, MountAgentHarborFsInterpose[WithHints]), crates/ah-fs-snapshots-daemon/src/fuse_manager.rs (privilege drop ~1389-1400, chown ~330/635, ensure_mountpoint ~1018), interpose_manager.rs (configure_owned_process)
+  :severity: high (privilege escalation from the daemon's access group to root on a host running the privileged daemon)
+  :END:
+
+* Observed
+
+  The privileged ~ah-fs-snapshots-daemon~ authorises a requested identity
+  against the peer's socket credentials for two requests only:
+  ~LaunchAgentHarborFsSandbox~ (~authorize_sandbox_launch~) and
+  ~RegisterDecisionToken~ (~authorize_token_registration~). A non-root peer
+  may request only its own uid there.
+
+  ~MountAgentHarborFsFuse~ and ~MountAgentHarborFsInterpose~ /
+  ~...WithHints~ carry ~uid~ and ~gid~ in the request, and the daemon uses
+  them without that check: it chowns the runtime tmpfs and mount point to
+  them, and spawns the FUSE host or the interpose daemon under that
+  identity. On Linux the FUSE host drops privileges only
+  ~if current_euid == 0 && request.uid != 0~, so a request naming uid 0
+  runs the host as root. Any member of the daemon's access group can
+  therefore have root run a filesystem host over a lower directory and
+  mount point it chooses, or run an interpose daemon as another user.
+
+* Expected
+
+  The rule the daemon already applies to sandbox launches
+  (~authorize_sandbox_launch~'s documentation: "Any other peer may only
+  request its own uid ... including the common attack pattern of asking for
+  uid 0 when the daemon itself runs as root"), and
+  ~specs/Sandboxing/Privileged-Daemon.md~'s premise that the daemon performs
+  privileged operations on the caller's behalf, not with a caller-chosen
+  identity.
+
+* Fix and test
+
+  Authorise every request that names an identity through one function
+  (generalise ~authorize_sandbox_launch~), applied to the FUSE and
+  interpose mounts; prefer the peer's identity over the request's where the
+  request field is redundant. Tests (fail today): a non-root peer requesting
+  ~uid: 0~ or another user's uid for a FUSE mount and for an interpose mount
+  gets an error and no host process; a peer requesting its own uid still
+  mounts.

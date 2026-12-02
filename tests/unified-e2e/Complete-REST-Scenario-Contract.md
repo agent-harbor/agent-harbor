@@ -17,13 +17,13 @@ Top-level fields:
 Entry fields (a missing required field or a value of the wrong type rejects the
 scenario before anything runs):
 
-| List                   | Fields                                                                                         |
-| ---------------------- | ---------------------------------------------------------------------------------------------- |
-| `seedFiles`            | `path`, `content`                                                                              |
-| `restActions`          | `name`, `method`, `path`, optional JSON `body`, `expectStatus`, optional `expectBodyContains`  |
-| `sseAssertions`        | `name`, `path`, `contains`, optional `timeoutMs` (default 1000)                                |
-| `filesystemAssertions` | `name`, `path`, and any of `exists`, `contains` (substring), `equals` (whole content)          |
-| `webuiAssertions`      | `name`, `enabled`                                                                              |
+| List                   | Fields                                                                                        |
+| ---------------------- | --------------------------------------------------------------------------------------------- |
+| `seedFiles`            | `path`, `content`                                                                             |
+| `restActions`          | `name`, `method`, `path`, optional JSON `body`, `expectStatus`, optional `expectBodyContains` |
+| `sseAssertions`        | `name`, `path`, `contains`, optional `timeoutMs` (default 1000)                               |
+| `filesystemAssertions` | `name`, `path`, and any of `exists`, `contains` (substring), `equals` (whole content)         |
+| `webuiAssertions`      | `name`, `enabled`                                                                             |
 
 `path` and string values in `body` may use `{{serverUrl}}` and
 `{{workspacePath}}`; nothing else is substituted. The format has no captures: a

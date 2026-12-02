@@ -417,7 +417,7 @@ pub fn narrow_child(
             child.agents.clone().or_else(|| parent.agents.clone())
         },
         task_executor: child.task_executor.clone().or_else(|| parent.task_executor.clone()),
-        extras: child.extras.clone().or_else(|| parent.extras.clone()),
+        extensions: child.extensions.clone().or_else(|| parent.extensions.clone()),
         auto_answer: child.auto_answer.clone().or_else(|| parent.auto_answer.clone()),
         workspace_template: inherited(
             "workspace-template",

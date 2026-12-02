@@ -752,6 +752,10 @@ pub async fn launch_detached_run_in_user_unit(
     command
         .args(["--user", "--quiet", "--collect"])
         .arg(format!("--unit={unit}"))
+        // The runner's cgroup subtree is its own: it creates the session
+        // cgroup its agent runs in (specs/Agent-Session-Supervision.md §5;
+        // `ah_proc_contain::linux::delegation`).
+        .arg("--property=Delegate=yes")
         .arg(format!("--working-directory={}", working_dir.display()))
         .arg(format!(
             "--property=StandardOutput=append:{}",

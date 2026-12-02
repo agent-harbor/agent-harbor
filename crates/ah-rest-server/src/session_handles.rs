@@ -729,6 +729,28 @@ fn ambiguous_responsibility(
     }))
 }
 
+/// Whether `session_id` is a session of `tenant`'s store: its own row, or,
+/// for a child `<parent>.<suffix>` (which has no row of its own, SH-AREQ1),
+/// its parent's. A publisher outside the substrate addresses only a session
+/// whose record is its token's tenant's (`specs/Notification-Routing.md`
+/// § Publish from outside the substrate, "Which session"); a session a
+/// label's other source names may be anyone's.
+pub async fn session_of_tenant(
+    db: &Database,
+    tenant: &TenantContext,
+    session_id: &str,
+) -> ah_local_db::Result<bool> {
+    let org_id = tenant.org_id().as_str();
+    let mut candidates = vec![session_id];
+    if let Some((parent, _)) = split_child_session_id(session_id) {
+        candidates.push(parent);
+    }
+    let mut tx = db.begin_tenant_tx(org_id).await?;
+    let found = existing_ids(tx.as_mut(), org_id, &candidates).await?;
+    tx.commit().await?;
+    Ok(!found.is_empty())
+}
+
 /// The answer to a refused `responsibility:<label>` reference, from the
 /// resolve route and from a `{id}` path: the refusal as the body, under the
 /// status its code is answered with.

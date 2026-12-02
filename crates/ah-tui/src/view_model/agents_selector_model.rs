@@ -11322,7 +11322,7 @@ impl ViewModel {
                                 self.needs_redraw = true;
                             }
                         }
-                        SettingsTab::Extras => {
+                        SettingsTab::Extensions => {
                             if field_index < settings_dialog.extras.row_count() {
                                 settings_dialog.extras.selected_row = field_index;
                                 self.needs_redraw = true;

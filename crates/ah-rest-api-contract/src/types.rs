@@ -2649,22 +2649,25 @@ pub struct CreateTaskRequest {
     /// ```
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub manager: Option<ManagerRequest>,
-    /// Per-task Extra overrides (`--with` / `--without`).
+    /// Per-task Extension overrides (`--with` / `--without`).
     ///
-    /// The REST surface of the launch-time Extra overrides. Carries `with` /
+    /// The REST surface of the launch-time Extension overrides. Carries `with` /
     /// `without` reference lists, resolved on the executor after the layered
     /// `[extensions] default` merges under the monotonic policy floor. Omitting it
     /// (serde default) falls through to the layered defaults. See
-    /// `specs/Extras.md`.
+    /// `specs/Extensions.md`. The key was `extras` before the Extensions
+    /// rebrand; a request that still sends it is refused, naming this one, and
+    /// stored requests were rewritten by the
+    /// `20261128000300_task_request_extensions_key` migration.
     ///
     /// Example:
     /// ```json
     /// {
-    ///   "extras": { "with": ["figma-wireframing"], "without": ["spec-review"] }
+    ///   "extensions": { "with": ["figma-wireframing"], "without": ["spec-review"] }
     /// }
     /// ```
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub extras: Option<ExtrasRequest>,
+    pub extensions: Option<ExtensionsRequest>,
     #[serde(skip_serializing_if = "HashMap::is_empty", default)]
     pub labels: HashMap<String, String>,
     /// How every sub-session this task's loop spawns is launched — the
@@ -8273,6 +8276,40 @@ pub enum SessionEvent {
     /// Appended last so every earlier SSZ union index is unchanged; a reader
     /// that does not know it drops it and shows no count.
     PreventedHalts(SessionPreventedHaltsEvent),
+    /// A session runner's report to its local daemon: a heartbeat or the end
+    /// record of its execution. A carrier of the runner's control
+    /// connection, never a stored, uploaded or served event: it travels in a
+    /// frame of sequence number 0, which a reader that does not know it
+    /// drops. Appended last so every earlier SSZ union index is unchanged.
+    // Agent Session Supervision §3.3 (operator decision 2026-11-25);
+    // `ah_core::task_manager_wire::RUNNER_REPORT_CARRIER_SEQ`;
+    // Daemon-Hot-Upgrades § Daemon Recording Aggregator.
+    RunnerReport(SessionRunnerReportEvent),
+}
+
+/// See [`SessionEvent::RunnerReport`].
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRunnerReportEvent {
+    /// The report, as JSON. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub report_json: Vec<u8>,
+    /// Unix timestamp (milliseconds) at which the runner made the report.
+    pub timestamp: u64,
 }
 
 /// See [`SessionEvent::LlmUsageTiming`].
@@ -8495,6 +8532,7 @@ impl SessionEvent {
             SessionEvent::SessionPullRequestMergeObserved(event) => event.timestamp,
             SessionEvent::SessionPullRequestBaseBranch(event) => event.timestamp,
             SessionEvent::PreventedHalts(event) => event.timestamp,
+            SessionEvent::RunnerReport(event) => event.timestamp,
         }
     }
 
@@ -10667,12 +10705,12 @@ impl ManagerRequest {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct ExtrasRequest {
+pub struct ExtensionsRequest {
     /// Extras to add to the effective set for this task. Each entry is a bare
     /// `name[@version]` string or a structured `{name, version?, options?}`
-    /// selector (see [`ExtrasWithEntry`]).
+    /// selector (see [`ExtensionsWithEntry`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub with: Vec<ExtrasWithEntry>,
+    pub with: Vec<ExtensionsWithEntry>,
     /// Extras to remove from the effective set for this task (by name; removals
     /// always win).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -10684,15 +10722,15 @@ pub struct ExtrasRequest {
     /// eligible per-role. Omitted (serde default → empty) means no per-role
     /// selection on this surface.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub roles: std::collections::BTreeMap<String, RoleExtrasRequest>,
+    pub roles: std::collections::BTreeMap<String, RoleExtensionsRequest>,
 }
 
-/// A per-role Extra selection on [`ExtrasRequest::roles`] (EX14): the `with` /
+/// A per-role Extra selection on [`ExtensionsRequest::roles`] (EX14): the `with` /
 /// `without` a single role contributes on top of the task's session-affecting
 /// set.
 ///
 /// The role's effective set is `UNION(task session-affecting set, role set)` minus
-/// the role's `without`. Each `with` entry is a structured [`ExtrasWithEntry`]
+/// the role's `without`. Each `with` entry is a structured [`ExtensionsWithEntry`]
 /// (`{name, version?, options?}`, or the bare `name[@version]` string shorthand);
 /// `without` entries are bare names and always win over a simultaneous `with`.
 /// Only `affects_sessions = true` Extras are eligible per-role — a
@@ -10705,18 +10743,18 @@ pub struct ExtrasRequest {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct RoleExtrasRequest {
+pub struct RoleExtensionsRequest {
     /// Extras to add to this role's set (unioned onto the task's session-affecting
     /// set). Each entry is a bare `name[@version]` string or a structured
-    /// `{name, version?, options?}` selector (see [`ExtrasWithEntry`]).
+    /// `{name, version?, options?}` selector (see [`ExtensionsWithEntry`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub with: Vec<ExtrasWithEntry>,
+    pub with: Vec<ExtensionsWithEntry>,
     /// Extras to remove from this role's union (by name; removals always win).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub without: Vec<String>,
 }
 
-/// One `with` selector on an [`ExtrasRequest`] (EX13): the Extra `name`, an
+/// One `with` selector on an [`ExtensionsRequest`] (EX13): the Extra `name`, an
 /// optional pinned `version`, and an optional per-task `options` override map.
 ///
 /// **Wire shorthand.** A selector with neither a `version` nor `options`
@@ -10733,7 +10771,7 @@ pub struct RoleExtrasRequest {
 /// task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct ExtrasWithEntry {
+pub struct ExtensionsWithEntry {
     /// The Extra name (the stable id; a bare-string entry with an `@version`
     /// suffix parses the suffix into [`version`](Self::version)).
     pub name: String,
@@ -10744,7 +10782,7 @@ pub struct ExtrasWithEntry {
     pub options: Option<std::collections::BTreeMap<String, String>>,
 }
 
-impl ExtrasWithEntry {
+impl ExtensionsWithEntry {
     /// A bare-name selector (`name`, no version, no options).
     pub fn name(name: impl Into<String>) -> Self {
         Self {
@@ -10770,7 +10808,7 @@ impl ExtrasWithEntry {
     }
 }
 
-impl From<String> for ExtrasWithEntry {
+impl From<String> for ExtensionsWithEntry {
     fn from(reference: String) -> Self {
         // Split a bare `name@version` reference into its parts so the structured
         // selector and the string shorthand denote the same identity.
@@ -10785,13 +10823,13 @@ impl From<String> for ExtrasWithEntry {
     }
 }
 
-impl From<&str> for ExtrasWithEntry {
+impl From<&str> for ExtensionsWithEntry {
     fn from(reference: &str) -> Self {
         Self::from(reference.to_string())
     }
 }
 
-impl Serialize for ExtrasWithEntry {
+impl Serialize for ExtensionsWithEntry {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         // A name-only selector serializes as the bare `name[@version]` string so
@@ -10814,7 +10852,7 @@ impl Serialize for ExtrasWithEntry {
     }
 }
 
-impl<'de> Deserialize<'de> for ExtrasWithEntry {
+impl<'de> Deserialize<'de> for ExtensionsWithEntry {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(untagged)]
@@ -10831,12 +10869,12 @@ impl<'de> Deserialize<'de> for ExtrasWithEntry {
             },
         }
         Ok(match Raw::deserialize(deserializer)? {
-            Raw::Reference(reference) => ExtrasWithEntry::from(reference),
+            Raw::Reference(reference) => ExtensionsWithEntry::from(reference),
             Raw::Structured {
                 name,
                 version,
                 options,
-            } => ExtrasWithEntry {
+            } => ExtensionsWithEntry {
                 name,
                 version,
                 options,
@@ -10846,7 +10884,7 @@ impl<'de> Deserialize<'de> for ExtrasWithEntry {
 }
 
 // =============================================================================
-// Extras management REST surface (EX5) — `/api/v1/extras`
+// Extras management REST surface (EX5) — `/api/v1/extensions`
 // =============================================================================
 // The list/info/add/remove/install management endpoints used by the CLI, GUI,
 // and Marketplace. See `specs/Extras.md` §"REST surface". The scope of an
@@ -10854,11 +10892,11 @@ impl<'de> Deserialize<'de> for ExtrasWithEntry {
 // (`user` | `repo` | `repo-user`); the workspace scopes are untrusted and
 // surface the EX3 monotonic policy floor.
 
-/// A single MCP server contributed by an Extra, summarized for `ExtraInfo`.
+/// A single MCP server contributed by an Extra, summarized for `ExtensionInfo`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct ExtraMcpServerInfo {
+pub struct ExtensionMcpServerInfo {
     /// The MCP server name (the key the translator materializes it under).
     pub name: String,
     /// The transport: `stdio`, `local`, `http`, or `sse`.
@@ -10872,11 +10910,11 @@ pub struct ExtraMcpServerInfo {
     pub command: Option<String>,
 }
 
-/// A single credential an Extra requires, summarized for `ExtraInfo`.
+/// A single credential an Extra requires, summarized for `ExtensionInfo`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct ExtraCredentialInfo {
+pub struct ExtensionCredentialInfo {
     /// The credential name (the vault key it is looked up under).
     pub name: String,
     /// The credential kind (e.g. `bearer_token`, `api_key`).
@@ -10891,11 +10929,11 @@ pub struct ExtraCredentialInfo {
     pub inject_as: Option<String>,
 }
 
-/// An Extra's parsed manifest summary — the payload of `GET /api/v1/extras/{name}`.
+/// An Extra's parsed manifest summary — the payload of `GET /api/v1/extensions/{name}`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct ExtraInfo {
+pub struct ExtensionInfo {
     /// The Extra name.
     pub name: String,
     /// The semantic version string.
@@ -10912,10 +10950,10 @@ pub struct ExtraInfo {
     pub skills: Vec<String>,
     /// MCP servers contributed by the Extra.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mcp_servers: Vec<ExtraMcpServerInfo>,
+    pub mcp_servers: Vec<ExtensionMcpServerInfo>,
     /// Credentials the Extra requires from the vault.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub credentials: Vec<ExtraCredentialInfo>,
+    pub credentials: Vec<ExtensionCredentialInfo>,
     /// Plugin names the Extra installs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<String>,
@@ -10930,11 +10968,60 @@ pub struct ExtraInfo {
     pub affects_sessions: bool,
 }
 
-/// Response for `GET /api/v1/extras`: the effective default set + installed store.
+/// One offered Extension in `GET /api/v1/extensions` and its enablement for
+/// the caller's organization (REST-Service/API.md § Extensions).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct ExtrasListResponse {
+pub struct ExtensionListing {
+    /// The Extension's name (the `extensions.<name>` key segment).
+    pub name: String,
+    /// Its title, from the manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Its version, from the manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Its description, from the manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The derived `affects_sessions` classification.
+    #[serde(default)]
+    pub affects_sessions: bool,
+    /// `enabled`, `disabled` (an administrator removed it; the reason and the
+    /// remediation say why and what to do), or `available` (offered, enabled
+    /// nowhere).
+    pub state: String,
+    /// The scopes whose `extensions` fragment enables it (`tenant`, `team`),
+    /// and `host` when the server's own configuration does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// Its effective options.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Object))]
+    pub options: serde_json::Map<String, serde_json::Value>,
+    /// Why it was disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
+    /// The inline remediation message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+    /// The remediation file reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation_file: Option<String>,
+}
+
+/// Response for `GET /api/v1/extensions` (no `category`): each offered
+/// Extension with its enablement, plus the server's effective default set and
+/// installed store.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionsListResponse {
+    /// Each offered Extension (installed or built in), and each one the
+    /// organization's configuration names, with its enablement.
+    #[serde(default)]
+    pub extensions: Vec<ExtensionListing>,
     /// The effective layered default set (after the monotonic policy floor).
     pub default: Vec<String>,
     /// Extra names installed in the local store.
@@ -10944,11 +11031,11 @@ pub struct ExtrasListResponse {
     pub clamped: Vec<String>,
 }
 
-/// Request for `POST /api/v1/extras` (add).
+/// Request for `POST /api/v1/extensions` (add).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct AddExtraRequest {
+pub struct AddExtensionRequest {
     /// The Extra reference to add: `name` (add) or `name[@version]` (install).
     pub name: String,
     /// The config scope to edit: `user` (default), `repo`, or `repo-user`.
@@ -10959,26 +11046,26 @@ pub struct AddExtraRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
     /// A signed registry root to fetch+verify from (an outward Marketplace
-    /// mirror or a `.ah/org/extras` directory). Used by `install`: the artifact
+    /// mirror or a `.ah/org/extensions` directory). Used by `install`: the artifact
     /// is signature-verified before it reduces to the add-from-file primitive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marketplace: Option<String>,
 }
 
-/// Request for `POST /api/v1/extras/publish` — sign + version + content-address
+/// Request for `POST /api/v1/extensions/publish` — sign + version + content-address
 /// an Extra and write it to a registry. Outward publish is gated by the
 /// `publication.approve` grant; `org_internal` targets the workspace's
-/// `.ah/org/extras` set without it.
+/// `.ah/org/extensions` set without it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct PublishExtraRequest {
+pub struct PublishExtensionRequest {
     /// The Extra source directory to publish.
     pub path: String,
     /// The requesting person id, resolved against `.ah/org/org.toml` for the
     /// `publication.approve` gate.
     pub requester: String,
-    /// Publish to the workspace's org-internal `.ah/org/extras` set (ungated)
+    /// Publish to the workspace's org-internal `.ah/org/extensions` set (ungated)
     /// instead of an outward Marketplace registry.
     #[serde(default)]
     pub org_internal: bool,
@@ -10988,11 +11075,11 @@ pub struct PublishExtraRequest {
     pub marketplace: Option<String>,
 }
 
-/// Response for `POST /api/v1/extras/publish`.
+/// Response for `POST /api/v1/extensions/publish`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct PublishExtraResponse {
+pub struct PublishExtensionResponse {
     /// The publish target (`outward` | `org-internal`).
     pub target: String,
     /// The signed version identity (`name@version+blake3:hash`).
@@ -11005,7 +11092,7 @@ pub struct PublishExtraResponse {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct ExtrasMutationResponse {
+pub struct ExtensionsMutationResponse {
     /// The scope that was edited (`user` | `repo` | `repo-user`).
     pub scope: String,
     /// The Extra reference that was added/removed.
@@ -11294,11 +11381,11 @@ pub struct ExtensionUninstallResponse {
 }
 
 // =============================================================================
-// Marketplace catalog browse surface (D10) — `/api/v1/marketplace/extras`
+// Marketplace catalog browse surface (D10) — `/api/v1/marketplace/extensions`
 // =============================================================================
-// The registry-browse counterpart to the local-store `/api/v1/extras` surface:
+// The registry-browse counterpart to the local-store `/api/v1/extensions` surface:
 // enumerates the Extras PUBLISHED in a signed Marketplace registry (an outward
-// mirror or a workspace's `.ah/org/extras` set) so a reviewer can inspect each
+// mirror or a workspace's `.ah/org/extensions` set) so a reviewer can inspect each
 // Extra's declared capabilities + credential scopes BEFORE installing. See
 // `specs/Extras.md` §"Extras Marketplace".
 
@@ -11310,7 +11397,7 @@ pub struct ExtensionUninstallResponse {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct MarketplaceExtraSummary {
+pub struct MarketplaceExtensionSummary {
     /// The Extra name.
     pub name: String,
     /// Every published version, sorted ascending (lexical).
@@ -11333,11 +11420,11 @@ pub struct MarketplaceExtraSummary {
     pub skills: Vec<String>,
     /// MCP servers the Extra contributes — the network-egress audit surface.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mcp_servers: Vec<ExtraMcpServerInfo>,
+    pub mcp_servers: Vec<ExtensionMcpServerInfo>,
     /// Credentials the Extra requires, with their declared capability scopes —
     /// the secret-access audit surface.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub credentials: Vec<ExtraCredentialInfo>,
+    pub credentials: Vec<ExtensionCredentialInfo>,
     /// Plugin names the Extra installs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<String>,
@@ -11352,21 +11439,40 @@ pub struct MarketplaceExtraSummary {
     pub affects_sessions: bool,
 }
 
-/// Response for `GET /api/v1/marketplace/extras`: the registry that was browsed
-/// plus the published-Extra catalog (already filtered by any `q` search term).
+/// Response for `GET /api/v1/marketplace/extensions`: the registry that was browsed
+/// plus the published-Extension catalog (already filtered by any `q` search term).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct MarketplaceBrowseResponse {
     /// The registry root that was enumerated.
     pub registry: String,
-    /// The published Extras, sorted by name (matching `q` when provided).
+    /// The published Extensions, sorted by name (matching `q` when provided).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub extras: Vec<MarketplaceExtraSummary>,
+    pub extensions: Vec<MarketplaceExtensionSummary>,
+    // Kept only for the deployed agent-harbor.com website, which reads it until
+    // its build that reads `extensions` is deployed; every client in this
+    // repository reads `extensions` (REST-Service/API.md § Marketplace, M9g
+    // deliverable 3). A plain comment, so the public OpenAPI does not cite them.
+    /// Deprecated: the same catalog under its old name, sent for clients that
+    /// still read it and removed once they have moved. Read `extensions`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extras: Vec<MarketplaceExtensionSummary>,
+}
+
+impl MarketplaceBrowseResponse {
+    /// A browse response carrying `catalog` under both names (see `extras`).
+    pub fn new(registry: String, catalog: Vec<MarketplaceExtensionSummary>) -> Self {
+        Self {
+            registry,
+            extras: catalog.clone(),
+            extensions: catalog,
+        }
+    }
 }
 
 // =============================================================================
-// Per-scope Extras-default editors (EX17) — `GET/PUT /api/v1/extras/defaults`
+// Per-scope Extras-default editors (EX17) — `GET/PUT /api/v1/extensions/defaults`
 // =============================================================================
 // The per-scope enabled-set surface: read a scope's enabled Extras (each entry
 // carrying its `state` + option overrides) plus the computed effective UNION,
@@ -11378,11 +11484,11 @@ pub struct MarketplaceBrowseResponse {
 // omitted.
 
 /// The scope an Extras-defaults edit lands in — the EX11 database fragment tiers
-/// (`org` | `team` | `workspace` | `repo`). Mirrors the TS `ExtraOptionsScope`.
+/// (`org` | `team` | `workspace` | `repo`). Mirrors the TS `ExtensionOptionsScope`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
-pub enum ExtraOptionsScope {
+pub enum ExtensionOptionsScope {
     /// The organization scope (the foundation tier; scope key is empty).
     #[default]
     Org,
@@ -11394,25 +11500,25 @@ pub enum ExtraOptionsScope {
     Repo,
 }
 
-impl ExtraOptionsScope {
+impl ExtensionOptionsScope {
     /// The lowercase wire token for this scope (`org` | `team` | `workspace` |
     /// `repo`).
     pub fn as_str(self) -> &'static str {
         match self {
-            ExtraOptionsScope::Org => "org",
-            ExtraOptionsScope::Team => "team",
-            ExtraOptionsScope::Workspace => "workspace",
-            ExtraOptionsScope::Repo => "repo",
+            ExtensionOptionsScope::Org => "org",
+            ExtensionOptionsScope::Team => "team",
+            ExtensionOptionsScope::Workspace => "workspace",
+            ExtensionOptionsScope::Repo => "repo",
         }
     }
 
     /// Parse a scope token, returning `None` for an unknown value.
     pub fn parse(token: &str) -> Option<Self> {
         match token {
-            "org" => Some(ExtraOptionsScope::Org),
-            "team" => Some(ExtraOptionsScope::Team),
-            "workspace" => Some(ExtraOptionsScope::Workspace),
-            "repo" => Some(ExtraOptionsScope::Repo),
+            "org" => Some(ExtensionOptionsScope::Org),
+            "team" => Some(ExtensionOptionsScope::Team),
+            "workspace" => Some(ExtensionOptionsScope::Workspace),
+            "repo" => Some(ExtensionOptionsScope::Repo),
             _ => None,
         }
     }
@@ -11423,7 +11529,7 @@ impl ExtraOptionsScope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
-pub enum ExtraEnablementState {
+pub enum ExtensionEnablementState {
     /// `extensions.<name>.enabled = true` and not admin-disabled.
     Enabled,
     /// `extensions.<name>.disabled = true` (the pinned admin fail-safe).
@@ -11433,11 +11539,11 @@ pub enum ExtraEnablementState {
 /// One entry of a per-scope enabled set (or the effective UNION): the effective
 /// state of an offered Extra, carrying its per-scope option overrides and — when
 /// disabled (EX16) — the remediation the WebUI/TUI render as a disabled card.
-/// Mirrors the TS `ExtraEnablementEntry` (camelCase serde).
+/// Mirrors the TS `ExtensionEnablementEntry` (camelCase serde).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct ExtraEnablementEntry {
+pub struct ExtensionEnablementEntry {
     /// The Extra name (the `extensions.<name>` key segment).
     pub name: String,
     /// Human-readable title, when known (sourced from the catalog manifest, not
@@ -11449,7 +11555,7 @@ pub struct ExtraEnablementEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub affects_sessions: Option<bool>,
     /// `enabled` or `disabled`.
-    pub state: ExtraEnablementState,
+    pub state: ExtensionEnablementState,
     /// Why the Extra was disabled (`extensions.<name>.disabled-reason`), when disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled_reason: Option<String>,
@@ -11469,16 +11575,16 @@ pub struct ExtraEnablementEntry {
     pub options: Option<std::collections::BTreeMap<String, String>>,
 }
 
-/// Response for `GET /api/v1/extras/defaults?scope=…` — a scope's enabled set
+/// Response for `GET /api/v1/extensions/defaults?scope=…` — a scope's enabled set
 /// (each entry carrying its `state` + option overrides) plus the computed
 /// effective UNION(org, team, workspace, repo). Mirrors the TS
-/// `ExtraDefaultsResponse`.
+/// `ExtensionDefaultsResponse`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct ExtraDefaultsResponse {
+pub struct ExtensionDefaultsResponse {
     /// The scope that was read.
-    pub scope: ExtraOptionsScope,
+    pub scope: ExtensionOptionsScope,
     /// The workspace identity (`ws_<ULID>`), when the scope is `workspace`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
@@ -11486,23 +11592,23 @@ pub struct ExtraDefaultsResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_id: Option<i64>,
     /// The Extras enabled AT this scope (with per-scope option overrides + state).
-    pub enabled: Vec<ExtraEnablementEntry>,
+    pub enabled: Vec<ExtensionEnablementEntry>,
     /// The computed effective UNION set across org/team/workspace/repo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effective: Option<Vec<ExtraEnablementEntry>>,
+    pub effective: Option<Vec<ExtensionEnablementEntry>>,
 }
 
-/// Request body for `PUT /api/v1/extras/defaults` — add/remove Extras from a
+/// Request body for `PUT /api/v1/extensions/defaults` — add/remove Extras from a
 /// scope's enabled set (removals win). Each `add` entry is the structured
-/// [`ExtrasWithEntry`] (`{ name, version?, options? }`), so an add can carry the
+/// [`ExtensionsWithEntry`] (`{ name, version?, options? }`), so an add can carry the
 /// per-scope `extensions.<name>.options.<key>` overrides in one write. Mirrors the
-/// TS `SetExtraDefaultsRequest`.
+/// TS `SetExtensionDefaultsRequest`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct SetExtraDefaultsRequest {
+pub struct SetExtensionDefaultsRequest {
     /// The scope the edit lands in.
-    pub scope: ExtraOptionsScope,
+    pub scope: ExtensionOptionsScope,
     /// The workspace identity (`ws_<ULID>`), when the scope is `workspace`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
@@ -11511,7 +11617,7 @@ pub struct SetExtraDefaultsRequest {
     pub repo_id: Option<i64>,
     /// Extras to add to (or update in) the scope's enabled set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub add: Vec<ExtrasWithEntry>,
+    pub add: Vec<ExtensionsWithEntry>,
     /// Extra names to remove from the scope's enabled set (removals win).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remove: Vec<String>,

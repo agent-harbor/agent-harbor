@@ -132,7 +132,7 @@ describe('an event-started conversation (HOME-22)', () => {
     expect(screen.getByTestId('home-origin-event-link').getAttribute('href')).toContain('0.6.17');
     // It comes before the first turn.
     const scroll = screen.getByTestId('home-chat-scroll');
-    const first = scroll.querySelector('[data-testid="home-origin-event"], [data-turn]');
+    const first = scroll.querySelector('[data-testid="home-origin-event"], [data-feed-row]');
     expect(first?.getAttribute('data-testid')).toBe('home-origin-event');
   });
 

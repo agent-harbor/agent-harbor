@@ -7,7 +7,6 @@
 //! the REST-Service specification. It provides endpoints for task creation,
 //! session management, real-time event streaming, and capability discovery.
 
-pub extern crate ah_extensions as ah_extras;
 pub use ah_extensions;
 
 pub mod account_limits;
@@ -93,8 +92,8 @@ pub mod evaluation_scheduler;
 pub mod executor;
 pub mod executor_presence;
 pub mod executor_routing;
-pub mod extras_consume;
-pub mod extras_entitlement;
+pub mod extensions_consume;
+pub mod extensions_entitlement;
 pub mod feedback_channels;
 pub mod feedback_relay;
 pub mod fleet_assignment;
@@ -159,6 +158,7 @@ pub mod operation_execution;
 pub mod operation_registry;
 /// WA3b — the operations a session subset is composed of, through `ah`.
 pub mod subset_operations;
+pub(crate) mod unknown_sessions;
 /// The outbound address policy, moved to `ah-outbound-address` so the
 /// repository state fetcher shares it; re-exported under its old path.
 pub use ah_outbound_address as outbound_address;
@@ -179,6 +179,7 @@ pub mod plugin_frames;
 pub mod plugin_host_supervisor;
 pub mod plugin_intent_grants;
 pub mod plugin_intents;
+pub mod plugin_repositories;
 pub mod plugin_sessions;
 pub mod plugin_tenancy;
 pub mod plugin_webhook;
@@ -236,6 +237,7 @@ pub mod startup_reconciliation;
 pub mod state;
 pub mod sub_session_workspace;
 pub mod sudo_approvals;
+pub mod supervised_launch;
 /// Session-Leadership-Migration M1 — server-side `switch-os` handoff
 /// orchestration: confirm-after-flush, Dormant transition, target-executor
 /// provisioning via the durable-lease + orchestrator path, source-lease
@@ -285,6 +287,7 @@ pub mod vcs_activity_consumer;
 /// dependencies).
 pub mod vm_session_launcher;
 pub mod voice_engine;
+pub mod voice_notes;
 pub mod voice_rings;
 pub(crate) mod wait_facts_watch;
 pub mod wait_state;

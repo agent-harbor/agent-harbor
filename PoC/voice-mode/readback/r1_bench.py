@@ -51,13 +51,14 @@ HERE = Path(__file__).resolve().parent
 LATENCY = HERE.parent / "latency"
 CONDUCTOR = HERE.parent / "conductor"
 REPO = HERE.parent.parent.parent
-for _p in (HERE, LATENCY, CONDUCTOR):
+for _p in (HERE, LATENCY, CONDUCTOR, HERE.parent / "keys"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
 import corpus_manifest as cm  # noqa: E402
 import end_silence_bench as es  # noqa: E402
 import guard  # noqa: E402
+from inference_node_key import auth_headers  # noqa: E402
 import r1_readback as R  # noqa: E402
 import vuc_t1_corpus as t1  # noqa: E402
 
@@ -419,7 +420,8 @@ async def speak(session, text: str, clock, url: str = TTS_URL) -> tuple[dict, by
     body = {"model": TTS_MODEL, "input": text, "voice": TTS_VOICE, "response_format": "pcm", "stream": True}
     t = {"tts_sent": clock()}
     arrivals, pcm = [], bytearray()
-    async with session.post(url, json=body, timeout=aiohttp.ClientTimeout(total=60)) as r:
+    # The inference node's key, when this host has one (IN-AREQ9; keys/inference_node_key.py).
+    async with session.post(url, json=body, headers=auth_headers(url), timeout=aiohttp.ClientTimeout(total=60)) as r:
         if r.status != 200:
             raise RuntimeError(f"TTS {r.status}: {(await r.text())[:200]}")
         async for chunk in r.content.iter_any():

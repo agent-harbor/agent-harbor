@@ -134,6 +134,19 @@
   claim=, =tenant claim=, =acting org=, =personal vault=, =ah-vault-sync=,
   =primary_active_org= and =AC-3=: no record of this defect.
 
+** 2026-11-30: the CLI side, from a second review
+
+  A later spec review (campaign 2026-11, batch d104) read the same section and
+  found the client half of the gap: `specs/CLI/login.md` § "ah login" says only
+  that the command "prepares vault unlock/sync plumbing", and no CLI spec says
+  which organization a user in several organizations syncs, or how they choose
+  the personal vault or an organization's vault. The selector this record
+  proposes needs a CLI surface too (for example a `--org` on `ah credentials
+  sync`, defaulting to the personal vault). Its independent reader judged the
+  vault section consistent with `Superseded-Models.md` entry 1, which accepts a
+  signed `org_id` claim checked against live membership; the contradiction this
+  record measures is with ECP § 1.2, which says no human-held token carries one.
+
 * Related
 
   - =platform/issues/2026-11-28-a-third-party-grant-records-no-acting-organization-or-access-epoch-so-nothing-rechecks-the-users-right-to-the-credential-it-spends.md=

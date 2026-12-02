@@ -22,27 +22,32 @@ OPTIONS
   --docs                     Limit search to dependency documentation
   --code                     Limit search to code documentation
   --memory                   Limit search to agent memory files
-  --sessions                 Search the sessions a server holds instead of documentation
+  --sessions                 Search sessions instead of documentation
   --agent <AGENT>            Filter sessions by agent type (e.g. claude-code, codex, opencode)
-  --server <NAME|URL>        The server a --sessions search asks (default: this machine's daemon)
-  --executor <NAME|all>      Target specific executor or all (default: all) — planned
-  --include-native <BOOL>    Include external agent-native sessions (default: true) — planned
+  --server <NAME|URL|all|none>  Upstream servers a --sessions search reaches besides this machine (default: all)
+  --executor <NAME|all>      Enrolled executors the servers fan out to (default: all)
+  --include-native <BOOL>    Include external agent-native sessions (default: true)
+  --timeout <SECS>           Time each executor has to answer (default: 3)
   --mode <hybrid|keyword|grep>  Search mode (default: hybrid)
   --limit <N>                Maximum results (default: [semantic-index] max-results, else 10)
   --format <text|table|json> Output format (default: text; for --sessions, text and table print one row per hit)
 ```
 
-`--sessions` is built for one server (FSA5,
-[Fleet-Session-Archive.md](../Fleet-Session-Archive.md) §4): it calls that
-server's `GET /api/v1/search/sessions`, which searches every session it
-recorded or imported, in full, and ranks a session that created a pull
-request ahead of sessions that only listed it. The table has one row per hit
+`--sessions` is the federated session search of
+[Federated-Session-Search.md](../Federated-Session-Search.md) §3: this
+machine's daemon searches its own sessions and native session stores and asks
+the upstream servers `--server` names, each of which searches every session it
+recorded or imported ([Fleet-Session-Archive.md](../Fleet-Session-Archive.md)
+§4), in full, and fans out to its enrolled executors. A session that created a
+pull request ranks ahead of sessions that only listed it. The output states
+the search's scope: how many servers and executors answered, and which ones did
+not answer within `--timeout`. The table has one row per hit
 (score, session, agent, kind, origin, update time, title), then where the match was
 and the snippet, the working directory, and the session's provenance where it
 has one (`native: <host>:<path> (native id <id>)`, an imported session's). The
 kind is `harbor` for a session the server holds and `native` for one found in
-place; it does not tell imported from recorded sessions (FSA10). `--format json` prints the server's response, with
-`origin_server` naming the server asked. `--server` takes the
+place; it does not tell imported from recorded sessions (FSA10). `--format json` prints the hits, each with the
+`origin_server` and `origin_node` it came from. A `--sessions` search takes the
 authentication flags every REST command takes (`--api-key`,
 `--bearer-token`, `--team`, `--remote-server`). On this machine's daemon the
 search is a data endpoint of the `session-history` source
@@ -51,9 +56,7 @@ authentication as implemented (SDS5)"), so without those flags the command
 presents a data credential the way `ah history` does: inside a session the
 session's capability token, otherwise a GUI token minted over the daemon's
 control socket for the run. The daemon charges the read to the caller's read
-budget, masks credentials in titles and snippets and audits it. `--server all|none`,
-`--executor` and `--include-native` need the federated fan-out and are
-planned ([Federated-Session-Search.md](../Federated-Session-Search.md) §8.1).
+budget, masks credentials in titles and snippets and audits it.
 
 EXAMPLES:
 
@@ -70,10 +73,13 @@ ah search --docs "tokio spawn task"
 # Search agent memory
 ah search --memory "authentication decisions"
 
-# Federated search across all agent sessions (AH and native)
+# Search all sessions (AH and native) on this machine, the connected servers and their executors
 ah search --sessions "database migration retry"
 
-# Search the sessions of one server, as a table
+# Search this machine's sessions only
+ah search --sessions --server none "lease conflict"
+
+# Search this machine and the server `work`, as a table
 ah search --sessions --server work --format table "jittered backoff after a lease conflict"
 
 # Search sessions filtered to Claude Code on a specific server

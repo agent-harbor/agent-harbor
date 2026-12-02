@@ -1,6 +1,6 @@
 # WebUI Task Details Page: Operator Design Requirements
 
-<!-- cspell:words cardless lightbox visibile breadcrumps obscrures apprecaited timelne insturction scroller taskdetails -->
+<!-- cspell:words cardless lightbox visibile breadcrumps obscrures apprecaited timelne insturction scroller taskdetails betwen -->
 
 > **Status:** Operator decisions of 2026-11-05, ☐ not yet implemented.
 > Milestone ledger: [`2026-11-05-WebUI-Task-Details-Page.milestones.org`](../milestones/2026-11-05-WebUI-Task-Details-Page.milestones.org).
@@ -376,7 +376,9 @@ height and the hit area below are kept.
   request until it is answered, and the gap from a turn end to the next prompt.
   Derived spans are marked "approximate" in the popup. When the server sends
   `idleSpans` they win and the mark goes away.
-- _Design:_ `ActivityStrip` (replacing the body of `SessionTimelineScrubber`;
+- _Design:_ `ActivityStrip` (replacing the body of `SessionTimelineScrubber`,
+  which was removed on 2026-11-27 when the shared session's follower seek
+  control moved onto this strip;
   the pure logic is `viewmodel/activity-strip-vm.ts`) is a 6 px strip flush
   with the top edge of the viewport, above the header row, 16 px tall on hover
   for hit-testing. The strip is one bar over the session's span (start to end,
@@ -1562,6 +1564,96 @@ that every feed uses.
   unseen count a badge on its corner, its words ("Jump to latest (N new)")
   the tooltip and the accessible name
   ([activity-feed.md FEED-51](Design-System/WebUI/activity-feed.md)).
+
+### TDP-AREQ26: Next shows the question's form first, and the top bar pairs the Manager with the agent it asks for
+
+☐ Approved 2026-11-27 by ZK (ah-manager-questions q2); not built.
+The operator: "what I see on my screen immediately after clicking the next in inbox button is
+the special HTML form prepared for the particular question (the one that shows when I expand
+the feedback-request or question item)", and "draw in a special way the attached manager next
+to the session that originally asked the question in the top bar where we display the active
+sessions. Then I can interact with the top bar to switch the currently displayed transcript."
+
+- **The form first.** When **Next** lands on an item with a question, that question's row
+  (TDP-AREQ22) is already open as its form, with focus on its first control. For a Manager's
+  reframed question
+  ([Manager-Agent.md → FM-AREQ55](Manager-Agent.md#fm-areq55-the-manager-answers-reframes-or-passes-on-a-sub-agents-question-as-the-answering-modes-allow))
+  the form also shows the original agent's question in its header, collapsed to its text and
+  options, so both are on screen, with **Ask the agent's question instead** as a secondary
+  button.
+- **The asking session inside the form.** A reframed question's form embeds the asking
+  session's activity viewer, so the operator sees the whole original session without leaving
+  the question (operator, 2026-11-29: "When I land on a reframed question, what I need is a way
+  to easily see the full original session asking the question. I've suggested seeing its
+  terminal, but it could also be the agent harbor session activity viewer (it can offer the
+  usual switch betwen GUI, TUI and LLM - just embedded somehow within the reframed question
+  popup)").
+  - It is the task page's own viewer, with the same GUI / TUI / LLM switch (TDP-AREQ11): the
+    GUI feed, the session's terminal (attached with `mode=auto`), or the LLM view. Its links
+    open in the files sidebar. The form mounts the same viewer component the central column
+    uses, with a property for its embedded size; there is no second feed or terminal wrapper.
+  - A session's terminal has one xterm on the page. When the embedded view shows the TUI of
+    the session the central column also shows, the xterm moves into the form and the central
+    column shows "Terminal shown in the question"; it moves back when the form closes. Only
+    the focused one of the two sizes the PTY (TSIZE).
+  - The embedded view has a fixed height, the larger of 320 px and 40% of the form's height,
+    and scrolls inside. The wheel passes to the form when the view reaches its end. The view
+    is one Tab stop: Enter goes into it, and Esc leaves it back to the form. Below 600 px it
+    starts collapsed to a "Show <session>" row, so the question stays in view.
+  - It opens on the view the operator last used, the GUI feed at first, scrolled to the
+    asking question. It shows the session live, and the operator can talk to the agent there
+    when the terminal view has input.
+  - It can be enlarged to the form's full height or full screen, as the form's other content
+    can ([Agent-Feedback.md → WebUI presentation](Agent-Feedback.md#webui-presentation)).
+    Enlarging follows `ui.motion`, and Esc returns from full screen.
+  - This is in addition to the top bar's pairing below.
+- **The Manager beside the asker.** For a reframed question, the live-agents pill
+  ([WebUI-PRD.md → Session Breadcrumbs](WebUI-PRD.md)) draws the Manager's event fork as a
+  purple `MG` glyph directly before the asking session's glyph, the two on one shared tinted
+  fill (the Manager group's tint, with no border of their own), with the tooltip "Manager,
+  asking for <session>". Clicking either glyph switches the central column's transcript
+  (feed, terminal or LLM view) to that session, and the Instructions Card follows it. The
+  glyph whose transcript is shown has the selected fill; both glyphs are toggle buttons
+  (`aria-pressed`), reachable by Tab, named "Show the Manager's transcript" and "Show
+  <session>'s transcript". The asking agent's terminal is that session's TUI view
+  (TDP-AREQ11). While the form shows the embedded session view, the central column shows the
+  Manager's transcript, and its glyph in the pair is selected. When the form is collapsed or
+  closed, the central column returns to the asking agent's transcript (operator, 2026-11-27).
+  _Approved 2026-11-30 by ZK (ah-manager-questions, ux-home A)._
+  - Until each session has its own terminal and LLM models, the column's TUI and LLM views of
+    the Manager show "Open the Manager", a link to the Manager fork's own task page, and never
+    another session's content
+    ([plan MQ6b](../milestones/2026-11-27-AH-Manager-Questions.milestones.org)).
+  - When no Manager is live, the pill shows only the asker, and the embedded view stays in the
+    column.
+- **Composing.** While the Manager composes a reframed question, the original item's row shows
+  "Manager composing" with a stop button, and the operator can answer the original meanwhile.
+  The indicator, like the revealed follow-up questions below, follows `ui.motion` and
+  `ui.motionSpeed`, and the form's height changes use the shared size-change helper
+  ([Design-System.md → Motion](Design-System/Design-System.md#motion)).
+- **What the Manager did.** The item shows "Answered by the Manager", "Reframed by the
+  Manager", "Passed on by the Manager" or "Proposal by the Manager", and "Answered in the
+  agent's terminal" when the operator answered an owned original in its session, each drawn
+  as one chip with the `MG` glyph in the Design System's chip style. A passed-on item shows the
+  Manager's note as one line of plain secondary text above the agent's question (no border and
+  no left rule), and **Send draft** when it has a proposal.
+- **Async feedback requests.** For an `async_feedback` item the asking agent has likely moved
+  on (operator, 2026-11-27), so the form's embedded session view shows the session's history
+  from the request's creation, not its live state. Under the form the central column shows the
+  Manager's transcript when a Manager reframed the request, and the request's own question and
+  attachments otherwise.
+- **Related options** ([Agent-Feedback.md → Related options](Agent-Feedback.md#related-options))
+  are drawn in the form: unmet options unavailable with their reason and a link that makes the
+  needed choice, a choice that loses its requirement cleared with **Undo**, follow-up questions
+  revealed one level deep, and a matrix where two questions are chosen together and it fits.
+- _Observed by:_ component tests that Next opens the form with focus in it and that the
+  paired glyphs switch the transcript and show which is selected, and that the embedded
+  session view switches GUI / TUI / LLM without a second terminal; the Pages/TaskDetails
+  stories, over stand-ins with no network, of a reframed blocking question, a reframed async
+  request, a passed-on item with a proposal, the composing state, and the related-options
+  cases (a two-question tree, a matrix with cells that cannot be chosen, an invalidated choice
+  with Undo, and the phone-width fallback), listed in
+  [Design-System/WebUI/feedback.md → Review groups and captures](Design-System/WebUI/feedback.md#9-review-groups-and-captures).
 
 ## The contraction record
 

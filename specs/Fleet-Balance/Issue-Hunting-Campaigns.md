@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-11-26
+last_updated: 2026-11-30
 ---
 
 # Issue-Hunting Campaigns
@@ -222,12 +222,12 @@ confirms a finding may go on to fix it.
 The steps need different things from the session that runs them, and a campaign
 checks for them before its first iteration:
 
-| Step        | Needs                                                                                                                                      |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| Hunt, check | Read access to the workspace's specs, plans and code, with their git history                                                               |
-| File        | Write access to the tracker. Without it the campaign files nothing: its findings go in its report in full, and it stops at the bound       |
-| Confirm     | An environment in which the owning repository builds and one of its existing tests runs, and a place for the new test (the next paragraph) |
-| Fix         | What any fix session needs                                                                                                                 |
+| Step        | Needs                                                                                                                                         |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| Hunt, check | Read access to the workspace's specs, plans and code, with their git history                                                                  |
+| File        | Write access to the tracker. Without it the campaign files nothing: its findings go in its report in full and count toward their unit's bound |
+| Confirm     | An environment in which the owning repository builds and one of its existing tests runs, and a place for the new test (the next paragraph)    |
+| Fix         | What any fix session needs                                                                                                                    |
 
 Until the fix lands, the adversarial test is kept where it cannot turn the
 gate red and cannot be lost: in the suite as an expected failure where the test
@@ -320,10 +320,15 @@ What the adversarial test is depends on the campaign kind:
 | `test-gap`          | A mutation of the code that the existing suite does not catch. The missing test is the fix                                                                                                        |
 | `qa-session`        | The recorded failure. It was measured rather than read, so it is filed `open` with no provisional stage, and its reproduction becomes the regression test when it is fixed                        |
 
-A campaign holds at most `fleet.balance.hunt.max-unconfirmed` (default 10)
-provisional issues that wait for a test, so filing never outruns confirmation.
-While it is at the bound, its iterations confirm instead of hunting. A campaign
-whose confirmation is deferred stops at the bound.
+`fleet.balance.hunt.max-unconfirmed` (default 10) bounds the provisional
+issues that wait for a test per scope unit. While the issues filed from one
+unit that still wait for a test number the bound, no iteration examines that
+unit again, so a unit is not reviewed again while its earlier findings are
+being addressed. The bound does not limit how many findings are filed or
+confirmed. An issue's `:source:` names the iteration that filed it, and so the
+unit the count belongs to. When every unit left to examine is at the bound,
+the campaign confirms instead of hunting, or stops if its confirmation is
+deferred.
 
 An issue that waits on the operator's decision carries the words
 `awaiting decision` in its status, whether it is provisional or has been
@@ -335,10 +340,10 @@ at that bound it starts no `spec-review` iteration, and the balance model
 reports the questions as
 [waiting on the operator](Balance-Model.md#backlog-supply-b).
 
-A finding that passes its check while the campaign is at a bound waits in the
-campaign's backlog file and is filed when a place frees. The backlog file is
-also the campaign's ledger: what each iteration read and at which commit, and
-the step each finding has reached. It is written as the campaign goes, so that
+A finding that awaits a decision and passes its check while the campaign is at
+`max-awaiting-decision` waits in the campaign's backlog file and is filed when
+a place frees. The backlog file is also the campaign's ledger: what each
+iteration read and at which commit, and the step each finding has reached. It is written as the campaign goes, so that
 an interrupted campaign resumes where it stopped.
 
 A confirmation claim carries its date
@@ -389,9 +394,9 @@ A campaign stops, and records why, when any of these happens:
 A finding counts for the campaign that filed it, whichever session confirms
 it: its `:source:` names that campaign. A campaign whose confirmation is
 deferred has no yield of its own until a `confirmation` campaign has worked
-through its issues. Until then it is held by `max-unconfirmed` and its budget,
-and it stops when fewer than half of the findings it sent to the check were
-upheld over the same window. A `confirmation` campaign's yield is the issues it
+through its issues. Until then it is held by its budget and by
+`max-unconfirmed` on each scope unit, and it stops when fewer than half of the
+findings it sent to the check were upheld over the same window. A `confirmation` campaign's yield is the issues it
 confirmed per session-hour.
 
 The balance history keeps, for each campaign, the session-hours and tokens of
@@ -410,8 +415,10 @@ workspace is below its floor, the workspace has been hunted out for now, and
   one issue per seeded defect and none for the decoy statements the code
   satisfies.
 - **Lifecycle.** A seeded defect is filed `provisional` and counted as ready
-  only after its adversarial test has failed for the seeded reason. The
-  campaign never holds more provisional issues than its bound.
+  only after its adversarial test has failed for the seeded reason. No
+  iteration examines a scope unit again while `max-unconfirmed` of the issues
+  filed from it wait for a test, and every finding that passes its check and
+  awaits no decision is filed whatever the count.
 - **Confirmation.** A finding whose adversarial test cannot be made to fail is
   closed as rejected and never counted as ready. A finding whose test could not
   be built stays provisional and records why. The checker's and the confirmer's
@@ -425,9 +432,11 @@ workspace is below its floor, the workspace has been hunted out for now, and
   record shows the cost of each role. A confirmation that fails is not
   restarted on another agent.
 - **Deferred confirmation.** With `fleet.balance.hunt.confirm = deferred`, a
-  campaign files up to the bound, starts no confirming session and stops. A
-  `confirmation` campaign then takes those issues most severe first, and each
-  one it confirms counts toward the yield of the campaign that filed it.
+  campaign files what its checks uphold, starts no confirming session,
+  examines no scope unit at the bound again, and stops when no unit is left
+  to examine. A `confirmation` campaign then takes those issues most severe
+  first, and each one it confirms counts toward the yield of the campaign that
+  filed it.
 - **Preflight.** A campaign that cannot write to the tracker files nothing and
   reports its findings in full. A confirming session that may not write to the
   owning repository records its test in the issue as a patch.

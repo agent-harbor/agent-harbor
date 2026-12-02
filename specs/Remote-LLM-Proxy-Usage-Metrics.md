@@ -226,6 +226,10 @@ outside `UsageBreakdown` and outside this spec.
 - **RUM-INV3.** A token counter holds only wire-reported numbers; the dollar counter holds only list-price or
   provider-reported dollars; neither is derived from the other in the proxy's output.
 - **RUM-INV4.** No credential, token, prompt text or response text reaches a label or a value.
+- **RUM-INV5.** A rate-limit reading (RUM-AREQ4) holds only until its own reset: once
+  `..._ratelimit_reset_timestamp_seconds` is in the past, the provider's window has restarted and a consumer
+  treats that resource's `limit` and `remaining` as unknown, not as the current headroom, until a newer response
+  sets them again.
 
 <a id="rum-code"></a>
 

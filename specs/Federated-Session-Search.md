@@ -584,30 +584,11 @@ In the TUI and WebUI, clicking **Fork** or pressing `F` on an `agent_native` tas
 
 ### 8.1 `ah search --sessions`
 
-```text
-ah search --sessions [OPTIONS] <QUERY>
+`ah search --sessions <QUERY>` searches all Agent Harbor and agent-native
+sessions across the local machine, connected upstream servers, and enrolled
+executors. Its options and output formats are specified in
+[CLI/search.md](CLI/search.md) § `ah search`.
 
-DESCRIPTION
-  Search across all Agent Harbor and agent-native sessions across the local
-  machine, connected upstream servers, and enrolled executors.
-
-OPTIONS
-  --agent <AGENT>            Filter by agent type (e.g. claude-code, codex, opencode)
-  --server <NAME|all>        Target specific upstream server (default: all)
-  --executor <NAME|all>      Target specific executor (default: all)
-  --include-native <BOOL>    Include external agent-native sessions (default: true)
-  --limit <N>                Maximum results to return (default: 20)
-  --format <text|json>       Output format (default: text)
-  --timeout <SECS>           Search timeout per executor in seconds (default: 3)
-```
-
-Built so far (FSA5, [Fleet-Session-Archive.md](Fleet-Session-Archive.md) §4):
-`--server <NAME|URL>` (one server; without it, this machine's daemon),
-`--agent`, `--limit` and `--format text|table|json` (`table` is the same
-table as `text`: one row per hit, then where it matched and the snippet).
-The server answers from its own index. `--server all`, `--executor`,
-`--include-native` and `--timeout` need the executors' fan-out and the merge
-of several servers, which are planned; so is the example output below.
 `ah session show <ID> --around <QUERY> [--context <N>]` prints the turns of
 one session around the turns that match.
 

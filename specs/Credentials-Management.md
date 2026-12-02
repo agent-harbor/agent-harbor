@@ -1064,7 +1064,11 @@ proxy host applies the policy to its own accounts:
 - **Runtime switching and wait-out hold to it.** The proxy host's switcher
   never switches to an account the policy excludes; with no permitted
   alternate the session waits the limit out (`RAR-AREQ8`), holding the
-  request in flight when that fits the agent's client timeout.
+  request in flight when that fits the agent's client timeout, and parked
+  `Dormant` by the device's daemon until the reset when it does not
+  ([Remote-LLM-Proxy-Account-Selection.md § Runtime switching and wait-out](Remote-LLM-Proxy-Account-Selection.md#runtime-switching-and-wait-out);
+  ☐ the park,
+  [issue](../issues/2026-11-30-rar-areq8s-park-until-reset-is-delivered-neither-in-remote-mode-nor-for-daemon-executed-tasks-while-its-sections-are-marked-implemented.org)).
 - **Auxiliary calls hold to it.** An auxiliary LLM call on repository
   content in remote mode (`ah review` reviewers, ask-expert) runs through
   `ah agent start`, opens its own capture session with its own policy and is
@@ -2181,6 +2185,34 @@ which is design and replaceable.
   - _Observation_: `ah credentials status` and the WebUI show, per account, which window gates it
     (`five_hour` or `weekly`), the weekly headroom the gate used and, for a refusal, the reason; a
     metric of admissions and refusals by gating window; interrupted sessions at a weekly limit.
+
+#### Added requirement: live load counts a session until 3 hours after its last inference (`MAS-AREQ10`) `[status:approved]`
+
+`MAS-AREQ10` is the operator's decision of 2026-12-01, relayed by the selection-and-accounts manager
+after LSM8 D13 (milestones/2026-11-15-Loss-Metrics.milestones.org) found the remote proxy counting
+295 live sessions against a cap of 25 per account while its inference rate matched roughly 90
+working sessions. The operator's words: "I think we can consider a session truly idle after 3 hours
+of no inference". It changes the live load that `MAS-AREQ2`'s per-account cap and the scored
+selection count, and none of `MAS-AREQ1`..`MAS-AREQ9`. The 30-minute grace for a session that has
+made no inference request yet is the manager's proposal, not the operator's words, and is
+`[status:proposed]` within this approved requirement.
+
+- **`MAS-AREQ10` — A session is live load until 3 hours after its last inference**:
+  - _Outcome_: A capture session counts toward its account's live load (the
+    `max-concurrent-per-account` cap and `concurrent_sessions` of the scored selection) while it is
+    open and its last **inference** request is less than 3 hours old. Only an inference request
+    (one that reaches the provider's inference endpoint and is answered) moves that time; an auth
+    answer, a local refusal, a tunnel bind or re-bind and any other non-inference request does not.
+    A session that has made no inference request counts for 30 minutes after it was issued
+    (proposed). The time survives a proxy restart with the session. The continuing affinity of an
+    AH session (Remote-LLM-Proxy-Account-Selection.md step 3) is unchanged. The cap of 25 is
+    unchanged.
+  - _Rationale_: a session waiting for its user is not load on the account, and a session that
+    only reconnects or answers auth requests is not working; counting either against the cap
+    turns working accounts away (LSM8 D13).
+  - _Observation_: `ah_llm_proxy_account_live_sessions{agent,account}` counts by this rule; a
+    proposed split of it by idle bucket (EWS14) shows how many live sessions are within 5 minutes,
+    30 minutes and 3 hours of their last inference.
 
 #### Design invariants (structural, must hold in any implementation)
 
@@ -4484,6 +4516,28 @@ store. The proxy answers a device with the bound account and `selection_reason` 
 hold, the floor or another account's usage. A device sees holds only for accounts it may already
 see in the limit store.
 
+<a id="mas-hub-state-inventory"></a>
+
+**Hub state inventory against `MAS-INV29` (MRP9, read 2026-12-01).** The table records where each
+piece of planning, admission and selection state lives today. It covers
+the hub's state and the proxy state a second proxy or a restarted hub
+depends on. A "defect" row is a datum that is neither a row nor a pure
+function of rows; each one has an issue. The hub-wide gaps in the server
+process that block two replicas (G1-G9) are listed in
+[Durable-Execution-State-and-HA.md § 10](Durable-Execution-State-and-HA.md#10-hub-high-availability-on-postgresql)'s
+plan, `milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org`.
+
+| State                                                                      | Where it lives today                                                                                                                                                            | Against `MAS-INV29`                                                                                                              |
+| -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Planner owner and `(owner, term, epoch)` lineage, reservations, burn model | Not implemented (MRP8)                                                                                                                                                          | Built database-first by MRP8, with the planner-owner lease of FHA-AREQ8                                                          |
+| Admission owner and the opened-session ledger                              | Not on the hub. The 5-hour gate is a pure library (`ah-credentials/src/admission.rs`) run by the launcher and the proxy. The proxy keeps `account-admissions.json`.             | Built database-first by MRP8 (OD-13)                                                                                             |
+| Limit book (`limited_until`, windows, gate hysteresis, bounds, episodes)   | The proxy's memory (`llm-api-proxy/src/remote/selection.rs`, `BookInner`). Windows also reach the hub's database through ingest.                                                | Defect: [issue](../issues/2026-12-01-the-limit-book-lives-in-the-proxys-memory-so-a-second-proxy-or-a-restart-loses-it.org)      |
+| Live load per account                                                      | The proxy's memory (`LiveBindings`). Other devices' load arrives only through the view.                                                                                         | Defect: [issue](../issues/2026-12-01-live-load-per-account-is-held-only-in-each-proxys-memory.org)                               |
+| Claim ids                                                                  | `credential_pool_claims`, one open claim per account by a partial unique index                                                                                                  | Satisfied. The claim executor needs the lease of FHA-AREQ8.                                                                      |
+| Account-limits view                                                        | A cache rebuilt from the database (≤ 10 s on PostgreSQL through the change digest). It also reads `accounts.toml`, a local file.                                                | Defect: the local file ([G6 issue](../issues/2026-12-01-hub-ha-g6-the-server-keeps-state-in-local-files-in-postgresql-mode.org)) |
+| Sticky session-to-account bindings                                         | The proxy's state directory (`capture-sessions/`, `session-affinity/`, `account-bindings.json`); the hub keeps the latest binding per account (`account_limit_latest_bindings`) | Not hub state. With two proxies the client names the bound account (FHA-AREQ9).                                                  |
+| Proxy registrations, device tokens, revocations                            | `llm_proxy_registrations`, `llm_proxy_tokens`                                                                                                                                   | Satisfied                                                                                                                        |
+
 <a id="mas-advisor"></a>
 
 #### Capacity-balance advisor (staged)
@@ -6768,7 +6822,10 @@ A session's account association is persisted in:
   `crates/ah-local-db/src/models.rs`, backed by SQLite and PostgreSQL migrations);
 - The canonical `.ahr` recording stream (recorded in `SessionStarted` metadata and updated via
   `SessionAccountSwitched` events with secret-redacted account labels/fingerprints so replaying an
-  `.ahr` archive reconstructs the full account lineage);
+  `.ahr` archive reconstructs the full account lineage). The history exposure is recorded only in
+  `SessionStarted`, and only when an account is bound; recording every widening of it, so that
+  `--seed-from` can replay it from a parent on another server, is pending operator approval (FM2
+  Spec Changes record 17, [Persistent-Agents.md](Persistent-Agents.md#seeding-a-session));
 - The live daemon session registry, which queries active (`Live` / `Resuming`) sessions per account
   to populate `ah_credentials::selection::AccountCandidate.concurrent_sessions` with real live
   counts.

@@ -26,6 +26,8 @@ live-openstack = []
 
 [dependencies]
 ah-cloud-bootstrap = { workspace = true }
+# The `aws-provisioner` credential is a sealed vault object (`aws_provisioner`).
+ah-vault = { workspace = true }
 ah-vm = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
@@ -37,6 +39,8 @@ reqwest = { version = "0.12", default-features = false, features = [
   "rustls-tls",
   "blocking",
 ] }
+# X.509 request signing for IAM Roles Anywhere (`aws_roles_anywhere`).
+ring = { workspace = true }
 roxmltree = "0.20"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -49,11 +53,18 @@ tokio = { workspace = true, features = ["rt", "macros", "time", "sync"] }
 tracing = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
+# Wipes long-lived AWS material when it is dropped.
+zeroize = "1.8.2"
 
 [dev-dependencies]
 ah-process-output = { workspace = true }
 base64 = { workspace = true }
 mockall = { workspace = true }
+rand = "0.8"
+# Test certificates for the Roles Anywhere exchange.
+rcgen = { workspace = true }
+# A real RSA certificate key for the Roles Anywhere RSA signing test.
+rsa = { version = "0.9", features = ["pem"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = [
   "rt-multi-thread",
@@ -61,3 +72,5 @@ tokio = { workspace = true, features = [
   "time",
   "sync",
 ] }
+# The launch child of the secret-isolation test writes its full trace to a file.
+tracing-subscriber = { workspace = true }

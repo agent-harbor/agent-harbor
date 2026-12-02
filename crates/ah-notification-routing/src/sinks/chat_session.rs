@@ -125,7 +125,9 @@ impl Sink for ChatSessionSink {
         //    sink in the chain.
         let user_id = match &notif.recipient {
             NotificationRecipient::User(id) => id.clone(),
-            NotificationRecipient::Role { .. } | NotificationRecipient::Service { .. } => {
+            NotificationRecipient::Role { .. }
+            | NotificationRecipient::Service { .. }
+            | NotificationRecipient::Session { .. } => {
                 return Err(SinkError::Unavailable(
                     "chat_session sink only applies to user-style recipients; \
                      role / service recipients route via other sinks"

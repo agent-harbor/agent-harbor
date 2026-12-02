@@ -63,6 +63,9 @@
     ./ah-enrollment-daemon.nix
     ./ah-key-custody.nix
     ./ah-fleet-hub.nix
+    ./ah-hub-database.nix
+    ./ah-hub-database-router.nix
+    ./ah-hub-etcd.nix
     ./agentharborfs-daemon.nix
     ./spire-server.nix
     ./spire-agent.nix

@@ -33,7 +33,7 @@ use ah_rest_api_contract::{Capability, CapabilityClass, LimitField, RegistryEntr
 use crate::connector_capability::{
     CONNECTOR_CAPABILITIES, ConnectorCapability, ConnectorTier, connector_capability,
 };
-use crate::schema::{ExtraManifest, HTTP_WEBHOOK_SOURCE};
+use crate::schema::{ExtensionManifest, HTTP_WEBHOOK_SOURCE};
 
 /// The connector segment of the Extension `extension`: its name with each `-`
 /// replaced by `_` (`cms-social-publisher` → `cms_social_publisher`).
@@ -65,17 +65,10 @@ pub fn operation_capability(extension: &str, top: &str, tool: &str) -> String {
     )
 }
 
-/// The level of a capability (§ "Capability sets", "The three levels").
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum CapabilityLevel {
-    /// A family capability or a write's named capability: a name of
-    /// [`CONNECTOR_CAPABILITIES`].
-    Top,
-    /// `<top-level capability>.<connector segment>`.
-    Connector,
-    /// `<connector capability>.<tool segment>`.
-    Tool,
-}
+/// The level of a capability (§ "Capability sets", "The three levels"): the
+/// generic layer's, so a [`CapabilityRecord`] and its registry entry carry
+/// one value.
+pub use ah_rest_api_contract::CapabilityLevel;
 
 /// One capability of a set, at any of the three levels, as the installed
 /// connectors give it.
@@ -160,6 +153,9 @@ impl CapabilityRecord {
         let mut entry = self.top_level.registry_entry(&self.tiers, self.has_webhook_dispatch);
         entry.name = self.name.clone();
         entry.refines = self.refines.clone();
+        entry.level = Some(self.level);
+        entry.member_of = self.member_of.clone();
+        entry.members = self.members.iter().cloned().collect();
         entry
     }
 }
@@ -333,7 +329,7 @@ impl CapabilitySets {
 /// derived name is distinct ([`validate_derived_names`]); over others, two
 /// operations that derive one name share its record.
 pub fn derive_capability_sets<'m>(
-    connectors: impl IntoIterator<Item = &'m ExtraManifest>,
+    connectors: impl IntoIterator<Item = &'m ExtensionManifest>,
 ) -> CapabilitySets {
     let mut sets = CapabilitySets::default();
     for manifest in connectors {
@@ -395,7 +391,7 @@ pub fn derive_capability_sets<'m>(
 /// segments more than `T1` and at least one more than `T2`, so `T2` has one
 /// segment more than `T1`, `T1.c1`: a name the first connector derives, which
 /// rule 3 refuses as equal to a registered name.
-pub(crate) fn validate_derived_names(manifest: &ExtraManifest) -> Result<(), String> {
+pub(crate) fn validate_derived_names(manifest: &ExtensionManifest) -> Result<(), String> {
     let connector = manifest.name.as_str();
     if connector.is_empty()
         || !connector
@@ -503,6 +499,10 @@ fn is_registered_name(name: &str) -> bool {
 }
 
 #[cfg(test)]
+#[path = "capability_set_resolution_tests.rs"]
+mod resolution_tests;
+
+#[cfg(test)]
 mod tests {
     //! Tests of the capability-set derivation and its names
     //! (`specs/Department-SaaS-Connectors.md` § "Capability sets: families,
@@ -517,19 +517,19 @@ mod tests {
 
     use super::*;
     use crate::builtin::BuiltinCatalog;
-    use crate::connector_capability::connector_registry_entries;
+    use crate::connector_capability::capability_set_registry_entries;
     use crate::schema::SAAS_CONNECTOR_CATEGORY;
     use ah_lib_loader::AhLib;
     use ah_rest_api_contract::CapabilityRegistry;
 
-    fn catalog() -> (BuiltinCatalog, tempfile::TempDir) {
+    pub(super) fn catalog() -> (BuiltinCatalog, tempfile::TempDir) {
         let cache = tempfile::tempdir().expect("a temporary cache directory");
         let catalog = BuiltinCatalog::discover(&AhLib::embedded())
             .with_cache_root(cache.path().to_path_buf());
         (catalog, cache)
     }
 
-    fn builtin_connectors(catalog: &BuiltinCatalog) -> Vec<&ExtraManifest> {
+    pub(super) fn builtin_connectors(catalog: &BuiltinCatalog) -> Vec<&ExtensionManifest> {
         catalog
             .entries()
             .filter(|entry| entry.manifest.has_category(SAAS_CONNECTOR_CATEGORY))
@@ -544,7 +544,7 @@ mod tests {
     /// capability `<capability>.<connector>` and the tool capability
     /// `<capability>.<connector>.<tool>` (`-` and `.` written as `_`).
     fn expected_write_members(
-        connectors: &[&ExtraManifest],
+        connectors: &[&ExtensionManifest],
     ) -> (BTreeSet<String>, BTreeSet<String>) {
         let mut connector_level = BTreeSet::new();
         let mut tool_level = BTreeSet::new();
@@ -572,8 +572,9 @@ mod tests {
         (connector_level, tool_level)
     }
 
-    fn manifest(text: &str) -> ExtraManifest {
-        let manifest: ExtraManifest = toml::from_str(text).expect("the fixture manifest parses");
+    pub(super) fn manifest(text: &str) -> ExtensionManifest {
+        let manifest: ExtensionManifest =
+            toml::from_str(text).expect("the fixture manifest parses");
         manifest.validate().expect("the fixture manifest validates");
         manifest
     }
@@ -582,7 +583,7 @@ mod tests {
     /// its names are the spec's examples: a read, a reply rule escalating to
     /// `docs.suggest.legal`, a rule naming `docs.suggest.legal` alone, and a
     /// webhook adapter on a family none of its tools names.
-    const DOCS: &str = r#"
+    pub(super) const DOCS: &str = r#"
 name = "google-workspace-docs"
 version = "1.0.0"
 description = "A synthetic Google Docs connector for the capability-set tests"
@@ -1016,11 +1017,7 @@ write_gated_tools = [
             15 + 64 + connector_writes.len() + tool_writes.len()
         );
         let registry = CapabilityRegistry::steps()
-            .with(
-                connector_registry_entries(connectors.iter().copied())
-                    .into_iter()
-                    .chain(entries),
-            )
+            .with(capability_set_registry_entries(connectors.iter().copied()))
             .expect("the generic layer accepts the derived entries");
         let refund = registry
             .get("payments.refund.stripe_finance.stripe_refunds_create")
@@ -1046,11 +1043,7 @@ write_gated_tools = [
         connectors.push(&legal);
         let sets = derive_capability_sets(connectors.iter().copied());
         let registry = CapabilityRegistry::steps()
-            .with(
-                connector_registry_entries(connectors.iter().copied())
-                    .into_iter()
-                    .chain(sets.registry_entries()),
-            )
+            .with(capability_set_registry_entries(connectors.iter().copied()))
             .expect("the generic layer accepts the derived entries");
         assert_eq!(
             registry

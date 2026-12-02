@@ -88,6 +88,7 @@ own.
    permissions using scope", Linear's OAuth documentation). It makes
    the grant act as Agent Harbor's identity instead of the installer's,
    and it cannot be added to an existing install.
+
 8. Click **Save application**.
 9. On the resulting application page, copy:
    - **Client ID** → `linear_oauth_client_id`.

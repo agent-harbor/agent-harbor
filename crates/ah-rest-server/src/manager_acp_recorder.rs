@@ -192,7 +192,7 @@ impl StoreRecorder {
             events: Vec::new(),
             observed_timeline: None,
             fleet_assignment: None,
-            extras_request: None,
+            extensions_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
         };

@@ -745,6 +745,41 @@ impl SessionWaitStateStore {
             .collect()
     }
 
+    /// [`Self::missing_or_stale`], among the sessions whose `status` is one
+    /// of `statuses` (their stored spelling) only: the backfill's first pick,
+    /// the active sessions, before the history. Served by the
+    /// `(org_id, status)` index when the active sessions are few.
+    pub async fn missing_or_stale_in_statuses(
+        pool: &AnyPool,
+        statuses: &[String],
+        limit: i64,
+        current_fold_version: i64,
+    ) -> crate::Result<Vec<String>> {
+        if statuses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; statuses.len()].join(", ");
+        let sql = portable(
+            pool,
+            &format!(
+                "SELECT s.id AS session_id FROM sessions s \
+                 LEFT JOIN session_wait_state w ON w.session_id = s.id \
+                 WHERE s.status IN ({placeholders}) \
+                 AND (w.session_id IS NULL OR w.origin = 'partial' OR w.fold_version <> ?) \
+                 ORDER BY s.started_at DESC, s.id DESC LIMIT ?"
+            ),
+        )
+        .await?;
+        let mut query = sqlx::query(&sql);
+        for status in statuses {
+            query = query.bind(status);
+        }
+        let rows = query.bind(current_fold_version).bind(limit).fetch_all(pool).await?;
+        rows.iter()
+            .map(|row| row.try_get::<String, _>("session_id").map_err(Into::into))
+            .collect()
+    }
+
     /// The compare-and-set of a writer that read the row, worked from it
     /// (the backfill replaying the session's history, the recording
     /// maintainer folding new blocks) and writes `record` back: written only
