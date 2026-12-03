@@ -2303,7 +2303,7 @@ impl Server {
             // POST /sessions - create a new session within a task
             .route("/sessions", post(handlers::sessions::create_session))
             // GET /sessions - list sessions
-            .route("/sessions", get(handlers::sessions::list_sessions))
+            .route("/sessions", get(handlers::sessions::list_sessions_route))
             // GET /inbox - the waiting items in the next-item selector's order
             // (specs/Inbox-Prioritization.md § "Next-Item Selector")
             .route("/inbox", get(handlers::inbox::get_inbox))
@@ -2381,6 +2381,17 @@ impl Server {
             .route(
                 "/proposals/:id/reject",
                 post(handlers::proposals::reject_proposal),
+            )
+            // POST /inbox/cursors/:name/next|prev - the caller's walk through
+            // the inbox, shared by every front-end (FES-M13;
+            // specs/REST-Service/API.md § Inbox cursors).
+            .route(
+                "/inbox/cursors/:name/next",
+                post(handlers::inbox::post_inbox_cursor_next),
+            )
+            .route(
+                "/inbox/cursors/:name/prev",
+                post(handlers::inbox::post_inbox_cursor_prev),
             )
             // POST/DELETE /inbox/items/:itemId/claim - a Manager's claim on
             // a waiting item (specs/REST-Service/API.md § Claim an inbox item)

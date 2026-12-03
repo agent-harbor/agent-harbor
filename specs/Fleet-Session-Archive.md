@@ -1125,7 +1125,15 @@ stores, searches and excerpts entries).
   records keep 2 KiB; the text left out is counted in the turn. An entry
   holds at most 16 MiB of turn text (`SESSION_INDEX_MAX_TEXT_BYTES`); events
   past it count as indexed, keep their URLs and metadata, and mark the entry
-  truncated. The blind index holds every distinct character 3-gram of the
+  truncated. An entry lists at most 4,096 URLs (`SESSION_INDEX_MAX_URLS`). A
+  rebuild holds no more of a recording than the entry keeps, however long the
+  recording is: the turns within the text bound, at most that many URLs, and
+  of the events past the bound only the newest one's position
+  (`IndexAccumulator` in `crates/ah-rest-server/src/session_index.rs`). It
+  used to hold an empty turn per event past the bound and every distinct URL,
+  which grew a daemon past 5 GB on an 11.6 GB recording; killed before it
+  wrote the entry, every later daemon started the same rebuild
+  (`issues/2026-12-03-a-session-index-rebuild-of-a-very-long-recording-grows-without-bound.org`). The blind index holds every distinct character 3-gram of the
   entry's words (at most 262,144) and every distinct word (at most 65,536), so
   any word of any turn is a candidate; the chat history's own builder stops
   after the first 4,096 words.

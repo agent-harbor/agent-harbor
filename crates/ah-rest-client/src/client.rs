@@ -2501,6 +2501,25 @@ impl RestClient {
         let url = format!("/api/v1/sessions/{}", session_id);
         let request = UpdateSessionRequest {
             priority: Some(priority),
+            ..UpdateSessionRequest::default()
+        };
+        self.patch(&url, &request).await
+    }
+
+    /// Rename a live session (`PATCH /api/v1/sessions/{id}` with `name`,
+    /// `specs/Session-Handles.md` SH-AREQ8). The server refuses a name that
+    /// breaks SH-AREQ2's grammar (`400`) or that a live session of the same
+    /// scope holds (`409`, naming it). Returns the session as the server now
+    /// has it, its handle history included.
+    pub async fn rename_session(
+        &self,
+        session_id: &str,
+        name: &str,
+    ) -> RestClientResult<SessionView> {
+        let url = format!("/api/v1/sessions/{}", session_id);
+        let request = UpdateSessionRequest {
+            name: Some(name.to_string()),
+            ..UpdateSessionRequest::default()
         };
         self.patch(&url, &request).await
     }
@@ -2985,6 +3004,18 @@ impl RestClient {
         session_id: &str,
     ) -> RestClientResult<SessionEventStream> {
         SessionEventStream::connect(self, session_id).await
+    }
+
+    /// A session-event stream that resumes after the server ends it
+    /// ([`SessionEventStream::follow`]), from `after` when given: the CLI's
+    /// live views, which must not lose the session's events when the hub ends
+    /// a stream (a `lagged` frame, a clean end).
+    pub async fn follow_session_events(
+        &self,
+        session_id: &str,
+        after: Option<usize>,
+    ) -> RestClientResult<SessionEventStream> {
+        SessionEventStream::follow(self, session_id, after).await
     }
 
     /// `GET /api/v1/sessions/{id}/context-breakdown` (LRC-AREQ4): the context

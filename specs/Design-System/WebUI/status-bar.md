@@ -222,7 +222,16 @@ open • ⌘Enter Send and stay • Shift+Enter Insert newline` (WHOME-AREQ10);
   the bell lines up with the left sidebar toggle above (± 2 px); the bar's
   right end lines up with the right sidebar toggle.
 - **STAT-28** Vertical economy: 32 px total; the bar never grows for a
-  status line, a two-digit count or a focused hint set.
+  status line, a two-digit count or a focused hint set (on a coarse pointer
+  it is 44 px, STAT-29).
+- **STAT-29 On a phone** ([WebUI-PRD.md WUI-PHONE-AREQ1](../../WebUI-PRD.md#wui-phone-areq1-the-shell-on-a-phone)).
+  On a coarse pointer the bar, and the running-items line above it, are 44 px
+  tall (`--touch-target`), so each hint is a full touch target. The bottom
+  band (TDP-AREQ21: call bar, running-items line, status bar) pads its last
+  row by `env(safe-area-inset-bottom)`, once for the band, and its sides by
+  the left and right insets. The band hides while the on-screen keyboard is
+  up, except a live call's bar, which stays on the keyboard's top edge
+  (WebUI-PRD WUI-PHONE-AREQ1, WCALL-AREQ4).
 
 ## 4. Typography
 

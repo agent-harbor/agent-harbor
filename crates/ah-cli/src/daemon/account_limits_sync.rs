@@ -76,15 +76,39 @@ pub async fn start(
     database_path: &Path,
     status: SyncStatusHandle,
     refresh: ah_rest_server::account_limits::manual::ManualRefresh,
+    hub_relay: Option<ah_rest_server::account_limits::relay::HubRelaySetup>,
 ) -> Option<SyncWorkerHandle> {
     // Subscribed before the worker is set up: a manual refresh that ends
     // meanwhile (one the command that started this daemon asked for) is
     // still handed over.
     let hand_over = ah_rest_server::account_limits::sync::RefreshHandOver::subscribe(&refresh);
+    let local_status = status.clone();
+    let local_refresh = refresh.clone();
     match build(database_path, status, refresh).await {
-        Ok(worker) => Some(
-            spawn_sync_worker(worker).with_refresh_hand_over(hand_over, Arc::new(device_clock)),
-        ),
+        Ok(worker) => {
+            // The hub's event stream wakes the pull (OBS-M16 (g)): the
+            // relay's own shared stream, so the daemon holds one connection
+            // to the hub for the worker and for every reader. A daemon with
+            // no relay (a hub's own, which serves its store) keeps the
+            // rounds.
+            let handle = match hub_relay {
+                Some(relay) => {
+                    let local = ah_rest_server::account_limits::relay::DaemonLocalCopy::new(
+                        Arc::clone(worker.database()),
+                        crate::daemon::account_limits_import::daemon_credentials_config().ok(),
+                        crate::daemon::account_limits_import::daemon_device_id().ok(),
+                        local_refresh,
+                        local_status,
+                    );
+                    ah_rest_server::account_limits::sync::spawn_sync_worker_with_hub_events(
+                        worker,
+                        relay.wake_source(local),
+                    )
+                }
+                None => spawn_sync_worker(worker),
+            };
+            Some(handle.with_refresh_hand_over(hand_over, Arc::new(device_clock)))
+        }
         Err(error) => {
             warn!(
                 error = %format!("{error:#}"),

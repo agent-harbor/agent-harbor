@@ -17,6 +17,7 @@ import { usePlatform } from '../../contexts/PlatformContext';
 import { stepUpRequirement } from '../../lib/data-access';
 import { apiClient } from '../../lib/api.js';
 import { createRestComposerAutocomplete } from '../../lib/composer-autocomplete';
+import { createRestSessionSearchServices } from '@agent-harbor/webui-shared/lib/session-search-results';
 import { createLiveWorkspaceSwitcherServices } from '../../lib/workspace-switcher-live';
 import { subscribeToSession } from '../../lib/sse-manager.js';
 import { detailWatchHandlers } from '@agent-harbor/webui-shared/viewmodel/watch-stream-vm';
@@ -106,6 +107,8 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
     api: apiClient,
     // The composer's completion over the REST routes (WAC-AREQ6).
     autocomplete: createRestComposerAutocomplete(apiClient),
+    // The top bar search box's session search and values (HSS4).
+    search: createRestSessionSearchServices(apiClient),
     events: subscribeToSession,
     history: { detail: fetchChatHistorySessionDetail },
     // The left sidebar, built as the home page builds it.

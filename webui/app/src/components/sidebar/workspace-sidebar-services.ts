@@ -21,18 +21,27 @@ import type {
   SessionEventsSubscribe,
   SessionShareCreate,
 } from '../../contexts/SessionCardServicesContext';
+import type { SessionLifecycleFeed } from '../../lib/session-lifecycle-feed';
 import type { HomeApi } from '../../pages/home/services';
+import type { TreeSession } from '../../pages/home/types';
 import type { CampaignNode, InitiativeNode, SessionNode } from '../../pages/home/home-tree';
 import type { ChatHistorySessionItemDto } from '../../pages/task-details/history-types';
 import type { SessionListStore } from '../../state/session-list-store';
 import type { FleetPulseServices } from '../fleet-pulse/fleet-pulse-services';
 import type { ProgressPlan } from './workspace-tree';
 
-/** The tree's reads: `GET /api/v1/manager/conversations`, `/initiatives`, `/sessions`. */
+/**
+ * The tree's reads: `GET /api/v1/manager/conversations`, `/initiatives`,
+ * `/sessions`, and one session (`GET /api/v1/sessions/{id}`) for a session the
+ * lifecycle feed names that the tree does not hold yet. Without `getSession`
+ * such a session re-reads the list.
+ */
 export type WorkspaceTreeApi = Pick<
   HomeApi,
   'listConversations' | 'listInitiatives' | 'listSessions'
->;
+> & {
+  getSession?(id: string): Promise<TreeSession>;
+};
 
 /** A row whose progress pie opens the progress popup. */
 export type ProgressTarget =
@@ -88,8 +97,21 @@ export interface WorkspaceSidebarServices {
    * row holds the + New button alone.
    */
   fleet?: FleetPulseServices;
-  /** How often the tree is re-read while the page is on screen; 0 never. */
+  /**
+   * The session-lifecycle feed (`GET /api/v1/session-lifecycle/events`,
+   * OBS-M16): the sessions are read once on show, and on `resync`, and the
+   * feed's changes are applied in place. Absent, or while it is down, the
+   * sessions are polled with the other lists.
+   */
+  lifecycle?: SessionLifecycleFeed;
+  /**
+   * The slow poll's delay while the page is shown (the backed-off poll's idle
+   * rate, `POLL_IDLE_MS`): conversations and initiatives always, the sessions
+   * while the lifecycle feed is down. 0: read once on show, never polled.
+   */
   pollMs: number;
+  /** The slow poll's delay while the tab is hidden (it reads nothing then); default `POLL_HIDDEN_MS`. */
+  pollHiddenMs?: number;
   /**
    * The inbox priority of a session waiting on the operator: the effective
    * priority of its item in the inbox's order (`GET /api/v1/inbox`, the

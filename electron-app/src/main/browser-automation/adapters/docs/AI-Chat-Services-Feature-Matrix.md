@@ -6,13 +6,31 @@
 - Features that produce **extractable data from existing chats** (thinking traces, artifacts, attachments)
 - Implementation constraints and service-specific quirks
 
-**Last Updated**: 2026-01-25
+**Last Updated**: 2026-12-02 (section 0; sections 1 onward date from 2026-01-25)
 
 Which features an adapter supports is declared by the adapter itself: its supported-feature list in the Electron code, and the Supported Features table of each adapter design in `crates/cloud-providers/docs/`. This matrix describes how each service exposes a feature; where it and an adapter's declaration disagree, the declaration governs and this matrix is corrected.
 
 ---
 
 ## Feature Categories
+
+### 0. `ah ask` reasoning and research controls as observed on 2026-12-02
+
+Live probes with the managed profiles (details and selectors in each `*.status.md`, section
+"Live UI state (observed 2026-12-02)"). This supersedes rows 1 and 2 below for the four
+browser-automated services where they disagree.
+
+| Service     | Reasoning control                                                                                                                                     | `--deep-think` maps to                                                                                                                | Deep research entry                                                                                                                                                                                            | Temporary / incognito chat                  |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| **ChatGPT** | Power slider in the "Select ChatGPT model" menu, 5 steps, top step "Pro" (Pro, Business, Enterprise plans; not Free, Go, Plus)                        | "Pro"; when the account has no Pro step right now, the highest step offered, reported (`not_offered` by plan, else `quota_exhausted`) | "+" (`Add files and more`) › "Deep research" inserts a `$deep-research` app mention; the report appears in the "Deep research" app iframe after "Research completed in …"; **not offered in a temporary chat** | `/?temporary-chat=true`                     |
+| **Claude**  | Model menu › "Effort": Low · Medium · High · Extra · Max                                                                                              | Effort "Max" (model unchanged)                                                                                                        | "+" › `menuitemcheckbox` "Research"                                                                                                                                                                            | `/new?incognito`                            |
+| **Gemini**  | Mode picker: Auto · Everyday help (4 Hydrogen) · Deeper analysis (4 Neon) · Code & complex work (4 Carbon), plus "Thinking level" Low · Medium · High | **Deep Think is gone from the picker**: "Deeper analysis" + Thinking level "High", reported as `superseded`                           | "Upload & tools" › "More tools" › "Deep research", then "Start research" on the proposed plan; the report opens in `deep-research-immersive-panel`                                                             | none wired                                  |
+| **Grok**    | Model menu: Auto · Fast · Expert · Heavy · Build (no Think toggle)                                                                                    | "Heavy" (Expert when unavailable, reported)                                                                                           | **No DeepSearch toggle**; the Heavy model is used, reported                                                                                                                                                    | "Switch to Private Chat" button (not wired) |
+
+Every substitution is reported in the `ah ask` result header, e.g.
+`[Chatgpt] (Extra High (Pro unavailable: quota_exhausted), 41.2s)`, and recorded in the
+profile's `capabilities.json` with a cooldown (specs/Agent-Browsers/Agent-Browser-Profiles.md,
+"Account capabilities").
 
 ### 1. Thinking/Reasoning Modes
 

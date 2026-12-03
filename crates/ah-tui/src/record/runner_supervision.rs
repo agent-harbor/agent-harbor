@@ -52,6 +52,20 @@ pub struct RunnerSupervisionArgs {
 }
 
 impl RunnerSupervisionArgs {
+    /// Whether this runner serves a supervised launch: the daemon's launch
+    /// handed it an execution epoch, which it takes from the launch fence of
+    /// the session's managed obligation (Agent Session Supervision §3.1 rule
+    /// 4, §3.3). Its agent's exit with status 0 is then a wait for the
+    /// manager, not a completion (SS-15).
+    ///
+    /// A runner without an epoch cannot tell: it was not started through a
+    /// supervised launch that hands one (§3.3), which includes a managed
+    /// launch on a platform that withholds the epoch until it can verify the
+    /// runner's identity (macOS and Windows, milestones M4m and M4w).
+    pub(crate) fn serves_supervised_launch(&self) -> bool {
+        self.execution_epoch.is_some()
+    }
+
     /// The settings these flags give (`ah_session_supervision::runner_settings`).
     /// A malformed flag is logged and its default kept.
     pub(crate) fn settings(&self) -> RunnerSupervisionSettings {
