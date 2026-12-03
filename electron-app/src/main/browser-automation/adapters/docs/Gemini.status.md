@@ -70,15 +70,21 @@ the report in `deep-research-immersive-panel` (title `h2.title-text`, body
 page after the run. Gemini also keeps an unsent composer draft across sessions; the adapter now
 empties the composer before typing. Reader: `gemini/deep-research-dom.ts`.
 
-**Live checks (2026-12-03).** Driven by hand on a probe page (`ah browser run-script`), the
-flow above produced a 7,678-character report in about ten minutes. Through `ah ask
---deep-research` from the checkout, selection, the plan and "Start research" work, but the run
-then showed "Starting research…" with the stop button for 25+ minutes, unchanged across
-page reloads (the adapter reloads a page that shows no change for 5 minutes); the outcome of
-that run is recorded in the follow-up. An earlier attempt failed at selection when Playwright
-clicks stalled on the CDK menus; the adapter now uses the elements' own click handlers and, on
-the current UI, never falls back to the legacy "Tools" strategies (which matched "Upload &
-tools" and could click an unrelated "Deep research" text).
+**Live checks (2026-12-03).** Driven by hand on a probe page (`ah browser run-script`) at
+22:38 UTC, the flow above produced a 7,678-character report in about ten minutes. Through `ah ask
+--deep-research` from the checkout, four later runs (23:23 to 00:31 UTC) were selected, planned
+and started correctly, but none produced a report: three stayed "running" on Google's side (the
+stop button and "may take up to 60 minutes" were still shown when the conversations were opened
+in a fresh page 1.5 to 2 hours later), and one was answered "I'm sorry, I'm experiencing
+unusually high traffic right now and am at full capacity. Please try again later." The stall is
+therefore the service's, not the page's: it occurred with and without the Page Visibility spoof,
+and survived reloads. The adapter now waits up to `--timeout` (reloading a page that shows no
+change for 5 minutes), reports the capacity reply as a typed `CapabilityUnavailable`, and returns
+only the report from `deep-research-immersive-panel` (fixture-tested from the probe run). An
+end-to-end `ah ask` report is still to be observed. An earlier attempt failed at selection when
+Playwright clicks stalled on the CDK menus; the adapter now uses the elements' own click
+handlers and, on the current UI, never falls back to the legacy "Tools" strategies (which
+matched "Upload & tools" and could click an unrelated "Deep research" text).
 
 ## Supported Features
 
