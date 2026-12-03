@@ -303,6 +303,7 @@ pub fn usage_item(
         // The identity the proxy authenticated: the hub binds the session's
         // records to the user who issued this token.
         token_sha256: session.token_sha256.clone(),
+        seq: None,
         record,
     }
 }
@@ -1163,6 +1164,7 @@ mod tests {
             ah_session_id: "ses".into(),
             device_id: "dev".into(),
             token_sha256: "00".repeat(32),
+            seq: None,
             record: Some(SessionLlmUsageEvent {
                 request_id: id.as_bytes().to_vec(),
                 ..Default::default()

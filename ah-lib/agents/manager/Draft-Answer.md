@@ -23,8 +23,10 @@ draft step. Prepare a **proposal** they can send with one click; do not deliver 
 
 - The waiting item (`parked-on-question` or `ended-turn`): {{IMPLEMENTER_STATE}}
 - Its question and options, or the turn's last message: {{QUESTION}}
+- The asking session's `ah session status`: {{SESSION_STATUS}}
 - Current plan / milestone: {{CURRENT_PLAN}}
 - Project spec root: {{SPEC_ROOT}}
 - Manager Journal directory: {{MANAGER_JOURNAL_DIR}}
+- The operator's recent answers to this session: {{OPERATOR_ANSWERS}}
 - Effective autonomy bias: {{AUTONOMY_BIAS}}
 - Existing recommendation (if any): {{RECOMMENDATION}}

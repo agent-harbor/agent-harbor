@@ -215,6 +215,13 @@ export interface TerminalPanelProps {
    * this on enables input on the same terminal and socket.
    */
   inputEnabled?: boolean;
+  /**
+   * Whether the terminal takes the focus when it shows (default true). Off for
+   * a terminal shown beside a form that holds the focus (the Manager's, beside
+   * a reframed question, TDP-AREQ26): it takes input once the operator clicks
+   * into it.
+   */
+  autoFocus?: boolean;
   class?: string;
   /** Test seam: build the socket (defaults to a real `WebSocket`). */
   createSocket?: (url: string) => TerminalSocket;
@@ -855,7 +862,8 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
       // An interactive terminal is ready to type into as soon as it shows
       // (a hidden one cannot take focus: again at the swap).
       const focusIfInteractive = () => {
-        if (!readOnly() && props.inputEnabled !== false) term.focus?.();
+        if (!readOnly() && props.inputEnabled !== false && props.autoFocus !== false)
+          term.focus?.();
       };
       focusIfInteractive();
       onRevealed = focusIfInteractive;
@@ -972,13 +980,14 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
 
       // The keyboard list of the links on screen (TLINK-AREQ5).
       focusTerminal = () => term.focus?.();
-      // Shown after being warm: the same terminal starts taking focus.
+      // Shown after being warm: the same terminal starts taking focus, unless
+      // the form beside it holds the focus (`autoFocus` off).
       runWithOwner(owner, () =>
         createEffect(
           on(
             () => props.inputEnabled !== false,
             enabled => {
-              if (enabled && !readOnly()) term.focus?.();
+              if (enabled && !readOnly() && props.autoFocus !== false) term.focus?.();
             },
             { defer: true },
           ),

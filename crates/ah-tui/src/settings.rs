@@ -2881,8 +2881,9 @@ pub struct Settings {
     /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ5, § Configuration).
     pub status_bar_gutter: Option<crate::view::status_bar::GutterSetting>,
 
-    /// `tui.status-bar.template`, the per-view templates and `drop-order`
-    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8, § Configuration).
+    /// `tui.status-bar.template` and the per-view templates, with the
+    /// widgets' priorities (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8,
+    /// SVSB-AREQ15, § Configuration).
     pub status_bar_layout: crate::view::status_bar::StatusBarLayout,
 
     /// The user configuration file the cost popup's checkbox writes
@@ -2925,12 +2926,12 @@ pub fn status_bar_gutter_setting(
         .and_then(parse_status_bar_gutter)
 }
 
-/// The status row's templates, drop order and tiers, read from the **user**
-/// configuration file alone like the other `tui.status-bar` keys
-/// ([`status_bar_cost_settings`]). A value of the wrong type is left out
-/// (the schema reports it); a template that does not parse is kept, so the
-/// viewer can show the view's default and say the template was rejected
-/// (SVSB-AREQ8).
+/// The status row's templates, read from the **user** configuration file
+/// alone like the other `tui.status-bar` keys ([`status_bar_cost_settings`]).
+/// A value of the wrong type is left out (the schema reports it); a template
+/// that does not parse is kept, so the viewer can show the view's default and
+/// say the template was rejected (SVSB-AREQ8). The retired `tiers` and
+/// `drop-order` are not read (SVSB-AREQ15; `ah config` reports them).
 pub fn status_bar_layout(user_config: &toml::Value) -> crate::view::status_bar::StatusBarLayout {
     let section = user_config.get("tui").and_then(|tui| tui.get("status-bar"));
     let text = |key: &str| {
@@ -2944,26 +2945,6 @@ pub fn status_bar_layout(user_config: &toml::Value) -> crate::view::status_bar::
         template_native_live: text("template-native-live"),
         template_post_record: text("template-post-record"),
         template_activity: text("template-activity"),
-        drop_order: section
-            .and_then(|section| section.get("drop-order"))
-            .and_then(toml::Value::as_array)
-            .map(|names| {
-                names.iter().filter_map(toml::Value::as_str).map(str::to_string).collect()
-            }),
-        tiers: section
-            .and_then(|section| section.get("tiers"))
-            .and_then(toml::Value::as_table)
-            .map(|table| {
-                table
-                    .iter()
-                    .filter_map(|(name, tier)| {
-                        let tier = tier.as_integer()?;
-                        ah_config_types::status_bar_template::parse_tier_entry(name, tier)
-                            .ok()
-                            .map(|tier| (name.clone(), tier))
-                    })
-                    .collect()
-            }),
     }
 }
 

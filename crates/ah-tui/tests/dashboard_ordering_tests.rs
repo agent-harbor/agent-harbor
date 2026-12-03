@@ -45,6 +45,7 @@ fn newest_task_cards_render_first() {
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
 
     let newer = TaskExecution {
@@ -57,6 +58,7 @@ fn newest_task_cards_render_first() {
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
 
     vm.add_task_card_for_testing(older);
@@ -130,6 +132,7 @@ fn card_task(id: &str, state: TaskState) -> TaskExecution {
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     }
 }
 

@@ -81,7 +81,7 @@ export const SESSION_CARD_SELECTED = 'border-brand bg-brand/[0.06]';
 
 /** A card's keyboard focus: the 2 px brand ring, only on `:focus-visible`. */
 export const CARD_FOCUS =
-  'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page';
+  ' focus-ring focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page';
 
 /**
  * The frame's surface by what the person has to do about the card, shared
@@ -424,12 +424,16 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
             data-testid="task-title-link"
             class={`
               cursor-pointer hover:text-brand hover:underline
-              focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand
+               focus-ring
             `}
-            title={props.prompt}
+            title={props.nameTitle ? props.prompt || props.truncatedPrompt : props.prompt}
+            data-named={props.nameTitle ? 'true' : undefined}
             onClick={e => e.stopPropagation()}
           >
-            {props.truncatedPrompt}
+            {/* SH-AREQ6 (operator, 2026-11-30): a session holding a handle is
+                titled by it in full; its prompt or description goes to the
+                tooltip. */}
+            {props.nameTitle ?? props.truncatedPrompt}
           </a>
         </h3>
       </div>
@@ -519,7 +523,9 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
         class="mb-1.5 flex min-w-0 flex-wrap items-center gap-1 pl-6 text-xs text-muted"
         data-testid="session-card-meta"
       >
-        <Show when={props.handle}>
+        {/* The handle in the meta line only when it no longer titles the
+            card: a superseded one, struck through (WSID-AREQ1). */}
+        <Show when={props.nameTitle ? undefined : props.handle}>
           {handle => (
             <>
               <span

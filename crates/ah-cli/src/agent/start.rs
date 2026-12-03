@@ -20364,15 +20364,14 @@ impl AgentStartArgs {
             // credentials; richer credential discovery (file + IMDS)
             // is in the per-adapter `CloudCredentials` impl.
             "aws-ec2" => {
-                use ah_cloud_vm::aws::AwsEc2Orchestrator;
                 // `AWS_EC2_ENDPOINT` points the adapter at a mock EC2
                 // server (Moto in the SC15 mock-cloud lane); unset in
                 // production, where the regional endpoint is computed
                 // from the resolved credentials' region.
                 // `[cloud.aws]` supplies the launch parameters.
                 let config = crate::agent::cloud_vm_session_launcher::aws_ec2_config_from_host()?;
-                let orch =
-                    AwsEc2Orchestrator::from_default_chain_with_config(config).map_err(|e| {
+                let orch = crate::agent::cloud_vm_session_launcher::aws_ec2_orchestrator(config)
+                    .map_err(|e| {
                         anyhow::anyhow!(
                             "AWS EC2 orchestrator failed to initialize: {}. \
                          Provide credentials through AWS_ACCESS_KEY_ID + \

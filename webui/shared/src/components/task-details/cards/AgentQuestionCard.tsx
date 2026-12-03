@@ -401,7 +401,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
             <div class="mb-1" data-testid="agent-question-free-form">
               <textarea
                 aria-labelledby={promptId}
-                class="w-full px-3 py-2 rounded-lg text-sm bg-surface-hover border border-bdr text-primary placeholder-muted focus:border-question-edge focus:ring-1 focus:ring-question-border focus:outline-none resize-y min-h-[60px] font-sans"
+                class="w-full px-3 py-2 rounded-lg text-sm bg-surface-hover border border-bdr text-primary placeholder-muted focus:border-question-edge focus-ring focus:outline-none resize-y min-h-[60px] font-sans"
                 placeholder="Type your answer..."
                 value={text()}
                 onInput={e => setText(e.currentTarget.value)}

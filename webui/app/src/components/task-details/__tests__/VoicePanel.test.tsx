@@ -86,7 +86,7 @@ describe('VoicePanel VMC5 controls', () => {
     const alwaysOnButton = screen.getByTestId('audio-mode-always-on');
     alwaysOnButton.focus();
     expect(alwaysOnButton).toHaveFocus();
-    expect(alwaysOnButton.className).toContain('focus-visible:outline');
+    expect(alwaysOnButton.className).toContain('focus-ring');
 
     await fireEvent.click(alwaysOnButton);
     expect(onAudioModeChange).toHaveBeenCalledWith('always-on');

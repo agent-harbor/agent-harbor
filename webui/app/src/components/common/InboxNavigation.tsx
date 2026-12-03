@@ -56,7 +56,8 @@ import {
 } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
 import { Tooltip } from '@agent-harbor/webui-shared/components/common/Tooltip/Tooltip';
 import {
-  inboxSessionLabel,
+  inboxSessionTitle,
+  inboxSessionTooltip,
   liveExplanation,
   type InboxIndexing,
 } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
@@ -282,7 +283,7 @@ export function StatusBarInbox(): JSX.Element {
                 <span class="inline-flex 2xl:hidden" data-testid="inbox-position-compact">
                   <Tooltip content={place().reason} position="top" maxWidth="360px">
                     <span
-                      class={`${STATUS_BAR_CHIP_CLASS} font-sans tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60`}
+                      class={`${STATUS_BAR_CHIP_CLASS} font-sans tabular-nums focus-ring `}
                       tabindex="0"
                       role="note"
                       aria-label={`Inbox item ${place().index} of ${place().total}: ${place().explanation}`}
@@ -360,8 +361,12 @@ export function StatusBarInbox(): JSX.Element {
                               <span class="w-5 shrink-0 text-right tabular-nums text-secondary">
                                 {item.position}.
                               </span>
-                              <span class="min-w-0 truncate" data-testid="inbox-list-item-label">
-                                {inboxSessionLabel(item.session)}
+                              <span
+                                class="min-w-0 truncate"
+                                title={inboxSessionTooltip(item.session)}
+                                data-testid="inbox-list-item-label"
+                              >
+                                {inboxSessionTitle(item.session)}
                               </span>
                               <Show when={item.server}>
                                 {server => (

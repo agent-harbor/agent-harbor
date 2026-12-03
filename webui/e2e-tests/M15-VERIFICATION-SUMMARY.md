@@ -50,10 +50,10 @@ The **8 required verification tests** of the plan have been implemented, plus 2 
 
 ### Real-time Performance
 
-| Metric             | Target        | Test                                    | Status |
-| ------------------ | ------------- | --------------------------------------- | ------ |
-| **SSE Latency**    | < 300ms       | `test_perf_sse_latency_under_300ms`     | ✅     |
-| **Virtual Scroll** | 200+ sessions | `test_perf_virtual_scroll_200_sessions` | ✅     |
+| Metric             | Target        | Test                                    | Status                                         |
+| ------------------ | ------------- | --------------------------------------- | ---------------------------------------------- |
+| **SSE Latency**    | < 300ms       | `test_perf_sse_latency_under_300ms`     | ❌ (the test skips when no event arrives; § 5) |
+| **Virtual Scroll** | 200+ sessions | `test_perf_virtual_scroll_200_sessions` | ✅                                             |
 
 ### Memory & Stability
 
@@ -145,18 +145,9 @@ const metrics = await page.evaluate(() => {
 
 ### 5. SSE Latency Measurement
 
-Uses DOM MutationObserver to measure time from SSE event to UI update:
-
-```typescript
-const latency = await page.evaluate(() => {
-  const startTime = performance.now();
-  const observer = new MutationObserver(() => {
-    const endTime = performance.now();
-    resolve(endTime - startTime);
-  });
-  observer.observe(taskFeed, { childList: true, subtree: true });
-});
-```
+Measured from the server's send time of one marked event to its rendering in the page, as
+[PERFORMANCE-TESTING.md § SSE Latency Measurement](PERFORMANCE-TESTING.md#sse-latency-measurement)
+defines it.
 
 ## Running Tests
 
@@ -241,16 +232,15 @@ Performance baselines will be established after initial test run. See `PERFORMAN
 - No additional dependencies
 - Works in test environment
 
-### 5. SSE Latency with MutationObserver
+### 5. SSE Latency of one identified event
 
-**Decision**: Use DOM MutationObserver for SSE latency
+**Decision**: Correlate one marked event's send time at the mock server with the moment the
+page renders it.
 
 **Rationale**:
 
-- Measures actual UI update time
-- Realistic user experience metric
-- No mock server needed
-- Works with real SSE events
+- Measures the event under test, not whichever DOM mutation comes first
+- A missing event fails the test instead of skipping it, so a broken stream cannot pass
 
 ## Next Steps
 

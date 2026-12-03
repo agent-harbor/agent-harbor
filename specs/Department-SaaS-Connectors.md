@@ -4412,7 +4412,8 @@ approver may write there:
   shows the `preview` of the change first.
 - **The execution profile** ([Execution Profiles](Execution-Profiles.md#standing-approvals),
   _Approved 2026-12-01 by ZK (standing approvals, without expiry)._): the standing approval is added to the profile's
-  `standing-approvals` grant, which can only restate what the layers above allow.
+  `standing-approvals` grant, which any other contributor that sets it narrows and
+  only the ceiling at launch authorizes.
   A change is a new revision that applies to launches resolving the profile live or
   through a binding re-pinned to it (a running session keeps its revision), under
   the merge and launch rules of that section. The approver needs the permission that

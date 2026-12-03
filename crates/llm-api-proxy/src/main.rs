@@ -4042,6 +4042,10 @@ async fn run_raw_tls_mitm_launch(
 
     // Owner-only from the capture root down (decision Q115).
     llm_api_proxy::capture_dir::create_private_dir_all(&out_dir)?;
+    // Held until this launch returns, after the agent has exited, so the
+    // `/tmp` cleaner cannot delete `ca.pem` below while the session runs
+    // (`llm_api_proxy::capture_dir::hold_launch_dir`).
+    let _launch_dir_hold = llm_api_proxy::capture_dir::hold_launch_dir_or_warn(&out_dir);
     // RAR1: profiles are validated before any CA material is written, so a bad
     // `--account-credential` refuses the launch without side effects.
     let account_cache = build_account_cache_capture(&account_cache_args, &out_dir)?;

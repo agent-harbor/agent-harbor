@@ -2031,6 +2031,7 @@ impl ViewModel {
                 activity: vec![],
                 delivery_status: vec![],
                 working_dir: None, // Will be set when workspace is prepared
+                handle: None,
             };
 
             // Default mapping: assume `task_id == session_id` until launch completes.

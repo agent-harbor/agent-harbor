@@ -1051,6 +1051,31 @@ remote_relay_proxy_lookup_failed (…); every tunnel is logged in <path>`.
   never changed: each directory is opened without following a link, and its
   owner and mode are checked and changed through that descriptor. A launch directory given by `AH_REQUEST_CAPTURE_OUT_DIR` is
   made `0700`, and its parents are left as the operator made them.
+- **The launch's directory lives as long as the launch** (amended 2026-11-30;
+  issue
+  `2026-11-30-the-tmp-cleaner-deletes-a-live-sessions-proxy-ca-file-ten-days-after-its-launch`).
+  - The session reads files from the directory long after the launch wrote
+    them. The agent's trust variables name the CA copy there
+    (`remote-proxy-ca.pem`, `ca.pem`), and a process reads it each time it
+    starts.
+  - systemd's `tmp.conf` ages `/tmp` at ten days. Before this amendment it
+    deleted those files from sessions that ran longer than that, and every
+    process the agent started afterwards failed TLS through the tunnel
+    (`SELF_SIGNED_CERT_IN_CHAIN`, home-pc, 2026-11-30).
+  - So the process that runs the launch holds a shared BSD lock (`flock(2)`)
+    on the directory, from the time it creates it until the agent has
+    exited. That process is the device relay in remote mode, and the capture
+    wrapper in local mode.
+  - `systemd-tmpfiles` skips a locked directory and everything below it. It
+    documents this, in `tmpfiles.d(5)`, as the way to exclude a subtree from
+    aging.
+  - The lock goes with the process, so after the session the directory ages
+    as before.
+  - A lock that cannot be taken is logged, and the launch goes on.
+  - 🚧 macOS: it is not yet measured whether the cleaner of
+    `/var/folders/…/T/` honours the lock.
+  - `ah health --checks session-trust` reports a running process whose trust
+    file is gone ([CLI/repo.md § Check registry and issues](CLI/repo.md#check-registry-and-issues-proposed)).
 
 **Recovery.** Nothing in the relay caches a failure. A dial looks the name up
 again on every attempt, the remembered address changes only after a completed
