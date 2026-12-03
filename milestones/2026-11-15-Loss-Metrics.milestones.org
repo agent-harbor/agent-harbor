@@ -1305,6 +1305,18 @@
       live, 344 capture against the hub's 55 running; a capture session ends only after 24 h idle
       or at the per-device cap of 64, never on a tunnel drop; liveness moves on every request and
       bind). Sent to the manager; it led to the operator's decision MAS-AREQ10.
+    - [ ] D14. The remote proxy's limit observations reach a slow hub without loss (issue
+      =issues/2026-12-01-the-remote-proxys-limit-observation-buffer-stays-full-against-a-slow-hub-and-drops-the-oldest-observations-silently.org=):
+      sink (c) gets its own coalescing outbox (=crates/llm-api-proxy/src/remote/limit_outbox.rs=),
+      posted every 15 s, earlier at 200 observations or 1 MiB and within 2 s of a limited flip,
+      a reset change or a binding (rate-limited); dropped plain readings first, counted in
+      =ah_llm_proxy_ingest_dropped_total{reason}=; kept across a restart
+      (specs/Account-Limits-Dashboard.md AL17 sink (c), "Delivery to the hub"). Plan v2
+      approved 2026-12-01 and its deltas 2026-12-03 by the selection-and-accounts manager.
+      Tests (=crates/llm-api-proxy/tests/limit_observation_outbox.rs=): the detector over the
+      delivered readings equals the detector over every reading at 7k exchanges/h against a
+      2 s hub (at most ~300 posts an hour), a stalled hub keeps every transition, a restart
+      delivers the kept set once to the real hub, the back-off, and a binding burst.
     - [X] D15. The docs of MAS-AREQ10 (specs/Credentials-Management.md, the live-load rule of
       specs/Remote-LLM-Proxy-Account-Selection.md step 4, EWS14 in
       milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org, ledger R73); the code is
