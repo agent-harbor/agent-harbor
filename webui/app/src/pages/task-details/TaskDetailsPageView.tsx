@@ -67,6 +67,7 @@ import {
 import { SessionViewSwitch } from './SessionViewSwitch';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
 import { SessionHandleChip } from '@agent-harbor/webui-shared/components/task-details/SessionHandleChip';
+import { sessionNameTitle } from '@agent-harbor/webui-shared/lib/session-handle';
 import { StatusRowChips } from '@agent-harbor/webui-shared/components/task-details/StatusRowChips';
 import { barIconButtonClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
@@ -732,6 +733,14 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   // The activity feed's verbosity (AFP-AREQ4): the user's setting
   // (`ui.activity.verbosity`); the knob's change holds for this session's view
   // until another session is shown, unless it is saved.
+  // The page's prompt-derived title; a fork's name is part of it (operator,
+  // 2026-11-21). The header shows it when the session holds no handle, and in
+  // the title's tooltip when it does (SH-AREQ6).
+  const promptTitle = () =>
+    forkDisplayTitle(
+      promptDisplayTitle(task()?.prompt, `Task ${focusedSessionId() ?? taskId()}`, 160),
+      forkTitleName(),
+    );
   const [savedVerbosity, setSavedVerbosity] = createSignal<Verbosity>(readVerbositySetting());
   const [verbosity, setVerbosity] = createSignal<Verbosity>(savedVerbosity());
   createEffect(on(focusedSessionId, () => setVerbosity(untrack(savedVerbosity)), { defer: true }));
@@ -1205,15 +1214,13 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     sessionPath={[
                       {
                         id: focusedSessionId() ?? taskId() ?? 'task',
-                        // A fork's name is part of its title (operator, 2026-11-21).
-                        name: forkDisplayTitle(
-                          promptDisplayTitle(
-                            task()?.prompt,
-                            `Task ${focusedSessionId() ?? taskId()}`,
-                            160,
-                          ),
-                          forkTitleName(),
-                        ),
+                        // The focused session's full handle when it holds one
+                        // (SH-AREQ6; operator, 2026-11-30), with its prompt
+                        // title in the tooltip; otherwise that title.
+                        name: sessionNameTitle(focusedSessionHandle(), promptTitle(), 'full'),
+                        ...(sessionNameTitle(focusedSessionHandle(), '', 'full')
+                          ? { tooltip: promptTitle() }
+                          : {}),
                         isActive: true,
                       },
                     ]}

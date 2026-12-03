@@ -50,6 +50,7 @@ import { TaskProgressViewer } from '@agent-harbor/webui-shared/components/task-d
 import { SIGN_IN_COMMAND } from '../../lib/chat-history-access';
 import { formatRelativeAge } from '../../lib/chat-history-time';
 import { Present } from '@agent-harbor/webui-shared/components/common/Present';
+import { sessionNameTitle } from '@agent-harbor/webui-shared/lib/session-handle';
 import type {
   CampaignNode,
   ConversationNode,
@@ -148,6 +149,12 @@ function Row(props: {
   holdsSelection?: boolean;
   mono?: boolean;
   bold?: boolean;
+  /**
+   * The title wraps instead of being cut: a session's name is never truncated
+   * (operator, 2026-11-30), since it is what the operator matches against the
+   * tmux window.
+   */
+  wrap?: boolean;
   class?: string;
   leading: JSX.Element;
   trailing?: JSX.Element;
@@ -179,7 +186,9 @@ function Row(props: {
         {props.leading}
         <button
           type="button"
-          class={`min-w-0 flex-1 cursor-pointer truncate text-left text-xs after:absolute after:inset-0 after:rounded-lg focus-ring-after ${
+          class={`min-w-0 flex-1 cursor-pointer ${
+            props.wrap ? '[overflow-wrap:anywhere]' : 'truncate'
+          } text-left text-xs after:absolute after:inset-0 after:rounded-lg focus-ring-after ${
             props.mono ? 'font-mono' : ''
           } ${props.bold ? 'font-semibold' : ''} ${
             props.selected ? `text-heading ${props.bold ? '' : 'font-medium'}` : 'text-secondary'
@@ -342,8 +351,11 @@ function holdsHidden(vm: WorkspaceSidebarVM, key: string, sessions: SessionNode[
 
 /**
  * A session row: its pie, its title and the number of its sub-sessions (the
- * operator, 2026-11-19: a row shows only these). Its handle (WSID-AREQ1) is
- * in the title's tooltip.
+ * operator, 2026-11-19: a row shows only these). A session holding a handle is
+ * titled by the handle's name part, the fleet's tmux window name, never
+ * truncated; its host and its description (today's title) are in the tooltip
+ * (operator, 2026-11-30, amending WSID-AREQ1). A session without one, or whose
+ * handle moved on, keeps its title, with a superseded handle in the tooltip.
  */
 function SessionRow(props: {
   node: SessionNode;
@@ -355,22 +367,27 @@ function SessionRow(props: {
   const vm = props.vm;
   const count = () => countSessions(props.node.children);
   const label = () => (props.node.kind === 'observed' ? 'Observed sub-agent' : props.node.status);
+  const named = () => {
+    const handle = props.node.handle;
+    return handle && !handle.superseded ? handle : undefined;
+  };
+  const title = () => sessionNameTitle(props.node.handle, props.node.title, 'name');
   const tooltip = () => {
     const handle = props.node.handle;
     if (!handle) return props.node.title;
-    return `${props.node.title}\n${handle.text}${
-      handle.superseded ? ' (this session no longer holds the handle)' : ''
-    }`;
+    if (!handle.superseded) return `${handle.text}\n${props.node.title}`;
+    return `${props.node.title}\n${handle.text} (this session no longer holds the handle)`;
   };
   return (
     <>
       <Row
         node="session"
         id={props.node.id}
-        title={props.node.title}
+        title={title()}
         tooltip={tooltip()}
         depth={props.depth}
         mono
+        wrap={named() !== undefined}
         selected={props.node.id === vm.selectedSessionId()}
         holdsSelection={holdsHidden(vm, props.node.id, props.node.children)}
         class={props.node.kind === 'observed' ? 'italic' : ''}

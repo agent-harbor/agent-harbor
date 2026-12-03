@@ -151,18 +151,20 @@ describe('TaskDetailsPageView over fake services', () => {
     expect(
       within(screen.getByTestId('task-details-status-bar')).getByTestId('task-details-handle'),
     ).toBeTruthy();
-    // The left sidebar's rows carry the handles of the tree's own records (the
-    // stand-in's) in the title's tooltip.
-    await waitFor(() =>
-      expect(
-        within(screen.getByTestId('task-details-task-list-panel'))
-          .getByTestId(`sidebar-row-${base.session.id}`)
-          .querySelector('[data-row-title]')!
-          .getAttribute('title'),
-      ).toContain('nixos-ci-bare-001:oauth2'),
-    );
-    // The breadcrumb's current segment stays what it was.
-    expect(within(header).getByTestId('session-breadcrumbs').textContent).not.toContain(
+    // SH-AREQ6 (operator, 2026-11-30): the left sidebar's row is titled by the
+    // name part of the tree record's handle (the stand-in's), never truncated,
+    // with the full handle and the old title in its tooltip.
+    await waitFor(() => {
+      const title = within(screen.getByTestId('task-details-task-list-panel'))
+        .getByTestId(`sidebar-row-${base.session.id}`)
+        .querySelector('[data-row-title]')!;
+      expect(title.textContent).toBe('oauth2');
+      expect(title.className).not.toContain('truncate');
+      expect(title.getAttribute('title')).toContain('nixos-ci-bare-001:oauth2');
+      expect(title.getAttribute('title')).toContain('Implement OAuth2 authentication');
+    });
+    // The header's title is the full handle.
+    expect(within(header).getByTestId('session-breadcrumbs').textContent).toContain(
       'nixos-ci-bare-001:webui-taskpage',
     );
   });
@@ -172,6 +174,11 @@ describe('TaskDetailsPageView over fake services', () => {
     const status = await screen.findByTestId('task-details-status-bar');
     await within(status).findByTestId('inbox-item-strip');
     expect(within(status).queryByTestId('task-details-handle')).toBeNull();
+    // Without a handle the header keeps the prompt's title, never the id.
+    const header = screen.getByTestId('task-details-header');
+    expect(within(header).getByTestId('session-breadcrumbs').textContent).not.toContain(
+      'nixos-ci-bare',
+    );
   });
 
   it('wta_areq5_nothing_reaches_the_network_and_no_unprovided_call_is_made', async () => {
