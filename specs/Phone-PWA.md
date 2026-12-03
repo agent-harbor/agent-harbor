@@ -138,7 +138,7 @@ A hub without a VAPID key answers the key's route `503`, and the page says notif
 set up on that hub. The device id is a random id the browser keeps, and the label defaults to the
 phone's kind ("Android phone", "iPhone"). A single-user daemon authenticates no user, so the routes
 need one named: when the daemon answers that no user is known, the PWA names `operator`, the role
-the WebUI's notifications already address. _☐ Proposed 2026-12-01 (PHN-M2), approval pending._
+the WebUI's notifications already address. _Approved 2026-12-03 by ZK (PHN-M2, relayed by voice-mgr)._
 
 A push carries `{v, kind, id, tag, title, body, url, actions?, badge?}`, where `kind` is
 `notification`, `call` or `retract`. A push never carries secrets or session content beyond
