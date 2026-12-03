@@ -82,6 +82,60 @@ impl SessionHandleView {
     pub fn short(&self) -> String {
         format!("@{}", self.name)
     }
+
+    /// The handle as a listing shows it (SH-AREQ6): in full when `full`,
+    /// else short, followed by ` (superseded)` when the session no longer
+    /// holds it (SH-AREQ5: it keeps the name in its record).
+    #[must_use]
+    pub fn shown(&self, full: bool) -> String {
+        let written = if full {
+            self.display.clone()
+        } else {
+            self.short()
+        };
+        if self.superseded {
+            format!("{written} (superseded)")
+        } else {
+            written
+        }
+    }
+
+    /// Whether a listing of `handles` shows them in full (SH-AREQ6): when
+    /// they are of more than one scope. A short handle is as unambiguous
+    /// among handles of one scope, and is what people type.
+    pub fn listing_is_full<'a>(handles: impl IntoIterator<Item = &'a SessionHandleView>) -> bool {
+        let mut scopes =
+            handles.into_iter().map(|handle| (handle.scope, handle.qualifier.as_str()));
+        match scopes.next() {
+            Some(first) => scopes.any(|scope| scope != first),
+            None => false,
+        }
+    }
+}
+
+/// One binding in a session's handle history (`specs/Session-Handles.md`
+/// SH-AREQ5, SH-AREQ8): a name the session held, from when, and, once it gave
+/// the name up, when and why. `GET /api/v1/sessions/{id}` lists them oldest
+/// first as `handleHistory`, so `ah session show` can print every move.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionHandleHistoryEntry {
+    /// The handle the session held.
+    pub handle: SessionHandleView,
+    /// `true` when the session asked for the name (`--name`, a rename);
+    /// `false` for a generated one (SH-AREQ3).
+    pub requested: bool,
+    /// When the session took the name (RFC 3339).
+    pub bound_at: String,
+    /// When the session gave the name up (RFC 3339); omitted while it holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released_at: Option<String>,
+    /// Why it gave the name up: `replaced` (another session took it with
+    /// `--replace`), `holder_ended` (it was claimed after this session
+    /// ended) or `renamed` (SH-AREQ8). Omitted while it holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_reason: Option<String>,
 }
 
 /// The query of `GET /api/v1/sessions/resolve`.

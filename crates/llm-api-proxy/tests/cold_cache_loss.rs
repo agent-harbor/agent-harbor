@@ -32,9 +32,9 @@ use llm_api_proxy::{
     admin::PrometheusText,
     cold_cache_loss::{
         COLD_CACHE_CHECKPOINT_FILE, COLD_CACHE_LEDGER_FILE, COLD_CACHE_OLDER_SEGMENT_FILE,
-        CacheLifetimeTable, CacheTier, ColdCacheFeed, ColdCacheLossSnapshot, ColdCacheLossTracker,
-        ColdCause, MAX_NAMED_ACCOUNTS, MAX_SERIES, NotLossReason, OTHER, Retention, TURN_CLASSES,
-        TurnClass, read_ledger_file, report_ledger, report_state_dir,
+        CacheLifetimeTable, CacheTier, ColdCacheFeed, ColdCacheLabels, ColdCacheLossSnapshot,
+        ColdCacheLossTracker, ColdCause, MAX_NAMED_ACCOUNTS, MAX_SERIES, NotLossReason, OTHER,
+        Retention, TURN_CLASSES, TurnClass, read_ledger_file, report_ledger, report_state_dir,
     },
     remote::observability::{render_cold_cache_classes, render_cold_cache_loss},
 };
@@ -1087,10 +1087,212 @@ fn test_a_ledger_without_the_fingerprint_chain_classifies_by_equal_fingerprints(
 // The live feed over a persisted ledger
 // ---------------------------------------------------------------------------
 
+/// LOSS-T-24 (LOSS-AREQ7): a feed reopened over a ledger that holds one cold
+/// turn exports that series, in all three families, and every turn class at
+/// 0 at its first scrape (the restored counters are the process' baseline,
+/// not a value the series is born at), and 1 after one more cold turn. The
+/// lifetime counters it restored are the ones the first process held.
+#[test]
+fn test_a_reopened_feed_exports_the_cold_cache_counters_from_zero() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cold-cache-ledger.jsonl");
+    let send = |feed: &ColdCacheFeed, turn: &Turn<'_>| {
+        let credential = ResolvedCredential::resolve(None, Some(turn.account), &[]);
+        feed.record_at(
+            ObservedExchange {
+                session_id: turn.session,
+                credential: &credential,
+                origin_host: "api.anthropic.com",
+                method: "POST",
+                path: turn.path,
+                status: turn.status,
+                request_body: &turn.request,
+                response_body: &turn.response,
+                retry_after: None,
+                latency_ms: 0,
+            },
+            t0() + Duration::seconds(turn.at_secs),
+        )
+        .expect("record")
+    };
+    let gap_turn = |feed: &ColdCacheFeed, exchanges: usize, at: i64| {
+        send(
+            feed,
+            &Turn::ok(
+                "s",
+                "acct-a",
+                at,
+                conversation(exchanges, false),
+                response(0, 10_000, 0),
+            ),
+        )
+    };
+    let first = ColdCacheFeed::open(&path, CacheLifetimeTable::default()).expect("open");
+    gap_turn(&first, 0, 0);
+    let class = gap_turn(&first, 1, 6 * MIN);
+    assert_eq!(cold(&class).map(|turn| turn.0), Some(ColdCause::Gap));
+    let held = first.snapshot();
+    // Vacuity guard: the first process exported the cold turn it counted.
+    assert_eq!(held.series.len(), 1);
+    assert_eq!(held.series[0].turns, 1);
+    drop(first);
+
+    let second = ColdCacheFeed::open(&path, CacheLifetimeTable::default()).expect("reopen");
+    assert_eq!(
+        second.lifetime_snapshot(),
+        held,
+        "the restart restores the counters"
+    );
+    let exported = second.snapshot();
+    assert_eq!(
+        exported.series.len(),
+        1,
+        "the restored series is exported: {exported:?}"
+    );
+    let series = &exported.series[0];
+    assert_eq!(series.cause, ColdCause::Gap);
+    assert_eq!(
+        (
+            series.turns,
+            series.write_tokens,
+            series.loss_input_token_equivalents
+        ),
+        (0, 0, 0.0),
+        "a restored series starts at 0 in the new process"
+    );
+    assert_eq!(
+        exported.classified,
+        [0; TURN_CLASSES.len()],
+        "every class starts at 0"
+    );
+    let mut text = PrometheusText::default();
+    render_cold_cache_loss(&mut text, &exported);
+    render_cold_cache_classes(&mut text, &exported);
+    let text = text.finish();
+    assert!(
+        text.lines().any(
+            |line| line.starts_with("ah_llm_proxy_cold_cache_turns_total{") && line.ends_with(" 0")
+        ),
+        "{text}"
+    );
+
+    // One more cold turn, after another gap: +1, which increase() sees.
+    let class = gap_turn(&second, 2, 12 * MIN);
+    assert_eq!(cold(&class).map(|turn| turn.0), Some(ColdCause::Gap));
+    let after = second.snapshot();
+    assert_eq!(after.series[0].turns, 1);
+    assert_eq!(after.series[0].write_tokens, held.series[0].write_tokens);
+    let cold_class = TURN_CLASSES.iter().position(|class| *class == "cold").expect("cold class");
+    assert_eq!(after.classified[cold_class], 1);
+    assert_eq!(second.lifetime_snapshot().series[0].turns, 2);
+}
+
+/// LOSS-T-25 (LOSS-AREQ3, LOSS-AREQ7): on a fresh state directory the first
+/// scrape exports every served account's cold-cache series (three families,
+/// three causes) at 0, and the first cold turn is then a rise of 1 that
+/// `increase()` sees; 33 served accounts are bounded at 297 series, 32 by
+/// name and the `other` pair.
+#[test]
+fn test_a_fresh_feed_declares_every_served_account_at_zero() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cold-cache-ledger.jsonl");
+    let feed = ColdCacheFeed::open(&path, CacheLifetimeTable::default()).expect("open");
+    let served = |names: &[&str]| -> Vec<ColdCacheLabels> {
+        names
+            .iter()
+            .map(|name| ColdCacheLabels {
+                agent: "claude".to_string(),
+                account: (*name).to_string(),
+            })
+            .collect()
+    };
+    feed.declare(served(&["acct-a", "acct-b"]));
+    let first = feed.snapshot();
+    // Two accounts x three causes, every value 0, before any turn.
+    assert_eq!(first.series.len(), 6, "{first:?}");
+    assert!(first.series.iter().all(|series| series.turns == 0
+        && series.write_tokens == 0
+        && series.loss_input_token_equivalents == 0.0));
+    let mut text = PrometheusText::new();
+    render_cold_cache_loss(&mut text, &first);
+    let text = text.finish();
+    for family in [
+        "ah_llm_proxy_cold_cache_turns_total",
+        "ah_llm_proxy_cold_cache_write_tokens_total",
+        "ah_llm_proxy_cold_cache_loss_input_token_equivalents_total",
+    ] {
+        for cause in ["gap", "account_switch", "unknown"] {
+            let line =
+                format!("{family}{{agent=\"claude\",account=\"acct-a\",cause=\"{cause}\"}} 0");
+            assert!(
+                text.lines().any(|candidate| candidate == line),
+                "{line} in\n{text}"
+            );
+        }
+    }
+
+    // The first cold turn of acct-a: a rise of 1 from the declared 0.
+    let credential = ResolvedCredential::resolve(None, Some("acct-a"), &[]);
+    let record = |at: i64, request: Vec<u8>| {
+        feed.record_at(
+            ObservedExchange {
+                session_id: "s",
+                credential: &credential,
+                origin_host: "api.anthropic.com",
+                method: "POST",
+                path: MESSAGES,
+                status: 200,
+                request_body: &request,
+                response_body: &response(0, 10_000, 0),
+                retry_after: None,
+                latency_ms: 0,
+            },
+            t0() + Duration::seconds(at),
+        )
+        .expect("record")
+    };
+    record(0, conversation(0, false));
+    let class = record(6 * MIN, conversation(1, false));
+    assert_eq!(cold(&class).map(|turn| turn.0), Some(ColdCause::Gap));
+    let after = feed.snapshot();
+    let gap = |snapshot: &ColdCacheLossSnapshot| {
+        snapshot
+            .series
+            .iter()
+            .find(|series| series.account == "acct-a" && series.cause == ColdCause::Gap)
+            .map(|series| series.turns)
+    };
+    // increase() over the two scrapes: the series existed at 0, so the rise is
+    // the whole turn (a series born at 1 would show no increase).
+    assert_eq!(gap(&first), Some(0));
+    assert_eq!(gap(&after), Some(1));
+    assert_eq!(
+        after.series.len(),
+        6,
+        "the declared set did not grow: {after:?}"
+    );
+
+    // The bound: 33 served accounts are 32 named pairs and `other`, 297 series.
+    let many: Vec<String> = (0..33).map(|index| format!("acct-{index:02}")).collect();
+    let bounded = ColdCacheFeed::in_memory();
+    bounded.declare(served(&many.iter().map(String::as_str).collect::<Vec<_>>()));
+    let snapshot = bounded.snapshot();
+    assert_eq!(
+        snapshot.series.len() * 3,
+        297,
+        "{} label sets",
+        snapshot.series.len()
+    );
+    assert_eq!(
+        snapshot.series.iter().filter(|series| series.account == OTHER).count(),
+        3
+    );
+}
+
 #[test]
 fn test_the_feed_rebuilds_its_counters_from_the_persisted_ledger() {
     // LOSS-INV2 for CCL: a process that restarts replays its ledger file, so
-    // its counters carry on from what the earlier process reported, and the
+    // its lifetime counters carry on from what the earlier process held, and the
     // account tracker it rebuilt still sees a session's account change.
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("cold-cache-ledger.jsonl");
@@ -1142,7 +1344,7 @@ fn test_the_feed_rebuilds_its_counters_from_the_persisted_ledger() {
 
     // Restart: the counters are rebuilt from the file before any new turn.
     let second = ColdCacheFeed::open(&path, CacheLifetimeTable::default()).expect("reopen");
-    assert_eq!(second.snapshot(), before);
+    assert_eq!(second.lifetime_snapshot(), before);
     // The sequence continues and the session's account is remembered: the
     // first turn after the restart, on another account, is a switch.
     let class = send(
@@ -1388,9 +1590,11 @@ fn test_every_turn_is_counted_under_its_class() {
     );
     drop(ledger);
 
-    // A restarted proxy rebuilds the same counts from the file.
+    // A restarted proxy rebuilds the same lifetime counts from the file, and
+    // exports them from 0 (LOSS-AREQ7: the restored counts are its baseline).
     let feed = ColdCacheFeed::open(&path, CacheLifetimeTable::default()).expect("open the feed");
-    assert_eq!(feed.snapshot().classified, expected);
+    assert_eq!(feed.lifetime_snapshot().classified, expected);
+    assert_eq!(feed.snapshot().classified, [0; 7]);
     drop(feed);
 
     // The offline report, through the library.
@@ -1636,7 +1840,7 @@ fn test_the_ledger_rotates_and_a_restart_keeps_the_counters() {
     let feed = ColdCacheFeed::open_with(&path, CacheLifetimeTable::default(), retention)
         .expect("open the legacy ledger");
     assert_eq!(
-        feed.snapshot(),
+        feed.lifetime_snapshot(),
         replayed,
         "the legacy ledger is what the counters hold"
     );
@@ -1697,12 +1901,12 @@ fn test_the_ledger_rotates_and_a_restart_keeps_the_counters() {
     // recorded, so the segments rotated.
     assert!(read_ledger_file(&path).expect("segment").len() < recorded / 2);
 
-    let before = feed.snapshot();
+    let before = feed.lifetime_snapshot();
     drop(feed);
     let restarted = ColdCacheFeed::open_with(&path, CacheLifetimeTable::default(), retention)
         .expect("restart after the rotations");
     assert_eq!(
-        restarted.snapshot(),
+        restarted.lifetime_snapshot(),
         before,
         "a restart keeps every counter and class"
     );

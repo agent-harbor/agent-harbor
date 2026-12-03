@@ -233,6 +233,10 @@ in
         Restart = "on-failure";
         RestartSec = 2;
         SuccessExitStatus = "3";
+        # The daemon's cgroup subtree is its own: it moves into a `daemon`
+        # leaf, and a runner it forks creates the session cgroup its agent
+        # runs in beside it (specs/Agent-Session-Supervision.md §5, §9.2).
+        Delegate = "yes";
         Environment = [
           "AH_STARTUP_SERVICE_MANAGER=home-manager"
           "AH_ACTIVATION_STORE=${activationStore}"

@@ -40,8 +40,12 @@ The host detector probes real local tools where possible:
   Windows remoting commands such as `pwsh`, `powershell`, `winrs`, or
   `evil-winrm` when present. A configured SSH host profile is runnable only
   after a bounded SSH probe succeeds. A configured WinRM profile is runnable
-  only after the local remoting command inventory exists and the configured
-  WinRM endpoint accepts a bounded TCP connection.
+  only after a bounded, non-mutating command runs on the guest through the
+  configured WinRM transport and credentials (for example
+  `[System.Environment]::OSVersion` and `$env:PROCESSOR_ARCHITECTURE` through
+  `Invoke-Command`) and exits 0; its output is recorded as the guest's OS and
+  architecture. A TCP connection to the endpoint alone is recorded as
+  `reachable`, not runnable.
 
 Unavailable backends are not treated as skipped tests. They are recorded in
 `host-capabilities.json` with explicit reasons, and any prepared guest record

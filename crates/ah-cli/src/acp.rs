@@ -1576,7 +1576,7 @@ impl BridgeClient for RestClient {
         session_id: &str,
         after: Option<usize>,
     ) -> Result<BoxStream<'static, Result<SessionEvent, String>>, String> {
-        let stream = RestClient::stream_session_events_after(self, session_id, after)
+        let stream = RestClient::follow_session_events(self, session_id, after)
             .await
             .map_err(|e| e.to_string())?;
         Ok(Box::pin(stream.map(|item| item.map_err(|e| e.to_string()))))

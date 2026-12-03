@@ -19,9 +19,11 @@
 //! plus regression tests for two sign-ins to one hub, which hold one executor
 //! identity (`test_two_sessions_for_one_hub_converge_to_one_live_row`,
 //! `test_a_second_sign_in_to_one_hub_parks_the_older_row_without_reminting_it`),
-//! and for an expired SVID the enrollment cannot renew
+//! for an expired SVID the enrollment cannot renew
 //! (`test_a_refused_svid_renewal_is_final_for_that_serial`,
-//! `test_an_expired_svid_that_cannot_be_renewed_is_not_presented`).
+//! `test_an_expired_svid_that_cannot_be_renewed_is_not_presented`), and for a
+//! device whose enrollment another identity holds
+//! (`test_enrollment_already_active_is_not_minted_again_until_rearmed`).
 //!
 //! # Stand-ins
 //!
@@ -1539,4 +1541,102 @@ fn fixture_paths_are_isolated() {
             path.display()
         );
     }
+}
+
+// =============================================================================
+// A device whose enrollment is held elsewhere (Executor-Enrollment.md §2.4.2)
+// =============================================================================
+
+/// A stand-in for the self-enroll route of a hub that already holds a live
+/// enrollment of this device: every mint is answered `409
+/// enrollment_already_active` naming `executor_id`, and counted.
+async fn start_held_server(
+    executor_id: &str,
+) -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let mints: Arc<AtomicUsize> = Arc::default();
+    let executor_id = executor_id.to_string();
+    let counted = Arc::clone(&mints);
+    let app = Router::new().route(
+        "/api/v1/executors/self-enroll",
+        post(move || {
+            let counted = Arc::clone(&counted);
+            let executor_id = executor_id.clone();
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                (
+                    axum::http::StatusCode::CONFLICT,
+                    Json(json!({
+                        "error": "enrollment_already_active",
+                        "detail": "an enrollment of this device is active",
+                        "executor_id": executor_id,
+                    })),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind held server");
+    let addr = listener.local_addr().expect("held server addr");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, mints, handle)
+}
+
+/// The fleet's loop (OBS-M16, 2026-12-01: 1,358 self-enroll requests in 3 h,
+/// every one `409 enrollment_already_active`): a pass that is refused because
+/// another identity of this device holds the enrollment records the executor
+/// and the remedy on the row, and later passes of the same daemon do not ask
+/// the hub again. A sign-in (a newer session store) re-arms it.
+#[tokio::test]
+async fn test_enrollment_already_active_is_not_minted_again_until_rearmed() -> Result<()> {
+    let log = TestLog::create("test_enrollment_already_active_is_not_minted_again_until_rearmed");
+    let host = Host::new();
+    let (addr, mints, server) = start_held_server("exec-held-1").await;
+    let platform = format!("http://{addr}");
+    host.write_sessions(&[&platform]);
+    let name = url::Url::parse(&platform)?.host_str().expect("host").to_string();
+
+    let (summary, registry) = reconcile_once(&host.context(true)).await.context("reconcile")?;
+    log.record(format!("first pass: {}", summary.to_json()));
+    assert_eq!(
+        mints.load(Ordering::SeqCst),
+        1,
+        "the first pass asks; {}",
+        log.context()
+    );
+    let error = registry.get(&name).and_then(|row| row.last_error.clone()).unwrap_or_default();
+    assert!(
+        error.contains("exec-held-1") && error.contains("revoke"),
+        "the row names the executor that holds the device and the remedy: {error}; {}",
+        log.context()
+    );
+
+    for pass in 2..=4 {
+        let (summary, registry) = reconcile_once(&host.context(true)).await.context("reconcile")?;
+        log.record(format!("pass {pass}: {}", summary.to_json()));
+        assert_eq!(
+            mints.load(Ordering::SeqCst),
+            1,
+            "pass {pass} asked the hub again for a refusal that cannot change; {}",
+            log.context()
+        );
+        let error = registry.get(&name).and_then(|row| row.last_error.clone()).unwrap_or_default();
+        assert!(
+            error.contains("exec-held-1"),
+            "pass {pass} keeps the remedy: {error}"
+        );
+    }
+
+    // A sign-in rewrites the session store: the next pass tries again.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    host.write_sessions(&[&platform]);
+    reconcile_once(&host.context(true)).await.context("reconcile")?;
+    assert_eq!(
+        mints.load(Ordering::SeqCst),
+        2,
+        "a sign-in re-arms the mint; {}",
+        log.context()
+    );
+    server.abort();
+    Ok(())
 }

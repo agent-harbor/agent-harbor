@@ -203,8 +203,8 @@ pub async fn open_history_backend(
 /// (`[history] index-features`): a `history.sqlite` built with other
 /// features has its affected index tables rebuilt before it is returned
 /// ([`Fts5HistoryStore::apply_index_features`]); `None` keeps the features
-/// the store was built with. The other stores ignore it: the SDS8 store's
-/// blind index has no features, and the PostgreSQL index's are the
+/// the store was built with. The other stores ignore it: the SDS8 store
+/// keeps no index (SDS30), and the PostgreSQL index's features are the
 /// database's (`super::pg_session_index`).
 ///
 /// # Errors

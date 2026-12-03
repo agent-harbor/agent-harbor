@@ -158,7 +158,7 @@
 }
 
 .af:focus-visible {
-  outline: 2px solid var(--af-d-focus);
+  outline: var(--focus-ring-width) solid var(--border-active);
   outline-offset: 2px;
   border-radius: 6px;
 }
@@ -286,8 +286,8 @@
 }
 
 .af-disclosure.af-d-disclosure:focus-visible {
-  outline: 2px solid var(--af-d-focus);
-  outline-offset: -2px;
+  outline: var(--focus-ring-width) solid var(--border-active);
+  outline-offset: calc(-1 * var(--focus-ring-width));
 }
 
 /* The disclosure shows while its row is hovered or focused, and while open. */
@@ -1276,7 +1276,7 @@ button.af-divider-label:hover {
 }
 
 .af-menu-item:focus-visible {
-  box-shadow: inset 0 0 0 2px var(--brand-primary);
+  box-shadow: inset 0 0 0 var(--focus-ring-width) var(--border-active);
 }
 
 .af-menu-icon {
@@ -1447,7 +1447,7 @@ button.af-divider-label:hover {
 }
 
 .af-exec-expand:focus-visible {
-  outline: 2px solid var(--af-d-focus);
+  outline: var(--focus-ring-width) solid var(--border-active);
   outline-offset: 1px;
 }
 
@@ -1593,7 +1593,7 @@ button.af-divider-label:hover {
 }
 
 .af-running-stop:focus-visible {
-  outline: 2px solid var(--af-d-focus, var(--brand-primary));
+  outline: var(--focus-ring-width) solid var(--border-active);
   outline-offset: 1px;
 }
 
@@ -1633,7 +1633,7 @@ button.af-divider-label:hover {
 }
 
 .af-jump:focus-visible {
-  outline: 2px solid var(--brand-primary);
+  outline: var(--focus-ring-width) solid var(--border-active);
   outline-offset: 2px;
 }
 

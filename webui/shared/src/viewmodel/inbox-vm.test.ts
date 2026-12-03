@@ -25,6 +25,7 @@ import {
   sortByInbox,
   warmthChip,
   inboxSessionLabel,
+  inboxSessionTitle,
 } from './inbox-vm.js';
 
 /** The server's clock is 5 s ahead of this one in every case. */
@@ -316,5 +317,34 @@ describe('inboxSessionLabel', () => {
       '420a67fa on gpu-server-001',
     );
     expect(inboxSessionLabel(session({}))).toBe('420a67fa');
+  });
+});
+
+describe('inboxSessionTitle (SH-AREQ6)', () => {
+  const session = (over: Partial<InboxItem['session']>): InboxItem['session'] => ({
+    id: '420a67fa-1c2d-4e5f-8a9b-0c1d2e3f4a5b',
+    agent: 'claude',
+    status: 'running',
+    ...over,
+  });
+  const handle = (superseded?: boolean) => ({
+    scope: 'host' as const,
+    qualifier: 'nixos-ci-bare-003',
+    name: 'session-handles@agent-upgrades',
+    display: 'nixos-ci-bare-003:session-handles@agent-upgrades',
+    ...(superseded ? { superseded } : {}),
+  });
+
+  it('sh_areq6_an_inbox_item_is_titled_by_the_full_handle', () => {
+    expect(
+      inboxSessionTitle(session({ handle: handle(), label: 'x · Fix it', title: 'Fix it' })),
+    ).toBe('nixos-ci-bare-003:session-handles@agent-upgrades');
+  });
+
+  it('sh_areq6_without_a_held_handle_the_label_titles_it', () => {
+    expect(inboxSessionTitle(session({ title: 'Fix the parser' }))).toBe('Fix the parser');
+    expect(
+      inboxSessionTitle(session({ handle: handle(true), title: 'Fix the parser', label: 'L' })),
+    ).toBe('L');
   });
 });

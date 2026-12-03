@@ -7088,6 +7088,15 @@
           }
         }
       },
+      "CapabilityLevel": {
+        "type": "string",
+        "description": "The level of a connector capability in its capability sets\n(`specs/Department-SaaS-Connectors.md` § \"Capability sets: families,\nconnectors and tools\", \"The three levels\").",
+        "enum": [
+          "top",
+          "connector",
+          "tool"
+        ]
+      },
       "CapabilityLimits": {
         "type": "object",
         "description": "The limits of a grant, and, in a policy's ceiling, the bounds a grant's\nlimits must stay within. An empty list or an absent cap is \"no limit of that\nkind\" in a ceiling and \"unrestricted by this grant\" in a grant, except that\na grant for [`Capability::MessageApproved`] must name its counterparties.",
@@ -7827,6 +7836,20 @@
                   "$ref": "#/components/schemas/OperationEffect"
                 },
                 "description": "Its effects under the named workspace's policy, one per operation."
+              },
+              "exclude": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "With `?workspace=`, for a capability set whose workspace entry\nexcludes members: those members (`specs/Department-SaaS-Connectors.md`\n§ \"Connector records and surfaces\": \"a set's entry gives its\n`exclude`\")."
+              },
+              "notAdmitted": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "With `?workspace=`, for a capability set with a workspace entry: the\noperations' capabilities of the set the entry neither admits nor\nexcludes ([`not_admitted`]), which its effect can only make stricter."
               }
             }
           }
@@ -10260,9 +10283,6 @@
       "CreateFeedbackRequest": {
         "type": "object",
         "description": "Request body for creating a new feedback request.\n\nPOST /api/v1/tasks/{id}/feedback",
-        "required": [
-          "question"
-        ],
         "properties": {
           "attachments": {
             "type": [
@@ -10299,7 +10319,7 @@
             "items": {
               "$ref": "#/components/schemas/FeedbackOption"
             },
-            "description": "Options for multiple choice (required when type is \"options\")"
+            "description": "Options for multiple choice (an \"options\" request carries these or\n`questions`, not both)"
           },
           "origin": {
             "oneOf": [
@@ -10314,7 +10334,17 @@
           },
           "question": {
             "type": "string",
-            "description": "The question or message to present to the user"
+            "description": "The question or message to present to the user. Required except on a\nrelated-options request (`questions`), whose own questions carry the\ntext; there it defaults to the first question's text\n([`Self::display_question`])."
+          },
+          "questions": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/FeedbackQuestion"
+            },
+            "description": "Up to four related questions asked together, whose options may\nrequire choices in other questions (`specs/Agent-Feedback.md`\n§ \"Related options\"). Only on an \"options\" request, instead of\n`options`; answered with `{ \"answers\": { \"<header>\": [...] } }`."
           },
           "sessionId": {
             "type": [
@@ -14995,6 +15025,83 @@
           }
         }
       },
+      "FeedbackQuestion": {
+        "type": "object",
+        "description": "One question of a related-options request.",
+        "required": [
+          "header",
+          "question",
+          "options"
+        ],
+        "properties": {
+          "header": {
+            "type": "string",
+            "description": "A short name for the question, unique in the request; `requires`\nreferences and the response's `answers` name the question by it."
+          },
+          "multiSelect": {
+            "type": "boolean",
+            "description": "Whether more than one option may be chosen."
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FeedbackQuestionOption"
+            },
+            "description": "The options offered, in the order they are shown."
+          },
+          "question": {
+            "type": "string",
+            "description": "The question text."
+          }
+        }
+      },
+      "FeedbackQuestionOption": {
+        "type": "object",
+        "description": "One option of a [`FeedbackQuestion`].",
+        "required": [
+          "label"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What choosing it implies."
+          },
+          "label": {
+            "type": "string",
+            "description": "The option's label, unique within its question."
+          },
+          "requires": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FeedbackRequires",
+                "description": "The choices this option needs: one `\"<header>: <label>\"`, or a list of\nthem of which any one will do."
+              }
+            ]
+          }
+        }
+      },
+      "FeedbackRequires": {
+        "oneOf": [
+          {
+            "type": "string",
+            "description": "A single required choice, `\"<header>: <label>\"`."
+          },
+          {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Several choices, any one of which satisfies the requirement."
+          }
+        ],
+        "description": "The `requires` of an option: one reference, or a list of which any one will do."
+      },
       "FeedbackResponse": {
         "type": "object",
         "description": "Feedback request details response.\n\nGET /api/v1/tasks/{id}/feedback/{fid} response",
@@ -15115,6 +15222,16 @@
           "question": {
             "type": "string",
             "description": "The question or message presented to the user"
+          },
+          "questions": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/FeedbackQuestion"
+            },
+            "description": "The related questions of a related-options request\n(`specs/Agent-Feedback.md` § \"Related options\")."
           },
           "respondedBy": {
             "type": [
@@ -16215,6 +16332,133 @@
           }
         }
       },
+      "InboxCursorAhead": {
+        "type": "object",
+        "description": "The targets of the next presses, if nothing changes in between (proposed,\n§ \"Fast Next and Prev\").",
+        "required": [
+          "next",
+          "prev",
+          "basedOn"
+        ],
+        "properties": {
+          "basedOn": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The `cursorVersion` these were computed at.",
+            "minimum": 0
+          },
+          "next": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The item ids the next presses of Next land on, at most\n[`INBOX_CURSOR_AHEAD`]; fewer when the walk has nowhere further to go."
+          },
+          "prev": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The same for Prev."
+          }
+        }
+      },
+      "InboxCursorMoveRequest": {
+        "type": "object",
+        "description": "The optional body of a cursor move (proposed, § \"Fast Next and Prev\").\nAn empty body is a move by the server's rules alone.",
+        "properties": {
+          "expectedVersion": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The `cursorVersion` the press was made against. In a burst of presses\nfrom one `ahead`, press *k* sends `ahead.basedOn + k - 1`, the version\nthe earlier presses leave.",
+            "minimum": 0
+          },
+          "landedOn": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The item id the front-end already switched to. When `expectedVersion`\nis current and the item is listed, the cursor lands on it, so the\nserver agrees with what the operator sees."
+          }
+        },
+        "additionalProperties": false
+      },
+      "InboxCursorMoveResponse": {
+        "type": "object",
+        "description": "The answer to `POST /api/v1/inbox/cursors/{name}/next` and `…/prev`.",
+        "required": [
+          "visitedDepth",
+          "cursorVersion",
+          "ahead"
+        ],
+        "properties": {
+          "ahead": {
+            "$ref": "#/components/schemas/InboxCursorAhead"
+          },
+          "cursorVersion": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "item": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxItem",
+                "description": "The item landed on, as `GET /api/v1/inbox` lists it; `null` when there\nwas nowhere to move, and then the cursor is unchanged."
+              }
+            ]
+          },
+          "visitedDepth": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "InboxCursorPosition": {
+        "type": "object",
+        "description": "Where a cursor is: on `GET /api/v1/inbox?cursor=<name>` and in a `changed`\nframe's `cursors`.",
+        "required": [
+          "name",
+          "visitedDepth",
+          "cursorVersion",
+          "ahead"
+        ],
+        "properties": {
+          "ahead": {
+            "$ref": "#/components/schemas/InboxCursorAhead"
+          },
+          "cursorVersion": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many moves it has made.",
+            "minimum": 0
+          },
+          "itemId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The item it is on, `null` when on none (never moved, or its item left\nthe inbox)."
+          },
+          "name": {
+            "type": "string",
+            "description": "The cursor's name."
+          },
+          "visitedDepth": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many items its visited stack holds.",
+            "minimum": 0
+          }
+        }
+      },
       "InboxDegradedServer": {
         "type": "object",
         "description": "A connected server missing from a merged inbox, and why.",
@@ -16383,6 +16627,17 @@
               {
                 "$ref": "#/components/schemas/InboxBackfill",
                 "description": "How far the server has come building the persisted wait state of the\nsessions it had before it kept one (`specs/REST-Service/API.md`\n§ Inbox, `specs/Session-Activity-States.md` § The wait state is kept\nper session): absent once every session has a complete row, and on a\nserver that keeps none. While present, the items list only the\nsessions whose wait is known."
+              }
+            ]
+          },
+          "cursor": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxCursorPosition",
+                "description": "The cursor named by `?cursor=<name>`, where it is and where the next\npresses go (`specs/REST-Service/API.md` § \"Inbox cursors\"). Absent\nwithout the parameter."
               }
             ]
           },
@@ -20226,6 +20481,16 @@
           {
             "type": "object",
             "properties": {
+              "admitted": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "string"
+                },
+                "description": "For an entry keyed by a capability set: the operations' capabilities\nof the set a person has accepted for the entry. The entry's effect\ndecides alone only for these; for any other member it can only make\nthe effect stricter (§ \"Capability sets\", \"Admitted members\", \"How a\nset's entry applies\" step 3). Absent admits nothing."
+              },
               "cancelWindowSeconds": {
                 "type": [
                   "integer",
@@ -20234,6 +20499,16 @@
                 "format": "int64",
                 "description": "Seconds a step the policy settles waits, announced, before it runs.",
                 "minimum": 0
+              },
+              "exclude": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "string"
+                },
+                "description": "For an entry keyed by a capability set: the direct members it excludes\n(connector capabilities of a top-level capability, tool capabilities\nof a connector capability). Neither this entry nor an entry of a set\nabove it applies to an excluded member\n(`specs/Department-SaaS-Connectors.md` § \"Capability sets\",\n\"Excluding members\")."
               },
               "limits": {
                 "oneOf": [
@@ -21924,12 +22199,37 @@
             "type": "boolean",
             "description": "Whether it has a trigger operation; a `trigger` value has no effect on\none that has none."
           },
+          "level": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CapabilityLevel",
+                "description": "Its level when it is a connector capability of a capability set\n(`specs/Department-SaaS-Connectors.md` § \"Capability sets\": `top`,\n`connector` or `tool`). Absent for a step capability of APR-AREQ4,\nwhich has no levels, and for an entry built without the set structure."
+              }
+            ]
+          },
           "limitFields": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/LimitField"
             },
             "description": "The limit fields that can apply to its step."
+          },
+          "memberOf": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The set it is a direct member of: the top-level capability for a\nconnector capability, the connector capability for a tool capability\n(the spec's `member_of`, serialised `memberOf` as every field here)."
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "For a capability set (a top-level or connector capability), its direct\nmembers, by name."
           },
           "name": {
             "type": "string",
@@ -26828,6 +27128,29 @@
               }
             ],
             "description": "The session host's **publication** of the session's prevented-halts\ncount (`specs/Prevented-Halts-Metric.md` PHM-AREQ1): derived state the\ndisplay layers hold and render, never a source event and never stored.\nAppended last so every earlier SSZ union index is unchanged; a reader\nthat does not know it drops it and shows no count."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionRunnerReportEvent",
+                "description": "A session runner's report to its local daemon: a heartbeat or the end\nrecord of its execution. A carrier of the runner's control\nconnection, never a stored, uploaded or served event: it travels in a\nframe of sequence number 0, which a reader that does not know it\ndrops. Appended last so every earlier SSZ union index is unchanged."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "runner_report"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "A session runner's report to its local daemon: a heartbeat or the end\nrecord of its execution. A carrier of the runner's control\nconnection, never a stored, uploaded or served event: it travels in a\nframe of sequence number 0, which a reader that does not know it\ndrops. Appended last so every earlier SSZ union index is unchanged."
           }
         ]
       },
@@ -29792,6 +30115,31 @@
               "$ref": "#/components/schemas/RosterEntry"
             },
             "description": "Participants in stable first-appearance order."
+          }
+        }
+      },
+      "SessionRunnerReportEvent": {
+        "type": "object",
+        "description": "See [`SessionEvent::RunnerReport`].",
+        "required": [
+          "reportJson",
+          "timestamp"
+        ],
+        "properties": {
+          "reportJson": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The report, as JSON. UTF-8."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp (milliseconds) at which the runner made the report.",
+            "minimum": 0
           }
         }
       },
@@ -34060,8 +34408,15 @@
       },
       "UpdateSessionRequest": {
         "type": "object",
-        "description": "Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may\nchange. Today that is only the priority.\n\nUnknown fields are refused rather than ignored, so a client that believes\nit changed something the server does not support is told so.",
+        "description": "Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may\nchange, its priority and its name.\n\nUnknown fields are refused rather than ignored, so a client that believes\nit changed something the server does not support is told so.",
         "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session's new name (`specs/Session-Handles.md` SH-AREQ8), a slug\nunder SH-AREQ2's grammar, which the server checks and never rewrites.\nIt is taken in the scope of the session's handle, and refused (`409`,\nnaming the holder) when a live session of that scope holds it. The\nold name stays in the session's handle history."
+          },
           "priority": {
             "oneOf": [
               {

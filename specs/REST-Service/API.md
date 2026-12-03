@@ -3388,8 +3388,9 @@ data: {"epoch":"3f6c2a9d1e0b4c77","seq":2,"left":["01HVZ6K9T1N8S6M3V3Q3F0X5B7@17
 
 > **Status:** ✓ FES-AREQ11 and the cursor contract below approved by the
 > operator, 2026-11-26. The latency mechanism in § Fast Next and Prev is ☐
-> proposed, awaiting operator approval. Not implemented yet: FES-M13 of
-> `milestones/2026-11-03-Front-End-Surfaces.milestones.org` builds it. It gives
+> proposed, awaiting operator approval, and so are the clarifications marked
+> ☐ below (FES-M13, 2026-11-27). Being implemented on branch `fes-m13` (FES-M13
+> of `milestones/2026-11-03-Front-End-Surfaces.milestones.org`); not landed. It gives
 > the shared cursor of [Inbox-Prioritization.md § CLI and Streaming](../Inbox-Prioritization.md#cli-and-streaming)
 > ("server state per user: the item it is on and the items it visited") a wire
 > contract, so that every front-end walks the inbox with one cursor.
@@ -3438,21 +3439,80 @@ it survives a restart. Serves: FES-AREQ11.
   not the item the cursor is on, and pushes the item it was on onto the visited
   stack. With no other item waiting the cursor is unchanged and `item` is
   `null`.
+  - ☐ Clarification (proposed, FES-M13, 2026-11-27): "not the item the cursor
+    is on" is read as "neither the item the cursor is on nor one visited in
+    the current lap". Read literally, three items A, B, C walk A, B, A, so
+    Next could never reach C while the operator views items without answering
+    them. When every listed item has been visited in the lap, `next` starts a
+    new lap at the top of the order. An item that enters the inbox ahead of
+    the walk is visited next.
 - `prev` pops the visited stack to the most recent item that is still listed,
   skipping and discarding items that left the inbox (answered, dismissed, their
   session deleted). At the first item, with nothing left on the stack, Prev
   past the start wraps to the last item of the order (operator, 2026-11-27,
   confirmed 2026-11-30).
   With no item at all, `item` is `null`.
+  - ☐ Clarification (proposed, FES-M13, 2026-11-27): with nothing left on the
+    stack, `prev` steps one place back in the order from wherever the cursor
+    is, so the wrap from the first item to the last is the case at the top.
+    A cursor never moved, or on nothing, goes to the last item. The item
+    `prev` leaves is not pushed: Next from the item `prev` landed on goes
+    forward again. When the only item listed is the one the cursor is on,
+    `prev` is unchanged and `item` is `null`, as `next` is. The stack keeps the
+    256 most recent items; Prev past them steps back through the order.
 - An item that leaves the inbox stays on no cursor: a cursor on it moves to
-  nothing, and the next `next` starts from the top of the order.
+  nothing, and the next `next` starts from the top of the order (☐ skipping
+  the items visited in the current lap, as above).
+- ☐ The request body is optional. An empty body, or `{}`, is a move by the
+  rules above. The only fields are the two of § Fast Next and Prev,
+  `{"expectedVersion": <n>, "landedOn": "<item id>"}`, both optional. A body
+  that is not that object (malformed JSON, or an unknown field such as
+  `landed_on`) is `400`, so a client never believes it sent a field the server
+  ignored.
 - The answer is `200` with
   `{"item": <the inbox item, as GET /api/v1/inbox lists it> | null, "visitedDepth": <n>, "cursorVersion": <n>, "ahead": {...}}`
-  (`ahead`: see below).
+  (`ahead`: see below). ☐ `item` is `null` exactly when there was nowhere to
+  move, and the cursor, its version included, is then unchanged.
+  `cursorVersion` counts the cursor's moves: `0` for a cursor never moved,
+  plus one for each move. `visitedDepth` is the length of the visited stack.
+- ☐ A move whose `expectedVersion` is stale (another device moved the cursor
+  first) is not refused. It is answered `200` like any other: the server
+  ignores `landedOn` and moves by the rules above from the cursor's current
+  state, so `item` may differ from `landedOn`. The client tells the two apart
+  by comparing `item.id` with the `landedOn` it sent (§ Fast Next and Prev,
+  point 3, says what it then shows). There is no `409`: two presses on two
+  devices both apply, one after the other.
+- ☐ A cursor name that is not `default` or `[a-z0-9-]{1,64}` is `400`.
+- ☐ Reading a cursor without moving it: `GET /api/v1/inbox?cursor=<name>`
+  answers the inbox as usual plus a top-level `cursor`, the cursor's position:
+  `{"name": "<name>", "itemId": "<item id>" | null, "visitedDepth": <n>, "cursorVersion": <n>, "ahead": {...}}`.
+  `itemId` is `null` for a cursor never moved and for one whose item left the
+  inbox, and a cursor never moved reads as version `0`, depth `0`. This is the
+  only cursor read: there is no separate cursor endpoint, so a front-end reads
+  the order and its position together, from one ranking. Without `?cursor=`
+  the inbox carries no `cursor`.
 - A move is told to other readers by the inbox stream: a `changed` frame with
   `reasons: ["cursor"]` and `cursors: [{"name", "itemId", "cursorVersion"}]` on
   each of the caller's streams, so a front-end showing the cursor's item
   follows a move made in another (Serves: FES-AREQ11).
+  - ☐ Each `cursors` entry is the whole position object of
+    `GET /api/v1/inbox?cursor=`, `visitedDepth` and `ahead` included. Its
+    `ahead` is the one the mover's answer carried, computed over the inbox the
+    move read. The frame is sent as soon as the move is written, not after the
+    250 ms coalescing and the one-second least interval that the stream's
+    inbox reads keep. It goes to the streams of the same user in the same
+    organization, whatever their `org_id`/`project_id` filters, since the
+    cursor is the user's. A move announced before a connection's `resync` is
+    not sent on it: the reader reads its cursor on the `resync`. A stream that
+    falls behind the moves starts its reader over with a `resync`.
+- ☐ Whose cursor: the caller's user, as the credentials identify it (on a
+  single-user server, the user an API key maps to or the cooperative
+  `X-User-Id`). A single-user server's operator who names no user has one
+  walk, which is the one every unnamed client shares.
+- ☐ A multi-tenant server keeps no cursors and answers `404` to both endpoints
+  and to `?cursor=`. Its inbox reads the per-session wait state, which no
+  hosted serving path serves yet, and the cursors' table takes the same
+  unserved posture (`inbox_cursors` in `UNSERVED_TENANT_TABLES`).
 - The mock server serves both endpoints for fleet scenarios
   ([Scenario-Format.md § Fleet scenarios](../Scenario-Format.md#fleet-scenarios-fes-m0)).
 
@@ -3472,9 +3532,16 @@ Serves: the design requirement above, and FES-AREQ11.
    the first id of `ahead.next` or `ahead.prev`, shifts its local `ahead`, and
    sends the matching `POST …/next` or `…/prev` with
    `{"expectedVersion": <the cursorVersion its ahead was based on>, "landedOn": <the id it switched to>}`
-   without waiting for the answer. Presses made before an answer arrives queue in
-   order behind it; with three ids each way a burst of up to three presses never
-   waits.
+   without waiting for the answer. In a burst of presses from one `ahead`, press
+   _k_ sends `basedOn + k − 1`, the version the presses before it leave, so
+   each is current when it arrives and lands where the screen already is.
+   Presses made before an answer arrives queue in order behind it; with three
+   ids each way a burst of up to three presses never waits. Shifting `ahead`
+   (☐ FES-M13, 2026-11-27): after a Next from item X, `next` drops its first id
+   and `prev` becomes X followed by the first two ids of the old `prev`, which is
+   exactly where Prev goes. After a Prev, `prev` drops its first id and `next`
+   is empty until the answer (or the stream's frame) brings a new `ahead`,
+   because which items a lap has visited is the server's.
 3. **Reconciled on the stream.** The server applies the move, records
    `landedOn` as the cursor's item when `expectedVersion` is current (so the
    server agrees with what the operator sees), and otherwise applies its own
@@ -3906,6 +3973,30 @@ Notes:
 - This endpoint is transport-parity with ACP `session/prompt`; IDE/TUI clients can use REST when ACP is unavailable.
 - Binary payloads are not supported; attach files via existing workspace/upload APIs and reference them from the text prompt.
 
+_Proposed amendment 2026-12-02 (Notes 743, 757, 764; finding (2) of a
+client's session-driving findings): a follow-up prompt to a session whose
+turn has ended._ A session created through `POST /api/v1/tasks` runs its
+agent for one turn (the one-turn launcher), so a later prompt resumes it.
+That failed in two ways. Its outcome was `accepted: false` with
+`stopReason: delivery_uncertain`, though nothing was uncertain:
+
+- **A finished launch still listed as running.** After the launcher exits,
+  the executor keeps the launch listed until a sweep that runs once a
+  second removes it, and the session already reads its end. A prompt in
+  that window was refused as "already running". From now on a resume waits
+  for a finished launch to be removed, for at most 10 s, and only a launch
+  that still runs refuses it.
+- **A generic ACP agent cannot be resumed.** The resume rebuilds the
+  agent's own session file from the recording, which only the agents with
+  a known session format have (`Unsupported agent type: Unknown("acp")`).
+  From now on, a session whose agent is a generic ACP agent is resumed with
+  ACP `session/load` of the agent's own session id, when the agent
+  advertised `loadSession` when the session started. The session records
+  both facts then. Otherwise the prompt is refused with
+  `stopReason: resume_unsupported`, and a `stopDetail` naming the agent and
+  the reason. It is never `delivery_uncertain`, which is kept for outcomes
+  that really are unknown.
+
 #### Read One Delivery
 
 - `GET /api/v1/sessions/{id}/delivery-operations/{operation_id}`
@@ -4260,7 +4351,7 @@ Query parameters for events endpoint:
 
 #### Session Lifecycle Feed (Federated-Remote-Daemon M2)
 
-- `GET /api/v1/session-lifecycle/events[?after=<cursor>]` (SSE) → every lifecycle change of the sessions the caller may list (same authentication and tenant/team scoping as `GET /api/v1/sessions`). A local daemon follows it per connected server to keep its index of remote sessions (`specs/Remote-Mode.md` §3.2).
+- `GET /api/v1/session-lifecycle/events[?after=<cursor>]` (SSE) → every lifecycle change of the sessions the caller may list (same authentication and tenant/team scoping as `GET /api/v1/sessions`). A local daemon follows it per connected server to keep its index of remote sessions (`specs/Remote-Mode.md` §3.2). The WebUI sidebar follows it too, instead of polling `GET /api/v1/sessions`: it reads the list once on show and on `resync` and applies each frame to its rows, and polls slowly only while the feed is unavailable; one browser tab holds the stream and relays it to the others (OBS-M16; [WebUI-PRD.md → WHOME-AREQ2](../WebUI-PRD.md#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-active-branches)).
 
 Frames:
 
@@ -4458,6 +4549,7 @@ them identically:
   - `fileDiff`: `{"id", "kind": "fileDiff", "sessionId", "path", "query": {"snapshotId"?, "context"?}}` — one file's diff, as `GET /api/v1/sessions/{id}/diff/{path}` would answer it there.
   - `prompt`: `{"id", "kind": "prompt", "sessionId", "request": <SessionPromptRequest>}` — a message for the session, answered as `POST /api/v1/sessions/{id}/prompt` with that body would answer it on that machine, for a local caller that presents no credential (§ Send Prompt to Existing Session, "A direct session" below). `request.operationId` is always set: the caller's, or one this server generates. The origin delivers only to a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream), as for `sessionDeleted`: a server may write only to what it was given. A request naming any other session is answered `404` `{"code": "session_not_found"}` and nothing is delivered (review, 2026-11-17).
   - ☐ Proposed, approval pending (FM25, 2026-11-24): `managerDecision`: `{"id", "kind": "managerDecision", "sessionId", "request": <ManagerDecisionDelivery>}`. It carries a Manager decision for the session, answered as `POST /api/v1/sessions/{id}/manager-decision` with that body would answer it on that machine, for a local caller that presents no credential, as for `prompt` (§ Deliver a Manager decision): the origin trusts this stream and the relayed `claimant`, and makes the claim, wait and consent checks itself. `request.operationId` is always set. The origin delivers only to a session it uploads to this server, as for `prompt`. A request naming any other session is answered `404` `{"code": "session_not_found"}`, and nothing is delivered.
+  - ☐ Proposed, M9h (2026-12-01): `viewerIntent`: `{"id", "kind": "viewerIntent", "sessionId", "intent": <ViewerIntent>}`. It carries a decided intent for the session to its live viewers, as the daemon's own viewer registry delivers it ([Handling-AH-URL-Scheme.md](Handling-AH-URL-Scheme.md#intent-delivery-to-session-viewers-proposed)). It answers `{"status": 200, "body": {"outcome": "delivered"}}` when a viewer took it and `{"outcome": "no-viewer"}` when none did. The origin delivers only to a session it uploads to this server, as for `prompt`; a request naming any other session is answered `404` `{"code": "session_not_found"}`.
   - ☐ Proposed, approval pending (FM25, 2026-11-24): `claimItem`: `{"id", "kind": "claimItem", "sessionId", "itemId", "claimant"}` and `releaseClaim`: `{"id", "kind": "releaseClaim", "sessionId", "itemId", "claimant"}`. They claim and release an item of a direct session at its origin, answered as `POST` and `DELETE /api/v1/inbox/items/{itemId}/claim` would answer them on that machine, for a local caller that presents no credential (§ Claim an inbox item): the claimant is the one this server relays, and the claim is the origin's ordinary lease, with its `expiresAt`. The same session rule as for `prompt` applies.
   - ☐ `fileAction`: `{"id", "kind": "fileAction", "sessionId", "idempotencyKey", "request": <the body of POST /api/v1/sessions/{id}/file-actions>}` — a UI action on the session's workspace, applied by the origin as that route specifies ([UI-Actions-On-Session-Files.md](../UI-Actions-On-Session-Files.md)), answered `{"status", "body"}` with the route's answer. Only for a session the origin uploads to this server, as for `prompt`.
   - `sessionDeleted`: `{"id", "kind": "sessionDeleted", "sessionId"}` — this server deleted the session (`DELETE /api/v1/sessions/{id}`), and the origin deletes its own copy (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6). The server sends one for every session of this origin it deleted and the origin has not acknowledged: at the deletion when the origin's stream is live, and again on every new stream of the origin until it is acknowledged. The origin deletes its copy as a local `DELETE` would (no `session.finished` is published again) and acknowledges with `{"status": 204}` once it holds no copy, its copy having been deleted or never held; the server then forgets the request. The origin deletes only a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream): a server can delete only what it was given, so a request naming any other session is acknowledged `204` with nothing deleted, as one the origin holds no copy of on this server's behalf (amended 2026-11-14 when building it; otherwise any server in an origin's catalog could delete that machine's sessions, including ones uploaded only elsewhere). Any other answer, or none, is not an acknowledgement, so a daemon that predates this kind (and answers it as unknown, or not at all) keeps being sent it on its later streams. The server keeps the unacknowledged deletions across its own restarts.
@@ -4467,7 +4559,7 @@ them identically:
 - `POST /api/v1/daemon-channel/{requestId}`
 
   The daemon's answer to one `request` of its reverse stream, with the same credential and `X-AH-Device-Id`; `404` for an id the server is not waiting for or that another origin's stream carried.
-  - For `diff`, `logs`, `files`, `fileMetadata`, `fileContent`, `fileDiff` and `prompt` (and, ☐ proposed, approval pending, FM25, `managerDecision`, `claimItem` and `releaseClaim`): `application/json` `{"status": <http status>, "body": <the response, or the error body>}`, at most 16 MiB. A file may be binary and the answer is JSON, so a successful `fileContent` body is `{"path", "snapshotId", "contentType", "bytesB64"}`: the file's bytes in standard, padded base64, with the content type, snapshot and path the origin served them with. A file larger than 11 MiB (whose encoded answer would not fit) is answered `413` with `{"code": "file_too_large_for_relay"}`.
+  - For `diff`, `logs`, `files`, `fileMetadata`, `fileContent`, `fileDiff` and `prompt` (and, ☐ proposed, approval pending, FM25, `managerDecision`, `claimItem` and `releaseClaim`; ☐ proposed, M9h, `viewerIntent`): `application/json` `{"status": <http status>, "body": <the response, or the error body>}`, at most 16 MiB. A file may be binary and the answer is JSON, so a successful `fileContent` body is `{"path", "snapshotId", "contentType", "bytesB64"}`: the file's bytes in standard, padded base64, with the content type, snapshot and path the origin served them with. A file larger than 11 MiB (whose encoded answer would not fit) is answered `413` with `{"code": "file_too_large_for_relay"}`.
   - For `attach`: `application/vnd.ah.attach-stream`, streamed for as long as the attachment lasts. It starts with one length-prefixed (`u32` little-endian) JSON `AttachOk` or `AttachErr` (the enrollment channel's answers, with their codes), followed, after `AttachOk`, by the session's follower-protocol frames (backlog first, then live output). The server relays it to `WS /api/v1/sessions/{id}/terminal` exactly as it relays an executor's attach stream. Read-only is enforced by the daemon as well: it drops input for a `ro` attachment.
 
   `GET /sessions/{id}/logs` of a direct session is answered by its origin over this stream, and so are `GET /sessions/{id}/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}`: the server relays the origin's status and body, its errors included (an origin's `503 inspection_in_progress` keeps its `Retry-After`, taken from the body's `retryAfterSeconds`), and never answers them from its own inspection store, which holds no launch baseline for a workspace on another machine. It decodes `fileContent` bytes and serves them raw, applying any share-token redaction and answering `Range` requests itself. While no reverse stream of the session's origin is live, the terminal WebSocket and `GET /sessions/{id}/diff` of a direct session answer `503` with `{"code": "origin_unreachable"}` (`origin_no_answer` when the origin does not answer in 5 s for the panel reads, which are the diff, participants, file list, file metadata, per-file diff and snapshot list, and in 30 s for logs and file content; PLB-AREQ7 in `WebUI-Task-Page-Load-Budget.md`), and so do `GET /sessions/{id}/logs` (what was uploaded holds no terminal output, so answering from it would print an interactive session as silent) and the file endpoints above; `ah session list` and `show` keep answering from what the daemon uploaded.
@@ -5416,6 +5508,18 @@ gate stayed held. From now on:
   `question_not_held` or `no_recorder` when nothing took the answer.
 - Manager consent is unchanged: the act is deciding a permission, which
   needs `permissions`.
+
+_Proposed amendment 2026-12-02 (Note 743; finding (3) of a client's
+session-driving findings): one answer payload._ This route answered a
+feedback request (a numeric `{requestId}`) with the task route's keys,
+`selectedOptions` and `confirmed`, and a parked question with `optionIds`
+and `confirm`. A client had to know which kind of request it held. From
+now on:
+
+- `response` is one of `{ "text": "…" }`, `{ "optionIds": ["…", …] }` or
+  `{ "confirm": true | false }`, whatever the request is.
+- The feedback route's spellings, `selectedOptions` and `confirmed`, are
+  still accepted on either kind of request, as aliases.
 
 ##### UI actions on a session's files
 
@@ -9737,10 +9841,12 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
 - `POST /api/v1/llm-proxy/usage` (**proxy service token with the `llm-usage:write`
   scope**; tenant-exempt, the handler authenticates) → `200` `{ "accepted": N,
 "refused": M }`. Body `{ "items": [{ "capture_session_id", "ah_session_id",
-"device_id", "token_sha256", "record"?: SessionLlmUsageEvent }] }` (at most 500
-  items, unknown fields refused): the usage record of one request the proxy served
-  under a capture session, or, without `record`, the notice that the capture
-  session was opened. `token_sha256` is the SHA-256 of the device proxy token the
+"device_id", "token_sha256", "record"?: SessionLlmUsageEvent, "seq"?: integer }] }`
+  (at most 500 items, unknown fields refused): the usage record of one request the
+  proxy served under a capture session, or, without `record`, the notice that the
+  capture session was opened. `seq` is the record's number in its capture session,
+  from 1 ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1),
+  "Record numbers"); a notice has none, and a proxy that predates it sends none. `token_sha256` is the SHA-256 of the device proxy token the
   capture session is bound to, as the proxy authenticated it; the item's owner is
   that token's issuing user (or, for a token issued without a user, its device).
   For a session the hub holds a row for, only an item of the session's launcher
@@ -9763,8 +9869,8 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   "A binding outlasts a hub restart"). The stored time of the owner's last item
   is refreshed at most every ten minutes, and a binding's row is deleted when
   the binding goes. The hub keeps each session's records
-  in memory, and a restart loses them: at most 4096 records and 4 MiB
-  per session. Each owner may hold at most 1024 sessions and 16 MiB per
+  in memory, and unless it stores them (**Stored records**, below) a restart
+  loses them: at most 4096 records and 4 MiB per session. Each owner may hold at most 1024 sessions and 16 MiB per
   organization, its records and the live channel's buffered copies of them
   counted; an owner over that drops its own least recently used session, never
   anyone else's. Each organization may hold at most 64 MiB, its live channel's
@@ -9777,7 +9883,11 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   records. It forwards them on
   `GET /api/v1/sessions/{ah_session_id}/events` ([Logs and Events](#logs-and-events),
   "Usage records"). A token without the scope is `403`. A malformed item refuses
-  the whole batch (`400`): an empty or over-long id, a malformed `token_sha256`, a
+  the whole batch with `400` and a problem body carrying the stable code
+  `"code": "llm_usage_item_invalid"` and `"itemIndex"`, the item's position in the
+  batch from 0, whose `detail` names that index and the field, never the record's
+  content (the proxy splits a refused batch to isolate the item, and logs the code
+  and message): an empty or over-long id, a malformed `token_sha256`, a
   record naming another session, a record with an empty `requestId`, or a record
   field over its bound (`requestId`,
   `role`, `source`, `model`, `account` and `providerHost` at most 256 bytes;
@@ -9786,6 +9896,27 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   proxy posts them when it verifies tokens with this server
   (`--token-verifier server:URL`)
   ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)).
+
+  **Stored records** (`llm-proxy.persist-usage`, off by default;
+  [LLM-Request-Capture.md LRC-AREQ7](../LLM-Request-Capture.md#lrc-areq7)).
+  With the setting on, the hub writes a post's records as rows of
+  `llm_proxy_usage_records` with one batched `INSERT … ON CONFLICT DO NOTHING`
+  in one transaction, and answers only after it commits. A row is unique on
+  (organization, session, `requestId`) and keeps the record's `seq`, its
+  capture session and its owner. The answer covers the whole post: `200` means
+  every record in it is committed, and the hub never answers `200` for a post
+  part of which is not. A record whose row exists is a re-post: it is counted in
+  `accepted` and neither stored nor forwarded again. An item without `record`
+  (a capture session's notice) is not stored as a usage row; the binding it
+  makes is stored as above. The hub gives the commit at most 5 seconds and
+  answers `503` with `Retry-After` when it cannot commit within that; it
+  answers `429` with `Retry-After` when its writer is saturated and it does not
+  try. A busy hub never answers a final `4xx`. After a restart, the session's
+  stored rows are served on `GET /api/v1/sessions/{ah_session_id}/events`,
+  ordered by capture session and `seq`, before the live records. A row is
+  deleted `llm-proxy.usage-retention-days` days after it was written (default
+  30), and with its session. With the setting off, nothing is stored and a
+  restart loses the records no reader has taken; the reader sees a `seq` gap.
 
   **The hub answers in time.** The proxy gives a post 10 seconds
   (`DEFAULT_SERVER_TIMEOUT`), so the hub answers well within that while it is
