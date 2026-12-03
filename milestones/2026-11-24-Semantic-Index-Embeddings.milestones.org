@@ -157,7 +157,7 @@
 
 ** SIE5: Workspace-wide search
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: SIE3
    :complexity: medium
    :END:
