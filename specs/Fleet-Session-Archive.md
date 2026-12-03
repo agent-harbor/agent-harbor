@@ -695,7 +695,7 @@ for each session file:
       `POST /api/v1/sessions/import`, on the read-only
       `POST /api/v1/sessions/import/held`, which looks keys up only under
       the token's executor ("Which of a host's sessions the server holds"
-      below; operator, 2026-12-02), and on the append and finalize routes
+      below; operator, 2026-12-02, relayed by agent-upgrades), and on the append and finalize routes
       of a session under recording generations whose `imported_sessions`
       row has the token's executor id as `origin_node` and the token's
       organization. Every other route refuses it.
@@ -1011,7 +1011,7 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
   is aggregate and runs on the server's host only. A host also needs to know,
   for each of its own sessions, whether the server holds it as it is now. That
   is a per-key question, and the route below answers it.
-  - **Requirement (operator, 2026-12-02).** The server answers, read-only and
+  - **Requirement (operator, 2026-12-02, relayed by agent-upgrades).** The server answers, read-only and
     in bounded batches, which import keys it holds, and with which
     native-file values and upload state. A key is
     `(origin_node, agent, native_session_id)`. It reads only
@@ -1041,6 +1041,13 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
     owner names a device, as the registration lets it, and holds every
     session on that server anyway. Native ids and paths are the host's own
     business, and the question is per host.
+    No owner filter is applied: on a multi-tenant server any token for
+    executor X in organization O sees X's keys whoever owns them, exactly
+    as the registration answers them. Decided for the single-owner fleet
+    (agent-upgrades, 2026-12-03; the operator may overrule): a host's
+    import keys describe the host, not a user, and the fleet has one owner.
+    A multi-tenant hosted deployment revisits it
+    ([issue](../issues/2026-12-03-the-held-sessions-lookup-applies-no-owner-filter-on-a-multi-tenant-server.org)).
   - **Bound.** At most 500 keys per request
     (`SESSION_IMPORT_HELD_MAX_KEYS`); a larger batch is refused with `400`,
     which names the bound. Each key is one lookup by the table's unique key
