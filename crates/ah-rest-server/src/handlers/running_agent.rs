@@ -295,50 +295,43 @@ pub async fn post_set_model(
     }))
 }
 
-/// Request body for `POST /sessions/{id}/permissions/{req_id}`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RunningAgentPermissionRequest {
-    pub allow: bool,
-}
-
-/// Response body for `POST /sessions/{id}/permissions/{req_id}`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RunningAgentPermissionResponse {
-    pub session_id: String,
-    pub req_id: String,
-    pub allow: bool,
-    pub accepted: bool,
-}
+pub use ah_rest_api_contract::{RunningAgentPermissionRequest, RunningAgentPermissionResponse};
 
 /// Handler: `POST /api/v1/sessions/{id}/permissions/{req_id}`.
 pub async fn post_respond_permission(
     Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(principal): Extension<RequestPrincipal>,
+    Extension(authenticated): Extension<crate::middleware::tenant::AuthenticatedTenantPrincipal>,
     State(state): State<AppState>,
     Path((session_id, req_id)): Path<(String, String)>,
     Json(payload): Json<RunningAgentPermissionRequest>,
 ) -> ServerResult<Json<RunningAgentPermissionResponse>> {
-    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
-    state
-        .session_store
-        .add_session_event(
-            &session_id,
-            SessionEvent::log(
-                SessionLogLevel::Info,
-                format!(
-                    "RunningAgent permission response: req_id={req_id} allow={}",
-                    payload.allow
-                ),
-                None,
-                chrono::Utc::now().timestamp_millis() as u64,
-            ),
-        )
-        .await
-        .map_err(|e| ServerError::Internal(format!("failed to record permission event: {e}")))?;
+    // The gate is answered as the session feedback respond route answers it
+    // with `confirm` (specs/REST-Service/API.md § Answer a held question, the
+    // proposed amendment of 2026-11-30): `allow` picks the gate's allow-once
+    // option, `!allow` its reject-once option, and the recorder types it. A
+    // feedback request's confirmation reads `confirmed`, so both are sent.
+    let answer = ah_rest_api_contract::RespondToFeedbackRequest {
+        response: serde_json::json!({"confirm": payload.allow, "confirmed": payload.allow}),
+        comment: None,
+    };
+    let Json(outcome) = crate::handlers::session_question_answer::respond_to_session_question(
+        Extension(tenant_ctx),
+        Extension(principal),
+        Extension(authenticated),
+        State(state),
+        Path((session_id.clone(), req_id.clone())),
+        Json(answer),
+    )
+    .await?;
+    let text = |key: &str| outcome.get(key).and_then(|v| v.as_str()).map(str::to_string);
     Ok(Json(RunningAgentPermissionResponse {
         session_id,
         req_id,
         allow: payload.allow,
-        accepted: true,
+        accepted: outcome.get("accepted").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        reason: text("reason"),
+        message: text("message"),
     }))
 }
 

@@ -13,15 +13,18 @@
 //!   the multi-session ACP client
 //!   [`ah_agents::agent_fork::acp_host::AcpForkHost`].
 //!
-//! ☐ agy forks through its language server's `ForkConversation`, then
-//! `session/load`, not `session/fork`. Its agent is not built yet; its
-//! starter's command line is.
+//! - [`AgyForkAgent`] is agy's: agy serves no `session/fork`, so a fork is
+//!   its language server's `ForkConversation` at the baseline's last step,
+//!   then `session/load` and `session/set_model` of the new conversation
+//!   ([`ah_agents::agent_fork::agy`]).
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ah_agents::agent_fork::acp_host::{AcpForkHost, AcpHostConfig};
+use ah_agents::agent_fork::agy::AgyLanguageServer;
+use ah_domain_types::agent::AcpLaunchCommand;
 use async_trait::async_trait;
 
 use crate::manager_acp_host::{
@@ -32,6 +35,13 @@ use crate::manager_acp_host::{
 /// How long a stopping agent is given to exit after its stdin closes,
 /// before its process group is killed.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// How long agy is given to name its language server's port in its log
+/// after the process started; the first fork waits for it.
+const AGY_LANGUAGE_SERVER_WAIT: Duration = Duration::from_secs(30);
+
+/// agy's flag naming the log its language server's port is written to.
+const AGY_LOG_FILE_FLAG: &str = "--log-file";
 
 /// The ACP agent the Manager runs, which picks how it forks and what the
 /// launch carries (`manager.acp-command`'s program, `specs/Configuration.md`).
@@ -82,6 +92,31 @@ impl AhAgentStartStarter {
         self.feed_state_root.join(session)
     }
 
+    /// The log agy writes for the process whose Manager session is `session`
+    /// (agy only): `manager.acp-command`'s own `--log-file` when it names one,
+    /// else one in [`Self::log_dir`] that [`Self::acp_command_for`] adds.
+    pub fn agy_log(&self, session: &str) -> PathBuf {
+        agy_log_file_arg(&self.acp_command)
+            .unwrap_or_else(|| self.log_dir.join(format!("{session}.agy.log")))
+    }
+
+    /// The ACP command the process whose Manager session is `session` runs:
+    /// `manager.acp-command`, and for agy with `--log-file` added when it
+    /// names none, since the fork reads the language server's port from it.
+    pub fn acp_command_for(&self, session: &str) -> String {
+        if self.kind != ManagerAcpAgentKind::Agy || agy_log_file_arg(&self.acp_command).is_some() {
+            return self.acp_command.clone();
+        }
+        // A command that does not parse is left as it is: the launch refuses
+        // it with its own error.
+        let Ok(mut command) = AcpLaunchCommand::from_command_string(&self.acp_command) else {
+            return self.acp_command.clone();
+        };
+        command.args.push(AGY_LOG_FILE_FLAG.to_string());
+        command.args.push(self.agy_log(session).display().to_string());
+        command.to_command_string()
+    }
+
     /// The `ah` arguments that start the process whose Manager session is
     /// `session` (`notes/manager-acp-host-launch.md`).
     pub fn args(&self, session: &str) -> Vec<String> {
@@ -91,7 +126,7 @@ impl AhAgentStartStarter {
             "--agent",
             "acp",
             "--acp-agent-cmd",
-            &self.acp_command,
+            &self.acp_command_for(session),
             "--acp-stdio",
             "--non-interactive",
             "--working-copy",
@@ -143,12 +178,6 @@ impl AhAgentStartStarter {
 #[async_trait]
 impl ManagerAcpAgentStarter for AhAgentStartStarter {
     async fn start(&self) -> anyhow::Result<StartedAgent> {
-        // Refused before anything starts.
-        anyhow::ensure!(
-            self.kind == ManagerAcpAgentKind::ClaudeCodeAcp,
-            "the Manager's agy host is not built yet: agy forks through ForkConversation, \
-             which its agent does not drive yet"
-        );
         let session = uuid::Uuid::new_v4().to_string();
         if self.kind == ManagerAcpAgentKind::ClaudeCodeAcp {
             create_private_dir(&self.feed_state_dir(&session))?;
@@ -214,11 +243,19 @@ impl AhAgentStartStarter {
         if let Some(meta) = self.session_meta() {
             host = host.with_session_meta(meta);
         }
-        Ok(StartedAgent {
-            agent: Arc::new(AcpForkHostAgent {
+        let agent: Arc<dyn ManagerAcpAgent> = match self.kind {
+            ManagerAcpAgentKind::ClaudeCodeAcp => Arc::new(AcpForkHostAgent {
                 host,
                 cwd: self.workdir.clone(),
             }),
+            ManagerAcpAgentKind::Agy => Arc::new(AgyForkAgent::new(
+                host,
+                self.workdir.clone(),
+                self.agy_log(&session),
+            )),
+        };
+        Ok(StartedAgent {
+            agent,
             manager_session: session,
         })
     }
@@ -313,14 +350,12 @@ impl ManagerAcpAgent for AcpForkHostAgent {
         self.host.new_session(&self.cwd).await
     }
 
-    /// ☐ The turn's updates are not collected: `AcpForkHost::prompt` keeps
-    /// only the reply's text, so the recorder records the text and the end.
     async fn prompt(&self, session: &str, text: &str) -> anyhow::Result<AcpTurn> {
         let outcome = self.host.prompt(session, text).await?;
         Ok(AcpTurn {
             text: outcome.text,
             stop_reason: outcome.stop_reason,
-            updates: Vec::new(),
+            updates: outcome.updates,
         })
     }
 
@@ -329,6 +364,120 @@ impl ManagerAcpAgent for AcpForkHostAgent {
     }
 
     async fn close(&self, session: &str) {
+        if let Err(error) = self.host.close_session(session).await {
+            tracing::warn!(%session, "could not close a Manager ACP session: {error:#}");
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        !self.host.output_closed()
+    }
+
+    async fn shutdown(&self) {
+        if let Err(error) = self.host.shutdown(SHUTDOWN_GRACE).await {
+            tracing::warn!("could not stop the Manager's ACP agent: {error:#}");
+        }
+    }
+}
+
+/// The value of `--log-file` in an agy command line, when it has one
+/// (`--log-file <path>` or `--log-file=<path>`).
+fn agy_log_file_arg(command: &str) -> Option<PathBuf> {
+    let command = AcpLaunchCommand::from_command_string(command).ok()?;
+    let mut words = command.args.iter();
+    while let Some(word) = words.next() {
+        if word == AGY_LOG_FILE_FLAG {
+            return words.next().map(PathBuf::from);
+        }
+        if let Some(path) =
+            word.strip_prefix(AGY_LOG_FILE_FLAG).and_then(|rest| rest.strip_prefix('='))
+        {
+            return Some(PathBuf::from(path));
+        }
+    }
+    None
+}
+
+/// The Manager's ACP agent when it is agy, which serves no `session/fork`:
+/// a fork is made through the language server the agy process runs
+/// (`specs/Manager-Agent.md` § "The long-lived ACP agent host", "Forks
+/// through the agent's own fork").
+pub struct AgyForkAgent {
+    host: AcpForkHost,
+    /// The directory every session is opened in.
+    cwd: PathBuf,
+    /// The log naming the language server's port.
+    log: PathBuf,
+    /// The language server, found on the first fork.
+    server: tokio::sync::OnceCell<AgyLanguageServer>,
+}
+
+impl AgyForkAgent {
+    /// The agent over `host`, an `agy acp` process started with
+    /// `--log-file <log>`, opening every session in `cwd`.
+    pub fn new(host: AcpForkHost, cwd: PathBuf, log: PathBuf) -> Self {
+        Self {
+            host,
+            cwd,
+            log,
+            server: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    /// The model `session` runs on, when agy reported it.
+    pub fn session_model(&self, session: &str) -> Option<String> {
+        self.host.session_model(session)
+    }
+
+    async fn server(&self) -> anyhow::Result<&AgyLanguageServer> {
+        self.server
+            .get_or_try_init(|| AgyLanguageServer::from_log(&self.log, AGY_LANGUAGE_SERVER_WAIT))
+            .await
+    }
+}
+
+#[async_trait]
+impl ManagerAcpAgent for AgyForkAgent {
+    async fn new_session(&self) -> anyhow::Result<String> {
+        self.host.new_session(&self.cwd).await
+    }
+
+    async fn prompt(&self, session: &str, text: &str) -> anyhow::Result<AcpTurn> {
+        let outcome = self.host.prompt(session, text).await?;
+        Ok(AcpTurn {
+            text: outcome.text,
+            stop_reason: outcome.stop_reason,
+            updates: outcome.updates,
+        })
+    }
+
+    /// `ForkConversation` at the baseline's last step, `session/load` of the
+    /// new conversation, and, since a loaded conversation starts on agy's
+    /// default model, `session/set_model` to the baseline's model when agy
+    /// reports one and the fork is not on it.
+    async fn fork(&self, baseline: &str) -> anyhow::Result<String> {
+        let fork = self.server().await?.fork_conversation(baseline, &self.cwd).await?;
+        self.host.load_session(&fork, &self.cwd).await?;
+        if let Some(model) = self.host.session_model(baseline) {
+            if self.host.session_model(&fork).as_deref() != Some(model.as_str()) {
+                self.host.set_model(&fork, &model).await?;
+            }
+        }
+        Ok(fork)
+    }
+
+    /// Delete the fork's conversation, then drop it from the ACP client.
+    async fn close(&self, session: &str) {
+        match self.server().await {
+            Ok(server) => {
+                if let Err(error) = server.delete_conversation(session).await {
+                    tracing::warn!(%session, "could not delete a Manager agy fork: {error:#}");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%session, "could not reach agy's language server: {error:#}");
+            }
+        }
         if let Err(error) = self.host.close_session(session).await {
             tracing::warn!(%session, "could not close a Manager ACP session: {error:#}");
         }
@@ -369,9 +518,16 @@ mod tests {
     #[test]
     fn the_process_gets_the_servers_agent_environment() {
         let config = starter(ManagerAcpAgentKind::ClaudeCodeAcp).host_config("m-3");
+        // And the Manager origin its session and workers record (FES-AREQ10).
         assert_eq!(
             config.env,
-            [("AH_HOME".to_string(), "/srv/ah-home".to_string())]
+            [
+                ("AH_HOME".to_string(), "/srv/ah-home".to_string()),
+                (
+                    ah_domain_types::ORIGIN_FRONT_END_ENV.to_string(),
+                    "manager".to_string()
+                ),
+            ]
         );
         assert_eq!(config.program, std::path::Path::new("/opt/ah/bin/ah"));
         assert_eq!(config.working_dir, std::path::Path::new("/srv/manager"));
@@ -423,6 +579,44 @@ mod tests {
             args[at + 1],
             r#"{"rules":["agy_conversation_id","agy_fork_notice"]}"#
         );
+    }
+
+    /// agy's command gets a log file in the log directory, which the fork
+    /// reads the language server's port from; a command that names its own
+    /// keeps it, and claude-code-acp's command is left as configured.
+    #[test]
+    fn agy_logs_where_its_fork_reads_the_language_servers_port() {
+        let mut agy = starter(ManagerAcpAgentKind::Agy);
+        agy.acp_command = "agy acp --disable-telemetry".into();
+        let args = agy.args("m-4");
+        let at = args.iter().position(|arg| arg == "--acp-agent-cmd").expect("command");
+        let command = AcpLaunchCommand::from_command_string(&args[at + 1]).expect("parses");
+        assert_eq!(command.binary, std::path::Path::new("agy"));
+        assert_eq!(
+            command.args,
+            [
+                "acp",
+                "--disable-telemetry",
+                "--log-file",
+                "/var/log/ah/manager-acp-host/m-4.agy.log"
+            ]
+        );
+        assert_eq!(
+            agy.agy_log("m-4"),
+            std::path::Path::new("/var/log/ah/manager-acp-host/m-4.agy.log")
+        );
+
+        for own in [
+            "agy acp --log-file /srv/agy.log",
+            "agy acp --log-file=/srv/agy.log",
+        ] {
+            agy.acp_command = own.into();
+            assert_eq!(agy.acp_command_for("m-4"), own);
+            assert_eq!(agy.agy_log("m-4"), std::path::Path::new("/srv/agy.log"));
+        }
+
+        let claude = starter(ManagerAcpAgentKind::ClaudeCodeAcp);
+        assert_eq!(claude.acp_command_for("m-4"), "claude-code-acp");
     }
 
     /// Only claude-code-acp's sessions carry the strict MCP option.

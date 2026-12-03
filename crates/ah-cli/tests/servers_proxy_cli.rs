@@ -79,6 +79,13 @@ impl Cli {
         let output = Command::new(env!("CARGO_BIN_EXE_ah"))
             .args(args)
             .env("AH_HOME", &self.ah_home)
+            // `HOME` and the XDG directories in the test's own tree too, as
+            // `IsolatedCli` does: `AH_HOME` alone leaves every reader of the
+            // user's home (credentials, agent logins) on the developer's.
+            .env("HOME", self.home())
+            .env("XDG_CONFIG_HOME", self.home().join(".config"))
+            .env("XDG_DATA_HOME", self.home().join(".local/share"))
+            .env("XDG_STATE_HOME", self.home().join(".local/state"))
             .env_remove("AH_API_KEY")
             .env_remove("AH_USER_CONFIG_LOCATION")
             .stdin(Stdio::null())
@@ -91,6 +98,13 @@ impl Cli {
             String::from_utf8_lossy(&output.stderr)
         ));
         output
+    }
+
+    /// The test's own `HOME`, beside `AH_HOME` in the test's directory.
+    fn home(&self) -> PathBuf {
+        let home = self.ah_home.with_file_name("home");
+        std::fs::create_dir_all(home.join(".config")).expect("home");
+        home
     }
 
     fn json(&self, log: &mut TestLog, args: &[&str]) -> Value {

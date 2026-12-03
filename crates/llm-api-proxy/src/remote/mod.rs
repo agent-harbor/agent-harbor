@@ -99,6 +99,6 @@ pub use state::{
     ProxyCa,
 };
 pub use usage_feed::{
-    BacklogBounds, FeedClock, RetryPolicy, TokioClock, UsageFeedConfig, UsageForwarder,
-    UsagePoster, UsageSink,
+    BacklogBounds, FeedClock, FeedDrops, PostAnswer, ProblemSummary, RetryPolicy, TokioClock,
+    UsageFeedConfig, UsageForwarder, UsagePoster, UsageSink,
 };

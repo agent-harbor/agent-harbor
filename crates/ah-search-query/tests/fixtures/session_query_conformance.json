@@ -1,0 +1,1895 @@
+{
+  "cases": [
+    {
+      "query": "",
+      "terms": []
+    },
+    {
+      "query": "   ",
+      "terms": []
+    },
+    {
+      "query": "flaky",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 5,
+          "kind": "word",
+          "text": "flaky"
+        }
+      ]
+    },
+    {
+      "query": "flaky test",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 5,
+          "kind": "word",
+          "text": "flaky"
+        },
+        {
+          "type": "text",
+          "start": 6,
+          "end": 10,
+          "kind": "word",
+          "text": "test"
+        }
+      ]
+    },
+    {
+      "query": "\"flaky test\"",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 12,
+          "kind": "phrase",
+          "text": "flaky test"
+        }
+      ]
+    },
+    {
+      "query": "\"say \\\"hi\\\"\"",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 12,
+          "kind": "phrase",
+          "text": "say \"hi\""
+        }
+      ]
+    },
+    {
+      "query": "\"unclosed phrase",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 16,
+          "kind": "phrase",
+          "text": "unclosed phrase"
+        }
+      ]
+    },
+    {
+      "query": "flak*",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 5,
+          "kind": "prefix",
+          "text": "flak"
+        }
+      ]
+    },
+    {
+      "query": "fla**",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 5,
+          "kind": "prefix",
+          "text": "fla"
+        }
+      ]
+    },
+    {
+      "query": "ab*",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 3,
+          "code": "prefix_too_short",
+          "operator": "*",
+          "position": 2
+        }
+      ]
+    },
+    {
+      "query": "*",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 1,
+          "kind": "word",
+          "text": "*"
+        }
+      ]
+    },
+    {
+      "query": "OR",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 2,
+          "kind": "word",
+          "text": "OR"
+        }
+      ]
+    },
+    {
+      "query": "flaky OR timeout",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 5,
+          "kind": "word",
+          "text": "flaky"
+        },
+        {
+          "type": "text",
+          "start": 6,
+          "end": 8,
+          "kind": "word",
+          "text": "OR"
+        },
+        {
+          "type": "text",
+          "start": 9,
+          "end": 16,
+          "kind": "word",
+          "text": "timeout"
+        }
+      ]
+    },
+    {
+      "query": "NOT draft",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 3,
+          "kind": "word",
+          "text": "NOT"
+        },
+        {
+          "type": "text",
+          "start": 4,
+          "end": 9,
+          "kind": "word",
+          "text": "draft"
+        }
+      ]
+    },
+    {
+      "query": "-draft",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 6,
+          "kind": "word",
+          "text": "-draft"
+        }
+      ]
+    },
+    {
+      "query": "(a b)",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 2,
+          "kind": "word",
+          "text": "(a"
+        },
+        {
+          "type": "text",
+          "start": 3,
+          "end": 5,
+          "kind": "word",
+          "text": "b)"
+        }
+      ]
+    },
+    {
+      "query": "NEAR",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 4,
+          "kind": "word",
+          "text": "NEAR"
+        }
+      ]
+    },
+    {
+      "query": "title:",
+      "terms": [
+        {
+          "type": "scope",
+          "start": 0,
+          "end": 6,
+          "key": "title",
+          "canonical": "title:"
+        }
+      ]
+    },
+    {
+      "query": "title:flaky",
+      "terms": [
+        {
+          "type": "scope",
+          "start": 0,
+          "end": 11,
+          "key": "title",
+          "canonical": "title:flaky",
+          "kind": "word",
+          "text": "flaky"
+        }
+      ]
+    },
+    {
+      "query": "title:\"flaky test\"",
+      "terms": [
+        {
+          "type": "scope",
+          "start": 0,
+          "end": 18,
+          "key": "title",
+          "canonical": "title:\"flaky test\"",
+          "kind": "phrase",
+          "text": "flaky test"
+        }
+      ]
+    },
+    {
+      "query": "title:flak*",
+      "terms": [
+        {
+          "type": "scope",
+          "start": 0,
+          "end": 11,
+          "key": "title",
+          "canonical": "title:flak*",
+          "kind": "prefix",
+          "text": "flak"
+        }
+      ]
+    },
+    {
+      "query": "session:gpu-server-002:hss2",
+      "terms": [
+        {
+          "type": "scope",
+          "start": 0,
+          "end": 27,
+          "key": "session",
+          "canonical": "session:gpu-server-002:hss2",
+          "kind": "word",
+          "text": "gpu-server-002:hss2"
+        }
+      ]
+    },
+    {
+      "query": "content:timeout",
+      "terms": [
+        {
+          "type": "scope",
+          "start": 0,
+          "end": 15,
+          "key": "content",
+          "canonical": "content:timeout",
+          "kind": "word",
+          "text": "timeout"
+        }
+      ]
+    },
+    {
+      "query": "issue:",
+      "terms": [
+        {
+          "type": "scope",
+          "start": 0,
+          "end": 6,
+          "key": "issue",
+          "canonical": "issue:"
+        }
+      ]
+    },
+    {
+      "query": "milestone:HSS2",
+      "terms": [
+        {
+          "type": "scope",
+          "start": 0,
+          "end": 14,
+          "key": "milestone",
+          "canonical": "milestone:HSS2",
+          "kind": "word",
+          "text": "HSS2"
+        }
+      ]
+    },
+    {
+      "query": "title: issue: flaky",
+      "terms": [
+        {
+          "type": "scope",
+          "start": 0,
+          "end": 6,
+          "key": "title",
+          "canonical": "title:"
+        },
+        {
+          "type": "scope",
+          "start": 7,
+          "end": 13,
+          "key": "issue",
+          "canonical": "issue:"
+        },
+        {
+          "type": "text",
+          "start": 14,
+          "end": 19,
+          "kind": "word",
+          "text": "flaky"
+        }
+      ]
+    },
+    {
+      "query": "-title:x",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 8,
+          "code": "negation_unsupported",
+          "operator": "-title:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "Title:x",
+      "terms": [
+        {
+          "type": "scope",
+          "start": 0,
+          "end": 7,
+          "key": "title",
+          "canonical": "title:x",
+          "kind": "word",
+          "text": "x"
+        }
+      ]
+    },
+    {
+      "query": "agent:codex",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 11,
+          "key": "agent",
+          "negated": false,
+          "values": [
+            "codex"
+          ],
+          "canonical": "agent:codex"
+        }
+      ]
+    },
+    {
+      "query": "agent:Claude-Code,codex",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 23,
+          "key": "agent",
+          "negated": false,
+          "values": [
+            "claude-code",
+            "codex"
+          ],
+          "canonical": "agent:Claude-Code,codex"
+        }
+      ]
+    },
+    {
+      "query": "@codex",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 6,
+          "key": "agent",
+          "negated": false,
+          "values": [
+            "codex"
+          ],
+          "canonical": "agent:codex"
+        }
+      ]
+    },
+    {
+      "query": "-@codex",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 7,
+          "key": "agent",
+          "negated": true,
+          "values": [
+            "codex"
+          ],
+          "canonical": "-agent:codex"
+        }
+      ]
+    },
+    {
+      "query": "-agent:codex",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 12,
+          "key": "agent",
+          "negated": true,
+          "values": [
+            "codex"
+          ],
+          "canonical": "-agent:codex"
+        }
+      ]
+    },
+    {
+      "query": "@",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 1,
+          "code": "missing_value",
+          "operator": "agent:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "host:Home-PC",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 12,
+          "key": "host",
+          "negated": false,
+          "values": [
+            "home-pc"
+          ],
+          "canonical": "host:Home-PC"
+        }
+      ]
+    },
+    {
+      "query": "-host:home-pc",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 13,
+          "key": "host",
+          "negated": true,
+          "values": [
+            "home-pc"
+          ],
+          "canonical": "-host:home-pc"
+        }
+      ]
+    },
+    {
+      "query": "repo:agent-harbor",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 17,
+          "key": "repo",
+          "negated": false,
+          "values": [
+            "agent-harbor"
+          ],
+          "canonical": "repo:agent-harbor"
+        }
+      ]
+    },
+    {
+      "query": "branch:hss-search",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 17,
+          "key": "branch",
+          "negated": false,
+          "values": [
+            "hss-search"
+          ],
+          "canonical": "branch:hss-search"
+        }
+      ]
+    },
+    {
+      "query": "#ux-home",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 8,
+          "key": "branch",
+          "negated": false,
+          "values": [
+            "ux-home"
+          ],
+          "canonical": "branch:ux-home"
+        }
+      ]
+    },
+    {
+      "query": "-#ux-home",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 9,
+          "key": "branch",
+          "negated": true,
+          "values": [
+            "ux-home"
+          ],
+          "canonical": "-branch:ux-home"
+        }
+      ]
+    },
+    {
+      "query": "cwd:/home/zahary",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 16,
+          "key": "cwd",
+          "negated": false,
+          "values": [
+            "/home/zahary"
+          ],
+          "canonical": "cwd:/home/zahary"
+        }
+      ]
+    },
+    {
+      "query": "model:claude-opus",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 17,
+          "key": "model",
+          "negated": false,
+          "values": [
+            "claude-opus"
+          ],
+          "canonical": "model:claude-opus"
+        }
+      ]
+    },
+    {
+      "query": "tool:Bash",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 9,
+          "key": "tool",
+          "negated": false,
+          "values": [
+            "bash"
+          ],
+          "canonical": "tool:Bash"
+        }
+      ]
+    },
+    {
+      "query": "file:app/[id]/page.tsx",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 22,
+          "key": "file",
+          "negated": false,
+          "values": [
+            "app/[id]/page.tsx"
+          ],
+          "canonical": "file:app/[id]/page.tsx"
+        }
+      ]
+    },
+    {
+      "query": "file:src/*.rs",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 13,
+          "key": "file",
+          "negated": false,
+          "values": [
+            "src/*.rs"
+          ],
+          "canonical": "file:src/*.rs"
+        }
+      ]
+    },
+    {
+      "query": "url:https://github.com/a/b?x=1",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 30,
+          "key": "url",
+          "negated": false,
+          "values": [
+            "https://github.com/a/b?x=1"
+          ],
+          "canonical": "url:https://github.com/a/b?x=1"
+        }
+      ]
+    },
+    {
+      "query": "pr:123",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 6,
+          "key": "pr",
+          "negated": false,
+          "values": [
+            "123"
+          ],
+          "canonical": "pr:123"
+        }
+      ]
+    },
+    {
+      "query": "pr:agent-harbor/agent-harbor#42",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 31,
+          "key": "pr",
+          "negated": false,
+          "values": [
+            "agent-harbor/agent-harbor#42"
+          ],
+          "canonical": "pr:agent-harbor/agent-harbor#42"
+        }
+      ]
+    },
+    {
+      "query": "pr:https://github.com/o/r/pull/7",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 32,
+          "key": "pr",
+          "negated": false,
+          "values": [
+            "https://github.com/o/r/pull/7"
+          ],
+          "canonical": "pr:https://github.com/o/r/pull/7"
+        }
+      ]
+    },
+    {
+      "query": "pr:abc",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 6,
+          "code": "invalid_value",
+          "operator": "pr:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "role:user",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 9,
+          "key": "role",
+          "negated": false,
+          "values": [
+            "user"
+          ],
+          "canonical": "role:user"
+        }
+      ]
+    },
+    {
+      "query": "role:robot",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 10,
+          "code": "invalid_value",
+          "operator": "role:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "-role:user",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 10,
+          "code": "negation_unsupported",
+          "operator": "-role:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "source:native,imported",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 22,
+          "key": "source",
+          "negated": false,
+          "values": [
+            "native",
+            "imported"
+          ],
+          "canonical": "source:native,imported"
+        }
+      ]
+    },
+    {
+      "query": "source:CHAT",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 11,
+          "key": "source",
+          "negated": false,
+          "values": [
+            "chat"
+          ],
+          "canonical": "source:CHAT"
+        }
+      ]
+    },
+    {
+      "query": "source:web",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 10,
+          "code": "invalid_value",
+          "operator": "source:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "has:pr",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 6,
+          "key": "has",
+          "negated": false,
+          "values": [
+            "pr"
+          ],
+          "canonical": "has:pr"
+        }
+      ]
+    },
+    {
+      "query": "has:citations,attachments",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 25,
+          "key": "has",
+          "negated": false,
+          "values": [
+            "citations",
+            "attachments"
+          ],
+          "canonical": "has:citations,attachments"
+        }
+      ]
+    },
+    {
+      "query": "has:nothing",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 11,
+          "code": "invalid_value",
+          "operator": "has:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "after:2026-10-01",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 16,
+          "key": "after",
+          "negated": false,
+          "values": [
+            "2026-10-01"
+          ],
+          "canonical": "after:2026-10-01"
+        }
+      ]
+    },
+    {
+      "query": "before:2026-11-01",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 17,
+          "key": "before",
+          "negated": false,
+          "values": [
+            "2026-11-01"
+          ],
+          "canonical": "before:2026-11-01"
+        }
+      ]
+    },
+    {
+      "query": "since:7d",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 8,
+          "key": "since",
+          "negated": false,
+          "values": [
+            "7d"
+          ],
+          "canonical": "since:7d"
+        }
+      ]
+    },
+    {
+      "query": "since:0012W",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 11,
+          "key": "since",
+          "negated": false,
+          "values": [
+            "12w"
+          ],
+          "canonical": "since:0012W"
+        }
+      ]
+    },
+    {
+      "query": "after:7d since:2w",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 8,
+          "key": "after",
+          "negated": false,
+          "values": [
+            "7d"
+          ],
+          "canonical": "after:7d"
+        },
+        {
+          "type": "invalid",
+          "start": 9,
+          "end": 17,
+          "code": "single_value_key",
+          "operator": "since:",
+          "position": 9
+        }
+      ]
+    },
+    {
+      "query": "after:2026-02-30",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 16,
+          "code": "invalid_value",
+          "operator": "after:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "after:7d,2w",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 11,
+          "code": "single_value_key",
+          "operator": "after:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "-after:7d",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 9,
+          "code": "negation_unsupported",
+          "operator": "-after:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "before:1y before:2y",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 9,
+          "key": "before",
+          "negated": false,
+          "values": [
+            "1y"
+          ],
+          "canonical": "before:1y"
+        },
+        {
+          "type": "invalid",
+          "start": 10,
+          "end": 19,
+          "code": "single_value_key",
+          "operator": "before:",
+          "position": 10
+        }
+      ]
+    },
+    {
+      "query": "after:yesterday",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 15,
+          "code": "invalid_value",
+          "operator": "after:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "after:1969-12-31",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 16,
+          "code": "invalid_value",
+          "operator": "after:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "kind:coding",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 11,
+          "key": "kind",
+          "negated": false,
+          "values": [
+            "coding"
+          ],
+          "canonical": "kind:coding"
+        }
+      ]
+    },
+    {
+      "query": "kind:chat",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 9,
+          "key": "kind",
+          "negated": false,
+          "values": [
+            "chat"
+          ],
+          "canonical": "kind:chat"
+        }
+      ]
+    },
+    {
+      "query": "provider:Claude",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 15,
+          "key": "provider",
+          "negated": false,
+          "values": [
+            "claude"
+          ],
+          "canonical": "provider:Claude"
+        }
+      ]
+    },
+    {
+      "query": "-provider:grok",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 14,
+          "key": "provider",
+          "negated": true,
+          "values": [
+            "grok"
+          ],
+          "canonical": "-provider:grok"
+        }
+      ]
+    },
+    {
+      "query": "account:Me@Example.com",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 22,
+          "key": "account",
+          "negated": false,
+          "values": [
+            "Me@Example.com"
+          ],
+          "canonical": "account:Me@Example.com"
+        }
+      ]
+    },
+    {
+      "query": "profile:\"Profile 3\"",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 19,
+          "key": "profile",
+          "negated": false,
+          "values": [
+            "Profile 3"
+          ],
+          "canonical": "profile:\"Profile 3\""
+        }
+      ]
+    },
+    {
+      "query": "origin:ask",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 10,
+          "key": "origin",
+          "negated": false,
+          "values": [
+            "ask"
+          ],
+          "canonical": "origin:ask"
+        }
+      ]
+    },
+    {
+      "query": "origin:bot",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 10,
+          "code": "invalid_value",
+          "operator": "origin:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "?",
+      "terms": [
+        {
+          "type": "pending",
+          "start": 0,
+          "end": 1
+        }
+      ]
+    },
+    {
+      "query": "?ti",
+      "terms": [
+        {
+          "type": "pending",
+          "start": 0,
+          "end": 3
+        }
+      ]
+    },
+    {
+      "query": "-?",
+      "terms": [
+        {
+          "type": "pending",
+          "start": 0,
+          "end": 2
+        }
+      ]
+    },
+    {
+      "query": "?title:flaky",
+      "terms": [
+        {
+          "type": "scope",
+          "start": 0,
+          "end": 12,
+          "key": "title",
+          "canonical": "title:flaky",
+          "kind": "word",
+          "text": "flaky"
+        }
+      ]
+    },
+    {
+      "query": "?Since:7D",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 9,
+          "key": "since",
+          "negated": false,
+          "values": [
+            "7d"
+          ],
+          "canonical": "since:7D"
+        }
+      ]
+    },
+    {
+      "query": "-?agent:codex",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 13,
+          "key": "agent",
+          "negated": true,
+          "values": [
+            "codex"
+          ],
+          "canonical": "-agent:codex"
+        }
+      ]
+    },
+    {
+      "query": "?1x",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 3,
+          "kind": "word",
+          "text": "?1x"
+        }
+      ]
+    },
+    {
+      "query": "!urgent",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 7,
+          "kind": "word",
+          "text": "!urgent"
+        }
+      ]
+    },
+    {
+      "query": "foo:bar",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 7,
+          "code": "unknown_key",
+          "operator": "foo:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "https://example.com",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 19,
+          "code": "unknown_key",
+          "operator": "https:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "12:30",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 5,
+          "kind": "word",
+          "text": "12:30"
+        }
+      ]
+    },
+    {
+      "query": "re:foo",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 6,
+          "code": "regex_unsupported",
+          "operator": "re:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "regex:a.*",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 9,
+          "code": "regex_unsupported",
+          "operator": "regex:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "-regexp:x",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 9,
+          "code": "regex_unsupported",
+          "operator": "-regexp:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "agent:",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 6,
+          "code": "missing_value",
+          "operator": "agent:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "agent:codex,",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 12,
+          "code": "missing_value",
+          "operator": "agent:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "agent:,codex",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 12,
+          "code": "missing_value",
+          "operator": "agent:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "agent:\"a,b\"",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 11,
+          "code": "invalid_value",
+          "operator": "agent:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "agent:\"open",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 11,
+          "code": "unterminated_quote",
+          "operator": "\"",
+          "position": 6
+        }
+      ]
+    },
+    {
+      "query": "agent:a\"b",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 9,
+          "code": "invalid_value",
+          "operator": "agent:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "agent:\"a\"b",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 10,
+          "code": "invalid_value",
+          "operator": "agent:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "fix.*test",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 9,
+          "code": "regex_unsupported",
+          "operator": ".*",
+          "position": 3
+        }
+      ]
+    },
+    {
+      "query": "issue\\d+",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 8,
+          "code": "regex_unsupported",
+          "operator": "\\d",
+          "position": 5
+        }
+      ]
+    },
+    {
+      "query": "[0-9]",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 5,
+          "code": "regex_unsupported",
+          "operator": "[0-9]",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "[WIP] fix",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 5,
+          "kind": "word",
+          "text": "[WIP]"
+        },
+        {
+          "type": "text",
+          "start": 6,
+          "end": 9,
+          "kind": "word",
+          "text": "fix"
+        }
+      ]
+    },
+    {
+      "query": "foo|bar",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 7,
+          "code": "regex_unsupported",
+          "operator": "|",
+          "position": 3
+        }
+      ]
+    },
+    {
+      "query": "(?i)foo",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 7,
+          "code": "regex_unsupported",
+          "operator": "(?",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "^Error",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 6,
+          "code": "regex_unsupported",
+          "operator": "^",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "failed$",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 7,
+          "code": "regex_unsupported",
+          "operator": "$",
+          "position": 6
+        }
+      ]
+    },
+    {
+      "query": "a{3}",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 4,
+          "code": "regex_unsupported",
+          "operator": "{3}",
+          "position": 1
+        }
+      ]
+    },
+    {
+      "query": "/fix.*test/i",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 12,
+          "code": "regex_unsupported",
+          "operator": "/…/",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "/usr/lib/",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 9,
+          "kind": "word",
+          "text": "/usr/lib/"
+        }
+      ]
+    },
+    {
+      "query": "title:/fix.*/",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 13,
+          "code": "regex_unsupported",
+          "operator": "/…/",
+          "position": 6
+        }
+      ]
+    },
+    {
+      "query": "title:^x",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 8,
+          "code": "regex_unsupported",
+          "operator": "^",
+          "position": 6
+        }
+      ]
+    },
+    {
+      "query": "\"a|b\"",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 5,
+          "kind": "phrase",
+          "text": "a|b"
+        }
+      ]
+    },
+    {
+      "query": "foo\"bar",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 7,
+          "code": "invalid_value",
+          "operator": "\"",
+          "position": 3
+        }
+      ]
+    },
+    {
+      "query": "\"foo\"bar",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 8,
+          "code": "invalid_value",
+          "operator": "\"",
+          "position": 4
+        }
+      ]
+    },
+    {
+      "query": "\"\"",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 2,
+          "code": "missing_value",
+          "operator": "\"\"",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "\"",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 1,
+          "code": "missing_value",
+          "operator": "\"\"",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "C++ what? $HOME v1.2.3",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 3,
+          "kind": "word",
+          "text": "C++"
+        },
+        {
+          "type": "text",
+          "start": 4,
+          "end": 9,
+          "kind": "word",
+          "text": "what?"
+        },
+        {
+          "type": "text",
+          "start": 10,
+          "end": 15,
+          "kind": "word",
+          "text": "$HOME"
+        },
+        {
+          "type": "text",
+          "start": 16,
+          "end": 22,
+          "kind": "word",
+          "text": "v1.2.3"
+        }
+      ]
+    },
+    {
+      "query": "ünïcödé text",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 7,
+          "kind": "word",
+          "text": "ünïcödé"
+        },
+        {
+          "type": "text",
+          "start": 8,
+          "end": 12,
+          "kind": "word",
+          "text": "text"
+        }
+      ]
+    },
+    {
+      "query": "日本語* カタカナ",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 4,
+          "kind": "prefix",
+          "text": "日本語"
+        },
+        {
+          "type": "text",
+          "start": 5,
+          "end": 9,
+          "kind": "word",
+          "text": "カタカナ"
+        }
+      ]
+    },
+    {
+      "query": "😀 a.*",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 1,
+          "kind": "word",
+          "text": "😀"
+        },
+        {
+          "type": "invalid",
+          "start": 2,
+          "end": 5,
+          "code": "regex_unsupported",
+          "operator": ".*",
+          "position": 3
+        }
+      ]
+    },
+    {
+      "query": "title:é*",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 8,
+          "code": "prefix_too_short",
+          "operator": "*",
+          "position": 7
+        }
+      ]
+    },
+    {
+      "query": "agent:Ünï",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 9,
+          "key": "agent",
+          "negated": false,
+          "values": [
+            "ünï"
+          ],
+          "canonical": "agent:Ünï"
+        }
+      ]
+    },
+    {
+      "query": "café:x",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 6,
+          "kind": "word",
+          "text": "café:x"
+        }
+      ]
+    },
+    {
+      "query": "a　b",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 1,
+          "kind": "word",
+          "text": "a"
+        },
+        {
+          "type": "text",
+          "start": 2,
+          "end": 3,
+          "kind": "word",
+          "text": "b"
+        }
+      ]
+    },
+    {
+      "query": "@codex title: flaky after:7d -host:home-pc \"exact phrase\" pre*",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 6,
+          "key": "agent",
+          "negated": false,
+          "values": [
+            "codex"
+          ],
+          "canonical": "agent:codex"
+        },
+        {
+          "type": "scope",
+          "start": 7,
+          "end": 13,
+          "key": "title",
+          "canonical": "title:"
+        },
+        {
+          "type": "text",
+          "start": 14,
+          "end": 19,
+          "kind": "word",
+          "text": "flaky"
+        },
+        {
+          "type": "filter",
+          "start": 20,
+          "end": 28,
+          "key": "after",
+          "negated": false,
+          "values": [
+            "7d"
+          ],
+          "canonical": "after:7d"
+        },
+        {
+          "type": "filter",
+          "start": 29,
+          "end": 42,
+          "key": "host",
+          "negated": true,
+          "values": [
+            "home-pc"
+          ],
+          "canonical": "-host:home-pc"
+        },
+        {
+          "type": "text",
+          "start": 43,
+          "end": 57,
+          "kind": "phrase",
+          "text": "exact phrase"
+        },
+        {
+          "type": "text",
+          "start": 58,
+          "end": 62,
+          "kind": "prefix",
+          "text": "pre"
+        }
+      ]
+    }
+  ]
+}
