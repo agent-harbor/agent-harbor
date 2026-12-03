@@ -45,10 +45,7 @@ use crate::acp_client::{RestAcpClient, RestAcpClientConfig, SessionNotificationH
 use crate::models::SessionStore;
 use agent_client_protocol as acp;
 use ah_domain_types::AcpLaunchCommand;
-use ah_domain_types::session_supervision::{
-    ProcessTermination, TerminalObservation, ZERO_EXIT_WITHOUT_PROOF_REASON,
-    ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST,
-};
+use ah_domain_types::session_supervision::{ProcessTermination, TerminalObservation};
 use ah_recovery_capability::{SupervisedExecutionEnd, judge_execution_end};
 use ah_rest_api_contract::{
     AwaitingInputKind, SessionEvent, SessionFileEditEvent, SessionLogLevel, SessionStatus,
@@ -122,7 +119,8 @@ pub struct AcpSupervision {
 /// A supervised session's exit 0 is a wait for the manager too (SS-15,
 /// operator decision 2026-11-23): `waits_for_manager` is set, and the bridge
 /// parks the session awaiting input with the reason
-/// [`ZERO_EXIT_WITHOUT_PROOF_REASON`] and publishes it `interrupted`, never
+/// [`ZERO_EXIT_WITHOUT_PROOF_REASON`](ah_domain_types::session_supervision::ZERO_EXIT_WITHOUT_PROOF_REASON)
+/// ([`SessionEvent::zero_exit_without_proof_wait`]) and publishes it `interrupted`, never
 /// `completed`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcpExecutionEnd {
@@ -131,7 +129,8 @@ pub struct AcpExecutionEnd {
     /// Whether the end is a supervised session's exit 0 without a completion
     /// proof, which waits for the manager or the operator (SS-15): the
     /// bridge publishes the awaiting-input pair under
-    /// [`ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST`] before `wire_status`.
+    /// [`ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST`](ah_domain_types::session_supervision::ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST)
+    /// before `wire_status`.
     pub waits_for_manager: bool,
     /// The exit code reported through [`AcpAgentHandle::wait_for_exit`]
     /// (`-1` when none was observed).
@@ -1024,16 +1023,7 @@ impl AcpBridge {
                 // with an inbox item that says why. The reason is also the
                 // `interrupted` session's failure reason.
                 let now = chrono::Utc::now().timestamp_millis() as u64;
-                let mut events = vec![SessionEvent::error(
-                    ZERO_EXIT_WITHOUT_PROOF_REASON.to_string(),
-                    now,
-                )];
-                events.extend(SessionEvent::awaiting_input_pair(
-                    ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST,
-                    AwaitingInputKind::TurnEnded,
-                    now,
-                ));
-                for event in events {
+                for event in SessionEvent::zero_exit_without_proof_wait(now) {
                     if let Err(e) = session_store.add_session_event(&session_id, event).await {
                         warn!(
                             session_id = %session_id,

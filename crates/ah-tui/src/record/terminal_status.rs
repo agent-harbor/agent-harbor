@@ -63,12 +63,25 @@ impl RecorderStop {
 /// turn-end wait (`specs/Session-Activity-States.md` § How an execution ends,
 /// decision 2). The exit is not lost: the daemon still records it as the
 /// session's `failure_reason` (`ah_server::recorder::agent_exit_failure_reason`).
+///
+/// `supervised` is whether the recorder serves a supervised launch
+/// ([`super::runner_supervision::RunnerSupervisionArgs::serves_supervised_launch`]).
+/// A supervised session's zero exit is not its completion: it is a wait for
+/// the manager, `interrupted`, never `completed` ([`waits_for_manager`];
+/// Agent Session Supervision SS-15, operator decision 2026-11-23). An
+/// unsupervised session's zero exit stays `completed`.
 pub(super) fn terminal_status_for_exit(
     code: Option<u32>,
     signaled: bool,
     stop: Option<RecorderStop>,
+    supervised: bool,
 ) -> ah_rest_api_contract::types::SessionStatus {
     use ah_rest_api_contract::types::SessionStatus;
+    if waits_for_manager(code, signaled, stop, supervised) {
+        // SS-15: dormant, so the wait for the manager that the recorder
+        // publishes before this status outlives the execution's end.
+        return SessionStatus::Interrupted;
+    }
     match stop {
         Some(RecorderStop::Requested) => SessionStatus::Stopped,
         Some(RecorderStop::Lost) => SessionStatus::Interrupted,
@@ -81,25 +94,74 @@ pub(super) fn terminal_status_for_exit(
     }
 }
 
-/// The terminal status for the agent's end ([`terminal_status_for_exit`]),
-/// left in the launch's settlement slot when there is one. Called only for an
-/// exit that ends the session: an exit that hands the session to a new runner
-/// is not its end (`specs/Live-Upgrades.md` § Stop and resume, step 3), so
-/// neither recorder reaches this for one, and the slot stays empty.
+/// Whether the agent's end is a supervised session's exit with status 0
+/// without a completion proof, which waits for the manager or the operator
+/// (Agent Session Supervision SS-15): a zero exit code that no stop the
+/// recorder saw and no signal explains, of a session the recorder knows is
+/// supervised. A recorder never holds a completion proof (§8), so every such
+/// exit is one. A stop is decided by its stop record first (SS-6): an agent
+/// stopped on request that exits 0 is `stopped`, and one whose recorder was
+/// lost is `interrupted` without the wait.
+pub(super) fn waits_for_manager(
+    code: Option<u32>,
+    signaled: bool,
+    stop: Option<RecorderStop>,
+    supervised: bool,
+) -> bool {
+    supervised && stop.is_none() && !signaled && code == Some(0)
+}
+
+/// How the recorder publishes its agent's end: the terminal status, and
+/// whether a wait for the manager precedes it ([`waits_for_manager`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TerminalEnd {
+    pub(super) status: ah_rest_api_contract::types::SessionStatus,
+    pub(super) waits_for_manager: bool,
+}
+
+impl TerminalEnd {
+    /// The events the recorder sends for this end, in order: for a
+    /// supervised session's zero exit, the wait for the manager
+    /// ([`ah_rest_api_contract::SessionEvent::zero_exit_without_proof_wait`]:
+    /// the reason as the session's error, then the awaiting-input pair), then
+    /// the terminal status. The session's row takes the status from the last
+    /// of them, so the row and the event stream agree.
+    pub(super) fn events(&self, timestamp: u64) -> Vec<ah_rest_api_contract::SessionEvent> {
+        use ah_rest_api_contract::SessionEvent;
+        let mut events = if self.waits_for_manager {
+            SessionEvent::zero_exit_without_proof_wait(timestamp)
+        } else {
+            Vec::new()
+        };
+        events.push(SessionEvent::status(self.status.clone(), timestamp));
+        events
+    }
+}
+
+/// The terminal end for the agent's end ([`terminal_status_for_exit`]), its
+/// status left in the launch's settlement slot when there is one. Called only
+/// for an exit that ends the session: an exit that hands the session to a new
+/// runner is not its end (`specs/Live-Upgrades.md` § Stop and resume, step
+/// 3), so neither recorder reaches this for one, and the slot stays empty.
 pub(super) fn settle_terminal_status(
     code: Option<u32>,
     signaled: bool,
     stop: Option<RecorderStop>,
+    supervised: bool,
     slot: Option<&RecorderTerminalStatus>,
-) -> ah_rest_api_contract::types::SessionStatus {
-    let status = terminal_status_for_exit(code, signaled, stop);
+) -> TerminalEnd {
+    let status = terminal_status_for_exit(code, signaled, stop, supervised);
     if let Some(slot) = slot {
         // Only the `interrupted` read from a bare non-zero code is a crash:
-        // one from a stop the recorder saw or a signal death is not.
+        // one from a stop the recorder saw, a signal death or a supervised
+        // session's wait for the manager is not.
         let crash = stop.is_none() && !signaled && code.is_some_and(|code| code != 0);
         slot.record_end(status.clone(), crash);
     }
-    status
+    TerminalEnd {
+        status,
+        waits_for_manager: waits_for_manager(code, signaled, stop, supervised),
+    }
 }
 
 /// The terminal session status a recorder emitted for its agent, shared with
@@ -211,7 +273,11 @@ mod tests {
     use super::{
         RecorderStop, RecorderTerminalStatus, settle_terminal_status, terminal_status_for_exit,
     };
+    use ah_domain_types::session_supervision::{
+        ZERO_EXIT_WITHOUT_PROOF_REASON, ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST,
+    };
     use ah_rest_api_contract::types::SessionStatus;
+    use ah_rest_api_contract::{AwaitingInputKind, SessionEvent};
 
     /// LU-M6 slice 3c: the hand-over mark is shared by the clones of a slot (the
     /// launch settling the session reads what the recorder it runs wrote), is
@@ -234,18 +300,18 @@ mod tests {
     #[test]
     fn terminal_status_helper_maps_only_a_zero_exit_to_completed() {
         assert_eq!(
-            terminal_status_for_exit(Some(0), false, None),
+            terminal_status_for_exit(Some(0), false, None, false),
             SessionStatus::Completed
         );
         // NI-M7 (2): a non-zero code no stop explains is a crash
         // (`test_ni_m7_2_a_non_zero_exit_no_stop_explains_is_interrupted`),
         // never the `completed` this regression filed it as.
         assert_eq!(
-            terminal_status_for_exit(Some(1), false, None),
+            terminal_status_for_exit(Some(1), false, None, false),
             SessionStatus::Interrupted
         );
         assert_eq!(
-            terminal_status_for_exit(None, false, None),
+            terminal_status_for_exit(None, false, None, false),
             SessionStatus::Failed
         );
     }
@@ -258,12 +324,12 @@ mod tests {
     fn test_ni_od5_recorder_exit_status_tells_a_stop_from_a_lost_execution() {
         for (code, signaled) in [(Some(143), false), (Some(1), true), (Some(0), false)] {
             assert_eq!(
-                terminal_status_for_exit(code, signaled, Some(RecorderStop::Requested)),
+                terminal_status_for_exit(code, signaled, Some(RecorderStop::Requested), false),
                 SessionStatus::Stopped,
                 "{code:?} {signaled}"
             );
             assert_eq!(
-                terminal_status_for_exit(code, signaled, Some(RecorderStop::Lost)),
+                terminal_status_for_exit(code, signaled, Some(RecorderStop::Lost), false),
                 SessionStatus::Interrupted,
                 "{code:?} {signaled}"
             );
@@ -271,7 +337,7 @@ mod tests {
         // portable-pty reports a signal death as code 1; the flag tells it
         // from an exit with status 1.
         assert_eq!(
-            terminal_status_for_exit(Some(1), true, None),
+            terminal_status_for_exit(Some(1), true, None, false),
             SessionStatus::Interrupted
         );
     }
@@ -294,11 +360,11 @@ mod tests {
         }
         let slot = RecorderTerminalStatus::default();
         assert_eq!(slot.get(), None);
-        let status = settle_terminal_status(Some(9), true, None, Some(&slot));
-        assert_eq!(status, SessionStatus::Interrupted);
+        let end = settle_terminal_status(Some(9), true, None, false, Some(&slot));
+        assert_eq!(end.status, SessionStatus::Interrupted);
         assert_eq!(slot.get(), Some(SessionStatus::Interrupted));
         assert_eq!(
-            settle_terminal_status(Some(0), false, None, None),
+            settle_terminal_status(Some(0), false, None, false, None).status,
             SessionStatus::Completed
         );
     }
@@ -322,7 +388,7 @@ mod tests {
         // exits 143, a death by the signal, or a clean exit.
         for (code, signaled) in [(Some(143), false), (Some(15), true), (Some(0), false)] {
             assert_eq!(
-                terminal_status_for_exit(code, signaled, Some(sigterm)),
+                terminal_status_for_exit(code, signaled, Some(sigterm), false),
                 SessionStatus::Interrupted,
                 "{code:?} {signaled}"
             );
@@ -331,7 +397,8 @@ mod tests {
             terminal_status_for_exit(
                 Some(130),
                 false,
-                Some(RecorderStop::for_lifecycle_reason("SIGINT"))
+                Some(RecorderStop::for_lifecycle_reason("SIGINT")),
+                false
             ),
             SessionStatus::Stopped
         );
@@ -355,23 +422,23 @@ mod tests {
         // signal death (not seen as one), and the largest code.
         for code in [1, 2, 127, 143, 255] {
             assert_eq!(
-                terminal_status_for_exit(Some(code), false, None),
+                terminal_status_for_exit(Some(code), false, None, false),
                 SessionStatus::Interrupted,
                 "exit {code}"
             );
         }
         assert_eq!(
-            terminal_status_for_exit(Some(0), false, None),
+            terminal_status_for_exit(Some(0), false, None, false),
             SessionStatus::Completed
         );
         assert_eq!(
-            terminal_status_for_exit(None, false, None),
+            terminal_status_for_exit(None, false, None, false),
             SessionStatus::Failed
         );
         // The status the launch settles from is the same one.
         let slot = RecorderTerminalStatus::default();
         assert_eq!(
-            settle_terminal_status(Some(1), false, None, Some(&slot)),
+            settle_terminal_status(Some(1), false, None, false, Some(&slot)).status,
             SessionStatus::Interrupted
         );
         assert_eq!(slot.get(), Some(SessionStatus::Interrupted));
@@ -419,7 +486,7 @@ mod tests {
             (None, false, None, SessionStatus::Failed, false),
         ] {
             let slot = RecorderTerminalStatus::default();
-            settle_terminal_status(code, signaled, stop, Some(&slot));
+            settle_terminal_status(code, signaled, stop, false, Some(&slot));
             assert_eq!(slot.get(), Some(status), "{code:?} {signaled} {stop:?}");
             assert_eq!(slot.is_crash(), crash, "{code:?} {signaled} {stop:?}");
         }
@@ -427,5 +494,92 @@ mod tests {
         slot.record_crash();
         slot.record(SessionStatus::Interrupted);
         assert!(!slot.is_crash(), "a later recording replaces the crash");
+    }
+
+    /// Agent Session Supervision SS-15 (operator decision 2026-11-23): the
+    /// recorder of a supervised launch publishes its agent's exit with status
+    /// 0 as a wait for the manager, `interrupted`, never `completed`, in both
+    /// backends (both settle through `settle_terminal_status`). The events it
+    /// sends are the reason as the session's error, the awaiting-input pair
+    /// under `supervision:exited-0-without-completion-proof` with the kind
+    /// `turn_ended`, then the status, so the event stream ends on the status
+    /// the session's row takes. The slot a launch settles from holds a
+    /// dormant `interrupted` that is not a crash, so the launch keeps it over
+    /// its own outcome. A stop the recorder saw, a signal death, a non-zero
+    /// code and an unseen exit end as they do for an unsupervised session,
+    /// with no wait; an unsupervised session's exit 0 stays `completed`.
+    ///
+    /// @tag session-supervision
+    /// @tag unit
+    /// @spec specs/Public/Agent-Session-Supervision.md#ss-15-an-exit-with-status-0-without-a-completion-proof-is-a-wait-for-the-manager
+    #[test]
+    fn test_ss15_a_supervised_recorders_exit_0_waits_for_the_manager() {
+        let slot = RecorderTerminalStatus::default();
+        let end = settle_terminal_status(Some(0), false, None, true, Some(&slot));
+        assert_eq!(end.status, SessionStatus::Interrupted, "never `completed`");
+        assert!(end.waits_for_manager);
+        assert_eq!(slot.get(), Some(SessionStatus::Interrupted));
+        assert!(!slot.is_crash(), "the wait is not a crash");
+
+        let events = end.events(7);
+        assert_eq!(events.len(), 4, "{events:?}");
+        assert!(
+            matches!(&events[0], SessionEvent::Error(error)
+                if error.message == ZERO_EXIT_WITHOUT_PROOF_REASON.as_bytes()),
+            "the reason is the session's error: {events:?}"
+        );
+        assert!(
+            matches!(&events[1], SessionEvent::SessionAwaitingInput(park)
+                if park.request == ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST.as_bytes()),
+            "{events:?}"
+        );
+        assert!(
+            matches!(&events[2], SessionEvent::SessionAwaitingInputKind(kind)
+                if kind.kind == AwaitingInputKind::TurnEnded
+                    && kind.request == ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST.as_bytes()),
+            "{events:?}"
+        );
+        assert!(
+            matches!(&events[3], SessionEvent::Status(status)
+                if status.status == SessionStatus::Interrupted),
+            "the stream ends on the row's status: {events:?}"
+        );
+
+        // Every other end of a supervised session is published as it is for
+        // an unsupervised one, with no wait: (code, signaled, stop, status).
+        for (code, signaled, stop, status) in [
+            (
+                Some(0),
+                false,
+                Some(RecorderStop::Requested),
+                SessionStatus::Stopped,
+            ),
+            (
+                Some(0),
+                false,
+                Some(RecorderStop::Lost),
+                SessionStatus::Interrupted,
+            ),
+            (Some(0), true, None, SessionStatus::Interrupted),
+            (Some(1), false, None, SessionStatus::Interrupted),
+            (None, false, None, SessionStatus::Failed),
+        ] {
+            let end = settle_terminal_status(code, signaled, stop, true, None);
+            assert_eq!(end.status, status, "{code:?} {signaled} {stop:?}");
+            assert!(!end.waits_for_manager, "{code:?} {signaled} {stop:?}");
+            assert_eq!(end.events(7).len(), 1, "{code:?} {signaled} {stop:?}");
+            assert_eq!(
+                end.status,
+                terminal_status_for_exit(code, signaled, stop, false),
+                "{code:?} {signaled} {stop:?}"
+            );
+        }
+
+        // Negative control: an unsupervised session's exit 0 is `completed`,
+        // with no wait.
+        let unsupervised = settle_terminal_status(Some(0), false, None, false, None);
+        assert_eq!(unsupervised.status, SessionStatus::Completed);
+        assert!(!unsupervised.waits_for_manager);
+        assert_eq!(unsupervised.events(7).len(), 1);
     }
 }
