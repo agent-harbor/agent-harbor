@@ -3006,6 +3006,18 @@ impl RestClient {
         SessionEventStream::connect(self, session_id).await
     }
 
+    /// A session-event stream that resumes after the server ends it
+    /// ([`SessionEventStream::follow`]), from `after` when given: the CLI's
+    /// live views, which must not lose the session's events when the hub ends
+    /// a stream (a `lagged` frame, a clean end).
+    pub async fn follow_session_events(
+        &self,
+        session_id: &str,
+        after: Option<usize>,
+    ) -> RestClientResult<SessionEventStream> {
+        SessionEventStream::follow(self, session_id, after).await
+    }
+
     /// `GET /api/v1/sessions/{id}/context-breakdown` (LRC-AREQ4): the context
     /// breakdown of the session's last `main` request, computed on demand
     /// where its plaintext is (the answer may take seconds). `request_id` is
