@@ -116,6 +116,16 @@
        only within 30 s of the last lookup, and the recorders' retries come
        minutes apart; making the refusal cheap is M2f's remaining read-path
        deliverable.
+     - Fixed on =status-bar-m2f-refusal= (2026-12-03): a first lookup takes
+       one pooled connection. =ah_local_db::SessionWaitStateStore::session_presence=
+       reads the card row and, on a single-user server, the legacy traces
+       (stored events, a recordings-index row) in one read transaction; the
+       session store's in-memory facts (=cached_session_facts=) replace its
+       second read. Tests: =session_events_refusal_cost= (a cold id: written
+       first, seen at 4, now at most 1) and two single-user legacy tests
+       (stored events only, a recordings-index row only, both still served).
+       HF4's memory window, which hub-perf lengthens in their own lane, is
+       untouched.
 
 * Related
 
