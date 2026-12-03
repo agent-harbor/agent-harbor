@@ -7836,6 +7836,20 @@
                   "$ref": "#/components/schemas/OperationEffect"
                 },
                 "description": "Its effects under the named workspace's policy, one per operation."
+              },
+              "exclude": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "With `?workspace=`, for a capability set whose workspace entry\nexcludes members: those members (`specs/Department-SaaS-Connectors.md`\n§ \"Connector records and surfaces\": \"a set's entry gives its\n`exclude`\")."
+              },
+              "notAdmitted": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "With `?workspace=`, for a capability set with a workspace entry: the\noperations' capabilities of the set the entry neither admits nor\nexcludes ([`not_admitted`]), which its effect can only make stricter."
               }
             }
           }
@@ -34256,8 +34270,15 @@
       },
       "UpdateSessionRequest": {
         "type": "object",
-        "description": "Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may\nchange. Today that is only the priority.\n\nUnknown fields are refused rather than ignored, so a client that believes\nit changed something the server does not support is told so.",
+        "description": "Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may\nchange, its priority and its name.\n\nUnknown fields are refused rather than ignored, so a client that believes\nit changed something the server does not support is told so.",
         "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session's new name (`specs/Session-Handles.md` SH-AREQ8), a slug\nunder SH-AREQ2's grammar, which the server checks and never rewrites.\nIt is taken in the scope of the session's handle, and refused (`409`,\nnaming the holder) when a live session of that scope holds it. The\nold name stays in the session's handle history."
+          },
           "priority": {
             "oneOf": [
               {
