@@ -125,10 +125,21 @@ const compiled = new WeakMap<object, ValidateFunction>();
  * same plugin parsed again for another tenant, or another plugin) would fail
  * to compile ("already exists"), and one plugin's schema could `$ref` into
  * another's. Patterns run on {@link linearRegExp}.
+ *
+ * `format` is an annotation here, as in the Rust check (`jsonschema` does not
+ * assert formats by default): `repository-url` (protocol 1.7, the field marking
+ * `repositories.read` reads) is declared known so Ajv does not warn about it,
+ * and the core refuses a URL with no canonical form when a plugin registers
+ * interest in it.
  */
 function schemaValidator(schema: unknown): ValidateFunction {
   const fresh = () =>
-    new Ajv2020({ strict: false, allErrors: false, code: { regExp: linearRegExp } });
+    new Ajv2020({
+      strict: false,
+      allErrors: false,
+      code: { regExp: linearRegExp },
+      formats: { 'repository-url': true },
+    });
   if (typeof schema === 'boolean') return fresh().compile(schema);
   if (!schema || typeof schema !== 'object') throw new Error('a schema is an object or a boolean');
   let fn = compiled.get(schema);

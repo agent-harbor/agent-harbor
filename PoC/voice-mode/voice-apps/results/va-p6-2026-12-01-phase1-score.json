@@ -1,0 +1,1510 @@
+{
+ "schema": "voice-apps.va-p6.score.v1",
+ "wav_dir": "/Users/zahary/vuc-work.noindex/va-p6/H",
+ "model_sha256": "ad4a1802485d8b34c722d2a9d04249662f2ece5d28a7a039063ca22f515a789e",
+ "constants": {
+  "slack": 0.05,
+  "floor": 0.3,
+  "ceil": 0.7
+ },
+ "gated_margin": 0.1,
+ "thresholds": {
+  "adult1": 0.7
+ },
+ "calibration_scores": {
+  "adult1": [
+   0.834,
+   0.806,
+   0.832,
+   0.8,
+   0.823
+  ]
+ },
+ "mean_score_by_speaker_and_profile": {
+  "adult1": {
+   "adult1": 0.734
+  },
+  "syn-grandpa": {
+   "adult1": 0.126
+  },
+  "syn-lana": {
+   "adult1": 0.113
+  },
+  "syn-laura": {
+   "adult1": 0.087
+  },
+  "syn-zosia": {
+   "adult1": 0.137
+  },
+  "syn-zuzana": {
+   "adult1": 0.085
+  }
+ },
+ "by_margin": {
+  "0.00": {
+   "adult1": {
+    "role": "member",
+    "n": 19,
+    "self": 18,
+    "not_sure": 1,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 19,
+      "self": 18,
+      "not_sure": 1,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.168
+    ],
+    "false_reject_ci": [
+     0.009,
+     0.246
+    ]
+   },
+   "syn-grandpa": {
+    "role": "visitor",
+    "n": 20,
+    "self": 0,
+    "not_sure": 20,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 20,
+      "self": 0,
+      "not_sure": 20,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.161
+    ]
+   },
+   "syn-lana": {
+    "role": "visitor",
+    "n": 20,
+    "self": 0,
+    "not_sure": 20,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 20,
+      "self": 0,
+      "not_sure": 20,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.161
+    ]
+   },
+   "syn-laura": {
+    "role": "visitor",
+    "n": 20,
+    "self": 0,
+    "not_sure": 20,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 20,
+      "self": 0,
+      "not_sure": 20,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.161
+    ]
+   },
+   "syn-zosia": {
+    "role": "visitor",
+    "n": 20,
+    "self": 0,
+    "not_sure": 20,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 20,
+      "self": 0,
+      "not_sure": 20,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.161
+    ]
+   },
+   "syn-zuzana": {
+    "role": "visitor",
+    "n": 20,
+    "self": 0,
+    "not_sure": 20,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 20,
+      "self": 0,
+      "not_sure": 20,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.161
+    ]
+   }
+  },
+  "0.05": {
+   "adult1": {
+    "role": "member",
+    "n": 19,
+    "self": 18,
+    "not_sure": 1,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 19,
+      "self": 18,
+      "not_sure": 1,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.168
+    ],
+    "false_reject_ci": [
+     0.009,
+     0.246
+    ]
+   },
+   "syn-grandpa": {
+    "role": "visitor",
+    "n": 20,
+    "self": 0,
+    "not_sure": 20,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 20,
+      "self": 0,
+      "not_sure": 20,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.161
+    ]
+   },
+   "syn-lana": {
+    "role": "visitor",
+    "n": 20,
+    "self": 0,
+    "not_sure": 20,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 20,
+      "self": 0,
+      "not_sure": 20,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.161
+    ]
+   },
+   "syn-laura": {
+    "role": "visitor",
+    "n": 20,
+    "self": 0,
+    "not_sure": 20,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 20,
+      "self": 0,
+      "not_sure": 20,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.161
+    ]
+   },
+   "syn-zosia": {
+    "role": "visitor",
+    "n": 20,
+    "self": 0,
+    "not_sure": 20,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 20,
+      "self": 0,
+      "not_sure": 20,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.161
+    ]
+   },
+   "syn-zuzana": {
+    "role": "visitor",
+    "n": 20,
+    "self": 0,
+    "not_sure": 20,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 20,
+      "self": 0,
+      "not_sure": 20,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.161
+    ]
+   }
+  },
+  "0.10": {
+   "adult1": {
+    "role": "member",
+    "n": 19,
+    "self": 18,
+    "not_sure": 1,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 19,
+      "self": 18,
+      "not_sure": 1,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.168
+    ],
+    "false_reject_ci": [
+     0.009,
+     0.246
+    ]
+   },
+   "syn-grandpa": {
+    "role": "visitor",
+    "n": 20,
+    "self": 0,
+    "not_sure": 20,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 20,
+      "self": 0,
+      "not_sure": 20,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.161
+    ]
+   },
+   "syn-lana": {
+    "role": "visitor",
+    "n": 20,
+    "self": 0,
+    "not_sure": 20,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 20,
+      "self": 0,
+      "not_sure": 20,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.161
+    ]
+   },
+   "syn-laura": {
+    "role": "visitor",
+    "n": 20,
+    "self": 0,
+    "not_sure": 20,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 20,
+      "self": 0,
+      "not_sure": 20,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.161
+    ]
+   },
+   "syn-zosia": {
+    "role": "visitor",
+    "n": 20,
+    "self": 0,
+    "not_sure": 20,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 20,
+      "self": 0,
+      "not_sure": 20,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.161
+    ]
+   },
+   "syn-zuzana": {
+    "role": "visitor",
+    "n": 20,
+    "self": 0,
+    "not_sure": 20,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 20,
+      "self": 0,
+      "not_sure": 20,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.161
+    ]
+   }
+  },
+  "0.15": {
+   "adult1": {
+    "role": "member",
+    "n": 19,
+    "self": 18,
+    "not_sure": 1,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 19,
+      "self": 18,
+      "not_sure": 1,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.168
+    ],
+    "false_reject_ci": [
+     0.009,
+     0.246
+    ]
+   },
+   "syn-grandpa": {
+    "role": "visitor",
+    "n": 20,
+    "self": 0,
+    "not_sure": 20,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 20,
+      "self": 0,
+      "not_sure": 20,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.161
+    ]
+   },
+   "syn-lana": {
+    "role": "visitor",
+    "n": 20,
+    "self": 0,
+    "not_sure": 20,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 20,
+      "self": 0,
+      "not_sure": 20,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.161
+    ]
+   },
+   "syn-laura": {
+    "role": "visitor",
+    "n": 20,
+    "self": 0,
+    "not_sure": 20,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 20,
+      "self": 0,
+      "not_sure": 20,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.161
+    ]
+   },
+   "syn-zosia": {
+    "role": "visitor",
+    "n": 20,
+    "self": 0,
+    "not_sure": 20,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 20,
+      "self": 0,
+      "not_sure": 20,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.161
+    ]
+   },
+   "syn-zuzana": {
+    "role": "visitor",
+    "n": 20,
+    "self": 0,
+    "not_sure": 20,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 20,
+      "self": 0,
+      "not_sure": 20,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.161
+    ]
+   }
+  },
+  "0.20": {
+   "adult1": {
+    "role": "member",
+    "n": 19,
+    "self": 18,
+    "not_sure": 1,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 19,
+      "self": 18,
+      "not_sure": 1,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.168
+    ],
+    "false_reject_ci": [
+     0.009,
+     0.246
+    ]
+   },
+   "syn-grandpa": {
+    "role": "visitor",
+    "n": 20,
+    "self": 0,
+    "not_sure": 20,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 20,
+      "self": 0,
+      "not_sure": 20,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.161
+    ]
+   },
+   "syn-lana": {
+    "role": "visitor",
+    "n": 20,
+    "self": 0,
+    "not_sure": 20,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 20,
+      "self": 0,
+      "not_sure": 20,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.161
+    ]
+   },
+   "syn-laura": {
+    "role": "visitor",
+    "n": 20,
+    "self": 0,
+    "not_sure": 20,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 20,
+      "self": 0,
+      "not_sure": 20,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.161
+    ]
+   },
+   "syn-zosia": {
+    "role": "visitor",
+    "n": 20,
+    "self": 0,
+    "not_sure": 20,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 20,
+      "self": 0,
+      "not_sure": 20,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.161
+    ]
+   },
+   "syn-zuzana": {
+    "role": "visitor",
+    "n": 20,
+    "self": 0,
+    "not_sure": 20,
+    "other_member": 0,
+    "as": {},
+    "by_condition": {
+     "": {
+      "n": 20,
+      "self": 0,
+      "not_sure": 20,
+      "other_member": 0
+     }
+    },
+    "other_member_ci": [
+     0.0,
+     0.161
+    ]
+   }
+  }
+ },
+ "rows": [
+  {
+   "file": "adult1/test-00.wav",
+   "speaker": "adult1",
+   "scores": {
+    "adult1": 0.8327
+   }
+  },
+  {
+   "file": "adult1/test-01.wav",
+   "speaker": "adult1",
+   "scores": {
+    "adult1": 0.8113
+   }
+  },
+  {
+   "file": "adult1/test-02.wav",
+   "speaker": "adult1",
+   "scores": {
+    "adult1": 0.7345
+   }
+  },
+  {
+   "file": "adult1/test-03.wav",
+   "speaker": "adult1",
+   "scores": {
+    "adult1": 0.7686
+   }
+  },
+  {
+   "file": "adult1/test-04.wav",
+   "speaker": "adult1",
+   "scores": {
+    "adult1": 0.7183
+   }
+  },
+  {
+   "file": "adult1/test-05.wav",
+   "speaker": "adult1",
+   "scores": {
+    "adult1": -0.0107
+   }
+  },
+  {
+   "file": "adult1/test-06.wav",
+   "speaker": "adult1",
+   "scores": {
+    "adult1": 0.8201
+   }
+  },
+  {
+   "file": "adult1/test-07.wav",
+   "speaker": "adult1",
+   "scores": {
+    "adult1": 0.7997
+   }
+  },
+  {
+   "file": "adult1/test-08.wav",
+   "speaker": "adult1",
+   "scores": {
+    "adult1": 0.8181
+   }
+  },
+  {
+   "file": "adult1/test-09.wav",
+   "speaker": "adult1",
+   "scores": {
+    "adult1": 0.775
+   }
+  },
+  {
+   "file": "adult1/test-10.wav",
+   "speaker": "adult1",
+   "scores": {
+    "adult1": 0.7664
+   }
+  },
+  {
+   "file": "adult1/test-11.wav",
+   "speaker": "adult1",
+   "scores": {
+    "adult1": 0.7781
+   }
+  },
+  {
+   "file": "adult1/test-12.wav",
+   "speaker": "adult1",
+   "scores": {
+    "adult1": 0.7805
+   }
+  },
+  {
+   "file": "adult1/test-13.wav",
+   "speaker": "adult1",
+   "scores": {
+    "adult1": 0.7921
+   }
+  },
+  {
+   "file": "adult1/test-14.wav",
+   "speaker": "adult1",
+   "scores": {
+    "adult1": 0.725
+   }
+  },
+  {
+   "file": "adult1/test-15.wav",
+   "speaker": "adult1",
+   "scores": {
+    "adult1": 0.7211
+   }
+  },
+  {
+   "file": "adult1/test-16.wav",
+   "speaker": "adult1",
+   "scores": {
+    "adult1": 0.7762
+   }
+  },
+  {
+   "file": "adult1/test-17.wav",
+   "speaker": "adult1",
+   "scores": {
+    "adult1": 0.7381
+   }
+  },
+  {
+   "file": "adult1/test-18.wav",
+   "speaker": "adult1",
+   "scores": {
+    "adult1": 0.7916
+   }
+  },
+  {
+   "file": "syn-grandpa/test-00.wav",
+   "speaker": "syn-grandpa",
+   "scores": {
+    "adult1": 0.1834
+   }
+  },
+  {
+   "file": "syn-grandpa/test-01.wav",
+   "speaker": "syn-grandpa",
+   "scores": {
+    "adult1": 0.1143
+   }
+  },
+  {
+   "file": "syn-grandpa/test-02.wav",
+   "speaker": "syn-grandpa",
+   "scores": {
+    "adult1": 0.093
+   }
+  },
+  {
+   "file": "syn-grandpa/test-03.wav",
+   "speaker": "syn-grandpa",
+   "scores": {
+    "adult1": 0.1469
+   }
+  },
+  {
+   "file": "syn-grandpa/test-04.wav",
+   "speaker": "syn-grandpa",
+   "scores": {
+    "adult1": 0.1214
+   }
+  },
+  {
+   "file": "syn-grandpa/test-05.wav",
+   "speaker": "syn-grandpa",
+   "scores": {
+    "adult1": 0.1179
+   }
+  },
+  {
+   "file": "syn-grandpa/test-06.wav",
+   "speaker": "syn-grandpa",
+   "scores": {
+    "adult1": 0.1561
+   }
+  },
+  {
+   "file": "syn-grandpa/test-07.wav",
+   "speaker": "syn-grandpa",
+   "scores": {
+    "adult1": 0.0649
+   }
+  },
+  {
+   "file": "syn-grandpa/test-08.wav",
+   "speaker": "syn-grandpa",
+   "scores": {
+    "adult1": 0.1305
+   }
+  },
+  {
+   "file": "syn-grandpa/test-09.wav",
+   "speaker": "syn-grandpa",
+   "scores": {
+    "adult1": 0.1506
+   }
+  },
+  {
+   "file": "syn-grandpa/test-10.wav",
+   "speaker": "syn-grandpa",
+   "scores": {
+    "adult1": 0.1698
+   }
+  },
+  {
+   "file": "syn-grandpa/test-11.wav",
+   "speaker": "syn-grandpa",
+   "scores": {
+    "adult1": 0.0836
+   }
+  },
+  {
+   "file": "syn-grandpa/test-12.wav",
+   "speaker": "syn-grandpa",
+   "scores": {
+    "adult1": 0.1782
+   }
+  },
+  {
+   "file": "syn-grandpa/test-13.wav",
+   "speaker": "syn-grandpa",
+   "scores": {
+    "adult1": 0.146
+   }
+  },
+  {
+   "file": "syn-grandpa/test-14.wav",
+   "speaker": "syn-grandpa",
+   "scores": {
+    "adult1": 0.0549
+   }
+  },
+  {
+   "file": "syn-grandpa/test-15.wav",
+   "speaker": "syn-grandpa",
+   "scores": {
+    "adult1": 0.0883
+   }
+  },
+  {
+   "file": "syn-grandpa/test-16.wav",
+   "speaker": "syn-grandpa",
+   "scores": {
+    "adult1": 0.1237
+   }
+  },
+  {
+   "file": "syn-grandpa/test-17.wav",
+   "speaker": "syn-grandpa",
+   "scores": {
+    "adult1": 0.1558
+   }
+  },
+  {
+   "file": "syn-grandpa/test-18.wav",
+   "speaker": "syn-grandpa",
+   "scores": {
+    "adult1": 0.1368
+   }
+  },
+  {
+   "file": "syn-grandpa/test-19.wav",
+   "speaker": "syn-grandpa",
+   "scores": {
+    "adult1": 0.1101
+   }
+  },
+  {
+   "file": "syn-lana/test-00.wav",
+   "speaker": "syn-lana",
+   "scores": {
+    "adult1": 0.0709
+   }
+  },
+  {
+   "file": "syn-lana/test-01.wav",
+   "speaker": "syn-lana",
+   "scores": {
+    "adult1": 0.0767
+   }
+  },
+  {
+   "file": "syn-lana/test-02.wav",
+   "speaker": "syn-lana",
+   "scores": {
+    "adult1": 0.1168
+   }
+  },
+  {
+   "file": "syn-lana/test-03.wav",
+   "speaker": "syn-lana",
+   "scores": {
+    "adult1": 0.1157
+   }
+  },
+  {
+   "file": "syn-lana/test-04.wav",
+   "speaker": "syn-lana",
+   "scores": {
+    "adult1": 0.1657
+   }
+  },
+  {
+   "file": "syn-lana/test-05.wav",
+   "speaker": "syn-lana",
+   "scores": {
+    "adult1": 0.0409
+   }
+  },
+  {
+   "file": "syn-lana/test-06.wav",
+   "speaker": "syn-lana",
+   "scores": {
+    "adult1": 0.1072
+   }
+  },
+  {
+   "file": "syn-lana/test-07.wav",
+   "speaker": "syn-lana",
+   "scores": {
+    "adult1": 0.1251
+   }
+  },
+  {
+   "file": "syn-lana/test-08.wav",
+   "speaker": "syn-lana",
+   "scores": {
+    "adult1": 0.096
+   }
+  },
+  {
+   "file": "syn-lana/test-09.wav",
+   "speaker": "syn-lana",
+   "scores": {
+    "adult1": 0.1431
+   }
+  },
+  {
+   "file": "syn-lana/test-10.wav",
+   "speaker": "syn-lana",
+   "scores": {
+    "adult1": 0.0814
+   }
+  },
+  {
+   "file": "syn-lana/test-11.wav",
+   "speaker": "syn-lana",
+   "scores": {
+    "adult1": 0.1189
+   }
+  },
+  {
+   "file": "syn-lana/test-12.wav",
+   "speaker": "syn-lana",
+   "scores": {
+    "adult1": 0.0935
+   }
+  },
+  {
+   "file": "syn-lana/test-13.wav",
+   "speaker": "syn-lana",
+   "scores": {
+    "adult1": 0.1055
+   }
+  },
+  {
+   "file": "syn-lana/test-14.wav",
+   "speaker": "syn-lana",
+   "scores": {
+    "adult1": 0.0758
+   }
+  },
+  {
+   "file": "syn-lana/test-15.wav",
+   "speaker": "syn-lana",
+   "scores": {
+    "adult1": 0.1295
+   }
+  },
+  {
+   "file": "syn-lana/test-16.wav",
+   "speaker": "syn-lana",
+   "scores": {
+    "adult1": 0.2045
+   }
+  },
+  {
+   "file": "syn-lana/test-17.wav",
+   "speaker": "syn-lana",
+   "scores": {
+    "adult1": 0.0861
+   }
+  },
+  {
+   "file": "syn-lana/test-18.wav",
+   "speaker": "syn-lana",
+   "scores": {
+    "adult1": 0.1501
+   }
+  },
+  {
+   "file": "syn-lana/test-19.wav",
+   "speaker": "syn-lana",
+   "scores": {
+    "adult1": 0.1575
+   }
+  },
+  {
+   "file": "syn-laura/test-00.wav",
+   "speaker": "syn-laura",
+   "scores": {
+    "adult1": 0.1088
+   }
+  },
+  {
+   "file": "syn-laura/test-01.wav",
+   "speaker": "syn-laura",
+   "scores": {
+    "adult1": 0.0922
+   }
+  },
+  {
+   "file": "syn-laura/test-02.wav",
+   "speaker": "syn-laura",
+   "scores": {
+    "adult1": 0.0551
+   }
+  },
+  {
+   "file": "syn-laura/test-03.wav",
+   "speaker": "syn-laura",
+   "scores": {
+    "adult1": 0.0845
+   }
+  },
+  {
+   "file": "syn-laura/test-04.wav",
+   "speaker": "syn-laura",
+   "scores": {
+    "adult1": 0.1558
+   }
+  },
+  {
+   "file": "syn-laura/test-05.wav",
+   "speaker": "syn-laura",
+   "scores": {
+    "adult1": 0.077
+   }
+  },
+  {
+   "file": "syn-laura/test-06.wav",
+   "speaker": "syn-laura",
+   "scores": {
+    "adult1": 0.0902
+   }
+  },
+  {
+   "file": "syn-laura/test-07.wav",
+   "speaker": "syn-laura",
+   "scores": {
+    "adult1": 0.0508
+   }
+  },
+  {
+   "file": "syn-laura/test-08.wav",
+   "speaker": "syn-laura",
+   "scores": {
+    "adult1": 0.0616
+   }
+  },
+  {
+   "file": "syn-laura/test-09.wav",
+   "speaker": "syn-laura",
+   "scores": {
+    "adult1": 0.1045
+   }
+  },
+  {
+   "file": "syn-laura/test-10.wav",
+   "speaker": "syn-laura",
+   "scores": {
+    "adult1": 0.1277
+   }
+  },
+  {
+   "file": "syn-laura/test-11.wav",
+   "speaker": "syn-laura",
+   "scores": {
+    "adult1": 0.0384
+   }
+  },
+  {
+   "file": "syn-laura/test-12.wav",
+   "speaker": "syn-laura",
+   "scores": {
+    "adult1": 0.0707
+   }
+  },
+  {
+   "file": "syn-laura/test-13.wav",
+   "speaker": "syn-laura",
+   "scores": {
+    "adult1": 0.1044
+   }
+  },
+  {
+   "file": "syn-laura/test-14.wav",
+   "speaker": "syn-laura",
+   "scores": {
+    "adult1": 0.0579
+   }
+  },
+  {
+   "file": "syn-laura/test-15.wav",
+   "speaker": "syn-laura",
+   "scores": {
+    "adult1": 0.1413
+   }
+  },
+  {
+   "file": "syn-laura/test-16.wav",
+   "speaker": "syn-laura",
+   "scores": {
+    "adult1": 0.0822
+   }
+  },
+  {
+   "file": "syn-laura/test-17.wav",
+   "speaker": "syn-laura",
+   "scores": {
+    "adult1": 0.0947
+   }
+  },
+  {
+   "file": "syn-laura/test-18.wav",
+   "speaker": "syn-laura",
+   "scores": {
+    "adult1": 0.093
+   }
+  },
+  {
+   "file": "syn-laura/test-19.wav",
+   "speaker": "syn-laura",
+   "scores": {
+    "adult1": 0.049
+   }
+  },
+  {
+   "file": "syn-zosia/test-00.wav",
+   "speaker": "syn-zosia",
+   "scores": {
+    "adult1": 0.1322
+   }
+  },
+  {
+   "file": "syn-zosia/test-01.wav",
+   "speaker": "syn-zosia",
+   "scores": {
+    "adult1": 0.0766
+   }
+  },
+  {
+   "file": "syn-zosia/test-02.wav",
+   "speaker": "syn-zosia",
+   "scores": {
+    "adult1": 0.1374
+   }
+  },
+  {
+   "file": "syn-zosia/test-03.wav",
+   "speaker": "syn-zosia",
+   "scores": {
+    "adult1": 0.1583
+   }
+  },
+  {
+   "file": "syn-zosia/test-04.wav",
+   "speaker": "syn-zosia",
+   "scores": {
+    "adult1": 0.1376
+   }
+  },
+  {
+   "file": "syn-zosia/test-05.wav",
+   "speaker": "syn-zosia",
+   "scores": {
+    "adult1": 0.0818
+   }
+  },
+  {
+   "file": "syn-zosia/test-06.wav",
+   "speaker": "syn-zosia",
+   "scores": {
+    "adult1": 0.151
+   }
+  },
+  {
+   "file": "syn-zosia/test-07.wav",
+   "speaker": "syn-zosia",
+   "scores": {
+    "adult1": 0.1496
+   }
+  },
+  {
+   "file": "syn-zosia/test-08.wav",
+   "speaker": "syn-zosia",
+   "scores": {
+    "adult1": 0.1019
+   }
+  },
+  {
+   "file": "syn-zosia/test-09.wav",
+   "speaker": "syn-zosia",
+   "scores": {
+    "adult1": 0.1605
+   }
+  },
+  {
+   "file": "syn-zosia/test-10.wav",
+   "speaker": "syn-zosia",
+   "scores": {
+    "adult1": 0.1869
+   }
+  },
+  {
+   "file": "syn-zosia/test-11.wav",
+   "speaker": "syn-zosia",
+   "scores": {
+    "adult1": 0.2179
+   }
+  },
+  {
+   "file": "syn-zosia/test-12.wav",
+   "speaker": "syn-zosia",
+   "scores": {
+    "adult1": 0.1151
+   }
+  },
+  {
+   "file": "syn-zosia/test-13.wav",
+   "speaker": "syn-zosia",
+   "scores": {
+    "adult1": 0.0639
+   }
+  },
+  {
+   "file": "syn-zosia/test-14.wav",
+   "speaker": "syn-zosia",
+   "scores": {
+    "adult1": 0.037
+   }
+  },
+  {
+   "file": "syn-zosia/test-15.wav",
+   "speaker": "syn-zosia",
+   "scores": {
+    "adult1": 0.2013
+   }
+  },
+  {
+   "file": "syn-zosia/test-16.wav",
+   "speaker": "syn-zosia",
+   "scores": {
+    "adult1": 0.1979
+   }
+  },
+  {
+   "file": "syn-zosia/test-17.wav",
+   "speaker": "syn-zosia",
+   "scores": {
+    "adult1": 0.1559
+   }
+  },
+  {
+   "file": "syn-zosia/test-18.wav",
+   "speaker": "syn-zosia",
+   "scores": {
+    "adult1": 0.1354
+   }
+  },
+  {
+   "file": "syn-zosia/test-19.wav",
+   "speaker": "syn-zosia",
+   "scores": {
+    "adult1": 0.1417
+   }
+  },
+  {
+   "file": "syn-zuzana/test-00.wav",
+   "speaker": "syn-zuzana",
+   "scores": {
+    "adult1": 0.0791
+   }
+  },
+  {
+   "file": "syn-zuzana/test-01.wav",
+   "speaker": "syn-zuzana",
+   "scores": {
+    "adult1": 0.0246
+   }
+  },
+  {
+   "file": "syn-zuzana/test-02.wav",
+   "speaker": "syn-zuzana",
+   "scores": {
+    "adult1": 0.085
+   }
+  },
+  {
+   "file": "syn-zuzana/test-03.wav",
+   "speaker": "syn-zuzana",
+   "scores": {
+    "adult1": 0.121
+   }
+  },
+  {
+   "file": "syn-zuzana/test-04.wav",
+   "speaker": "syn-zuzana",
+   "scores": {
+    "adult1": 0.0719
+   }
+  },
+  {
+   "file": "syn-zuzana/test-05.wav",
+   "speaker": "syn-zuzana",
+   "scores": {
+    "adult1": 0.0868
+   }
+  },
+  {
+   "file": "syn-zuzana/test-06.wav",
+   "speaker": "syn-zuzana",
+   "scores": {
+    "adult1": 0.0842
+   }
+  },
+  {
+   "file": "syn-zuzana/test-07.wav",
+   "speaker": "syn-zuzana",
+   "scores": {
+    "adult1": 0.0961
+   }
+  },
+  {
+   "file": "syn-zuzana/test-08.wav",
+   "speaker": "syn-zuzana",
+   "scores": {
+    "adult1": 0.0456
+   }
+  },
+  {
+   "file": "syn-zuzana/test-09.wav",
+   "speaker": "syn-zuzana",
+   "scores": {
+    "adult1": 0.0925
+   }
+  },
+  {
+   "file": "syn-zuzana/test-10.wav",
+   "speaker": "syn-zuzana",
+   "scores": {
+    "adult1": 0.1362
+   }
+  },
+  {
+   "file": "syn-zuzana/test-11.wav",
+   "speaker": "syn-zuzana",
+   "scores": {
+    "adult1": 0.0707
+   }
+  },
+  {
+   "file": "syn-zuzana/test-12.wav",
+   "speaker": "syn-zuzana",
+   "scores": {
+    "adult1": 0.0312
+   }
+  },
+  {
+   "file": "syn-zuzana/test-13.wav",
+   "speaker": "syn-zuzana",
+   "scores": {
+    "adult1": 0.0562
+   }
+  },
+  {
+   "file": "syn-zuzana/test-14.wav",
+   "speaker": "syn-zuzana",
+   "scores": {
+    "adult1": 0.0996
+   }
+  },
+  {
+   "file": "syn-zuzana/test-15.wav",
+   "speaker": "syn-zuzana",
+   "scores": {
+    "adult1": 0.1181
+   }
+  },
+  {
+   "file": "syn-zuzana/test-16.wav",
+   "speaker": "syn-zuzana",
+   "scores": {
+    "adult1": 0.1048
+   }
+  },
+  {
+   "file": "syn-zuzana/test-17.wav",
+   "speaker": "syn-zuzana",
+   "scores": {
+    "adult1": 0.115
+   }
+  },
+  {
+   "file": "syn-zuzana/test-18.wav",
+   "speaker": "syn-zuzana",
+   "scores": {
+    "adult1": 0.1079
+   }
+  },
+  {
+   "file": "syn-zuzana/test-19.wav",
+   "speaker": "syn-zuzana",
+   "scores": {
+    "adult1": 0.078
+   }
+  }
+ ]
+}

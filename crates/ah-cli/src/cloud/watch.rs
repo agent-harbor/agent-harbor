@@ -121,7 +121,7 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-fn host_name() -> String {
+pub(super) fn host_name() -> String {
     let host = gethostname::gethostname().to_string_lossy().trim().to_owned();
     if host.is_empty() {
         "unknown-host".to_owned()
@@ -487,6 +487,7 @@ async fn run_pass(
     let mut planned: Vec<Planned> = Vec::new();
     let mut records: Vec<CloudSessionRecord> = Vec::new();
     let mut batches: BTreeSet<String> = BTreeSet::new();
+    let mut readings = Vec::new();
     for session in &walk.sessions {
         let local = registry.get_local(&session.id).await.map_err(|e| ctx.fail_registry(&e))?;
         let batch_id = local.as_ref().map(|l| l.batch_id.clone()).filter(|b| !b.is_empty());
@@ -498,12 +499,14 @@ async fn run_pass(
         let mut derived = derive_state(session, &EventFacts::default());
         let mut facts = EventFacts::default();
         let mut newest_seq = None;
+        let mut page_events = Vec::new();
         if needs_events(prev, derived.state, last_event_at_ms) {
             match client.events_page(&session.id, SortOrder::Desc, None, None).await {
                 Ok(page) => {
                     facts = EventFacts::from_events(&page.data);
                     newest_seq = page.data.iter().filter_map(|e| e.sequence_num).max();
                     derived = derive_state(session, &facts);
+                    page_events = page.data;
                 }
                 // One session's events failing does not stop the pass: its
                 // state stays the one the list gives.
@@ -514,6 +517,14 @@ async fn run_pass(
         }
         let label = account.for_session(local.as_ref());
         let record = record_of(session, &derived, &label, newest_seq, local.as_ref());
+        // The page's newest rate-limit event is a usage reading of the
+        // session's account (CLD-M3, spec § Usage readings).
+        readings.extend(super::launch::reading_of_events(
+            &record.account,
+            &session.id,
+            &page_events,
+            &settings.host,
+        ));
         let reading = facts
             .latest_rate_limit
             .as_ref()
@@ -576,6 +587,7 @@ async fn run_pass(
     // The registry first, so batch completion reads this pass's states.
     let sharing = registry.record_all(&records).await.map_err(|e| ctx.fail_registry(&e))?;
     warn_unshared(&sharing);
+    super::launch::record_readings(registry, readings).await;
     let mut batch_events = Vec::new();
     for batch in &batches {
         let members = registry

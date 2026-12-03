@@ -53,6 +53,7 @@ fn test_feedback_contract_round_trips_all_types() {
 
     let create_variants = [
         CreateFeedbackRequest {
+            questions: None,
             feedback_type: FeedbackType::Question,
             question: "What should the agent do next?".to_string(),
             options: None,
@@ -65,6 +66,7 @@ fn test_feedback_contract_round_trips_all_types() {
             origin: None,
         },
         CreateFeedbackRequest {
+            questions: None,
             feedback_type: FeedbackType::Options,
             question: "Pick a branch".to_string(),
             options: Some(options.clone()),
@@ -77,6 +79,7 @@ fn test_feedback_contract_round_trips_all_types() {
             origin: None,
         },
         CreateFeedbackRequest {
+            questions: None,
             feedback_type: FeedbackType::Confirmation,
             question: "Approve the patch?".to_string(),
             options: None,
@@ -89,6 +92,7 @@ fn test_feedback_contract_round_trips_all_types() {
             origin: None,
         },
         CreateFeedbackRequest {
+            questions: None,
             feedback_type: FeedbackType::Information,
             question: "Build completed.".to_string(),
             options: None,
@@ -101,6 +105,7 @@ fn test_feedback_contract_round_trips_all_types() {
             origin: None,
         },
         CreateFeedbackRequest {
+            questions: None,
             feedback_type: FeedbackType::CustomForm,
             question: "Fill in deployment metadata.".to_string(),
             options: None,
@@ -124,6 +129,7 @@ fn test_feedback_contract_round_trips_all_types() {
     }
 
     let response = FeedbackResponse {
+        questions: None,
         id: "fb-1".to_string(),
         task_id: "task-1".to_string(),
         session_id: Some("session-1".to_string()),
@@ -321,6 +327,7 @@ fn test_an_anchor_is_representable_on_both_the_request_and_the_response() {
         derived: None,
     }];
     let create = CreateFeedbackRequest {
+        questions: None,
         feedback_type: FeedbackType::Options,
         question: "Which layout, and what is wrong with it?".to_string(),
         options: Some(options.clone()),
@@ -415,6 +422,7 @@ fn test_an_anchor_is_representable_on_both_the_request_and_the_response() {
 
     // Hop 3: the recorded feedback the agent reads.
     let recorded = FeedbackResponse {
+        questions: None,
         id: "fb-1".to_string(),
         task_id: "task-1".to_string(),
         session_id: Some("session-1".to_string()),
@@ -870,6 +878,7 @@ fn test_a_pending_request_carries_the_set_of_answers_being_explored() {
     });
 
     let request = FeedbackResponse {
+        questions: None,
         id: "fb-speculate".to_string(),
         task_id: "task-1".to_string(),
         session_id: None,

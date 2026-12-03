@@ -32,6 +32,7 @@ class Edit(unittest.TestCase):
         groups = m.edit_groups(qs, {"Q-2"}, 6)
         self.assertEqual([(p, [q["id"] for q in g]) for p, g in groups],
                          [("agent-harbor", ["Q-1"]), ("reprobuild-pm", ["Q-5"])])
+        self.assertEqual([q["id"] for q in m.answered(index, "", {"Q-1"})], ["Q-2", "Q-3", "Q-5"])
         self.assertEqual(len(m.edit_groups([{"id": f"Q-{i}", "project": "p"} for i in range(7)], set(), 3)), 3)
 
     def test_write_edit_carries_the_decisions_and_the_findings_they_block(self):
@@ -45,9 +46,11 @@ class Edit(unittest.TestCase):
             fs.seed(rows, "r1", {"c": [{"title": "T", "severity": "HIGH"}, {"title": "U", "severity": "LOW"}]}, set())
             fs.ingest(rows, [{"cluster": "c", "title": "T", "state": "awaiting-decision", "ref": "Q-1"},
                              {"cluster": "c", "title": "U", "state": "awaiting-decision", "ref": "Q-9"}], ["r1"])
+            (q / "Q-1.md").write_text("answer\nSources: re5/new:1")
+            fs.ingest(rows, [{"cluster": "c", "title": "U", "state": "awaiting-decision", "ref": "re5/new:1"}], ["r1"])
             d = m.write_edit(t / "out", "p", [{"id": "Q-1", "project": "p"}], q, rows, ["r1"])
             cand = json.loads((d / "candidates.json").read_text())
-            self.assertEqual([f["title"] for f in cand["file_first"]], ["t"])
+            self.assertEqual([f["title"] for f in cand["file_first"]], ["t", "u"])
             self.assertTrue((d / "decisions" / "Q-1.md").is_file())
 
 

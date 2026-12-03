@@ -1318,7 +1318,7 @@ variant uniformly.
 - [Manager-Agent.md](Manager-Agent.md) — the manager agent role the
   personal-assistant variant inherits from.
 - [CLI.md](CLI.md) — the `ah manager` command surface.
-- [WebUI-PRD.md](WebUI-PRD.md) — the AccountMenu chat-channels presence
+- [WebUI-PRD.md](WebUI-PRD.md) — the account menu's chat-channels presence (to be built into the hamburger menu)
   surface + the workspace-settings chat-room connect surface.
 - [Multi-Participant-Sessions.md](Multi-Participant-Sessions.md) — how a resolved
   channel sender becomes an attributed `ChannelParticipant` when its message is

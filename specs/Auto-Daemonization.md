@@ -1358,7 +1358,12 @@ So the daemon binds itself to its test run
   normally drops its temporary home, and its daemon goes with it while the
   suite runs on. A directory is watched only from the first poll that finds
   it, so a daemon that creates its home is not taken for one whose home went
-  away.
+  away. A directory found again with another identity (device and inode, on
+  Unix) was removed and created again between two polls, and counts as
+  removed: a daemon that keeps writing into its home re-creates it within the
+  poll interval, and on 2026-12-03 ten test daemons outlived their tests by
+  17 hours that way
+  (`issues/2026-12-03-test-daemons-signed-in-to-the-production-hub-through-the-hosts-managed-config-security.org`).
 
 The shutdown is the graceful one above, entered as if a signal had arrived
 (its reason is logged as `test-run owner gone` or `test home removed`). The
@@ -1588,6 +1593,24 @@ This preserves the "agents run in the foreground of the terminal that
 launched them" expectation. The daemon is **invisible** to the user
 during normal terminal use; it is just where bookkeeping happens.
 
+A **supervised** launch does not take steps 3 and 4: the CLI asks the daemon
+to launch the session, and the daemon commits the launch obligation, starts
+and owns the session's runner, and answers once the agent is live; the CLI
+then becomes the session's viewer through the handle in the daemon's reply
+(`ah session attach --launched <id>`). The request is the control RPC's
+`LaunchSupervisedSession`; any process of the user may send it, and a
+sub-session's agent under its parent's authority. A daemon too old to serve
+it is replaced through the discovery and on-demand spawn below; when it
+cannot be, the CLI refuses the supervised launch and never falls back to an
+unsupervised one
+([Agent-Session-Supervision.md §3.2](Agent-Session-Supervision.md#32-the-daemon-launches-supervised-sessions),
+operator decisions 2026-11-25 and 2026-11-26;
+[Live-Upgrades.md § Who starts the runner](Live-Upgrades.md#who-starts-the-runner)).
+The discovery and on-demand spawn below are how it reaches the daemon.
+_Amendment (Agent Session Supervision M4 P3, 2026-11-25; the request,
+callers, handle and older-daemon behaviour recorded from the operator
+decision of 2026-11-26, M4 P3b)._
+
 **(b) Daemon-spawned (for WebUI/GUI-initiated tasks):**
 
 When the user creates a task from the WebUI, there is no inheriting
@@ -1668,6 +1691,17 @@ reconnect, so it decides in this order:
    orchestration event of kind `daemon_restart_stopped`, which marks
    the stop as the start's own. A session whose agent's exit is
    recorded is stopped without the mark.
+
+   _Proposed amendment 2026-11-30 (issue
+   `2026-11-29-a-session-launched-while-the-daemon-starts-is-marked-interrupted-by-the-startup-grace-even-after-it-failed`):
+   the sessions "awaiting their recorder" are those whose recordings
+   the start found before it served anything: before its REST API
+   answers and before it accepts a recorder. The REST API answers
+   seconds before the recording aggregator is built on a slow host, and
+   a session launched in between (a task posted as soon as `/healthz`
+   answers) is not left over from a previous run: the grace does not
+   judge it._
+
 3. A recorder that registers later (either connection) for a session
    whose latest status is such a marked stop adopts it. The daemon
    records a `running` status event and sets the row `running` with no
@@ -1877,6 +1911,13 @@ is worse than a late first one. The three fields:
 Both renderings are built from one list of follow-ups, so a follow-up added to
 the block and forgotten in the payload — a person and an agent told different
 things about how to reach the same run — is not expressible.
+
+A launching command may add fields of its own to the payload, beside the three
+above and never replacing them, so that its `--json` caller still reads one
+document. A seeded `ah session new --seed-from` adds `seededFrom` (the import
+record) and `coverage` (the import's coverage)
+([Persistent Agents → Seeding a session](Persistent-Agents.md#seeding-a-session)).
+_Approved 2026-12-01 by ZK (where --json reports a seed's coverage)._
 
 The diagnostic line is deliberately **absent** from the payload. It is not part
 of the advertised interface, as above, and the detached log it names is listed as

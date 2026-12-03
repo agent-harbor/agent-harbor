@@ -86,7 +86,9 @@ controls. `custom_form` REQUIRES a content directory with at minimum an
 
 ### Related options
 
-☐ Approved 2026-11-27 by ZK (ah-manager-questions q2); not built.
+☐ Approved 2026-11-27 by ZK (ah-manager-questions q2); built for the server, the WebUI and the
+CLI, not yet for the TUI, chat or voice. The 2026-12-02 amendments (the headline, the option
+limit, partial answers, the matrix rule, `show`): _Approved 2026-12-02 by ZK (ah-manager-questions q4)._
 [milestones/2026-11-27-AH-Manager-Questions.milestones.org](../milestones/2026-11-27-AH-Manager-Questions.milestones.org)
 MQ5. The operator: "how the manager prenents a tree or matrix of interconnected options. Our
 own UI may be more sophisticated to what is currently being implemneted in the terminal agent
@@ -101,6 +103,10 @@ and its options, each option a `label` and a `description`. One optional field r
 
 - **`requires`** on an option: the choices it needs, as `"<header>: <label>"`, or a list of
   them when any one will do. The option can be chosen only when such a choice is made.
+
+A request with `questions` needs no top-level `question`: its headline is the first
+question's text. A question offers at most 26 options, so the CLI can letter them. A request
+carries `options` or `questions`, not both.
 
 ```json
 {
@@ -130,7 +136,8 @@ Everything else happens behind that surface:
 
 - **The server** reads the `requires` as constraints and refuses (`400`) a request in which
   some option can never be chosen, naming it. It checks each response against them and
-  refuses one that breaks them, naming the requirement. The response gives the chosen
+  refuses one that breaks them, naming the requirement. A response answers at least one
+  question and may leave the others unanswered. The response gives the chosen
   labels per header: `{ "answers": { "<header>": ["<label>", ...] } }`.
 - **The WebUI** draws the questions as one decision:
   - An option whose requirement is not met looks unavailable (`aria-disabled`, still
@@ -147,16 +154,22 @@ Everything else happens behind that surface:
     cell is one choice of both answers, named "<row label> × <column label>". Arrow keys move
     between cells and skip the ones that cannot be chosen. The matrix is drawn only when it
     fits the form's width; otherwise, and always below 600 px, the two questions are asked in
-    order. With `multiSelect` on either question the matrix is not used.
+    order. The matrix is used only for two single-select questions, and a question is part
+    of at most one matrix.
   - Revealed questions follow `ui.motion` and `ui.motionSpeed`, and the form's height
     changes use the shared size-change helper
     ([Design-System.md → Motion](Design-System/Design-System.md#motion)).
   - Each option's description (its implications) and its links show beside it. A
     workspace path opens in the files sidebar
-    ([WebUI-Terminal-Links.md → TLINK-AREQ3](WebUI-Terminal-Links.md)).
+    ([WebUI-Terminal-Links.md → TLINK-AREQ3](WebUI-Terminal-Links.md)). A description is not
+    session activity, so the server sends no link spans for it: the WebUI resolves its paths
+    with the terminal's resolver and draws them with the activity feed's link renderer. This is
+    the one place the WebUI finds paths in text itself
+    ([Clickable-Identifiers.md → CLK-AREQ9](Clickable-Identifiers.md)).
 - **The CLI, the TUI, chat channels and voice** ask the questions in order as numbered
   questions with lettered options. An option's requirement is read as part of its
-  description, and a question with no option available is skipped.
+  description, and a question with no option available is skipped. `ah feedback show`,
+  which asks nothing, lists every question with its requirements.
 - **Why this shape.** Prior art informed it without settling it.
   - The terminal agents' question tools ask flat, independent questions: Claude Code's
     `AskUserQuestion` asks 1–4 questions of 2–4 options
@@ -841,6 +854,80 @@ form the short path, without hiding plain HTML:
   its fields and submits the typed values; the Storybook examples are built
   from the templates.
 
+### The portable subset: forms that render without a browser
+
+☐ Proposed (operator, 2026-12-02: "We can potentially limit the complexity of
+the agent harbor HTML forms to a subset of HTML for which we can implement a
+fast renderer.").
+
+A custom form targets a **portable subset** of HTML and CSS, so that a client
+with no browser engine can render it natively: a native desktop or mobile
+application, a terminal client, or any client that wants a form on screen
+without starting a web view. Such a client translates a portable form into its
+own controls, so the form appears as fast as the rest of its screen and
+looks like the client.
+
+The subset is the feedback kit plus static content, with no script of the
+form's own:
+
+- **Elements.**
+  - Text and structure: `div`, `section`, `header`, `footer`, `p`, `h1`–`h6`,
+    `span`, `strong`, `em`, `code`, `pre`, `blockquote`, `ul`, `ol`, `li`,
+    `dl`, `dt`, `dd`, `hr`, `br`, `details`, `summary`, `figure`,
+    `figcaption`.
+  - Tables: `table`, `thead`, `tbody`, `tr`, `th`, `td`.
+  - Media: `img`, whose source is a file of the content directory or a
+    `data:` URL; `a`, which opens outside the form.
+  - Controls: `form`, `label`, `fieldset`, `legend`, `input` of type `text`,
+    `number`, `range`, `checkbox`, `radio`, `email`, `url` and `date`,
+    `select`, `option`, `textarea`, and `button` with `data-ah-submit`.
+- **Attributes.** `name`, `value`, `type`, `min`, `max`, `step`, `checked`,
+  `selected`, `multiple`, `placeholder`, `required`, `data-ah-required`,
+  `data-ah-submit`, `id`, `for`, `class`, `alt`, `src`, `href`, `colspan`,
+  `rowspan`, `open`, `style`.
+- **CSS.** The kit stylesheet, its layout classes and its `--ah-*` tokens.
+  Author CSS, in a `<style>` element or a `style` attribute, is limited to:
+  - display (`block`, `inline`, `flex`, `grid`, `none`), flex and grid
+    layout, `gap`;
+  - the box model (`margin`, `padding`, `border`, `width`, `height` and their
+    minimum and maximum);
+  - `color`, `background-color`, `border-radius`;
+  - font size, weight and style, `text-align`, `line-height`;
+  - `var()` references to the kit's tokens.
+
+  Selectors are element, class and id selectors and their descendant and
+  child combinations. There are no `@import` rules, animations, transitions,
+  fixed or absolute positioning, or pseudo-elements.
+
+- **Charts.** A chart is written declaratively, as
+  `<figure data-ah-chart='{"type": ..., "x": ..., "series": [...]}'>`
+  with the spec of `AhFeedback.chart`, so a portable form needs no script to
+  plot data.
+
+**The definition lives here, and a validator applies it.** The server serves
+the subset as a machine-readable allowlist (`GET
+/api/v1/feedback-portable-subset.json`) and validates a request's content
+directory against it on creation. It records `portable: true`, or `false`
+with the first violations (element, attribute, property or selector, with
+the file and line). The fork that authors a form targets the subset by
+default and runs the validator before creating the request
+([Who authors a custom form](#who-authors-a-custom-form-a-forked-sub-agent)).
+
+**A form outside the subset still works in the WebUI.** Content that needs
+more, such as a live preview in a nested iframe or a form with behaviour the
+declarative fields cannot express, is allowed. It is marked `portable: false`,
+and a client without a browser engine shows its title and prompt with an
+action that opens it in the WebUI. The request's create call returns the
+violations, so an author who meant to stay portable sees why it did not.
+
+The WebUI keeps rendering every form in its sandboxed iframe, portable or
+not; nothing in this subsection changes how the WebUI renders a form.
+
+_Observed by:_ every kit template validates as portable; a test form using
+each element, attribute and CSS property of the allowlist validates as
+portable, and adding a script element, a disallowed property or a disallowed
+selector makes it non-portable, with that violation reported.
+
 ### Who authors a custom form: a forked sub-agent
 
 ☐ Proposed (operator, 2026-11-19: "the guidance should be that custom form
@@ -855,7 +942,9 @@ request), it does not author the content itself:
 2. The fork receives the kit's reference (`feedback-kit.md`) and the
    templates.
 3. The fork writes the content directory, checks it, and creates the request.
-   To check it, the fork renders the content in a headless browser and reviews
+   It targets the portable subset
+   ([The portable subset](#the-portable-subset-forms-that-render-without-a-browser))
+   and runs its validator unless the form needs more. To check the rendering, the fork renders the content in a headless browser and reviews
    the screenshots, the loop of
    [ah-lib/guides/Visual-Design-Iteration.md](../ah-lib/guides/Visual-Design-Iteration.md).
 4. The fork returns the request id to the parent. The parent waits for the
@@ -1066,9 +1155,15 @@ Content-Type: application/json
   "createdAt": "2026-05-12T10:00:00Z",
   "expiresAt": "2026-05-13T10:00:00Z",
   "origin": { "channel": "launcher" },        // the channel recorded on the request
-  "delivery": { "channel": "launcher", "mode": "request", "needs": [...], "unmet": [], "link": "...", "state": "delivered", ... }
+  "delivery": { "channel": "launcher", "mode": "request", "needs": [...], "unmet": [], "link": "...", "state": "delivered", ... },
+  "portable"?: { "conforms": false, "violations": [{ "file": "index.html", "line": 12, "kind": "element", "name": "script" }] }
 }
 ```
+
+☐ `portable` (proposed, not built) is present when the request has a content
+directory. It reports whether the content conforms to the portable subset
+([The portable subset](#the-portable-subset-forms-that-render-without-a-browser)),
+and the first violations when it does not.
 
 `origin` and `delivery` are described in
 [Communication-Channels.md §Channel Symmetry](Communication-Channels.md#channel-symmetry);

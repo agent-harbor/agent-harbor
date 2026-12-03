@@ -24,7 +24,7 @@ const Ajv2020 = _Ajv2020 as unknown as typeof _Ajv2020.default;
 /** The protocol version this host build implements. */
 export const PROTOCOL_MAJOR = 1;
 /**
- * The highest minor of {@link PROTOCOL_MAJOR} this host understands: 6. Minor 1
+ * The highest minor of {@link PROTOCOL_MAJOR} this host understands: 7. Minor 1
  * is the `slot/upsert` method and the manifest's slot `location`; minor 2 is the
  * 2026-11-11 additions (specs/Plugin-Framework.md § Plugin Protocol), the
  * optional `span` on `panels[]` and `panel/web/frame`, plugin options and
@@ -40,9 +40,12 @@ export const PROTOCOL_MAJOR = 1;
  * (`core:github`, the server's own `forge.provider@1.1`) goes to the core
  * tagged with the consumer's tenant, with the calling `plugin` and the
  * `provider`, and the core's `service/result` echoes the `plugin` and names a
- * failure's `code`.
+ * failure's `code`; minor 7 is the `repositories.read` capability (RSF-M3,
+ * § Host Capabilities, "Repositories read"): the manifest's
+ * `capabilities.repositories` and the `repositories/query` /
+ * `repositories/result` pair behind `ctx.repositories.query`.
  */
-export const PROTOCOL_MINOR = 6;
+export const PROTOCOL_MINOR = 7;
 
 /** Absolute path to the shared JSON Schema (single source of truth). */
 export const SHARED_SCHEMA_PATH = fileURLToPath(

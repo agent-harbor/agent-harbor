@@ -7,10 +7,15 @@
  * pill), the session forest flattened with its depths (the indented tree a pill
  * opens), whether a forest holds a session (the highlight of the selection's
  * collapsed ancestors), and the plans the progress popup draws from the tree's
- * own records, and the record a session card draws. No framework imports.
+ * own records, the record a session card draws, and a session row after a
+ * lifecycle change. No framework imports.
  */
 
-import type { MilestoneProgressResponse, Session } from '@agent-harbor/rest-client';
+import type {
+  MilestoneProgressResponse,
+  Session,
+  SessionLifecycleEvent,
+} from '@agent-harbor/rest-client';
 
 import {
   sumPlanProgress,
@@ -24,6 +29,7 @@ import {
   type InitiativeNode,
   type SessionNode,
 } from '../../pages/home/home-tree';
+import type { TreeSession } from '../../pages/home/types';
 
 /** The sessions of a forest with their depth below it, parents before their children. */
 export function flattenSessions(
@@ -265,4 +271,30 @@ export function sessionCardRecord(node: {
     ...(node.inbox ? { awaiting_input: true } : {}),
     recent_events: [],
   } as unknown as Session;
+}
+
+/**
+ * A session row after one lifecycle change (OBS-M16): its status, its last
+ * activity and its card's record follow the change; the title, parent,
+ * branch and the rest stay as read. A change that moves neither (an executor
+ * change replayed) returns the same row, so nothing redraws.
+ */
+export function applyLifecycleChange(row: TreeSession, event: SessionLifecycleEvent): TreeSession {
+  const lastActivityAt = event.updatedAt ?? event.endedAt ?? event.at;
+  if (row.status === event.status && (!lastActivityAt || row.lastActivityAt === lastActivityAt))
+    return row;
+  const record = row.record
+    ? {
+        ...row.record,
+        status: event.status,
+        ...(event.updatedAt ? { updatedAt: event.updatedAt } : {}),
+        ...(event.endedAt ? { ended_at: event.endedAt } : {}),
+      }
+    : undefined;
+  return {
+    ...row,
+    status: event.status,
+    ...(lastActivityAt ? { lastActivityAt } : {}),
+    ...(record ? { record } : {}),
+  };
 }

@@ -46,5 +46,5 @@ export interface MarketplaceExtensionSummary {
 /** Response for `GET /api/v1/marketplace/extensions`. */
 export interface MarketplaceBrowseResponse {
   registry: string;
-  extras?: MarketplaceExtensionSummary[];
+  extensions?: MarketplaceExtensionSummary[];
 }

@@ -394,7 +394,7 @@ pub fn batch_complete_dedupe_key(batch_id: &str, members: usize) -> String {
 
 /// Epoch milliseconds of a `resetsAt` value (a number or a digit string; a
 /// value below 10^11 is seconds).
-fn epoch_ms(value: &Value) -> Option<i64> {
+pub(crate) fn epoch_ms(value: &Value) -> Option<i64> {
     let n = match value {
         Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64))?,
         Value::String(s) => s.trim().parse::<i64>().ok()?,

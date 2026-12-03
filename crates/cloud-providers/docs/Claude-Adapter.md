@@ -31,7 +31,7 @@ this design and complete all milestones with their associated automated tests.
 | `Canvas`           | No        | -             | Artifacts serve similar purpose |
 | `ModelSelection`   | Yes       | Pro/Max       | Opus, Sonnet, Haiku             |
 | `ChatHistory`      | Yes       | Free          | Conversation sidebar            |
-| `ChatExport`       | Yes       | Free          | Settings → Privacy              |
+| `ChatExport`       | Yes       | Free          | Conversation read from page     |
 | `ChatSharing`      | Yes       | Free          | Share conversation link         |
 | `McpIntegration`   | Yes       | Pro/Max       | Connect external services       |
 
@@ -609,12 +609,10 @@ async fn test_claude_artifact_detection() {
     // Check for artifacts
     let artifacts = claude.list_artifacts(&page).await?;
 
-    // May or may not generate artifact depending on model's decision
-    if !artifacts.is_empty() {
-        let artifact = &artifacts[0];
-        assert!(matches!(artifact.artifact_type, ArtifactType::Code { .. }));
-        println!("Artifact: {:?}", artifact);
-    }
+    // The prompt asks for an artifact by name; a reply without one is a failure
+    assert!(!artifacts.is_empty(), "an explicit artifact request must produce an artifact");
+    let artifact = &artifacts[0];
+    assert!(matches!(artifact.artifact_type, ArtifactType::Code { .. }));
 }
 ```
 
@@ -706,31 +704,41 @@ async fn test_claude_projects() {
 
 ### M-Claude-11: Chat Export
 
-**Goal**: Trigger conversation export.
+**Goal**: Export one conversation through `export_chat`.
 
 **Dependencies**: M-Claude-0
 
-**Test**: `test_claude_export`
+**Implementation**: as M-ChatGPT-10: open the chat, read every turn back to the
+first message, and serialize them; artifacts are exported with the turn that
+produced them.
+
+**Test**: `test_claude_export_chat`
 
 ```rust
 #[tokio::test]
-async fn test_claude_export() {
+async fn test_claude_export_chat() {
     let adapter = ClaudeAdapter::new();
     let page = launch_authenticated("claude-main").await?;
 
-    // Navigate to privacy settings
-    page.goto("https://claude.ai/settings/privacy").await?;
+    let mut session = adapter.new_chat(&page).await?;
+    let stream = session
+        .submit("Reply with the word EXPORT-MARKER-2 and nothing else.", &SubmitOptions::default())
+        .await?;
+    stream.collect::<Vec<_>>().await;
+    let chat_id = session.id.clone().expect("the first submission assigns the chat its id");
 
-    // Find export button
-    let export_button = page.query_selector("button:has-text(\"Export\")").await?;
-    assert!(export_button.is_some(), "Export button should be visible");
+    let exported = adapter.export_chat(&page, &chat_id, ExportFormat::Markdown).await?;
+
+    assert_eq!(exported.chat_id, chat_id);
+    assert!(exported.complete, "a two-turn chat must be read whole");
+    assert!(exported.content.contains("EXPORT-MARKER-2"));
 }
 ```
 
 **Acceptance Criteria**:
 
-- [ ] Navigates to export settings
-- [ ] Locates export functionality
+- [ ] Exports the requested chat only, in each `ExportFormat`
+- [ ] Never opens the account data-export settings
 
 ## Claude-Specific Interface
 

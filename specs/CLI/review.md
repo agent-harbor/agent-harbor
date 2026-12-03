@@ -591,8 +591,8 @@ so a seeded session's first request is a cache write. The same applies to the
 option under `ah review milestone` below. Approved 2026-11-29 by the operator
 (relayed by fm-mgr; FM2 Spec Changes record 12). Record 12 offered two remedies: name the fork mechanisms for the cache claim,
 or drop the claim and keep `--seed-from`. The operator approved the record without
-choosing one; this text applies the first, and that choice is pending fm-mgr's
-confirmation.
+choosing one; this text applies the first, a choice confirmed 2026-11-29 by the
+operator (relayed by fm-mgr).
 
 ### ah review milestone
 
@@ -663,9 +663,9 @@ EXAMPLES
 The planned `--shared-context-fork` above forks each reviewer by a mechanism of
 [Persistent Agents → How a fork is made](../Persistent-Agents.md#how-a-fork-is-made),
 not `--seed-from`, as the same flag of COMMON REVIEW OPTIONS does (approved
-2026-11-29 by the operator, relayed by fm-mgr; FM2 Spec Changes record 12; which
-of the record's two remedies applies is pending fm-mgr's confirmation, as the note
-after COMMON REVIEW OPTIONS says).
+2026-11-29 by the operator, relayed by fm-mgr; FM2 Spec Changes record 12; the
+first of the record's two remedies applies, confirmed 2026-11-29 by the operator,
+relayed by fm-mgr, as the note after COMMON REVIEW OPTIONS says).
 
 On pass it also announces the boundary on the agent notification channel: one
 `workflow.milestone_landed` into the queue of the session that launched the workflow, with

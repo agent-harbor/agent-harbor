@@ -43,6 +43,13 @@ import {
   type StandInAccountFixture,
 } from '../../stand-ins/task-details-account';
 import { page } from './task-details-page';
+import {
+  createStandInCall,
+  createStandInCalls,
+  STORY_CALL_REQUEST_RING,
+  STORY_URGENT_RING,
+  type StandInCallsOptions,
+} from '../../stand-ins/calls';
 import { recordedTaskDetailsFixture } from '../../stand-ins/recorded-task-details';
 import { RecordedScenario, scenarioPicker, type ScenarioArgs } from './scenario-picker';
 import {
@@ -216,6 +223,60 @@ export const ForkedSession: Story = {
           updatedAt: '2026-11-20T10:30:00Z',
         },
       ],
+    });
+  },
+};
+
+/**
+ * A session holding a handle (SH-AREQ6; operator, 2026-11-30): the header's
+ * title is the full `host:name`, with the prompt's title in its tooltip; the
+ * sidebar's rows are titled by their handles' name part (the stand-in tree's
+ * `oauth2`), never truncated, with the host in the tooltip. `Default` is the
+ * same page for a session without one, which keeps its prompt's title.
+ */
+export const NamedSession: Story = {
+  render: () => {
+    const base = defaultTaskDetailsFixture();
+    return page({
+      ...base,
+      session: {
+        ...base.session,
+        handle: {
+          scope: 'host',
+          qualifier: 'nixos-ci-bare-003',
+          name: 'session-handles@agent-upgrades',
+          display: 'nixos-ci-bare-003:session-handles@agent-upgrades',
+        },
+      } as typeof base.session,
+    });
+  },
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const crumbs = await screen.findByTestId('session-breadcrumbs');
+    await expect(crumbs).toHaveTextContent('nixos-ci-bare-003:session-handles@agent-upgrades');
+  },
+};
+
+/**
+ * A session whose handle moved to another session (`--replace`): it is not
+ * the session's name any more, so the header keeps the prompt's title and the
+ * status bar's chip shows the handle struck through.
+ */
+export const SupersededHandle: Story = {
+  render: () => {
+    const base = defaultTaskDetailsFixture();
+    return page({
+      ...base,
+      session: {
+        ...base.session,
+        handle: {
+          scope: 'host',
+          qualifier: 'nixos-ci-bare-003',
+          name: 'session-handles@agent-upgrades',
+          display: 'nixos-ci-bare-003:session-handles@agent-upgrades',
+          superseded: true,
+        },
+      } as typeof base.session,
     });
   },
 };
@@ -1168,5 +1229,112 @@ export const AccountSwitchRefused: Story = {
     await expect(await screen.findByTestId('account-switch-notes', {}, SLOW)).toHaveTextContent(
       'Not switched',
     );
+  },
+};
+
+// ---------------------------------------------------------------------------
+// A call ringing over the page (specs/WebUI-PRD.md § Incoming Calls,
+// WCALL-AREQ1): the shell's ring toast over the task page, from the calls
+// stand-in (stand-ins/calls.ts; no network, no microphone).
+// ---------------------------------------------------------------------------
+
+/** The task page with a call ringing over it. */
+const ringingPage = (calls: StandInCallsOptions) =>
+  page(defaultTaskDetailsFixture(), {}, { calls: createStandInCalls(calls).services });
+
+/** An urgent call: its reason and Why now first, then the situation; Answer, Decline, Later, Text me instead. */
+export const RingUrgentCall: Story = {
+  tags: ['calls'],
+  render: () => ringingPage({ rings: [STORY_URGENT_RING] }),
+  play: async () => {
+    const toast = await screen.findByTestId('call-ring-toast', {}, SLOW);
+    await expect(toast).toHaveTextContent('Why now');
+    await expect(within(toast).getByRole('button', { name: /^Text me instead/ })).toBeVisible();
+  },
+};
+
+/** A call request from the Manager: who asks and the first question; no Text me. */
+export const RingCallRequest: Story = {
+  tags: ['calls'],
+  render: () => ringingPage({ rings: [STORY_CALL_REQUEST_RING] }),
+  play: async () => {
+    const toast = await screen.findByTestId('call-ring-toast', {}, SLOW);
+    await expect(toast).toHaveTextContent('the Manager');
+    await expect(within(toast).queryByRole('button', { name: /^Text me instead/ })).toBeNull();
+  },
+};
+
+/** Answered on another surface first: the toast says where, then leaves. */
+export const RingAnsweredElsewhere: Story = {
+  tags: ['calls'],
+  render: () =>
+    ringingPage({
+      rings: [STORY_URGENT_RING],
+      then: [
+        {
+          event: 'ring_ended',
+          ringId: STORY_URGENT_RING.ringId,
+          outcome: 'answered',
+          by: { id: 'phone-1', label: 'Phone' },
+        },
+      ],
+    }),
+  play: async () => {
+    await expect(await screen.findByTestId('incoming-notice', {}, SLOW)).toHaveTextContent('Phone');
+  },
+};
+
+/** Nobody answered within the ring's time: "Missed call". */
+export const RingMissed: Story = {
+  tags: ['calls'],
+  render: () =>
+    ringingPage({
+      rings: [STORY_URGENT_RING],
+      then: [{ event: 'ring_ended', ringId: STORY_URGENT_RING.ringId, outcome: 'unanswered' }],
+    }),
+  play: async () => {
+    await expect(await screen.findByTestId('incoming-notice', {}, SLOW)).toHaveTextContent(
+      /missed/i,
+    );
+  },
+};
+
+/** The microphone refused on Answer: the ring keeps ringing and offers Text me instead. */
+export const RingMicrophoneBlocked: Story = {
+  tags: ['calls'],
+  render: () => ringingPage({ rings: [STORY_URGENT_RING], microphone: 'denied' }),
+  play: async () => {
+    const toast = await screen.findByTestId('call-ring-toast', {}, SLOW);
+    await userEvent.click(within(toast).getByRole('button', { name: /^Answer/ }));
+    await expect(await screen.findByTestId('incoming-notice', {}, SLOW)).toBeVisible();
+    await expect(within(toast).getByRole('button', { name: /^Text me instead/ })).toBeVisible();
+  },
+};
+
+/**
+ * Answered here: the call panel takes the right sidebar's place, and collapses
+ * into the call bar, giving the sidebar back (WCALL-AREQ4).
+ */
+export const RingAnsweredCallPanel: Story = {
+  tags: ['calls'],
+  render: () =>
+    page(
+      defaultTaskDetailsFixture(),
+      {},
+      {
+        calls: createStandInCalls({ rings: [STORY_URGENT_RING] }).services,
+        answeredCalls: { call: createStandInCall().services },
+      },
+    ),
+  play: async () => {
+    const toast = await screen.findByTestId('call-ring-toast', {}, SLOW);
+    await userEvent.click(within(toast).getByRole('button', { name: /^Answer/ }));
+    const panel = await screen.findByTestId('active-call-panel', {}, SLOW);
+    await expect(panel).toBeVisible();
+    await expect(screen.getByTestId('task-details-files-panel')).toContainElement(panel);
+    await expect(screen.getByTestId('task-details-review-sidebar')).not.toBeVisible();
+    await userEvent.click(screen.getByTestId('call-collapse'));
+    await expect(await screen.findByTestId('call-bar', {}, SLOW)).toBeVisible();
+    await expect(screen.getByTestId('task-details-review-sidebar')).toBeVisible();
   },
 };

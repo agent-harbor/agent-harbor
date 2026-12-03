@@ -1,0 +1,66 @@
+#+TITLE: ah session import --dry-run writes the ah log and opens agents' SQLite stores read-write
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-12-01
+  :observed_in: the installed =ah= 0.6.17 (=agent-harbor-cli-0.6.17=), gpu-server-002, =ah session import --upload --all --dry-run --server macbook-2012 --json= under =strace -f=
+  :area: =crates/ah-cli= session import (discovery and conversion of SQLite-store agents: OpenCode, Goose), =ah='s log setup
+  :related: [[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]] §3 "Bulk import", =--dry-run=; FSA8
+  :END:
+
+* Observed
+
+  Traced for every file-modifying call and every program started
+  (=openat=, =creat=, =rename*=, =unlink*=, =mkdir*=, =execve=, =connect=),
+  one dry run over the host's stores:
+
+  - It appended to =ah='s own log, =agent-harbor.log= with its lock file
+    =agent-harbor.log.lock=, and opened =agent-harbor.log.1= to =.4= for
+    append.
+  - It opened agents' SQLite stores read-write, with =O_RDWR|O_CREAT= on
+    their WAL and shared-memory files: OpenCode's =opencode.db-wal= (21
+    times) and =-shm= (10), =opencode-stable.db-wal= (5) and =-shm= (2), and
+    Goose's =sessions.db-wal= (1).
+  - It started no other program (no daemon) and connected to nothing but
+    the command-trace socket and nscd.
+
+  The same conversion code runs in every hourly import on every host, so
+  the hourly runs open those stores the same way.
+
+* Expected
+
+  Fleet-Session-Archive.md §3: "=--dry-run= contacts no server and writes
+  nothing". Native stores are read in place: an agent's SQLite store should
+  be opened read-only (=mode=ro=, and =immutable=1= or =readonly_shm= where
+  the store may be in use), so that neither a dry run nor an import creates
+  or writes the agent's =-wal= or =-shm= files. A dry run should also leave
+  =ah='s log alone, or the spec should say that it logs.
+
+* Notes
+
+  Found while preparing FSA8's fleet census: a dry run on another host was
+  to be strictly read-only and touch no agent homes, which this does not
+  meet, so the census used each host's existing hourly-import logs instead.
+  Not yet checked: whether the WAL opens ever write pages (a checkpoint) or
+  only create and map the files.
+
+* Resolution (2026-12-02)
+
+  - *The stores.* Discovery and the watchers already opened native SQLite
+    stores with =ForeignOpenMode::NoSideFiles=, as §6 "Read-only on native
+    stores" requires of every reader. The import's whole-session read did
+    not: =store_records::goose_sqlite_records= and
+    =opencode_sqlite_records= (=crates/ah-agents/src/session_watchers/store_records.rs=)
+    opened with the default =ReadOnly= mode, which creates the =-wal= and
+    =-shm= files of a closed WAL store and writes its WAL index. Both now
+    open =without_side_files()=. The watchers' side-file tests
+    (=test_sqlite_reads_create_and_write_no_file_beside_the_store= in
+    =goose.rs= and =opencode.rs=) now also run the import's read; before
+    the fix they failed with =sessions.db-wal= and =-shm= (and OpenCode's)
+    created beside a closed store.
+  - *The log.* Not a defect of the dry run: =ah session import= logs to
+    stderr unless a log file is configured. The traced run inherited
+    =AH_LOG_FILE= from the =ah= launcher of the agent session that ran it;
+    the hourly unit sets none. §3's =--dry-run= entry now says where its
+    diagnostics go.

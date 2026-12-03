@@ -367,6 +367,9 @@ members = [
   "crates/ah-screen-capture-bench",
   # The one prompt that reads a secret: no echo on a terminal, echo restored
   # on every exit path including Ctrl-C (CRED-AREQ11, specs/Credential-Automation.md).
+  # The session-search query language: key catalogue and parser shared by
+  # the hub and the CLI (Hub-Synced-Session-Search.md, HSS2)
+  "crates/ah-search-query",
   "crates/ah-secret-prompt",
   "crates/ah-semantic-index",
   "crates/ah-server",
@@ -732,6 +735,7 @@ ah-scheduled-tasks-runtime = { path = "./crates/ah-scheduled-tasks-runtime" }
 ah-scheduled-tasks-tools = { path = "./crates/ah-scheduled-tasks-tools" }
 ah-screen-activity = { path = "./crates/ah-screen-activity" }
 ah-screen-archive = { path = "./crates/ah-screen-archive" }
+ah-search-query = { path = "./crates/ah-search-query" }
 ah-secret-prompt = { path = "./crates/ah-secret-prompt" }
 ah-semantic-index = { path = "./crates/ah-semantic-index" }
 ah-server = { path = "./crates/ah-server" }

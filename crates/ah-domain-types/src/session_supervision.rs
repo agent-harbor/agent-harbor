@@ -18,6 +18,7 @@ mod authorization;
 mod recovery_attempt;
 mod recovery_evidence;
 mod recovery_instruction;
+mod runner_report;
 
 pub use authorization::{
     AgentRequestCapability, ApprovalRule, AuthorityDimension, AuthorizationDecision,
@@ -41,6 +42,11 @@ pub use recovery_instruction::{
     RESTART_CAPTURE_SUMMARY_MAX_BYTES, RecoveryInstruction, RecoveryInstructionError,
     RecoveryInstructionIdentity, RecoveryInstructionTemplate, RecoveryInstructionTemplateRef,
     RestartCaptureSummary, SystemComponent,
+};
+pub use runner_report::{
+    RUNNER_HEARTBEAT_INTERVAL, RUNNER_MISSED_HEARTBEATS_BEFORE_STALE, RUNNER_REPORT_MAX_BYTES,
+    RUNNER_REPORT_SCHEMA, RUNNER_STALE_AFTER, RunnerContainmentState, RunnerReport,
+    RunnerReportError, RunnerReportKind, runner_is_stale, runner_is_stale_after,
 };
 
 /// Derive the stable, collision-resistant live-reference identity for one

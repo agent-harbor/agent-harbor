@@ -75,8 +75,8 @@ describe('Navbar', () => {
   });
 
   it('carries the shell bar search when the route supplies one (TDP-AREQ20)', () => {
-    renderNavbar({ search: { complete: async () => [], onSelect: () => {} } });
+    renderNavbar({ search: { sources: [], navigate: () => {} } });
 
-    expect(screen.getByTestId('navbar-search')).toBeTruthy();
+    expect(screen.getByTestId('session-search')).toBeTruthy();
   });
 });

@@ -154,7 +154,7 @@ endpoint (always-on, on the device)
   STT, language pinned
         │
         ▼
-  verifier: rules | agent | rules-then-agent ──► verdict { real | not, confidence, reason, id }
+  verifier: agent | rules | rules-then-agent ──► verdict { real | not, confidence, reason, id }
         │ real                                              │ not
         ▼                                                   ▼
   speaker gate, if declared                       excerpt and transcript discarded;
@@ -215,26 +215,37 @@ _VAD-forward mode approved 2026-11-29 by ZK (voice-apps q8)._
 
 A voice app's verifier is one of:
 
+- **`agent`:** a short prompted model call, and the default for a `phrase` trigger. It receives the
+  excerpt's transcript, the app's verifier prompt, the time of day and the endpoint's room label,
+  and returns `{ "verdict": "real" | "not", "confidence": 0–1, "reason": "…" }`.
+  - **The prompt** defines what counts as a real trigger for the app and gives labelled examples of
+    real and not-real utterances. The definition covers how people actually start the app, requests
+    to the device included ("put on …", "can we … now?"), not only announcements.
+  - **The call** runs with the model's reasoning off unless the app sets `reasoning = true`,
+    because a verdict is on the path to the acknowledgement.
+  - **Its limits:** it runs under the app's execution profile with no tools, and its budget is
+    capped per call and per day. A timeout or an error is `not`.
 - **`rules`:** ordered patterns over the pinned-language transcript of the excerpt: `reject`
   patterns, checked first; `accept` patterns (regular expressions over normalised words, with the
   trigger word as a slot); a minimum STT confidence. It is deterministic and has no network access.
-- **`agent`:** a short prompted model call. It receives the excerpt's transcript, the app's
-  verifier prompt, the time of day and the endpoint's room label, and returns
-  `{ "verdict": "real" | "not", "confidence": 0–1, "reason": "…" }`. It runs under the app's
-  execution profile with no tools, and its budget is capped per call and per day. A timeout or an
-  error is `not`.
-- **`rules-then-agent`:** the rules decide when a pattern matches; otherwise the agent decides. This
-  is the default for a `phrase` trigger.
+  An app chooses it where no model is reachable; hand-written patterns miss phrasings their author
+  did not foresee.
+- **`rules-then-agent`:** the rules decide when a pattern matches; otherwise the agent decides. An
+  app chooses it explicitly.
 
 The verdict, the verifier's id and version and, for an agent, the model are recorded with the
-session the verdict starts, or in the counter row when the verdict is `not`.
+session the verdict starts, or in the counter row when the verdict is `not`. _Found by VA-P2b–P2d:
+on a fresh set, the agent alone met the thresholds and the rules did not. Approved 2026-12-03 by ZK (via voice-mgr)._
 
 ### Arbitration
 
 One utterance may be heard by several microphones, for example in rooms that share open air. The
 hub treats hits of the same trigger from different endpoints within **1.5 s** of each other as one
-candidate. It verifies the excerpt with the highest spotter score, with signal level as the
-tie-break, and tells the other endpoints to drop theirs.
+candidate. It decides 1.5 s after the first of them reaches it, not 1.5 s after the hit: an endpoint
+reports a hit only once its VAD has closed the segment, so the same utterance can reach the hub from
+another room after the first endpoint's window would have ended. It verifies the excerpt with the
+highest spotter score, with signal level as the tie-break, and tells the other endpoints to drop
+theirs. _Found by VA-P3's arbitration test; approved 2026-11-30 by ZK (voice-apps q9)._
 
 The output endpoint is chosen separately: the app's declared output endpoint if it is online,
 otherwise the endpoint that heard the trigger best. Room labels are informational: no gate or
@@ -705,9 +716,8 @@ end_phrases = ["край на часа"]
   context_before = "10s"
 
   [voice_apps.verifier]
-  kind  = "rules-then-agent"
-  rules = "verifier/rules.toml"
-  agent_prompt = "verifier/prompt.md"
+  kind  = "agent"
+  agent_prompt = "verifier/prompt.md"     # the definition and labelled examples
 
   [voice_apps.speakers]
   start_allow = "${options.parents}"

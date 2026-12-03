@@ -158,6 +158,31 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(submitButton.classList.contains('btn-danger')).toBe(true);
     });
 
+    // instruction-card.md CARD-23, CARD-33: while the agent works, a typed
+    // instruction is sent (queued) by the primary button, and Stop is a
+    // separate button beside it. it.fails: today the one button calls onStop
+    // whenever isProcessing (WBG-M13 in
+    // milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org); the fix flips it
+    // to it.
+    it.fails('sends a typed instruction while processing, with Stop beside it', async () => {
+      const onSubmit = vi.fn();
+      const onStop = vi.fn();
+      render(() => (
+        <InstructionsCard
+          onSubmit={onSubmit}
+          onStop={onStop}
+          isProcessing={true}
+          initialText="Also update the changelog"
+        />
+      ));
+
+      await fireEvent.click(screen.getByTestId('submit-button'));
+      expect(onStop).not.toHaveBeenCalled();
+      expect(onSubmit).toHaveBeenCalledTimes(1);
+      await fireEvent.click(screen.getByRole('button', { name: 'Stop agent' }));
+      expect(onStop).toHaveBeenCalledTimes(1);
+    });
+
     it('is the primary button, disabled without text', async () => {
       render(() => <InstructionsCard onSubmit={() => {}} />);
 

@@ -36,10 +36,8 @@ import type {
   WorkspaceIssueDetail,
   WorkspaceIssueStatus,
 } from '@agent-harbor/rest-client';
-import {
-  PageTopBar,
-  TopBarSearch,
-} from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import { SessionSearchBox } from '@agent-harbor/webui-shared/components/task-details/SessionSearchBox';
 import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
@@ -671,12 +669,14 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
         }
         crumbs={<PageTitleCrumbs services={vm.workspaceSwitcher} title={TAB_TITLES[vm.tab()]} />}
         actions={
-          // The task page's global search, its own control and behaviour.
-          <TopBarSearch
-            complete={vm.searchCompletions}
-            onSelect={vm.openSearchCompletion}
-            bindShortcut
-            testId="workspace-index-global-search"
+          // The task page's search box (specs/Hub-Synced-Session-Search.md,
+          // HSS4): the hub's sessions and the tree's conversations.
+          <SessionSearchBox
+            sources={vm.searchSources}
+            {...(vm.searchValues ? { values: vm.searchValues } : {})}
+            navigate={vm.openSearchHit}
+            bindShortcuts
+            testId="session-search"
           />
         }
         right={

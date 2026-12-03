@@ -51,13 +51,13 @@ export function MarketplacePageView(props: { vm: MarketplacePageVM }): JSX.Eleme
         </div>
       </div>
       <Switch>
-        <Match when={vm.tab() === 'extras'}>
+        <Match when={vm.tab() === 'extensions'}>
           <div
             role="tabpanel"
-            id="marketplace-panel-extras"
-            aria-labelledby="marketplace-tab-extras"
+            id="marketplace-panel-extensions"
+            aria-labelledby="marketplace-tab-extensions"
           >
-            <MarketplaceFramework api={vm.services.extras} />
+            <MarketplaceFramework api={vm.services.extensions} />
           </div>
         </Match>
         <Match when={vm.tab() === 'department-connectors'}>

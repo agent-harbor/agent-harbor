@@ -18,6 +18,7 @@ pub mod chat_history;
 pub mod chat_history_keys;
 pub mod chat_history_lock;
 pub mod chat_install_resolvers;
+pub mod cloud_launcher;
 pub mod cloud_session_watch;
 pub mod cloud_sessions;
 pub mod command_journal;
@@ -30,6 +31,7 @@ pub mod connector_proposals;
 pub mod conversation_dispatches;
 pub mod crash_recovery;
 pub mod credential_pool_claims;
+pub mod daemon_db_conversion;
 pub mod daemon_db_key;
 pub mod db_time;
 pub mod delegated_agents;
@@ -60,6 +62,7 @@ pub mod imported_sessions;
 pub mod inbound_email_nonces;
 pub mod inbound_login_mailbox_owners;
 pub mod inbound_login_mailboxes;
+pub mod inbox_cursors;
 pub mod instance_leases;
 pub mod llm_proxy;
 pub mod llm_proxy_usage_bindings;
@@ -209,14 +212,21 @@ pub enum Error {
         reason: String,
     },
 
-    /// SDS3 decision 3b: a plaintext SQLite file was not converted to an
-    /// encrypted one because another connection has it open. Nothing changed.
-    #[error("{} is open elsewhere, so it was not encrypted: {reason}", path.display())]
-    DatabaseInUse {
+    /// SDS-AREQ14: an open with a key found the existing SQLite file still
+    /// plaintext. No open converts an existing file to encryption at rest;
+    /// that is the gated, operator-run step
+    /// ([`daemon_db_conversion::convert_database`], `ah server
+    /// encrypt-database`). Nothing was opened or changed
+    /// (`specs/Encrypted-Chat-History-Database.md` § "Converting an existing
+    /// database is a gated step").
+    #[error(
+        "{} is plaintext; an open never converts it (it is converted only by `ah server \
+         encrypt-database`, run by an operator with a verified backup and a key escrow)",
+        path.display()
+    )]
+    PlaintextNotConverted {
         /// The file left plaintext.
         path: std::path::PathBuf,
-        /// What SQLite reported.
-        reason: String,
     },
 
     /// Session-Handles.md SH-AREQ5: the name is held by another live session
@@ -243,6 +253,13 @@ pub enum Error {
     /// Nothing was written.
     #[error("{0}")]
     CloudSessionInvalid(ah_domain_types::cloud_session::InvalidRecord),
+
+    /// CLD-M3: a preflight record or usage reading that may not be stored
+    /// (an invalid account label, a field that is not one short line,
+    /// secret-looking text). Nothing was written
+    /// (`cloud_launcher::CloudAccountRecordStore`).
+    #[error("{0}")]
+    CloudAccountInvalid(ah_domain_types::cloud_account::InvalidAccountRecord),
 }
 
 impl Error {
@@ -337,6 +354,12 @@ pub use account_standings::AccountStandingStore;
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+/// The cloud-session launcher's account records and launch log
+/// (Claude-Code-Web.md § Design: preflight, launcher and depletion policy, CLD-M3).
+pub use cloud_launcher::{
+    CloudAccountRecordStore, CloudLaunchEnd, CloudLaunchOutcome, CloudLaunchRow, CloudLaunchStore,
+    NewCloudLaunch,
+};
 /// The cloud-session watcher's rows, event log and sink checkpoints
 /// (Claude-Code-Web.md § Design: events and waiting states, CLD-M4).
 pub use cloud_session_watch::{CloudWatchRow, CloudWatchStore, NewCloudEvent, StoredCloudEvent};
@@ -499,6 +522,7 @@ pub use imported_sessions::{
     IMPORT_PARENT_RELATIONS, ImportKey, ImportProvenanceFields, ImportedSessionRecord,
     ImportedSessions, NativeFileState, NewImportedSession,
 };
+pub use inbox_cursors::{InboxCursorKey, InboxCursorRecord, InboxCursorStore};
 pub use manager_item_evaluations::{ManagerItemEvaluationRecord, ManagerItemEvaluations};
 pub use recording_generations::RecordingGenerations;
 pub use recording_summaries::{
@@ -597,9 +621,10 @@ pub use session_obligations::{
     LaunchFenceAbsenceProof, LaunchModelSelection, MAX_RECOVERY_LEASE_SECONDS,
     NativeSessionIdentities, NewSessionObligation, ObligationManagementMode, PayloadPinState,
     PrerequisiteReadyProof, RecoveryAttempt, RecoveryClaim, RecoveryClaimAuthority, RecoveryLaunch,
-    RecoveryStatusUpdate, RedactedLaunchCapsule, RuntimePayloadClassification, SessionObligation,
-    SessionObligationLifecycleOperation, SessionObligationLifecycleProbe, SessionObligationStore,
-    StartEffects, StartPhase, StoredContinuationOperation, WORKSPACE_RESERVATION_LEDGER_ENV,
+    RecoveryStatusUpdate, RedactedLaunchCapsule, RunnerReportRecording,
+    RuntimePayloadClassification, SessionObligation, SessionObligationLifecycleOperation,
+    SessionObligationLifecycleProbe, SessionObligationStore, StartEffects, StartPhase,
+    StoredContinuationOperation, WORKSPACE_RESERVATION_LEDGER_ENV,
     ambiguous_instruction_generation, redact_launch_arguments,
 };
 /// Who spawned a session, in the one encoding the ledger stores it in — shared
@@ -898,6 +923,7 @@ pub use models::{
     FeedbackDeliveryPrecondition,
     FeedbackRequestFilter,
     FeedbackRequestId,
+    FeedbackRequestOrder,
     FeedbackRequestRecord,
     FeedbackRequestStore,
     FeedbackStatus,
@@ -986,17 +1012,17 @@ pub use chat_history::session_index::{
     SessionIndexHit, SessionIndexMetadata, SessionIndexQuery, SessionIndexSearch,
 };
 /// Encrypted and `zstd`-compressed chat & coding session history store, `.ahr`
-/// archive encryption at rest, HMAC-SHA-256 blind-index search, and background
-/// backfill cursor state machine ([`specs/Encrypted-Chat-History-Database.md`]).
+/// archive encryption at rest, search over the decrypted sessions, and
+/// background backfill cursor state machine
+/// ([`specs/Encrypted-Chat-History-Database.md`]).
 pub use chat_history::{
-    AHRC_MAGIC, AHRE_MAGIC, BackfillCursor, BackfillSweepPlan, BackfillSyncPlanner, BlindTokenKind,
-    ChatAeadCipher, ChatCitation, ChatConversationPayload, ChatHistoryError,
-    ChatHistoryKeyHierarchy, ChatHistoryResult, ChatOrigin, ChatOriginFilter, ChatRole,
-    ChatSearchHit, ChatSearchQuery, ChatSessionAccount, ChatSessionSummary, ChatSourceCapture,
-    ChatStorageTotals, ChatSurface, ChatTurn, CodingSessionIndexInput, DecryptedChatSession,
-    EncryptedChatHistoryStore, EncryptedFtsDocEntry, EncryptedFtsSnapshotPayload, INFO_AHR_ARCHIVE,
-    INFO_AHR_DEK, ProviderThreadSummary, SessionKind, SessionKindFilter, UpsertChatSessionRequest,
-    compress_and_encrypt_bytes, compute_blind_token, decrypt_ahr_archive_or_passthrough,
+    AHRC_MAGIC, AHRE_MAGIC, BackfillCursor, BackfillSweepPlan, BackfillSyncPlanner, ChatAeadCipher,
+    ChatCitation, ChatConversationPayload, ChatHistoryError, ChatHistoryKeyHierarchy,
+    ChatHistoryResult, ChatOrigin, ChatOriginFilter, ChatRole, ChatSearchHit, ChatSearchQuery,
+    ChatSessionAccount, ChatSessionSummary, ChatSourceCapture, ChatStorageTotals, ChatSurface,
+    ChatTurn, CodingSessionIndexInput, DecryptedChatSession, EncryptedChatHistoryStore,
+    INFO_AHR_ARCHIVE, INFO_AHR_DEK, ProviderThreadSummary, SessionKind, SessionKindFilter,
+    UpsertChatSessionRequest, compress_and_encrypt_bytes, decrypt_ahr_archive_or_passthrough,
     decrypt_and_decompress_bytes, encrypt_ahr_archive, hmac_sha256,
     load_or_provision_keychain_master_key,
 };

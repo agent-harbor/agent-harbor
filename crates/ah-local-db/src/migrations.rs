@@ -84,9 +84,9 @@ const GENESIS_RAW_BYTE_CHECKSUMS_2026_09_21: [&str; 2] = [
     "9801d5e95123763554538ec792d6b29527a5ea47a503ded45dfab7d33cff0535d16a09bc2913ef8d5928c2daf7a8f3a9",
 ];
 
-/// The one migration this crate may apply out of order: a pending version
-/// below an already-recorded one, which the forward-only runner otherwise
-/// refuses as back-dated.
+/// The migrations this crate may apply out of order: a pending version below
+/// an already-recorded one, which the forward-only runner otherwise refuses as
+/// back-dated.
 ///
 /// `20261107000500_spend_ledger` landed on `agents` after
 /// `20261111000100_recording_summaries` had already reached released
@@ -94,11 +94,20 @@ const GENESIS_RAW_BYTE_CHECKSUMS_2026_09_21: [&str; 2] = [
 /// as back-dated. The migration cannot be renumbered (its SQL is pinned by the
 /// manifest and the databases that recorded it hold its checksum), so the
 /// operator tolerated the order on 2026-11-13 as an explicit exception to
-/// `docs/Database-Migrations.md` rule 2. Nothing else may be added here; a
-/// different back-dated migration must still be refused.
+/// `docs/Database-Migrations.md` rule 2. Introduced by b963761df1e.
 ///
-/// Introduced by b963761df1e.
-pub const BACK_DATED_ALLOWANCE: &[i64] = &[20261107000500];
+/// `20261128000300_task_request_extensions_key` landed on `agents` after
+/// `20261129000100_session_responsibilities` had already been applied to the
+/// production fleet hub's database (pin 25.3, 2026-11-30), so that database
+/// sees it as back-dated. It is a self-contained data rewrite (JSON keys in
+/// `sessions.runtime_config` and `scheduled_tasks.target_spec_json`) that
+/// depends on no other migration, so applying it after the later one is safe;
+/// agent-upgrades allowed exactly this version on 2026-11-30, as a second
+/// exception to rule 2.
+///
+/// Nothing else may be added here without the same explicit decision; any
+/// other back-dated migration must still be refused.
+pub const BACK_DATED_ALLOWANCE: &[i64] = &[20261107000500, 20261128000300];
 
 /// Everything the shared runner needs to know about this crate's database.
 pub const MIGRATION_CONFIG: MigrationConfig<'static> =
