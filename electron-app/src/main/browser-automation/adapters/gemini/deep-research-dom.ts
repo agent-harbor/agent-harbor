@@ -47,6 +47,12 @@ export interface GeminiDeepResearchSnapshot {
   title: string | null;
   /** The report body's text ('' until the report is shown). */
   report: string;
+  /**
+   * Gemini's refusal of the run, when its last turn is one (observed
+   * 2026-12-03: "I'm sorry, I'm experiencing unusually high traffic right now
+   * and am at full capacity. Please try again later."), else null.
+   */
+  refusal: string | null;
 }
 
 /**
@@ -90,7 +96,10 @@ export function readGeminiDeepResearch(): GeminiDeepResearchSnapshot {
   let phase: GeminiDeepResearchPhase = 'none';
   if (/completed your research/i.test(lastText) && !stopButton) {
     phase = 'done';
-  } else if (/while i'?m researching|might take up to/i.test(lastText) || status) {
+  } else if (
+    /while i'?m researching|(might|may) take up to|starting now/i.test(lastText) ||
+    status
+  ) {
     phase = 'running';
   } else if (confirmation || /research plan/i.test(lastText)) {
     phase = 'plan';
@@ -102,5 +111,13 @@ export function readGeminiDeepResearch(): GeminiDeepResearchSnapshot {
     phase = 'done';
   }
 
-  return { phase, startButton, stopButton, status, panelOpen, entryChip, title, report };
+  const refusal =
+    phase === 'none' && /unusually high traffic|at full capacity|try again later/i.test(lastText)
+      ? lastText
+          .replace(/^Gemini said\s*/i, '')
+          .replace(/\s+/g, ' ')
+          .trim()
+      : null;
+
+  return { phase, startButton, stopButton, status, panelOpen, entryChip, title, report, refusal };
 }

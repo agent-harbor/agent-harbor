@@ -2392,6 +2392,7 @@ export class GeminiAdapter
         entryChip: false,
         title: null,
         report: '',
+        refusal: null,
       }));
 
     await this.clearComposer(frame);
@@ -2501,6 +2502,16 @@ export class GeminiAdapter
             return;
           }
         }
+      }
+
+      // Gemini declined the run (capacity): a typed, retryable outcome.
+      if (snap.refusal && !started) {
+        throw ChatError.capabilityUnavailable({
+          capability: 'deep-research',
+          requested: 'Deep research',
+          reason: 'quota_exhausted',
+          message: `Gemini declined the Deep research run: "${snap.refusal}"`,
+        });
       }
 
       // No plan, run or report three minutes after the submit: the query did

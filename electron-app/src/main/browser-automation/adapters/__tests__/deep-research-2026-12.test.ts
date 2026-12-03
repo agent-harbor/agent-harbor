@@ -117,6 +117,20 @@ test.describe('Gemini Deep research reader (real Chromium)', () => {
     expect(snap.startButton).toBe(true);
   });
 
+  test('the newer running wording is a running run', async () => {
+    const turn = `<model-response><message-content><div class="markdown">OK, starting now. Putting your report together may take up to 60 minutes, and I'll let you know as soon as it's ready.</div></message-content></model-response>`;
+    await page.setContent(geminiPage(planTurn + turn, '', true));
+    expect((await page.evaluate(readGeminiDeepResearch)).phase).toBe('running');
+  });
+
+  test('a capacity refusal is reported (observed 2026-12-03)', async () => {
+    const turn = `<model-response><message-content><div class="markdown">I'm sorry, I'm experiencing unusually high traffic right now and am at full capacity. Please try again later.</div></message-content></model-response>`;
+    await page.setContent(geminiPage(turn));
+    const snap = await page.evaluate(readGeminiDeepResearch);
+    expect(snap.phase).toBe('none');
+    expect(snap.refusal).toContain('at full capacity');
+  });
+
   test('a done run with the panel closed offers the entry chip', async () => {
     await page.setContent(geminiPage(planTurn + doneTurn));
     const snap = await page.evaluate(readGeminiDeepResearch);
