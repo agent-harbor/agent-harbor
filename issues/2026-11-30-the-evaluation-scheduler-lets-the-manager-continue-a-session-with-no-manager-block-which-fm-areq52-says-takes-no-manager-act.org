@@ -1,0 +1,168 @@
+#+TITLE: The evaluation scheduler lets the Manager continue a session with no Manager block, which FM-AREQ52 says takes no Manager act
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 34606cce7
+  :area: specs/Manager-Agent.md (FM-AREQ52; The evaluation scheduler, "Which boundary" and "Sessions on other servers"), specs/REST-Service/API.md (A Manager's credential and the session's consent), specs/Agent-Question-Automation.md (Mapping onto ConsentBoundary), crates/ah-rest-server/src/evaluation_scheduler.rs
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the agent-supervision-anti-halting cluster, batch d002), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/Manager-Agent.md= § "FM-AREQ52: The Manager uses the ordinary CLI,
+  with credentials the ordinary CLI accepts", "The token and the session's
+  consent" (approved 2026-11-26):
+
+  #+begin_quote
+  the target's =manager= block (=--auto-answer=, FM-AREQ8) must cover the act, and a
+  session with none takes no Manager act, not even =continue=.
+  #+end_quote
+
+  =specs/REST-Service/API.md= § "A Manager's credential and the session's
+  consent" says the same: "A session with no block, an empty set or =none=
+  takes no Manager act at all, a bare =continue= included."
+
+  =specs/Manager-Agent.md= § "The evaluation scheduler", "Which boundary":
+
+  #+begin_quote
+  A session with no stored set
+  is evaluated under the narrowest boundary, which allows only =continue=.
+  That covers a direct session and a task that named no set.
+  #+end_quote
+
+  and "Sessions on other servers", "Consent": "A session without a block is
+  evaluated under the narrowest boundary, as \"Which boundary\" (below)
+  says."
+
+  So the same session gets opposite answers by route: the scheduler
+  continues a direct session that has no stored set, while the ordinary
+  routes refuse the same =continue= from a Manager token.
+
+  A second, separate disagreement concerns an explicit =--auto-answer none=.
+  API.md refuses every Manager act for it. =specs/Agent-Question-Automation.md=
+  § "Mapping onto =ConsentBoundary=": "=none= sets all four gated flags
+  =false= while leaving =allow_continue = true= — i.e. even with
+  =--auto-answer none= the Manager may still urge the implementer to
+  continue".
+
+  The scheduler code follows the scheduler text:
+  =crates/ah-rest-server/src/evaluation_scheduler.rs= module docs, "A
+  session with no stored set (a direct session, or a task that named none)
+  gets the narrowest boundary, which allows only =continue=."
+
+* Expected
+
+  For a session with no Manager block, =FM-AREQ52= governs: it is an
+  approved requirement and the scheduler's boundary is design. Such a
+  session takes no Manager act, so the scheduler does not evaluate it.
+
+  An explicit =none= consents to nothing either (operator decision,
+  2026-11-30, see * Decision): =consent_boundary_from_categories= leaves
+  =allow_continue= false for =none= and for an empty set, the scheduler does
+  not evaluate a =none= session, and a new category =continue= is the only
+  way to permit a bare =continue= alone. Every category of the boundary
+  (=questions=, =permissions=, =feedback=, =product-decisions=, =all=)
+  implies =continue=; =safety-prompts= does not.
+
+* Evidence
+
+  Measured by a search over the documents and the scheduler at agent-harbor
+  =34606cce7= (branch =agents=):
+
+  #+begin_example
+  $ grep -n -e 'session with none takes no Manager act, not even' \
+      -e 'is evaluated under the narrowest boundary' \
+      -e 'A session without a block is evaluated under the narrowest' specs/Manager-Agent.md
+  1162:session with none takes no Manager act, not even `continue`. So the consent boundary no longer
+  3653:    A session without a block is evaluated under the narrowest boundary, as
+  4055:  is evaluated under the narrowest boundary, which allows only `continue`.
+  $ grep -n 'A session with no block, an empty set or `none` takes no Manager act at all' specs/REST-Service/API.md
+  6614:  some consent. A session with no block, an empty set or `none` takes no Manager act at all, a bare
+  $ grep -n '`allow_continue = true` — i.e. even with' specs/Agent-Question-Automation.md
+  246:`allow_continue = true` — i.e. even with `--auto-answer none` the Manager may still urge the
+  $ grep -n 'gets the narrowest boundary' crates/ah-rest-server/src/evaluation_scheduler.rs
+  52://! session, or a task that named none) gets the narrowest boundary, which
+  #+end_example
+
+  An independent reader that saw only the claim and its citations upheld it
+  (contradiction, medium). It considered and rejected the reading that
+  FM-AREQ52 governs only requests that carry a Manager token: both texts
+  gate the same act on the same stored setting.
+
+  Searched =issues/= (=grep -il= for =narrowest=, =stored set=, =manager
+  block=) and its history (=git log origin/agents -i -S= over =issues/= for
+  =narrowest boundary=, =stored set=, =manager block=): no record.
+
+* Related
+
+  - =issues/2026-11-05-a-manager-steer-to-a-session-held-on-an-approval-gate-approves-it.org=
+    (resolved; why =continue= is refused to a session held on its question).
+
+* Confirmation
+
+  Confirmed by the comparison under * Evidence. For the code, a test of the
+  evaluation scheduler (=crates/ah-rest-server=) puts an ended turn of a
+  session with no stored Manager settings in the inbox. It asserts that
+  nothing is evaluated or delivered, with a control session whose stored set
+  is =questions=, whose turn end is continued.
+
+* Decision
+
+  Operator, 2026-11-30 (question Q-805): "We can have a separate setting
+  level that allows only continue. none consents to nothing". The specs
+  now say so: =specs/Agent-Question-Automation.md= § "Category values" and
+  § "Mapping onto =ConsentBoundary=" (the owner), =specs/REST-Service/API.md=
+  § "A Manager's credential and the session's consent", =specs/Manager-Agent.md=
+  FM-AREQ52 and "Which boundary", and the lists of the knob's values
+  (=Configuration.md=, =configuration-keys-inventory.md=,
+  =Schemas/config.schema.json=, =CLI/task.md=, =CLI/direct-launchers.md=).
+
+  What the fix does:
+
+  1. =ah-domain-types=: add =AutoAnswerCategory::Continue= (=continue=;
+     =Display=, =FromStr=, clap, serde, the OpenAPI schema).
+  2. =ah-manager-agent= =consent_boundary_from_categories=: start with
+     =allow_continue = false=; =Continue= and every category that sets a
+     boundary flag set it; =None= and =SafetyPrompts= do not. Update its doc
+     comment and the =ConsentBoundary::allow_continue= doc ("almost always
+     true").
+  3. =ah-rest-server= =manager_consent::consent_permits=: drop the
+     "any category other than =none=" pre-check and read =allow_continue= for
+     =ActKind::Prompt=, so =safety-prompts= alone no longer consents to a
+     prompt.
+  4. =ah-rest-server= =evaluation_scheduler.rs=: a session with no stored
+     set, or whose compiled boundary allows nothing, is not evaluated (this
+     record's first part).
+  5. =ah-cli= =auto_answer.rs=: the test asserting that the native default
+     =none= keeps =allow_continue= is changed to assert the opposite.
+
+  The question as it was put:
+
+  Does an explicit =--auto-answer none= still let the Manager =continue= a
+  session?
+
+  - *No (API.md):* =none= consents to nothing, like a missing block. Then
+    AQA's mapping changes (=none= leaves =allow_continue= false), and a
+    =none= session is never steered.
+  - *Yes (AQA):* =none= withholds the four decisions and keeps =continue=.
+    Then API.md's consent paragraph changes to refuse only a missing block
+    and an empty set, and the server allows =continue= for =none=.
+
+  FM-AREQ52 says "a session with none", which reads as "with no block"
+  and does not name =--auto-answer none=, so the order of authority does
+  not decide it.
+
+* Update, 2026-11-30: the scheduler text is corrected
+
+  =specs/Manager-Agent.md= § "The evaluation scheduler" ("Which boundary",
+  "Sessions on other servers") now follows FM-AREQ52 (commit
+  "docs(manager): the scheduler does not evaluate a session with no Manager
+  block"): a session with no stored set takes no Manager act, so its items
+  are not evaluated. What remains is the code
+  (=crates/ah-rest-server/src/evaluation_scheduler.rs= still gives such a
+  session a boundary that allows =continue=) and the decision on an
+  explicit =none= below.

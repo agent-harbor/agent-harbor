@@ -91,6 +91,23 @@ def token_reference(step_id: str) -> str:
     return "${{ steps." + step_id + ".outputs.token }}"
 
 
+def is_other_repository_checkout(step: dict[str, Any]) -> bool:
+    """A checkout of another repository into a subdirectory, not of this one.
+
+    The Windows jobs check metacraft-github-actions out into `.mga` to run its
+    actions at the `mga-ref` dispatch input (tests/workflow_action_pins_contract.py).
+    That checkout reads a public repository and installs no JS dependencies,
+    so the submodule rules for this repository's own checkout do not apply.
+    """
+
+    options = step.get("with") or {}
+    repository = str(options.get("repository", ""))
+    return (
+        repository not in ("", "${{ github.repository }}", "agent-harbor/agent-harbor")
+        and str(options.get("path", "")) not in ("", ".", "./")
+    )
+
+
 def check_submodule_job(where: str, steps: list[dict[str, Any]], legacy: bool) -> None:
     """Require an App-token recursive checkout; strict unless `legacy`."""
 
@@ -98,6 +115,7 @@ def check_submodule_job(where: str, steps: list[dict[str, Any]], legacy: bool) -
         (index, step)
         for index, step in enumerate(steps)
         if str(step.get("uses", "")).startswith(CHECKOUT_ACTION)
+        and not is_other_repository_checkout(step)
     ]
     require(checkouts, f"{where}: runs yarn but never checks out the repository")
     for index, checkout in checkouts:

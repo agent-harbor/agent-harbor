@@ -2284,7 +2284,7 @@ async fn recorder_session_events_are_persisted_and_broadcast() -> anyhow::Result
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None, // Uses default (native for API)
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: vec![],
@@ -2415,7 +2415,7 @@ async fn test_ah_serve_emits_link_spans_for_agent_thought_text() -> anyhow::Resu
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: vec![],
@@ -2608,7 +2608,7 @@ async fn test_terminal_link_spans_emitted_for_webui_session() -> anyhow::Result<
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: vec![],
@@ -2810,7 +2810,7 @@ async fn recorder_register_runner_session_events_are_persisted() -> anyhow::Resu
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: vec![],
@@ -2924,7 +2924,7 @@ async fn stop_task_aborts_running_handle_and_marks_session_stopped() -> anyhow::
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: vec![],
@@ -4577,7 +4577,7 @@ async fn a_resumed_session_relaunches_under_its_tasks_stored_launch_envelope() -
     );
     let mut expected_remove: Vec<String> =
         ah_otel::LAUNCHER_SCOPED_VARIABLES.iter().map(|name| name.to_string()).collect();
-    expected_remove.push(ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
+    expected_remove.push(ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
     assert_eq!(inputs.env_remove, expected_remove);
     Ok(())
 }
@@ -5172,9 +5172,9 @@ fn extension_mcp_home() -> tempfile::TempDir {
 
 fn extension_request(name: &str) -> CreateTaskRequest {
     let mut request = make_request();
-    request.extras = Some(ah_rest_api_contract::ExtrasRequest {
-        with: vec![ah_rest_api_contract::ExtrasWithEntry::name(name)],
-        ..ah_rest_api_contract::ExtrasRequest::default()
+    request.extensions = Some(ah_rest_api_contract::ExtensionsRequest {
+        with: vec![ah_rest_api_contract::ExtensionsWithEntry::name(name)],
+        ..ah_rest_api_contract::ExtensionsRequest::default()
     });
     request
 }
@@ -5285,8 +5285,8 @@ async fn a_relaunch_after_a_server_restart_keeps_the_extensions_mcp_servers() ->
     let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
     assert!(
         matches!(
-            store.get_session(&id).await?.expect("session").extras_request,
-            Some(crate::models::StoredExtrasRequest::Request { .. })
+            store.get_session(&id).await?.expect("session").extensions_request,
+            Some(crate::models::StoredExtensionsRequest::Request { .. })
         ),
         "the request was read back from the stored record"
     );
@@ -5337,7 +5337,7 @@ async fn a_relaunch_without_its_extensions_is_refused() -> anyhow::Result<()> {
         .pop()
         .expect("session");
     let mut internal = store.get_session(&unreadable).await?.expect("session");
-    internal.extras_request = Some(crate::models::StoredExtrasRequest::Unreadable {
+    internal.extensions_request = Some(crate::models::StoredExtensionsRequest::Unreadable {
         error: "planted".to_string(),
     });
     store.update_session(&unreadable, &internal).await?;
@@ -5620,7 +5620,7 @@ fn make_request() -> CreateTaskRequest {
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None, // Uses default (native for API)
-        extras: None,
+        extensions: None,
         manager: None,
         labels: std::collections::HashMap::new(),
         webhooks: Vec::new(),
@@ -6656,6 +6656,7 @@ async fn direct_noninteractive_feedback_answer_is_consumed_by_pending_request() 
         .await?;
     let feedback = ah_local_db::FeedbackRequestStore::new(db.pool(), &tenant)
         .create(&ah_local_db::CreateFeedbackRequestParams {
+            questions: None,
             task_id: session_id.clone(),
             feedback_type: ah_local_db::FeedbackType::Question,
             question: "Which database?".to_string(),
@@ -10183,7 +10184,7 @@ async fn e2e_rest_task_creation_with_starting_point() {
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: vec![],
@@ -10398,7 +10399,7 @@ fn m64_request_with_runtime(
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: vec![],
@@ -15470,7 +15471,7 @@ async fn the_launch_environment_carries_the_sessions_telemetry() -> anyhow::Resu
             delivery: None,
             output: ah_rest_api_contract::OutputConfig::default(),
             task_executor: None,
-            extras: None,
+            extensions: None,
             manager: None,
             labels: HashMap::from([("role".to_string(), role.to_string())]),
             webhooks: vec![],
@@ -17570,7 +17571,7 @@ async fn automatic_selection_never_picks_a_cloud_vm_image() -> anyhow::Result<()
 #[serial_test::parallel(env)]
 async fn connector_check_route_counts_an_image_starting_point_as_a_hand_off() -> anyhow::Result<()>
 {
-    use crate::extras_consume::ServerLaunchRoute;
+    use crate::extensions_consume::ServerLaunchRoute;
     let log_path =
         m64_log_path("connector_check_route_counts_an_image_starting_point_as_a_hand_off")?;
     let mut log = String::new();

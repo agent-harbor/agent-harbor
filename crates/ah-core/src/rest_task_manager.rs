@@ -922,6 +922,14 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        // A runner's report to its daemon (Agent Session Supervision §3.3),
+        // never served; one that reaches a client is only noted.
+        ah_rest_api_contract::SessionEvent::RunnerReport(_) => SessionEvent::Log {
+            level: LogLevel::Debug,
+            message: "a runner report".to_string(),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
     }
 }
 
@@ -1045,7 +1053,7 @@ pub fn create_task_request_for_launch(
         delivery: None,
         output,
         task_executor: None, // Uses default (native for API)
-        extras: None,
+        extensions: None,
         manager: None,
         labels: std::collections::HashMap::new(),
         webhooks: vec![],
@@ -1142,10 +1150,16 @@ where
     async fn get_initial_tasks(&self) -> (Vec<TaskInfo>, Vec<TaskExecution>) {
         match self.client.list_sessions(None).await {
             Ok(response) => {
+                // SH-AREQ6: the handles in full when the list holds more than
+                // one scope, short otherwise.
+                let full = ah_rest_api_contract::SessionHandleView::listing_is_full(
+                    response.items.iter().filter_map(|session| session.handle.as_ref()),
+                );
                 let tasks: Vec<TaskExecution> = response
                     .items
                     .into_iter()
                     .map(|session| TaskExecution {
+                        handle: session.handle.as_ref().map(|handle| handle.shown(full)),
                         id: session.id,
                         repository: session.vcs.repo_url.unwrap_or_else(|| "unknown".to_string()),
                         branch: session.vcs.branch.unwrap_or_else(|| "main".to_string()),

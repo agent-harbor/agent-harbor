@@ -1,0 +1,70 @@
+#+TITLE: The installer and the served YUM repo file trust whatever signing key the repository host serves
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 49d1f1222
+  :area: install/install-native.sh, scripts/build-yum-repo.sh
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review, batch d014), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  =install-native.sh= writes =/etc/apt/keyrings/agent-harbor.gpg= from
+  =${APT_REPO_URL}/gpg-key.asc= and =rpm --import=s
+  =${YUM_REPO_URL}/gpg-key.asc= without comparing a fingerprint: nothing
+  under =install/= mentions one. A party that can replace the repository
+  can replace the key beside it. The =.repo= file =build-yum-repo.sh=
+  serves sets =repo_gpgcheck=0=, so a client configured from it checks no
+  metadata signature.
+
+* Expected
+
+  =docs/contributors/how-to-set-up-linux-package-signing.md= § "Document
+  the Fingerprint": the published fingerprint is the trust anchor, and the
+  installers "compare the downloaded key against it before they trust it";
+  § "Test Installation in Containers": the served =.repo= file sets
+  =repo_gpgcheck=1=.
+
+* Evidence
+
+  Measured by search: the commands below were run on 2026-11-30 against
+  the source at =49d1f1222= (=origin/agents=), and their output shows the
+  code doing what =* Observed= says. No build and no test ran; where the
+  defect is a disagreement with a vendor's protocol, that half rests on
+  the vendor documentation quoted under =* Observed=. An independent
+  reader, given only the finding and the documents, upheld it before this
+  record was filed, and its corrections are applied here. The document
+  was corrected to the intended design in =90d8dc84f= (branch
+  =campaign/spec-review-d014=).
+
+  #+begin_example
+  $ git grep -n 'gpg-key.asc' -- install/install-native.sh; git grep -n -i 'fingerprint' -- install/ || echo '(no fingerprint under install/)'; git grep -n 'gpgcheck' -- scripts/build-yum-repo.sh
+  install/install-native.sh:73:    fetch_into_root "${APT_REPO_URL}/gpg-key.asc" gpg --dearmor --yes -o /etc/apt/keyrings/agent-harbor.gpg
+  install/install-native.sh:89:    as_root rpm --import "${YUM_REPO_URL}/gpg-key.asc"
+  install/install-native.sh:97:gpgkey=${YUM_REPO_URL}/gpg-key.asc
+  (no fingerprint under install/)
+  scripts/build-yum-repo.sh:241:  # DNF verifies this signature when repo_gpgcheck=1
+  scripts/build-yum-repo.sh:269:# gpgcheck verifies individual RPM package signatures. Set to 0 because
+  scripts/build-yum-repo.sh:272:gpgcheck=0
+  scripts/build-yum-repo.sh:273:# repo_gpgcheck verifies the repository metadata signature (repomd.xml.asc).
+  scripts/build-yum-repo.sh:277:repo_gpgcheck=0
+  scripts/build-yum-repo.sh:338:gpgcheck=0
+  scripts/build-yum-repo.sh:339:repo_gpgcheck=0
+  #+end_example
+
+* Related
+
+  - =2026-11-19-the-installers-dnf-and-yum-path-requires-package-signatures-that-the-published-rpms-do-not-carry.org= (open; package signatures, =gpgcheck=, and an open operator decision this record does not take).
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. The regression test owed
+  by the fix, in =tests/install-script-native-routes-test=: with a fake
+  repository serving a key whose fingerprint differs from the pinned one,
+  the APT and RPM plans refuse before writing a keyring or importing; with
+  the published key they proceed. A second assertion reads the generated
+  =agent-harbor.repo= and requires =repo_gpgcheck=1=.

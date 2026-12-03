@@ -60,16 +60,57 @@
 //! The publish itself runs on a task of its own: a dispatch measures the
 //! breaker under its organization's spend lock, and a route's sinks (a
 //! webhook with retries) must not hold that lock.
+//!
+//! # Escalation down the chain
+//!
+//! The operator decided on 2026-11-29 (M7-3 (b)) that a page nobody
+//! acknowledges within a timeout escalates to the next reachable person of
+//! the chain, and so on down to the human of last resort.
+//! [`escalate_unacknowledged_pages`] does it, run every
+//! [`TRIP_ESCALATION_POLL_INTERVAL`] by the trip escalator
+//! ([`start_trip_escalator`]):
+//!
+//! - **Which trips.** Every recorded `tripped` row of a current window epoch
+//!   ([`ah_local_db::WorkspaceBreakerStore::list_tripped_since`]). A trip
+//!   whose page was never stored is left to the next measurement (above), a
+//!   past epoch is over (the breaker admits work again), and a row a later
+//!   measurement re-armed is no longer listed.
+//! - **Acknowledged.** A page is acknowledged when one of its deliveries is
+//!   `acknowledged` or `responded` in the notification store
+//!   (`POST /api/v1/notifications/{id}/acknowledge`, `ah notify ack`;
+//!   `specs/Public/Notification-Routing.md` § "Inbox State Machine"). The
+//!   page's own `completed` state is not an acknowledgement: a page that
+//!   expects no response completes when its sinks deliver it. An
+//!   acknowledgement of any page of the trip stops its escalation.
+//! - **The timer** is the stored `created_at` of the trip's latest page plus
+//!   `[spend] breaker_escalation_after_secs` (default 1800), resolved as the
+//!   organization's `[spend]` keys are for the workspace's team. Nothing is
+//!   held in memory, so a restart neither resets nor loses it.
+//! - **Who next.** The next person after the latest page's
+//!   (`extras.recipientIndex`, in `TripEscalation::people` order) who is
+//!   bound to an account; past the last one, the escalation stops.
+//! - **Once per person.** Each escalation page is keyed by the trip's key and
+//!   the recipient's index ([`escalation_idempotency_key`]), so the store's
+//!   unique index keeps one page per (trip, recipient index), whichever
+//!   escalator or server publishes it first.
 
+use std::collections::HashMap;
+
+use ah_domain_types::spend::SpendWindowKind;
 use ah_local_db::{WorkspaceBreakerReading, WorkspaceBreakerState, WorkspaceBreakerStore};
 use ah_notification_routing::{
-    ContentFormat, NewNotification, NotificationKind, NotificationPayload, NotificationRecipient,
-    NotificationSource, Trust, Urgency,
+    ContentFormat, DeliveryState, NewNotification, Notification, NotificationKind,
+    NotificationPayload, NotificationRecipient, NotificationSource, NotificationStore, Trust,
+    Urgency,
 };
 use ah_org_context::OrgContext;
 use serde_json::json;
 
 use crate::state::AppState;
+
+/// How often the trip escalator looks for trip pages nobody acknowledged
+/// within the escalation timeout ([`escalate_unacknowledged_pages`]).
+pub const TRIP_ESCALATION_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The notification kind of a trip page: the routing contract's kind for an
 /// exhausted quota or budget, as for a budget pause (M5).
@@ -131,10 +172,48 @@ impl TripEscalation {
     /// The person the page is delivered to and their account: the first
     /// person, in chain order, bound to an account ("first reachable wins").
     pub fn first_reachable(&self) -> Option<(&str, &str)> {
+        self.next_reachable_from(0).map(|(_, person, account)| (person, account))
+    }
+
+    /// The first person at or after `index`, in chain order, bound to an
+    /// account: their index in [`Self::people`], id and account.
+    fn next_reachable_from(&self, index: usize) -> Option<(usize, &str, &str)> {
         self.people
             .iter()
-            .find_map(|person| Some((person.id.as_str(), person.account.as_deref()?)))
+            .enumerate()
+            .skip(index)
+            .find_map(|(at, person)| Some((at, person.id.as_str(), person.account.as_deref()?)))
     }
+
+    /// The person a page nobody acknowledged escalates to: the first person
+    /// after `index`, in chain order, bound to an account. `None` past the
+    /// last reachable person (the end of the chain).
+    pub fn next_reachable_after(&self, index: usize) -> Option<(usize, &str, &str)> {
+        self.next_reachable_from(index.checked_add(1)?)
+    }
+}
+
+/// The recipient of one trip page: their index in
+/// [`TripEscalation::people`], their person id and the account the page is
+/// delivered to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageRecipient<'a> {
+    /// The index in [`TripEscalation::people`] (chain order).
+    pub index: usize,
+    /// The person's id in `[org.people]`.
+    pub person: &'a str,
+    /// The account the page is delivered to.
+    pub account: &'a str,
+}
+
+/// Why an escalation page was sent: the person whose page nobody
+/// acknowledged, and the timeout it waited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Escalated<'a> {
+    /// The person paged before, whose page nobody acknowledged.
+    pub from_person: &'a str,
+    /// `[spend] breaker_escalation_after_secs` in force.
+    pub after_secs: u64,
 }
 
 /// The idempotency key of the page of the trip recorded in `row`: one per
@@ -151,6 +230,15 @@ pub fn trip_idempotency_key(row: &WorkspaceBreakerReading) -> String {
     )
 }
 
+/// The idempotency key of the escalation page of the trip recorded in `row`
+/// to the person at `recipient_index` of [`TripEscalation::people`]: one per
+/// trip and recipient index. The trip's first page keeps
+/// [`trip_idempotency_key`], so pages stored before the escalation existed
+/// keep their key.
+pub fn escalation_idempotency_key(row: &WorkspaceBreakerReading, recipient_index: usize) -> String {
+    format!("{}|escalation|{recipient_index}", trip_idempotency_key(row))
+}
+
 /// The correlation id of a workspace window's trip pages: the breaker window
 /// they are about, whatever the epoch.
 pub fn trip_correlation_id(row: &WorkspaceBreakerReading) -> String {
@@ -161,23 +249,69 @@ pub fn trip_correlation_id(row: &WorkspaceBreakerReading) -> String {
     )
 }
 
-/// The page of the trip recorded in `row`, delivered to `account` (person
-/// `person`): it names the chain in order and says when the breaker admits
-/// work again. It quotes no spent amount in dollars (`specs/WebUI-PRD.md`
-/// § WUI-AREQ1); the figures are in `extras`, in microdollars.
+/// The page of the trip recorded in `row`, delivered to `to`: the trip's
+/// first page when `escalated` is `None`, else the escalation page to the
+/// next person of the chain. It names the chain in order and says when the
+/// breaker admits work again. It quotes no spent amount in dollars
+/// (`specs/WebUI-PRD.md` § WUI-AREQ1); the figures are in `extras`, in
+/// microdollars.
 pub fn trip_notification(
     row: &WorkspaceBreakerReading,
     template: Option<&str>,
     escalation: &TripEscalation,
-    person: &str,
-    account: &str,
+    to: PageRecipient<'_>,
+    escalated: Option<Escalated<'_>>,
 ) -> NewNotification {
     let window = row.window_kind.as_str();
     let template_text =
         template.map(|name| format!(" (Workspace Template {name})")).unwrap_or_default();
     let recipients: Vec<&str> = escalation.people.iter().map(|p| p.id.as_str()).collect();
+    let chain = recipients.join(", ");
+    let why_you = match escalated {
+        None => format!(
+            "You are paged as the first reachable person of the spend.approve escalation \
+             chain ({chain}). Acknowledge this page to take it: if nobody does, the next \
+             reachable person of the chain is paged."
+        ),
+        Some(Escalated {
+            from_person,
+            after_secs,
+        }) => format!(
+            "You are paged because {from_person} did not acknowledge the page within {} \
+             (person {} of the spend.approve escalation chain: {chain}). Acknowledge this page \
+             to take it: if nobody does, the next reachable person of the chain is paged.",
+            wait_text(after_secs),
+            to.index.saturating_add(1),
+        ),
+    };
+    let (title_suffix, key) = match escalated {
+        None => ("", trip_idempotency_key(row)),
+        Some(_) => (" (escalated)", escalation_idempotency_key(row, to.index)),
+    };
+    let mut extras = json!({
+        "type": TRIP_EXTRAS_TYPE,
+        "workspaceId": row.workspace_uid,
+        "template": template,
+        "window": window,
+        "windowStartMs": row.window_start_ms,
+        "ceilingMicrodollars": row.ceiling_microdollars,
+        "spentMicrodollars": row.spent_microdollars,
+        "trippedAtMs": row.measured_at_ms,
+        "escalationChain": escalation.chain,
+        "recipients": recipients,
+        "humanOfLastResort": escalation.last_resort,
+        "person": to.person,
+        "recipientIndex": to.index,
+    });
+    if let (Some(fields), Some(escalated)) = (extras.as_object_mut(), escalated) {
+        fields.insert("escalatedFrom".to_string(), json!(escalated.from_person));
+        fields.insert(
+            "escalationAfterSecs".to_string(),
+            json!(escalated.after_secs),
+        );
+    }
     NewNotification {
-        recipient: NotificationRecipient::User(account.to_string()),
+        recipient: NotificationRecipient::User(to.account.to_string()),
         kind: TRIP_NOTIFICATION_KIND,
         urgency: Urgency::High,
         source: NotificationSource::Infrastructure {
@@ -188,7 +322,7 @@ pub fn trip_notification(
         trust: Trust::Substrate,
         payload: NotificationPayload {
             title: format!(
-                "Spend circuit breaker tripped: workspace {}",
+                "Spend circuit breaker tripped: workspace {}{title_suffix}",
                 row.workspace_uid
             ),
             body: Some(format!(
@@ -198,33 +332,28 @@ pub fn trip_notification(
                  running finish their turns. The breaker admits work again when the {window} \
                  window rolls over, or when an approved top-up of the organization's {window} \
                  window raises the ceiling above the spend. This page is an alert: it carries \
-                 no approval. You are paged as the first reachable person of the spend.approve \
-                 escalation chain ({}).",
+                 no approval. {why_you}",
                 row.workspace_uid,
-                recipients.join(", "),
             )),
             body_format: ContentFormat::Text,
             attachments: Vec::new(),
-            extras: json!({
-                "type": TRIP_EXTRAS_TYPE,
-                "workspaceId": row.workspace_uid,
-                "template": template,
-                "window": window,
-                "windowStartMs": row.window_start_ms,
-                "ceilingMicrodollars": row.ceiling_microdollars,
-                "spentMicrodollars": row.spent_microdollars,
-                "trippedAtMs": row.measured_at_ms,
-                "escalationChain": escalation.chain,
-                "recipients": recipients,
-                "humanOfLastResort": escalation.last_resort,
-                "person": person,
-            }),
+            extras,
         },
         expect_response: false,
         response_schema: None,
         expires_at: None,
         correlation_id: Some(trip_correlation_id(row)),
-        idempotency_key: Some(trip_idempotency_key(row)),
+        idempotency_key: Some(key),
+    }
+}
+
+/// `secs` as the page's text says it: whole minutes when it is a whole
+/// number of minutes, else seconds.
+fn wait_text(secs: u64) -> String {
+    match (secs / 60, secs % 60) {
+        (1, 0) => "1 minute".to_string(),
+        (minutes, 0) if minutes > 0 => format!("{minutes} minutes"),
+        _ => format!("{secs} seconds"),
     }
 }
 
@@ -307,7 +436,7 @@ async fn page_recorded_trip(
     if store.find_by_idempotency_key(&row.org_id, &key).await?.is_some() {
         return Ok(());
     }
-    let Some((person, account)) = escalation.first_reachable() else {
+    let Some((index, person, account)) = escalation.next_reachable_from(0) else {
         let log = |what: &str| {
             if transitioned {
                 tracing::warn!(
@@ -346,7 +475,17 @@ async fn page_recorded_trip(
         }
         return Ok(());
     };
-    let notification = trip_notification(&row, template, escalation, person, account);
+    let notification = trip_notification(
+        &row,
+        template,
+        escalation,
+        PageRecipient {
+            index,
+            person,
+            account,
+        },
+        None,
+    );
     let store = std::sync::Arc::clone(store);
     // The sinks run off the dispatch's spend lock; a publish that loses the
     // race to a concurrent one is refused by the store's idempotency index.
@@ -404,6 +543,298 @@ fn lost_the_race(error: &ah_notification_routing::RouterError) -> bool {
         error,
         RouterError::Store(StoreError::Db(sqlx::Error::Database(db))) if db.is_unique_violation()
     )
+}
+
+/// One escalation page an [`escalate_unacknowledged_pages`] pass published.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EscalationPage {
+    /// The organization.
+    pub org_id: String,
+    /// The workspace whose breaker tripped.
+    pub workspace_uid: String,
+    /// The tripped window.
+    pub window_kind: SpendWindowKind,
+    /// The tripped window epoch's start, Unix milliseconds.
+    pub window_start_ms: i64,
+    /// The person paged now.
+    pub person: String,
+    /// Their index in [`TripEscalation::people`].
+    pub recipient_index: usize,
+}
+
+/// Start the trip escalator (`specs/Spend-Circuit-Breakers.md`
+/// § "Workspace-Template Circuit Breaker", item 10, "Escalation"): every
+/// [`TRIP_ESCALATION_POLL_INTERVAL`] it runs
+/// [`escalate_unacknowledged_pages`] at the wall clock. It keeps no timer of
+/// its own; it runs for the server's lifetime.
+pub fn start_trip_escalator(state: &AppState) -> tokio::task::JoinHandle<()> {
+    let state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(TRIP_ESCALATION_POLL_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            if let Err(error) = Box::pin(escalate_unacknowledged_pages(&state, now_ms)).await {
+                tracing::warn!(
+                    "the trip escalation could not list the tripped workspace breakers: {error:#}"
+                );
+            }
+        }
+    })
+}
+
+/// Escalate, at `now_ms`, every trip page nobody acknowledged within the
+/// escalation timeout to the next reachable person of its chain (module
+/// docs, "Escalation down the chain"). Returns the escalation pages it
+/// published. A trip that fails (its configuration does not resolve, the
+/// store cannot be read, the publish fails) is logged and tried again at the
+/// next pass. A server with no notification store pages nobody.
+pub async fn escalate_unacknowledged_pages(
+    state: &AppState,
+    now_ms: i64,
+) -> anyhow::Result<Vec<EscalationPage>> {
+    let Some(store) = state.notification_routes.as_ref() else {
+        return Ok(Vec::new());
+    };
+    // No current daily or monthly epoch starts before the current month.
+    let trips = WorkspaceBreakerStore::new(state.db.pool())
+        .list_tripped_since(SpendWindowKind::Monthly.window_start_ms(now_ms))
+        .await?;
+    let mut workspaces: HashMap<(String, String), Option<WorkspaceEscalation>> = HashMap::new();
+    let mut paged = Vec::new();
+    for record in trips {
+        let row = record.reading;
+        // A past epoch's trip is over: its window rolled over, and the
+        // breaker admits work again (item 8).
+        if row.window_start_ms != row.window_kind.window_start_ms(now_ms) {
+            continue;
+        }
+        let key = (row.org_id.clone(), row.workspace_uid.clone());
+        if !workspaces.contains_key(&key) {
+            let resolved = match Box::pin(workspace_escalation(state, &row)).await {
+                Ok(resolved) => Some(resolved),
+                Err(error) => {
+                    tracing::warn!(
+                        org_id = %row.org_id,
+                        workspace_uid = %row.workspace_uid,
+                        "the trip escalation of a tripped workspace breaker cannot resolve the \
+                         workspace's escalation chain or timeout; the next pass retries it: \
+                         {error:#}"
+                    );
+                    None
+                }
+            };
+            workspaces.insert(key.clone(), resolved);
+        }
+        let Some(Some(workspace)) = workspaces.get(&key) else {
+            continue;
+        };
+        match Box::pin(escalate_trip(state, store, workspace, &row, now_ms)).await {
+            Ok(Some(page)) => paged.push(page),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                org_id = %row.org_id,
+                workspace_uid = %row.workspace_uid,
+                window = row.window_kind.as_str(),
+                window_start_ms = row.window_start_ms,
+                "the trip page of a tripped workspace breaker could not be escalated; the next \
+                 pass retries it: {error:#}"
+            ),
+        }
+    }
+    Ok(paged)
+}
+
+/// What the escalation of one workspace's trips needs from its
+/// configuration, resolved once per pass.
+struct WorkspaceEscalation {
+    escalation: TripEscalation,
+    template: Option<String>,
+    after_secs: u64,
+}
+
+/// The workspace's chain (from the configuration its policy resolves from)
+/// and its escalation timeout (`[spend] breaker_escalation_after_secs`,
+/// resolved from the organization's `[spend]` layers for the workspace's
+/// team, as the numeric caps are).
+async fn workspace_escalation(
+    state: &AppState,
+    row: &WorkspaceBreakerReading,
+) -> anyhow::Result<WorkspaceEscalation> {
+    let governance = Box::pin(crate::workspace_breaker::workspace_policy(
+        state,
+        &row.org_id,
+        &row.workspace_uid,
+    ))
+    .await
+    .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let target = crate::spend_dispatch::DispatchTarget {
+        org_id: row.org_id.clone(),
+        team_id: governance.team_id.clone(),
+        department: None,
+        campaign: None,
+        workspace_uid: Some(row.workspace_uid.clone()),
+    };
+    let caps = Box::pin(crate::spend_dispatch::scope_caps(state, &target, &[]))
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    Ok(WorkspaceEscalation {
+        escalation: governance.escalation,
+        template: governance.template,
+        after_secs: caps.breaker_escalation_after_secs,
+    })
+}
+
+/// Whether one of `page`'s deliveries was acknowledged or answered
+/// (module docs: the page's own `completed` state is not an
+/// acknowledgement).
+async fn acknowledged(store: &NotificationStore, page: &Notification) -> anyhow::Result<bool> {
+    Ok(
+        store.list_deliveries(page.id).await?.iter().any(|delivery| {
+            matches!(
+                delivery.state,
+                DeliveryState::Acknowledged | DeliveryState::Responded
+            )
+        }),
+    )
+}
+
+/// The index in [`TripEscalation::people`] of the person `page` went to:
+/// its `extras.recipientIndex`, else (a page stored before the escalation
+/// existed) the position of its `extras.person`.
+fn recipient_index_of(page: &Notification, escalation: &TripEscalation) -> Option<usize> {
+    let extras = &page.payload.extras;
+    if let Some(index) = extras["recipientIndex"].as_u64() {
+        return usize::try_from(index).ok();
+    }
+    let person = extras["person"].as_str()?;
+    escalation.people.iter().position(|candidate| candidate.id == person)
+}
+
+/// Escalate the trip recorded in `row` if its latest page is due and nobody
+/// acknowledged any of its pages: the escalation page it published, if any.
+async fn escalate_trip(
+    state: &AppState,
+    store: &std::sync::Arc<NotificationStore>,
+    workspace: &WorkspaceEscalation,
+    row: &WorkspaceBreakerReading,
+    now_ms: i64,
+) -> anyhow::Result<Option<EscalationPage>> {
+    let escalation = &workspace.escalation;
+    // A trip whose first page was never stored is paged by the next
+    // measurement of its epoch, not here.
+    let Some(first) =
+        store.find_by_idempotency_key(&row.org_id, &trip_idempotency_key(row)).await?
+    else {
+        return Ok(None);
+    };
+    let Some(first_index) = recipient_index_of(&first, escalation) else {
+        tracing::debug!(
+            workspace_uid = %row.workspace_uid,
+            window = row.window_kind.as_str(),
+            "the trip page's recipient is no longer in the chain, so it is not escalated"
+        );
+        return Ok(None);
+    };
+    // Every page of the trip: the first, and each escalation page stored.
+    let mut pages = vec![(first_index, first)];
+    for index in 0..escalation.people.len() {
+        if let Some(page) = store
+            .find_by_idempotency_key(&row.org_id, &escalation_idempotency_key(row, index))
+            .await?
+        {
+            pages.push((index, page));
+        }
+    }
+    // An acknowledgement of any of them stops the escalation.
+    for (_, page) in &pages {
+        if acknowledged(store, page).await? {
+            return Ok(None);
+        }
+    }
+    // The timer runs from the latest page: the one furthest down the chain.
+    let Some(latest) = pages.iter().max_by_key(|(index, _)| *index) else {
+        return Ok(None);
+    };
+    let after_ms = i64::try_from(workspace.after_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+    let due_ms = latest.1.created_at.timestamp_millis().saturating_add(after_ms);
+    if now_ms < due_ms {
+        return Ok(None);
+    }
+    let Some((index, person, account)) = escalation.next_reachable_after(latest.0) else {
+        tracing::debug!(
+            workspace_uid = %row.workspace_uid,
+            window = row.window_kind.as_str(),
+            window_start_ms = row.window_start_ms,
+            "nobody acknowledged the trip page and the chain has nobody reachable after its \
+             recipient, so the escalation stops"
+        );
+        return Ok(None);
+    };
+    let Some(router) = crate::notification_routes::in_process_router(state, &row.org_id) else {
+        return Ok(None);
+    };
+    let from_person = latest.1.payload.extras["person"].as_str().unwrap_or("the paged person");
+    let notification = trip_notification(
+        row,
+        workspace.template.as_deref(),
+        escalation,
+        PageRecipient {
+            index,
+            person,
+            account,
+        },
+        Some(Escalated {
+            from_person,
+            after_secs: workspace.after_secs,
+        }),
+    );
+    let page = EscalationPage {
+        org_id: row.org_id.clone(),
+        workspace_uid: row.workspace_uid.clone(),
+        window_kind: row.window_kind,
+        window_start_ms: row.window_start_ms,
+        person: person.to_string(),
+        recipient_index: index,
+    };
+    match router.publish(notification).await {
+        Ok(_) => {
+            tracing::info!(
+                org_id = %row.org_id,
+                workspace_uid = %row.workspace_uid,
+                window = row.window_kind.as_str(),
+                window_start_ms = row.window_start_ms,
+                person,
+                recipient_index = index,
+                "nobody acknowledged the trip page in time; paged the next person of the \
+                 spend.approve chain"
+            );
+            Ok(Some(page))
+        }
+        // A concurrent escalator stored this page first: it is paged, once.
+        Err(error) if lost_the_race(&error) => Ok(None),
+        Err(error) => {
+            let key = escalation_idempotency_key(row, index);
+            if store.find_by_idempotency_key(&row.org_id, &key).await?.is_some() {
+                // Stored, but no sink delivered it: its key exists, so it is
+                // not published again, and the next person is paged after the
+                // timeout from it.
+                tracing::warn!(
+                    org_id = %row.org_id,
+                    workspace_uid = %row.workspace_uid,
+                    person,
+                    "the escalation page of a tripped workspace breaker was stored but not \
+                     delivered, and is not retried: {error}"
+                );
+                Ok(Some(page))
+            } else {
+                Err(anyhow::anyhow!(
+                    "the escalation page was not stored: {error}"
+                ))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -518,8 +949,12 @@ mod tests {
             &trip,
             Some("solo-full-company"),
             &escalation,
-            person,
-            account,
+            PageRecipient {
+                index: 1,
+                person,
+                account,
+            },
+            None,
         );
         assert_eq!(page.recipient, NotificationRecipient::User("acct-f".into()));
         assert_eq!(page.kind, TRIP_NOTIFICATION_KIND);
@@ -534,6 +969,8 @@ mod tests {
         );
         assert_eq!(extras["humanOfLastResort"], "founder_owner");
         assert_eq!(extras["person"], "fiona");
+        assert_eq!(extras["recipientIndex"], 1);
+        assert!(extras.get("escalatedFrom").is_none(), "{extras}");
         assert_eq!(extras["ceilingMicrodollars"], 2_500_000_000u64);
         let body = page.payload.body.as_deref().unwrap_or_default();
         assert!(!body.contains('$'), "no dollar figure: {body}");
@@ -559,7 +996,17 @@ mod tests {
         let escalation =
             TripEscalation::of(&org(json!({ "spend.approve": ["finance_legal_owner"] })));
         let (person, account) = escalation.first_reachable().expect("someone is reachable");
-        let page = trip_notification(&tripped(1_000, 100), None, &escalation, person, account);
+        let page = trip_notification(
+            &tripped(1_000, 100),
+            None,
+            &escalation,
+            PageRecipient {
+                index: 1,
+                person,
+                account,
+            },
+            None,
+        );
         store
             .create_notification("org-1", &page)
             .await
@@ -575,5 +1022,99 @@ mod tests {
         assert!(!lost_the_race(&RouterError::Store(StoreError::Blob(
             "x".into()
         ))));
+    }
+
+    /// Escalation walks the chain's people in order, skipping a person with
+    /// no account, and stops past the last reachable one.
+    #[test]
+    fn escalation_goes_to_the_next_reachable_person_and_stops_at_the_end() {
+        let ctx = org(json!({
+            "spend.approve": ["finance_legal_owner", "founder_owner"],
+            "default": ["contributor"]
+        }));
+        let escalation = TripEscalation::of(&ctx);
+        // [nora (no account), fiona, zahary]
+        assert_eq!(
+            escalation.next_reachable_from(0),
+            Some((1, "fiona", "acct-f"))
+        );
+        assert_eq!(
+            escalation.next_reachable_after(1),
+            Some((2, "zahary", "acct-z"))
+        );
+        assert_eq!(
+            escalation.next_reachable_after(0),
+            Some((1, "fiona", "acct-f")),
+            "nora has no account, so fiona follows index 0"
+        );
+        assert_eq!(
+            escalation.next_reachable_after(2),
+            None,
+            "the end of the chain"
+        );
+        assert_eq!(escalation.next_reachable_after(usize::MAX), None);
+    }
+
+    /// An escalation page has its own key per trip and recipient index, says
+    /// whose page went unacknowledged and for how long, and still quotes no
+    /// dollar amount.
+    #[test]
+    fn an_escalation_page_is_keyed_per_trip_and_recipient() {
+        let ctx = org(json!({ "spend.approve": ["finance_legal_owner", "founder_owner"] }));
+        let escalation = TripEscalation::of(&ctx);
+        let trip = tripped(1_000, 2_500_000_000);
+        let page = trip_notification(
+            &trip,
+            None,
+            &escalation,
+            PageRecipient {
+                index: 2,
+                person: "zahary",
+                account: "acct-z",
+            },
+            Some(Escalated {
+                from_person: "fiona",
+                after_secs: 1_800,
+            }),
+        );
+        assert_eq!(page.recipient, NotificationRecipient::User("acct-z".into()));
+        assert_eq!(
+            page.idempotency_key.as_deref(),
+            Some(escalation_idempotency_key(&trip, 2).as_str())
+        );
+        assert_ne!(
+            escalation_idempotency_key(&trip, 2),
+            escalation_idempotency_key(&trip, 1)
+        );
+        assert_ne!(
+            escalation_idempotency_key(&trip, 2),
+            escalation_idempotency_key(&tripped(2_000, 2_500_000_000), 2),
+            "another epoch's escalation is another key"
+        );
+        assert_ne!(
+            escalation_idempotency_key(&trip, 0),
+            trip_idempotency_key(&trip)
+        );
+        assert_eq!(page.correlation_id, Some(trip_correlation_id(&trip)));
+        let extras = &page.payload.extras;
+        assert_eq!(extras["type"], TRIP_EXTRAS_TYPE);
+        assert_eq!(extras["person"], "zahary");
+        assert_eq!(extras["recipientIndex"], 2);
+        assert_eq!(extras["escalatedFrom"], "fiona");
+        assert_eq!(extras["escalationAfterSecs"], 1_800);
+        let body = page.payload.body.as_deref().unwrap_or_default();
+        assert!(
+            body.contains("fiona did not acknowledge the page within 30 minutes"),
+            "{body}"
+        );
+        assert!(!body.contains('$'), "no dollar figure: {body}");
+        assert!(
+            page.payload.title.ends_with("(escalated)"),
+            "{}",
+            page.payload.title
+        );
+        assert_eq!(wait_text(60), "1 minute");
+        assert_eq!(wait_text(90), "90 seconds");
+        assert_eq!(wait_text(0), "0 seconds");
     }
 }

@@ -2031,6 +2031,7 @@ impl ViewModel {
                 activity: vec![],
                 delivery_status: vec![],
                 working_dir: None, // Will be set when workspace is prepared
+                handle: None,
             };
 
             // Default mapping: assume `task_id == session_id` until launch completes.
@@ -11321,7 +11322,7 @@ impl ViewModel {
                                 self.needs_redraw = true;
                             }
                         }
-                        SettingsTab::Extras => {
+                        SettingsTab::Extensions => {
                             if field_index < settings_dialog.extras.row_count() {
                                 settings_dialog.extras.selected_row = field_index;
                                 self.needs_redraw = true;

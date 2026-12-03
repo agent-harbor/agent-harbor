@@ -38,7 +38,26 @@
   the launch resolved, for the daemon to recompute from. A recomputation
   must not run or relaunch anything a confined agent chose.
 
-* Options
+* Evidence
+
+  Added 2026-11-30 (spec review, agent-harbor =agents= @ 7258f5608a). A
+  spec review asked whether the =eager= relaunch takes its target from the
+  record. An independent reader, checking that claim against
+  [[file:../specs/Live-Upgrades.md][Live-Upgrades.md]] at 7258f5608a, found
+  that the forward relaunch does not: § Stop and resume drives the
+  replacement with the launch environment the old runner holds, and the new
+  runner's inner launch resolves the agent from that environment. The
+  record decides only whether a session is pending. The record's path *is*
+  executed on the rollback path: § Failure and rollback → Start says "The
+  previous agent is the executable the old runner's agent file recorded"
+  and "The rollback pins the recorded canonical path through the agent's
+  override variable", and the identity it checks the file against comes
+  from the same record. So a confined agent that can write the runners
+  directory chooses what a rollback starts, outside its sandbox. Inferred
+  from reading; nothing was run. Whichever direction below is chosen has to
+  cover the rollback's =Start= as well as the probe.
+
+* Suggested direction
 
   - Keep the record where a confined agent cannot write: have the runner
     (not its child) hold it, outside the sandbox's writable paths, or check
@@ -51,3 +70,8 @@
 
   The choice is part of the daemon-side detection and the =eager= policy
   (LU-M6); until then only =ah upgrade status= reads the record, on demand.
+
+* Related
+
+  [[file:../specs/Live-Upgrades.md][Live-Upgrades.md]] § Detecting a pending upgrade (Security requirement),
+  § Failure and rollback (Start).

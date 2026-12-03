@@ -10,7 +10,7 @@
 //! restart resumes at the target and deadline it had reached. Both tables
 //! are hub state and live beside the inbox.
 
-use super::{InboxBackend, NotificationStore, StoreError};
+use super::{InboxBackend, NotificationStore, PollPool, StoreError};
 use crate::model::NotificationId;
 use chrono::{DateTime, Utc};
 use sqlx::Row;
@@ -111,23 +111,26 @@ impl NotificationStore {
 
     /// Escalations whose deadline is at or before `now`, earliest first.
     /// RFC 3339 UTC strings of one format compare in time order.
+    ///
+    /// The background sweep's poll: it reads through the store's quiet poll
+    /// connection ([`super::PollPool`]), so its statement is not logged.
     pub async fn due_escalations(
         &self,
         now: DateTime<Utc>,
     ) -> Result<Vec<EscalationRow>, StoreError> {
         let now = now.to_rfc3339();
-        match &self.inbox {
-            InboxBackend::Sqlite => {
+        match self.poll_pool() {
+            PollPool::Sqlite(pool) => {
                 let rows = sqlx::query(
                     "SELECT notification_id, org_id, route_id, target_index, deadline, escalations \
                      FROM notification_escalations WHERE deadline <= ? ORDER BY deadline LIMIT 200",
                 )
                 .bind(&now)
-                .fetch_all(&self.pool)
+                .fetch_all(pool)
                 .await?;
                 rows.iter().map(|r| decode_escalation!(r)).collect()
             }
-            InboxBackend::Postgres(pg) => {
+            PollPool::Postgres(pg) => {
                 let rows = sqlx::query(
                     "SELECT notification_id, org_id, route_id, target_index::bigint AS target_index, deadline, \
                      escalations::bigint AS escalations FROM notification_escalations \

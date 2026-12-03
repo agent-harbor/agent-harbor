@@ -45,7 +45,7 @@ pub const REQUEST_CAPTURE_ACTIVE_ENV: &str = "AH_REQUEST_CAPTURE_ACTIVE";
 /// department `shield_patterns` (`\x1f`-separated registry names) to the
 /// session's LLM proxy, read when the capture wrapper's command line is built
 /// (Department SaaS Connectors M7f; `ah-cli`'s `secret_shielding_launch_args`
-/// and `extras_launch::export_department_shield_patterns`).
+/// and `extensions_launch::export_department_shield_patterns`).
 pub const SHIELD_DEPARTMENT_PATTERNS_ENV: &str = "AH_SHIELD_DEPARTMENT_PATTERNS";
 
 /// The department pattern names a launch exported in

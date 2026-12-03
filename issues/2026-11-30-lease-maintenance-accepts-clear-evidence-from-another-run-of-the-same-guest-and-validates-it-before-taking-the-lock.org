@@ -1,0 +1,63 @@
+#+TITLE: Lease maintenance accepts clear evidence from another run of the same guest, and validates it before taking the lock
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 1a3df2db91e3
+  :area: tests/prepared-guest-leases/prepared-guest-lease-maintenance.sh (validate_evidence, clear_stale, clear_quarantine)
+  :kind: divergence
+  :severity: low
+  :source: spec-review campaign 2026-11 (deep-think review, batch d032), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  validate_evidence requires guest_id, resource_id, base_artifact_id, action,
+  status and evidence_dir, and compares only guest_id, resource_id and
+  base_artifact_id with the blocking record. The active-lease and quarantine
+  records carry run_id, but the evidence's run is never compared, so the
+  evidence of an earlier run's successful cleanup of the same guest also
+  clears a later run's stale lease or quarantine. Validation also runs before
+  the guard lock is taken; under the lock only guest_id is checked again.
+  Reach is limited to operator-run maintenance of test leases, with operator-
+  supplied evidence.
+
+* Expected
+
+  tests/prepared-guest-leases/Prepared-Guest-Lease-Maintenance-Test-Design.md
+  § Evidence-Gated Clear Actions: the evidence carries run_id, which must
+  match the run_id of the blocking active lease or quarantine record; both
+  actions take the helper lock first and validate and archive while holding
+  it; coverage includes reused evidence from another run failing closed.
+
+* Evidence
+
+  Measured by search on 2026-11-30 against agents 1a3df2db91e3. Nothing ran.
+  An independent reader upheld the finding as written (design, low). The
+  design was brought to the intended rule in c3c442c13 (branch campaign/spec-
+  review-d032).
+
+  #+begin_example
+  $ git show 1a3df2db91e3:tests/prepared-guest-leases/prepared-guest-lease-maintenance.sh | grep -n -e 'required = \[' -e 'for key in \["guest_id"' -e run_id
+  157:        "run_id": payload.get("run_id"),
+  176:        "run_id": payload.get("run_id"),
+  203:            "run_id": payload.get("run_id"),
+  318:    for key in ["guest_id", "resource_id", "base_artifact_id"]:
+  335:    required = ["guest_id", "resource_id", "base_artifact_id", "action", "status", "evidence_dir"]
+  339:    for key in ["guest_id", "resource_id", "base_artifact_id"]:
+  #+end_example
+
+* Related
+
+  - none found.
+
+* Confirmation
+
+  Demonstrated by the search under * Evidence. The regression test owed by the
+  fix extends run-prepared-guest-lease-maintenance-test.sh: create a stale
+  lease for run B, write evidence naming run A with the same guest, resource
+  and base artifact, run --clear-stale and --clear-quarantine with it → both
+  fail closed and leave the record blocking. Control: the same evidence with
+  run_id B clears. Exact comparison of the script's exit status and the
+  record's presence.

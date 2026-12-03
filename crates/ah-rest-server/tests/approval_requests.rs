@@ -154,7 +154,7 @@ fn make_task_request() -> CreateTaskRequest {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),
@@ -3674,13 +3674,13 @@ async fn org_set_history_keeps_earlier_versions() {
     }
 }
 
-/// `POST /api/v1/extras/publish` takes an Extension declaring site packs
+/// `POST /api/v1/extensions/publish` takes an Extension declaring site packs
 /// through the same gates: outward it is refused until reviewed and approved
 /// and the registry receives nothing; the generic publish never writes it.
 #[tokio::test]
 async fn rest_publish_of_a_site_pack_waits_for_the_gates() {
-    use ah_rest_api_contract::PublishExtraRequest;
-    use ah_rest_server::handlers::extras::publish_extra;
+    use ah_rest_api_contract::PublishExtensionRequest;
+    use ah_rest_server::handlers::extensions::publish_extra;
     let mut log = FailureLog::new("approval-requests", "rest-publish-site-pack");
     let home = scratch_home();
     let workspace = tempfile::tempdir().unwrap();
@@ -3694,7 +3694,7 @@ async fn rest_publish_of_a_site_pack_waits_for_the_gates() {
         Extension(AuthenticatedTenantPrincipal::default()),
         Caller::Agent(AGENT_TASK).sdk(),
         State(harness.state.clone()),
-        Json(PublishExtraRequest {
+        Json(PublishExtensionRequest {
             path: src.display().to_string(),
             requester: "person-1".into(),
             org_internal: false,
@@ -4533,6 +4533,9 @@ async fn policy_write_refuses_limits_that_cannot_apply() {
                 limit_fields: Vec::new(),
                 tiers: vec!["read_only".to_string()],
                 has_trigger_operation: true,
+                level: None,
+                member_of: None,
+                members: Vec::new(),
             }])
             .expect("registry"),
     );

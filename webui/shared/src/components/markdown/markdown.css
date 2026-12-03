@@ -362,8 +362,11 @@
   margin: 0;
 }
 
-.ah-markdown .md-footnotes li:target,
-.ah-markdown sup a:focus-visible {
+.ah-markdown .md-footnotes li:target {
   outline: 1px solid var(--brand-primary);
+  outline-offset: 2px;
+}
+.ah-markdown sup a:focus-visible {
+  outline: var(--focus-ring-width) solid var(--border-active);
   outline-offset: 2px;
 }

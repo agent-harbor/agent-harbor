@@ -16,6 +16,11 @@
 //!   journal line (a torn write) is ignored. A run that completes rewrites it
 //!   compactly (atomically, through a temporary file) when it has grown well
 //!   past its entries;
+//!   Besides each session's server-side values it holds the sessions a run
+//!   excluded after converting them ([`ExcludedState`]), so an unchanged one
+//!   is not converted again, and the sessions whose upload failed
+//!   ([`JournalLine::Retry`]), which the next run takes in scope whatever its
+//!   cutoff;
 //! - `run.lock`: held exclusively by the run that writes, so two imports to
 //!   the same server never race their registrations;
 //! - `converting/`: one marker per session being converted, removed when the
@@ -120,13 +125,40 @@ pub(crate) struct FileState {
     pub(crate) updated_at: DateTime<Utc>,
 }
 
+/// A session a run left out after converting it
+/// (`specs/Fleet-Session-Archive.md` §3, "Excluded sessions are remembered"):
+/// the verdict holds while the file is as `fingerprint` says and the
+/// converter is `converter_version`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ExcludedState {
+    /// The exclusion reason the report gives (`empty`,
+    /// `test-pollution:<kind>`, `recorded-by-agent-harbor`).
+    pub(crate) reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) native_session_id: Option<String>,
+    pub(crate) converter_version: u32,
+    /// The native file as it was when the session was judged.
+    pub(crate) fingerprint: Fingerprint,
+    pub(crate) updated_at: DateTime<Utc>,
+}
+
 /// One line of the journal.
+///
+/// An `ah` that predates a kind reads its line as a torn one and ignores it,
+/// so a newer kind costs an older reader only the work it saves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum JournalLine {
     /// The state of one session.
     Session { key: StateKey, state: FileState },
-    /// A run that started at `started_at` finished without an upload failure.
+    /// A session excluded after conversion ([`ExcludedState`]).
+    Excluded { key: StateKey, state: ExcludedState },
+    /// A session the next run takes in scope whatever its cutoff: its upload
+    /// failed, or its conversion was abandoned. A later `Session` line for
+    /// the key clears it.
+    Retry { key: StateKey },
+    /// A run that started at `started_at` finished. Its failed sessions are
+    /// `Retry` lines, so the next run's cutoff can follow this one.
     RunCompleted { started_at: DateTime<Utc> },
 }
 
@@ -154,6 +186,10 @@ fn one() -> u32 {
 pub(crate) struct ImportState {
     dir: PathBuf,
     entries: HashMap<StateKey, FileState>,
+    /// Sessions excluded after conversion.
+    excluded: HashMap<StateKey, ExcludedState>,
+    /// Sessions the next run retries whatever its cutoff.
+    retry: std::collections::HashSet<StateKey>,
     /// Conversions an earlier run started and never finished: the file as it
     /// was, and how many times.
     died: HashMap<StateKey, (Option<Fingerprint>, u32)>,
@@ -222,6 +258,8 @@ impl ImportState {
         let mut state = Self {
             dir,
             entries: HashMap::new(),
+            excluded: HashMap::new(),
+            retry: std::collections::HashSet::new(),
             died: HashMap::new(),
             last_completed_run: None,
             lines: 0,
@@ -250,7 +288,19 @@ impl ImportState {
             state.lines += 1;
             match serde_json::from_str::<JournalLine>(&line) {
                 Ok(JournalLine::Session { key, state: entry }) => {
+                    state.excluded.remove(&key);
+                    state.retry.remove(&key);
                     state.entries.insert(key, entry);
+                }
+                Ok(JournalLine::Excluded {
+                    key,
+                    state: verdict,
+                }) => {
+                    state.retry.remove(&key);
+                    state.excluded.insert(key, verdict);
+                }
+                Ok(JournalLine::Retry { key }) => {
+                    state.retry.insert(key);
                 }
                 Ok(JournalLine::RunCompleted { started_at }) => {
                     state.last_completed_run = Some(started_at);
@@ -265,6 +315,37 @@ impl ImportState {
 
     pub(crate) fn get(&self, key: &StateKey) -> Option<&FileState> {
         self.entries.get(key)
+    }
+
+    /// The verdict of an earlier run that excluded `key` after converting it.
+    pub(crate) fn excluded(&self, key: &StateKey) -> Option<&ExcludedState> {
+        self.excluded.get(key)
+    }
+
+    /// Whether the next run must take `key` in scope whatever its cutoff.
+    pub(crate) fn needs_retry(&self, key: &StateKey) -> bool {
+        self.retry.contains(key)
+    }
+
+    /// Record that a run excluded `key` after converting it, durably.
+    pub(crate) fn put_excluded(&mut self, key: StateKey, verdict: ExcludedState) -> Result<()> {
+        self.append(&JournalLine::Excluded {
+            key: key.clone(),
+            state: verdict.clone(),
+        })?;
+        self.retry.remove(&key);
+        self.excluded.insert(key, verdict);
+        Ok(())
+    }
+
+    /// Record that the next run must retry `key` whatever its cutoff.
+    pub(crate) fn put_retry(&mut self, key: StateKey) -> Result<()> {
+        if self.retry.contains(&key) {
+            return Ok(());
+        }
+        self.append(&JournalLine::Retry { key: key.clone() })?;
+        self.retry.insert(key);
+        Ok(())
     }
 
     /// Whether earlier runs started converting `key` as it is now
@@ -330,6 +411,8 @@ impl ImportState {
             key: key.clone(),
             state: state.clone(),
         })?;
+        self.excluded.remove(&key);
+        self.retry.remove(&key);
         self.entries.insert(key, state);
         Ok(())
     }
@@ -339,7 +422,8 @@ impl ImportState {
     pub(crate) fn complete_run(&mut self, started_at: DateTime<Utc>) -> Result<()> {
         self.append(&JournalLine::RunCompleted { started_at })?;
         self.last_completed_run = Some(started_at);
-        if self.lines > 2 * self.entries.len() as u64 + 64 {
+        let kept = self.entries.len() + self.excluded.len() + self.retry.len();
+        if self.lines > 2 * kept as u64 + 64 {
             self.compact()?;
         }
         Ok(())
@@ -369,6 +453,13 @@ impl ImportState {
                 state: state.clone(),
             })
             .collect();
+        lines.extend(
+            self.excluded.iter().map(|(key, verdict)| JournalLine::Excluded {
+                key: key.clone(),
+                state: verdict.clone(),
+            }),
+        );
+        lines.extend(self.retry.iter().map(|key| JournalLine::Retry { key: key.clone() }));
         if let Some(started_at) = self.last_completed_run {
             lines.push(JournalLine::RunCompleted { started_at });
         }
@@ -540,12 +631,98 @@ mod tests {
         assert!(!state.conversion_died(&key(1), &fingerprint));
     }
 
+    fn verdict(reason: &str, len: u64) -> ExcludedState {
+        ExcludedState {
+            reason: reason.to_string(),
+            native_session_id: Some("n".to_string()),
+            converter_version: 1,
+            fingerprint: Fingerprint(vec![(len, 5)]),
+            updated_at: Utc::now(),
+        }
+    }
+
+    /// Fleet-Session-Archive.md §3, "Excluded sessions are remembered": a
+    /// verdict is kept across loads and compaction, an upload of the same
+    /// session replaces it, and an older journal line format reads as before.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_exclusion_is_remembered_until_an_upload_replaces_it() {
+        let root = tempfile::tempdir().unwrap();
+        let started = Utc::now();
+        {
+            let mut state = ImportState::open(root.path(), "http://hub").unwrap();
+            state.put_excluded(key(1), verdict("test-pollution:temporary-cwd", 10)).unwrap();
+            state.put_excluded(key(2), verdict("empty", 20)).unwrap();
+            state.put(key(3), entry(30)).unwrap();
+            // Key 2 later got a prompt and was uploaded.
+            state.put(key(2), entry(21)).unwrap();
+        }
+        let state = ImportState::read_only(root.path(), "http://hub").unwrap();
+        assert_eq!(
+            state.excluded(&key(1)).map(|verdict| verdict.reason.as_str()),
+            Some("test-pollution:temporary-cwd")
+        );
+        assert!(
+            state.excluded(&key(2)).is_none(),
+            "the upload replaced the verdict"
+        );
+        assert_eq!(state.get(&key(2)).unwrap().native_len, 21);
+        assert!(state.excluded(&key(3)).is_none());
+        drop(state);
+
+        // Compaction keeps every verdict and entry.
+        {
+            let mut state = ImportState::open(root.path(), "http://hub").unwrap();
+            for round in 0..100 {
+                state
+                    .put_excluded(key(10 + round % 3), verdict("empty", u64::from(round)))
+                    .unwrap();
+            }
+            state.complete_run(started).unwrap();
+        }
+        let journal = server_state_dir(root.path(), "http://hub").join(STATE_FILE);
+        let lines = std::fs::read_to_string(&journal).unwrap().lines().count();
+        assert_eq!(lines, 7, "two entries, four verdicts and the run");
+        let state = ImportState::read_only(root.path(), "http://hub").unwrap();
+        assert_eq!(
+            state.excluded(&key(10)).unwrap().fingerprint,
+            Fingerprint(vec![(99, 5)])
+        );
+        assert!(state.excluded(&key(1)).is_some());
+        assert_eq!(state.get(&key(3)).unwrap().native_len, 30);
+        assert_eq!(state.last_completed_run(), Some(started));
+    }
+
+    /// A failed session is retried by the next run until an upload of it is
+    /// recorded, and survives compaction.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_retry_lasts_until_the_session_is_recorded() {
+        let root = tempfile::tempdir().unwrap();
+        {
+            let mut state = ImportState::open(root.path(), "http://hub").unwrap();
+            state.put_retry(key(1)).unwrap();
+            state.put_retry(key(2)).unwrap();
+            state.put_retry(key(2)).unwrap();
+            state.put(key(2), entry(2)).unwrap();
+            for round in 0..100 {
+                state.put(key(10), entry(round)).unwrap();
+            }
+            state.complete_run(Utc::now()).unwrap();
+        }
+        let state = ImportState::read_only(root.path(), "http://hub").unwrap();
+        assert!(state.needs_retry(&key(1)));
+        assert!(!state.needs_retry(&key(2)), "its upload was recorded");
+        assert!(state.last_completed_run().is_some());
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn a_read_only_state_writes_nothing() {
         let root = tempfile::tempdir().unwrap();
         let mut state = ImportState::read_only(root.path(), "http://hub").unwrap();
         assert!(state.put(key(1), entry(1)).is_err());
+        assert!(state.put_excluded(key(1), verdict("empty", 1)).is_err());
         assert!(!server_state_dir(root.path(), "http://hub").exists());
     }
 

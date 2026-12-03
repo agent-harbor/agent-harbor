@@ -186,6 +186,24 @@
   =live_anti_halting_record:2796=, which keeps
   =test_a_relayed_sessions_ordinary_commands_are_unchanged= red.
 
+* Reproduced on a CI host, from the landed commit
+
+  =nixos-ci-bare-003=, clean clone of =be610611c722= (the consolidated landing):
+
+  - =test_a_relayed_sessions_ordinary_commands_are_unchanged= -- FAIL at
+    =live_anti_halting_record.rs:2796=, the same assertion and the same cause.
+    So this is not specific to the development host, and not an artefact of a
+    developer session's command-trace shim.
+  - =test_ah_agent_background_cli_commands_interact_with_backgrounded_process=
+    -- PASS, which confirms the correction above: the taken-over tool call does
+    report =119=, the test's =130= was stale, and the assertions after it hold.
+
+  The remaining question is unchanged and still open: whether the =:2796=
+  expectation is stale, whether the takeover should stand aside for a command
+  the harness is about to kill, or whether the stand-in harness should report a
+  version inside the verified range so these shapes test the path they were
+  written for.
+
 * Related
 
   - =issues/2026-11-26-the-stand-in-agent-harness-spawns-bin-bash-so-three-of-the-four-takeover-shapes-cannot-run-on-nixos.org=

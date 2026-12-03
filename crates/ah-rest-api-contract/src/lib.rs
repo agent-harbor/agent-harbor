@@ -46,6 +46,7 @@ pub mod plan_worth;
 pub mod proposals;
 pub mod recording;
 pub mod redaction;
+pub mod related_options;
 pub mod sandbox_jobs;
 pub mod session_handles;
 pub mod session_lifecycle;
@@ -117,6 +118,9 @@ pub use proposals::{
     ProposalRoutedLevel, ProposalRouting, ProposalStatus, problem_policy_revision,
 };
 pub use recording::*;
+pub use related_options::{
+    FeedbackAnswers, FeedbackQuestion, FeedbackQuestionOption, FeedbackRequires, RelatedOptions,
+};
 pub use session_handles::*;
 pub use session_lifecycle::*;
 pub use session_search::*;
@@ -426,24 +430,24 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             NodejsInterpreterConfig,
             TaskExecutorRequest,
             ManagerRequest,
-            ExtrasRequest,
-            ExtrasWithEntry,
-            RoleExtrasRequest,
-            ExtraInfo,
-            ExtraMcpServerInfo,
-            ExtraCredentialInfo,
-            ExtrasListResponse,
-            AddExtraRequest,
-            ExtrasMutationResponse,
-            PublishExtraRequest,
-            PublishExtraResponse,
-            MarketplaceExtraSummary,
+            ExtensionsRequest,
+            ExtensionsWithEntry,
+            RoleExtensionsRequest,
+            ExtensionInfo,
+            ExtensionMcpServerInfo,
+            ExtensionCredentialInfo,
+            ExtensionsListResponse,
+            AddExtensionRequest,
+            ExtensionsMutationResponse,
+            PublishExtensionRequest,
+            PublishExtensionResponse,
+            MarketplaceExtensionSummary,
             MarketplaceBrowseResponse,
-            ExtraOptionsScope,
-            ExtraEnablementState,
-            ExtraEnablementEntry,
-            ExtraDefaultsResponse,
-            SetExtraDefaultsRequest,
+            ExtensionOptionsScope,
+            ExtensionEnablementState,
+            ExtensionEnablementEntry,
+            ExtensionDefaultsResponse,
+            SetExtensionDefaultsRequest,
             ConfigReloadRequest,
             ConfigReloadCatalogEntry,
             ConfigReloadDiffEntry,
@@ -475,6 +479,9 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FeedbackStatus,
             CreateFeedbackRequest,
             FeedbackOption,
+            FeedbackQuestion,
+            FeedbackQuestionOption,
+            FeedbackRequires,
             FeedbackAttachmentType,
             FeedbackAttachment,
             SourceCapture,
@@ -619,6 +626,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             Effect,
             PolicyContext,
             LimitField,
+            CapabilityLevel,
             RegistryEntry,
             EffectSetting,
             PolicyEntry,

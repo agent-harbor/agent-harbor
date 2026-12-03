@@ -169,7 +169,7 @@ COMMON OPTIONS
                            default; nothing derives one.
   --auto-answer <SET>     The session's consent to the Manager: which waiting
                            items (`questions`, `permissions`, `feedback`,
-                           `product-decisions`, `all`, `none`; plus
+                           `product-decisions`, `continue`, `all`, `none`; plus
                            `safety-prompts`, which `all` does not cover) a
                            Manager may answer on the operator's behalf while
                            the session stays open. Precedence: the flag >

@@ -1565,7 +1565,7 @@ impl CodexAgent {
         // Escape a value for use inside a TOML basic string (`"..."`).
         // Backslashes and double-quotes must be escaped or the parser interprets
         // `\a`, `\d`, `\t`, ... as escape sequences and rejects the config with
-        // `missing escaped value`. Mirrors the helper in `extras_translate.rs`.
+        // `missing escaped value`. Mirrors the helper in `extensions_translate.rs`.
         fn toml_escape_basic(value: &str) -> String {
             value.replace('\\', "\\\\").replace('"', "\\\"")
         }
@@ -1601,7 +1601,7 @@ impl CodexAgent {
                     // Values are written as TOML basic strings (`"..."`), so every
                     // backslash and double-quote must be escaped. On Windows this is
                     // load-bearing: an unescaped path like
-                    // `D:\ah\dev\agent-harbor\target\debug\extras_fixture_mcp.exe`
+                    // `D:\ah\dev\agent-harbor\target\debug\extensions_fixture_mcp.exe`
                     // trips TOML's escape parser at `\a` / `\d` / `\t`, and Codex
                     // refuses to load the config with
                     // `missing escaped value, expected 'b', 'e', 'f', 'n', 'r', '\\', '"', ...`.

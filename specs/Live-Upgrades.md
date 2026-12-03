@@ -488,7 +488,29 @@ chosen per platform:
 
 `ah <agent>` in the foreground asks for a runner this way and then becomes
 the viewer: it execs `ah session attach --launched <id>` in the same
-terminal. An `ah <agent>` started by an agent (a sub-session) and a daemon
+terminal.
+
+For a **supervised** launch, the daemon is the one that asks: the front-end
+asks the daemon to launch the session (reaching or starting the daemon through
+auto-daemonization), the daemon commits the launch obligation, starts the
+runner in the parenting model of the table above (on Linux with a user
+manager, the transient unit of rule 1 below, which the daemon now starts; the
+daemon's own double fork otherwise), owns it from then on, and answers once
+the agent has a verified process identity
+([Agent-Session-Supervision.md §3.2](Agent-Session-Supervision.md#32-the-daemon-launches-supervised-sessions),
+operator decision 2026-11-25). The front-end starts no runner itself, and the
+launcher of rules 2 and 3 below is then the daemon. The runner's lifetime is
+still independent of the daemon's: a unit of the user manager, or a double
+fork, is not the daemon's child for long. _Amendment (Agent Session
+Supervision M4 P3, 2026-11-25)._ As built (M4 P3b, 2026-11-26), the daemon's
+task executor starts the runner as its own child in the daemon's unit, the
+shape [Agent-Session-Supervision.md §5](Agent-Session-Supervision.md#5-recovery-classification-and-continuation-input)
+"Implementation" describes for a daemon-forked runner; the transient unit of
+rule 1 for a daemon-started runner is not built yet, and a daemon restart
+under `KillMode=control-group` would still reach such a runner. The daemon
+passes the runner its execution epoch (`--execution-epoch`) and its
+`[supervision]` settings as arguments. _Amendment (Agent Session Supervision
+M4 P3b, 2026-11-26)._ An `ah <agent>` started by an agent (a sub-session) and a daemon
 spawned from inside an agent's tree (issue
 `2026-11-03-a-daemon-auto-spawned-inside-an-agent-session-dies-when-that-session-ends`)
 go through the same path, so no session's command-tree supervisor adopts
@@ -501,7 +523,11 @@ The runner's start, agreed with LU-M3 on 2026-11-04:
    `systemd-run --user --unit=ah-runner-<session-id>-<runner_generation> --collect`.
    The generation is part of the name because the old and the new runner of
    one session run side by side during an agent upgrade (§ Stop and resume
-   step 4).
+   step 4). The unit is started with `--property=Delegate=yes`: the runner
+   creates the session cgroup its agent runs in, inside its own unit
+   ([Agent-Session-Supervision.md §5](Agent-Session-Supervision.md#5-recovery-classification-and-continuation-input),
+   "Implementation"). _Amendment (Agent Session Supervision M4 P2,
+   2026-11-24), approved by the operator on 2026-11-25._
 2. **The environment goes through a file, not the command line.** The
    launcher writes the runner's environment to a file in the session's run
    directory, created `0600` and exclusively (`O_EXCL`). The runner reads it
@@ -1012,10 +1038,13 @@ carried across the restart ([OD-4](#od-4-a-half-typed-prompt-at-the-checkpoint))
   the input region with the captured text. A resume summary sent at once (a
   recovery, or an upgrade with `--now`; § The resume summary) is sent
   first, and the draft is typed after that turn ends.
-- **Failure.** A draft that could not be read whole, or whose comparison
-  fails, is not lost: every viewer shows `Unsent input could not be
-restored: ah session restart-capture <id> --draft`, the command that prints
-  it.
+- **Failure.** A draft whose comparison fails is not lost: every viewer
+  shows `Unsent input could not be restored: ah session restart-capture <id>
+--draft`, the command that prints the captured text. A draft that could not
+  be read whole was never captured, so no command can print it: an upgrade
+  leaves it in the running agent (it aborts with `draft-unreadable` before any
+  key is typed, § Stop and resume), and a recovery, whose agent is already
+  gone, restores none and logs that the draft was not readable.
 - **Privacy.** The draft is the person's own text, so it is not redacted
   (that would corrupt it) and not part of the uploaded capture or the
   summary: it is kept in a separate 0600 file in the session's state
@@ -1918,15 +1947,12 @@ from, to }`. From this frame on, viewers draw the placeholder
      new runner is executed. Its environment is the old runner's, without
      the variables a detached spawn drops and without those the user manager
      sets for the old unit (`INVOCATION_ID`, `JOURNAL_STREAM`, …). It is
-     passed as the unit's `EnvironmentFile`, in systemd's format, written
-     `0600` and exclusively into the runner manifests directory and deleted
-     by the old runner once `systemd-run` has returned. That is what the
-     first launch does too (`ah-cli`, `launch_detached_run_in_user_unit`),
-     and it **diverges from rule 2**: the file is not NUL-separated, not in
-     the session's run directory, not read and deleted by the runner, and a
-     value with a line break, or one that is not UTF-8, is left out. The
-     unit's name is not recorded in the runner manifest either (rule 5).
-     Both are open: `issues/2026-11-14-runner-units-pass-their-environment-and-name-against-rules-2-and-5.org`.
+     passed as rule 2 of § Who starts the runner says, for the first launch
+     and for a successor alike: the NUL-separated file in the session's run
+     directory, which the new runner reads and deletes, so a value with a
+     line break, or one that is not UTF-8, arrives unchanged. systemd's
+     `EnvironmentFile` format cannot carry such values and is not used. The
+     unit's name is recorded in the new runner's manifest (rule 5).
      The old runner knows the new one by its unit and its main process's
      start time, and stops it through the user manager (`systemctl --user
 kill`), never by pid or process group: the manager reaps a unit's main
@@ -2022,6 +2048,12 @@ kill`), never by pid or process group: the manager reaps a unit's main
    The resume summary is delivered as § The resume summary says.
    Viewers drop the placeholder and flush the keystrokes they buffered on the
    new runner's first frame, and draw its screen snapshot as it arrives.
+   The new runner does not write that input to the agent yet: input that
+   reaches it by any path (a follower's keystrokes, the daemon's injected
+   input) before the resume is confirmed and the draft restored is held, and
+   written after the draft, in the order received. Input therefore never
+   reaches an agent that is still resuming, and never lands before or inside
+   the restored draft.
    _Amendment (LU-M6 viewer gap, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_ no frame announces the new runner to the followers (the old runner
    has released the socket, and `RunnerReplaced` reaches the old runner through
    the manifest alone), so the viewer learns of it by connecting. After
@@ -2148,10 +2180,14 @@ records are written into the same recording, between them.
   record and the one recording's content, so they are accepted after the fence,
   as step 5 needs (the old runner's last events are why the final manifest
   carries a sequence). What the epoch fences is what the daemon decides: the
-  profile change above. A runner's frames carry no epoch (a registration names
-  the session, not a generation), so a terminal status from a replaced runner
-  while its successor lives is not rejected by epoch; recorded as an open
-  issue (`issues/2026-11-11-a-replaced-runners-terminal-status-is-not-fenced-by-epoch.org`).
+  profile change above, and the session's end. A runner's registration
+  (`RegisterSession`, `RegisterRunner`, `RegisterRecorderControl`) names its
+  `runner_generation` as well as the session, and the daemon stamps the
+  connection with the epoch of that generation. Once a successor is adopted,
+  a terminal status (or `ExitStatus`) on a connection below the current epoch
+  is refused: the replaced runner's exit is not the session's. Until a
+  successor is adopted, the replaced runner's exit stays the session's exit
+  (a stop after the fence ends the session).
 - **An abort after the fence withdraws it.** `UpgradePrepared { aborted }`
   while a fence is open (the failures of step 3's amendment: the runner
   releases the fence and stays) closes the fence: the source was never stopped,
@@ -2944,15 +2980,15 @@ recorded in the rollout record.
 
 A stage passes when, over its whole soak, on the ring's hosts and on the hub:
 
-| Signal           | Healthy when                                                                                                                                                      | Source                                                           |
-| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| Alerts           | none of Fleet-Observability's alerts fired for the ring's hosts or the hub (the alerts observability-mgr is adding, the CPU alert among them)                     | Fleet-Observability.md, as observability-mgr specifies it        |
-| CPU              | no Agent Harbor process (hub, daemon, recorder, follower, viewer, LLM proxy) used more than half of one core averaged over 5 minutes, unless the alerts define it | the alerts, or `ah daemon status` and the process table          |
-| Hub errors       | the hub's `5xx` and timeout ratio, and the p95 latency of each route, no worse than in the 24 hours before the stage, beyond noise (2× ratio, 1.5× latency)       | the hub's metrics (Fleet-Observability.md § 5)                   |
-| Compatibility    | no client listed `incompatible`; every ring host's daemon, recorders and proxy report C to the hub                                                                | the hub's client table (HCC-AREQ2)                               |
-| Session survival | every session running on a ring host before its switch is running after it or ended by its own agent; none `stopped`, `failed` or `interrupted` by the rollout    | `ah upgrade status` before and after, Fleet Test Plan stage 3    |
-| Executors        | every executor in the ring reconnected within 2 minutes of its switch and did not reconnect more than 3 times an hour afterwards; the hub's count is unchanged    | the hub's executor presence (Fleet-Observability.md FOBS-AREQ11) |
-| Use              | each canary host ran at least one real session for 2 hours of the soak, with a daemon hand-over and a recorder reconnect                                          | the session list                                                 |
+| Signal           | Healthy when                                                                                                                                                                                                                                   | Source                                                           |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| Alerts           | none of Fleet-Observability's alerts fired for the ring's hosts or the hub (the alerts observability-mgr is adding, the CPU alert among them)                                                                                                  | Fleet-Observability.md, as observability-mgr specifies it        |
+| CPU              | no Agent Harbor process (hub, daemon, recorder, follower, viewer, LLM proxy) used more than half of one core averaged over 5 minutes, unless the alerts define it                                                                              | the alerts, or `ah daemon status` and the process table          |
+| Hub errors       | the hub's `5xx` and timeout ratio, and the p95 latency of each route, no worse than in the 24 hours before the stage, beyond noise (2× ratio, 1.5× latency)                                                                                    | the hub's metrics (Fleet-Observability.md § 5)                   |
+| Compatibility    | no client listed `incompatible`; every ring host's daemon and proxy report C to the hub; every recorder reports C, or is a `runner behind` that OD-14 keeps on its build and reports a pin the compatibility window (LU-AREQ13) still supports | the hub's client table (HCC-AREQ2)                               |
+| Session survival | every session running on a ring host before its switch is running after it or ended by its own agent; none `stopped`, `failed` or `interrupted` by the rollout                                                                                 | `ah upgrade status` before and after, Fleet Test Plan stage 3    |
+| Executors        | every executor in the ring reconnected within 2 minutes of its switch and did not reconnect more than 3 times an hour afterwards; the hub's count is unchanged                                                                                 | the hub's executor presence (Fleet-Observability.md FOBS-AREQ11) |
+| Use              | each canary host ran at least one real session for 2 hours of the soak, with a daemon hand-over and a recorder reconnect                                                                                                                       | the session list                                                 |
 
 ### `ah fleet rollout check`
 
@@ -3993,6 +4029,17 @@ relays in the sessions reconnect without the agent seeing an error.
   the proxy's store (Remote-LLM-Proxy.md), which the successor reads. No
   in-memory decision may be lost by the hand-over, so any in-memory
   admission state is either persisted at prepare or rebuilt from the store.
+- **The account cache ledger** (`cold-cache-ledger.jsonl` and its checkpoint,
+  [Loss-Metrics.md](Loss-Metrics.md) § Design) has one writer at a time. The
+  predecessor hands it over at prepare: it writes its checkpoint and stops
+  appending to the shared file, and the successor loads that checkpoint and
+  becomes its only writer, the only process that rotates it. Exchanges the
+  predecessor completes while it drains go to a segment of its own in the
+  state directory, which it closes when it exits; the successor replays that
+  segment into the ledger once the predecessor has exited, keyed by each
+  exchange's id so a replay never counts one twice. A crash of either during
+  the overlap loses no entry: the successor replays a closed or abandoned
+  predecessor segment at its next start.
 - **Deployment.** The dotfiles unit gets `X-RestartIfChanged=false`, and an
   activation step runs the upgrade command explicitly. This lands only once
   the hand-over exists, because without it the unit would stay on the old
@@ -4000,12 +4047,13 @@ relays in the sessions reconnect without the agent seeing an error.
 
 **Tests (proposed).**
 
-| Test                                                | Proves                                                                                        |
-| --------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `proxy_upgrade_keeps_an_inflight_stream`            | a slow streaming response from a mock upstream completes across a hand-over, on the old build |
-| `proxy_upgrade_refuses_no_connection`               | connections opened throughout the hand-over all reach a build that serves them                |
-| `relay_retries_a_request_cut_before_its_first_byte` | the session relay retries on a new connection, and the agent sees one success                 |
-| `proxy_drain_bound_cuts_and_logs`                   | a stream outliving the bound is closed and logged                                             |
+| Test                                                | Proves                                                                                                                                                                    |
+| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `proxy_upgrade_keeps_an_inflight_stream`            | a slow streaming response from a mock upstream completes across a hand-over, on the old build                                                                             |
+| `proxy_upgrade_refuses_no_connection`               | connections opened throughout the hand-over all reach a build that serves them                                                                                            |
+| `relay_retries_a_request_cut_before_its_first_byte` | the session relay retries on a new connection, and the agent sees one success                                                                                             |
+| `proxy_drain_bound_cuts_and_logs`                   | a stream outliving the bound is closed and logged                                                                                                                         |
+| `proxy_upgrade_keeps_one_ledger_writer`             | turns completed by the draining predecessor and by the successor are each counted once in the cold-cache series, with a rotation and a crash of either during the overlap |
 
 ## Not Yet Covered
 

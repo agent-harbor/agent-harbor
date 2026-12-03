@@ -25,7 +25,7 @@ use ah_domain_types::AutoAnswerCategory;
 use ah_domain_types::executor_features::RequiredFeature;
 use ah_rest_api_contract::fleet::FleetConfig;
 use ah_rest_api_contract::{
-    DiagnosticCode, ExtrasRequest, FieldDiagnostic, FieldOrigin, RepoConfig, RuntimeConfig,
+    DiagnosticCode, ExtensionsRequest, FieldDiagnostic, FieldOrigin, RepoConfig, RuntimeConfig,
     SubSessionLaunchEnvelope, TaskExecutorRequest,
 };
 use serde::de::DeserializeOwned;
@@ -301,7 +301,7 @@ pub fn validate_contribution(
     }
     rest_shape::<RepoConfig>(&valid, "repository-source", "repo", origin, &mut out);
     rest_shape::<TaskExecutorRequest>(&valid, "task-executor", "taskExecutor", origin, &mut out);
-    rest_shape::<ExtrasRequest>(&valid, "extras", "extras", origin, &mut out);
+    rest_shape::<ExtensionsRequest>(&valid, "extensions", "extensions", origin, &mut out);
     rest_shape::<RuntimeConfig>(&valid, "runtime", "runtime", origin, &mut out);
     if let Some(fleet) =
         rest_shape::<FleetConfig>(&valid, "executor.fleet", "fleet", origin, &mut out)

@@ -66,6 +66,7 @@ fn test_task_execution_stores_working_dir() {
         activity: vec![],
         delivery_status: vec![],
         working_dir: Some(working_dir.clone()),
+        handle: None,
     };
 
     writeln!(
@@ -103,6 +104,7 @@ fn test_task_execution_without_working_dir() {
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
 
     writeln!(log, "Created TaskExecution without working_dir").unwrap();
@@ -134,6 +136,7 @@ fn test_task_execution_serialization_with_working_dir() {
         activity: vec![],
         delivery_status: vec![],
         working_dir: Some(working_dir.clone()),
+        handle: None,
     };
 
     writeln!(log, "Serializing TaskExecution with working_dir").unwrap();
@@ -182,6 +185,7 @@ fn test_task_execution_serialization_without_working_dir() {
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
 
     writeln!(log, "Serializing TaskExecution without working_dir").unwrap();
@@ -336,6 +340,7 @@ fn test_working_dir_path_formats() {
             activity: vec![],
             delivery_status: vec![],
             working_dir: Some(path.clone()),
+            handle: None,
         };
 
         writeln!(log, "Testing path format: {:?}", path).unwrap();

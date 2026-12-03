@@ -228,3 +228,42 @@ pub fn verify_stored(revision: &str, document: &str) -> Result<RevisionDocument,
     serde_json::from_value(value)
         .map_err(|_| format!("revision {revision} is not a profile revision"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A revision published before the Extensions rebrand spells the
+    /// overrides `extras`. Its id is the hash of that document, so it is never
+    /// rewritten: it still verifies under its id and reads as `extensions`,
+    /// and a revision sealed now is written with `extensions` only.
+    #[test]
+    fn a_revision_published_with_the_retired_extras_key_still_reads() {
+        let stored = json!({
+            "schema-version": SCHEMA_VERSION,
+            "fields": { "model": "opus", "extras": { "with": ["figma-wireframing"] } },
+            "pins": {}
+        });
+        let canonical = canonical_json::canonicalize(&stored).expect("canonical");
+        let revision = canonical_json::sha256_address(canonical.as_bytes());
+
+        let document = verify_stored(&revision, &canonical).expect("the old revision verifies");
+        assert_eq!(
+            document.fields.extensions,
+            Some(json!({ "with": ["figma-wireframing"] }).as_object().cloned().expect("object")),
+            "the retired key reads as `extensions`"
+        );
+
+        let sealed = seal(document).expect("seal");
+        assert!(
+            sealed.canonical_json.contains("\"extensions\"")
+                && !sealed.canonical_json.contains("\"extras\""),
+            "a new revision writes only `extensions`: {}",
+            sealed.canonical_json
+        );
+        assert_ne!(
+            sealed.revision, revision,
+            "re-sealing is a new revision; the stored one keeps its id"
+        );
+    }
+}

@@ -18,7 +18,7 @@
 //! `AH_BROKERED_CONNECTOR_EXTENSIONS`
 //! (`ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV`; the server's
 //! half is `a_rest_task_hands_its_shield_pattern_connector_to_the_launcher` in
-//! `crates/ah-rest-server/tests/task_create_extras_consume.rs`). These tests
+//! `crates/ah-rest-server/tests/task_create_extensions_consume.rs`). These tests
 //! run the launcher's half for real: the real `ah claude --account <fixture>
 //! --non-interactive --no-sandbox` started exactly as the server starts it,
 //! with that variable naming a connector declaring `iban` and
@@ -355,7 +355,7 @@ fn request_body() -> Value {
         "messages": [
             { "role": "user", "content": "Reconcile the ledger." },
             { "role": "assistant", "content": [{
-                "type": "tool_use", "id": "toolu_m7f", "name": "ledger-rest.records.list",
+                "type": "tool_use", "id": "toolu_m7f", "name": "ledger_rest.records.list",
                 "input": {}
             }]},
             { "role": "user", "content": [{
@@ -382,9 +382,13 @@ fn install_connector(store: &Path) -> PathBuf {
              categories = [\"saas-connector\"]\n\n[[skills]]\npath = \"SKILL.md\"\n\n\
              [connector_policy]\ndepartment = \"finance\"\n\
              allowed_egress_hosts = [\"api.{CONNECTOR}.example\"]\n\
-             read_only_tools = [{{ tool = \"{CONNECTOR}.records.list\", capability = \"ledger.read\" }}]\n\
+             read_only_tools = [{{ tool = \"{tool}.records.list\", capability = \"ledger.read\" }}]\n\
              forbidden_tools = [\"*\"]\n\
-             shield_patterns = [\"iban\", \"routing_number\"]\n"
+             shield_patterns = [\"iban\", \"routing_number\"]\n",
+            // A connector tool's segments name a capability, so they must be
+            // lowercase ASCII letters, digits and '_' (the registry's naming
+            // rule); the connector's own name may carry '-'.
+            tool = CONNECTOR.replace('-', "_"),
         ),
     )
     .expect("write the connector manifest");

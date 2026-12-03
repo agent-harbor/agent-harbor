@@ -232,6 +232,7 @@ impl TaskExecutor {
         .map_err(ManagedSpawnError::Refused)?;
 
         let manifest = format!("process-launcher:{}", runtime.executable_identity());
+        let runner_supervision = self.runner_supervision.clone();
         let ManagedSpawn {
             session: _,
             task_id: _,
@@ -248,9 +249,14 @@ impl TaskExecutor {
             headless,
             secrets,
         } = spawn;
-        let start = |observer: Option<ah_core::agent_executor::SpawnObserver>| async {
+        // `runner_args` are the runner's supervision flags (the epoch of the
+        // consumed launch fence and the `[supervision]` settings, §3.3): the
+        // execution's, appended at the spawn and never part of the capsule
+        // attested above (`spawn_agent_process_observed_with_runner_args`).
+        let start = |observer: Option<ah_core::agent_executor::SpawnObserver>,
+                     runner_args: Vec<String>| async {
             self.agent_executor
-                .spawn_agent_process_observed(
+                .spawn_agent_process_observed_with_runner_args(
                     &session_id,
                     &agent_type,
                     &model,
@@ -266,6 +272,7 @@ impl TaskExecutor {
                     headless,
                     observer,
                     secrets,
+                    runner_args,
                 )
                 .await
         };
@@ -275,9 +282,14 @@ impl TaskExecutor {
             coordinator
                 .run_attested_spawn_with_identity(attested, |authorization| async move {
                     let (started, root) = tokio::sync::oneshot::channel();
-                    let handle = start(Some(Box::new(move |root| {
-                        let _ = started.send(root);
-                    })))
+                    let runner_args =
+                        runner_supervision.runner_args(Some(authorization.execution_epoch()));
+                    let handle = start(
+                        Some(Box::new(move |root| {
+                            let _ = started.send(root);
+                        })),
+                        runner_args,
+                    )
                     .await?;
                     // The owner reports the root as soon as the kernel accepted
                     // the spawn. A closed channel means it never did.
@@ -309,8 +321,14 @@ impl TaskExecutor {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = manifest;
+            // No identity is published here (M4m, M4w), and the runner has no
+            // session cgroup to report: it is given no epoch.
+            let runner_args = runner_supervision.runner_args(None);
             coordinator
-                .run_attested_spawn(attested, |_effect| async move { start(None).await })
+                .run_attested_spawn(
+                    attested,
+                    |_effect| async move { start(None, runner_args).await },
+                )
                 .await
                 .map_err(ManagedSpawnError::Ambiguous)
         }

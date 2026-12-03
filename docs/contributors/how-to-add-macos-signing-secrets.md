@@ -43,8 +43,12 @@ Step 2 describes.
 
 ## The rule: age files in the infra repository, never a Keychain
 
-Signing material is never stored in this repository, in a developer's
-Keychain, on a fleet host, or in any plaintext file. Agent Harbor's GitHub
+The signing material this guide covers is never stored in this repository,
+in a developer's Keychain, on a fleet host, or in any plaintext file. A
+developer's personal Apple Development certificate, which signs only that
+developer's local builds (FSKit, the development VM), is not this material:
+[How to Set Up Code Signing for FSKit Development](how-to-set-up-code-signing-for-fskit-development.md)
+covers it. Agent Harbor's GitHub
 Actions secrets are managed as age-encrypted files by the GitHub governance
 root of `agent-harbor/infra`, in `bootstrap/github/agent-harbor-governance-prod/`.
 Terraform renders each secret that has an age file into the repository's

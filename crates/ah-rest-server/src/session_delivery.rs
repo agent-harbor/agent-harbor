@@ -4182,6 +4182,7 @@ mod tests {
             .expect("create feedback task");
         let feedback = FeedbackRequestStore::new(&pool, &tenant)
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id,
                 feedback_type: FeedbackType::Question,
                 question: "Proceed?".to_string(),
@@ -4308,6 +4309,7 @@ mod tests {
             .expect("create feedback task");
         let feedback = FeedbackRequestStore::new(&pool, &tenant)
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id,
                 feedback_type: FeedbackType::Question,
                 question: "Proceed?".to_string(),
@@ -4482,6 +4484,7 @@ mod tests {
             .expect("create feedback task");
         let feedback = FeedbackRequestStore::new(&pool, &tenant)
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id,
                 feedback_type: FeedbackType::Question,
                 question: "Proceed?".to_string(),
@@ -4583,6 +4586,7 @@ mod tests {
             .expect("create feedback task");
         let feedback = FeedbackRequestStore::new(&pool, &tenant)
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id,
                 feedback_type: FeedbackType::Question,
                 question: "Proceed?".to_string(),
@@ -5612,7 +5616,7 @@ mod tests {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None,
-            extras: None,
+            extensions: None,
             manager: None,
             labels: std::collections::HashMap::new(),
             webhooks: Vec::new(),
@@ -6302,6 +6306,7 @@ mod tests {
                 .expect("create feedback task");
             let feedback = FeedbackRequestStore::new(&pool, &tenant)
                 .create(&CreateFeedbackRequestParams {
+                    questions: None,
                     task_id,
                     feedback_type: FeedbackType::Question,
                     question: "Proceed?".to_string(),

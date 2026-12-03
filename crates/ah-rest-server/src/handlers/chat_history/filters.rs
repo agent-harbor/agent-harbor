@@ -53,7 +53,7 @@ pub struct ChatHistorySessionsParams {
     /// `all`, `coding` or `chat` (legacy spellings `both`, `code`, `tasks`,
     /// `chats`, `conversations` are accepted).
     pub kind: Option<String>,
-    /// Free text for the blind-index + BM25 search.
+    /// Free text for the search (FTS5 in the encrypted database, BM25 ranking).
     pub q: Option<String>,
     pub provider: Option<String>,
     pub not_provider: Option<String>,
@@ -912,8 +912,9 @@ mod tests {
         assert_eq!(got, ["s-gemini-1"]);
         assert_eq!(counting.take(), set(&["s-gemini-1", "s-claude-2"]));
 
-        // Search: of the three blind-index candidates, only the one the
-        // routing filters keep is decrypted.
+        // Search: every stored session is a candidate (this in-memory store
+        // keeps no index, SDS30), and only the one the routing filters keep
+        // is decrypted.
         let got = ids_with(
             &store,
             "q=zebrafish&provider=gemini&model=gemini",

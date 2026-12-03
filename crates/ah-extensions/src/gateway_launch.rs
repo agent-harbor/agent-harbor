@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use ah_config_types::session_trust::{SessionTrustClass, ThirdPartyGrantPresence};
 use ah_domain_types::{McpServerConfig, McpTransportType};
 
-use crate::schema::ExtraManifest;
+use crate::schema::ExtensionManifest;
 
 /// The environment variable that names the `ah` executable to run the gateway
 /// ([`gateway_executable`]).
@@ -88,7 +88,7 @@ pub const HANDED_OFF_CONNECTORS_ENV: &str = "AH_BROKERED_CONNECTOR_EXTENSIONS";
 /// `shield_patterns` entry (which only the session's LLM proxy, started by the
 /// launcher, can apply). Executor credentials are not counted: they are never
 /// bound into the session.
-pub fn is_handed_off_connector(manifest: &ExtraManifest) -> bool {
+pub fn is_handed_off_connector(manifest: &ExtensionManifest) -> bool {
     manifest.connector_policy.as_ref().is_some_and(|policy| {
         !manifest.credentials.is_empty() || !policy.shield_patterns.is_empty()
     })
@@ -243,7 +243,7 @@ pub enum GatewayLaunchError {
 /// launch's own `is_credentialed_connector` (in `ah-cli`), which decides what
 /// the session's broker binds and so ignores executor credentials.
 pub fn refuse_credentialed_connectors_in_third_party_session<'m>(
-    manifests: impl IntoIterator<Item = (&'m str, &'m ExtraManifest)>,
+    manifests: impl IntoIterator<Item = (&'m str, &'m ExtensionManifest)>,
     grant: ThirdPartyGrantPresence,
 ) -> Result<(), GatewayLaunchError> {
     if grant == ThirdPartyGrantPresence::Absent {
@@ -281,7 +281,7 @@ pub fn refuse_credentialed_connectors_in_third_party_session<'m>(
 /// remote-executor delivery. A launch whose connectors declare no pattern is
 /// allowed.
 pub fn refuse_shield_patterns_without_a_shielding_proxy<'m>(
-    manifests: impl IntoIterator<Item = (&'m str, &'m ExtraManifest)>,
+    manifests: impl IntoIterator<Item = (&'m str, &'m ExtensionManifest)>,
     why: &str,
 ) -> Result<(), GatewayLaunchError> {
     let mut connectors: Vec<String> = Vec::new();
@@ -326,7 +326,7 @@ pub fn refuse_shield_patterns_without_a_shielding_proxy<'m>(
 /// the registry refuses the launch, naming the connector and the pattern. An
 /// Extension without a `[connector_policy]` contributes nothing.
 pub fn connector_shield_patterns<'m>(
-    manifests: impl IntoIterator<Item = (&'m str, &'m ExtraManifest)>,
+    manifests: impl IntoIterator<Item = (&'m str, &'m ExtensionManifest)>,
 ) -> Result<Vec<ah_active_proxy::shield::ShieldPattern>, GatewayLaunchError> {
     let mut union: Vec<ah_active_proxy::shield::ShieldPattern> = Vec::new();
     for (name, manifest) in manifests {
@@ -375,7 +375,7 @@ pub fn connector_credential_placeholder(credential: &crate::schema::Credential) 
 }
 
 /// Whether `manifest` is a connector with at least one write-gated tool.
-fn has_write_gated_tools(manifest: &ExtraManifest) -> bool {
+fn has_write_gated_tools(manifest: &ExtensionManifest) -> bool {
     manifest
         .connector_policy
         .as_ref()
@@ -393,7 +393,7 @@ fn has_write_gated_tools(manifest: &ExtraManifest) -> bool {
 /// call later. A blank id counts as none. Whether the id names a session the
 /// daemon knows is the server's check, at `POST /api/v1/proposals`.
 pub fn require_session_for_write_gated<'m>(
-    manifests: impl IntoIterator<Item = (&'m str, &'m ExtraManifest)>,
+    manifests: impl IntoIterator<Item = (&'m str, &'m ExtensionManifest)>,
     session: Option<&str>,
 ) -> Result<(), GatewayLaunchError> {
     if session.is_some_and(|id| !id.trim().is_empty()) {
@@ -424,7 +424,7 @@ pub fn require_session_for_write_gated<'m>(
 /// only read-only and forbidden tools, or with write-gated tools and no
 /// declared credential, launches either way.
 pub fn refuse_cleartext_write_gated_credentials<'m>(
-    manifests: impl IntoIterator<Item = (&'m str, &'m ExtraManifest)>,
+    manifests: impl IntoIterator<Item = (&'m str, &'m ExtensionManifest)>,
     delivery: ConnectorCredentialDelivery,
 ) -> Result<(), GatewayLaunchError> {
     if delivery == ConnectorCredentialDelivery::Brokered {
@@ -548,7 +548,7 @@ pub fn resolve_connector_server(
 /// The connector Extensions among `manifests` (those declaring a
 /// `[connector_policy]`), each with the names of the MCP servers it declares.
 pub fn connector_servers<'m>(
-    manifests: impl IntoIterator<Item = (&'m str, &'m ExtraManifest)>,
+    manifests: impl IntoIterator<Item = (&'m str, &'m ExtensionManifest)>,
 ) -> Vec<(String, Vec<String>)> {
     manifests
         .into_iter()
@@ -651,7 +651,7 @@ mod tests {
 
     #[test]
     fn a_connectors_stdio_server_is_rewritten_to_run_behind_the_gateway() {
-        let manifest: ExtraManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
+        let manifest: ExtensionManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
         let connectors = connector_servers([("stripe-finance", &manifest)]);
         assert_eq!(
             connectors,
@@ -768,7 +768,8 @@ mod tests {
     fn a_write_gated_connector_with_a_credential_is_refused_until_brokering_exists() {
         use crate::test_support::MERCURY_TREASURY_TOML;
         use ConnectorCredentialDelivery::{Brokered, Cleartext};
-        let gated: ExtraManifest = toml::from_str(&with_credential(STRIPE_FINANCE_TOML)).unwrap();
+        let gated: ExtensionManifest =
+            toml::from_str(&with_credential(STRIPE_FINANCE_TOML)).unwrap();
         refuse_cleartext_write_gated_credentials([("stripe-finance", &gated)], Brokered)
             .expect("a brokered write-gated connector launches (decision C lifted)");
         assert_eq!(
@@ -790,8 +791,8 @@ mod tests {
         assert!(message.contains("M7d"), "{message}");
 
         // Without a credential, or without write-gated tools, it launches.
-        let no_credential: ExtraManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
-        let read_only: ExtraManifest =
+        let no_credential: ExtensionManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
+        let read_only: ExtensionManifest =
             toml::from_str(&with_credential(MERCURY_TREASURY_TOML)).unwrap();
         refuse_cleartext_write_gated_credentials(
             [
@@ -821,10 +822,11 @@ mod tests {
     #[test]
     fn a_credentialed_connector_is_refused_in_a_third_party_session() {
         use crate::test_support::MERCURY_TREASURY_TOML;
-        let gated: ExtraManifest = toml::from_str(&with_credential(STRIPE_FINANCE_TOML)).unwrap();
-        let read_only: ExtraManifest =
+        let gated: ExtensionManifest =
+            toml::from_str(&with_credential(STRIPE_FINANCE_TOML)).unwrap();
+        let read_only: ExtensionManifest =
             toml::from_str(&with_credential(MERCURY_TREASURY_TOML)).unwrap();
-        let bare: ExtraManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
+        let bare: ExtensionManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
         let set = [
             ("mercury-brex-treasury", &read_only),
             ("stripe-plain", &bare),
@@ -870,7 +872,7 @@ mod tests {
     /// grant, and a connector with no credential of either kind under it.
     #[test]
     fn an_executor_only_connector_is_refused_in_a_third_party_session() {
-        let executor_only: ExtraManifest = toml::from_str(&format!(
+        let executor_only: ExtensionManifest = toml::from_str(&format!(
             "{STRIPE_FINANCE_TOML}\n[[executor_credentials]]\nname = \"stripe-write-key\"\n\
              service = \"stripe\"\nkind = \"api_key\"\n\
              inject_as = {{ env = \"STRIPE_API_KEY\" }}\n"
@@ -882,13 +884,13 @@ mod tests {
         );
         let quickbooks_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../ah-lib/extensions/quickbooks-accounting/extension.toml");
-        let quickbooks: ExtraManifest =
+        let quickbooks: ExtensionManifest =
             toml::from_str(&std::fs::read_to_string(&quickbooks_path).unwrap()).unwrap();
         assert!(
             quickbooks.credentials.is_empty() && !quickbooks.executor_credentials.is_empty(),
             "quickbooks-accounting gives the session no credential, only the executor one"
         );
-        let bare: ExtraManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
+        let bare: ExtensionManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
         let set = [
             ("stripe-executor-only", &executor_only),
             ("stripe-plain", &bare),
@@ -929,8 +931,8 @@ mod tests {
     #[test]
     fn a_write_gated_connector_without_a_session_is_refused() {
         use crate::test_support::MERCURY_TREASURY_TOML;
-        let gated: ExtraManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
-        let read_only: ExtraManifest = toml::from_str(MERCURY_TREASURY_TOML).unwrap();
+        let gated: ExtensionManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
+        let read_only: ExtensionManifest = toml::from_str(MERCURY_TREASURY_TOML).unwrap();
         for session in [None, Some(""), Some("  ")] {
             let err = require_session_for_write_gated(
                 [
@@ -956,7 +958,7 @@ mod tests {
 
     #[test]
     fn a_non_connector_manifest_contributes_nothing() {
-        let plain: ExtraManifest = toml::from_str(
+        let plain: ExtensionManifest = toml::from_str(
             "name = \"plain\"\nversion = \"1.0.0\"\ndescription = \"x\"\n[[mcp_servers]]\nname = \"s\"\ntype = \"stdio\"\ncommand = \"c\"\n",
         )
         .unwrap();
@@ -964,7 +966,7 @@ mod tests {
     }
 
     /// A manifest of the read-only connector `name` declaring `patterns`.
-    fn shield_manifest(name: &str, patterns: &[&str]) -> ExtraManifest {
+    fn shield_manifest(name: &str, patterns: &[&str]) -> ExtensionManifest {
         let list: Vec<String> = patterns.iter().map(|p| format!("\"{p}\"")).collect();
         toml::from_str(&format!(
             "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"x\"\n\
@@ -1011,7 +1013,7 @@ mod tests {
             "{message}"
         );
 
-        let stripe: ExtraManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
+        let stripe: ExtensionManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
         refuse_shield_patterns_without_a_shielding_proxy(
             [("ledger-plain", &plain), ("stripe-finance", &stripe)],
             "capture is off",
@@ -1028,7 +1030,7 @@ mod tests {
         use ah_active_proxy::shield::ShieldPattern;
         let a = shield_manifest("ledger-a", &["iban", "routing_number"]);
         let b = shield_manifest("ledger-b", &["routing_number", "tax_id_ein_ssn"]);
-        let plain: ExtraManifest =
+        let plain: ExtensionManifest =
             toml::from_str("name = \"plain\"\nversion = \"1.0.0\"\ndescription = \"x\"\n").unwrap();
         let union =
             connector_shield_patterns([("ledger-a", &a), ("plain", &plain), ("ledger-b", &b)])
@@ -1067,14 +1069,14 @@ mod tests {
         let shielded = shield_manifest("ledger-a", &["iban"]);
         let plain_connector = shield_manifest("ledger-plain", &[]);
         let mut credentialed = shield_manifest("ledger-key", &[]);
-        credentialed.credentials = toml::from_str::<ExtraManifest>(
+        credentialed.credentials = toml::from_str::<ExtensionManifest>(
             "name = \"k\"\nversion = \"1.0.0\"\ndescription = \"x\"\n\
              [[credentials]]\nname = \"ledger-key\"\nservice = \"ledger\"\nkind = \"api_key\"\n\
              inject_as = { env = \"LEDGER_KEY\" }\n",
         )
         .unwrap()
         .credentials;
-        let not_a_connector: ExtraManifest =
+        let not_a_connector: ExtensionManifest =
             toml::from_str("name = \"plain\"\nversion = \"1.0.0\"\ndescription = \"x\"\n").unwrap();
         assert!(is_handed_off_connector(&shielded));
         assert!(is_handed_off_connector(&credentialed));

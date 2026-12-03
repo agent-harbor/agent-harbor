@@ -1,0 +1,78 @@
+#+TITLE: ah-postgresql admits replication without TLS, because its replica HBA rule is host, not hostssl
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 1a3df2db9
+  :area: nix/nixos-modules/ah-postgresql.nix, nix/nixos-modules/README.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-docs-s2, batch d028), checked 2026-11-30
+  :END:
+
+* Observed
+
+  With =replication.enable=, the module adds one =pg_hba.conf= line per replica
+  (=services.postgresql.authentication=):
+
+  #+begin_example
+  "host    replication     ${cfg.replication.replicationUser}             ${replica.host}/32            scram-sha-256"
+  #+end_example
+
+  A =host= rule matches TLS and non-TLS connections. The module's only
+  =hostssl= rules (added with =database.enableSSL=) are for =all all=, which
+  does not cover the =replication= pseudo-database, and nothing makes
+  =replication.enable= require =database.enableSSL=. So a replica configured
+  without TLS streams the WAL of every tenant in clear, and SCRAM still
+  authenticates it. The dated review =docs/M13-SEC-Security-Review-Report.md=
+  (2026-02-09) nonetheless lists the channel as encrypted, and its sample
+  replica connection uses =sslmode=require=, which does not authenticate the
+  primary.
+
+* Expected
+
+  =nix/nixos-modules/README.md= § "Streaming Replication" (commit =b97f600c1=,
+  this batch): "Replication carries the WAL of every tenant, so it runs only
+  over TLS. =replication.enable= requires =database.enableSSL=. The
+  =pg_hba.conf= rule for each replica is =hostssl replication <replicationUser>
+  <host>/32 scram-sha-256=, and no =host= rule admits the =replication=
+  pseudo-database. A replica connects with =sslmode=verify-full= ..."
+
+* Evidence
+
+  Demonstrated by a search of the code and the specifications at =1a3df2db9= (=agents=); nothing was built or run. The review read the documents at =f75b7d7ab=; the code cited here is unchanged between the two. An independent checker, given only the finding, upheld it (divergence, medium).
+
+  #+begin_example
+  $ git grep -n -e 'replication     ' -e 'hostssl' 1a3df2db9 -- nix/nixos-modules/ah-postgresql.nix
+  1a3df2db9:nix/nixos-modules/ah-postgresql.nix:917:          hostssl all             all             0.0.0.0/0               scram-sha-256
+  1a3df2db9:nix/nixos-modules/ah-postgresql.nix:918:          hostssl all             all             ::/0                    scram-sha-256
+  1a3df2db9:nix/nixos-modules/ah-postgresql.nix:926:            "host    replication     ${cfg.replication.replicationUser}             ${replica.host}/32            scram-sha-256"
+  #+end_example
+
+  That a =hostssl all= line does not match a replication connection is
+  PostgreSQL's documented =pg_hba.conf= rule (the =replication= keyword must be
+  named); not observed against a server here. Reach: no deployment in the tree
+  enables =replication=; it is an exported, opt-in module path
+  (=nix/nixos-modules/tests/ah-postgresql-replication-test.nix= exercises it).
+
+  Searched =issues/= and the full history of =issues/= (=git log -i -S= for
+  =hostssl=, =replication slot=): no record.
+
+* Related
+
+  - =issues/2026-11-30-ah-postgresql-never-retires-or-bounds-a-replication-slot-so-a-removed-replica-pins-wal-without-limit.org=
+    (same module path, different defect).
+
+* Confirmation
+
+  The search above demonstrates the rule the module emits. The test the fix
+  owes extends =nix/nixos-modules/tests/ah-postgresql-replication-test.nix=: an
+  evaluation check that, with =replication.enable=, the generated
+  =pg_hba.conf= has a =hostssl replication= line per replica and no =host=
+  line naming =replication=, and that =replication.enable= without
+  =database.enableSSL= fails an assertion; in the VM, =psql "sslmode=disable
+  replication=database ..."= as the replication user is refused while the
+  same connection with =sslmode=verify-full= succeeds (the control). Today the
+  evaluation check fails on line 926. No test was committed: it is a NixOS VM
+  test, and the evaluation half has no expected-failure marker.

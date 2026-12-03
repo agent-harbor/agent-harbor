@@ -1,0 +1,120 @@
+#+TITLE: The hub has no read-only route that says which of a host's imported sessions it holds
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: agent-harbor @ 5e2080c981 (branch =hss-chat=, which merges =origin/agents= 91276cfce2); read from the code, nothing was run against a hub
+  :area: =crates/ah-rest-server= session routes (=handlers/session_search.rs=, =handlers/sessions.rs=, =handlers/session_import.rs=); the HSS1 per-host count (=crates/ah-cli/src/session_import_upload=)
+  :END:
+
+* Observed
+
+  HSS1 asks for a per-host count: this host's sessions that the hourly
+  import (=ah session import --upload=) would upload, against the sessions
+  the hub holds, with the missing ones listed. The count must ask the hub
+  read-only. No route of the hub answers "which of these sessions do you
+  hold" without either writing or decoding every session's recording:
+
+  - The hub identifies an imported session by the key
+    =(origin_node, agent, native_session_id)= in =imported_sessions=
+    (=handlers/session_import.rs=, module documentation). The session id it
+    hands back is a random UUID (=handlers/session_import.rs:416=), so a
+    host cannot derive it. The host only knows it from its own import
+    state, for the sessions it uploaded.
+  - =GET /api/v1/search/sessions= is the only read route whose answers carry
+    the provenance (=native_session_id=, =origin_node=, =node_hostname=).
+    It requires a free-text =q=, returns at most 100 hits, and has no page
+    cursor and no host or session-id filter
+    (=SessionSearchParams=, =handlers/session_search.rs:84=). It cannot list
+    a host's sessions. Each search is also charged to the caller's read
+    budget.
+  - =GET /api/v1/sessions/{id}=, =GET /api/v1/sessions/{id}/info= and
+    =GET /api/v1/sessions/resolve= answer by hub session id, but each loads
+    the session's events, recording included (=require_tenant_session=,
+    =handlers/sessions.rs:2473=). =GET /api/v1/sessions/{id}= also
+    hydrates the session's prompt-cache warmth from its whole history
+    (=handlers/sessions.rs:6628=). That read is the one that decoded
+    recordings of hundreds of megabytes into gigabytes of memory
+    (PMB-AREQ1, the =SessionDetail::Registration= note). Asking about a
+    host's thousands of imported sessions this way would read every one of
+    their recordings on the hub, during a rollout whose point is to watch
+    the hub's load.
+  - =GET /api/v1/sessions= pages by a keyset cursor, but lists the whole
+    tenant with no host filter. Its items carry no provenance. Every page
+    queues a background warmth rebuild, which reads the session's history,
+    for each listed session the tracker has not hydrated
+    (=cache_warmth.attach_held=, =handlers/sessions.rs:5632=). Listing the
+    hub this way queues a read of every recording it holds.
+  - None of these says whether the hub holds a session *as it is now*. The
+    stored =native_len= and =native_sha256= are answered only by
+    =POST /api/v1/sessions/import=, which creates the session when the key
+    is new and reopens its recording on an append. That route is a write.
+
+* Expected
+
+  Not specified. Proposed: a read-only route that answers, for a batch of
+  import keys of the caller's tenant (=agent=, =native_session_id=, with the
+  origin node taken from the caller as the registration takes it), whether
+  each is held, and with which =converter_version=, =native_len=,
+  =native_sha256= and recording state. It would read =imported_sessions=
+  and the recording's index only, never the recording itself, and would be
+  bounded per request. A host would then compare those values with its
+  sessions as they are now, and the HSS1 count could tell "held as it is
+  now", "held but older", "registered with its upload unfinished" and
+  "missing" apart. That is a new hub route, so it needs a spec change in
+  Fleet-Session-Archive.md §3 approved by a human. It was not made.
+
+  Until then, the count can only report what the host's own import state
+  records the hub acknowledged. That is the state the import keeps
+  (=$AH_HOME/session-import/<server key>/state.jsonl=). It is not an answer
+  from the hub, so HSS1's deliverable is not met by it.
+
+* Evidence
+
+  Read from the code at =5e2080c981=; nothing was run against a hub.
+  - The import key and the random session id:
+    =crates/ah-rest-server/src/handlers/session_import.rs=, the module
+    documentation ("Creation") and line 416
+    (=uuid::Uuid::new_v4()=).
+  - The search's parameters: =SessionSearchParams=,
+    =crates/ah-rest-server/src/handlers/session_search.rs:84= (=q= is
+    required, =limit= is at most =SESSION_SEARCH_MAX_LIMIT= = 100, and there
+    is no cursor). The read-budget charge is =begin_session_history_read= in
+    the same file.
+  - The per-session reads: =require_tenant_session=
+    (=crates/ah-rest-server/src/handlers/sessions.rs:2459=, which calls
+    =load_session_events= at 2473), and =session_view= with
+    =SessionDetail::Full= (=session_warmth= at 6628, documented on
+    =SessionDetail::Registration=).
+  - The list: =list_sessions= (=sessions.rs:5377=) and
+    =CacheWarmthTracker::attach_held= (=crates/ah-rest-server/src/cache_warmth.rs=),
+    which sends one =Command::Hydrate= per listed session it has not
+    hydrated.
+  - The session object has no provenance field: =Session= in
+    =crates/ah-rest-api-contract/src/types.rs=.
+
+* Suggested direction
+
+  Found while implementing HSS1's count (2026-12-02). The work stopped
+  before any code, as the HSS1 brief directs when the hub's API cannot
+  answer without a hub change.
+
+  The host side needs no change to discovery. =run_upload= with =dry_run=
+  and =all= already enumerates exactly what the import would upload, and
+  the import state names each uploaded session's hub id and its retry and
+  conversion markers. Since the fix of
+  =issues/2026-12-01-session-import-dry-run-writes-the-ah-log-and-opens-agent-sqlite-stores-read-write.org=,
+  a dry run writes nothing. Once the hub has the route that "Expected"
+  proposes, the count is a dry run plus one bounded batch request per
+  page of keys.
+
+* Related
+
+  - [[file:../milestones/2026-11-23-Hub-Synced-Session-Search.milestones.org][Hub-Synced-Session-Search HSS1]]:
+    "Per-host count of local sessions against hub-held sessions".
+  - [[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]] §3
+    "Import flow": registration and the key
+    =(origin_node, agent, native_session_id)=.
+  - [[file:../specs/Process-Memory-Bounds.md][Process-Memory-Bounds.md]]
+    PMB-AREQ1.

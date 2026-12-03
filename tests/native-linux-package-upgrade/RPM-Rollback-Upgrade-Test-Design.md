@@ -86,8 +86,8 @@ The proof records and verifies:
 - The faulted N+1 dnf transaction exposes the actual RPM result: nonzero dnf
   status when that is how the platform reports it, or an N+1 RPM database entry
   with scriptlet-failure evidence when rpm records the package.
-- After the fault, current metadata still points at N, the daemon PID remains
-  the old N daemon, the old N runner is still live, and a new
+- In before-adoption mode, after the fault current metadata still points at N,
+  the daemon PID remains the old N daemon, the old N runner is still live, and a new
   `/usr/bin/ah agent record` runner still resolves to N.
 - In post-takeover mode, after the fault current metadata still points at N,
   the old N runner is still live, the daemon version is N, the daemon PID is a

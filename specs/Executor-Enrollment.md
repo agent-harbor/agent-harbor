@@ -586,6 +586,34 @@ unreachable, permission denied — is recorded on the enrollment row and surface
 by `ah login status`, but it **never** fails the user's actual command. Local
 work does not depend on the fleet being reachable.
 
+**A device whose enrollment is held elsewhere** (2026-12-01, OBS-M16). The hub
+answers a mint with `409 enrollment_already_active`, naming the executor, for
+as long as another valid identity of this `(user, device_id)` exists (API.md
+§ `POST /api/v1/executors/self-enroll`, "Idempotency"): another daemon on this
+host holds it (a second daemon with its own state directory derives the same
+`device_id`, §2.4.3), or this daemon lost its identity files. No retry changes
+that answer, so the daemon treats it like the policy denial of §2.4.5:
+
+- the re-mint episode ends instead of retrying under the backoff;
+- the row records the refusal, naming the holding executor and the remedy (stop
+  the other daemon, or have an org owner revoke that executor);
+- a hold is kept beside the row (`$STATE/<name>/held.json`), and reconciliation
+  passes do not mint for that row while it stands. `ah login` (which rewrites
+  the session store; a token refresh that rewrites it counts too), a daemon
+  start, or an hour without either re-arms it, and the next pass asks once. The
+  hour lets a device recover on its own once the presence reaper retires the
+  old identity. `ah enroll` installs an operator row from its own capability
+  and does not self-enroll, so no hold applies to it.
+
+Before this, the refusal was transient: the pool retried it at the 60 s cap and
+the declared loop up to every 30 minutes, for as long as the process lived
+(1,358 such requests in 3 h on the fleet hub; one daemon at attempt 5,677).
+Recovering a device that lost its identity without an owner's revoke needs the
+hub to accept a replacing enrollment, which is the hub's half of the issue of
+2026-11-18. Whether a second daemon with a non-default state directory should
+run the fleet enrollment pool at all is not decided here; it is recorded in
+that issue.
+
 #### 2.4.3 Device identity
 
 `device_id` must be stable across reboots and daemon restarts, must not collide
@@ -1032,7 +1060,7 @@ platform-provisioned host, and only the platform makes an executor one:
          `guest_protocol_mismatch`), and the **session bundle**: the
          credentials the host redeemed over its own connection (the
          task-scoped SDK token among them), the recording-upload token and the
-         Extras bundle. Never the SVID, its key or the executor credential
+         Extensions bundle. Never the SVID, its key or the executor credential
          key.
        - **The guest runner** (`ah server guest-runner`, hidden):
          `install-bundle` writes the bundle to the guest's tmpfs

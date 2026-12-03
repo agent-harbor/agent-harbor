@@ -127,17 +127,19 @@ Commands for managing the workspace's [Manager Agent](../Manager-Agent.md) and i
 
 ### ah manager assign / list / retire
 
-☐ Proposed (2026-10-23). A manager role is given to an ordinary session
-([Manager-Agent.md → A role is something a session is given](../Manager-Agent.md#a-role-is-something-a-session-is-given)).
+☐ Proposed (2026-10-23). A manager role is held by the workspace's configured
+Manager and recorded on its configuration, not on a session
+([Manager-Agent.md → A role belongs to the configured Manager](../Manager-Agent.md#a-role-belongs-to-the-configured-manager)).
+These commands edit that configuration; no session is restarted.
 
 ```text
-ah manager assign <SESSION_ID> --role <fleet|campaign> [OPTIONS]
+ah manager assign <MANAGER> --role <fleet|campaign> [OPTIONS]
 
 DESCRIPTION
-  Give a session a manager role. The session's role becomes `manager`; the
-  assignment (role, plans, scope, assigner) is recorded on the session and
-  shown by `ah manager list`. A plan's `:manager:` property is written when a
-  campaign role names it. The session is told by a turn naming its new job.
+  Give a configured Manager a manager role. The assignment (role, plans,
+  scope, assigner) is recorded on its configuration and shown by
+  `ah manager list`. A plan's `:manager:` property is written when a campaign
+  role names it. The role's next event is handled under the new assignment.
 
 OPTIONS
   --role <fleet|campaign>    The job. `fleet` also grants the operator-scope
@@ -146,22 +148,22 @@ OPTIONS
                              assigning a second retires the first's role after
                              asking for confirmation
   --plan <FILE>              A plan the campaign manager owns (repeatable)
-  --name <NAME>              Name to give the session (default `fleet-manager`, or the
+  --name <NAME>              The role's alias (default `fleet-manager`, or the
                              plan's slug)
   --workspace <ID>           Scope of a fleet manager (repeatable; default all)
 
 ah manager list [--tree] [--json]
 
 DESCRIPTION
-  Every live manager: handle, role, plans with progress, state, and the
-  manager that started or assigned it. `--tree` nests managers under the
+  Every manager role: alias, role, plans with progress, its live sessions,
+  and the manager that started or assigned it. `--tree` nests managers under the
   manager that started them, with each manager's live fleet agents beneath.
 
-ah manager retire <SESSION_ID> [--handover <SESSION_ID>]
+ah manager retire <MANAGER> [--handover <MANAGER>]
 
 DESCRIPTION
-  Remove the role. `--handover` assigns the retiring manager's plans to
-  another manager in the same step and tells both sessions.
+  Remove the role from the configuration. `--handover` assigns the retiring
+  role's plans to another manager in the same step.
 ```
 
 ### ah manager join
