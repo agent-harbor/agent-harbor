@@ -200,6 +200,19 @@ struct SessionTurns {
     in_flight_since: Option<SystemTime>,
     /// When the last turn completed.
     last_completed_at: Option<SystemTime>,
+    /// The session's model, as the agent last reported it
+    /// (`models.currentModelId` of `session/new` or `session/load`) or as
+    /// [`AcpForkHost::set_model`] set it.
+    model: Option<String>,
+}
+
+/// `models.currentModelId` of a `session/new` or `session/load` response, for
+/// an agent that reports its models (ACP's unstable session model selection).
+fn current_model(response: &Value) -> Option<String> {
+    response
+        .pointer("/models/currentModelId")
+        .and_then(Value::as_str)
+        .map(str::to_string)
 }
 
 /// `params` with each key of `meta` set in its `_meta` object, which is
@@ -352,8 +365,9 @@ impl AcpForkHost {
             .and_then(Value::as_str)
             .context("session/new returned no sessionId")?
             .to_string();
+        let model = current_model(&result);
         self.turns_mut(|turns| {
-            turns.entry(session_id.clone()).or_default();
+            turns.entry(session_id.clone()).or_default().model = model;
         });
         Ok(session_id)
     }
@@ -363,7 +377,8 @@ impl AcpForkHost {
     /// updates, which no turn of this host collects: a later [`Self::prompt`]
     /// keeps only its own turn's updates.
     pub async fn load_session(&self, session_id: &str, cwd: &Path) -> Result<()> {
-        self.peer
+        let result = self
+            .peer
             .request(
                 "session/load",
                 json!({
@@ -375,8 +390,33 @@ impl AcpForkHost {
             )
             .await
             .with_context(|| format!("ACP session/load of {session_id}"))?;
+        let model = current_model(&result);
         self.turns_mut(|turns| {
-            turns.entry(session_id.to_string()).or_default();
+            turns.entry(session_id.to_string()).or_default().model = model;
+        });
+        Ok(())
+    }
+
+    /// The model `session_id` runs on, when the agent reported it on
+    /// `session/new` or `session/load`, or [`Self::set_model`] set it.
+    pub fn session_model(&self, session_id: &str) -> Option<String> {
+        self.turns_mut(|turns| turns.get(session_id).and_then(|turns| turns.model.clone()))
+    }
+
+    /// Switch `session_id` to `model` with ACP `session/set_model`
+    /// (<https://agentclientprotocol.com/protocol/session-setup>, unstable
+    /// session model selection).
+    pub async fn set_model(&self, session_id: &str, model: &str) -> Result<()> {
+        self.peer
+            .request(
+                "session/set_model",
+                json!({"sessionId": session_id, "modelId": model}),
+                self.request_timeout,
+            )
+            .await
+            .with_context(|| format!("ACP session/set_model of {session_id} to {model}"))?;
+        self.turns_mut(|turns| {
+            turns.entry(session_id.to_string()).or_default().model = Some(model.to_string());
         });
         Ok(())
     }
