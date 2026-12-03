@@ -343,7 +343,27 @@ pub enum TaskManagerMessage {
     /// connection, so no recorder that predates it ever receives it.
     /// Appended last to keep every prior SSZ union selector stable.
     NativeFilesChanged(NativeFilesChangedPayload),
+    /// Daemon → a session: interrupt the agent's current turn and keep the
+    /// session, as "Esc to interrupt" in the agent's own terminal does
+    /// (`specs/REST-Service/API.md` § Interrupt the Current Turn). Sent on
+    /// the session's turn-control link ([`Self::RegisterTurnControl`]), whose
+    /// ACP client sends the agent `session/cancel`, or else on its recorder's
+    /// control link, whose recorder types the agent's interrupt keys. The
+    /// value is a version byte, [`INTERRUPT_TURN_CURRENT`]. A recorder that
+    /// predates it ignores it as a frame not addressed to it. Appended last to
+    /// keep every prior SSZ union selector stable.
+    InterruptTurn(u8),
+    /// ACP client → task manager: the opening frame of a turn-control link
+    /// for the session it names (UTF-8). The task manager sends
+    /// [`Self::InterruptTurn`] on it and nothing else; the link carries no
+    /// prompts, so a launcher that takes none (the one-turn REST launcher)
+    /// registers it too. Appended last to keep every prior SSZ union selector
+    /// stable.
+    RegisterTurnControl(Vec<u8>),
 }
+
+/// The only version of [`TaskManagerMessage::InterruptTurn`] defined today.
+pub const INTERRUPT_TURN_CURRENT: u8 = 1;
 
 /// The version of the native-watch payloads this build sends and
 /// understands. A payload of another version is refused as unknown.
@@ -2698,6 +2718,46 @@ mod tests {
             "the capability leaked into Debug output: {printed}"
         );
         assert!(printed.contains("ses-1"), "{printed}");
+    }
+
+    /// The turn-interrupt frames (`specs/REST-Service/API.md` § Interrupt the
+    /// Current Turn) are APPENDED after `NativeFilesChanged`, so every earlier
+    /// selector keeps its byte, and each round-trips.
+    ///
+    /// @tag ah-core task-manager-wire
+    /// @spec specs/REST-Service/API.md#interrupt-the-current-turn
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn turn_interrupt_frames_are_appended_and_round_trip() {
+        use ssz::Encode;
+        let mut log = WireFailureLog::new("turn-interrupt-frames");
+        let last_before = TaskManagerMessage::NativeFilesChanged(NativeFilesChangedPayload {
+            version: NATIVE_WATCH_VERSION_CURRENT,
+            rescan: 0,
+            paths: vec![b"a".to_vec()],
+            kinds: vec![NATIVE_FILE_CHANGE_DATA],
+        });
+        let interrupt = TaskManagerMessage::InterruptTurn(INTERRUPT_TURN_CURRENT);
+        let register = TaskManagerMessage::RegisterTurnControl(b"session-1".to_vec());
+        let base = last_before.as_ssz_bytes()[0];
+        log.record(format!(
+            "native_files_changed={base} interrupt={} register={}",
+            interrupt.as_ssz_bytes()[0],
+            register.as_ssz_bytes()[0]
+        ));
+        assert_eq!(
+            interrupt.as_ssz_bytes()[0],
+            base + 1,
+            "appended after every frame that exists"
+        );
+        assert_eq!(register.as_ssz_bytes()[0], base + 2);
+        for frame in [interrupt, register] {
+            let (mut writer, mut reader) = tokio::io::duplex(1024);
+            frame.write_to(&mut writer).await.expect("write frame");
+            let decoded = TaskManagerMessage::read_from(&mut reader).await.expect("read frame");
+            log.record(format!("frame={frame:?} decoded={decoded:?}"));
+            assert_eq!(decoded, frame);
+        }
     }
 
     /// The upgrade frames of Live-Upgrades "Stop and resume" (steps 1 and 2) are

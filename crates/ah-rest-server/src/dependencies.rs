@@ -586,6 +586,21 @@ pub enum AgentProcessOwnership {
 #[error("{0}")]
 pub struct WorkspaceTransferRefused(pub String);
 
+/// What became of a request to interrupt a session's current turn
+/// ([`TaskController::interrupt_turn`]; `specs/REST-Service/API.md`
+/// § Interrupt the Current Turn).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnInterrupt {
+    /// The interrupt reached the session: its ACP client (which sends the
+    /// agent `session/cancel`) or its recorder (which types the agent's
+    /// interrupt keys). Not a promise that the agent stopped.
+    Taken,
+    /// No recorder or ACP client of the session is connected.
+    NoRecorder,
+    /// The session's agent has no known way to be interrupted.
+    NotInterruptible,
+}
+
 /// Task control surface that can be injected into handlers
 #[async_trait]
 pub trait TaskController: Send + Sync {
@@ -747,6 +762,16 @@ pub trait TaskController: Send + Sync {
     /// delivery it did not make.
     async fn deliver_question_answer(&self, session_id: &str, _answer: &str) -> anyhow::Result<()> {
         anyhow::bail!("no recorder is available to take an answer for session {session_id}")
+    }
+
+    /// Interrupt `session_id`'s current turn and keep the session, as "Esc to
+    /// interrupt" in the agent's own terminal does
+    /// (`specs/REST-Service/API.md` § Interrupt the Current Turn).
+    ///
+    /// The default reaches nothing: a controller with no recorder must not
+    /// report an interrupt it did not deliver.
+    async fn interrupt_turn(&self, _session_id: &str) -> TurnInterrupt {
+        TurnInterrupt::NoRecorder
     }
 
     /// Snapshot whether a dedicated structured-prompt consumer is registered.
@@ -1034,6 +1059,10 @@ impl TaskController for TaskExecutor {
 
     async fn deliver_question_answer(&self, session_id: &str, answer: &str) -> anyhow::Result<()> {
         TaskExecutor::deliver_question_answer(self, session_id, answer).await
+    }
+
+    async fn interrupt_turn(&self, session_id: &str) -> TurnInterrupt {
+        TaskExecutor::interrupt_turn(self, session_id).await
     }
 
     async fn structured_prompt_ready(&self, session_id: &str) -> bool {

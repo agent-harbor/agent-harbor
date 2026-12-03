@@ -318,6 +318,16 @@ impl TuiAcpSession {
         self.inner.send_prompt(prompt).await.context("Failed to send prompt to agent")
     }
 
+    /// Interrupt the agent's current turn and keep the session (ACP
+    /// `session/cancel`; see [`AcpAgentSession::cancel_turn`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the notification cannot be written to the agent.
+    pub async fn cancel_turn(&mut self) -> Result<()> {
+        self.inner.cancel_turn().await.context("Failed to cancel the agent's turn")
+    }
+
     /// Set the active model for this session.
     ///
     /// This sends an ACP `session/set_model` request. Not all agents implement this

@@ -2578,6 +2578,10 @@ pub struct TaskExecutor {
     /// Launcher side-connections that consume `SendPrompt` as structured ACP
     /// turns. Kept separate from recorders, which only consume PTY controls.
     prompt_subscribers: PromptSubscriberRegistry,
+    /// Each session's ACP client turn-control link
+    /// (`TaskManagerMessage::RegisterTurnControl`), which takes
+    /// `InterruptTurn` and sends the agent `session/cancel`.
+    turn_controls: TurnControls,
     accept_loop_running: Arc<Mutex<bool>>,
     task_socket_hub: Arc<crate::task_socket::TaskSocketHub>,
     task_manager_socket_path: PathBuf,
@@ -3249,6 +3253,7 @@ impl TaskExecutor {
             task_manager_listener: Arc::new(Mutex::new(None)),
             recorder_senders: Arc::new(Mutex::new(HashMap::new())),
             prompt_subscribers: PromptSubscriberRegistry::new(),
+            turn_controls: TurnControls::default(),
             accept_loop_running: Arc::new(Mutex::new(false)),
             task_socket_hub: Arc::new(crate::task_socket::TaskSocketHub::new()),
             task_manager_socket_path,
@@ -3692,6 +3697,7 @@ impl TaskExecutor {
             task_manager_listener: Arc::clone(&self.task_manager_listener),
             recorder_senders: Arc::clone(&self.recorder_senders),
             prompt_subscribers: self.prompt_subscribers.clone(),
+            turn_controls: self.turn_controls.clone(),
             accept_loop_running: Arc::clone(&self.accept_loop_running),
             task_socket_hub: Arc::clone(&self.task_socket_hub),
             task_manager_socket_path: self.task_manager_socket_path.clone(),
@@ -5295,6 +5301,40 @@ impl TaskExecutor {
         .await
     }
 
+    /// Interrupt `session_id`'s current turn and keep the session
+    /// (`specs/REST-Service/API.md` § Interrupt the Current Turn).
+    ///
+    /// The session's ACP client takes it first, over its turn-control link,
+    /// and sends the agent `session/cancel`. Without one, the session's
+    /// recorder takes it over its control link and types the agent's
+    /// interrupt keys; an agent with none
+    /// ([`ah_domain_types::AgentSoftware::interrupt_keys`]) is not sent a
+    /// guess.
+    pub async fn interrupt_turn(&self, session_id: &str) -> crate::dependencies::TurnInterrupt {
+        use crate::dependencies::TurnInterrupt;
+        let frame =
+            TaskManagerMessage::InterruptTurn(ah_core::task_manager_wire::INTERRUPT_TURN_CURRENT);
+        if self.turn_controls.send(session_id, frame.clone()).await {
+            return TurnInterrupt::Taken;
+        }
+        let recorder = self.recorder_senders.lock().await.get(session_id).cloned();
+        let Some(recorder) = recorder else {
+            return TurnInterrupt::NoRecorder;
+        };
+        let interruptible =
+            self.session_store.get_session(session_id).await.ok().flatten().is_some_and(
+                |session| session.session.agent.agent.software.interrupt_keys().is_some(),
+            );
+        if !interruptible {
+            return TurnInterrupt::NotInterruptible;
+        }
+        if recorder.send(frame).is_ok() {
+            TurnInterrupt::Taken
+        } else {
+            TurnInterrupt::NoRecorder
+        }
+    }
+
     /// Ask the runner of `session_id` to prepare an agent upgrade
     /// (`specs/Live-Upgrades.md` § Stop and resume, step 1) over its control
     /// connection. Only that connection: the request is not bytes for the
@@ -5333,6 +5373,7 @@ impl TaskExecutor {
             attachments: Arc::clone(&self.recorder_control_attachments),
             session_socket_paths: Arc::clone(&self.session_socket_paths),
             hub: Arc::clone(&self.task_socket_hub),
+            turn_controls: self.turn_controls.clone(),
         }
     }
 
@@ -10986,6 +11027,8 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::RegisterNativeWatchSubscriber(_) => "RegisterNativeWatchSubscriber",
         TaskManagerMessage::NativeWatchVerdict(_) => "NativeWatchVerdict",
         TaskManagerMessage::NativeFilesChanged(_) => "NativeFilesChanged",
+        TaskManagerMessage::InterruptTurn(_) => "InterruptTurn",
+        TaskManagerMessage::RegisterTurnControl(_) => "RegisterTurnControl",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
         TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
     }
@@ -11014,6 +11057,64 @@ where
     let _ = tokio::io::AsyncWriteExt::shutdown(stream).await;
 }
 
+/// One session's turn-control link: its number (a link that closes removes
+/// itself only while no newer link of the session has replaced it) and the
+/// sender of its frames.
+type TurnControlLink = (u64, mpsc::UnboundedSender<TaskManagerMessage>);
+
+/// Each session's ACP client turn-control link
+/// (`TaskManagerMessage::RegisterTurnControl`): the route an interrupt of the
+/// session's turn takes first ([`TaskExecutor::interrupt_turn`]).
+#[derive(Clone, Default)]
+struct TurnControls {
+    links: Arc<Mutex<HashMap<String, TurnControlLink>>>,
+    next_link: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl TurnControls {
+    /// Send `frame` on `session_id`'s link; `false` when it has none.
+    async fn send(&self, session_id: &str, frame: TaskManagerMessage) -> bool {
+        self.links
+            .lock()
+            .await
+            .get(session_id)
+            .is_some_and(|(_, sender)| sender.send(frame).is_ok())
+    }
+
+    /// Serve `stream` as `session_id`'s link until it closes. A newer link of
+    /// the session replaces it; a link that closes removes only itself.
+    async fn serve(&self, stream: BoxedIpcStream, session_id: String) {
+        let id = self.next_link.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (sender, mut frames) = mpsc::unbounded_channel();
+        self.links.lock().await.insert(session_id.clone(), (id, sender));
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        loop {
+            tokio::select! {
+                frame = frames.recv() => match frame {
+                    Some(frame) => {
+                        if frame.write_to(&mut writer).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+                // The client sends nothing after its opener: a read that ends
+                // is the link closing.
+                read = TaskManagerMessage::read_from(&mut reader) => {
+                    if read.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut links = self.links.lock().await;
+        if links.get(&session_id).is_some_and(|(link, _)| *link == id) {
+            links.remove(&session_id);
+        }
+        debug!(%session_id, "turn-control link closed");
+    }
+}
+
 /// The recorder routes of one executor, and the only code that registers a
 /// recorder in them: this executor's own task-manager socket
 /// ([`handle_recorder_connection`]) and the daemon's aggregator
@@ -11026,6 +11127,8 @@ struct RecorderRoutes {
     attachments: Arc<Mutex<HashMap<String, RecorderControlAttachment>>>,
     session_socket_paths: Arc<Mutex<HashMap<String, PathBuf>>>,
     hub: Arc<crate::task_socket::TaskSocketHub>,
+    /// Each session's ACP client turn-control link.
+    turn_controls: TurnControls,
 }
 
 impl RecorderRoutes {
@@ -11139,6 +11242,7 @@ impl RecorderRoutes {
             attachments: Arc::new(Mutex::new(HashMap::new())),
             session_socket_paths: Arc::new(Mutex::new(HashMap::new())),
             hub,
+            turn_controls: TurnControls::default(),
         }
     }
 }
@@ -11436,6 +11540,16 @@ async fn handle_recorder_connection(
             TASK_MANAGER_REGISTRATION_TIMEOUT.as_secs()
         )
     })??;
+    // An ACP client's turn-control link: it takes `InterruptTurn` and nothing
+    // else, so it is served apart from every recorder route.
+    if let Ok(TaskManagerMessage::RegisterTurnControl(session_id)) =
+        <TaskManagerMessage as ssz::Decode>::from_ssz_bytes(&open_buf)
+    {
+        let session_id = String::from_utf8(session_id)?;
+        anyhow::ensure!(!session_id.is_empty(), "turn-control session id is empty");
+        routes.turn_controls.serve(stream, session_id).await;
+        return Ok(());
+    }
     let (session_id, is_prompt_subscriber, recorder_registration, advertise_terminal_publication) =
         match <TaskManagerMessage as ssz::Decode>::from_ssz_bytes(&open_buf) {
             Ok(TaskManagerMessage::RegisterSession(payload)) => {
@@ -11962,7 +12076,9 @@ async fn handle_recorder_connection(
                 | TaskManagerMessage::SessionControlAck(_)
                 | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
                 | TaskManagerMessage::NativeWatchVerdict(_)
-                | TaskManagerMessage::NativeFilesChanged(_),
+                | TaskManagerMessage::NativeFilesChanged(_)
+                | TaskManagerMessage::InterruptTurn(_)
+                | TaskManagerMessage::RegisterTurnControl(_),
             ) => {
                 // Acknowledgements of session-socket commands travel between a
                 // recorder and its followers only.

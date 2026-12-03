@@ -342,6 +342,72 @@ pub async fn post_respond_permission(
     }))
 }
 
+/// Response body of `POST /api/v1/sessions/{id}/interrupt`
+/// (`specs/REST-Service/API.md` § Interrupt the Current Turn).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InterruptTurnResponse {
+    pub session_id: String,
+    /// Whether the session's ACP client or recorder took the interrupt. Not
+    /// a promise that the agent stopped: its return to the prompt shows on
+    /// the session's event stream.
+    pub accepted: bool,
+    /// Why nothing took the interrupt: `not_running`, `no_recorder` or
+    /// `not_interruptible`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// A sentence for the person who asked, beside `reason`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Handler: `POST /api/v1/sessions/{id}/interrupt`. Interrupts the agent's
+/// current turn and keeps the session; a session with no turn under way is
+/// refused without asking the controller.
+pub async fn post_interrupt(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ServerResult<Json<InterruptTurnResponse>> {
+    let internal = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let refused = |reason: &str, message: &str| {
+        Json(InterruptTurnResponse {
+            session_id: session_id.clone(),
+            accepted: false,
+            reason: Some(reason.to_string()),
+            message: Some(message.to_string()),
+        })
+    };
+    if internal.session.status != ah_rest_api_contract::SessionStatus::Running {
+        return Ok(refused(
+            "not_running",
+            "The session has no turn under way, so there is nothing to interrupt.",
+        ));
+    }
+    let Some(controller) = state.task_controller.as_ref() else {
+        return Ok(refused(
+            "no_recorder",
+            "This server runs no sessions, so nothing can take the interrupt.",
+        ));
+    };
+    Ok(match controller.interrupt_turn(&session_id).await {
+        crate::dependencies::TurnInterrupt::Taken => Json(InterruptTurnResponse {
+            session_id,
+            accepted: true,
+            reason: None,
+            message: None,
+        }),
+        crate::dependencies::TurnInterrupt::NoRecorder => refused(
+            "no_recorder",
+            "No recorder of the session is connected, so nothing can take the interrupt.",
+        ),
+        crate::dependencies::TurnInterrupt::NotInterruptible => refused(
+            "not_interruptible",
+            "The session's agent has no known way to be interrupted.",
+        ),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3693,7 +3693,9 @@ impl DaemonState {
                                             | TaskManagerMessage::SessionControlAck(_)
                                             | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
                                             | TaskManagerMessage::NativeWatchVerdict(_)
-                                            | TaskManagerMessage::NativeFilesChanged(_),
+                                            | TaskManagerMessage::NativeFilesChanged(_)
+                                            | TaskManagerMessage::InterruptTurn(_)
+                                            | TaskManagerMessage::RegisterTurnControl(_),
                                         ) => {
                                             // These recorder-originated or ACP-only messages are
                                             // not controls for this child process. BacklogFloor is

@@ -1793,6 +1793,29 @@ impl AcpAgentSession {
         self.selected_model.as_deref()
     }
 
+    /// Interrupt the agent's current turn and keep the session: the ACP
+    /// `session/cancel` notification for the agent's session
+    /// (`specs/REST-Service/API.md` § Interrupt the Current Turn). The agent
+    /// answers the pending `session/prompt` with `stopReason: cancelled`;
+    /// unlike [`Self::stop`], the agent process and the session stay.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the notification cannot be written to the agent.
+    pub async fn cancel_turn(&mut self) -> Result<()> {
+        let session_id = self
+            .entry
+            .get_agent_session_id()
+            .await
+            .unwrap_or_else(|| self.entry.session_id().to_string());
+        let cancel = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": { "sessionId": session_id }
+        });
+        self.send_to_agent(&cancel.to_string()).await
+    }
+
     pub async fn send_prompt(&mut self, prompt: &str) -> Result<()> {
         // Use agent's session ID when available (agent may use different ID than client).
         // Fall back to client's session ID if agent didn't provide a different one.
