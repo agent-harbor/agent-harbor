@@ -6738,7 +6738,7 @@ updates. Interventions record consent-aware proposed actions; consented
 
 ##### Push subscriptions
 
-_☐ Proposed 2026-12-01 (Phone-PWA PHN-M2, for notif-routing's review), approval pending._
+_Approved 2026-12-03 by ZK (Phone-PWA PHN-M2, relayed by voice-mgr)._
 The routes a phone uses to receive Web Push. They are specified, with their
 authentication, errors and storage, in
 [Notification-Routing.md § Push subscriptions](../Notification-Routing.md#push-subscriptions);
