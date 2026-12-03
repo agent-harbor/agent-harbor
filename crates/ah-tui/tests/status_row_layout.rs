@@ -446,7 +446,7 @@ fn native_live_row_gutters_match_the_agent_at_202_columns() {
 /// § "When the row is too narrow", walked one column at a time from 202 down
 /// to 1 for a Claude Code session: the labels shorten first (the caption,
 /// the halts and changes, the changes' disk size); then New conversation
-/// (tier 3) drops, then All shortcuts (tier 2) and the caption with it (the
+/// (priority 20) drops, then All shortcuts (40) and the caption with it (the
 /// live row has no switch, SVSB-AREQ4); then
 /// the indicators in their order (the spending rate, the changes, the halts,
 /// the model, the cost) and `N% ctx` last. Each, once gone, stays gone, and
@@ -670,8 +670,8 @@ fn click(session: &mut SwitchableSession, column: u16) -> SwitchMouseOutcome {
 /// once by the caption, and no chip for the changes viewer, which is not
 /// configured. The native live view's row shows the same chips (SVSB-AREQ1).
 /// As the row narrows the widget takes its compact form, the keys only
-/// (`t e`, step 5), before it drops (step 7, a tier-3 contextual shortcut),
-/// and it drops before New conversation (step 8); the caption stays while a
+/// (`t e`, step 5), before it drops (step 7, priority 10),
+/// and it drops before New conversation (20); the caption stays while a
 /// leader command is shown.
 ///
 /// Negative control: the same session with no tool configured shows no
@@ -790,7 +790,7 @@ fn status_row_tools_widget_lists_configured_tools() {
     );
     assert!(
         new_conversation < compact,
-        "the tools (tier 3, contextual) drop before New conversation (tier 3, global)"
+        "the tools (priority 10) drop before New conversation (20)"
     );
     // The compact form is the keys only: where it is shown, no label is.
     for (w, words) in &rows {

@@ -5124,6 +5124,23 @@ pub struct FeedbackRequestFilter {
     pub limit: Option<i64>,
     /// Number of results to skip (for pagination)
     pub offset: Option<i64>,
+    /// The order the results come in, which `limit` and `offset` count in.
+    pub order: FeedbackRequestOrder,
+}
+
+/// The order [`FeedbackRequestStore::list`] returns feedback requests in.
+///
+/// The order is applied by the query, before `LIMIT`, so a limited read keeps
+/// the first rows of this order rather than an arbitrary subset.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FeedbackRequestOrder {
+    /// Newest created first (`created_at DESC, id DESC`).
+    #[default]
+    NewestCreated,
+    /// Most recently answered first. A request from before `answered_at` was
+    /// recorded falls back to its `updated_at`; a request with neither time
+    /// comes last. Ties go to the newer id.
+    NewestAnswered,
 }
 
 /// Which state a feedback request's channel delivery must be in for a
@@ -5677,7 +5694,25 @@ impl<'a> FeedbackRequestStore<'a> {
             sql.push_str(" AND origin_channel = ?");
         }
 
-        sql.push_str(" ORDER BY created_at DESC, id DESC");
+        match filter.order {
+            FeedbackRequestOrder::NewestCreated => {
+                sql.push_str(" ORDER BY created_at DESC, id DESC");
+            }
+            // `updated_at` is NOT NULL, so the fallback leaves no NULL key
+            // in practice; NULLS LAST still keeps an unknown time behind every
+            // known one. PostgreSQL compares the `timestamptz` values
+            // themselves. SQLite stores text, so the key is `julianday`, which
+            // reads both the RFC 3339 form (`…T…Z`, what the store writes) and
+            // the `YYYY-MM-DD HH:MM:SS` form, and orders them as times rather
+            // than as strings (https://sqlite.org/lang_datefunc.html). SQLite
+            // already sorts NULL lowest, hence last under DESC.
+            FeedbackRequestOrder::NewestAnswered if is_postgres => {
+                sql.push_str(" ORDER BY COALESCE(answered_at, updated_at) DESC NULLS LAST, id DESC")
+            }
+            FeedbackRequestOrder::NewestAnswered => {
+                sql.push_str(" ORDER BY julianday(COALESCE(answered_at, updated_at)) DESC, id DESC")
+            }
+        }
 
         // LIMIT/OFFSET cannot use prepared statement parameters (database limitation)
         // Validate explicitly to prevent SQL injection
