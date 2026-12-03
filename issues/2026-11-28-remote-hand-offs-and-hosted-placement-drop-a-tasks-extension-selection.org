@@ -128,8 +128,9 @@
     places the task on a hosted executor, which still drops the selection
     until B2.
   - Both paths also apply decisions D2 (a session under a third-party grant
-    is refused a remote REST target before anything is sent; a start naming
-    =--executor= asks for a hosted placement and is not refused) and D4 (a bundle over 1 MiB, measured
+    is refused a remote REST target before anything is sent, and
+    =ah agent start= against a server is refused with or without
+    =--executor=, as platform rule 11 says) and D4 (a bundle over 1 MiB, measured
     as the serialized =extras=, is refused before anything is sent), through
     =ah_extensions::handoff=.
   - A hosted placement of a task with a selection is neither delivered nor

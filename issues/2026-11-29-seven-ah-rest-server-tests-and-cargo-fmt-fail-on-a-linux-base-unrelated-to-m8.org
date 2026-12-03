@@ -153,6 +153,85 @@
   and items 3, 4, 5, 6, 7 and the =acp_models=, =approval_surfaces=,
   =email_first_message= entries above.
 
+* Also failing: found in the M8 slice B1 fix review (2026-12-03, gpu-server-002)
+
+  Seen on =saas-m8= @ aaaf2196bc with the uncommitted fix that refuses
+  =ah agent start --executor= under a third-party grant, Linux, debug build,
+  ah-cli integration groups 6-9 of the B1 review (186 test binaries), one
+  =just test-rust-package-focused ah-cli --no-fail-fast --test …= run per
+  group, on a loaded shared host. Each was read for the B1 paths (the remote
+  REST hand-off, =ah agent start= against a server, =--with= and extras,
+  =AH_THIRD_PARTY_GRANT=). None of the tests below reaches them: they launch
+  locally (no =AH_API_BASE_URL=, =--api-base-url= or =--server=) or do not
+  launch an agent at all. Three TPWI M17 positive controls
+  (=crates/ah-cli/tests/tpwi_m17_policy_floor.rs=) did reach them: they
+  counted a connection from a launch under the grant against a server, which
+  rule 11 now refuses before anything is sent. They are fixed in the same
+  commit as the review, to show the floor was passed by the decision-18
+  refusal speaking next.
+
+  Not yet recorded anywhere:
+
+  - =notification_drain_endpoint test_agent_start_in_a_static_sandbox_delivers_through_the_launchers_endpoint=
+    (line 512): the local static-sandboxed launch is refused with "Extra
+    'spec-driven-development' is not available (no source directory found)"
+    (=crates/ah-cli/src/agent/extras_launch.rs=): the fixture's isolated
+    =HOME= has no source for a default Extra.
+  - =notification_drain_endpoint test_a_sandboxed_monitor_following_another_session_is_refused_with_its_reason=
+    (line 2294): the test expects "cannot follow session `…` from inside
+    this sandbox", while the refusal it gets
+    (=crates/ah-cli/src/agent/monitor.rs:666=) says "from inside the agent's
+    sandbox". The message and the test have drifted apart.
+  - =recorder_traffic_sources local_capture_reaches_the_daemon_without_bodies_foreground=
+    (line 540): the capture level is ="bodies"=, not ="metadata"=; the
+    passthrough twin passes.
+  - =modified_migration_launch interactive_launch_reports_a_daemon_database_with_a_modified_migration=
+    (line 504): "the known failure changed": the launch no longer fails the
+    way the 2026-10-26 issue pins it (=daemon.sqlite= collided,
+    interactive), and still violates DBISO-AREQ6.
+  - =session_supervision_registry_single_source test_session_supervision_registry_is_single_source=
+    (3 failures; first: the executor launcher word for cursor-cli is
+    ="cursor-cli"=, expected ="cursor-agent"=) and
+    =test_session_supervision_registry_writer_maps_agree= (the session-file
+    writer map has =MinimaxCode= only, the forker map =Zcode= only).
+  - =session_import_load an_import_under_load_leaves_token_introspection_responsive=:
+    "every imported session's entry is complete" fails.
+  - =wa2_workspace_materialize_e2e e2e_wa2_extension_activation_registers_a_materializer=:
+    =ah workspace materialize --materializer ext-fixture --dry-run= fails
+    with a =sandbox_core::setup= error.
+  - =wa3b_session_subsets_per_provider_e2e e2e_wa3b_two_subsets_on_agentharborfs_fuse_linux=
+    and =…_on_btrfs_linux=: the baseline is recorded by a different
+    provider than the test selected (with no snapshot daemon on this host,
+    possibly the environment below).
+  - =remote_llm_proxy_e2e e2e_remote_proxy_account_switch_refuses_pinned_and_unpermitted=
+    (line 7198): the vacuity guard's ordinary session is refused the switch,
+    409 =target_not_permitted=; and
+    =e2e_remote_proxy_runway_and_account_popup_reach_the_live_view=: the
+    runway segment reads "1h39m" where the test expects about 100 minutes.
+    Both launch locally, with every =AH_*= variable removed.
+  - =workspace_prepare_tests test_workspace_prepare_from_snapshot_rejects_in_place=:
+    the error is "Starting point 'sp-test' not found" instead of one that
+    explains the invalid combination.
+
+  Host environment on gpu-server-002, as above: no =ah-fs-snapshots-daemon=
+  or AgentHarborFS FUSE host (=sandbox_external_git_dir=,
+  =sandbox_repository_boundary= w6f/w6g/w6h, =sandbox_zfs_busy_teardown=,
+  =sandbox_path_classes=, =sandbox_workspace_agentharborfs_linux= (2),
+  =sandbox_jobs_rest t_ah_rest_direct_launch_isolation= and
+  =…_fs_isolation= (an =ah sandbox --via-daemon= job, not an agent hand-off),
+  =session_run_snapshot= (2), =wa3b= zfs and the no-COW fallback control).
+
+  Already recorded: =remote_agent_matrix= (14: every cell fails opening the
+  loopback ssh session with "Too many authentication failures", the
+  2026-11-18 ControlMaster issue, which lists six of them); the recorder
+  and tmux tests,
+  =monitor_bootstrap_harness=, =plugin_host_reaper_hook=, the =test_ni_m3=
+  scenarios, =test_session_supervision_no_resume_flag_literal_outside_the_registry=
+  and =unsandboxed_stop_reaps_agent_tree= (2026-11-17, 140 ah-cli tests);
+  =milestone_parser_conformance= (2026-11-18 webui local echo M2 status);
+  =milestone_spec_approval= (2026-11-12); =review_is_a_workflow=
+  (2026-11-24); =session_migration_cli test_r7_*= (2026-11-18).
+
 * Already recorded, not repeated here
 
   - 503 "the session index is still opening" in =data_access_step_up= (13),

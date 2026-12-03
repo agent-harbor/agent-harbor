@@ -20,6 +20,9 @@
 //! - `agent_start_against_a_server_under_a_third_party_grant_is_refused_before_anything_is_sent`:
 //!   under `AH_THIRD_PARTY_GRANT=1` the same launch fails naming the grant
 //!   and the rule, and the server holds no session.
+//! - `agent_start_executor_against_a_server_under_a_third_party_grant_is_refused_before_anything_is_sent`:
+//!   the same with `--executor <id>`, which rule 11 names among the hand-offs
+//!   that refuse a task under a third-party grant.
 //! - `agent_start_against_a_server_with_an_extension_bundle_over_one_mib_is_refused_before_anything_is_sent`:
 //!   a selection whose `extras` serializes to more than 1 MiB fails naming the
 //!   selection and the cap, and the server holds no session.
@@ -288,6 +291,34 @@ async fn agent_start_against_a_server_under_a_third_party_grant_is_refused_befor
     let server = RunningServer::start().await?;
     let root = tempfile::tempdir()?;
     let (ok, stderr) = agent_start(&server, root.path(), selection_args(), true, &mut log).await?;
+    assert!(!ok, "the launch is refused");
+    for needle in [
+        "third-party grant",
+        "not handed off to a remote REST target",
+        "decision 18",
+    ] {
+        assert!(stderr.contains(needle), "stderr names {needle:?}: {stderr}");
+    }
+    assert!(
+        server.sessions().await?.is_empty(),
+        "nothing reaches the server"
+    );
+    Ok(())
+}
+
+/// `ah agent start --executor <id>` against a server under a third-party grant
+/// is refused the same way: rule 11 names `ah agent start --executor` among
+/// the hand-offs that refuse such a task before anything is sent to the
+/// target, so asking the server for a placement does not exempt it.
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_start_executor_against_a_server_under_a_third_party_grant_is_refused_before_anything_is_sent()
+-> anyhow::Result<()> {
+    let mut log = TestLog::new("third-party-grant-executor");
+    let server = RunningServer::start().await?;
+    let root = tempfile::tempdir()?;
+    let mut args = selection_args();
+    args.extend(["--executor".to_string(), "exec-1".to_string()]);
+    let (ok, stderr) = agent_start(&server, root.path(), args, true, &mut log).await?;
     assert!(!ok, "the launch is refused");
     for needle in [
         "third-party grant",

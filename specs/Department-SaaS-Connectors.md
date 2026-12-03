@@ -1918,9 +1918,8 @@ These are recorded in the milestone file.
 > of item 7 (✓, M8 slice C, 2026-11-29), and, of item 8, the remote REST
 > hand-off and `ah agent start` against a server delivering the Extension
 > selection, capping the bundle at 1 MiB (D4), and refusing a session under
-> a third-party grant a remote REST target (D2; a start naming `--executor`
-> asks for a hosted placement and is not refused) (✓, M8 slice B1,
-> 2026-12-02); the hosted placement's delivery (D3) is not built, so a
+> a third-party grant a remote REST target, with or without `--executor`
+> (D2) (✓, M8 slice B1, 2026-12-02); the hosted placement's delivery (D3) is not built, so a
 > start with `--executor` sends its selection to the server, whose hosted
 > placement still uses it only for the assembled prompt. The governing text is the platform's
 > [Third-Party-Web-Integration.md → Department SaaS connector hosts through the out-of-uid broker](../platform/specs/Third-Party-Web-Integration.md#department-saas-connector-hosts-through-the-out-of-uid-broker),

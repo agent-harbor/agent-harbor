@@ -9360,26 +9360,20 @@ impl AgentStartArgs {
     ///
     /// It delivers the launch's Extension selection as the task's `extras`,
     /// capped at 1 MiB as serialized, before anything is sent (decision 20).
-    /// A start with no `--executor` runs the task on the server itself, a
-    /// remote REST target, so it also refuses a session under a third-party
-    /// grant before anything is sent (decision 18). A start with
-    /// `--executor <id>` asks the server for a hosted or bring-your-own
-    /// placement, which decision 18 allows under a grant, so it is not refused
-    /// here. Platform TPWI § "Department SaaS connector hosts through the
-    /// out-of-uid broker", rule 11; Department SaaS Connectors M8 decisions D2
-    /// and D4.
+    /// The server is a remote REST target, so a session under a third-party
+    /// grant is refused before anything is sent, naming the grant (decision
+    /// 18), with or without `--executor`: rule 11 names
+    /// `ah agent start --executor` among the hand-offs that refuse. Platform
+    /// TPWI § "Department SaaS connector hosts through the out-of-uid broker",
+    /// rule 11; Department SaaS Connectors M8 decisions D2 and D4.
     async fn dispatch_direct_remote(&self, base_url: &str) -> anyhow::Result<CreateTaskResponse> {
         // The grant marker every launch-time refusal of a third-party session
         // in this process reads (`refuse_third_party_connector_credentials_remotely`,
         // the policy floor), checked before anything else touches the server.
-        let names_executor =
-            self.executor.as_deref().map(str::trim).is_some_and(|id| !id.is_empty());
-        if !names_executor {
-            ah_extensions::handoff::refuse_remote_rest_handoff_under_third_party_grant(
-                ah_config_types::session_trust::third_party_grant_presence_from_env(),
-                base_url,
-            )?;
-        }
+        ah_extensions::handoff::refuse_remote_rest_handoff_under_third_party_grant(
+            ah_config_types::session_trust::third_party_grant_presence_from_env(),
+            base_url,
+        )?;
         let mut request = self.build_direct_remote_task_request()?;
         request.extras =
             ah_extensions::handoff::remote_rest_handoff_extras(base_url, request.extras.as_ref())?;

@@ -12669,55 +12669,64 @@ async fn direct_remote_refuses_an_undeliverable_selection_before_task_creation()
     assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing reaches the server");
 }
 
-/// Decision 18 (D2) refuses a third-party session only a remote REST target:
-/// under `AH_THIRD_PARTY_GRANT` a Direct API start with no `--executor` (the
-/// task runs on the server) is refused before the server is contacted, while
-/// one naming `--executor` (a hosted or bring-your-own placement, which the
-/// decision allows) is sent.
+/// Decision 18 (D2): a session under a third-party grant is not handed off to
+/// a remote REST target. Under `AH_THIRD_PARTY_GRANT` a Direct API start is
+/// refused before the server is contacted, naming the grant and the rule,
+/// whether or not it names `--executor`: platform TPWI rule 11 lists
+/// `ah agent start --executor` among the hand-offs that refuse. The negative
+/// control: with no grant, both starts are sent.
 #[tokio::test]
 #[serial_test::serial(env)]
-async fn direct_remote_under_a_third_party_grant_is_refused_only_without_an_executor() {
+async fn direct_remote_under_a_third_party_grant_is_refused_with_or_without_an_executor() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let _env = crate::test_env::EnvSnapshot::take();
     let _guard = DIRECT_REMOTE_ENV_LOCK.lock().await;
-    // SAFETY: env access is serialized by `serial(env)` and the lock.
-    unsafe {
-        std::env::set_var(ah_config_types::session_trust::THIRD_PARTY_GRANT_ENV, "1");
-    }
     let hits = std::sync::Arc::new(AtomicUsize::new(0));
     let base = spawn_create_task_probe_server(hits.clone()).await;
 
-    let mut args = vm_orch_test_args("local", "auto", "auto");
-    // The server target, as `--server` names it: a launch without one is a
-    // local launch, which resolves the selection here instead.
-    args.server = Some(base.clone());
-    args.prompt = Some("do the thing".to_string());
-    args.with_extras = vec!["repo-stats".to_string()];
-    let error = args
-        .dispatch_direct_remote(&base)
-        .await
-        .expect_err("a remote REST target is refused under the grant");
-    let message = format!("{error:#}");
-    assert!(
-        message.contains("third-party grant") && message.contains("decision 18"),
-        "{message}"
-    );
-    assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing reaches the server");
+    for executor in [None, Some("exec-1")] {
+        let mut args = vm_orch_test_args("local", "auto", "auto");
+        // The server target, as `--server` names it: a launch without one is
+        // a local launch, which resolves the selection here instead.
+        args.server = Some(base.clone());
+        args.prompt = Some("do the thing".to_string());
+        args.with_extras = vec!["repo-stats".to_string()];
+        args.executor = executor.map(str::to_string);
 
-    args.executor = Some("exec-1".to_string());
-    args.dispatch_direct_remote(&base)
-        .await
-        .expect("a placement on a named executor is not refused by decision 18");
-    assert_eq!(
-        hits.load(Ordering::SeqCst),
-        1,
-        "the placement request is sent"
-    );
+        // SAFETY: env access is serialized by `serial(env)` and the lock.
+        unsafe {
+            std::env::set_var(ah_config_types::session_trust::THIRD_PARTY_GRANT_ENV, "1");
+        }
+        let before = hits.load(Ordering::SeqCst);
+        let error = args
+            .dispatch_direct_remote(&base)
+            .await
+            .expect_err("a remote REST target is refused under the grant");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("third-party grant") && message.contains("decision 18"),
+            "executor {executor:?}: {message}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            before,
+            "executor {executor:?}: nothing reaches the server"
+        );
 
-    // SAFETY: still serialized.
-    unsafe {
-        std::env::remove_var(ah_config_types::session_trust::THIRD_PARTY_GRANT_ENV);
+        // Negative control: the same start with no grant is sent.
+        // SAFETY: still serialized.
+        unsafe {
+            std::env::remove_var(ah_config_types::session_trust::THIRD_PARTY_GRANT_ENV);
+        }
+        args.dispatch_direct_remote(&base).await.unwrap_or_else(|error| {
+            panic!("executor {executor:?}: sent without a grant: {error:#}")
+        });
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            before + 1,
+            "executor {executor:?}: the request is sent without a grant"
+        );
     }
 }
 

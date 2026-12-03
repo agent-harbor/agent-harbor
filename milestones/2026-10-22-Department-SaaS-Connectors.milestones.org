@@ -4050,6 +4050,11 @@
       description: Slice B1, D2 on ah agent start against a server. Under AH_THIRD_PARTY_GRANT=1 the same launch fails naming the grant and decision 18, and the server holds no session
       status: passing
       negative_control: agent_start_against_a_server_delivers_the_with_selection_as_the_tasks_extras, the same launch without the grant
+    - test_name: agent_start_executor_against_a_server_under_a_third_party_grant_is_refused_before_anything_is_sent
+      file: crates/ah-cli/tests/direct_remote_extension_selection.rs
+      description: Slice B1, D2 on ah agent start --executor against a server (rule 11 names it). Under AH_THIRD_PARTY_GRANT=1 the real ah binary with --executor exec-1 fails naming the grant and decision 18, and the server holds no session
+      status: passing
+      negative_control: agent_start_against_a_server_delivers_the_with_selection_as_the_tasks_extras, a launch without the grant, is created on the same kind of server
     - test_name: agent_start_against_a_server_with_an_extension_bundle_over_one_mib_is_refused_before_anything_is_sent
       file: crates/ah-cli/tests/direct_remote_extension_selection.rs
       description: Slice B1, D4 on ah agent start against a server. Eleven --with entries whose extras serializes to more than 1 MiB fail the launch naming the selection and the cap, and the server holds no session
@@ -4059,10 +4064,11 @@
       file: crates/ah-extensions/src/handoff.rs
       description: Slice B1. The shared cap is measured on the serialized extras: exactly 1,048,576 bytes is delivered, one byte more is refused naming the selection and the cap, and no option value is printed
       status: passing
-    - test_name: direct_remote_under_a_third_party_grant_is_refused_only_without_an_executor
+    - test_name: direct_remote_under_a_third_party_grant_is_refused_with_or_without_an_executor
       file: crates/ah-cli/src/agent/start_tests.rs
-      description: Slice B1, D2 scope. Under AH_THIRD_PARTY_GRANT a Direct API start with no --executor is refused naming the grant and decision 18 and the server's create-task endpoint is never hit; the same start naming --executor (a hosted placement, which decision 18 allows) is sent
+      description: Slice B1, D2 scope. Under AH_THIRD_PARTY_GRANT a Direct API start is refused naming the grant and decision 18, with no --executor and naming --executor alike (rule 11), and the server's create-task endpoint is never hit
       status: passing
+      negative_control: The same two starts without the grant are sent
     - test_name: direct_remote_refuses_an_undeliverable_selection_before_task_creation
       file: crates/ah-cli/src/agent/start_tests.rs
       description: Slice B1. A --with or --role-with selector that cannot be put into the request refuses the Direct API launch naming it, and the server's create-task endpoint is never hit
@@ -4304,13 +4310,16 @@
         `ah task create` uses, now shared as `task::rest_extras_with_entry`),
         `--without`, `--role-with` (options kept) and `--role-without`. A
         selector that does not parse refuses the launch naming it. Before
-        building, `dispatch_direct_remote` refuses under the grant a start
-        with no `--executor` (the task runs on the server, a remote REST
-        target); a start naming `--executor` asks for a hosted or
-        bring-your-own placement, which decision 18 allows, and is not
-        refused by D2 (the driver's reading of rule 11, 2026-11-30). After
-        building it applies the cap to every start; both run before the
-        credential projection's executor lookup and the create call.
+        building, `dispatch_direct_remote` refuses every start under the
+        grant, with or without `--executor`, naming the grant and decision
+        18, as rule 11 says (`ah agent start --executor` refuses a task under
+        a third-party grant before anything is sent to the target). The
+        first B1 build let a start naming `--executor` through on the
+        driver's reading (2026-11-30) that it asks for a hosted placement,
+        which decision 18 allows; that narrowing was a driver error,
+        corrected 2026-12-02. After building it applies the cap to every
+        start; both run before the credential projection's executor lookup
+        and the create call.
       - *Hosted placement with a selection is not refused yet.* The driver
         asked (2026-11-30) for a task with a non-empty selection routed to a
         hosted placement to be refused until B2, if that is small and local
@@ -4352,5 +4361,5 @@
 *** Outstanding Tasks
     - [X] Slice A: the F3 launch refusal counts `[[executor_credentials]]`, so an executor-only connector (`quickbooks-accounting`) is refused under a third-party grant on every launch path (Implementation Details). Done 2026-11-29. This fixes `issues/2026-11-27-a-third-party-session-launches-a-connector-that-declares-only-executor-credentials.org`, whose file is deleted with the fix (metacraft-dev-guidelines recording-issues policy: closing an issue is deleting its file); the regression test it asked for beside `a_third_party_no_store_session_follows_the_decided_broker_rule` is `an_executor_only_connector_is_refused_in_a_third_party_no_store_session` (Verification).
     - [X] Slice C: under a third-party grant the connector tool gateway never runs a connector call unattended: a read-tier call is refused naming rule 10 (a held read cannot run yet) and a write-gated call is held (Implementation Details, Verification). Done 2026-11-29.
-    - [X] Slice B1: the remote REST hand-off and `ah agent start` against a server deliver the Extension selection as the target's `extras` or refuse the task; under a third-party grant the remote REST hand-off and a start with no `--executor` refuse before anything is sent (D2); a bundle over 1 MiB is refused (D4) (Implementation Details, Verification). Done 2026-12-02 (independent review: with the hand-off module's grant refusal, cap and delivery reverted, all six B1 integration tests fail; restored, they pass). Deliverable 3 stays open until slice B2 (hosted placement, D3) is done.
+    - [X] Slice B1: the remote REST hand-off and `ah agent start` against a server deliver the Extension selection as the target's `extras` or refuse the task; under a third-party grant the remote REST hand-off and `ah agent start` against a server, with or without `--executor`, refuse before anything is sent (D2; the `--executor` refusal corrected 2026-12-02, Implementation Details); a bundle over 1 MiB is refused (D4) (Implementation Details, Verification). Done 2026-12-02 (independent review: with the hand-off module's grant refusal, cap and delivery reverted, all six B1 integration tests fail; restored, they pass). Deliverable 3 stays open until slice B2 (hosted placement, D3) is done.
     - [ ] Server half of rule 10: when `POST /api/v1/proposals` gains policy settlement (`proposal_executed`, DSC § "What each effect does to a connector call"), it must settle no call of a session under a third-party grant, deciding the grant from its own record of the session (DSC M8 item 3, decision D6, not built), never from the gateway; and when held reads become executable, the gateway holds a read under the grant instead of refusing it.
