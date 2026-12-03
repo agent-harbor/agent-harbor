@@ -32,9 +32,9 @@ agent". Three structural facts of the harness bound it:
    So _multiple distinct user turns_ are N/A for every agent; _multi-turn
    assistant/tool exchange within one session_ is applicable for all.
 2. **Native-session vs. scenario-expectation basis.** Agents with a native
-   session-event file (claude-code, codex, opencode, goose, grok) are checked by
-   comparing that file against the AHR stream. Agents without one (gemini, qwen,
-   copilot) get the AHR-vs-scenario-expectation mode (the scenario's declared
+   session-event file (claude-code, codex, opencode, goose, qwen, grok) are
+   checked by comparing that file against the AHR stream. Agents without one
+   (gemini, copilot, amp, cursor) get the AHR-vs-scenario-expectation mode (the scenario's declared
    events are the contract). A "session header / native metadata" event is
    therefore only meaningful for the native-file agents.
    Where the AHR tool events come from the proxy → AHR bridge, they record the
@@ -153,7 +153,7 @@ Legend: **Y** = applicable (must be exercised in that agent's scenario);
 | 17  | Sub-agent dispatch                   |      Y      |   Y   |   N/A    |  N/A  |  N/A   | N/A  |   N/A   | N/A  | N/A  |  N/A   |
 | 18  | Cancel / interrupt / abort           |     Y⁴      |   Y   |   N/A    |  N/A  |  N/A   | N/A  |   N/A   | N/A  | N/A  |  N/A   |
 | 19  | Completion / summary                 |      Y      |   Y   |    Y     |   Y   |   Y    |  Y   |    Y    |  Y   |  Y   |   Y    |
-| 20  | Session header / native metadata     |      Y      |   Y   |    Y     |   Y   |  N/A⁵  | N/A⁵ |  N/A⁵   |  Y   | N/A⁵ |  N/A⁵  |
+| 20  | Session header / native metadata     |      Y      |   Y   |    Y     |   Y   |  N/A⁵  |  Y   |  N/A⁵   |  Y   | N/A⁵ |  N/A⁵  |
 
 **Row notes / N-A reasons**
 
@@ -186,12 +186,15 @@ Legend: **Y** = applicable (must be exercised in that agent's scenario);
    but the claude agreement compares an _ordered subsequence_ (not a multiset),
    so parallel calls are observed in a deterministic order rather than as genuine
    concurrency. Genuine concurrency-as-multiset is only asserted for codex.
-5. gemini / qwen / copilot / amp / cursor: these agents tar their whole state
+5. gemini / copilot / amp / cursor: these agents tar their whole state
    dir rather than emitting a parseable native session-event file, so there is no
    native session-header event to compare; they use the
-   AHR-vs-scenario-expectation agreement mode instead. (grok, by contrast, DOES
-   persist a recoverable native session file — `chat_history.jsonl` — so it keeps
-   the NativeFile basis and row 20 is applicable.)
+   AHR-vs-scenario-expectation agreement mode instead. Whether an agent keeps a
+   parseable native session file is stated in its integration spec under
+   `specs/3rd-Party-Agents/`: grok keeps `chat_history.jsonl`, and qwen keeps a
+   `parentUuid`-chained JSONL log per session
+   ([Qwen-Code.md](../../../../../specs/3rd-Party-Agents/Qwen-Code.md)), so both
+   have the NativeFile basis and row 20 applies.
 
 ## OpenCode: applicable event -> concrete scenario step
 
@@ -270,7 +273,7 @@ executor buffers those per session and, at session end, mirrors each unconsumed
 proxy tool call into `events.ahr` as a `SessionEvent::tool_use` (plus the prompt
 as `UserInput`). A no-double-emit guard keeps ACP / native-file agents untouched.
 
-This routes tool activity for non-ACP, no-native-file agents (gemini, qwen,
+This routes tool activity for non-ACP, no-native-file agents (gemini,
 copilot) into the AHR, so the REAL ScenarioExpectation assertion now fires for
 them and the `ci_skip_tracker` gap branch is not taken. See the M4 / M5 Status
 log in `milestones/Agent-Test-Matrix-Completion.milestones.org`.
@@ -302,13 +305,13 @@ scenario event type; the native tool name is what
 Native tool sequence (in order): `glob, read_file, grep_search, read_file,
 write_file, edit, edit, run_shell_command, run_shell_command`.
 
-Rows determined N/A for qwen (same reasons as gemini): row 2 (multiple user
+Rows determined N/A for qwen: row 2 (multiple user
 turns — harness delivers only the first prompt), row 5 (thinking/reasoning — no
 reasoning capture), rows 10/11 (shell streaming/truncation — exercised implicitly
 by row 9, not separately asserted, note 3), rows 16/18 (concurrent tool calls,
 cancel/interrupt — single-role, ordered-subsequence agreement), row 17 (sub-agent
-dispatch — single-role), and row 20 (native session header — qwen tars its whole
-`~/.qwen` state dir, note 5).
+dispatch — single-role). Row 20 applies: qwen's native session log is compared
+with the AHR stream (note 5).
 
 ## Copilot: applicable event -> concrete scenario step
 

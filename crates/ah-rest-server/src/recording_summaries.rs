@@ -2340,17 +2340,41 @@ pub(crate) async fn listed_summaries(
     if session_ids.is_empty() {
         return HashMap::new();
     }
-    match RecordingSummaries::listable(state.db.pool(), session_ids).await {
-        Ok(rows) => rows
-            .iter()
-            .filter_map(|row| Some((row.session_id.clone(), listed_summary_of(row)?)))
-            .collect(),
+    match RecordingSummaries::listed(state.db.pool(), session_ids).await {
+        // Parsed on the blocking pool: a list's page of rows, each fold state
+        // parsed one after another, held an async worker for 100-700 ms on
+        // production (0.6.18, 2026-11-30, two lists in flight on its workers).
+        Ok(rows) => match tokio::task::spawn_blocking(move || parse_listed(&rows)).await {
+            Ok(summaries) => summaries,
+            Err(error) => {
+                warn!("parsing the recording summaries failed: {error}");
+                HashMap::new()
+            }
+        },
         Err(error) => {
             warn!("reading the recording summaries failed: {error:#}");
             HashMap::new()
         }
     }
 }
+
+/// The summaries of the listable `rows` ([`listed_summaries`]). Blocking:
+/// one fold state parse per row.
+fn parse_listed(rows: &[RecordingSummaryRecord]) -> HashMap<String, LegacySessionEventSummary> {
+    #[cfg(test)]
+    PARSE_THREADS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .push(std::thread::current().name().unwrap_or_default().to_string());
+    rows.iter()
+        .filter_map(|row| Some((row.session_id.clone(), listed_summary_of(row)?)))
+        .collect()
+}
+
+/// The thread each [`parse_listed`] ran on (tests).
+#[cfg(test)]
+pub(crate) static PARSE_THREADS: std::sync::LazyLock<Mutex<Vec<String>>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// The sessions with a listable recording summary, newest recording first:
 /// those whose recording was modified at or after `modified_since` when it

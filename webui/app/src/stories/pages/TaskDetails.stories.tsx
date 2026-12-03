@@ -44,6 +44,7 @@ import {
 } from '../../stand-ins/task-details-account';
 import { page } from './task-details-page';
 import {
+  createStandInCall,
   createStandInCalls,
   STORY_CALL_REQUEST_RING,
   STORY_URGENT_RING,
@@ -51,6 +52,7 @@ import {
 } from '../../stand-ins/calls';
 import { recordedTaskDetailsFixture } from '../../stand-ins/recorded-task-details';
 import { RecordedScenario, scenarioPicker, type ScenarioArgs } from './scenario-picker';
+import { phoneStory, withKeyboardUp } from '../phone-frame';
 import {
   CLAUDE_CODE_ALL_EVENTS,
   CODEX_ALL_EVENTS,
@@ -1255,3 +1257,54 @@ export const RingMicrophoneBlocked: Story = {
     await expect(within(toast).getByRole('button', { name: /^Text me instead/ })).toBeVisible();
   },
 };
+
+/** Answered here: the call panel opens over the page, and collapses into the call bar (WCALL-AREQ4). */
+export const RingAnsweredCallPanel: Story = {
+  tags: ['calls'],
+  render: () =>
+    page(
+      defaultTaskDetailsFixture(),
+      {},
+      {
+        calls: createStandInCalls({ rings: [STORY_URGENT_RING] }).services,
+        answeredCalls: { call: createStandInCall().services },
+      },
+    ),
+  play: async () => {
+    const toast = await screen.findByTestId('call-ring-toast', {}, SLOW);
+    await userEvent.click(within(toast).getByRole('button', { name: /^Answer/ }));
+    await expect(await screen.findByTestId('active-call-panel', {}, SLOW)).toBeVisible();
+    await userEvent.click(screen.getByTestId('call-collapse'));
+    await expect(await screen.findByTestId('call-bar', {}, SLOW)).toBeVisible();
+  },
+};
+
+/**
+ * A live call on a 360 px phone with the on-screen keyboard up
+ * (specs/WebUI-PRD.md WUI-PHONE-AREQ1, WCALL-AREQ4): the rest of the bottom
+ * band steps aside and the call bar stays, with its microphone state and
+ * Hang up in reach. The keyboard is simulated (phone-frame.tsx).
+ */
+export const PhoneKeyboardLiveCall: Story = {
+  ...RingAnsweredCallPanel,
+  ...phoneStory('phone360'),
+  beforeEach: withKeyboardUp,
+  play: async (context: Parameters<NonNullable<Story['play']>>[0]) => {
+    await RingAnsweredCallPanel.play!(context);
+    await expect(screen.getByTestId('call-bar')).toBeVisible();
+    await expect(
+      within(screen.getByTestId('call-bar')).getByRole('button', { name: /Hang up/ }),
+    ).toBeVisible();
+    await expect(screen.getByTestId('app-footer')).not.toBeVisible();
+  },
+};
+
+/**
+ * The task page on an iPhone 13, installed (specs/WebUI-PRD.md
+ * WUI-PHONE-AREQ1): the sidebars collapse to their toggles, and the top and
+ * bottom bands pad by the notch and the home indicator.
+ */
+export const DefaultIPhone: RecordedStory = { ...Default, ...phoneStory('iphone13') };
+
+/** The same on a Pixel 7. */
+export const DefaultPixel: RecordedStory = { ...Default, ...phoneStory('pixel7') };

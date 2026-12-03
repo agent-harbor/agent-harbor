@@ -21,7 +21,7 @@ import type { PortalMarketplacePageVM } from './portal-marketplace-page-vm';
 export function PortalMarketplacePageView(props: { vm: PortalMarketplacePageVM }): JSX.Element {
   return (
     <>
-      <MarketplaceFramework api={props.vm.extras} />
+      <MarketplaceFramework api={props.vm.extensions} />
       <PlatformOnly feature="billing" featureLabel="Paid Extensions & multi-tenant admin">
         <Show
           when={props.vm.orgId()}

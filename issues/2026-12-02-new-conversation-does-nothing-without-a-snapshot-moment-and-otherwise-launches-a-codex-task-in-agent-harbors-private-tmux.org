@@ -1,0 +1,65 @@
+#+TITLE: New conversation does nothing without a snapshot moment, and otherwise launches a Codex task in Agent Harbor's private tmux
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: agent-harbor origin/agents aa506fd362; live experiment by the status-row campaign manager on nixos-ci-bare-001 (ai --ah-lite claude 2.1.322, ah 0.6.17-dev)
+  :area: crates/ah-tui (the live recorder's New conversation command)
+  :END:
+
+* Observed
+
+  In an =ai --ah-lite= Claude Code session in the operator's own tmux:
+  - the status row shows =n New conversation= and the command palette lists
+    =New conversation  Ctrl+6 n=;
+  - in the agent's view, =Ctrl+6 n=, a click on the label and the palette entry
+    do nothing: no tmux window or pane, no new session in =ah session list=, no
+    input to the agent;
+  - over the Agent Activity view, =Ctrl+6 n= switches back to the agent's view
+    and starts nothing.
+
+* Expected
+
+  Session-Viewer-Status-Bar.md SVSB-AREQ14 (decision Q3 of 2026-11-21) and the
+  segment table: New conversation "does what its key does", a new conversation
+  of the session. A command the row offers either acts or is not offered; it
+  does not do nothing silently, and it does not launch a different agent.
+
+* Evidence
+
+  From the code (origin/agents aa506fd362):
+  - The command is =KeyboardOperation::NewConversation=, run as =DraftNewTask=
+    is: =show_task_entry_at_latest_snapshot= (=crates/ah-tui/src/view_model/session_viewer_model.rs=,
+    the =DraftNewTask | NewConversation= arm). It opens the instruction overlay
+    only when the recording has a snapshot moment and otherwise returns without
+    a word. =ai --ah-lite= launches with =--fs-snapshots disable=, so there is
+    never a moment.
+  - Over the Activity view the catch-all of =run_live_command=
+    (=crates/ah-tui/src/switchable.rs=) first switches to the native view, then
+    returns the operation, which does nothing as above.
+  - With a moment, Enter in the overlay runs =launch_task_from_instruction=
+    (=crates/ah-tui/src/viewer.rs=): a new task from a filesystem snapshot, an
+    isolated working copy, the agent hard-coded to =AgentSoftware::Codex=,
+    opened through =TmuxMultiplexer::default()= on Agent Harbor's own tmux
+    socket (=agent-harbor=, session =ah=, =crates/ah-mux/src/tmux.rs=), never
+    the server in =$TMUX=.
+
+* Related
+
+  - Session-Viewer-Status-Bar.md SVSB-AREQ14 (decision Q3) and § Segments,
+    "New conversation".
+  - Session-Viewer-Status-Bar.md SVSB-AREQ18; status-row plan, milestone M16,
+    deliverable 6 (the gate).
+
+* Notes
+
+  - The operator decided on 2026-12-02 (Session-Viewer-Status-Bar.md
+    SVSB-AREQ18) that New conversation is offered only under Agent Harbor's
+    own multiplexer, with no integration with the operator's fleet tooling;
+    M16 of the status-row plan builds that gate, and withholds the command
+    while the session records no snapshots. What stays open here is that the
+    command launches an isolated task of a fixed agent (Codex) from a
+    snapshot instead of a new conversation of the session's agent.
+  - The leader-mode row lists no =n= follower; Session-Viewer-Status-Bar.md
+    § Leader mode does not name one either.

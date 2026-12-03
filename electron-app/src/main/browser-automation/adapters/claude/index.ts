@@ -43,7 +43,16 @@ import {
   type ArtifactInfo,
   type ArtifactType,
   type UsageRecord,
+  type CapabilityNotice,
+  type DeepResearchOptions,
 } from '../types.js';
+import { describeComposerState } from '../composer-state.js';
+import { adapterTrace } from '../trace.js';
+import {
+  readClaudeLatestReply,
+  isClaudeLimitWarning,
+  type ClaudeTranscriptSnapshot,
+} from './transcript-dom.js';
 import {
   claudeSelectors,
   claudeAuthSelectors,
@@ -390,6 +399,9 @@ export class ClaudeAdapter extends ChatServiceAdapter implements ClaudeService {
    */
   private static readonly STREAMING_POLL_INTERVAL_MS = 50;
 
+  /** How long a submitted prompt may take to appear as a turn. */
+  private static readonly SUBMIT_LANDING_TIMEOUT_MS = 60000;
+
   /**
    * Submit a prompt and receive streaming events.
    *
@@ -416,6 +428,19 @@ export class ClaudeAdapter extends ChatServiceAdapter implements ClaudeService {
   ): AsyncGenerator<ChatStreamEvent, void, unknown> {
     const startTime = Date.now();
     const timeout = options?.timeout ?? 120000;
+    const notices: CapabilityNotice[] = [];
+
+    // Step 0: the reasoning effort. Claude keeps the last-used effort, so the
+    // requested one is set on every submit; a missing level falls back to the
+    // highest offered and is reported, never fatal.
+    if (options?.mode) {
+      const notice = await this.selectEffort(frame, options.mode);
+      if (notice) notices.push(notice);
+    }
+
+    // The turns already on the page (a continued conversation), so the reply
+    // is read only from a turn that appears after this submit.
+    const baseline = await this.readTranscript(frame);
 
     // Step 1: Type the prompt into the input field (contenteditable)
     await this.typeIntoInput(frame, prompt);
@@ -431,36 +456,87 @@ export class ClaudeAdapter extends ChatServiceAdapter implements ClaudeService {
     // Step 3: Yield 'started' event
     yield { event: 'started', timestamp: new Date() } as ChatStreamEvent;
 
-    // Step 4: Poll the DOM directly for response content.
-    // This approach is more resilient to UI changes than MutationObserver
-    // since it looks for the last assistant message content.
+    // Step 4: Poll the transcript. Only the latest assistant turn, and only
+    // once it is newer than the baseline, is read (transcript-dom.ts): the
+    // user's own turn and its "just now" timestamp are never the answer.
+    // Deep modes (Research, Max effort) think for minutes before the first
+    // token and pause between bursts, so they wait longer for both.
+    const patient = options?.deepResearch === true || /deep|xthink/i.test(options?.mode ?? '');
+    const stabilityThresholdMs = patient ? 30000 : 2000;
+    const maxWaitForResponseMs = patient ? timeout : Math.min(timeout, 60000);
     let lastContent = '';
     let lastChangeTime = Date.now();
     let responseAppeared = false;
-    const stabilityThresholdMs = 2000;
-    const maxWaitForResponseMs = Math.min(timeout, 30000);
 
+    const submitDeadline = Date.now() + ClaudeAdapter.SUBMIT_LANDING_TIMEOUT_MS;
+    let lastTraceAt = 0;
+    adapterTrace(
+      'claude',
+      `submitted (mode=${options?.mode ?? '-'}, baseline turns ${baseline.userTurns}/${baseline.assistantTurns})`,
+    );
     while (Date.now() - startTime < timeout) {
-      const content = await this.extractLastResponseContent(frame);
+      const snap = await this.readTranscript(frame);
+      const isNewTurn = snap.assistantTurns > baseline.assistantTurns;
+      if (Date.now() - lastTraceAt > 10000) {
+        lastTraceAt = Date.now();
+        adapterTrace(
+          'claude',
+          `poll: ${JSON.stringify({ ...snap, text: snap.text.length, failure: snap.failure?.length ?? 0, warning: snap.warning?.length ?? 0 })} url=${new URL(frame.url()).pathname}`,
+        );
+      }
 
-      if (content && content !== prompt && !prompt.startsWith(content)) {
+      // The prompt must land (a new human turn) within a minute, whatever the
+      // mode: a patient wait for a reply to a prompt that was never sent is a
+      // silent hang until the timeout.
+      if (snap.userTurns <= baseline.userTurns && !isNewTurn && Date.now() > submitDeadline) {
+        const state = await describeComposerState(frame);
+        throw ChatError.streamingError(
+          `Claude did not accept the prompt within ${ClaudeAdapter.SUBMIT_LANDING_TIMEOUT_MS / 1000}s ` +
+            `(no new turn in the transcript). Page state: ${state}`,
+        );
+      }
+
+      if (isNewTurn && !snap.text && isClaudeLimitWarning(snap.warning) && !snap.streaming) {
+        // The account cannot answer at all right now: a typed outcome, not a
+        // missing element and not an empty answer.
+        throw ChatError.capabilityUnavailable({
+          capability: options?.deepResearch ? 'deep-research' : (options?.mode ?? 'chat'),
+          requested: 'reply',
+          reason: 'usage_limit',
+          message: `Claude answered "${snap.warning}" (the account's usage limit is reached)`,
+        });
+      }
+
+      // The reply failed outside any assistant turn (the turn opened, then was
+      // removed, and the outcome is announced in the page's failure regions).
+      if (snap.failure && !snap.streaming && !(isNewTurn && snap.text)) {
+        if (isClaudeLimitWarning(snap.failure)) {
+          throw ChatError.capabilityUnavailable({
+            capability: options?.deepResearch ? 'deep-research' : (options?.mode ?? 'chat'),
+            requested: 'reply',
+            reason: 'usage_limit',
+            message: `Claude reported "${snap.failure}" (the account's usage limit is reached)`,
+          });
+        }
+        if (snap.userTurns > baseline.userTurns && !isNewTurn) {
+          throw ChatError.streamingError(`Claude reported a failed reply: "${snap.failure}"`, true);
+        }
+      }
+
+      const content = isNewTurn ? snap.text : '';
+      if (content) {
         if (content !== lastContent) {
           const delta =
             lastContent && content.startsWith(lastContent)
               ? content.substring(lastContent.length)
               : content;
-
-          if (!responseAppeared) {
-            responseAppeared = true;
-          }
-
+          responseAppeared = true;
           if (delta.trim()) {
             yield { event: 'text_delta', content: delta } as ChatStreamEvent;
           }
-
           lastContent = content;
           lastChangeTime = Date.now();
-        } else if (responseAppeared && Date.now() - lastChangeTime > stabilityThresholdMs) {
+        } else if (!snap.streaming && Date.now() - lastChangeTime > stabilityThresholdMs) {
           break;
         }
       } else if (!responseAppeared && Date.now() - startTime > maxWaitForResponseMs) {
@@ -468,81 +544,214 @@ export class ClaudeAdapter extends ChatServiceAdapter implements ClaudeService {
         break;
       }
 
-      if (responseAppeared) {
-        const streaming = await this.isStreaming(frame);
-        if (!streaming && Date.now() - lastChangeTime > stabilityThresholdMs) {
-          break;
-        }
-      }
-
       await new Promise(resolve => setTimeout(resolve, ClaudeAdapter.STREAMING_POLL_INTERVAL_MS));
     }
 
-    // Step 5: Yield 'completed' event
+    // Step 5: Yield 'completed' with the last full snapshot as the
+    // authoritative answer (a re-rendered answer is not always an extension
+    // of the previous snapshot, so accumulated deltas can repeat text).
     const durationMs = Date.now() - startTime;
-    yield { event: 'completed', durationMs } as ChatStreamEvent;
+    yield {
+      event: 'completed',
+      durationMs,
+      content: lastContent,
+      ...(notices.length > 0 ? { notices } : {}),
+    } as ChatStreamEvent;
+  }
+
+  /** Read the transcript (see transcript-dom.ts); an evaluation failure reads as empty. */
+  private async readTranscript(frame: Frame): Promise<ClaudeTranscriptSnapshot> {
+    return frame.evaluate(readClaudeLatestReply).catch(() => ({
+      userTurns: 0,
+      assistantTurns: 0,
+      text: '',
+      streaming: false,
+      warning: null,
+      failure: null,
+    }));
   }
 
   /**
-   * Extract the text content of the last assistant response from the DOM.
-   * Uses multiple selector strategies to handle UI changes.
+   * `ah ask` thinking level → Claude "Effort" submenu label. Effort is the
+   * reasoning budget of the selected model; the model itself is left as the
+   * user (or `--model`) chose it.
    */
-  private async extractLastResponseContent(frame: Frame): Promise<string> {
-    return frame.evaluate(() => {
-      // Strategy 1: Look for assistant message content via data-testid or role attributes
-      const messageSelectors = [
-        '[data-testid="chat-message-content"]',
-        '[data-testid="assistant-message"] .markdown',
-        '[data-testid="assistant-message"]',
-        '.font-claude-message',
-      ];
+  private static readonly EFFORT_LABELS: Record<string, string> = {
+    instant: 'Low',
+    think: 'High',
+    xthink: 'Extra',
+    'deep-think': 'Max',
+  };
 
-      for (const sel of messageSelectors) {
-        const elements = document.querySelectorAll(sel);
-        if (elements.length > 0) {
-          const last = elements[elements.length - 1];
-          const text = last.textContent?.trim();
-          if (text) return text;
-        }
+  /** Effort levels from highest to lowest (fallback order). */
+  private static readonly EFFORT_ORDER = ['Max', 'Extra', 'High', 'Medium', 'Low'];
+
+  /**
+   * Select the composer reasoning effort (2026-12-02 UI: the
+   * `[data-testid="model-selector-dropdown"]` menu has an "Effort" submenu of
+   * `menuitemradio` rows Low · Medium · High · Extra · Max).
+   *
+   * Never fails the request: when the requested level is not offered (or is
+   * disabled), the highest offered level below it is selected and a
+   * {@link CapabilityNotice} describing the fallback is returned.
+   *
+   * @param frame - The Playwright Frame containing the Claude UI
+   * @param level - `ah ask` thinking level or a literal effort label
+   * @returns A notice when the request could not be honoured, otherwise null
+   */
+  async selectEffort(frame: Frame, level: string): Promise<CapabilityNotice | null> {
+    const target = ClaudeAdapter.EFFORT_LABELS[level] ?? level;
+    const page = frame.page();
+    const capability = level in ClaudeAdapter.EFFORT_LABELS ? level : 'effort';
+    const close = async () => {
+      for (let i = 0; i < 3; i++) {
+        const open = await frame
+          .locator('[role="menu"]')
+          .count()
+          .catch(() => 0);
+        if (open === 0) break;
+        await page.keyboard.press('Escape').catch(() => undefined);
+        await new Promise(r => setTimeout(r, 250));
       }
-
-      // Strategy 2: Look for the last message turn that's not from the user
-      // Claude typically has user/assistant message pairs
-      const allMessages = document.querySelectorAll(
-        '[class*="message"], [class*="Message"], [data-role]',
-      );
-      if (allMessages.length > 0) {
-        // Walk backwards to find the last non-user message
-        for (let i = allMessages.length - 1; i >= 0; i--) {
-          const msg = allMessages[i];
-          const role =
-            msg.getAttribute('data-role') || msg.getAttribute('data-testid') || msg.className;
-          // Skip if it looks like a user message
-          if (
-            role.includes('user') ||
-            role.includes('human') ||
-            role.includes('User') ||
-            role.includes('Human')
-          ) {
-            continue;
-          }
-          const text = msg.textContent?.trim();
-          if (text) return text;
-        }
-      }
-
-      // Strategy 3: Look for markdown-rendered content in the conversation
-      const markdownElements = document.querySelectorAll(
-        '.prose, [class*="markdown"], [class*="Markdown"]',
-      );
-      if (markdownElements.length > 0) {
-        const last = markdownElements[markdownElements.length - 1];
-        const text = last.textContent?.trim();
-        if (text) return text;
-      }
-
-      return '';
+    };
+    const notOffered = (offered: string[]): CapabilityNotice => ({
+      capability,
+      requested: target,
+      reason: 'not_offered',
+      message:
+        offered.length > 0
+          ? `Claude effort "${target}" is not offered on this account (offered: ${offered.join(', ')})`
+          : `Claude effort control not found; answered at the account's default effort`,
     });
+
+    try {
+      const button = frame.locator(claudeFeatureSelectors.modelEffortButton).first();
+      await button.waitFor({ state: 'visible', timeout: 15000 });
+      await button.click();
+      const effortRow = frame.locator('[role="menu"] [role="menuitem"]', { hasText: /^\s*Effort/ });
+      await effortRow.first().waitFor({ state: 'visible', timeout: 5000 });
+      await effortRow.first().hover();
+      await effortRow.first().click();
+      await frame
+        .locator('[role="menuitemradio"]', { hasText: /^\s*(Low|Medium|High|Extra|Max)/ })
+        .first()
+        .waitFor({ state: 'visible', timeout: 5000 });
+    } catch {
+      await close();
+      return notOffered([]);
+    }
+
+    // Read the offered levels (text minus icon-font glyphs and descriptors).
+    const offered = await frame.evaluate(
+      (levels: string[]) =>
+        Array.from(document.querySelectorAll('[role="menuitemradio"]'))
+          .map(el => {
+            const text = (el.textContent || '').replace(/[\uE000-\uF8FF]/g, '').trim();
+            const label = levels.find(l => text.startsWith(l));
+            return label ? { label, disabled: el.getAttribute('aria-disabled') === 'true' } : null;
+          })
+          .filter((x): x is { label: string; disabled: boolean } => x !== null),
+      ClaudeAdapter.EFFORT_ORDER,
+    );
+    const usable = offered.filter(o => !o.disabled).map(o => o.label);
+
+    let chosen: string | undefined = usable.includes(target) ? target : undefined;
+    let notice: CapabilityNotice | null = null;
+    if (!chosen) {
+      const from = Math.max(0, ClaudeAdapter.EFFORT_ORDER.indexOf(target));
+      chosen = ClaudeAdapter.EFFORT_ORDER.slice(from).find(l => usable.includes(l)) ?? usable[0];
+      const disabled = offered.some(o => o.label === target && o.disabled);
+      notice = {
+        ...notOffered(offered.map(o => o.label)),
+        ...(disabled
+          ? {
+              reason: 'quota_exhausted' as const,
+              message: `Claude effort "${target}" is disabled on this account right now`,
+            }
+          : {}),
+        ...(chosen ? { used: chosen } : {}),
+      };
+      if (chosen) notice.message += `; used "${chosen}"`;
+    }
+    adapterTrace(
+      'claude',
+      `effort "${target}": offered=${JSON.stringify(offered)} chosen=${chosen ?? '-'}`,
+    );
+    if (chosen) {
+      await frame
+        .locator('[role="menuitemradio"]', { hasText: new RegExp(`^\\s*${chosen}`) })
+        .first()
+        .click()
+        .catch(() => undefined);
+    }
+    await close();
+    return notice;
+  }
+
+  /**
+   * Start a Claude Research run: turn on "Research" in the composer "+" menu
+   * (2026-12-02: `[data-testid="add-menu-research"]`, a `menuitemcheckbox`),
+   * then submit and wait patiently for the report.
+   *
+   * @throws ChatError 'CapabilityUnavailable' when the account offers no Research toggle
+   */
+  override async *startDeepResearch(
+    frame: Frame,
+    query: string,
+    options?: DeepResearchOptions,
+  ): AsyncGenerator<ChatStreamEvent, void, unknown> {
+    const page = frame.page();
+    let enabled = false;
+    try {
+      const plus = frame.locator(claudeFeatureSelectors.composerPlusButton).first();
+      await plus.waitFor({ state: 'visible', timeout: 15000 });
+      await plus.click();
+      const toggle = frame.locator(claudeFeatureSelectors.researchToggle).first();
+      await toggle.waitFor({ state: 'visible', timeout: 5000 });
+      if ((await toggle.getAttribute('aria-checked')) !== 'true') {
+        await toggle.click();
+      }
+      enabled = true;
+    } catch {
+      enabled = false;
+    }
+    await page.keyboard.press('Escape').catch(() => undefined);
+    if (!enabled) {
+      throw ChatError.capabilityUnavailable({
+        capability: 'deep-research',
+        requested: 'Research',
+        reason: 'not_offered',
+        message: 'Claude offers no Research toggle on this account (composer "+" menu)',
+      });
+    }
+    yield {
+      event: 'research_plan_created',
+      steps: [{ index: 0, description: 'Claude Research', query }],
+      estimatedDurationMs: options?.maxDurationMs,
+    } as ChatStreamEvent;
+    yield* this.submitPrompt(frame, query, {
+      timeout: options?.maxDurationMs ?? 30 * 60 * 1000,
+      deepResearch: true,
+    });
+  }
+
+  /**
+   * The account's plan, from claude.ai's organizations endpoint: the chat
+   * organization's `rate_limit_tier` (e.g. `default_claude_max_20x`).
+   */
+  override async detectAccount(frame: Frame): Promise<{ email?: string; plan?: string } | null> {
+    return frame
+      .evaluate(async () => {
+        const res = await fetch('/api/organizations', { credentials: 'include' });
+        if (!res.ok) return null;
+        const orgs = (await res.json()) as Array<{
+          rate_limit_tier?: string;
+          capabilities?: string[];
+        }>;
+        const chat = orgs.find(o => (o.capabilities ?? []).includes('chat')) ?? orgs[0];
+        return chat?.rate_limit_tier ? { plan: chat.rate_limit_tier } : null;
+      })
+      .catch(() => null);
   }
 
   /**
@@ -552,6 +761,9 @@ export class ClaudeAdapter extends ChatServiceAdapter implements ClaudeService {
    * @returns True if streaming is in progress (stop button visible)
    */
   async isStreaming(frame: Frame): Promise<boolean> {
+    if ((await this.readTranscript(frame)).streaming) {
+      return true;
+    }
     const stopSelectorObj = this.stopSelector();
     if (!stopSelectorObj) {
       return false;

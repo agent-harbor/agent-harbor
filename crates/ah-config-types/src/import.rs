@@ -15,6 +15,7 @@
 //! concurrency = 2                   # sessions converted and uploaded at once
 //! max-upload-bytes-per-second = 4194304   # 0: unlimited
 //! low-priority = true               # idle IO class and lowered CPU priority
+//! conversion-time-limit-secs = 600  # one session's conversion; 0: no limit
 //! ```
 //!
 //! The command enforces these; this crate carries the values so the schema
@@ -32,6 +33,11 @@ pub const MAX_CONCURRENCY: u32 = 16;
 /// share of a typical uplink, so a backfill does not starve the agents running
 /// on the host.
 pub const DEFAULT_MAX_UPLOAD_BYTES_PER_SECOND: u64 = 4 * 1024 * 1024;
+
+/// Default of [`ImportConfig::conversion_time_limit_secs`]: ten minutes, far
+/// above any real session's conversion (the largest take seconds) and short
+/// enough that a stuck one costs a run little.
+pub const DEFAULT_CONVERSION_TIME_LIMIT_SECS: u64 = 600;
 
 /// The `[import]` configuration section.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -57,6 +63,10 @@ pub struct ImportConfig {
     /// Run at the idle IO priority and a lowered CPU priority where the
     /// platform has them; default `true`.
     pub low_priority: Option<bool>,
+    /// The longest one session's conversion may take, in seconds; default
+    /// 600; 0 is no limit. A session still converting then is reported
+    /// unconvertible and retried by a later run.
+    pub conversion_time_limit_secs: Option<u64>,
 }
 
 impl ImportConfig {
@@ -106,6 +116,14 @@ impl ImportConfig {
         self.low_priority.unwrap_or(true)
     }
 
+    /// The effective conversion time limit; `None` is no limit.
+    pub fn conversion_time_limit(&self) -> Option<std::time::Duration> {
+        match self.conversion_time_limit_secs.unwrap_or(DEFAULT_CONVERSION_TIME_LIMIT_SECS) {
+            0 => None,
+            seconds => Some(std::time::Duration::from_secs(seconds)),
+        }
+    }
+
     /// The exclusion patterns.
     pub fn exclude(&self) -> &[String] {
         self.exclude.as_deref().unwrap_or_default()
@@ -127,6 +145,12 @@ mod tests {
             Some(DEFAULT_MAX_UPLOAD_BYTES_PER_SECOND)
         );
         assert!(config.low_priority());
+        assert_eq!(
+            config.conversion_time_limit(),
+            Some(std::time::Duration::from_secs(
+                DEFAULT_CONVERSION_TIME_LIMIT_SECS
+            ))
+        );
         assert!(config.exclude().is_empty());
         assert_eq!(config.server, None);
     }
@@ -140,6 +164,7 @@ mod tests {
             "concurrency": 4,
             "max-upload-bytes-per-second": 0,
             "low-priority": false,
+            "conversion-time-limit-secs": 0,
         }}))
         .unwrap();
         assert!(!config.upload_enabled());
@@ -148,6 +173,7 @@ mod tests {
         assert_eq!(config.concurrency(), 4);
         assert_eq!(config.max_upload_bytes_per_second(), None);
         assert!(!config.low_priority());
+        assert_eq!(config.conversion_time_limit(), None);
     }
 
     #[test]

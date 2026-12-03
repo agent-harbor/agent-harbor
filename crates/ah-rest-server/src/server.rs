@@ -1016,6 +1016,10 @@ impl Server {
         }
         let state = state;
 
+        // The `any` path of a plugin intent reaches a session's origin daemon
+        // through this state (`plugin_intents::answer_session`).
+        crate::plugin_intents::register_intent_state(state.clone());
+
         let acp_gateway = match AcpGateway::bind(config.acp.clone(), state.clone()).await {
             // A real-hosted deployment re-verifies ACP callers' live org
             // membership on the same request pool the REST middleware uses.
@@ -2299,7 +2303,7 @@ impl Server {
             // POST /sessions - create a new session within a task
             .route("/sessions", post(handlers::sessions::create_session))
             // GET /sessions - list sessions
-            .route("/sessions", get(handlers::sessions::list_sessions))
+            .route("/sessions", get(handlers::sessions::list_sessions_route))
             // GET /inbox - the waiting items in the next-item selector's order
             // (specs/Inbox-Prioritization.md § "Next-Item Selector")
             .route("/inbox", get(handlers::inbox::get_inbox))

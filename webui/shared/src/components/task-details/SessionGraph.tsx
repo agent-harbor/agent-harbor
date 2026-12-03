@@ -328,7 +328,7 @@ export function SessionGraph(props: SessionGraphProps): JSX.Element {
           <Show when={props.onClose}>
             <button
               onClick={() => props.onClose?.()}
-              class="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-xs text-muted transition-colors hover:bg-surface-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
+              class="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-xs text-muted transition-colors hover:bg-surface-hover hover:text-primary focus-ring"
               aria-label="Close"
             >
               ✕

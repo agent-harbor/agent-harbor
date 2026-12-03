@@ -52,6 +52,41 @@ use serde::{Deserialize, Serialize};
 /// The ledger's file name under `$AH_HOME`.
 pub const LEDGER_FILE_NAME: &str = "recorded-native-sessions.jsonl";
 
+/// The file name, beside the ledger, of the execution-transcript record: the
+/// native transcript each execution of an Agent Harbor session ran, positively
+/// attributed to it.
+///
+/// The ledger above is for the import, so it leaves out a fork's transcript
+/// and lists a session only once its recorder follows it. A relaunch of a
+/// session whose process was lost needs the lost execution's own transcript,
+/// including a fork's, and including one the recorder had not followed yet.
+/// So each attribution is written here as well, in the same line format
+/// ([`RecordedNativeSessionEntry`]), from two sources:
+///
+/// - the launcher, when it names the transcript itself: a Claude Code launch
+///   that pins its conversation id (`--session-id <uuid>`) writes
+///   `<uuid>.jsonl` under its working directory's project key, before the
+///   agent starts;
+/// - the recorder, whenever its attribution follows a main session
+///   (`session_attribution`, rule 3), forks included.
+///
+/// `crate::resumed_session::recover_lost_claude_session` reads it, and it
+/// recovers nothing that is not listed here for the session.
+pub const EXECUTION_LEDGER_FILE_NAME: &str = "session-execution-transcripts.jsonl";
+
+/// The file name, beside the execution-transcript record, of its revocations:
+/// attributions withdrawn after they were written, in the same line format.
+///
+/// The launcher attributes a fresh launch's transcript as soon as it is the
+/// one match (`crate::resumed_session::LaunchTranscriptWatch`), because the
+/// launcher can be killed a moment after its agent starts. If a second match
+/// appears within the settle window, the attribution was not proven, and it
+/// is revoked here. A revoked transcript is never a candidate again, and a
+/// revocation newer than every attribution of the session leaves the session
+/// with no attributed transcript ([`execution_transcripts_of`]): the latest
+/// execution's transcript is unknown, so nothing is recovered.
+pub const EXECUTION_REVOCATIONS_FILE_NAME: &str = "session-execution-revocations.jsonl";
+
 /// One line of the ledger.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordedNativeSessionEntry {
@@ -101,6 +136,61 @@ pub fn ledger_agent_name(agent: &AgentType) -> Option<&'static str> {
 /// directory can be determined.
 pub fn default_ledger_path() -> Option<PathBuf> {
     ah_home().map(|home| home.join(LEDGER_FILE_NAME))
+}
+
+/// The execution-transcript record's path for this process
+/// ([`EXECUTION_LEDGER_FILE_NAME`] under `$AH_HOME`).
+pub fn default_execution_ledger_path() -> Option<PathBuf> {
+    ah_home().map(|home| home.join(EXECUTION_LEDGER_FILE_NAME))
+}
+
+/// The native transcripts of `agent` attributed to the executions of the
+/// Agent Harbor session `session_id` in the execution-transcript record at
+/// `path` ([`EXECUTION_LEDGER_FILE_NAME`]), the most recently attributed
+/// first. A missing record lists nothing.
+///
+/// # Errors
+///
+/// When the record exists and cannot be read.
+pub fn execution_transcripts_of(
+    path: &Path,
+    session_id: &str,
+    agent: &AgentType,
+) -> io::Result<Vec<PathBuf>> {
+    let Some(agent) = ledger_agent_name(agent) else {
+        return Ok(Vec::new());
+    };
+    let record = RecordedNativeSessions::load(path)?;
+    let revocations =
+        RecordedNativeSessions::load(&path.with_file_name(EXECUTION_REVOCATIONS_FILE_NAME))?;
+    let revoked: Vec<&RecordedNativeSessionEntry> = revocations
+        .by_session
+        .get(session_id)
+        .map(|entries| entries.iter().filter(|entry| entry.agent == agent).collect())
+        .unwrap_or_default();
+    let mut entries: Vec<&RecordedNativeSessionEntry> = record
+        .by_session
+        .get(session_id)
+        .map(|entries| entries.iter().filter(|entry| entry.agent == agent).collect())
+        .unwrap_or_default();
+    // The latest execution's attribution was withdrawn: its transcript is
+    // unknown, so no earlier one stands in for it.
+    let latest_attribution = entries.iter().map(|entry| entry.recorded_at).max();
+    let latest_revocation = revoked.iter().map(|entry| entry.recorded_at).max();
+    if latest_revocation.is_some() && latest_revocation >= latest_attribution {
+        return Ok(Vec::new());
+    }
+    entries.retain(|entry| !revoked.iter().any(|revoked| revoked.native_path == entry.native_path));
+    // Ledger order is attribution order; a stable sort keeps it among equal
+    // timestamps.
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.recorded_at));
+    let mut paths = Vec::new();
+    for entry in entries {
+        if !paths.contains(&entry.native_path) {
+            paths.push(entry.native_path.clone());
+        }
+    }
+    Ok(paths)
 }
 
 /// `$AH_HOME`, else `~/.agent-harbor` (`ah_core::resolve_effective_user_home`).
@@ -182,6 +272,65 @@ impl RecordedNativeSessionsLedger {
         native_session_id: &str,
         native_path: &Path,
     ) -> io::Result<()> {
+        self.append(&self.path, agent, native_session_id, native_path)
+    }
+
+    /// The execution-transcript record beside this ledger
+    /// ([`EXECUTION_LEDGER_FILE_NAME`]).
+    pub fn execution_path(&self) -> PathBuf {
+        self.path.with_file_name(EXECUTION_LEDGER_FILE_NAME)
+    }
+
+    /// Withdraw this ledger's session's attribution of the transcript
+    /// `native_path` (session `native_session_id` of `agent`), in the
+    /// revocations beside the execution-transcript record
+    /// ([`EXECUTION_REVOCATIONS_FILE_NAME`]).
+    ///
+    /// # Errors
+    ///
+    /// When the revocations cannot be created, locked or written.
+    pub fn revoke_execution(
+        &self,
+        agent: &AgentType,
+        native_session_id: &str,
+        native_path: &Path,
+    ) -> io::Result<()> {
+        self.append(
+            &self.path.with_file_name(EXECUTION_REVOCATIONS_FILE_NAME),
+            agent,
+            native_session_id,
+            native_path,
+        )
+    }
+
+    /// Attribute the transcript `native_path` (session `native_session_id` of
+    /// `agent`) to an execution of this ledger's session, in the
+    /// execution-transcript record ([`EXECUTION_LEDGER_FILE_NAME`]).
+    ///
+    /// # Errors
+    ///
+    /// When the record cannot be created, locked or written.
+    pub fn record_execution(
+        &self,
+        agent: &AgentType,
+        native_session_id: &str,
+        native_path: &Path,
+    ) -> io::Result<()> {
+        self.append(
+            &self.execution_path(),
+            agent,
+            native_session_id,
+            native_path,
+        )
+    }
+
+    fn append(
+        &self,
+        path: &Path,
+        agent: &AgentType,
+        native_session_id: &str,
+        native_path: &Path,
+    ) -> io::Result<()> {
         let Some(agent) = ledger_agent_name(agent) else {
             return Ok(());
         };
@@ -195,7 +344,7 @@ impl RecordedNativeSessionsLedger {
         };
         let mut line = serde_json::to_vec(&entry).map_err(io::Error::other)?;
         line.push(b'\n');
-        if let Some(parent) = self.path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         let mut options = OpenOptions::new();
@@ -205,11 +354,11 @@ impl RecordedNativeSessionsLedger {
             use std::os::unix::fs::OpenOptionsExt as _;
             options.mode(0o600);
         }
-        let mut file = options.open(&self.path)?;
+        let mut file = options.open(path)?;
         file.lock_exclusive()?;
         // A writer that died mid-line left a torn last line: end it first, or
         // this line would be glued to it and lost with it.
-        if ends_without_newline(&self.path)? {
+        if ends_without_newline(path)? {
             line.insert(0, b'\n');
         }
         // One write of the whole line, in append mode: the line lands at the
@@ -278,6 +427,13 @@ impl RecordedNativeSessions {
     pub fn insert(&mut self, entry: RecordedNativeSessionEntry) {
         self.by_session.entry(entry.session_id.clone()).or_default().push(entry.clone());
         self.sessions.insert((entry.agent, entry.native_session_id), entry.session_id);
+        // An entry is written with its path canonicalized when it exists then,
+        // and as given otherwise (a transcript attributed before it is
+        // written). Both spellings are listed, the second resolved now, so
+        // a path through a symlinked directory and its target both match.
+        if let Ok(canonical) = std::fs::canonicalize(&entry.native_path) {
+            self.paths.insert(canonical);
+        }
         self.paths.insert(entry.native_path);
     }
 
@@ -311,11 +467,13 @@ impl RecordedNativeSessions {
             .map(String::as_str)
     }
 
-    /// Whether the session file at `path` is listed. `path` is canonicalized
-    /// here (compared as given when that fails).
+    /// Whether the session file at `path` is listed. Both sides are compared
+    /// canonicalized, each falling back to the path as written when it cannot
+    /// be: `path` as given and resolved here, the entries as written and as
+    /// resolved when the ledger was read.
     pub fn lists_path(&self, path: &Path) -> bool {
-        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        self.paths.contains(&canonical)
+        self.paths.contains(path)
+            || std::fs::canonicalize(path).is_ok_and(|canonical| self.paths.contains(&canonical))
     }
 
     /// Whether nothing is listed.
@@ -327,6 +485,124 @@ impl RecordedNativeSessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A revoked attribution is not a candidate, and a revocation newer than
+    /// every attribution of the session leaves it with none; an attribution
+    /// written after a revocation stands.
+    #[test]
+    fn a_revoked_attribution_is_not_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = RecordedNativeSessionsLedger::new(dir.path().join(LEDGER_FILE_NAME), "s");
+        let earlier = dir.path().join("earlier.jsonl");
+        let provisional = dir.path().join("provisional.jsonl");
+        ledger.record_execution(&AgentType::ClaudeCode, "earlier", &earlier).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        ledger
+            .record_execution(&AgentType::ClaudeCode, "provisional", &provisional)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        ledger
+            .revoke_execution(&AgentType::ClaudeCode, "provisional", &provisional)
+            .unwrap();
+        let listed = |ledger: &RecordedNativeSessionsLedger| {
+            execution_transcripts_of(&ledger.execution_path(), "s", &AgentType::ClaudeCode).unwrap()
+        };
+        assert!(
+            listed(&ledger).is_empty(),
+            "the latest execution's attribution was withdrawn: nothing stands in for it"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let later = dir.path().join("later.jsonl");
+        ledger.record_execution(&AgentType::ClaudeCode, "later", &later).unwrap();
+        assert_eq!(
+            listed(&ledger),
+            vec![later, earlier],
+            "the revoked one is left out"
+        );
+    }
+
+    /// A transcript attributed by a path through a symlinked configuration
+    /// directory, before the transcript existed (the launcher attributes a
+    /// pinned conversation before the agent writes it), is listed under the
+    /// path it resolves to, and under the symlinked one.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_attributed_through_a_symlink_is_listed_by_either_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let real = base.join("real-config");
+        std::fs::create_dir_all(real.join("projects/key")).unwrap();
+        let link = base.join("linked-config");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let through_link = link.join("projects/key/conversation.jsonl");
+        let ledger = RecordedNativeSessionsLedger::new(base.join(LEDGER_FILE_NAME), "ah-session-1");
+        ledger
+            .record_execution(&AgentType::ClaudeCode, "conversation", &through_link)
+            .unwrap();
+        // The agent writes the transcript afterwards.
+        std::fs::write(real.join("projects/key/conversation.jsonl"), "{}\n").unwrap();
+
+        let listed = RecordedNativeSessions::load(&ledger.execution_path()).unwrap();
+        assert!(listed.lists_path(&real.join("projects/key/conversation.jsonl")));
+        assert!(listed.lists_path(&through_link));
+        assert!(!listed.lists_path(&real.join("projects/key/other.jsonl")));
+    }
+
+    /// An execution's transcript is attributed in the record beside the
+    /// ledger, not in the ledger, and is read back for its own session only,
+    /// the most recent attribution first.
+    #[test]
+    fn execution_transcripts_are_listed_per_session_most_recent_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger_path = dir.path().join(LEDGER_FILE_NAME);
+        let first = dir.path().join("first.jsonl");
+        let second = dir.path().join("second.jsonl");
+        let ours = RecordedNativeSessionsLedger::new(ledger_path.clone(), "ah-session-1");
+        let theirs = RecordedNativeSessionsLedger::new(ledger_path.clone(), "ah-session-2");
+        ours.record_execution(&AgentType::ClaudeCode, "native-a", &first).unwrap();
+        theirs
+            .record_execution(
+                &AgentType::ClaudeCode,
+                "native-x",
+                &dir.path().join("x.jsonl"),
+            )
+            .unwrap();
+        ours.record_execution(&AgentType::Codex, "native-c", &dir.path().join("c.jsonl"))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        ours.record_execution(&AgentType::ClaudeCode, "native-b", &second).unwrap();
+
+        assert_eq!(
+            ours.execution_path(),
+            dir.path().join(EXECUTION_LEDGER_FILE_NAME)
+        );
+        assert!(!ledger_path.exists(), "the import's ledger is not written");
+        let listed = execution_transcripts_of(
+            &ours.execution_path(),
+            "ah-session-1",
+            &AgentType::ClaudeCode,
+        )
+        .unwrap();
+        assert_eq!(listed, vec![second, first]);
+        assert!(
+            execution_transcripts_of(
+                &ours.execution_path(),
+                "ah-session-3",
+                &AgentType::ClaudeCode
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            execution_transcripts_of(
+                &dir.path().join("missing.jsonl"),
+                "ah-session-1",
+                &AgentType::ClaudeCode
+            )
+            .unwrap()
+            .is_empty()
+        );
+    }
 
     #[test]
     fn lines_round_trip_and_unreadable_lines_list_nothing() {

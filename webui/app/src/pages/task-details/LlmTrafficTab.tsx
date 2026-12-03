@@ -25,6 +25,8 @@ export interface LlmTrafficTabProps {
   onSelect: () => void;
   /** The look of the switch's other segments, as selected or not. */
   class: string;
+  /** Its test id (default `center-view-tab-raw-llm`, the centre column's). */
+  testId?: string;
 }
 
 export function LlmTrafficTab(props: LlmTrafficTabProps): JSX.Element {
@@ -39,7 +41,9 @@ export function LlmTrafficTab(props: LlmTrafficTabProps): JSX.Element {
   };
   const state = () => trafficButtonState(check());
   const [tooltipOpen, setTooltipOpen] = createSignal(false);
-  const tooltipId = () => `llm-traffic-tab-why-${props.sessionId}`;
+  const testId = () => props.testId ?? 'center-view-tab-raw-llm';
+  // Unique per switch: the column and a question's view may check one session.
+  const tooltipId = () => `llm-traffic-tab-why-${props.sessionId}-${testId()}`;
 
   return (
     <Show
@@ -51,7 +55,7 @@ export function LlmTrafficTab(props: LlmTrafficTabProps): JSX.Element {
           aria-selected={props.selected}
           class={props.class}
           title="The session's LLM requests and responses"
-          data-testid="center-view-tab-raw-llm"
+          data-testid={testId()}
           onClick={() => props.onSelect()}
         >
           {/* "LLM" (the operator, 2026-11-23: "Let's shorter RAW LLM to just LLM"; was GUI | TUI | RAW LLM). */}
@@ -68,7 +72,7 @@ export function LlmTrafficTab(props: LlmTrafficTabProps): JSX.Element {
         tabIndex={0}
         title={state().tooltip}
         aria-describedby={tooltipId()}
-        data-testid="center-view-tab-raw-llm"
+        data-testid={testId()}
         onClick={() => setTooltipOpen(true)}
         onFocus={() => setTooltipOpen(true)}
         onBlur={() => setTooltipOpen(false)}

@@ -99,6 +99,8 @@ export interface NoteCaptureDeps {
   vibrate?: (ms: number) => void;
   /** Where the note was captured (`phone-shortcut`, `phone-app`). */
   surface: string;
+  /** The page in focus, a same-origin path, when there is one. */
+  context?: string | undefined;
 }
 
 export interface NoteCapture {
@@ -172,6 +174,7 @@ export function createNoteCapture(deps: NoteCaptureDeps): NoteCapture {
       id: deps.newId(),
       capturedAt: new Date(startedAt).toISOString(),
       surface: deps.surface,
+      ...(deps.context ? { context: deps.context } : {}),
       wav,
       attempts: 0,
     };

@@ -1304,57 +1304,10 @@ impl super::Fts5HistoryStore {
                 }
             }
         }
-        let found = intersection.unwrap_or_default();
-        // The segments index the text as written, stop words and all, while
-        // the token rule counts only the words the blind index keeps (no
-        // stop words, the caps): each candidate is checked against the
-        // tokens its payload yields, so the candidate set is the rule's,
-        // token for token, and the chat-history ranking over it is the SDS8
-        // store's.
-        let mut kept = BTreeSet::new();
-        for session_id in found {
-            let row = sqlx::query("SELECT payload_frame FROM chat_sessions WHERE session_id = ?")
-                .bind(&session_id)
-                .fetch_optional(&mut *conn)
-                .await?;
-            let Some(row) = row else {
-                continue;
-            };
-            let frame: Vec<u8> = row.try_get("payload_frame")?;
-            let payload: crate::chat_history::ChatConversationPayload =
-                serde_json::from_slice(&crate::chat_history::decompress_framed(&frame)?)?;
-            if meets_token_rule(&payload, words, trigrams) {
-                kept.insert(session_id);
-            }
-        }
-        Ok(kept)
+        // SDS30 (SDS-AREQ13): the candidates are the segment index's, with
+        // no second check against the blind index's tokens (its stop words
+        // and per-session caps), so every indexed word is searchable and no
+        // payload is decompressed to choose candidates.
+        Ok(intersection.unwrap_or_default())
     }
-}
-
-/// Whether the blind-index tokens of `payload`
-/// (`chat_history::for_each_session_token`) hold every one of `words`, or
-/// every one of `trigrams` (the token rule of a chat-history search).
-fn meets_token_rule(
-    payload: &crate::chat_history::ChatConversationPayload,
-    words: &[String],
-    trigrams: &[String],
-) -> bool {
-    use crate::chat_history::BlindTokenKind;
-    let mut held_words: BTreeSet<String> = BTreeSet::new();
-    let mut held_trigrams: BTreeSet<String> = BTreeSet::new();
-    crate::chat_history::for_each_session_token(
-        &payload.title,
-        payload.turns.iter().map(|turn| turn.content.as_str()),
-        |kind, token| match kind {
-            BlindTokenKind::Word => {
-                held_words.insert(token.to_string());
-            }
-            BlindTokenKind::Trigram => {
-                held_trigrams.insert(token.to_string());
-            }
-            _ => {}
-        },
-    );
-    (!words.is_empty() && words.iter().all(|word| held_words.contains(word)))
-        || (!trigrams.is_empty() && trigrams.iter().all(|gram| held_trigrams.contains(gram)))
 }

@@ -1,0 +1,441 @@
+# Generated and edited by the spec-review pipeline; the property drawers are the data.
+* cov-codetracer-specs-spec-recording-backends-s3: high bootstrap exclusions can hide legitimate application state
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s3/high bootstrap exclusions can hide legitimate application state
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: high bootstrap exclusions can hide legitimate application state
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: high full mode b heap reconstruction can invalidate live loader allocations
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s3/high full mode b heap reconstruction can invalidate live loader allocations
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: high full mode b heap reconstruction can invalidate live loader allocations
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: high replay accepts trace controlled virtual memory reservations without a complete validation contract
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s3/high replay accepts trace controlled virtual memory reservations without a complete validation contract
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: high replay accepts trace controlled virtual memory reservations without a complete validation contract
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: high strong mode snapshot soundness rests on an incorrect equivalence assumption
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s3/high strong mode snapshot soundness rests on an incorrect equivalence assumption
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: high strong mode snapshot soundness rests on an incorrect equivalence assumption
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: high the 3 question divergence protocol cannot currently establish q1 and q2 reliably
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s3/high the 3 question divergence protocol cannot currently establish q1 and q2 reliably
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: high the 3 question divergence protocol cannot currently establish q1 and q2 reliably
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: medium recreation api v2 contains incompatible versions of its own adopted design
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s3/medium recreation api v2 contains incompatible versions of its own adopted design
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: medium recreation api v2 contains incompatible versions of its own adopted design
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: medium the v2 bootstrap format is only backward compatible in one direction
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s3/medium the v2 bootstrap format is only backward compatible in one direction
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: medium the v2 bootstrap format is only backward compatible in one direction
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s3: replay symmetry
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s3/replay symmetry
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s3
+:KEY: replay symmetry
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: 3 as well as a recorder failure whose numeric code equals the target s
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s5/3 as well as a recorder failure whose numeric code equals the target s
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: 3 as well as a recorder failure whose numeric code equals the target s
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-12-01T00:19:49
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: build identity require fresh native and emulator runs in each advertised order before claiming that combination supported
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s5/build identity require fresh native and emulator runs in each advertised order before claiming that combination supported
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: build identity require fresh native and emulator runs in each advertised order before claiming that combination supported
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: capability declaration check symbol bounds and section permissions before any parent read or write for hosted native replay separately establish which recorder builds are trusted to execute matching a digest supplied by the same trace establishes consistency not trust
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s5/capability declaration check symbol bounds and section permissions before any parent read or write for hosted native replay separately establish which recorder builds are trusted to execute matching a digest supplied by the same trace establishes consistency not trust
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: capability declaration check symbol bounds and section permissions before any parent read or write for hosted native replay separately establish which recorder builds are trusted to execute matching a digest supplied by the same trace establishes consistency not trust
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: duplicate lineage where possible recreate live only for a proven self process thread with a valid live binding pure consume proven foreign operations reject unresolved cases before a live call test a resume capable handle without query rights
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s5/duplicate lineage where possible recreate live only for a proven self process thread with a valid live binding pure consume proven foreign operations reject unresolved cases before a live call test a resume capable handle without query rights
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: duplicate lineage where possible recreate live only for a proven self process thread with a valid live binding pure consume proven foreign operations reject unresolved cases before a live call test a resume capable handle without query rights
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: reader matrix mark old layouts historical and diagnostic only and make all reconstruction sections refer to the matrix include v1 v3 negative fixtures in both cli and guest tests asserting rejection before interpreting kinds or writing executable memory
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s5/reader matrix mark old layouts historical and diagnostic only and make all reconstruction sections refer to the matrix include v1 v3 negative fixtures in both cli and guest tests asserting rejection before interpreting kinds or writing executable memory
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: reader matrix mark old layouts historical and diagnostic only and make all reconstruction sections refer to the matrix include v1 v3 negative fixtures in both cli and guest tests asserting rejection before interpreting kinds or writing executable memory
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: section incarnation that becomes executable check that specific mapping before its first instruction a count of redirected opens is not evidence backends without this check should reject traces requiring exact hcr agent replay during preflight
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s5/section incarnation that becomes executable check that specific mapping before its first instruction a count of redirected opens is not evidence backends without this check should reject traces requiring exact hcr agent replay during preflight
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: section incarnation that becomes executable check that specific mapping before its first instruction a count of redirected opens is not evidence backends without this check should reject traces requiring exact hcr agent replay during preflight
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: shape authority before restoring any shape specific field test the actual replay consumer with distinct errno ntstatus and length sentinels including the real ambiguous fixture
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s5/shape authority before restoring any shape specific field test the actual replay consumer with distinct errno ntstatus and length sentinels including the real ambiguous fixture
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: shape authority before restoring any shape specific field test the actual replay consumer with distinct errno ntstatus and length sentinels including the real ambiguous fixture
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: trap entries before that va can be reused distinguish deletion of a function table from actual disappearance of the mapping require a fresh manifest even when b has zero sites test same va replacement on both loader and runtime mapped paths
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s5/trap entries before that va can be reused distinguish deletion of a function table from actual disappearance of the mapping require a fresh manifest even when b has zero sites test same va replacement on both loader and runtime mapped paths
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: trap entries before that va can be reused distinguish deletion of a function table from actual disappearance of the mapping require a fresh manifest even when b has zero sites test same va replacement on both loader and runtime mapped paths
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: windows md alertable wait and apc completion ordering special apc queueing is implemented without authoritative delivery the contract requires a separate delivery protocol but the described replay path queues to a list serviced by alertable ntdelayexecution on record a callback interrupting recorder work can inherit input suppression the measured coreclr callback is safe only because it does nothing observable in that particular case trigger a special apc interrupts recorder work reads an input and returns to a target that never enters an alertable delay record can omit the callback s input replay can omit the callback entirely fix separate queue acceptance from delivery record the target thread callback arguments interrupted continuation and delivery boundary give callback events publication state independent of an interrupted ring writer until implemented refuse the unsupported delivery rather than certifying the trace as strict
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s5/windows md alertable wait and apc completion ordering special apc queueing is implemented without authoritative delivery the contract requires a separate delivery protocol but the described replay path queues to a list serviced by alertable ntdelayexecution on record a callback interrupting recorder work can inherit input suppression the measured coreclr callback is safe only because it does nothing observable in that particular case trigger a special apc interrupts recorder work reads an input and returns to a target that never enters an alertable delay record can omit the callback s input replay can omit the callback entirely fix separate queue acceptance from delivery record the target thread callback arguments interrupted continuation and delivery boundary give callback events publication state independent of an interrupted ring writer until implemented refuse the unsupported delivery rather than certifying the trace as strict
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: windows md alertable wait and apc completion ordering special apc queueing is implemented without authoritative delivery the contract requires a separate delivery protocol but the described replay path queues to a list serviced by alertable ntdelayexecution on record a callback interrupting recorder work can inherit input suppression the measured coreclr callback is safe only because it does nothing observable in that particular case trigger a special apc interrupts recorder work reads an input and returns to a target that never enters an alertable delay record can omit the callback s input replay can omit the callback entirely fix separate queue acceptance from delivery record the target thread callback arguments interrupted continuation and delivery boundary give callback events publication state independent of an interrupted ring writer until implemented refuse the unsupported delivery rather than certifying the trace as strict
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: windows md before start each key s sequence locally valid epoch sequences can still be globally impossible the preflight checks gaplessness uniqueness and per thread monotonicity on each key those conditions do not establish that all two block operations can execute trigger two threads each have one operation on blocks a and b their recorded indices are respectively a 0 b 1 and a 1 b 0 each block has exactly 0 1 neither operation can complete first fix treat each operation as one vertex add adjacent per key predecessor edges and thread order edges and reject cycles before start a bounded graph check should report the operations and keys forming the cycle instead of making users diagnose a runtime stall
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s5/windows md before start each key s sequence locally valid epoch sequences can still be globally impossible the preflight checks gaplessness uniqueness and per thread monotonicity on each key those conditions do not establish that all two block operations can execute trigger two threads each have one operation on blocks a and b their recorded indices are respectively a 0 b 1 and a 1 b 0 each block has exactly 0 1 neither operation can complete first fix treat each operation as one vertex add adjacent per key predecessor edges and thread order edges and reject cycles before start a bounded graph check should report the operations and keys forming the cycle instead of making users diagnose a runtime stall
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: windows md before start each key s sequence locally valid epoch sequences can still be globally impossible the preflight checks gaplessness uniqueness and per thread monotonicity on each key those conditions do not establish that all two block operations can execute trigger two threads each have one operation on blocks a and b their recorded indices are respectively a 0 b 1 and a 1 b 0 each block has exactly 0 1 neither operation can complete first fix treat each operation as one vertex add adjacent per key predecessor edges and thread order edges and reject cycles before start a bounded graph check should report the operations and keys forming the cycle instead of making users diagnose a runtime stall
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: windows md deferred live file objects a deferred relative open can silently change parent directories a child recipe retains the numeric rootdirectory the table entry for that number is removed on close and replaced on reuse root resolution takes place later the eight level recursion bound protects against excessive depth not against resolving the wrong object trigger open directory a as 0x40 open x dat relative to a close 0x40 open directory b as 0x40 create a section from the still open x dat replay can resolve b x dat instead of a x dat without reuse it can instead refuse a valid recording fix capture a reference to the root incarnation when recording the child open keep its object or immutable reconstruction recipe until the last dependent is gone regardless of handle closure or reuse test with identically named equal length files containing different bytes
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s5/windows md deferred live file objects a deferred relative open can silently change parent directories a child recipe retains the numeric rootdirectory the table entry for that number is removed on close and replaced on reuse root resolution takes place later the eight level recursion bound protects against excessive depth not against resolving the wrong object trigger open directory a as 0x40 open x dat relative to a close 0x40 open directory b as 0x40 create a section from the still open x dat replay can resolve b x dat instead of a x dat without reuse it can instead refuse a valid recording fix capture a reference to the root incarnation when recording the child open keep its object or immutable reconstruction recipe until the last dependent is gone regardless of handle closure or reuse test with identically named equal length files containing different bytes
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: windows md deferred live file objects a deferred relative open can silently change parent directories a child recipe retains the numeric rootdirectory the table entry for that number is removed on close and replaced on reuse root resolution takes place later the eight level recursion bound protects against excessive depth not against resolving the wrong object trigger open directory a as 0x40 open x dat relative to a close 0x40 open directory b as 0x40 create a section from the still open x dat replay can resolve b x dat instead of a x dat without reuse it can instead refuse a valid recording fix capture a reference to the root incarnation when recording the child open keep its object or immutable reconstruction recipe until the last dependent is gone regardless of handle closure or reuse test with identically named equal length files containing different bytes
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: windows md deferred live file objects native replay can perform a tenant s destructive file open on the replay host the deferred recipe preserves the caller s path access createdisposition and options a file backed section demands a live open the contract says create supersede truncate and delete on close effects disappear for opens that are never materialized it gives no equivalent isolation guarantee for those that are trigger a trace opens a file with overwrite or delete on close semantics then creates a section from it on a worker whose identity can reach a persistent or another tenant s path at that name the host file can be changed before any subsequent replay check fails this is a conditional deployment risk not evidence of an observed cross tenant breach fix make a disposable per replay filesystem and nt object namespace a prerequisite for native replay of untrusted traces resolve section inputs to immutable captured objects confine any necessary modifying open to the replay s private copy gate deployment on a destructive open fixture that leaves an outside canary untouched on success divergence and cancellation
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s5/windows md deferred live file objects native replay can perform a tenant s destructive file open on the replay host the deferred recipe preserves the caller s path access createdisposition and options a file backed section demands a live open the contract says create supersede truncate and delete on close effects disappear for opens that are never materialized it gives no equivalent isolation guarantee for those that are trigger a trace opens a file with overwrite or delete on close semantics then creates a section from it on a worker whose identity can reach a persistent or another tenant s path at that name the host file can be changed before any subsequent replay check fails this is a conditional deployment risk not evidence of an observed cross tenant breach fix make a disposable per replay filesystem and nt object namespace a prerequisite for native replay of untrusted traces resolve section inputs to immutable captured objects confine any necessary modifying open to the replay s private copy gate deployment on a destructive open fixture that leaves an outside canary untouched on success divergence and cancellation
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: windows md deferred live file objects native replay can perform a tenant s destructive file open on the replay host the deferred recipe preserves the caller s path access createdisposition and options a file backed section demands a live open the contract says create supersede truncate and delete on close effects disappear for opens that are never materialized it gives no equivalent isolation guarantee for those that are trigger a trace opens a file with overwrite or delete on close semantics then creates a section from it on a worker whose identity can reach a persistent or another tenant s path at that name the host file can be changed before any subsequent replay check fails this is a conditional deployment risk not evidence of an observed cross tenant breach fix make a disposable per replay filesystem and nt object namespace a prerequisite for native replay of untrusted traces resolve section inputs to immutable captured objects confine any necessary modifying open to the replay s private copy gate deployment on a destructive open fixture that leaves an outside canary untouched on success divergence and cancellation
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: windows md executable publication and direct syscall routing routing to a hooked export does not specify where an inline syscall resumes the contract recognizes a published 0f 05 preserves the caller s stack and transfers to the normal hooked export it does not define the return path to the instruction after the original syscall trigger a generated routine executes syscall mov observed eax ret rather than ending in syscall ret an ordinary return from the hooked export can skip the store and return directly to the routine s caller record and replay could agree on the same incorrect behavior fix either limit admission to a precisely recognized tail stub shape and refuse other sites or specify a continuation that preserves the syscall abi and resumes at site 2 test an inline post syscall store and compare it with uninstrumented execution not only record versus replay
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s5/windows md executable publication and direct syscall routing routing to a hooked export does not specify where an inline syscall resumes the contract recognizes a published 0f 05 preserves the caller s stack and transfers to the normal hooked export it does not define the return path to the instruction after the original syscall trigger a generated routine executes syscall mov observed eax ret rather than ending in syscall ret an ordinary return from the hooked export can skip the store and return directly to the routine s caller record and replay could agree on the same incorrect behavior fix either limit admission to a precisely recognized tail stub shape and refuse other sites or specify a continuation that preserves the syscall abi and resumes at site 2 test an inline post syscall store and compare it with uninstrumented execution not only record versus replay
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: windows md executable publication and direct syscall routing routing to a hooked export does not specify where an inline syscall resumes the contract recognizes a published 0f 05 preserves the caller s stack and transfers to the normal hooked export it does not define the return path to the instruction after the original syscall trigger a generated routine executes syscall mov observed eax ret rather than ending in syscall ret an ordinary return from the hooked export can skip the store and return directly to the routine s caller record and replay could agree on the same incorrect behavior fix either limit admission to a precisely recognized tail stub shape and refuse other sites or specify a continuation that preserves the syscall abi and resumes at site 2 test an inline post syscall store and compare it with uninstrumented execution not only record versus replay
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: windows md ntquerysysteminformation results are recorded whole failures included the extended hook can archive bytes outside the caller s buffer on status info length mismatch hntquerysysteminformationex uses the kernel s required length as though it were the supplied length up to 16 kib trigger a caller supplies 32 bytes and windows reports that 64 kib are required recording can read 16 kib starting at that 32 byte buffer it can fault at a guard page or persist adjacent application data replay can then refuse the legitimate sizing probe fix encode supplied capacity reported required length pointer presence and captured extent separately bound every read by caller capacity and the output extent defined for that status add a guard page test and a readable canary test verify both that the canary never enters the trace and that replay returns the full required length
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s5/windows md ntquerysysteminformation results are recorded whole failures included the extended hook can archive bytes outside the caller s buffer on status info length mismatch hntquerysysteminformationex uses the kernel s required length as though it were the supplied length up to 16 kib trigger a caller supplies 32 bytes and windows reports that 64 kib are required recording can read 16 kib starting at that 32 byte buffer it can fault at a guard page or persist adjacent application data replay can then refuse the legitimate sizing probe fix encode supplied capacity reported required length pointer presence and captured extent separately bound every read by caller capacity and the output extent defined for that status add a guard page test and a readable canary test verify both that the canary never enters the trace and that replay returns the full required length
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: windows md ntquerysysteminformation results are recorded whole failures included the extended hook can archive bytes outside the caller s buffer on status info length mismatch hntquerysysteminformationex uses the kernel s required length as though it were the supplied length up to 16 kib trigger a caller supplies 32 bytes and windows reports that 64 kib are required recording can read 16 kib starting at that 32 byte buffer it can fault at a guard page or persist adjacent application data replay can then refuse the legitimate sizing probe fix encode supplied capacity reported required length pointer presence and captured extent separately bound every read by caller capacity and the output extent defined for that status add a guard page test and a readable canary test verify both that the canary never enters the trace and that replay returns the full required length
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: windows md ordered atomic keys aligned 8 byte blocks and replay gate per object order separates aliases of the same memory the memory contract explicitly requires aliases of a section to share committed backing the atomic contract derives serialization slots and epoch keys from the operand virtual address and width alignment handles overlapping operands at nearby addresses it does not identify the same bytes mapped far apart trigger two threads execute lock xadd through two writable views of the same section offset each address can receive its own first epoch permitting replay to reverse which operation observes the old value a later value check may catch the divergence but the gate did not enforce the recorded order fix key shared operands by backing object incarnation and aligned backing offset keep the virtual address for operand validation specify how private and copy on write pages acquire distinct identities use two nonadjacent mappings in a fixture that forces the opposite thread arrival order during replay
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s5/windows md ordered atomic keys aligned 8 byte blocks and replay gate per object order separates aliases of the same memory the memory contract explicitly requires aliases of a section to share committed backing the atomic contract derives serialization slots and epoch keys from the operand virtual address and width alignment handles overlapping operands at nearby addresses it does not identify the same bytes mapped far apart trigger two threads execute lock xadd through two writable views of the same section offset each address can receive its own first epoch permitting replay to reverse which operation observes the old value a later value check may catch the divergence but the gate did not enforce the recorded order fix key shared operands by backing object incarnation and aligned backing offset keep the virtual address for operand validation specify how private and copy on write pages acquire distinct identities use two nonadjacent mappings in a fixture that forces the opposite thread arrival order during replay
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: windows md ordered atomic keys aligned 8 byte blocks and replay gate per object order separates aliases of the same memory the memory contract explicitly requires aliases of a section to share committed backing the atomic contract derives serialization slots and epoch keys from the operand virtual address and width alignment handles overlapping operands at nearby addresses it does not identify the same bytes mapped far apart trigger two threads execute lock xadd through two writable views of the same section offset each address can receive its own first epoch permitting replay to reverse which operation observes the old value a later value check may catch the divergence but the gate did not enforce the recorded order fix key shared operands by backing object incarnation and aligned backing offset keep the virtual address for operand validation specify how private and copy on write pages acquire distinct identities use two nonadjacent mappings in a fixture that forces the opposite thread arrival order during replay
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: windows md ordered atomics inside the kernel s slist pop restart range instrumentation converts a recoverable native race into a recording crash native windows restarts the pop when the designated load faults at fault moving that load into a helper loses the kernel s restart behavior the contract reports a recording ending with 0xc0000005 value logging fixed the replay side not recording trigger another thread pops the same entry and decommits its page between the header read and next entry load fix recognize only this relocated load fault class and active pop invocation discard its unpublished observation and resume the original pop at resume without suppressing unrelated exceptions gate on the same forced decommit fixture uninstrumented recorded and replayed
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s5/windows md ordered atomics inside the kernel s slist pop restart range instrumentation converts a recoverable native race into a recording crash native windows restarts the pop when the designated load faults at fault moving that load into a helper loses the kernel s restart behavior the contract reports a recording ending with 0xc0000005 value logging fixed the replay side not recording trigger another thread pops the same entry and decommits its page between the header read and next entry load fix recognize only this relocated load fault class and active pop invocation discard its unpublished observation and resume the original pop at resume without suppressing unrelated exceptions gate on the same forced decommit fixture uninstrumented recorded and replayed
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: windows md ordered atomics inside the kernel s slist pop restart range instrumentation converts a recoverable native race into a recording crash native windows restarts the pop when the designated load faults at fault moving that load into a helper loses the kernel s restart behavior the contract reports a recording ending with 0xc0000005 value logging fixed the replay side not recording trigger another thread pops the same entry and decommits its page between the header read and next entry load fix recognize only this relocated load fault class and active pop invocation discard its unpublished observation and resume the original pop at resume without suppressing unrelated exceptions gate on the same forced decommit fixture uninstrumented recorded and replayed
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: windows md stage 0 buffer 1 invariant b3 versus address map normative a conforming reading of b3 allocates over recorder state b3 resumes the guest pool at the end of the reserved band 0x0810 0000 the map assigns the next 64 mib exclusively to recorder epoch tables snapshots and other private data the broker text correctly extends the exclusion to 0x0c10 0000 trigger a new allocator or emulator implementation follows b3 literally and places the first block that crosses the band at 0x0810 0000 fix define the allowed intervals once and generate the invariant address map allocator constants and validators from them test allocations ending exactly at and crossing each boundary this is a normative specification conflict not a claim that the amended broker currently makes the bad placement
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s5/windows md stage 0 buffer 1 invariant b3 versus address map normative a conforming reading of b3 allocates over recorder state b3 resumes the guest pool at the end of the reserved band 0x0810 0000 the map assigns the next 64 mib exclusively to recorder epoch tables snapshots and other private data the broker text correctly extends the exclusion to 0x0c10 0000 trigger a new allocator or emulator implementation follows b3 literally and places the first block that crosses the band at 0x0810 0000 fix define the allowed intervals once and generate the invariant address map allocator constants and validators from them test allocations ending exactly at and crossing each boundary this is a normative specification conflict not a claim that the amended broker currently makes the bad placement
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: windows md stage 0 buffer 1 invariant b3 versus address map normative a conforming reading of b3 allocates over recorder state b3 resumes the guest pool at the end of the reserved band 0x0810 0000 the map assigns the next 64 mib exclusively to recorder epoch tables snapshots and other private data the broker text correctly extends the exclusion to 0x0c10 0000 trigger a new allocator or emulator implementation follows b3 literally and places the first block that crosses the band at 0x0810 0000 fix define the allowed intervals once and generate the invariant address map allocator constants and validators from them test allocations ending exactly at and crossing each boundary this is a normative specification conflict not a claim that the amended broker currently makes the bad placement
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: windows md the commit broker normative a dead replay parent can leave a native child spinning indefinitely buffer growth waits without a clock for a parent owned state change the record child is in a kill on close job the contract identifies that the native replay child is not trigger terminate the replay worker after the child raises requested end but before the parent commits pages or sets an error no surviving participant has to satisfy the wait on a shared service repeated worker loss can consume capacity after the jobs appear cancelled fix put the native replay child in a supervisor owned kill on close job before first resume or specify equivalent kernel enforced lifetime coupling kill the supervisor at each broker wait in acceptance tests and assert that no child helper or reservation survives
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s5/windows md the commit broker normative a dead replay parent can leave a native child spinning indefinitely buffer growth waits without a clock for a parent owned state change the record child is in a kill on close job the contract identifies that the native replay child is not trigger terminate the replay worker after the child raises requested end but before the parent commits pages or sets an error no surviving participant has to satisfy the wait on a shared service repeated worker loss can consume capacity after the jobs appear cancelled fix put the native replay child in a supervisor owned kill on close job before first resume or specify equivalent kernel enforced lifetime coupling kill the supervisor at each broker wait in acceptance tests and assert that no child helper or reservation survives
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: windows md the commit broker normative a dead replay parent can leave a native child spinning indefinitely buffer growth waits without a clock for a parent owned state change the record child is in a kill on close job the contract identifies that the native replay child is not trigger terminate the replay worker after the child raises requested end but before the parent commits pages or sets an error no surviving participant has to satisfy the wait on a shared service repeated worker loss can consume capacity after the jobs appear cancelled fix put the native replay child in a supervisor owned kill on close job before first resume or specify equivalent kernel enforced lifetime coupling kill the supervisor at each broker wait in acceptance tests and assert that no child helper or reservation survives
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: windows md the runtime s own live by design queries under the emulator mapped data file contents have no recording authority for a file backed data section created with size zero the emulator takes the size and the view bytes from the replay host the document records a same host windows update that removed the original file and stopped replay it also states that different bytes under the same name would be served silently trigger replace the recorded sdb with a same name same length file geometry checks can pass while guest reads return bytes the recording never saw fix record the section incarnation its effective maximum size and the data visible at each supported mapping boundary hydrate from integrity checked tenant authorized trace content never from a pathname fallback test deletion same size substitution and mapping at a nonzero section offset
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s5/windows md the runtime s own live by design queries under the emulator mapped data file contents have no recording authority for a file backed data section created with size zero the emulator takes the size and the view bytes from the replay host the document records a same host windows update that removed the original file and stopped replay it also states that different bytes under the same name would be served silently trigger replace the recorded sdb with a same name same length file geometry checks can pass while guest reads return bytes the recording never saw fix record the section incarnation its effective maximum size and the data visible at each supported mapping boundary hydrate from integrity checked tenant authorized trace content never from a pathname fallback test deletion same size substitution and mapping at a nonzero section offset
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: windows md the runtime s own live by design queries under the emulator mapped data file contents have no recording authority for a file backed data section created with size zero the emulator takes the size and the view bytes from the replay host the document records a same host windows update that removed the original file and stopped replay it also states that different bytes under the same name would be served silently trigger replace the recorded sdb with a same name same length file geometry checks can pass while guest reads return bytes the recording never saw fix record the section incarnation its effective maximum size and the data visible at each supported mapping boundary hydrate from integrity checked tenant authorized trace content never from a pathname fallback test deletion same size substitution and mapping at a nonzero section offset
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-codetracer-specs-spec-recording-backends-s5: windows md waits satisfied by a thread object joins duplicating a thread handle removes the join s ordering guarantee a successful wait on a recognized thread handle waits for that thread s validated evthreadend the contract explicitly says duplicates are not resolved to the thread and are not ordered trigger duplicate a worker handle close the original and join through the duplicate the worker s last action writes done 1 the waiter can resume before that write in replay despite the recorded successful join fix propagate the thread incarnation and cttid through successful duplicate operations including close source apply the same end boundary to single wait any and wait all forms force handle number reuse in the fixture so a stale alias cannot produce a false pass
+:PROPERTIES:
+:ID: r7/cov-codetracer-specs-spec-recording-backends-s5/windows md waits satisfied by a thread object joins duplicating a thread handle removes the join s ordering guarantee a successful wait on a recognized thread handle waits for that thread s validated evthreadend the contract explicitly says duplicates are not resolved to the thread and are not ordered trigger duplicate a worker handle close the original and join through the duplicate the worker s last action writes done 1 the waiter can resume before that write in replay despite the recorded successful join fix propagate the thread incarnation and cttid through successful duplicate operations including close source apply the same end boundary to single wait any and wait all forms force handle number reuse in the fixture so a stale alias cannot produce a false pass
+:ROUND: r7
+:CLUSTER: cov-codetracer-specs-spec-recording-backends-s5
+:KEY: windows md waits satisfied by a thread object joins duplicating a thread handle removes the join s ordering guarantee a successful wait on a recognized thread handle waits for that thread s validated evthreadend the contract explicitly says duplicates are not resolved to the thread and are not ordered trigger duplicate a worker handle close the original and join through the duplicate the worker s last action writes done 1 the waiter can resume before that write in replay despite the recorded successful join fix propagate the thread incarnation and cttid through successful duplicate operations including close source apply the same end boundary to single wait any and wait all forms force handle number reuse in the fixture so a stale alias cannot produce a false pass
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: 10 3 secret plaintext confidentiality is not guaranteed across hibernation
+:PROPERTIES:
+:ID: r7/cov-reprobuild-specs-spec-s6/10 3 secret plaintext confidentiality is not guaranteed across hibernation
+:ROUND: r7
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: 10 3 secret plaintext confidentiality is not guaranteed across hibernation
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: 10 5 6 2 step 4 agent binary upgrades have neither a verified trust transition nor rollback
+:PROPERTIES:
+:ID: r7/cov-reprobuild-specs-spec-s6/10 5 6 2 step 4 agent binary upgrades have neither a verified trust transition nor rollback
+:ROUND: r7
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: 10 5 6 2 step 4 agent binary upgrades have neither a verified trust transition nor rollback
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: 11 1 12 4 state conversion safety depends on incomplete verification for essential unit activation
+:PROPERTIES:
+:ID: r7/cov-reprobuild-specs-spec-s6/11 1 12 4 state conversion safety depends on incomplete verification for essential unit activation
+:ROUND: r7
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: 11 1 12 4 state conversion safety depends on incomplete verification for essential unit activation
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: 12 4 9 1 10 3 production admission does not enforce all accepted threat model deviations
+:PROPERTIES:
+:ID: r7/cov-reprobuild-specs-spec-s6/12 4 9 1 10 3 production admission does not enforce all accepted threat model deviations
+:ROUND: r7
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: 12 4 9 1 10 3 production admission does not enforce all accepted threat model deviations
+:SEVERITY: CRITICAL
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: 12 4 rollout gate admission requirements depend on manual interpretation of incomplete evidence
+:PROPERTIES:
+:ID: r7/cov-reprobuild-specs-spec-s6/12 4 rollout gate admission requirements depend on manual interpretation of incomplete evidence
+:ROUND: r7
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: 12 4 rollout gate admission requirements depend on manual interpretation of incomplete evidence
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: 4 1 firewall 4 4 declared firewall ownership cannot survive ordinary distribution lifecycle operations
+:PROPERTIES:
+:ID: r7/cov-reprobuild-specs-spec-s6/4 1 firewall 4 4 declared firewall ownership cannot survive ordinary distribution lifecycle operations
+:ROUND: r7
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: 4 1 firewall 4 4 declared firewall ownership cannot survive ordinary distribution lifecycle operations
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: 4 3 2 omarchy base layer ownership is inferred from script text rather than the complete write set
+:PROPERTIES:
+:ID: r7/cov-reprobuild-specs-spec-s6/4 3 2 omarchy base layer ownership is inferred from script text rather than the complete write set
+:ROUND: r7
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: 4 3 2 omarchy base layer ownership is inferred from script text rather than the complete write set
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: 4 4 linux addontool 6 2 release bootstrap can install a tool without its required launcher
+:PROPERTIES:
+:ID: r7/cov-reprobuild-specs-spec-s6/4 4 linux addontool 6 2 release bootstrap can install a tool without its required launcher
+:ROUND: r7
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: 4 4 linux addontool 6 2 release bootstrap can install a tool without its required launcher
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: 4 5 network guard confirmation proves remote ssh availability not reachability through the newly configured network
+:PROPERTIES:
+:ID: r7/cov-reprobuild-specs-spec-s6/4 5 network guard confirmation proves remote ssh availability not reachability through the newly configured network
+:ROUND: r7
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: 4 5 network guard confirmation proves remote ssh availability not reachability through the newly configured network
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: 5 1 7 2 12 1 debian btrfs store preservation is specified without an acceptance test
+:PROPERTIES:
+:ID: r7/cov-reprobuild-specs-spec-s6/5 1 7 2 12 1 debian btrfs store preservation is specified without an acceptance test
+:ROUND: r7
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: 5 1 7 2 12 1 debian btrfs store preservation is specified without an acceptance test
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: 7 8 4 3 7 6 a package upgrade can fail on an add on owned symlink before drift detection runs
+:PROPERTIES:
+:ID: r7/cov-reprobuild-specs-spec-s6/7 8 4 3 7 6 a package upgrade can fail on an add on owned symlink before drift detection runs
+:ROUND: r7
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: 7 8 4 3 7 6 a package upgrade can fail on an add on owned symlink before drift detection runs
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* cov-reprobuild-specs-spec-s6: 8 3 apt closures live mirror closure locks are immutable but not reliably obtainable
+:PROPERTIES:
+:ID: r7/cov-reprobuild-specs-spec-s6/8 3 apt closures live mirror closure locks are immutable but not reliably obtainable
+:ROUND: r7
+:CLUSTER: cov-reprobuild-specs-spec-s6
+:KEY: 8 3 apt closures live mirror closure locks are immutable but not reliably obtainable
+:SEVERITY: MEDIUM
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:

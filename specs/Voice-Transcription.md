@@ -272,7 +272,7 @@ directory deletes everything collected. Rough notes
 transcribed them under the same directory modes and redaction, in a sibling `voice-notes/`
 directory, whether or not collection is enabled. _Approved 2026-11-27 by ZK (relayed by voice-mgr; the phone proposal, rough notes)._
 The hub keeps one subdirectory per organisation, so one tenant's notes are never listed to
-another. _☐ Proposed 2026-11-29 (PHN-M4), approval pending._
+another. _Approved 2026-12-01 by ZK (mobile-pwa approvals, relayed by voice-mgr)._
 
 **Retention.** Records older than `retention_days` (default 30) are deleted at the next start.
 

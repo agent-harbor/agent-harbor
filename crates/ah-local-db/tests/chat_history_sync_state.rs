@@ -15,8 +15,8 @@
 //! without sync rows, are what the one-time account-key migration leaves for
 //! the next open to merge (`specs/Chat-History-Account-Key-Migration.md` §8:
 //! two emails of one person mapped to one key). The fixture writes each
-//! session through today's `upsert_session` (so its sealed blobs, blind index
-//! and columns are exactly what the store writes; the blobs' AEAD data binds
+//! session through today's `upsert_session` (so its sealed blobs and columns
+//! are exactly what the store writes; the blobs' AEAD data binds
 //! the session id, origin and provider, not the conversation id or the
 //! account), with a temporary conversation id so that the write path does not
 //! resolve it to the first row; it then sets the routing columns with SQL and
@@ -32,8 +32,8 @@ use std::path::{Path, PathBuf};
 
 use ah_local_db::chat_history::{
     BackfillOutcomeRecord, ChatAeadCipher, ChatConversationPayload, ChatOrigin, ChatRole,
-    ChatSessionAccount, ChatSourceCapture, ChatSurface, ChatTurn, EncryptedChatHistoryStore,
-    SweepReason, SymmetricKey, UpsertChatSessionRequest,
+    ChatSearchQuery, ChatSessionAccount, ChatSourceCapture, ChatSurface, ChatTurn,
+    EncryptedChatHistoryStore, SweepReason, SymmetricKey, UpsertChatSessionRequest,
 };
 use ah_local_db::{Database, PoolConfig};
 use sqlx::Row;
@@ -152,8 +152,7 @@ fn request(f: &Fixture<'_>, conversation: &str) -> UpsertChatSessionRequest {
     }
 }
 
-/// Write `fixtures` as a store holding duplicates (see the module docs), with
-/// an FTS snapshot naming every session.
+/// Write `fixtures` as a store holding duplicates (see the module docs).
 async fn write_store_with_duplicates(db: &TestDb, fixtures: &[Fixture<'_>]) {
     let (database, store) = db.open().await;
     for (i, f) in fixtures.iter().enumerate() {
@@ -169,7 +168,6 @@ async fn write_store_with_duplicates(db: &TestDb, fixtures: &[Fixture<'_>]) {
             .await
             .expect("set the fixture's conversation id");
     }
-    store.save_fts_snapshot("latest").await.expect("save an FTS snapshot");
     for table in ["chat_sync_listings", "chat_sync_conversations"] {
         sqlx::query(&format!("DELETE FROM {table}"))
             .execute(database.pool())
@@ -210,8 +208,6 @@ async fn snapshot(database: &Database) -> Vec<String> {
         "SELECT provider || '|' || account_key || '|' || provider_conversation_id || '|' || body_state \
          || '|' || COALESCE(session_id, '-') || '|' || COALESCE(fetched_remote_updated_at, '-') \
          FROM chat_sync_conversations ORDER BY provider, account_key, provider_conversation_id",
-        "SELECT session_id || ':' || COUNT(*) FROM chat_blind_index GROUP BY session_id ORDER BY session_id",
-        "SELECT snapshot_id || '|' || hex(encrypted_snapshot_blob) FROM chat_fts_snapshots ORDER BY snapshot_id",
         "SELECT provider || '|' || account_key || '|' || COALESCE(email, '-') FROM chat_accounts \
          ORDER BY provider, account_key",
     ] {
@@ -223,8 +219,8 @@ async fn snapshot(database: &Database) -> Vec<String> {
 
 /// Spec §9 test 11 (store side): one conversation of one account under two
 /// profile-keyed sessions (one captured, one scraped) is merged on open by
-/// the precedence of §6.3; its blind-index and FTS snapshot rows are cleaned,
-/// the alias resolves, and a second open changes nothing. Rows of two
+/// the precedence of §6.3; search no longer finds the loser, the alias
+/// resolves, and a second open changes nothing. Rows of two
 /// account keys are never merged, and the conversation is counted in
 /// `conflictingAccountGroups` (HBR8: by account key).
 #[tokio::test]
@@ -278,27 +274,6 @@ async fn test_sync_state_merges_profile_keyed_duplicates() {
         ],
     )
     .await;
-    let database = db.database().await;
-    let winner_tokens = count(
-        &database,
-        &format!("SELECT COUNT(*) FROM chat_blind_index WHERE session_id = '{captured_a}'"),
-    )
-    .await;
-    assert!(winner_tokens > 0);
-    assert!(
-        count(
-            &database,
-            &format!("SELECT COUNT(*) FROM chat_blind_index WHERE session_id = '{scraped_b}'"),
-        )
-        .await
-            > 0
-    );
-    assert_eq!(
-        count(&database, "SELECT COUNT(*) FROM chat_fts_snapshots").await,
-        1
-    );
-    drop(database);
-
     // --- The next open: the merge.
     let (database, store) = db.open().await;
     let report = store.open_report().clone();
@@ -314,28 +289,31 @@ async fn test_sync_state_merges_profile_keyed_duplicates() {
         .await,
         [captured_a]
     );
+    let found = |text: &str| {
+        let store = &store;
+        let query = ChatSearchQuery {
+            query: text.to_string(),
+            ..Default::default()
+        };
+        async move {
+            store
+                .search(&query)
+                .await
+                .expect("search")
+                .into_iter()
+                .map(|hit| hit.session_id)
+                .collect::<Vec<_>>()
+        }
+    };
     assert_eq!(
-        count(
-            &database,
-            &format!("SELECT COUNT(*) FROM chat_blind_index WHERE session_id = '{scraped_b}'")
-        )
-        .await,
-        0,
-        "the loser's blind-index rows are removed"
+        found("harbours").await,
+        Vec::<String>::new(),
+        "search no longer finds the loser"
     );
     assert_eq!(
-        count(
-            &database,
-            &format!("SELECT COUNT(*) FROM chat_blind_index WHERE session_id = '{captured_a}'")
-        )
-        .await,
-        winner_tokens,
-        "the winner's blind-index rows are untouched"
-    );
-    assert_eq!(
-        count(&database, "SELECT COUNT(*) FROM chat_fts_snapshots").await,
-        0,
-        "the FTS snapshot may name the loser"
+        found("lighthouses").await,
+        [captured_a],
+        "the winner is found"
     );
     assert_eq!(
         strings(
@@ -383,8 +361,6 @@ async fn test_sync_state_merges_profile_keyed_duplicates() {
     let conflicts = store.conflicting_account_conversations().await.expect("conflicts");
     assert_eq!(conflicts.len(), 1);
     assert_eq!(conflicts[0].provider_conversation_id, "conv-two");
-    // An FTS snapshot saved now must survive the next open.
-    store.save_fts_snapshot("latest").await.expect("save the FTS snapshot");
     let before = snapshot(&database).await;
     drop(store);
     drop(database);

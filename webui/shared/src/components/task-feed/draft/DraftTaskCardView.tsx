@@ -34,7 +34,7 @@ import { SpecSuggestionsPanel } from './SpecSuggestionsPanel.js';
  * control (Design-System.md "Borders": no strong frame inside a strong frame).
  */
 const DRAFT_SELECT =
-  'flex h-7 items-center rounded-md hover:bg-surface-hover focus-within:bg-surface-hover focus-within:ring-1 focus-within:ring-brand';
+  'flex h-7 items-center rounded-md hover:bg-surface-hover focus-within:bg-surface-hover focus-ring-within';
 /** A toolbar button inside the launcher (Arena at rest, Options): a ghost button. */
 const DRAFT_GHOST_BUTTON =
   'border-transparent text-secondary hover:text-primary hover:bg-surface-hover';
@@ -86,7 +86,7 @@ export const DraftTaskCardView = (
           absolute top-1 right-1 flex h-7 w-7 cursor-pointer items-center
           justify-center rounded text-muted text-[11px] transition-colors
           hover:bg-status-error/15 hover:text-status-error-text
-          focus-visible:ring-2 focus-visible:ring-brand
+          focus-ring
         `}
         aria-label="Remove draft"
         title="Remove draft task"
@@ -154,7 +154,7 @@ export const DraftTaskCardView = (
             rounded-md border px-1.5 py-1 h-7
             text-xs font-bold
             transition-colors duration-fast cursor-pointer
-            focus-visible:ring-2 focus-visible:ring-brand
+            focus-ring
           `}
           classList={{
             'text-brand border-brand bg-brand/10': arenaMode(),
@@ -254,7 +254,7 @@ export const DraftTaskCardView = (
               h-7 w-7
               border rounded-md ${DRAFT_GHOST_BUTTON}
               transition-colors duration-fast cursor-pointer
-              focus-visible:ring-2 focus-visible:ring-brand
+              focus-ring
             `}
             aria-label="Launch options"
             title="Advanced launch options"
@@ -285,7 +285,7 @@ export const DraftTaskCardView = (
       <LaunchOptionsModal
         isOpen={showOptions()}
         onClose={() => setShowOptions(false)}
-        extras={props.launchExtras}
+        extensions={props.launchExtensions}
         {...(props.launchFleet !== undefined ? { fleet: props.launchFleet } : {})}
         {...(props.launchAccounts !== undefined ? { accounts: props.launchAccounts } : {})}
         {...(props.launchScheduling !== undefined

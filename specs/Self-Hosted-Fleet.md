@@ -1153,6 +1153,21 @@ the operator's act (`push`, or the seal `mint`/`add`/`import` perform), and the
 daemon never starts fanning out a login that the sync policy or a proxy's
 custody keeps local.
 
+**What a pass pushes** (2026-12-01, OBS-M16). A sync pass, the daemon's or
+`ah credentials push`'s, uploads an object only when the platform does not
+hold it as it is here: it changed locally since the platform last confirmed
+it (the ledger's `synced_version`, set when a push is stored or a pull is
+installed, differs from its `version`, which every local write bumps), or the
+platform does not list it at all (one `GET /api/v1/vault/objects` per pass).
+A 409 fetches the platform's copy and resolves the conflict; when both copies
+open to the same plaintext, the client takes the platform's copy and version
+and pushes nothing. A ledger written before `synced_version` existed pushes
+each object once more, and that 409 settles it. Before this, every pass pushed
+every object at its local version, which the platform already held: each
+push was a 409 and a re-push at the next version, and every bump made the
+other hosts pull the object and bump it again (`PUT /api/v1/vault/objects/{id}`
+at 0.96/s on the fleet hub, 51 % of it 409).
+
 **Which server and credential** (decision, 2026-10-31). The pass syncs with
 the server and presents the credential that `ah credentials pull` without
 `--server` would: the configured server (`--remote-server`, `remote-server`,

@@ -580,7 +580,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
               <label class="mb-1 block text-xs font-medium text-muted">Fork name</label>
               <input
                 type="text"
-                class="w-full rounded-lg border border-bdr-subtle bg-surface-card px-3 py-1.5 text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                class="w-full rounded-lg border border-bdr-subtle bg-surface-card px-3 py-1.5 text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus-ring"
                 placeholder="e.g., experiment/alt-auth"
                 value={newBranchName()}
                 onInput={e => setNewBranchName(e.currentTarget.value)}
