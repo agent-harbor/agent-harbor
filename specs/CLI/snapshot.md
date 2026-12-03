@@ -315,7 +315,8 @@ milestone-driven planning flow are built on
 
 **Working directory and path preservation.** `CMD` runs with its working
 directory at the branch's working copy. When the working copy is a CoW clone at a
-different path (`--working-copy cow-overlay` on ZFS/Btrfs), `ah` builds a
+different path (`--working-copy cow-overlay` on ZFS/Btrfs, or an AgentHarborFS
+branch made through the kernel transport), `ah` builds a
 path-preserving view on Linux: the clone is bind-mounted over the original
 repository path inside a private mount namespace, so `CMD` sees the branch **at
 the path the repository normally occupies**, with copy-on-write isolation — the
@@ -389,7 +390,8 @@ consequences: every other user and group appears as the overflow id
 not gain privileges; and host administration that needs real privileges —
 `zfs`, `btrfs`, mounting — fails. This applies equally to an agent launcher
 that enters the view (`ah <agent> --branch`, or a launch that provisions its
-own `cow-overlay` workspace on ZFS or Btrfs), so an **unsandboxed**
+own `cow-overlay` workspace on ZFS, Btrfs or AgentHarborFS through the kernel
+transport), so an **unsandboxed**
 (`--no-sandbox`) agent in such a branch has the same limits. The branch is not
 path-preserved for a git worktree (a worktree's `.git` file points back into
 the repository the bind would cover) or on macOS/Windows, where path stability

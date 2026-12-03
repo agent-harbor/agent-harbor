@@ -15,7 +15,10 @@ Adaptations vs the legacy plan:
 - AgentHarborFS provides copy-on-write branches and path-preserving views
   on Linux (FUSE), macOS (FSKit) and Windows (WinFsp). On Linux, ZFS and
   Btrfs are also native CoW providers, and path preservation uses mount
-  namespaces and binds. ZFS on macOS is experimental (§ "Providers by
+  namespaces and binds for all three: an AgentHarborFS branch made through
+  the kernel transport is bound over the source path as a ZFS or Btrfs clone
+  is, so a direct launch's agent and the session's workspace tools see it at
+  the repository's own path. ZFS on macOS is experimental (§ "Providers by
   platform").
 
 ## Abstractions
@@ -299,14 +302,26 @@ The decision is recorded on the session's workspace record as
 `continuousSnapshots` (`on` or `off`;
 [CLI/README.md § Session Workspace Recording](../CLI/README.md#session-workspace-recording)).
 A launcher records its own launch's decision, the one it exports as
-`AH_CONTINUOUS_SNAPSHOTS`; the REST server records it for a session it creates
-from a request, `on` when the request names a provider in `snapshot_provider`.
-The REST server's automatic per-event snapshots run only for a session whose
-record says `on`. They never infer the decision from the recorded
-`snapshotProvider`, which names the provider that made the workspace
+`AH_CONTINUOUS_SNAPSHOTS`, only when the record holds none yet; the REST server
+records it for a session it creates from a request, `on` when the request
+names a provider in `snapshot_provider`, and the agent its executor then
+launches (`--continuous-snapshots off`, which only keeps the agent's own hook
+quiet) does not overwrite it. A record with no `continuousSnapshots` key is
+off.
+
+For the REST server's automatic per-event snapshots, `on` is necessary, not
+sufficient: the server takes them only for a session it created itself from a
+request whose record says `on`. A session whose launch recorded its own
+workspace — a direct launch on ZFS, Btrfs or AgentHarborFS, a `--branch`
+launch, an ACP launch in place or in a clone — takes its continuous snapshots
+through its own hook when it opted in, and the server takes none for it.
+Whether the server created a session is a fact of the session, persisted with
+it; a session persisted without it counts as not created by the server. The
+server never infers the decision from the recorded `snapshotProvider`, which
+names the provider that made the workspace
 (`zfs|btrfs|agentharborfs|git|disable`), so a session whose provider was
 selected only to prepare its workspace (an `auto` that picked one) is not
-snapshotted. A record with no `continuousSnapshots` key is off.
+snapshotted.
 
 What an opted-out launch does, and does not do:
 
@@ -406,7 +421,7 @@ The trait intentionally omits loosely‑typed `opts` maps. Common behavior is ca
 Before launching a local agent session, AH writes session workspace information to the local state DB (see State Persistence):
 
 - Selected `provider` (zfs|btrfs|agentharborfs|git|disable) and `workingCopy` mode
-- `workspace_path` (when applicable)
+- `workspace_path` (when applicable): where the agent's processes run — the source path for a working copy bound over it, with the working copy's own path recorded beside it
 - `continuousSnapshots` (`on|off`), the launch's opt-in decision (§"Continuous snapshots are opt-in")
 - `cleanup_token` (for robust teardown)
 - Provider details in metadata JSON; for Git this includes the shadow repo/worktree base directory; for AgentHarborFS, the branch id and the `transport` the branch was made through

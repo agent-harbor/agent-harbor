@@ -295,12 +295,12 @@
       approval: approved 2026-11-29 by operator (relayed by ah-fleet-mgmt)
     - spec: specs/TUI-PRD.md
       sections: Task Window and Workspace Tools ("Where the tool runs")
-      summary: An AgentHarborFS session's tool runs in the host-visible branch directory its agent works in, with no namespace.
+      summary: Option C (superseded by the option A entry below, not to be approved on its own): an AgentHarborFS session's tool runs in the host-visible branch directory its agent works in, with no namespace.
       commits: 7b0f684f2c
       approval: pending
     - spec: specs/CLI/session.md
       sections: ah session run (the `--` form)
-      summary: For an AgentHarborFS session the command runs in the host-visible branch directory its agent works in, with no namespace.
+      summary: Option C (superseded by the option A entry below, not to be approved on its own): for an AgentHarborFS session the command runs in the host-visible branch directory its agent works in, with no namespace.
       commits: 7b0f684f2c
       approval: pending
     - spec: specs/CLI/session.md
@@ -317,6 +317,36 @@
       sections: Continuous snapshots are opt-in; State Persistence Integration
       summary: The opt-in decision is recorded as `continuousSnapshots`: a launcher records its own launch's decision, the REST server records it for a session it creates from a request (`on` when the request names a provider in `snapshot_provider`), and a record without the key is off. The REST server's per-event snapshots run only for a session recorded `on` and never infer the decision from `snapshotProvider`. The State Persistence list names `continuousSnapshots` and the AgentHarborFS branch id and `transport` in the provider metadata.
       commits: 30cc9f0bc1
+      approval: pending
+    - spec: specs/FS-Snapshots/FS-Snapshots-Overview.md
+      sections: Continuous snapshots are opt-in
+      summary: The 2026-11-30/12-01 decisions as built (manager's answers): `on` is necessary, not sufficient — the REST server takes automatic per-event snapshots only for a session it created itself from a request whose record says `on`; a session whose launch recorded its own workspace (direct ZFS/Btrfs/AgentHarborFS, `--branch`, ACP) snapshots through its own hook and takes none from the server. Whether the server created a session is persisted with it, and a session without it counts as not created by the server. A launcher writes `continuousSnapshots` only when the record holds none, so the executor's `--continuous-snapshots off` agent does not overwrite the server's decision. This replaces the 30cc9f0bc1 sentence "run only for a session whose record says `on`".
+      commits: this commit
+      approval: pending
+    - spec: specs/CLI/README.md
+      sections: Session Workspace Recording
+      summary: `continuousSnapshots` is written by a launcher only when none is recorded and is read by the REST server only for sessions it created; every AgentHarborFS workspace records a `transport`, read (as built, manager 2026-12-01) from the cleanup token's shape, then the launch's selector, then the platform default, with the macOS limit stated (an opaque token reads as `fskit`; issues/2026-12-01-ah-branch-create-does-not-report-the-agentharborfs-transport-it-used-so-a-branch-of-an-interpose-snapshot-reads-as-fskit.org). Option A: `workspace_path` is where the agent's processes run, the source path for a working copy bound over it (ZFS/Btrfs clone, Linux AgentHarborFS kernel-transport branch), whose own path is recorded beside it.
+      commits: this commit
+      approval: pending
+    - spec: specs/FS-Snapshots/FS-Snapshots-Overview.md
+      sections: Adaptations vs the legacy plan (AgentHarborFS bullet); State Persistence Integration
+      summary: Option A (operator 2026-11-30): on Linux an AgentHarborFS kernel-transport branch is bound over the source path in a mount namespace as a ZFS or Btrfs clone is, so a direct launch's agent and the session's workspace tools see it at the repository's own path; `workspace_path` is the source path for a bound working copy, with the working copy's path beside it.
+      commits: this commit
+      approval: pending
+    - spec: specs/TUI-PRD.md
+      sections: Task Window and Workspace Tools ("Where the tool runs")
+      summary: Option A, replacing the option C text: a local session's tool runs where its agent sees the workspace — for a workspace bound over the source path (ZFS/Btrfs clone, or on Linux an AgentHarborFS kernel-transport branch) in the same path-preserving view at the source path, where `sudo` is unavailable; for any other AgentHarborFS session (interpose, or off Linux) in the branch directory its agent works in, with no namespace; otherwise directly in the workspace.
+      commits: this commit
+      approval: pending
+    - spec: specs/CLI/session.md
+      sections: ah session run (the `--` form)
+      summary: Option A, replacing the option C text; the same rule as the TUI-PRD entry above.
+      commits: this commit
+      approval: pending
+    - spec: specs/CLI/snapshot.md
+      sections: ah branch exec ("Working directory and path preservation"; the user-namespace limits paragraph)
+      summary: Option A: the path-preserving view on Linux covers an AgentHarborFS kernel-transport branch as well as a ZFS/Btrfs clone (what `ah branch exec` already builds, `plan_branch_view`), and a launch that provisions its own AgentHarborFS kernel-transport workspace enters it with the same user-namespace limits.
+      commits: this commit
       approval: pending
 
 *** Verification
