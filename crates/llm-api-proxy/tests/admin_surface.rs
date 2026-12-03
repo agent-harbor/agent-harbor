@@ -270,7 +270,7 @@ async fn provider_with_limit_headers(dir: &Path) -> (ProviderSim, i64) {
 
 /// Every family `serve-remote` exports (`specs/Remote-LLM-Proxy.md`
 /// § Metrics), without the prefix.
-const SERVE_REMOTE_FAMILIES: [&str; 56] = [
+const SERVE_REMOTE_FAMILIES: [&str; 57] = [
     "requests_total",
     // The cold-cache classifier's class counter (LOSS-AREQ4, LSM8): written
     // from the first scrape, unlike the three loss families.
@@ -326,6 +326,8 @@ const SERVE_REMOTE_FAMILIES: [&str; 56] = [
     "ingest_buffer_entries",
     "ingest_dropped_total",
     "ingest_rejected_total",
+    // LRC-AREQ1 "Record numbers", LSM8-D16: the usage feed's drops by reason.
+    "usage_feed_dropped_total",
     "token_verifier_last_good_tokens",
     "token_verifier_stale_acceptances_total",
     // LOSS-AREQ1: the unspent limits of the windows that ended.
