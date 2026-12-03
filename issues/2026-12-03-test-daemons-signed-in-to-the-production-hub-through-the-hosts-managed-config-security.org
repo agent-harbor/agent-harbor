@@ -124,11 +124,15 @@
     this host), but it is still bound to its run only through its home.
     A shared helper for "free this child from the runner's session" that
     keeps the run's identity would close that for every test.
-  - The fleet rule covers the daemon's declared sign-in, vault join and
-    self-enrollment. Commands a test runs directly (=ah login --server=,
-    =ah servers ...=) are not refused by it; with the host layers withheld
-    they have no production server or key to use unless the test supplies
-    one.
-  - The operating system's keyring is not moved by =AH_HOME= either. No
-    leaked daemon here used it, but a test that reaches code reading it
-    reads the user's.
+  - /Closed by branch test-run-keyring-and-cli-refusal:/ the fleet rule
+    covered only the daemon's declared sign-in, vault join and
+    self-enrollment. The CLI's server resolution and every REST request and
+    session-event stream now ask the same check
+    (=ah_rest_client::test_isolation=; Self-Hosted-Fleet.md §"Under a test
+    run").
+  - /Closed by branch test-run-keyring-and-cli-refusal:/ the operating
+    system's keyring is not moved by =AH_HOME=. Under a test run no process
+    touches it unless the test opts in (=AH_TEST_OS_KEYRING=1=) or its
+    harness gave the process a private store (=AH_TEST_ISOLATED_OS_STORE=1=);
+    code with a file store uses it, code without one fails loudly
+    (Credentials-Management.md §"Under a test run").

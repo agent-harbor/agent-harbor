@@ -182,6 +182,16 @@ const RUNTIME_SHUTDOWN_BOUND: std::time::Duration = std::time::Duration::from_se
 /// (`ReaperHookMissing`). On Windows (no reaper: a kill-on-close Job contains
 /// the tree) it records the hook and returns.
 fn main() -> Result<()> {
+    // A runner started as a transient user service takes its environment from
+    // the file its launcher wrote (`ah_proc_contain::runner_env`,
+    // specs/Live-Upgrades.md § Who starts the runner, rule 2): this re-exec
+    // reads and deletes the file, then executes the runner in place under that
+    // environment, so it precedes everything else, and it returns only when
+    // the file or the exec failed.
+    #[cfg(unix)]
+    if let Some(status) = ah_proc_contain::runner_env::run_if_requested() {
+        std::process::exit(status);
+    }
     // A runner's agent joins its session cgroup before it executes anything
     // (`ah_proc_contain::session_join`, Agent Session Supervision §5): this
     // re-exec of this executable writes `0` to the cgroup and then executes

@@ -466,7 +466,15 @@ impl RestClient {
     ) -> RestClientResult<(Response, AuthMethod)> {
         let auth = self.effective_auth();
         let headers = auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
-        let response = request.headers(headers).send().await?;
+        let (http_client, request) = request.headers(headers).build_split();
+        let request = request?;
+        // Every request this client sends passes here, so a test run cannot
+        // reach (or present a credential to) a server off this host, whatever
+        // its configuration resolved (Self-Hosted-Fleet.md §"Under a test run").
+        if let Some(refusal) = crate::test_isolation::off_host_refusal(request.url().as_str()) {
+            return Err(RestClientError::RefusedUnderTest(refusal));
+        }
+        let response = http_client.execute(request).await?;
         Ok((response, auth.method))
     }
 
@@ -3227,6 +3235,18 @@ impl RestClient {
         body: &SessionImportRequest,
     ) -> RestClientResult<SessionImportResponse> {
         self.post("/api/v1/sessions/import", body).await
+    }
+
+    /// Which of this host's own import keys the server holds, with its
+    /// native-file values and upload state (`POST
+    /// /api/v1/sessions/import/held`, Fleet-Session-Archive.md §3 "Which of
+    /// a host's sessions the server holds"). Read-only; at most
+    /// `SESSION_IMPORT_HELD_MAX_KEYS` keys per call.
+    pub async fn session_import_held(
+        &self,
+        body: &ah_rest_api_contract::SessionImportHeldRequest,
+    ) -> RestClientResult<ah_rest_api_contract::SessionImportHeldResponse> {
+        self.post("/api/v1/sessions/import/held", body).await
     }
 
     /// [`Self::recording_append`] for an imported session: the request names

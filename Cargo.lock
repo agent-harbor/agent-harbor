@@ -1440,6 +1440,7 @@ dependencies = [
 name = "ah-browser-detect"
 version = "0.6.18"
 dependencies = [
+ "ah-domain-types",
  "ah-foreign-helper",
  "ah-foreign-sqlite",
  "ah-proc-contain",
@@ -7498,6 +7499,7 @@ dependencies = [
  "ah-authenticator",
  "ah-cred-test-server",
  "ah-credentials",
+ "ah-domain-types",
  "ah-foreign-helper",
  "ah-foreign-sqlite",
  "ah-proc-contain",

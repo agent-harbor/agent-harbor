@@ -1,0 +1,42 @@
+#+TITLE: The held-sessions lookup applies no owner filter on a multi-tenant server
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-03
+  :observed_in: agent-harbor branch =hss-chat= @ eeef81b1f8
+  :area: =crates/ah-rest-server/src/handlers/session_import.rs= (=held_sessions=, =caller_identity=); specs/Fleet-Session-Archive.md §3 "Which of a host's sessions the server holds"
+  :END:
+
+* Observed
+
+  =POST /api/v1/sessions/import/held= looks keys up by
+  =(org_id, origin_node, agent, native_session_id)= only. On a
+  multi-tenant server, any =session_import= token for executor X in
+  organization O sees every import key of X in O, whichever user owns the
+  imported session. The import registration (=POST /api/v1/sessions/import=)
+  answers the same way.
+
+* Expected
+
+  For the single-owner fleet this is decided as is (agent-upgrades,
+  2026-12-03; the operator may overrule; recorded in
+  Fleet-Session-Archive.md §3): a host's import keys describe the host,
+  and the fleet has one owner. A multi-tenant hosted deployment, where
+  several users may share an executor or an organization, must decide
+  whether the lookup and the registration filter by the token's owner
+  (=owner_user_id=) before it serves imports. Follow-up for the hosted
+  tenant work (Hosted-Tenant-Isolation.md).
+
+* Evidence
+
+  - =held_sessions= and =ImportedSessions::by_key= take no owner argument.
+  - The isolation tests in =crates/ah-rest-server/tests/session_import_held_api.rs=
+    cover other executors and other tenants, not other owners of the same
+    executor.
+
+* Related
+
+  - =specs/Fleet-Session-Archive.md= §3 "Which of a host's sessions the server holds"
+  - =specs/Hosted-Tenant-Isolation.md= — the hosted tenant work that must decide it
+  - =milestones/2026-11-23-Hub-Synced-Session-Search.milestones.org= — HSS1

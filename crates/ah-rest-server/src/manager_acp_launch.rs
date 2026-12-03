@@ -188,15 +188,48 @@ impl ManagerAcpAgentStarter for AhAgentStartStarter {
                 .await
                 .map_err(|error| error.context("could not record the Manager session"))?;
         }
+        // The row was made for this launch: a launch that fails, or that the
+        // host gives up on (it bounds a start by its feed limit, and drops
+        // this future when it passes), fails it.
+        let mut unlaunched = UnlaunchedRow {
+            recorder: self.recorder.clone(),
+            session: session.clone(),
+        };
         match self.launch(&session).await {
-            Ok(started) => Ok(started),
+            Ok(started) => {
+                unlaunched.recorder = None;
+                Ok(started)
+            }
             Err(error) => {
-                // The row was made for a launch that did not happen.
-                if let Some(recorder) = &self.recorder {
+                if let Some(recorder) = unlaunched.recorder.take() {
                     recorder.close(&session, ah_rest_api_contract::SessionStatus::Failed).await;
                 }
                 Err(error)
             }
+        }
+    }
+}
+
+/// Fails the Manager session row of a launch that was cancelled before it
+/// finished, when dropped while still holding the recorder. The close runs
+/// on a task of its own, since a drop cannot wait; with no runtime left
+/// (the server is shutting down) the row stays, and the next install ends
+/// it as a leftover.
+struct UnlaunchedRow {
+    recorder: Option<Arc<dyn ManagerSessionRecorder>>,
+    session: String,
+}
+
+impl Drop for UnlaunchedRow {
+    fn drop(&mut self) {
+        let Some(recorder) = self.recorder.take() else {
+            return;
+        };
+        let session = std::mem::take(&mut self.session);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                recorder.close(&session, ah_rest_api_contract::SessionStatus::Failed).await;
+            });
         }
     }
 }
@@ -350,14 +383,12 @@ impl ManagerAcpAgent for AcpForkHostAgent {
         self.host.new_session(&self.cwd).await
     }
 
-    /// ☐ The turn's updates are not collected: `AcpForkHost::prompt` keeps
-    /// only the reply's text, so the recorder records the text and the end.
     async fn prompt(&self, session: &str, text: &str) -> anyhow::Result<AcpTurn> {
         let outcome = self.host.prompt(session, text).await?;
         Ok(AcpTurn {
             text: outcome.text,
             stop_reason: outcome.stop_reason,
-            updates: Vec::new(),
+            updates: outcome.updates,
         })
     }
 
@@ -444,13 +475,12 @@ impl ManagerAcpAgent for AgyForkAgent {
         self.host.new_session(&self.cwd).await
     }
 
-    /// ☐ The turn's updates are not collected, as for claude-code-acp.
     async fn prompt(&self, session: &str, text: &str) -> anyhow::Result<AcpTurn> {
         let outcome = self.host.prompt(session, text).await?;
         Ok(AcpTurn {
             text: outcome.text,
             stop_reason: outcome.stop_reason,
-            updates: Vec::new(),
+            updates: outcome.updates,
         })
     }
 
@@ -620,6 +650,105 @@ mod tests {
 
         let claude = starter(ManagerAcpAgentKind::ClaudeCodeAcp);
         assert_eq!(claude.acp_command_for("m-4"), "claude-code-acp");
+    }
+
+    /// Records only which sessions were opened and closed: the test is about
+    /// the starter's bookkeeping, not the store, which
+    /// `manager_acp_recorder`'s tests run against the real one.
+    #[derive(Default)]
+    struct OpenCloseRecorder {
+        opened: std::sync::Mutex<Vec<String>>,
+        closed: std::sync::Mutex<Vec<(String, ah_rest_api_contract::SessionStatus)>>,
+    }
+
+    #[async_trait]
+    impl ManagerSessionRecorder for OpenCloseRecorder {
+        async fn open_manager(&self, session: &str) -> anyhow::Result<()> {
+            self.opened.lock().unwrap().push(session.to_string());
+            Ok(())
+        }
+        async fn open_fork(&self, _: &str, _: &str) -> anyhow::Result<String> {
+            anyhow::bail!("not used")
+        }
+        async fn record_prompt(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn record_turn(&self, _: &str, _: &AcpTurn) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn close(&self, session: &str, status: ah_rest_api_contract::SessionStatus) {
+            self.closed.lock().unwrap().push((session.to_string(), status));
+        }
+        async fn events(&self, _: &str) -> anyhow::Result<Vec<ah_rest_api_contract::SessionEvent>> {
+            Ok(Vec::new())
+        }
+        async fn status(
+            &self,
+            _: &str,
+        ) -> anyhow::Result<Option<ah_rest_api_contract::SessionStatus>> {
+            Ok(None)
+        }
+        async fn subscribe(
+            &self,
+            _: &str,
+        ) -> Option<tokio::sync::broadcast::Receiver<ah_rest_api_contract::SessionEvent>> {
+            None
+        }
+        fn now_ms(&self) -> u64 {
+            0
+        }
+    }
+
+    /// A launch the host gives up on (its agent never answers `initialize`,
+    /// and the start's future is dropped at the host's limit) fails the
+    /// Manager session row it made, rather than leaving it running.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_start_the_host_gives_up_on_fails_its_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Stands in for `ah`: keeps its output open and never answers. The
+        // host kills its process group when the start is dropped.
+        let ah = dir.path().join("ah");
+        std::fs::write(&ah, "#!/bin/sh\nexec sleep 600\n").expect("script");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ah, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let recorder = Arc::new(OpenCloseRecorder::default());
+        let mut starter = starter(ManagerAcpAgentKind::ClaudeCodeAcp);
+        starter.ah = ah;
+        starter.workdir = dir.path().to_path_buf();
+        starter.feed_state_root = dir.path().join("feed");
+        starter.log_dir = dir.path().join("logs");
+        starter.recorder = Some(recorder.clone());
+        let given_up = tokio::time::timeout(Duration::from_millis(500), starter.start()).await;
+        assert!(
+            given_up.is_err(),
+            "the scripted agent never answers: {:?}",
+            given_up.map(|started| started.map(|started| started.manager_session))
+        );
+        let opened = recorder.opened.lock().unwrap().clone();
+        assert_eq!(opened.len(), 1, "the row was made before the launch");
+        // The close runs on a task of its own.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let closed = recorder.closed.lock().unwrap().clone();
+            if !closed.is_empty() {
+                assert_eq!(
+                    closed,
+                    [(
+                        opened[0].clone(),
+                        ah_rest_api_contract::SessionStatus::Failed
+                    )]
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the row was never failed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// Only claude-code-acp's sessions carry the strict MCP option.

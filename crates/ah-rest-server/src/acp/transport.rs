@@ -2923,7 +2923,10 @@ fn should_fanout_terminal_message(msg: &TaskManagerMessage) -> bool {
         | TaskManagerMessage::SessionControlAck(_)
         | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
         | TaskManagerMessage::NativeWatchVerdict(_)
-        | TaskManagerMessage::NativeFilesChanged(_) => false,
+        | TaskManagerMessage::NativeFilesChanged(_)
+        | TaskManagerMessage::EventsAcknowledged(_)
+        | TaskManagerMessage::InterruptTurn(_)
+        | TaskManagerMessage::RegisterTurnControl(_) => false,
     }
 }
 
@@ -2994,7 +2997,10 @@ fn terminal_to_params(session_id: &str, msg: &TaskManagerMessage) -> Value {
         | TaskManagerMessage::SessionControlAck(_)
         | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
         | TaskManagerMessage::NativeWatchVerdict(_)
-        | TaskManagerMessage::NativeFilesChanged(_) => json!({}),
+        | TaskManagerMessage::NativeFilesChanged(_)
+        | TaskManagerMessage::EventsAcknowledged(_)
+        | TaskManagerMessage::InterruptTurn(_)
+        | TaskManagerMessage::RegisterTurnControl(_) => json!({}),
     }
 }
 

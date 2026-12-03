@@ -48,6 +48,9 @@ pub mod proposals;
 pub mod recording;
 pub mod redaction;
 pub mod related_options;
+/// The session-driving routes the published contract declares.
+#[cfg(feature = "utoipa")]
+pub mod routes;
 pub mod sandbox_jobs;
 pub mod session_handles;
 pub mod session_lifecycle;
@@ -147,8 +150,21 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
         servers(
             (url = "http://localhost:3000", description = "Local Agent Harbor server (`ah server`)")
         ),
-        paths(),
+        paths(
+            routes::create_task,
+            routes::list_sessions,
+            routes::get_session,
+            routes::stream_session_events,
+            routes::get_session_events_history,
+            routes::prompt_session,
+            routes::respond_to_session_question,
+            routes::stop_session,
+            routes::stream_session_lifecycle,
+            routes::get_inbox,
+        ),
         components(schemas(
+            SessionLifecycleEvent,
+            SessionLifecycleKind,
             SessionStatus,
             RepoMode,
             RuntimeType,
