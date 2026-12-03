@@ -76,6 +76,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::RegisterNativeWatchSubscriber(_) => "RegisterNativeWatchSubscriber",
         TaskManagerMessage::NativeWatchVerdict(_) => "NativeWatchVerdict",
         TaskManagerMessage::NativeFilesChanged(_) => "NativeFilesChanged",
+        TaskManagerMessage::EventsAcknowledged(_) => "EventsAcknowledged",
         TaskManagerMessage::InterruptTurn(_) => "InterruptTurn",
         TaskManagerMessage::RegisterTurnControl(_) => "RegisterTurnControl",
     }
@@ -3061,6 +3062,7 @@ impl GenericLocalTaskManager {
                     | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
                     | TaskManagerMessage::NativeWatchVerdict(_)
                     | TaskManagerMessage::NativeFilesChanged(_)
+                    | TaskManagerMessage::EventsAcknowledged(_)
                     | TaskManagerMessage::InterruptTurn(_)
                     | TaskManagerMessage::RegisterTurnControl(_),
                 ) => {

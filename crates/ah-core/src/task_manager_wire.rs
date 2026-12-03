@@ -343,6 +343,15 @@ pub enum TaskManagerMessage {
     /// connection, so no recorder that predates it ever receives it.
     /// Appended last to keep every prior SSZ union selector stable.
     NativeFilesChanged(NativeFilesChangedPayload),
+    /// Daemon → an event producer that asked for acknowledgements
+    /// ([`SessionEventSeqPayload::delivery_acknowledgements_request`]): every
+    /// event the producer numbered up to `last_written_seq` is in the
+    /// session's `events.ahr`. Sent on that producer's own connection only,
+    /// so no producer that predates it ever receives it
+    /// (`specs/Auto-Daemonization.md` § "Foreground reconnection (daemon
+    /// restart)", "Delivery acknowledgements"). Appended last to keep every
+    /// prior SSZ union selector stable.
+    EventsAcknowledged(EventsAcknowledgedPayload),
     /// Daemon → a session: interrupt the agent's current turn and keep the
     /// session, as "Esc to interrupt" in the agent's own terminal does
     /// (`specs/REST-Service/API.md` § Interrupt the Current Turn). Sent on
@@ -770,6 +779,29 @@ pub struct RegisterRunnerPayload {
     pub last_event_seq: u64,
 }
 
+/// Payload of [`TaskManagerMessage::EventsAcknowledged`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct EventsAcknowledgedPayload {
+    /// The highest producer sequence number whose event the daemon has
+    /// appended to the session's `events.ahr` and flushed to the file.
+    pub last_written_seq: u64,
+}
+
+/// The sequence number of a delivery-acknowledgements request
+/// ([`SessionEventSeqPayload::delivery_acknowledgements_request`]): 0, as for
+/// the usage-timing and runner-report carriers and for the same reason. A
+/// daemon that predates carriers drops the frame unread as a duplicate; one
+/// that has them and predates this request cannot decode its body (no
+/// `SessionEvent` begins with [`DELIVERY_ACKNOWLEDGEMENTS_REQUEST_MARKER`]'s
+/// selector) and drops the frame. Neither consumes a sequence number, and
+/// neither ever sends [`TaskManagerMessage::EventsAcknowledged`].
+pub const DELIVERY_ACKNOWLEDGEMENTS_REQUEST_SEQ: u64 = 0;
+
+/// The body of a delivery-acknowledgements request. Its first byte, `0xff`,
+/// is no SSZ union selector `SessionEvent` uses, so a reader that decodes it
+/// as an event fails and drops it rather than storing anything.
+pub const DELIVERY_ACKNOWLEDGEMENTS_REQUEST_MARKER: &[u8] = b"\xffah-delivery-acknowledgements-v1";
+
 /// Payload for the M9 sequence-numbered SessionEvent. `seq` is the
 /// recorder-assigned monotonic counter; `event_bytes` is the SSZ-encoded
 /// `SessionEvent`. We carry the event as bytes (not the typed
@@ -834,6 +866,22 @@ impl SessionEventSeqPayload {
                 timestamp: timestamp_ms,
             }),
         )
+    }
+
+    /// The frame a producer sends right after registering to ask the daemon
+    /// for [`TaskManagerMessage::EventsAcknowledged`] on this connection
+    /// (numbered [`DELIVERY_ACKNOWLEDGEMENTS_REQUEST_SEQ`]).
+    pub fn delivery_acknowledgements_request() -> Self {
+        Self {
+            seq: DELIVERY_ACKNOWLEDGEMENTS_REQUEST_SEQ,
+            event_bytes: DELIVERY_ACKNOWLEDGEMENTS_REQUEST_MARKER.to_vec(),
+        }
+    }
+
+    /// Whether this frame is [`Self::delivery_acknowledgements_request`].
+    pub fn is_delivery_acknowledgements_request(&self) -> bool {
+        self.seq == DELIVERY_ACKNOWLEDGEMENTS_REQUEST_SEQ
+            && self.event_bytes == DELIVERY_ACKNOWLEDGEMENTS_REQUEST_MARKER
     }
 
     /// Wrap a typed `SessionEvent` with a sequence number.
@@ -2731,17 +2779,14 @@ mod tests {
     async fn turn_interrupt_frames_are_appended_and_round_trip() {
         use ssz::Encode;
         let mut log = WireFailureLog::new("turn-interrupt-frames");
-        let last_before = TaskManagerMessage::NativeFilesChanged(NativeFilesChangedPayload {
-            version: NATIVE_WATCH_VERSION_CURRENT,
-            rescan: 0,
-            paths: vec![b"a".to_vec()],
-            kinds: vec![NATIVE_FILE_CHANGE_DATA],
+        let last_before = TaskManagerMessage::EventsAcknowledged(EventsAcknowledgedPayload {
+            last_written_seq: 1,
         });
         let interrupt = TaskManagerMessage::InterruptTurn(INTERRUPT_TURN_CURRENT);
         let register = TaskManagerMessage::RegisterTurnControl(b"session-1".to_vec());
         let base = last_before.as_ssz_bytes()[0];
         log.record(format!(
-            "native_files_changed={base} interrupt={} register={}",
+            "events_acknowledged={base} interrupt={} register={}",
             interrupt.as_ssz_bytes()[0],
             register.as_ssz_bytes()[0]
         ));
@@ -2765,6 +2810,71 @@ mod tests {
     /// spec introduces them, so every earlier selector keeps its byte; each
     /// round-trips with its fields, and a payload that is not UTF-8 reads back
     /// lossily rather than failing the decode.
+    /// `specs/Auto-Daemonization.md` § "Delivery acknowledgements": the
+    /// acknowledgement is appended after every message that exists, and
+    /// round-trips; the producer's request is a frame numbered 0 whose body
+    /// no reader decodes as an event, so a daemon that predates it drops it
+    /// whether or not it knows carriers.
+    #[tokio::test]
+    async fn delivery_acknowledgements_are_appended_and_their_request_is_never_an_event() {
+        use ssz::Encode;
+        let mut log = WireFailureLog::new("delivery-acknowledgements");
+        let native = TaskManagerMessage::NativeFilesChanged(NativeFilesChangedPayload {
+            version: NATIVE_WATCH_VERSION_CURRENT,
+            rescan: 0,
+            paths: Vec::new(),
+            kinds: Vec::new(),
+        });
+        let ack = TaskManagerMessage::EventsAcknowledged(EventsAcknowledgedPayload {
+            last_written_seq: 91_655_739,
+        });
+        log.record(format!(
+            "native={} ack={}",
+            native.as_ssz_bytes()[0],
+            ack.as_ssz_bytes()[0]
+        ));
+        assert_eq!(
+            ack.as_ssz_bytes()[0],
+            native.as_ssz_bytes()[0] + 1,
+            "the acknowledgement is appended after every message that exists"
+        );
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        ack.write_to(&mut writer).await.expect("write acknowledgement");
+        assert_eq!(
+            TaskManagerMessage::read_from(&mut reader).await.expect("read acknowledgement"),
+            ack
+        );
+
+        let request = SessionEventSeqPayload::delivery_acknowledgements_request();
+        assert_eq!(request.seq, DELIVERY_ACKNOWLEDGEMENTS_REQUEST_SEQ);
+        assert_eq!(
+            request.seq, USAGE_TIMING_CARRIER_SEQ,
+            "numbered like every carrier"
+        );
+        assert!(request.is_delivery_acknowledgements_request());
+        assert!(
+            request.decode_events().is_err(),
+            "a carrier-aware daemon that predates the request must fail to decode it"
+        );
+        let event = SessionEvent::status(ah_rest_api_contract::SessionStatus::Running, 1);
+        assert!(!SessionEventSeqPayload::new(0, &event).is_delivery_acknowledgements_request());
+        assert!(
+            !SessionEventSeqPayload {
+                seq: 1,
+                event_bytes: DELIVERY_ACKNOWLEDGEMENTS_REQUEST_MARKER.to_vec()
+            }
+            .is_delivery_acknowledgements_request(),
+            "only a frame numbered 0 is the request"
+        );
+        let frame = TaskManagerMessage::SessionEventSeq(request.clone());
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        frame.write_to(&mut writer).await.expect("write request");
+        assert_eq!(
+            TaskManagerMessage::read_from(&mut reader).await.expect("read request"),
+            frame
+        );
+    }
+
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn upgrade_frames_are_appended_and_round_trip() {

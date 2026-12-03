@@ -1192,6 +1192,11 @@ impl AmbiguousSessionPath {
 /// The routes under `/api/v1/sessions/` whose first segment is not a session.
 const STATIC_SESSION_SEGMENTS: [&str; 2] = ["resolve", "import"];
 
+/// The static routes two segments deep under `/api/v1/sessions/`, whose first
+/// segment is no session reference either: the held lookup of the import
+/// (`POST /api/v1/sessions/import/held`).
+const STATIC_SESSION_PATHS: [&str; 1] = ["import/held"];
+
 /// The routes under `/api/v1/sessions/{id}` through which a machine
 /// addresses its session by the id it chose: its registration and its
 /// recording uploads (a daemon resumes an upload from what `append`
@@ -1222,6 +1227,9 @@ fn is_plain_path_segment(id: &str) -> bool {
 /// that must see the id exactly as sent ([`ID_AS_SENT_TAILS`]).
 fn session_path_reference(path: &str) -> Option<(String, &str)> {
     let rest = path.strip_prefix("/api/v1/sessions/")?;
+    if STATIC_SESSION_PATHS.contains(&rest) {
+        return None;
+    }
     let (segment, tail) = match rest.find('/') {
         Some(at) => (&rest[..at], &rest[at..]),
         None => (rest, ""),
@@ -1400,6 +1408,7 @@ mod tests {
             format!("/api/v1/sessions/{uuid}.corner-cases/logs"),
             "/api/v1/sessions/resolve".to_string(),
             "/api/v1/sessions/import".to_string(),
+            "/api/v1/sessions/import/held".to_string(),
             "/api/v1/sessions/s-1/direct".to_string(),
             "/api/v1/sessions/s-1/recording/append".to_string(),
             "/api/v1/sessions".to_string(),

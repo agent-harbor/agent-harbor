@@ -96,6 +96,73 @@ enum ConnectionEnd {
     /// The stream ended (its consumer went away, or an error was already
     /// forwarded to it). Nothing more to do.
     Finished,
+    /// A following stream's connection ended at the server's clean end of
+    /// stream (`eof`), unforwarded, so the owner can resume it
+    /// ([`SessionEventStream::follow`]).
+    Ended,
+}
+
+/// What a following stream ([`SessionEventStream::follow`]) knows of the
+/// events it passed, to resume after them.
+#[derive(Debug, Default)]
+struct Follow {
+    /// The SSE id to resume after (`Last-Event-ID`): the last event's id,
+    /// or the id a `lagged` frame named as the resume point.
+    resume_after: Option<String>,
+    /// The connection's last frame was `lagged`: the server ended the follow
+    /// and named where to resume (`after: null` names the start).
+    lagged: bool,
+    /// Session events this connection delivered.
+    delivered: usize,
+    /// A terminal status was delivered: the session's stream is over.
+    terminal: bool,
+}
+
+/// The `lagged` SSE event the hub sends when a follower fell behind or the
+/// session's topic stopped serving followers (specs/REST-Service/API.md).
+const LAGGED_SSE_EVENT: &str = "lagged";
+
+/// A following stream's pause before it resumes: this, doubled for each
+/// clean end in a row that delivered nothing and carried no `lagged` frame,
+/// up to [`FOLLOW_RESUME_MAX`]. (Short in this crate's tests.)
+const FOLLOW_RESUME_BASE: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(5)
+} else {
+    std::time::Duration::from_millis(250)
+};
+
+/// The longest pause between a following stream's resumes: a running
+/// session that the hub keeps ending empty-handed (a quiet agent while the
+/// session's topic serves followers from history) is asked again this often.
+const FOLLOW_RESUME_MAX: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(160)
+} else {
+    std::time::Duration::from_secs(8)
+};
+
+/// Clean ends in a row with nothing new after which a following stream
+/// resumes only every [`FOLLOW_RESUME_IDLE`].
+const FOLLOW_IDLE_AFTER: u32 = 5;
+
+/// The pause between a following stream's resumes once the server has ended
+/// it [`FOLLOW_IDLE_AFTER`] times in a row with nothing new. Each resume
+/// costs the hub a read of the session's whole history (its legacy stream
+/// loads it before skipping to the cursor), so a session that stays quiet
+/// is asked rarely: a long-idle session, or one whose host died while the
+/// hub still shows it running.
+const FOLLOW_RESUME_IDLE: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(200)
+} else {
+    std::time::Duration::from_secs(60)
+};
+
+/// The pause before a following stream's resume after `empty_ends` clean
+/// ends in a row with nothing new.
+fn follow_resume_pause(empty_ends: u32) -> std::time::Duration {
+    if empty_ends > FOLLOW_IDLE_AFTER {
+        return FOLLOW_RESUME_IDLE;
+    }
+    FOLLOW_RESUME_BASE.saturating_mul(1u32 << empty_ends).min(FOLLOW_RESUME_MAX)
 }
 
 impl SessionEventStream {
@@ -129,7 +196,40 @@ impl SessionEventStream {
             None => format!("/api/v1/sessions/{}/events", session_id),
         };
         let url = client.base_url().join(&path).map_err(RestClientError::from)?;
-        Self::connect_url(client, url).await
+        Self::connect_url(client, url, false).await
+    }
+
+    /// [`Self::connect_after`] for a follower that must not lose the session's
+    /// events when the server ends its stream: the CLI's live views
+    /// (`ah agent status --follow`, `ah session view`, the ACP bridge, the
+    /// TUI over REST).
+    ///
+    /// When the server ends a connection cleanly (`eof`), the stream connects
+    /// again with `Last-Event-ID` set to the last event's id, or to the id a
+    /// `lagged` frame named as its resume point (a hub whose session topic
+    /// stopped serving followers ends the stream that way). A `lagged` frame
+    /// with no id (`{"after": null}`: nothing passed yet) resumes from the
+    /// caller's `after`. The hub resumes after that id, so the events
+    /// continue with none lost and none repeated.
+    ///
+    /// It stops, closing the stream, only after a terminal status (the
+    /// session is over). While the session runs it keeps resuming, however
+    /// often the server ends empty-handed (until the hub's fix, a session
+    /// whose topic serves followers from history may end each quiet stream),
+    /// pausing [`follow_resume_pause`] between resumes, at most
+    /// [`FOLLOW_RESUME_MAX`]. Refusals (a `404`, a refused credential) and
+    /// other errors end it as they end [`Self::connect_after`].
+    pub async fn follow(
+        client: &RestClient,
+        session_id: &str,
+        after: Option<usize>,
+    ) -> RestClientResult<Self> {
+        let path = match after {
+            Some(after) => format!("/api/v1/sessions/{}/events?after={}", session_id, after),
+            None => format!("/api/v1/sessions/{}/events", session_id),
+        };
+        let url = client.base_url().join(&path).map_err(RestClientError::from)?;
+        Self::connect_url(client, url, true).await
     }
 
     /// A session-event stream that resumes after the event whose SSE id is
@@ -160,7 +260,7 @@ impl SessionEventStream {
                 query.append_pair("kinds", &kinds.join(","));
             }
         }
-        Self::connect_url(client, url).await
+        Self::connect_url(client, url, false).await
     }
 
     /// The events with their SSE ids.
@@ -168,14 +268,19 @@ impl SessionEventStream {
         IdentifiedSessionEventStream(self)
     }
 
-    /// [`Self::connect_after`]'s connection, renewal and forwarding, for `url`.
-    async fn connect_url(client: &RestClient, url: url::Url) -> RestClientResult<Self> {
+    /// [`Self::connect_after`]'s connection, renewal and forwarding, for `url`;
+    /// with `follow`, also [`Self::follow`]'s resumes.
+    async fn connect_url(
+        client: &RestClient,
+        url: url::Url,
+        follow: bool,
+    ) -> RestClientResult<Self> {
         // The first connection is prepared here, so a credential known to be
         // expired that cannot be renewed, or one that cannot be rendered as a
         // header, fails this call rather than the stream's first item.
         client.ensure_fresh_credential().await?;
         let auth = client.effective_auth();
-        let first = authenticated_source(&url, &auth)?;
+        let first = authenticated_source(&url, &auth, None)?;
 
         let client = client.clone();
         let (tx, rx) = mpsc::channel(32);
@@ -185,10 +290,58 @@ impl SessionEventStream {
             let mut source = first;
             let mut presented = auth.method;
             let mut renewed = false;
+            let mut tracker = follow.then(Follow::default);
+            let mut empty_ends = 0u32;
             loop {
-                let message = match forward_events(source, &tx, &task_state).await {
+                let end = forward_events(source, &tx, &task_state, tracker.as_mut()).await;
+                let message = match end {
                     ConnectionEnd::Finished => return,
                     ConnectionEnd::Unauthorized(message) => message,
+                    ConnectionEnd::Ended => {
+                        let Some(follow) = tracker.as_mut() else {
+                            return;
+                        };
+                        if follow.terminal {
+                            return;
+                        }
+                        if follow.lagged || follow.delivered > 0 {
+                            empty_ends = 0;
+                        } else {
+                            empty_ends = empty_ends.saturating_add(1);
+                        }
+                        // A pause before each resume, longer while the
+                        // server keeps ending empty-handed.
+                        tokio::time::sleep(follow_resume_pause(empty_ends)).await;
+                        if tx.is_closed() {
+                            return;
+                        }
+                        follow.lagged = false;
+                        follow.delivered = 0;
+                        let resume = follow.resume_after.clone();
+                        let next = match client.ensure_fresh_credential().await {
+                            Ok(()) => {
+                                let auth = client.effective_auth();
+                                let next = authenticated_source(
+                                    &resume_url(&url, resume.as_deref()),
+                                    &auth,
+                                    resume,
+                                );
+                                presented = auth.method;
+                                next
+                            }
+                            Err(err) => Err(err),
+                        };
+                        match next {
+                            Ok(next) => {
+                                source = next;
+                                continue;
+                            }
+                            Err(err) => {
+                                let _ = tx.send(Err(err)).await;
+                                return;
+                            }
+                        }
+                    }
                 };
                 // Renew once per stream, naming the credential the refused
                 // request actually carried, so a renewal shared by concurrent
@@ -202,7 +355,14 @@ impl SessionEventStream {
                     Ok(true) => {
                         renewed = true;
                         let auth = client.effective_auth();
-                        match authenticated_source(&url, &auth) {
+                        // A follower refused on a resume resumes from the
+                        // same point once renewed.
+                        let resume = tracker.as_ref().and_then(|f| f.resume_after.clone());
+                        match authenticated_source(
+                            &resume_url(&url, resume.as_deref()),
+                            &auth,
+                            resume,
+                        ) {
                             Ok(next) => {
                                 source = next;
                                 presented = auth.method;
@@ -273,7 +433,7 @@ impl SessionEventStream {
         let task_state = Arc::clone(&state);
         let handle = tokio::spawn(async move {
             if let ConnectionEnd::Unauthorized(message) =
-                forward_events(source, &tx, &task_state).await
+                forward_events(source, &tx, &task_state, None).await
             {
                 let _ = tx.send(Err(RestClientError::Sse(message))).await;
             }
@@ -288,10 +448,18 @@ impl SessionEventStream {
 }
 
 /// An eventsource client for `url` that presents `auth`'s headers; the
-/// generic session-event route authenticates via headers.
-fn authenticated_source(url: &url::Url, auth: &AuthConfig) -> RestClientResult<impl Client> {
+/// generic session-event route authenticates via headers. `last_event_id`
+/// is sent as `Last-Event-ID` (a following stream's resume).
+fn authenticated_source(
+    url: &url::Url,
+    auth: &AuthConfig,
+    last_event_id: Option<String>,
+) -> RestClientResult<impl Client> {
     let mut builder =
         ClientBuilder::for_url(url.as_str()).map_err(|e| RestClientError::Sse(e.to_string()))?;
+    if let Some(id) = last_event_id {
+        builder = builder.last_event_id(id);
+    }
     let headers = auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
     for (name, value) in headers.iter() {
         if let Ok(val) = value.to_str() {
@@ -389,8 +557,34 @@ pub fn session_event_connector(url: &str) -> HttpsConnector<HttpConnector> {
     connector_over(roots)
 }
 
+/// The URL a following stream resumes on: `url` when there is no id to
+/// resume after (the caller's own cursor), else `url` without its cursor
+/// queries, since the server prefers a query cursor (`from`, `after`) over
+/// `Last-Event-ID`. Other queries (`kinds`) are kept.
+fn resume_url(url: &url::Url, resume_after: Option<&str>) -> url::Url {
+    if resume_after.is_none() {
+        return url.clone();
+    }
+    let kept: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(name, _)| name != "after" && name != "from")
+        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+        .collect();
+    let mut resumed = url.clone();
+    resumed.set_query(None);
+    if !kept.is_empty() {
+        resumed.query_pairs_mut().extend_pairs(kept);
+    }
+    resumed
+}
+
 /// Decode `session` SSE frames from one eventsource connection into `tx`
 /// until the connection or its consumer ends.
+///
+/// With `follow` (a following stream), the server's clean end (`eof`) is
+/// not forwarded but handed back ([`ConnectionEnd::Ended`]), and `follow`
+/// records where to resume: each delivered event's id, and the id a
+/// `lagged` frame names.
 ///
 /// A `401` answer is handed back unforwarded
 /// ([`ConnectionEnd::Unauthorized`]) so the owner can renew the credential;
@@ -401,6 +595,7 @@ async fn forward_events(
     source: impl Client,
     tx: &mpsc::Sender<Result<IdentifiedSessionEvent, RestClientError>>,
     state: &Mutex<StreamState>,
+    mut follow: Option<&mut Follow>,
 ) -> ConnectionEnd {
     let mut stream = source.stream();
     while let Some(event) = stream.next().await {
@@ -420,6 +615,17 @@ async fn forward_events(
                 lock_state(state).connected = true;
             }
             Ok(SSE::Event(ev)) => {
+                if ev.event_type == LAGGED_SSE_EVENT {
+                    if let Some(follow) = follow.as_deref_mut() {
+                        // The resume point the server named, if any; with
+                        // none (`after: null`), the last id passed stands.
+                        if let Some(id) = ev.id.filter(|id| !id.is_empty()) {
+                            follow.resume_after = Some(id);
+                        }
+                        follow.lagged = true;
+                    }
+                    continue;
+                }
                 // Default event type is "message"; server uses "session"
                 if ev.event_type != "session" && !ev.event_type.is_empty() {
                     continue;
@@ -430,6 +636,16 @@ async fn forward_events(
                             id: ev.id.filter(|id| !id.is_empty()),
                             event: parsed,
                         };
+                        if let Some(follow) = follow.as_deref_mut() {
+                            if identified.id.is_some() {
+                                follow.resume_after.clone_from(&identified.id);
+                            }
+                            follow.lagged = false;
+                            follow.delivered += 1;
+                            if let SessionEvent::Status(status) = &identified.event {
+                                follow.terminal = status.status.is_terminal();
+                            }
+                        }
                         if tx.send(Ok(identified)).await.is_err() {
                             return ConnectionEnd::Finished;
                         }
@@ -450,6 +666,10 @@ async fn forward_events(
                     "unexpected response: {}",
                     response.status()
                 ));
+            }
+            // The server ended the stream cleanly: a follower resumes.
+            Err(eventsource_client::Error::Eof) if follow.is_some() => {
+                return ConnectionEnd::Ended;
             }
             Err(err) => {
                 let _ = tx.send(Err(RestClientError::Sse(err.to_string()))).await;
@@ -588,6 +808,264 @@ mod tests {
             );
         }
         assert_one_root_load(&hits, ATTEMPTS);
+    }
+
+    /// One connection of [`scripted_server`]: how many events after the
+    /// request's cursor it sends, then whether it ends with a `lagged` frame
+    /// (and the id that frame names, if any).
+    #[derive(Clone, Copy)]
+    struct Connection {
+        events: usize,
+        lagged: Option<Option<u64>>,
+    }
+
+    /// The cursor each request carried: its `after`/`from` query and its
+    /// `Last-Event-ID` header.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct Request {
+        query_cursor: Option<String>,
+        last_event_id: Option<String>,
+    }
+
+    /// The session's events, ids 1.. : running, running, completed.
+    fn session_event_json(id: u64) -> String {
+        let status = if id == 3 { "completed" } else { "running" };
+        format!(r#"{{"type":"status","status":"{status}","timestamp":{id}}}"#)
+    }
+
+    /// A local server holding a session of three events (ids 1, 2, 3) that
+    /// resumes each request after its cursor, as the hub does (a query
+    /// cursor wins over `Last-Event-ID`), and ends its connections as
+    /// `script` says (the last entry repeats). A client that resumes from
+    /// the wrong place gets events again, or misses them.
+    async fn scripted_server(
+        script: Vec<Connection>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<Request>>>) {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<Request>::new()));
+        let seen = requests.clone();
+        let app = Router::new().route(
+            "/api/v1/sessions/:id/events",
+            get(
+                move |axum::extract::Query(query): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >,
+                      headers: axum::http::HeaderMap| {
+                    let request = Request {
+                        query_cursor: query.get("from").or(query.get("after")).cloned(),
+                        last_event_id: headers
+                            .get("last-event-id")
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_string),
+                    };
+                    let index = {
+                        let mut seen = seen.lock().unwrap();
+                        seen.push(request.clone());
+                        seen.len() - 1
+                    };
+                    let plan = script[index.min(script.len() - 1)];
+                    async move {
+                        let after: u64 = request
+                            .query_cursor
+                            .or(request.last_event_id)
+                            .and_then(|cursor| cursor.parse().ok())
+                            .unwrap_or(0);
+                        let mut body = String::new();
+                        for id in (after + 1..=3).take(plan.events) {
+                            body.push_str(&format!(
+                                "event: session\nid: {id}\ndata: {}\n\n",
+                                session_event_json(id)
+                            ));
+                        }
+                        if let Some(named) = plan.lagged {
+                            body.push_str("event: lagged\n");
+                            match named {
+                                Some(id) => body.push_str(&format!(
+                                    "id: {id}\ndata: {{\"after\":\"{id}\"}}\n\n"
+                                )),
+                                None => body.push_str("data: {\"after\":null}\n\n"),
+                            }
+                        }
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                            body,
+                        )
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+        (format!("http://{addr}"), requests)
+    }
+
+    /// The timestamps (the session's event ids) a follower of `url`'s session
+    /// passes on until its stream closes, the follow starting at `after`.
+    async fn followed(url: &str, after: Option<usize>) -> Vec<u64> {
+        let client = RestClient::from_url(url, AuthConfig::default()).expect("client");
+        let mut stream = SessionEventStream::follow(&client, "s-1", after).await.expect("connect");
+        let mut passed = Vec::new();
+        loop {
+            let item = tokio::time::timeout(std::time::Duration::from_secs(20), stream.next())
+                .await
+                .expect("the stream ends within the timeout");
+            match item {
+                Some(Ok(SessionEvent::Status(status))) => passed.push(status.timestamp),
+                Some(Ok(other)) => panic!("unexpected event {other:?}"),
+                Some(Err(error)) => panic!("the follower ended in an error: {error}"),
+                None => return passed,
+            }
+        }
+    }
+
+    /// Issue 2026-12-03 (a REST-created session's live events stream ends in
+    /// one lagged frame when its recording is uploaded): the hub ends the
+    /// stream with `lagged {"after": null}` before passing any event. The
+    /// follower connects again from its own start and passes every event
+    /// once, closing after the terminal status.
+    #[tokio::test]
+    async fn a_follower_resumes_after_a_lagged_end_that_names_no_event() {
+        let (url, requests) = scripted_server(vec![
+            Connection {
+                events: 0,
+                lagged: Some(None),
+            },
+            Connection {
+                events: 3,
+                lagged: None,
+            },
+        ])
+        .await;
+        let passed = followed(&url, None).await;
+        assert_eq!(
+            passed,
+            vec![1, 2, 3],
+            "the follower kept the session's events across the server's end: none lost, none repeated"
+        );
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![Request::default(), Request::default()],
+            "it resumed from its own start, nothing having passed"
+        );
+    }
+
+    /// A clean end mid-session (no `lagged` frame): the follower resumes
+    /// with `Last-Event-ID` set to the last event it passed, without its
+    /// first cursor (`?after=0`, which the server would prefer).
+    #[tokio::test]
+    async fn a_follower_resumes_after_a_clean_end_from_its_last_event() {
+        let (url, requests) = scripted_server(vec![
+            Connection {
+                events: 2,
+                lagged: None,
+            },
+            Connection {
+                events: 3,
+                lagged: None,
+            },
+        ])
+        .await;
+        let passed = followed(&url, Some(0)).await;
+        assert_eq!(
+            passed,
+            vec![1, 2, 3],
+            "the follower kept the session's events across the server's end: none lost, none repeated"
+        );
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "one resume: {requests:?}");
+        assert_eq!(
+            requests[1],
+            Request {
+                query_cursor: None,
+                last_event_id: Some("2".to_string())
+            },
+            "it resumed after the last event it passed"
+        );
+    }
+
+    /// A `lagged` end that names its resume point (the legacy position of
+    /// the last event passed): the follower resumes there.
+    #[tokio::test]
+    async fn a_follower_resumes_where_a_lagged_end_says() {
+        let (url, requests) = scripted_server(vec![
+            Connection {
+                events: 1,
+                lagged: Some(Some(1)),
+            },
+            Connection {
+                events: 3,
+                lagged: None,
+            },
+        ])
+        .await;
+        let passed = followed(&url, None).await;
+        assert_eq!(
+            passed,
+            vec![1, 2, 3],
+            "the follower kept the session's events across the server's end: none lost, none repeated"
+        );
+        assert_eq!(
+            requests.lock().unwrap()[1].last_event_id.as_deref(),
+            Some("1"),
+            "it resumed at the id the lagged frame named"
+        );
+    }
+
+    /// A running session whose quiet stream the hub ends again and again
+    /// with nothing new (until the hub's fix, a session whose topic serves
+    /// followers from history): the follower keeps resuming, and gets the
+    /// event that comes after six empty ends.
+    #[tokio::test]
+    async fn a_follower_keeps_resuming_a_running_session_that_ends_empty() {
+        let mut script = vec![Connection {
+            events: 1,
+            lagged: None,
+        }];
+        script.extend(std::iter::repeat_n(
+            Connection {
+                events: 0,
+                lagged: None,
+            },
+            6,
+        ));
+        script.push(Connection {
+            events: 3,
+            lagged: None,
+        });
+        let (url, requests) = scripted_server(script).await;
+        let passed = followed(&url, None).await;
+        assert_eq!(
+            passed,
+            vec![1, 2, 3],
+            "the follower kept the session's events across the server's end: none lost, none repeated"
+        );
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(
+            requests.len(),
+            8,
+            "the first connection, six empty ones, the last"
+        );
+        assert!(
+            requests[1..]
+                .iter()
+                .all(|request| request.last_event_id.as_deref() == Some("1")),
+            "each resume after the last event passed: {requests:?}"
+        );
+    }
+
+    /// The pause between resumes doubles while the server keeps ending
+    /// empty-handed, up to its cap, and becomes the idle pause once the
+    /// session has stayed quiet for [`FOLLOW_IDLE_AFTER`] ends.
+    #[test]
+    fn the_resume_pause_doubles_up_to_its_cap_then_idles() {
+        assert_eq!(follow_resume_pause(0), FOLLOW_RESUME_BASE);
+        assert_eq!(follow_resume_pause(1), FOLLOW_RESUME_BASE * 2);
+        assert_eq!(follow_resume_pause(FOLLOW_IDLE_AFTER), FOLLOW_RESUME_MAX);
+        assert_eq!(
+            follow_resume_pause(FOLLOW_IDLE_AFTER + 1),
+            FOLLOW_RESUME_IDLE
+        );
+        assert_eq!(follow_resume_pause(u32::MAX), FOLLOW_RESUME_IDLE);
     }
 
     /// Verifies that SessionEvent JSON can be correctly deserialized into the Status variant

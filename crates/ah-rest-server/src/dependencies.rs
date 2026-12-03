@@ -246,12 +246,13 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// (`20261126001300_vcs_activity_metrics`), author registry
 /// (`20261127000100_vcs_activity_authors`) and forge import lookups
 /// (`20261127000200_vcs_activity_forge_import`), which only a single-tenant daemon
-/// or server keeps (a multi-tenant server refuses to run the consumer). The
-/// feed log itself has hosted
+/// or server keeps (a multi-tenant server refuses to run the consumer), and
+/// the inbox cursors (`20261202000200_inbox_cursors`), whose routes answer 404
+/// on a multi-tenant server. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 54] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 55] = [
     "agents",
     "runtimes",
     "operations",
@@ -306,6 +307,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 54] = [
     "vcs_author_features",
     "vcs_forge_lookups",
     "extension_owner_grants",
+    "inbox_cursors",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and

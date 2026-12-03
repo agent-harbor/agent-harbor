@@ -123,3 +123,396 @@ searching only session titles.
   page.
 - _Observed by:_ the HSS4 Playwright test: each combination focuses the box
   with the stated scope; neither fires while typing in another field.
+
+## The search box (HSS4)
+
+☐ Proposed by the HSS4 implementation (2026-12-03), for the operator's
+review: what HSS-AREQ5 to HSS-AREQ9 leave to the implementation. Implemented
+in `webui/shared/src/components/task-details/SessionSearchBox.tsx` and
+`webui/shared/src/lib/session-search-results.ts`.
+
+### Where the box is
+
+- The box is the top bar's search box, in the upper right (HSS-AREQ7), on
+  every page that has one: the dashboard (the shell's bar, as on every page in
+  the app shell), task details, where the storybook draws it
+  (`shell-top-bar--search-completions`), the home and Manager conversation
+  pages and the workspace index. It is one component, so the HSS-AREQ9
+  shortcuts work on each of these pages. It is the filter box of
+  [WHOME-AREQ9](WebUI-PRD.md#whome-areq9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help)
+  in the sense of HSS-AREQ5: the same box component as the sidebars' filter
+  boxes, at the bar's 28 px height, with the `?` menu, the `?key:` alias, the
+  placeholder ending "Type ? for help" and the one background token
+  (`--surface-input`).
+- The equal-top-edges check of RS-AREQ19 is between the two sidebars' filter
+  boxes. It applies where both exist (task details). The dashboard has no
+  right sidebar panel, so it has one sidebar filter box.
+- The box replaced the earlier top bar search (`TopBarSearch`) on each of
+  these pages. What that search found and the box's sources do not cover is
+  kept as a page's own kind (below): the tree's Manager conversations, and the
+  workspace's documents on task details.
+
+### Kinds of item
+
+_Decision:_ each kind of item is served by a source that names the catalogue
+`items` value it serves (`sessions` today; `issues` and `milestones` with
+HSS8). Which sources a query reaches follows from the catalogue alone:
+
+- with a scope key, only the kinds its scope keys name (several scope keys
+  are alternatives);
+- a filter whose key applies to one kind (`agent:`, sessions) keeps only that
+  kind; a key of `all` items keeps every kind of the catalogue;
+- a page's own kind that the catalogue does not name answers free text alone,
+  with no scope and no filter. These are the Manager conversations of the left
+  sidebar's tree (on the shell's bar, the home and conversation pages and the
+  workspace index) and, on task details, the workspace's documents (its
+  semantic index), which the bar's search served before HSS4. The tree's
+  sessions, which the earlier search on those pages also listed, come from the
+  hub's session search instead.
+
+Adding a kind adds a source and, for a new scope, a catalogue entry; the box
+does not change.
+
+### What the box sends
+
+- `GET /api/v1/search/sessions?q=<query>&limit=20`. `q` is the query's valid
+  terms in canonical form, in the order typed and one space apart: a sigil or
+  `?key:` term written out as `key:value`, a pending `?` dropped, a term with
+  an error left out (the "Errors" rule below). `?host:x` and `host:x` send the
+  same request.
+- Nothing is sent while the query has no valid term (a lone `?`), and a query
+  whose canonical form equals the last one sent is not sent again. A newer
+  query cancels the request of an older one.
+- The hub's parse is authoritative. Until the backend work after SDS30 lands,
+  the hub reads `q` as free text.
+
+### The hits
+
+- The hits drop down under the box (no modal, the operator 2026-11-19), in a
+  group per kind with the kind's name as its heading, in the sources' order.
+  Each hit has its kind as a tag.
+- A session hit shows its title (a link to `/tasks/<session id>`), its excerpt
+  (the hub's `matched_snippet`), and badges for its source, host and agent,
+  and a **Recording** link to `GET /api/v1/sessions/<id>/recording` for a
+  session the hub holds. A native session found in place has no recording
+  link.
+- The source badge uses the `source:` key's values: `imported` for a hit that
+  carries native provenance (a native session id or file) or is a native
+  session found in place, else `native`. The host badge is the hit's host
+  name, or else the executor it ran on (`local` for the hub itself). Once the
+  hub reports the `chat` and `browser` sources, the badge shows them.
+- A kind whose search fails shows its error line. The other kinds still show
+  their hits. "No matches" is shown when no kind has a hit and not every kind
+  failed. "Searching…" shows while the hub has not answered.
+- While the completion menu is open it owns ↑, ↓, Enter, Tab and Esc. Else ↑
+  and ↓ move through the hits, Enter opens the active one, Esc closes the
+  hits, and a second Esc leaves the box.
+
+### Keys and values
+
+- Ctrl+K / ⌘K focuses the box and selects its text, so what is typed next
+  replaces it and has no scope. Ctrl+Shift+K / ⌘+Shift+K replaces the text with
+  `title:` and puts the caret after it. Nothing is searched until more is
+  typed. Both keys also work with the focus in the box itself. "Another field"
+  (HSS-AREQ9) is an `input`, `textarea`, `select`, an editable element, or the
+  terminal. The keys are listed in the settings page's Keyboard Shortcuts
+  table and in the status bar's All shortcuts list, from one registry
+  (`webui/shared/src/lib/search-shortcuts.ts`).
+- After `key:` the menu completes values from the hub's existing endpoints:
+  `agent:` the agent types (`GET /api/v1/agents`), `host:` the registered
+  executors (`GET /api/v1/executors`), `repo:` the indexed repositories
+  (`GET /api/v1/repos`). `source:` and the other enumerations come from the
+  catalogue. A failed read leaves its key without values.
+- Not served yet: no endpoint lists the hosts, agents and repositories of the
+  _indexed_ sessions (as `GET /api/v1/chat-history/facets` does for the
+  history). A host that only imported sessions and is not a registered
+  executor is not offered. Such an endpoint is backend work after SDS30.
+- The placeholder names the kinds the box searches and ends with "Type ? for
+  help" ("Search sessions, docs… Type ? for help" on task details).
+
+## The session-search query language (HSS2)
+
+☐ Proposed by the HSS2 implementation (2026-12-02), for the operator's
+review. It records the decisions HSS-AREQ6 to HSS-AREQ8 and the plan leave
+open; each is marked _Decision_ so a reviewer can find them. Implemented:
+the parser and the key catalogue (`crates/ah-search-query`) and the WebUI's
+completion over the same catalogue
+(`webui/shared/src/lib/session-search-query.ts`). Not yet implemented: the
+search backend, which waits for SDS30 (see the plan's "Ordering with SDS30").
+
+The session search speaks the shared filter language of
+[Encrypted-Chat-History-Database.md → "Filter language and advanced search in the history sidebar"](Encrypted-Chat-History-Database.md#-filter-language-and-advanced-search-in-the-history-sidebar)
+and its
+[2026-11-19 amendment](Encrypted-Chat-History-Database.md#filter-language-shortcuts).
+It extends that language; it does not fork it. The tokenizer, the value
+syntax, the sigils, `-` before a filter, the `?` key menu and the `?key:`
+alias are the amendment's, unchanged. This section adds the session search's
+keys, its scopes and its text operators.
+
+### What the amendment's language lacks for session search
+
+The language as the amendment leaves it, and what session search needs on
+top:
+
+| Area           | In the language today                                                                                                                                                                            | Session search needs                                                                                                                       |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Keys           | History: `kind`, `provider`, `account`, `profile`, `origin`, `model`, `after`, `before`, `has`. Changes filter: `branch`, `agent`, `status`, `repo`, `milestone`, `path` (page-local substrings) | The scope keys of HSS-AREQ7 and `agent`, `host`, `repo`, `branch`, `cwd`, `tool`, `file`, `url`, `pr`, `role`, `source`, `since`           |
+| Scope          | None: every key is a filter                                                                                                                                                                      | A scope key that may stand alone (`title:`) and narrows where the free text matches (HSS-AREQ7)                                            |
+| `has:` values  | `citations`, `attachments`                                                                                                                                                                       | Also whether a session carries a pull request, a file, a tool call or a URL                                                                |
+| Time           | `after:`, `before:` with `Nd`, `Nw`, `Nm`, `Ny`                                                                                                                                                  | `since:`, the same lower bound written the way people say it                                                                               |
+| Free text      | Passed to the store unchanged (`q`); no syntax of its own                                                                                                                                        | The FTS5 store's operators, stated (phrases, `prefix*`), and an error for what the store does not run (regular expressions)                |
+| Errors         | A code and the term's span, in UTF-16 code units, for the WebUI only                                                                                                                             | One error shape for the hub, the CLI and the WebUI that names the operator and its position                                                |
+| Implementation | TypeScript only (`filter-language.ts`); the history REST route takes structured parameters and parses no user syntax                                                                             | A parser in Rust for the hub and the CLI (HSS-AREQ6), and one key catalogue that the `?` menu, the CLI's help and the parser all read from |
+| `?` menu order | The box's keys in canonical order                                                                                                                                                                | Scope keys first (HSS-AREQ8)                                                                                                               |
+| Sigils         | Each box maps `#`, `@`, `!` to its own keys                                                                                                                                                      | A mapping for the session search box                                                                                                       |
+
+### Terms
+
+A query is a sequence of terms separated by whitespace outside double
+quotes, split exactly as the shared language splits them (`splitTerms`:
+inside quotes `\"` and `\\` are escapes; an unclosed quote runs to the end of
+the query). Each term is one of:
+
+- **Pending.** A lone `?`, or `?` and the start of a key (`?ti`): a key being
+  chosen in the `?` menu. It is not a search term and not an error.
+- **Scope.** A scope key and `:`, alone (`title:`) or followed by a text term
+  (`title:flaky`, `title:"flaky test"`).
+- **Filter.** An optional `-`, a key and `:`, and the key's value (`agent:codex`,
+  `-host:home-pc`). A sigil stands for its key (below); `?key:` is `key:`.
+- **Text.** Anything else: a word, a `"phrase"` or a `prefix*`.
+
+A term is a scope or a filter when it is an optional `-`, a key (an ASCII
+letter, then ASCII letters, digits or `_`) and `:`, after the shortcuts are
+read; this is the shared rule, so `12:30` is text and `https://…` reads as the
+unknown key `https` (quote it to search for it as text). Keys and enumerated
+values are case-insensitive.
+
+`?key:value` parses exactly as `key:value`, and `-?key:value` as
+`-key:value` (HSS-AREQ8). The canonical form of a sigil or `?key:` term is
+`key:value`, as in the amendment.
+
+### The key catalogue
+
+One catalogue lists the keys. It is the order of the `?` menu: the scope keys
+first (HSS-AREQ8), then the filters. Keys already in the shared language keep
+the meaning the history search gives them.
+
+| Key         | Sigil | Value                                                   | `-` | Items      | Matches                                                                                                |
+| ----------- | ----- | ------------------------------------------------------- | --- | ---------- | ------------------------------------------------------------------------------------------------------ |
+| `title`     |       | scope; optional text term                               | no  | sessions   | Session titles                                                                                         |
+| `session`   |       | scope; optional text term                               | no  | sessions   | Session handles and ids                                                                                |
+| `content`   |       | scope; optional text term                               | no  | sessions   | Session contents (the turns)                                                                           |
+| `issue`     |       | scope; optional text term                               | no  | issues     | Issues (HSS8)                                                                                          |
+| `milestone` |       | scope; optional text term                               | no  | milestones | Milestones (HSS8)                                                                                      |
+| `agent`     | `@`   | name                                                    | yes | sessions   | The agent that ran the session (`claude-code`, `codex`), the hub's `agent` parameter                   |
+| `host`      |       | name                                                    | yes | sessions   | The fleet host or device the session ran on                                                            |
+| `repo`      |       | substring                                               | yes | all        | The repository's name or remote                                                                        |
+| `branch`    | `#`   | substring                                               | yes | sessions   | The branch the session worked on                                                                       |
+| `cwd`       |       | prefix                                                  | yes | sessions   | The session's working directory, as a path prefix                                                      |
+| `model`     |       | prefix                                                  | yes | sessions   | A model id the session used, by prefix (the history's meaning)                                         |
+| `tool`      |       | name                                                    | yes | sessions   | A tool the agent called (`Bash`, `Edit`, an MCP tool)                                                  |
+| `file`      |       | substring                                               | yes | sessions   | A path the session read or changed                                                                     |
+| `url`       |       | substring                                               | yes | sessions   | A URL the session fetched or cited                                                                     |
+| `pr`        |       | pull request: `123`, `owner/repo#123` or its URL        | yes | sessions   | A pull request the session opened or worked on                                                         |
+| `role`      |       | `user`, `assistant`, `tool`, `system`                   | no  | sessions   | The free text and `content:` terms match only in turns of these roles                                  |
+| `source`    |       | `native`, `imported`, `chat`, `browser`                 | yes | sessions   | Recorded by Agent Harbor, imported from an agent's own files, a synced chat, a browser-automation chat |
+| `has`       |       | `citations`, `attachments`, `pr`, `file`, `tool`, `url` | yes | sessions   | The history's two values, and sessions carrying any value of the key of that name                      |
+| `after`     |       | date                                                    | no  | all        | Updated on or after the day (the history's meaning)                                                    |
+| `before`    |       | date                                                    | no  | all        | Updated before the day (the history's meaning)                                                         |
+| `since`     |       | date                                                    | no  | all        | The same bound as `after:`                                                                             |
+| `kind`      |       | `coding`, `chat`                                        | yes | sessions   | The history's meaning                                                                                  |
+| `provider`  |       | name                                                    | yes | sessions   | The history's meaning                                                                                  |
+| `account`   |       | name                                                    | yes | sessions   | The history's meaning                                                                                  |
+| `profile`   |       | name                                                    | yes | sessions   | The history's meaning                                                                                  |
+| `origin`    |       | `human`, `ask`                                          | yes | sessions   | The history's meaning                                                                                  |
+
+Value kinds:
+
+- **name**: matched whole, case-insensitively. `agent`, `host`, `tool` and
+  `provider` values are lower-cased when parsed; `account` and `profile` keep
+  their spelling (the history's rule).
+- **substring**, **prefix**: case-insensitive substring or prefix of the
+  stored value.
+- **enumeration**: one of the listed values; anything else is an
+  `invalid_value` error.
+- **date**: `YYYY-MM-DD`, or `Nd`, `Nw`, `Nm`, `Ny` (up to four digits), with
+  the history's rules: the first instant of that local day in the asker's
+  time zone; months and years clamp the day; years outside 1970 to 9999 are
+  errors. One value per key, and one lower bound per query: a second
+  `after:`, or `after:` with `since:`, is a `single_value_key` error.
+- A filter value is matched literally: `*`, `.`, brackets and the other
+  characters regular expressions use are ordinary characters in a value
+  (`file:app/[id]/page.tsx`).
+
+The rest of the shared value syntax applies unchanged: comma-separated values
+of one key are alternatives; terms of different keys combine with AND;
+repeating a key is the same as listing its values together; a value with
+spaces is quoted; a value cannot contain a comma; an empty value or
+alternative is a `missing_value` error.
+
+_Decision:_ the sigils of the session search box are `@` for `agent` and `#`
+for `branch`, the meanings the changes filter gives them. `!` stands for a
+priority or status, which sessions do not have, so it is free text here.
+`agent` and `provider` both exist: `agent:` is the coding agent of a
+recorded session (the hub's `agent` parameter, `ah search --sessions
+--agent`), `provider:` keeps the history's meaning (the chat service or
+coding agent of a chat-history session).
+
+_Decision:_ every filter key can be negated except the scopes, `role` and the
+time keys; `-after:` would only restate `before:`. A negated key it does not
+support is a `negation_unsupported` error.
+
+_Decision:_ a filter on a key whose Items column is `sessions` finds only
+sessions; issues and milestones carry only `repo` and the time keys.
+
+### Scopes
+
+With no scope key, the free text searches every kind of item: session titles,
+handles and contents, issues and milestones (HSS-AREQ7).
+
+- A scope key alone (`title:`) narrows the search to that scope: the free
+  text matches only there. Several scope keys are alternatives: `title:
+issue: flaky` finds sessions whose title matches `flaky` and issues that
+  match it.
+- A scope key with a text term (`title:flaky`) adds that term, which must
+  match in that scope. Scoped terms of one kind of item combine with AND:
+  `title:flaky content:timeout` finds sessions whose title matches `flaky`
+  and whose contents match `timeout`.
+- A scope-only query (`issue:` alone) lists the newest items of that scope
+  (HSS8).
+- A scope key cannot be negated, and its text term follows the text rules
+  below (it may be a phrase or a prefix, and it is checked for regular
+  expressions).
+
+_Decision:_ `title:` alone is a complete, valid term, so the shortcut of
+HSS-AREQ9 enters `title:` and the box is valid before anything else is
+typed. A non-scope key alone (`agent:`) stays a `missing_value` error, as in
+the shared language.
+
+### Text operators
+
+The text operators are exactly those the FTS5 store runs
+([Encrypted-Chat-History-Database.md → "Query operators the FTS5 store supports"](Encrypted-Chat-History-Database.md#-dropping-the-blind-indices-sds30)):
+
+| Written        | Means                                                                                                   |
+| -------------- | ------------------------------------------------------------------------------------------------------- |
+| `flaky test`   | Every word must match (implicit AND); words match stemmed (`running` finds `run`)                       |
+| `"flaky test"` | A phrase; inside quotes `\"` and `\\` are escapes, and an unclosed quote runs to the end of the query   |
+| `flak*`        | A prefix of at least 3 letters or digits; a shorter one is a `prefix_too_short` error                   |
+| `archive`      | A term of 3 or more characters also matches inside words (identifiers, paths) through the trigram index |
+
+- **Not offered:** `OR`, `AND`, `NOT`, `NEAR`, parentheses and a leading `-`
+  on a word. The store does not run them (SDS30 decided this for the store,
+  and the plan follows it), so they are not operators of this language: they
+  are words, read literally, as the store reads them. `-draft` is the word
+  `draft`, not an exclusion. `-key:value` is a different thing: the shared
+  language's negated filter, which keeps its meaning.
+- A word with a `"` inside it (`foo"bar`), or text after a phrase's closing
+  quote (`"foo"bar`), is an `invalid_value` error: quote a phrase as a whole.
+- An empty phrase (`""`) is a `missing_value` error.
+- Typo tolerance is a suggestion only, never a match (SDS30's table).
+
+### Regular expressions are rejected
+
+The language has no regular-expression operator, and the store has none
+(SDS30). A text term (free text or a scope's term) that looks like a regular
+expression is a `regex_unsupported` error that names the construct and its
+position, so a person or an agent learns at once that it will not run. The
+constructs, checked left to right:
+
+| Construct                                                                                                                                  | Example        |
+| ------------------------------------------------------------------------------------------------------------------------------------------ | -------------- |
+| A term `/…/` with optional flags (`g`, `i`, `m`, `s`, `u`, `y`) and any of `.` `*` `+` `?` `(` `)` `[` `]` `{` `}` `\|` `\` `^` `$` inside | `/fix.*test/i` |
+| `.*`, `.+`, `.?`                                                                                                                           | `fix.*test`    |
+| `\d`, `\w`, `\s`, `\b` (and upper case)                                                                                                    | `issue\d+`     |
+| `[…]` holding a range (`a-z`), or starting with `^`, or followed by `*`, `+`, `?`, `{`                                                     | `[0-9]`        |
+| `\|` anywhere                                                                                                                              | `foo\|bar`     |
+| `(?`                                                                                                                                       | `(?i)foo`      |
+| `^` starting the term                                                                                                                      | `^Error`       |
+| `$` ending the term after another character                                                                                                | `failed$`      |
+| `{n}`, `{n,}`, `{n,m}` after a character                                                                                                   | `a{3}`         |
+| The keys `regex:`, `regexp:`, `re:`                                                                                                        | `re:foo`       |
+
+- A quoted phrase is never checked: `"a|b"` searches for the text. The error's
+  message says so.
+- A slash-delimited term whose inside has none of these characters
+  (`/usr/lib/`) is a path, not a regular expression.
+- Filter values are not checked; they are literal (above).
+
+### Errors
+
+Every error has one shape, in the hub's responses, the CLI's machine-readable
+output and the WebUI:
+
+| Field          | Meaning                                                                                                                                                              |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `code`         | One of the codes below                                                                                                                                               |
+| `operator`     | The construct at fault as typed: `foo:` for an unknown key, `-role:` for a negation, `.*` or `/…/` for a regular expression, `*` for a short prefix, `"` for a quote |
+| `position`     | Where the operator starts                                                                                                                                            |
+| `start`, `end` | The whole term, for underlining                                                                                                                                      |
+| `message`      | One line for people                                                                                                                                                  |
+
+Positions are zero-based offsets counted in Unicode scalar values (characters)
+on the wire and in the CLI; `end` is exclusive. The WebUI counts the same
+positions in UTF-16 code units, as the DOM does; the Rust API also exposes
+byte offsets.
+
+| Code                   | When                                                                   |
+| ---------------------- | ---------------------------------------------------------------------- |
+| `unknown_key`          | `key:` names no key of the catalogue                                   |
+| `invalid_value`        | A value its key does not accept; a stray or inner quote                |
+| `missing_value`        | `key:` with nothing after it (not a scope), an empty alternative, `""` |
+| `unterminated_quote`   | A filter value's quote is not closed                                   |
+| `negation_unsupported` | `-` before a key that cannot be negated                                |
+| `single_value_key`     | A second lower or upper time bound, or a comma list of dates           |
+| `regex_unsupported`    | A regular-expression construct (above)                                 |
+| `prefix_too_short`     | `ab*`: a prefix of fewer than 3 letters or digits                      |
+
+An error does not silently become free text. The WebUI box underlines the
+term and runs the search with the valid terms, as the history box does; the
+hub and the CLI reject a query with any error and report every error.
+
+### One parser, one catalogue
+
+_Decision:_ the hub and the CLI parse with one Rust crate,
+`crates/ah-search-query`, and the WebUI reads the same catalogue file. No
+WebAssembly toolchain is added to the build.
+
+- **The catalogue's single source** is the JSON file
+  `webui/shared/src/lib/session-search-catalogue.json`: the keys in `?` menu
+  order (scope keys first), their sigils, descriptions, value kinds and
+  enumerations, scope-ness, negation, the items they apply to and the time
+  bound of each date key, and the keys that ask for a regular expression.
+  The crate embeds it (`include_str!`) and the WebUI imports it, so the `?`
+  menu, its descriptions and the parser read the same bytes and cannot
+  drift. The crate's tests check the file (`embedded_catalogue_parses`,
+  `scope_keys_come_first_in_menu_order`,
+  `keys_are_unique_lower_case_and_well_formed`).
+- **The grammar** is the shared language's. The WebUI parses for completion
+  and underlining with the shared TypeScript tokenizer and
+  `session-search-query.ts`; the hub's parse is authoritative, and the WebUI
+  sends the query text. The conformance fixtures
+  `crates/ah-search-query/tests/fixtures/session_query_conformance.json` hold
+  queries with their expected terms, values, canonical forms and errors; the
+  Rust test `conformance_fixtures_parse_as_expected` and the vitest suite
+  `session-search-query.test.ts` both run every fixture, so the two readings
+  cannot drift apart unnoticed.
+- **Why not WebAssembly.** The repository has no WebAssembly pipeline (no
+  `wasm32` target and no WebAssembly bindings or packaging tool); adding one widens the build
+  of every WebUI package for a parser of a few hundred lines. The plan's other
+  option, a catalogue the hub serves, is met at build time instead: the WebUI
+  bundle and the parser ship from the same revision and the same file, so no
+  request is needed to learn the keys.
+- **The crate's API.** `parse` returns every term with its span and any errors
+  (for completion and highlighting); `SessionQuery::parse` returns the
+  structured query (scopes, scoped and free text terms, filters with negation,
+  the time bounds) or all the errors, which `QueryErrors::reports` gives in
+  the wire shape above. A date stays a calendar value (`2026-10-01` or `7d`)
+  until the caller resolves it against its own today and time zone
+  (`DateValue::day`). The crate depends on no store, so `ah-rest-server` and
+  `ah-cli` can both use it.
+- _Observed by:_ the crate's unit tests (every key, every sigil, `?key:` ≡
+  `key:`, relative times, quoting, regular expressions, unknown keys, empty
+  values, error positions, Unicode), the conformance fixtures in Rust and in
+  vitest, and the HSS2 operator matrix against a seeded index (pending the
+  backend).

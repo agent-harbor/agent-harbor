@@ -475,13 +475,16 @@ impl ah_credentials::unspent_loss::LimitHistorySource for ServerClient {
 /// takes only with the `llm-usage:write` scope; it forwards each record on
 /// the session's event stream.
 impl super::usage_feed::UsagePoster for ServerClient {
+    /// The answer's status and, when it is not `2xx`, the problem body's
+    /// summary (read up to [`USAGE_PROBLEM_BODY_MAX`]), which the feed acts
+    /// on (a malformed item's code) and logs.
     fn post<'a>(
         &'a self,
         batch: &'a ah_rest_api_contract::LlmProxyUsageBatch,
-    ) -> BoxFuture<'a, anyhow::Result<u16>> {
+    ) -> BoxFuture<'a, anyhow::Result<super::usage_feed::PostAnswer>> {
         use anyhow::Context as _;
         Box::pin(async move {
-            let response = self
+            let mut response = self
                 .http
                 .post(self.url(ah_rest_api_contract::LLM_PROXY_USAGE_PATH))
                 .header(reqwest::header::AUTHORIZATION, self.service_token.bearer())
@@ -490,10 +493,32 @@ impl super::usage_feed::UsagePoster for ServerClient {
                 .await
                 // reqwest's error text names the URL, never a header or body.
                 .context("post usage records to the Agent Harbor server")?;
-            Ok(response.status().as_u16())
+            let status = response.status().as_u16();
+            if response.status().is_success() {
+                return Ok(status.into());
+            }
+            // The status is the answer; a body that cannot be read only
+            // leaves the answer without its summary.
+            let mut body = Vec::new();
+            while body.len() < USAGE_PROBLEM_BODY_MAX {
+                match response.chunk().await {
+                    Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            body.truncate(USAGE_PROBLEM_BODY_MAX);
+            Ok(super::usage_feed::PostAnswer {
+                status,
+                problem: super::usage_feed::ProblemSummary::from_body(&body),
+            })
         })
     }
 }
+
+/// The most of a refused usage post's problem body read: the hub's problem
+/// bodies are a few hundred bytes, and a larger one is cut, so its summary
+/// is lost, never the post's status.
+const USAGE_PROBLEM_BODY_MAX: usize = 8 * 1024;
 
 /// The remote proxy's context-breakdown asks (`specs/LLM-Request-Capture.md`
 /// LRC-AREQ4): the proxy long-polls `GET /api/v1/llm-proxy/context-requests`

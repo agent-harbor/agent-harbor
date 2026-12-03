@@ -3694,6 +3694,7 @@ impl DaemonState {
                                             | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
                                             | TaskManagerMessage::NativeWatchVerdict(_)
                                             | TaskManagerMessage::NativeFilesChanged(_)
+                                            | TaskManagerMessage::EventsAcknowledged(_)
                                             | TaskManagerMessage::InterruptTurn(_)
                                             | TaskManagerMessage::RegisterTurnControl(_),
                                         ) => {
