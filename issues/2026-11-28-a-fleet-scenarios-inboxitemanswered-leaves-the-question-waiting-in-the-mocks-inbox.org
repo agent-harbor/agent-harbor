@@ -1,0 +1,52 @@
+#+TITLE: A fleet scenario's inboxItemAnswered leaves the question waiting in the mock's inbox
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor =fes-m13= =b066c9cbf4= (a merge of =origin/agents= =061ffb0a03=, which has FES-M1 =6aee95d270=), debug build, high-mem-server
+  :area: =crates/ah-rest-server/src/mock_dependencies.rs= (=FleetEvent::InboxItemAnswered=), =specs/Scenario-Format.md= § Fleet scenarios
+  :END:
+
+* Observed
+
+  A fleet scenario played by the mock server (=MockServerDependencies=, the
+  way =tests/mock_fleet_scenario.rs= starts it) had three sessions. Each one
+  raised an =inboxItem= (=agent_question=) at 1, 1.5 and 2 s. At 6 s the
+  scenario had =inboxItemAnswered= for the second session, at a speed
+  multiplier of 0.5, so 3 s of wall time.
+
+  =GET /api/v1/inbox= listed all three items. More than 20 s after the
+  answer's time, it still listed the second session's item, =s-tui@…=.
+  FES-M13's test =the_mock_serves_the_cursors_over_a_fleet_scenarios_inbox=
+  (=crates/ah-rest-server/tests/inbox_cursors.rs=) waited for two items and
+  failed on that. The test now removes the session instead, so it does not
+  depend on this.
+
+* Expected
+
+  An answered item leaves the inbox. The inbox stream's =left= list covers
+  "the items no longer listed, whatever ended them (answered, dismissed, the
+  session ended or deleted …)" (=specs/REST-Service/API.md= § The inbox
+  stream). The fleet event that =specs/Scenario-Format.md= § Fleet scenarios
+  names =inboxItemAnswered= reads as the answer to the item that =inboxItem=
+  added. A front-end's test that plays it expects the item to leave, along
+  with the =left= frame that announces it.
+
+* Cause (read from the code, not confirmed by a fix)
+
+  =FleetEvent::InboxItemAnswered= in =mock_dependencies.rs= only sets the
+  session's status to =running=. =inboxItem= parks the session on a question
+  (=awaiting_input_pair= plus =agent_question=), and a question outlives the
+  agent's run: only a cancel or a reclaim dismisses it
+  (=crate::inbox::status_ends_wait=, as the comment in
+  =tests/inbox_events_stream.rs= notes). So the status change ends no wait.
+  The event probably needs to record an answer to the question's request, or
+  whatever event ends a =QuestionPending= wait, as a real answer does.
+
+* Next step
+
+  The FES-M1 owner (fes-m2) decides how the mock answers. A regression test
+  is a fleet scenario whose =inboxItemAnswered= is followed by a
+  =GET /api/v1/inbox= that no longer lists the item, plus a =left= frame on
+  =GET /api/v1/inbox/events=.

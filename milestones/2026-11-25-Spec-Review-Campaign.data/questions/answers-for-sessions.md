@@ -1158,6 +1158,10 @@ proposals show` prints the target, and an approval approves that target.
   > all hidden or idle for longer than the idle budget is suspended, keeping its state; opening or touching its tab
   > resumes it.
 
+- **Narrowed by Q-1344 (2026-12-03):** compute idleness alone drives suspension (the substrate's rule); an open tab
+  does not hold compute. The UI heartbeat and the idle budget decide when a suspended session is offered for resume,
+  not whether compute stays. The drafted "Keep-alive" wording above is replaced accordingly.
+
 ### Q-969 — ReproOS names harness requirements; Agent Harbor implements them (2026-12-01)
 
 - Decision (operator, verbatim in `Q-969.md`; its last sentence: "Agent harbor is the default agentic harness for
@@ -2505,3 +2509,107 @@ Invalidation.md` (a loss-class row for a set in-flight word), the shim, the fina
   > starts the child through `execve`, `posix_spawn` or a raw system call. On macOS a binary that refuses injection
   > (hardened runtime without `get-task-allow`) is not instrumented; at the end of each command the shell lists every
   > such process by path.
+
+### Q-1018 — build-body exports use Nim's `*` marker (2026-12-03)
+
+- Decision: `let x* = ...` marks a binding for export (follow-up of Q-629); the DSL macro strips the marker.
+- Applies to: reprobuild-pm `spec/Project-DSL-Composition.md` § "Binding visibility" (the Decision Needed block),
+  M3's reject test. Drafted wording: in `Q-1018.md`.
+
+### Q-1019 — before A20, high-stakes hosts are not admitted through the full agent (2026-12-03)
+
+- Decision: password-vault hosts, mainnet validators and comparable hosts wait for A20; other hosts may be admitted at stages
+  2–3 (follow-up of Q-638).
+- Applies to: reprobuild-pm `spec/ReproOS-Add-On-Mode.md` § 12.4 (D8 bullet) and the threat model's D8 "Until A20
+  lands". Drafted wording: in `Q-1019.md`.
+
+### Q-1020 — keep the stale-parent fallback, refuse on an old daemon (2026-12-03)
+
+- Decision: a parent that is not live falls back to a host lease; a daemon below `SubLeaseMinor` makes the client exit
+  1 naming the upgrade (follow-up of Q-670; removes `b49dc27a`'s old-daemon fallback).
+- Applies to: `spec/RunQuota-Protocol-And-Client-Libraries.md` § Nested bridges, runquota client code and its test.
+  Drafted wording: in `Q-1020.md`.
+
+### Q-1134 (follow-up) — trace filters apply only to materialized traces (2026-12-03)
+
+- Decision (operator: "Filters are only for materialized traces because materialized traces work even when we haven't
+  recorded the full program. Details can be omitted anywhere. The spec should probably be renamed to hint at this more
+  strongly and it should be explained in the opening paragraphs"): trace filters apply only to materialized traces
+  (value-emitting recorders and materialized outputs), because a materialized trace stays usable with any detail
+  omitted. MCR and rr recordings are not filtered. Embedding the filter files (the earlier Q-1134 decision) stands.
+- Applies to: codetracer's `Trace-Filters.md`, renamed to say its scope (the session proposes the name, e.g.
+  `Materialized-Trace-Filters.md`, and updates every link to it); its opening paragraphs explain that filters exist
+  because a materialized trace works without the full program, and that full-memory recordings are out of scope.
+- Drafted wording (the spec's opening paragraph):
+
+  > Filters apply to materialized traces only. A materialized trace stays useful when any detail is left out, so a
+  > recorder that emits values can drop whole scopes and redact values as it records. A full-memory recording (MCR,
+  > rr) replays the program's whole memory and is not filtered.
+
+### Q-1017 — a shared process library tears down unmonitored runs (2026-12-03)
+
+- Decision: the spawn helpers (`child_process`, `spawn_guard`, `runquota_process`) and RunQuota's kqueue tree tracker
+  move into one shared process library used by RunQuota, `ct test`, reprobuild and io-mon (io-mon depends on it, not
+  the reverse). An unmonitored macOS `runquota run` tears down by the library's member list; no io-mon shims. The
+  library's name and repository are the session's proposal (follow-up of Q-619).
+- Residual, named in the spec: a short-lived intermediate that exits before the tracker records its child can leave
+  that child untracked.
+- Applies to: RunQuota's teardown and process specs, io-mon's process-tree guard spec, the macOS teardown text drafted
+  for Q-619; gap plan: a milestone for the extraction with a `setsid()` escaper test on macOS.
+
+### Q-1151 — H1 tracks a per-bucket split depth (2026-12-03)
+
+- Decision: the bucket block's reserved bytes 2-7 record the depth of an out-of-turn split; addressing follows it
+  (`hk mod 2^(d+1)`), and an in-turn split of such a bucket only advances `p` (follow-up of Q-976).
+- Applies to: codetracer-trace-format-spec `ctfs-keyed-families.md` § 5.8.4 (Address; Insert step 1) and the issue
+  record on H1's unkeyed hash and chain cap. Public repository: cite only public documents.
+
+### Q-1022 — a changed plan id: interactive on a TTY, else hand over to `infra apply` (2026-12-03)
+
+- Decision (operator: "Interactive if an interactive mode is detected (e.g. a real tty present) and not explicitly
+  disabled by the user. Hand over to infra apply otherwise"): `repro anywhere --mode addon` asks on a real TTY unless
+  interaction is disabled, and otherwise keeps the profile text and prints `repro infra apply --plan <id>`, exiting
+  with its own code (follow-up of Q-968).
+- Applies to: reprobuild-pm `spec/ReproOS-Add-On-Mode.md` §6.5.3 step 4 and `spec/CLI/anywhere.md` § "Exit Codes".
+  The flag name `--no-interactive` and exit code 4 are the drafter's proposal. Drafted wording: in `Q-1022.md`.
+
+### Q-1341 — a launch with its own endpoint is captured and forwarded (2026-12-03)
+
+- Decision: the proxy captures the traffic and forwards it to the endpoint the launch named; it is no longer an
+  exception (follow-up of Q-965).
+- Applies to: agent-harbor `specs/LLM-Request-Capture.md` § "When capture runs" (the paragraph "A launch with its own
+  endpoint is not wrapped by default") and `specs/LLM-Traffic-Sources.md` (the chosen-exception entry is removed).
+
+### Q-1342 — an organization may cap each member (2026-12-03)
+
+- Decision: the organization layer may set a per-member cap alongside the user's own cap; the lower applies
+  (follow-up of Q-987).
+- Applies to: agent-harbor `specs/Configuration.md` § `[captcha-solver]` (a per-member key such as
+  `monthly-cap-per-user-minor`) and Browser-Command.md § "Solving a captcha", step 5. Milestone AQ12 is unaffected.
+
+### Q-1343 — the captcha overcharge proposal is approved (2026-12-03)
+
+- Decision: the operator approved the drafter's Proposed text: an over-limit cost is counted, audited as
+  `captcha_overcharged`, and the provider is suspended for the organization until an administrator re-enables it.
+- Applies to: agent-harbor Browser-Command.md § "Solving a captcha" (the paragraph after "the cost it reports replaces
+  the reservation"): the "Proposed" marker becomes "Approved — Zahary Karadjov, 2026-12-03" (Q-1011's rule); AQ12's
+  last deliverable.
+
+### Q-1344 — compute idleness alone suspends a hosted session (2026-12-03)
+
+- Decision: keep the substrate rule (not the recommendation): an open tab does not hold compute; the tab shows the
+  suspended state and resumes on the next operation that needs compute. Narrows Q-1203.
+- Applies to: the CodeTracer hosted-session spec that carries Q-1203's "Keep-alive" text (rewrite it as a resume
+  offer, not a keep-alive) and the web UI's heartbeat. The shared substrate specs are unchanged.
+- Drafted wording (replacing Q-1203's "Keep-alive" paragraph):
+
+  > A hosted session's compute is suspended by the interactive-session substrate when it has been compute-idle for
+  > its flavour's idle period; an open tab does not hold compute. While a tab is visible it sends a heartbeat, so a
+  > suspended session is shown as suspended there and resumes on the next operation that needs compute.
+
+### Q-1310 — `--verify` reports replay fidelity (2026-12-03)
+
+- Decision: `replay complete` requires the replayed exit (kind and value) to equal the recorded one; the process still
+  exits with the child's code.
+- Applies to: codetracer `MCR-Emulator-Replay-Contract-Windows.md` § "The `--verify` replay verdict" and
+  `ct_cli/src/ct_cli/replay_verdict.nim`, with a test for a recorded nonzero exit replayed faithfully.

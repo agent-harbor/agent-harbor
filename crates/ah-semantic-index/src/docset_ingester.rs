@@ -7,6 +7,10 @@ use crate::{DocType, DocumentMeta, Result, SemanticIndex};
 use std::path::{Path, PathBuf};
 use tracing::{debug, warn};
 
+/// The prefix of a docset entry's document id; the rest is
+/// `<docset>/<entry>`. A reindex keeps these, which are not files of the scan.
+pub const DOCSET_ID_PREFIX: &str = "docset:";
+
 /// Discover docset directories in the given path.
 pub fn discover_docsets(docsets_dir: &Path) -> Vec<PathBuf> {
     let mut docsets = Vec::new();
@@ -62,7 +66,7 @@ pub async fn ingest_docset(index: &impl SemanticIndex, docset_path: &Path) -> Re
 
     let mut count = 0;
     for (name, entry_type, path) in &entries {
-        let id = format!("docset:{docset_name}/{name}");
+        let id = format!("{DOCSET_ID_PREFIX}{docset_name}/{name}");
         let content = format!("{name} ({entry_type}) — from {docset_name} docset. Path: {path}");
 
         let meta = DocumentMeta {

@@ -885,6 +885,13 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `extension_owner_grants`: one organization's approvals and install
 ///   records.
 ///
+/// The inbox cursors (REST-Service/API.md "Inbox cursors"; migration
+/// `20261202000200_inbox_cursors`), each user's walk through the inbox. They
+/// walk the inbox `session_wait_state` lists, which no hosted path serves, and
+/// the cursor routes answer 404 on a multi-tenant server:
+///
+/// * `inbox_cursors`: each cursor's item, visited stack and version.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -892,7 +899,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 54] = [
+const UNSERVED_TENANT_TABLES: [&str; 55] = [
     "agents",
     "runtimes",
     "operations",
@@ -947,6 +954,7 @@ const UNSERVED_TENANT_TABLES: [&str; 54] = [
     "vcs_author_features",
     "vcs_forge_lookups",
     "extension_owner_grants",
+    "inbox_cursors",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";

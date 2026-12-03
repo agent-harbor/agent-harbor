@@ -581,6 +581,90 @@ export interface FleetExecutorsResponse {
   total: number;
 }
 
+// =============================================================================
+// Session search (`GET /api/v1/search/sessions`)
+// =============================================================================
+//
+// The wire types of `crates/ah-rest-api-contract/src/session_search.rs`: the
+// hit schema of `specs/Federated-Session-Search.md` §5, served by the server's
+// session index (`specs/Fleet-Session-Archive.md` §4, milestone FSA5). Field
+// names are the server's (snake_case), as it serializes them.
+
+/** The parameters of `GET /api/v1/search/sessions`. */
+export interface SessionSearchParams {
+  /** The query text (`specs/Hub-Synced-Session-Search.md`, HSS2 language). */
+  q: string;
+  /** Hits to return, 1 to 100 (the server's default is 20). */
+  limit?: number;
+  /** Only sessions of this agent (`claude-code`, `codex`, …). */
+  agent?: string;
+}
+
+/** An `agent_harbor` hit: a session the server holds (recorded live, or imported). */
+export interface AgentHarborSessionSearchHit {
+  session_kind: 'agent_harbor';
+  session_id: string;
+  task_id?: string | null;
+  title: string;
+  /** `local` for a session that ran on the server itself, else the executor id. */
+  origin_node: string;
+  origin_server?: string | null;
+  agent_type: string;
+  created_at: string;
+  updated_at: string;
+  matched_snippet: string;
+  /** In `[0, 1)`; higher ranks first. */
+  score: number;
+  has_filesystem_snapshots: boolean;
+  /** An imported session's provenance (absent for a session recorded by Agent Harbor). */
+  native_session_id?: string;
+  native_file_path?: string;
+  node_hostname?: string;
+  working_directory?: string;
+  /** Where the best match was found (`user_message`, `tool_call`, …). */
+  matched_in?: string;
+  pull_requests?: string[];
+}
+
+/** An `agent_native` hit: a native session an executor found in place. */
+export interface AgentNativeSessionSearchHit {
+  session_kind: 'agent_native';
+  session_id: string;
+  /** The agent that wrote the session (`claude-code`, `codex`, …). */
+  source_agent: string;
+  title: string;
+  origin_node: string;
+  origin_server?: string | null;
+  node_hostname: string;
+  native_file_path: string;
+  working_directory?: string | null;
+  created_at?: string | null;
+  updated_at: string;
+  matched_snippet: string;
+  score: number;
+  has_filesystem_snapshots: boolean;
+  resumable: boolean;
+  forkable: boolean;
+}
+
+/** One session that matched a search, tagged by `session_kind`. */
+export type SessionSearchHit = AgentHarborSessionSearchHit | AgentNativeSessionSearchHit;
+
+/** `GET /api/v1/search/sessions` without `stream=true`. */
+export interface SessionSearchResponse {
+  query: string;
+  /** Ranked, best first. */
+  hits: SessionSearchHit[];
+  total_hits: number;
+  /** More sessions were candidates than one search verifies. */
+  truncated?: boolean;
+  elapsed_ms: number;
+  index_features?: string[];
+  unserved?: { part: string; needs: string; reason: string }[];
+  /** Did-you-mean suggestions for query words no session holds. */
+  suggestions?: string[];
+}
+
 /**
  * Where a session created through the local daemon runs: the connected
  * server and the executor it placed the session on.

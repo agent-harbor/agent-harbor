@@ -57,3 +57,6 @@ proptest = "1.6"
 # binding and history tables through the hub's own `AnyPool`.
 sqlx = { version = "0.8", default-features = false, features = ["any"] }
 tempfile = { workspace = true }
+# The outage probe's tests run on a paused clock (`start_paused`), so its
+# 1-30 s backoff passes in moments.
+tokio = { workspace = true, features = ["test-util"] }

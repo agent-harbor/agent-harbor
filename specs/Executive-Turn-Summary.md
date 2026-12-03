@@ -1,6 +1,6 @@
 # GUI Styles and the Executive Turn Summary
 
-<!-- cspell:words definiton diffstat -->
+<!-- cspell:words definiton diffstat neved swithing -->
 
 > **Status:** ◐ Partly implemented (requested by the operator, 2026-11-23).
 > Built in the WebUI: the four GUI styles (ETS-AREQ1), the `[[E] GUI]` control
@@ -843,9 +843,8 @@ that cycles the verbosity levels of AFP-AREQ4.
 - **Where.** It is the **last item of the left group**, after `{help}`:
   `{inbox} {next} {new} {help} {gui-style} {spacer} …`
   ([Session-Viewer-Status-Bar.md → Layout](Session-Viewer-Status-Bar.md#layout)).
-  The other session views keep an empty slot of the same width there
-  (ETS-AREQ18), so switching between the native TUI and the Agent Harbor
-  TUI with the switch affordance moves no other item.
+  It is padded to its widest style name, so picking a style moves no other
+  item (ETS-AREQ18).
 - **The look.** `[E] Executive`: the style's initial in a cell tinted like
   the WebUI's box (the theme's selection background,
   [TUI-Color-Theme.md](TUI-Color-Theme.md)) and the style's name, padded to
@@ -873,32 +872,31 @@ that cycles the verbosity levels of AFP-AREQ4.
   click on the widget and the key open the same popup, and that `3`
   chooses Detailed and the widget then reads `[D] Detailed`.
 
-## ETS-AREQ18: Switching between the native TUI and the Agent Harbor TUI moves no shared item
+## ETS-AREQ18: Using a status-row control never moves the row's other items
 
 The operator, 2026-11-23, verbatim: "I don't want to have the status bar
-items be reshuffled too much when changing modes".
+items be reshuffled too much when changing modes". Clarified by the
+operator, 2026-12-03, verbatim: "I've neved intended that swithing between
+the WebUI and the terminal won't move stuff around. The request was that
+interacting with the controls of one of these modes should not result in
+unnecessary repositioning of buttons in that mode".
 
-Every status-row item shown in both the native view and the Agent Activity
-view of a session keeps its columns when the view is switched, at any row
-width:
+Within one view, using a status-row control does not move the row's other
+items:
 
-- **Reserved slots.** A widget that only one of the two views shows takes,
-  in the other view, a slot of blank cells of its width at the same place
-  in the template. `gui-style` is reserved after `{help}` in the native
-  views. The views' own right-end widgets (`switch` and `acp` in the
-  Agent Activity view, `switch` or `leader` in the native views) share one
-  slot at the right end of the right group, as wide as the wider of the two,
-  so `tools` and everything left of it stay put.
-- **One width for each widget.** A widget whose text changes with the view
-  or with a choice (the GUI style's name, the switch affordance's
-  destination) is padded to its widest text.
-- **One narrowing for both.** When the row is too narrow, the two views
-  shorten and drop in the same steps
-  ([When the row is too narrow](Session-Viewer-Status-Bar.md#when-the-row-is-too-narrow)),
-  a reserved slot shortening and dropping with the widget it stands for.
+- **One width for each widget.** A widget whose text changes when it is
+  used or with a choice (the GUI style's name, the switch affordance's
+  destination, a toggle's state) is padded to its widest text, so picking a
+  style or flipping a toggle leaves every other item where it was.
+- **A popup does not reflow the row.** Opening the shared status-row popup,
+  or a picker from it, draws over the content; the row keeps its layout.
+- **Not required: the same layout in every view.** Switching between the
+  native TUI and the Agent Harbor TUI, or between the terminal and the
+  WebUI, may lay the row out differently; no view keeps blank slots for
+  another view's widgets.
 - _Observed by:_ a test over the default templates at 80, 120, 160 and 202
-  columns that every widget present in both views starts at the same
-  column before and after the switch affordance is used.
+  columns that, in each view, using each control (picking each GUI style,
+  each toggle) leaves every other widget at the same column.
 
 ## Gaps in the user model
 
@@ -945,7 +943,7 @@ The operator answered this spec's open questions:
 - [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md): TDP-AREQ24's GUI
   choice is drawn as ETS-AREQ2 says.
 - [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md): the
-  `gui-style` widget and the reserved slots (ETS-AREQ17, ETS-AREQ18).
+  `gui-style` widget and stable widget widths (ETS-AREQ17, ETS-AREQ18).
 - [TUI-PRD.md](TUI-PRD.md): the Settings dialog's GUI styles tab
   (ETS-AREQ15).
 - [Manager-Agent-Invocations.md](Manager-Agent-Invocations.md): the Turn

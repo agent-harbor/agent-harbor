@@ -2747,18 +2747,12 @@ mod legal_connector_tests {
     /// The write tools that waited on operator decision O (the catalog's
     /// conditional or two-category wording) and whose slice of M6's write
     /// tools is not built yet, per connector. The Notion writes left this list
-    /// with M6 S1 and the PandaDoc writes with M6 S2 ([`WRITE_TIERS`]); the
-    /// DocuSign writes wait on S3.
-    const UNCLASSIFIED: [(&str, &[&str]); 2] = [
-        (
-            "google-workspace-docs",
-            &["gdocs.comments.reply", "gdocs.suggestions.create"],
-        ),
-        (
-            "docusign-pandadoc-legal",
-            &["docusign.envelopes.create_draft", "docusign.envelopes.send"],
-        ),
-    ];
+    /// with M6 S1, the PandaDoc writes with M6 S2 and the DocuSign writes with
+    /// M6 S3a ([`WRITE_TIERS`]).
+    const UNCLASSIFIED: [(&str, &[&str]); 1] = [(
+        "google-workspace-docs",
+        &["gdocs.comments.reply", "gdocs.suggestions.create"],
+    )];
 
     /// One write-gated rule of § Legal and knowledge connector handlers,
     /// "Write tools": `(tool, capability, artifact_dir, idempotent)`.
@@ -2777,9 +2771,15 @@ mod legal_connector_tests {
     /// A connector whose write tier is built: its `ah-mcp-connector`
     /// handler, its rules, its session credentials (unchanged by the write
     /// tier) and its executor credentials, each exactly as the subsection's
-    /// tables give them. M6 S1 builds Notion and M6 S2 the PandaDoc tools of
-    /// `docusign-pandadoc-legal`; the Google Workspace and DocuSign slices add
-    /// their rows (or, for DocuSign, its rules and executor credential) here.
+    /// tables give them. M6 S1 builds Notion, M6 S2 the PandaDoc tools of
+    /// `docusign-pandadoc-legal` and M6 S3a its DocuSign tools (their rules
+    /// only); the Google Workspace slice adds its row here. Until M6 S3b
+    /// (operator decision (a): no DocuSign session credential) the session
+    /// credentials keep `docusign-oauth`, and `docusign-write-oauth` is not
+    /// declared: the executor binds every executor credential of a
+    /// connector, so declaring it would fail an approved PandaDoc write for
+    /// an operator who sealed only PandaDoc (§ Legal and knowledge connector
+    /// handlers, "When `docusign-write-oauth` is declared").
     struct WriteTier {
         connector: &'static str,
         handler: &'static str,
@@ -2833,6 +2833,18 @@ mod legal_connector_tests {
                 ),
                 (
                     "pandadoc.documents.send",
+                    "contracts.send",
+                    "departments/legal/outbox/signature-requests",
+                    false,
+                ),
+                (
+                    "docusign.envelopes.create_draft",
+                    "contracts.draft",
+                    "departments/legal/outbox/contract-drafts",
+                    false,
+                ),
+                (
+                    "docusign.envelopes.send",
                     "contracts.send",
                     "departments/legal/outbox/signature-requests",
                     false,
@@ -3053,8 +3065,10 @@ mod legal_connector_tests {
     /// tier names any of them, so the gateway refuses each as unclassified
     /// (fail closed, `Unlisted`, not `CatchAll`); the clause diff, which
     /// sends nothing, is a read tool. The Notion writes have their rules
-    /// since M6 S1 and the PandaDoc writes since M6 S2
-    /// (`legal_connector_tiers_capabilities_and_modes`).
+    /// since M6 S1, the PandaDoc writes since M6 S2 and the DocuSign writes
+    /// since M6 S3a (`legal_connector_tiers_capabilities_and_modes`); changed
+    /// with S3a: the DocuSign row of [`UNCLASSIFIED`] is gone, and the test
+    /// asserts instead that both DocuSign writes are write-gated.
     #[test]
     fn test_legal_decision_o_tools_are_unclassified() {
         let (catalog, _cache) = catalog();
@@ -3084,6 +3098,13 @@ mod legal_connector_tests {
             .tier(),
             Some(crate::connector_capability::ConnectorTier::ReadOnly)
         );
+        for tool in ["docusign.envelopes.create_draft", "docusign.envelopes.send"] {
+            assert_eq!(
+                evaluate_connector_tool(policy(&catalog, "docusign-pandadoc-legal"), tool).tier(),
+                Some(crate::connector_capability::ConnectorTier::WriteGated),
+                "{tool} left the unclassified tools with M6 S3a"
+            );
+        }
     }
 
     /// The egress hosts are the fixed hosts of each handler's compile-time
@@ -3207,7 +3228,8 @@ mod legal_connector_tests {
 
     /// § Legal and knowledge connector handlers, "The write-gated mode" and
     /// "Write tools", for each connector whose write tier is built
-    /// ([`WRITE_TIERS`]; M6 S1 is Notion, M6 S2 the PandaDoc tools):
+    /// ([`WRITE_TIERS`]; M6 S1 is Notion, M6 S2 the PandaDoc tools, M6 S3a
+    /// the DocuSign tools):
     ///
     /// - its `write_gated_tools` are exactly the subsection's rules, in
     ///   order: capability, `artifact_dir`, `idempotent`, no `amount_field`
@@ -3227,7 +3249,11 @@ mod legal_connector_tests {
     ///   broker, it is refused naming the connector and its session
     ///   credential, whatever `access_mode` says (the refusal is about the
     ///   declared write tier), and so is the `legal-suite` stack; a brokered
-    ///   launch (the local and REST task launches) lets both through.
+    ///   launch (the local and REST task launches) lets both through. The
+    ///   credential named is the first session credential, never an
+    ///   executor credential (no launch puts one into the sandbox):
+    ///   `docusign-oauth` for `docusign-pandadoc-legal` until M6 S3b drops
+    ///   it, `pandadoc-oauth` after.
     #[test]
     fn legal_connector_tiers_capabilities_and_modes() {
         use crate::connector_capability::{CapabilityClass, ConnectorTier};
@@ -3355,6 +3381,38 @@ mod legal_connector_tests {
                 expected_credentials(tier.executor_credentials),
                 "{name}: the executor credentials"
             );
+            // What the approved-call executor binds for any call of the
+            // connector: exactly its executor credentials, each into its
+            // declared variable, and never a session credential (for
+            // `docusign-pandadoc-legal` since M6 S3a: only
+            // `pandadoc-write-oauth`, so a DocuSign call carries no
+            // DocuSign credential at all until S3b, and a PandaDoc write
+            // needs only PandaDoc's).
+            let plan = crate::approved_call::plan_approved_call(
+                name,
+                "prop_01JE6D0C5GN000000000000001",
+                manifest,
+                true,
+                crate::approved_call::ApprovedCallSandbox::default(),
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let planned: Vec<(&str, &str, &str)> = plan
+                .credentials
+                .iter()
+                .map(|b| (b.credential.as_str(), b.service.as_str(), b.env.as_str()))
+                .collect();
+            let expected_plan: Vec<(&str, &str, &str)> = tier
+                .executor_credentials
+                .iter()
+                .map(|(name, service, _, _, env)| (*name, *service, *env))
+                .collect();
+            assert_eq!(planned, expected_plan, "{name}: the executor's bindings");
+            for (session, ..) in tier.session_credentials {
+                assert!(
+                    !planned.iter().any(|(bound, ..)| bound == session),
+                    "{name}: the executor never binds the session's {session}"
+                );
+            }
 
             // Operator decision C, as M7d left it.
             let session_credential = tier.session_credentials[0].0;
@@ -3525,9 +3583,9 @@ mod connector_capability_registry_tests {
         ("google-workspace-docs", "gdocs.suggestions.create", "docs.suggest", None),
         ("google-workspace-docs", "gdocs.comments.reply", "docs.suggest", None),
         ("docusign-pandadoc-legal", "pandadoc.documents.create_from_template", "contracts.draft", W),
-        ("docusign-pandadoc-legal", "docusign.envelopes.create_draft", "contracts.draft", None),
+        ("docusign-pandadoc-legal", "docusign.envelopes.create_draft", "contracts.draft", W),
         ("docusign-pandadoc-legal", "pandadoc.documents.send", "contracts.send", W),
-        ("docusign-pandadoc-legal", "docusign.envelopes.send", "contracts.send", None),
+        ("docusign-pandadoc-legal", "docusign.envelopes.send", "contracts.send", W),
         ("notion-knowledge", "notion.pages.update", "knowledge.write", W),
         ("notion-knowledge", "notion.databases.create_row", "knowledge.write", W),
     ];
@@ -3549,9 +3607,9 @@ mod connector_capability_registry_tests {
     /// (M6's write tools: § Legal and knowledge connector handlers, "Write
     /// tools"). They had no category before, so their routing is the
     /// capability's bundle as the section's write table gives it: Notion's
-    /// (M6 S1) and the PandaDoc writes of `docusign-pandadoc-legal` (M6 S2;
-    /// `contracts.draft` and `contracts.send` are both `legal.approve`). The
-    /// Google Workspace slice adds its own.
+    /// (M6 S1) and the writes of `docusign-pandadoc-legal` (PandaDoc's, M6
+    /// S2, and DocuSign's, M6 S3a; `contracts.draft` and `contracts.send` are
+    /// both `legal.approve`). The Google Workspace slice adds its own.
     const CATEGORY_SINCE: &[(&str, &str)] = &[
         ("notion-knowledge", "publication.approve"),
         ("docusign-pandadoc-legal", "legal.approve"),

@@ -854,6 +854,80 @@ form the short path, without hiding plain HTML:
   its fields and submits the typed values; the Storybook examples are built
   from the templates.
 
+### The portable subset: forms that render without a browser
+
+☐ Proposed (operator, 2026-12-02: "We can potentially limit the complexity of
+the agent harbor HTML forms to a subset of HTML for which we can implement a
+fast renderer.").
+
+A custom form targets a **portable subset** of HTML and CSS, so that a client
+with no browser engine can render it natively: a native desktop or mobile
+application, a terminal client, or any client that wants a form on screen
+without starting a web view. Such a client translates a portable form into its
+own controls, so the form appears as fast as the rest of its screen and
+looks like the client.
+
+The subset is the feedback kit plus static content, with no script of the
+form's own:
+
+- **Elements.**
+  - Text and structure: `div`, `section`, `header`, `footer`, `p`, `h1`–`h6`,
+    `span`, `strong`, `em`, `code`, `pre`, `blockquote`, `ul`, `ol`, `li`,
+    `dl`, `dt`, `dd`, `hr`, `br`, `details`, `summary`, `figure`,
+    `figcaption`.
+  - Tables: `table`, `thead`, `tbody`, `tr`, `th`, `td`.
+  - Media: `img`, whose source is a file of the content directory or a
+    `data:` URL; `a`, which opens outside the form.
+  - Controls: `form`, `label`, `fieldset`, `legend`, `input` of type `text`,
+    `number`, `range`, `checkbox`, `radio`, `email`, `url` and `date`,
+    `select`, `option`, `textarea`, and `button` with `data-ah-submit`.
+- **Attributes.** `name`, `value`, `type`, `min`, `max`, `step`, `checked`,
+  `selected`, `multiple`, `placeholder`, `required`, `data-ah-required`,
+  `data-ah-submit`, `id`, `for`, `class`, `alt`, `src`, `href`, `colspan`,
+  `rowspan`, `open`, `style`.
+- **CSS.** The kit stylesheet, its layout classes and its `--ah-*` tokens.
+  Author CSS, in a `<style>` element or a `style` attribute, is limited to:
+  - display (`block`, `inline`, `flex`, `grid`, `none`), flex and grid
+    layout, `gap`;
+  - the box model (`margin`, `padding`, `border`, `width`, `height` and their
+    minimum and maximum);
+  - `color`, `background-color`, `border-radius`;
+  - font size, weight and style, `text-align`, `line-height`;
+  - `var()` references to the kit's tokens.
+
+  Selectors are element, class and id selectors and their descendant and
+  child combinations. There are no `@import` rules, animations, transitions,
+  fixed or absolute positioning, or pseudo-elements.
+
+- **Charts.** A chart is written declaratively, as
+  `<figure data-ah-chart='{"type": ..., "x": ..., "series": [...]}'>`
+  with the spec of `AhFeedback.chart`, so a portable form needs no script to
+  plot data.
+
+**The definition lives here, and a validator applies it.** The server serves
+the subset as a machine-readable allowlist (`GET
+/api/v1/feedback-portable-subset.json`) and validates a request's content
+directory against it on creation. It records `portable: true`, or `false`
+with the first violations (element, attribute, property or selector, with
+the file and line). The fork that authors a form targets the subset by
+default and runs the validator before creating the request
+([Who authors a custom form](#who-authors-a-custom-form-a-forked-sub-agent)).
+
+**A form outside the subset still works in the WebUI.** Content that needs
+more, such as a live preview in a nested iframe or a form with behaviour the
+declarative fields cannot express, is allowed. It is marked `portable: false`,
+and a client without a browser engine shows its title and prompt with an
+action that opens it in the WebUI. The request's create call returns the
+violations, so an author who meant to stay portable sees why it did not.
+
+The WebUI keeps rendering every form in its sandboxed iframe, portable or
+not; nothing in this subsection changes how the WebUI renders a form.
+
+_Observed by:_ every kit template validates as portable; a test form using
+each element, attribute and CSS property of the allowlist validates as
+portable, and adding a script element, a disallowed property or a disallowed
+selector makes it non-portable, with that violation reported.
+
 ### Who authors a custom form: a forked sub-agent
 
 ☐ Proposed (operator, 2026-11-19: "the guidance should be that custom form
@@ -868,7 +942,9 @@ request), it does not author the content itself:
 2. The fork receives the kit's reference (`feedback-kit.md`) and the
    templates.
 3. The fork writes the content directory, checks it, and creates the request.
-   To check it, the fork renders the content in a headless browser and reviews
+   It targets the portable subset
+   ([The portable subset](#the-portable-subset-forms-that-render-without-a-browser))
+   and runs its validator unless the form needs more. To check the rendering, the fork renders the content in a headless browser and reviews
    the screenshots, the loop of
    [ah-lib/guides/Visual-Design-Iteration.md](../ah-lib/guides/Visual-Design-Iteration.md).
 4. The fork returns the request id to the parent. The parent waits for the
@@ -1079,9 +1155,15 @@ Content-Type: application/json
   "createdAt": "2026-05-12T10:00:00Z",
   "expiresAt": "2026-05-13T10:00:00Z",
   "origin": { "channel": "launcher" },        // the channel recorded on the request
-  "delivery": { "channel": "launcher", "mode": "request", "needs": [...], "unmet": [], "link": "...", "state": "delivered", ... }
+  "delivery": { "channel": "launcher", "mode": "request", "needs": [...], "unmet": [], "link": "...", "state": "delivered", ... },
+  "portable"?: { "conforms": false, "violations": [{ "file": "index.html", "line": 12, "kind": "element", "name": "script" }] }
 }
 ```
+
+☐ `portable` (proposed, not built) is present when the request has a content
+directory. It reports whether the content conforms to the portable subset
+([The portable subset](#the-portable-subset-forms-that-render-without-a-browser)),
+and the first violations when it does not.
 
 `origin` and `delivery` are described in
 [Communication-Channels.md §Channel Symmetry](Communication-Channels.md#channel-symmetry);

@@ -91,6 +91,11 @@ import {
 } from './browser-automation/script-sandbox';
 import { AutomationStdioLink, armShutdownDeadline } from './automation-stdio';
 import {
+  describeModelWithNotices,
+  recordCapabilityObservation,
+} from './browser-automation/capability-cache';
+import type { CapabilityNotice } from './browser-automation/adapters/types';
+import {
   launchRealChromiumContext,
   PAGE_VISIBILITY_SPOOF_SCRIPT,
   STEALTH_INIT_SCRIPT,
@@ -306,6 +311,9 @@ export const PROVIDER_URLS: Record<ProviderType, string> = {
  */
 export const TEMPORARY_CHAT_URLS: Partial<Record<ProviderType, string>> = {
   chatgpt: 'https://chatgpt.com/?temporary-chat=true',
+  // Observed 2026-12-02: `/new?incognito` opens an incognito chat ("You're
+  // incognito … Incognito sessions stay out of your history and search").
+  claude: 'https://claude.ai/new?incognito',
 };
 
 const AGENT_BROWSER_PROFILES_DIR_ENV = 'AGENT_BROWSER_PROFILES_DIR';
@@ -975,6 +983,13 @@ export interface SubmitResearchBriefResponse {
    * later call to continue the same thread across CLI invocations.
    */
   conversationId?: string;
+  /**
+   * Capabilities the request asked for that the account did not offer, and
+   * what was used instead (e.g. ChatGPT "Pro" → "Extra High"). Absent when
+   * everything requested was used. The same notices are recorded in the
+   * profile's `capabilities.json` (capability-cache.ts).
+   */
+  notices?: CapabilityNotice[];
 }
 
 /**
@@ -4908,6 +4923,17 @@ export class AutomationRpcServer {
         });
       }
 
+      // Identify the account behind the profile (its plan decides which
+      // capabilities exist) and record it with the profile. Best-effort and
+      // bounded: it never delays or fails the request by more than a few seconds.
+      const account = await Promise.race([
+        adapter.detectAccount(frame).catch(() => null),
+        new Promise<null>(r => setTimeout(() => r(null), 5000)),
+      ]);
+      if (account) {
+        recordCapabilityObservation(profilePath, request.provider, { account });
+      }
+
       // `--continue-session` (most recent): no explicit id was given, so pick
       // the top conversation from the now-authenticated sidebar and open it
       // before submitting. A specific `conversationId` was already opened as
@@ -4941,6 +4967,7 @@ export class AutomationRpcServer {
       let content = '';
       let model: string | undefined;
       let durationMs: number | undefined;
+      let notices: CapabilityNotice[] = [];
       const startTime = Date.now();
 
       // Determine whether to use deep research mode
@@ -4981,6 +5008,7 @@ export class AutomationRpcServer {
             if (event.content && event.content.length > 0) {
               content = event.content;
             }
+            notices = event.notices ?? [];
             break;
           case 'failed':
             throw new RpcError(
@@ -5025,14 +5053,39 @@ export class AutomationRpcServer {
         await this.closeSessionById(sessionId);
       }
 
+      // Record what this run learned about the account's capabilities: the
+      // ones found missing go on cooldown, the requested one that worked is
+      // cleared. Then name the fallback where `ah ask` prints the model, so a
+      // user of any `ah` release sees it ("Extra High (Pro unavailable …)").
+      const requested = useDeepResearch ? 'deep-research' : request.options?.thinkingLevel;
+      recordCapabilityObservation(profilePath, request.provider, {
+        unavailable: notices,
+        available: requested && !notices.some(n => n.capability === requested) ? [requested] : [],
+      });
+      const profileName = profileNameOf(profilePath);
+      notices = notices.map(n => ({ ...n, message: `${n.message} (profile ${profileName})` }));
+      if (notices.length > 0) {
+        model = describeModelWithNotices(model, notices);
+      }
+
       return {
         sessionId,
         content,
         model,
         durationMs,
         conversationId,
+        ...(notices.length > 0 ? { notices } : {}),
       };
     } catch (error) {
+      // A capability the account cannot use, with nothing to fall back to:
+      // record it (cooldown) and name the profile in the message.
+      if (ChatError.isChatError(error) && error.code === 'CapabilityUnavailable') {
+        const notice = error.details?.notice as CapabilityNotice | undefined;
+        if (notice) {
+          recordCapabilityObservation(profilePath, request.provider, { unavailable: [notice] });
+        }
+        error.message = `${error.message} (profile ${profileNameOf(profilePath)})`;
+      }
       // Handle errors during research brief submission
       session.state = 'error';
       session.error =
