@@ -193,6 +193,14 @@ pub enum ServerError {
     #[error("Session inspection in progress; retry after {retry_after_secs}s")]
     InspectionInProgress { retry_after_secs: u64 },
 
+    /// A usage post's item that is malformed (`POST /api/v1/llm-proxy/usage`,
+    /// `specs/REST-Service/API.md`): `400` with `code:
+    /// "llm_usage_item_invalid"` and `itemIndex`, the item's position in the
+    /// batch. `reason` names the field and the rule, never the record's
+    /// content. The remote proxy splits a refused batch to isolate the item.
+    #[error("usage item {index} is invalid: {reason}")]
+    UsageItemInvalid { index: usize, reason: String },
+
     #[error("Rate limited")]
     RateLimited,
 
@@ -543,6 +551,13 @@ impl ServerError {
                 title: "Bad Request".to_string(),
                 status: Some(StatusCode::BAD_REQUEST.as_u16()),
                 detail: msg.clone(),
+                errors: Default::default(),
+            },
+            ServerError::UsageItemInvalid { .. } => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/bad-request".to_string(),
+                title: "Bad Request".to_string(),
+                status: Some(StatusCode::BAD_REQUEST.as_u16()),
+                detail: self.to_string(),
                 errors: Default::default(),
             },
             ServerError::Forbidden(msg) => ProblemDetails {
@@ -1027,6 +1042,18 @@ impl IntoResponse for ServerError {
         // standard `Retry-After` header for HTTP clients, and in the body
         // (RFC 9457 extension members) because a server relaying the answer
         // for a direct session carries the body, not the origin's headers.
+        // A malformed usage item: the stable code and the item's index, as
+        // RFC 9457 extension members, which the remote proxy reads to split
+        // the batch and log why.
+        if let ServerError::UsageItemInvalid { index, .. } = &self {
+            let mut body =
+                serde_json::to_value(self.to_problem()).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(fields) = body.as_object_mut() {
+                fields.insert("code".to_string(), "llm_usage_item_invalid".into());
+                fields.insert("itemIndex".to_string(), (*index).into());
+            }
+            return (StatusCode::BAD_REQUEST, Json(body)).into_response();
+        }
         if let ServerError::InspectionInProgress { retry_after_secs } = &self {
             let mut body =
                 serde_json::to_value(self.to_problem()).unwrap_or_else(|_| serde_json::json!({}));

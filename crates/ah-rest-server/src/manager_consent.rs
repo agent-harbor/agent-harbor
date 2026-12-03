@@ -830,6 +830,8 @@ pub mod guarded {
     /// [`ActKind::DecidePermission`].
     pub async fn post_respond_permission(
         Extension(tenant_ctx): Extension<TenantContext>,
+        Extension(principal): Extension<RequestPrincipal>,
+        Extension(authenticated): Extension<AuthenticatedTenantPrincipal>,
         manager: Option<Extension<ManagerCaller>>,
         State(state): State<AppState>,
         Path((session_id, req_id)): Path<(String, String)>,
@@ -845,6 +847,8 @@ pub mod guarded {
         .await?;
         running_agent::post_respond_permission(
             Extension(tenant_ctx),
+            Extension(principal),
+            Extension(authenticated),
             State(state),
             Path((session_id, req_id)),
             Json(payload),

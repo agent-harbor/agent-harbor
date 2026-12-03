@@ -1262,6 +1262,7 @@ mod tests {
             ah_session_id: session.into(),
             device_id: "dev".into(),
             token_sha256: "ab".repeat(32),
+            seq: None,
             record: request_id.map(|id| SessionLlmUsageEvent {
                 request_id: id.as_bytes().to_vec(),
                 source: b"remote-proxy".to_vec(),

@@ -13,6 +13,7 @@ import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { expect, userEvent, within } from 'storybook/test';
 
 import { createCallVM } from '~/lib/voice/calls/call';
+import { createCallActivation } from '~/lib/voice/calls/activation';
 import { STORY_ANSWERED_AT, createStandInCall, type StandInCallOptions } from '~/stand-ins/calls';
 import { CallBar, CallPanel, type CallMicrophoneState } from './CallPanel';
 
@@ -127,5 +128,29 @@ export const Bar: StoryObj<typeof CallBar> = {
     const canvas = within(canvasElement);
     await expect(canvas.getByTestId('call-bar-elapsed')).toHaveTextContent('4:07');
     await expect(canvas.getByTestId('call-bar-state')).toHaveTextContent('Listening');
+  },
+};
+
+/** The activation mode, set to click to talk: the Talk control (WCALL-AREQ4). */
+export const ClickToTalk: Story = {
+  render: () => {
+    const call = createStandInCall();
+    const vm = createCallVM(call.services, {
+      callId: 'call-request-1',
+      title: 'The fes-m13 landing failed twice',
+      answeredAt: STORY_ANSWERED_AT,
+    });
+    const activation = createCallActivation({ mute: () => {}, unmute: () => {} }, undefined);
+    activation.setMode('click');
+    return (
+      <div class="h-[640px] w-[380px] border border-default">
+        <CallPanel vm={vm} brief={BRIEF} facts={FACTS} activation={activation} />
+      </div>
+    );
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(canvas.getByTestId('call-talk'));
+    await expect(canvas.getByTestId('call-talk')).toHaveAttribute('aria-pressed', 'true');
   },
 };

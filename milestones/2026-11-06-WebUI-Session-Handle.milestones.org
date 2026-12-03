@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: M1 starts once hub-session-identity confirms the handle field of the session record; stories and tests come first.
-  :last_updated: 2026-11-06
+  :last_updated: 2026-12-03
   :current_milestone: M0
   :END:
 
@@ -49,12 +49,17 @@
     - [ ] Handle chip with copy button in the task details header, stories first
     - [ ] Handle line on the sidebar rows and the dashboard cards
     - [ ] The sidebar search matches the handle
+    - [x] A session holding a handle is titled by it (operator, 2026-11-30, amending WSID-AREQ1): the sidebar row by the name part, never truncated, with the host and old title in its tooltip; the session cards, the task page header and the inbox item by the full host:name; a session without one keeps today's title
 
 *** Verification
     - test_name: wsid_areq1_displayed_handle_equals_the_tmux_slug
       description: Component level, the chip, the list row and the card render the exact handle of the fixture and none when the session has none; end to end, the chip text equals the tmux window name of a real daemon session
       status: pending
       file: webui/app/src/pages/__tests__/session-handle.test.tsx
+    - test_name: sh_areq6_session_is_titled_by_its_handle
+      description: The name part and the title choice (session-handle.test.ts), the inbox title (inbox-vm.test.ts), the card title (SessionCard.test.tsx), the task page header and sidebar row (stand-ins task-details.test.tsx); Storybook NamedSession and SupersededHandle stories build
+      status: passing
+      file: webui/shared/src/lib/session-handle.test.ts
     - test_name: wsid_areq1_the_search_finds_a_session_by_its_handle
       description: A handle copied from terminal output typed into the sidebar search leaves exactly that session
       status: pending

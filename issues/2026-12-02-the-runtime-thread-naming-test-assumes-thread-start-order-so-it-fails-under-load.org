@@ -1,0 +1,55 @@
+#+TITLE: The runtime thread-naming test assumes thread start order, so it fails under load
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: agent-harbor @ b88a0dfbb71 (0.6.18 hotfix Build F); the code is unchanged since 14fd5b7fb52
+  :area: =crates/ah-hub-metrics/src/runtime.rs=
+  :END:
+
+* Observed
+
+  =runtime::tests::workers_and_blocking_threads_are_named_apart= failed in a
+  hotfix gate on gpu-server-002 (load ~45-50):
+
+  #+begin_example
+  thread 'runtime::tests::workers_and_blocking_threads_are_named_apart' panicked at
+  crates/ah-hub-metrics/src/runtime.rs:105:9:
+  assertion failed: blocking.unwrap().starts_with(BLOCKING_PREFIX)
+  Summary [   0.535s] 14 tests run: 13 passed, 1 failed, 0 skipped
+  #+end_example
+
+  Re-run 5 times on the same build through =just test-rust-package-focused
+  ah-hub-metrics --lib runtime::tests::workers_and_blocking_threads_are_named_apart=:
+  the first run failed with the same assertion, runs 2-5 passed.
+  =TOKIO_WORKER_THREADS= (which overrides the requested worker count) was not
+  set in the dev shell, the test scripts or the systemd environment.
+
+* Expected
+
+  The test passes whatever the host's load, since nothing it checks depends on
+  timing: worker threads are named =ah-worker-*=, blocking threads
+  =ah-blocking-*=.
+
+* Evidence
+
+  =multi_thread_builder= names threads by START ORDER through one counter in
+  =thread_name_fn=: the first =workers= threads it is asked to name become
+  =ah-worker-0..N-1=, every later one =ah-blocking-{n - workers}=. Its doc
+  relies on "Tokio starts its workers when the runtime is built, before any
+  blocking thread exists". When a thread tokio starts for itself is named
+  within the first =workers= (or a worker is started late), the counter is
+  off by one and the test's =spawn_blocking= thread is named =ah-worker-N=.
+  The same miscount would give production a blocking thread named as a worker,
+  which misattributes the runtime watchdog's per-thread data.
+
+* Suggested direction
+
+  Name threads by role rather than by count: name every thread
+  =ah-blocking-{n}= from =thread_name_fn=, and have worker threads rename
+  themselves to =ah-worker-{i}= from a hook that runs only on workers (set up
+  in =on_thread_start= with the worker's index), so a thread started out of
+  the expected order cannot take a worker's name. Then the test can assert
+  the roles directly. Until then, the test could compare the blocking thread's
+  name against the runtime's actual worker names instead of the counter.
