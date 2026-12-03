@@ -37,6 +37,15 @@
   after the call, however the call is released. Test:
   =event_fusion::tests::test_a_tool_result_is_never_written_ahead_of_its_pending_call=.
 
+  Holding the result exposed a second ordering dependency: the annotation stage's event-text
+  batches for the result were written at once, so they came before the held result, and a viewer
+  places a batch only on an event it has already seen (=specs/Clickable-Identifiers.md= §
+  "Source-map format"). The click matrix's Agent Activity leg then found =src/bar.rs= on the card
+  but unmarked. Commit "fix(recorder): write a held event's marks after it" feeds those batches
+  under the event's tool id, so they are held right after it, on the direct and the passthrough
+  recorder paths. Test:
+  =record::native_event_annotation_tests::test_direct_path_writes_a_held_tool_result_and_its_marks_after_the_call=.
+
   Still open: events of other calls and events without a =tool_use_id= (thoughts, messages,
   session moments) are still written ahead of a pending call, so in the recording above the
   answer's =thought= still comes before the =tool_use=. Holding them as the rule says delays

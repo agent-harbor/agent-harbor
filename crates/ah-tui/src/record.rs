@@ -1633,9 +1633,10 @@ fn feed_session_file_event_into_fusion(
     }
     // The annotation stage marks the event's text too
     // (`specs/Clickable-Identifiers.md` § "The annotation stage"). Its batches
-    // name the event by its timestamp, so they stay correlated with it even
-    // when the fusion buffer holds the event for its snapshot.
-    if let Err(error) = session.annotate_event(&event) {
+    // name the event by its timestamp and must follow it in the recording, so
+    // while the fusion buffer holds the event behind its pending tool call
+    // they are held after it.
+    if let Err(error) = session.annotate_fed_event(&event, tool_use_id.as_deref()) {
         warn!(%error, "Failed to write the annotation batches of a native session event");
     }
 }
@@ -9165,7 +9166,11 @@ fn annotation_batches_of(feed: &PassthroughFeed, event: &SessionEvent) -> Vec<Se
 /// tool call, so they skip the fusion correlation (`tool_use_id: None`, no
 /// snapshot expected). Returns `false` when the recorder has finished and
 /// dropped its receiver.
-async fn feed_annotation_batches(feed: &PassthroughFeed, batches: Vec<SessionEvent>) -> bool {
+async fn feed_annotation_batches(
+    feed: &PassthroughFeed,
+    batches: Vec<SessionEvent>,
+    tool_use_id: Option<String>,
+) -> bool {
     for batch in batches {
         let payload = match serde_json::to_vec(&batch) {
             Ok(p) => p,
@@ -9175,7 +9180,7 @@ async fn feed_annotation_batches(feed: &PassthroughFeed, batches: Vec<SessionEve
             }
         };
         let batch_feed = ah_recorder::passthrough_recorder::SessionEventFeed {
-            tool_use_id: None,
+            tool_use_id: tool_use_id.clone(),
             event_kind_tag: ah_recorder::format::session_event_kind_tag(&batch),
             payload,
             expects_snapshot: false,
@@ -9241,7 +9246,7 @@ async fn annotate_relayed_command_output(
                 }
             }
         }
-        if !feed_annotation_batches(&feed, batches).await {
+        if !feed_annotation_batches(&feed, batches, None).await {
             break;
         }
     }
@@ -9253,9 +9258,11 @@ async fn annotate_relayed_command_output(
 /// annotation stage marks the text of both, and the batches go right after
 /// the event they annotate on each route (`specs/Clickable-Identifiers.md`
 /// § "The annotation stage", CLK-AREQ4 and CLK-AREQ9: the live stream carries
-/// the marks the recording does). The batches belong to no tool call, so on
-/// the recording they skip the fusion correlation. Returns `false` when the
-/// recorder has finished and dropped its receiver.
+/// the marks the recording does). On the recording they are fed under the
+/// event's tool id: no snapshot is correlated with them, and while the fusion
+/// buffer holds the event behind its pending call they are held right after
+/// it. Returns `false` when the recorder has finished and dropped its
+/// receiver.
 async fn forward_native_watcher_event(
     feed: &PassthroughFeed,
     live: Option<&mpsc::Sender<SessionEvent>>,
@@ -9291,13 +9298,15 @@ async fn forward_native_watcher_event(
     let fed = feed
         .sender
         .send(ah_recorder::passthrough_recorder::SessionEventFeed {
-            tool_use_id,
+            tool_use_id: tool_use_id.clone(),
             event_kind_tag,
             payload,
             expects_snapshot,
         })
         .await;
-    fed.is_ok() && feed_annotation_batches(feed, batches).await
+    // Under the event's tool id, so the recorder's fusion buffer holds them
+    // after the event while it holds the event behind its pending call.
+    fed.is_ok() && feed_annotation_batches(feed, batches, tool_use_id).await
 }
 
 async fn forward_passthrough_activity(

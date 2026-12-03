@@ -438,6 +438,12 @@ impl EventFusionBuffer {
         FusionOutput::empty()
     }
 
+    /// Whether an event of the tool call `tool_use_id` waits in the buffer, so
+    /// a later event registered under that id is held behind it.
+    pub fn is_holding(&self, tool_use_id: &str) -> bool {
+        self.pending_session_events.contains_key(tool_use_id)
+    }
+
     /// Register a session file event from the session watcher.
     ///
     /// For tool executions (`expects_snapshot=true`), the event is buffered until

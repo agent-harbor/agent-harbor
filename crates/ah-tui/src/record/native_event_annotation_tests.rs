@@ -82,6 +82,16 @@ fn direct_path(
     with_stage: bool,
     message: &str,
 ) -> (Vec<SessionEvent>, Vec<SessionEvent>) {
+    direct_path_events(workspace, with_stage, &[agent_message(message)])
+}
+
+/// Feed `events` on the direct path, in order, then end the recording: what
+/// the recording holds and what the live sink got.
+fn direct_path_events(
+    workspace: &std::path::Path,
+    with_stage: bool,
+    events: &[SessionFileEvent],
+) -> (Vec<SessionEvent>, Vec<SessionEvent>) {
     let tmp = tempfile::tempdir().unwrap();
     let ahr_path = tmp.path().join("out.ahr");
     let writer = AhrWriter::create(&ahr_path, WriterConfig::default()).unwrap();
@@ -99,7 +109,9 @@ fn direct_path(
         session.set_annotation_sink(sink);
     }
     let mut tool_names: HashMap<String, String> = HashMap::new();
-    feed_session_file_event_into_fusion(&mut session, &mut tool_names, &agent_message(message));
+    for event in events {
+        feed_session_file_event_into_fusion(&mut session, &mut tool_names, event);
+    }
     session.flush_fusion_all().expect("flush the fusion buffer");
     let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
     runtime.block_on(session.finalize()).expect("finalize the recording");
@@ -141,6 +153,63 @@ fn test_direct_path_marks_the_native_message_in_the_recording_and_on_the_live_si
             "the {name} does not mark a path that names no file: {marked:?}"
         );
     }
+}
+
+/// A tool result that arrives while its call waits in the fusion buffer for
+/// its snapshot is written after the call, and its marks after it: a viewer
+/// places a batch only on an event it has already seen
+/// (`specs/Clickable-Identifiers.md` § "Source-map format"), so a batch
+/// written ahead of its event leaves the path unmarked on the Agent Activity
+/// card. This is the order a real Codex recording delivers them in: the
+/// result is written as soon as the tool returns, before any snapshot.
+#[test]
+fn test_direct_path_writes_a_held_tool_result_and_its_marks_after_the_call() {
+    let ws = workspace();
+    let call = SessionFileEvent::new(
+        "event-call".into(),
+        SessionEntryType::ToolUse {
+            tool_name: "exec_command".into(),
+            tool_id: Some("call-1".into()),
+            args: serde_json::json!({ "cmd": "printf x" }),
+        },
+        0,
+        AgentType::Codex,
+    );
+    let result = SessionFileEvent::new(
+        "event-result".into(),
+        SessionEntryType::ToolResult {
+            tool_id: "call-1".into(),
+            content: format!("Output:\nhelpers live in {CITED}\n"),
+            is_error: false,
+        },
+        0,
+        AgentType::Codex,
+    );
+    let (recorded, _) = direct_path_events(ws.path(), true, &[call, result]);
+    let position = |what: &str, found: &dyn Fn(&SessionEvent) -> bool| {
+        recorded
+            .iter()
+            .position(found)
+            .unwrap_or_else(|| panic!("the recording holds {what}: {recorded:?}"))
+    };
+    let call_at = position("the call", &|e| matches!(e, SessionEvent::ToolUse(_)));
+    let result_at = position("the result", &|e| matches!(e, SessionEvent::ToolResult(_)));
+    let marks_at = position("the result's marks", &|e| {
+        matches!(e, SessionEvent::IdentifierSpans(batch)
+            if batch.source == SPAN_ACTIVITY && !batch.spans.is_empty())
+    });
+    assert!(
+        call_at < result_at && result_at < marks_at,
+        "the call, its result, then the result's marks: call {call_at}, result {result_at}, \
+         marks {marks_at}"
+    );
+    let marked = marks(&recorded, &recorded);
+    assert!(
+        marked
+            .iter()
+            .any(|(text, key)| text == CITED && key == &format!("file:{CITED}")),
+        "the result's path is marked: {marked:?}"
+    );
 }
 
 /// Negative controls: a message with nothing to mark, and a recording

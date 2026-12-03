@@ -1741,6 +1741,49 @@ impl RecordingSession {
         self.write_span_events(events)
     }
 
+    /// Annotate a session event that was fed to the fusion buffer under
+    /// `tool_use_id` ([`Self::feed_session_event`]). A viewer places a batch
+    /// only on an event it has already seen (`specs/Clickable-Identifiers.md`
+    /// § "Source-map format"), so while the buffer holds the event behind its
+    /// pending tool call the batches are fed after it under the same id, and
+    /// the buffer writes them right after the event. Otherwise they are
+    /// written at once, as [`Self::annotate_event`] writes them. The live sink
+    /// gets them at once either way: the live stream is not held.
+    pub fn annotate_fed_event(
+        &mut self,
+        event: &ah_rest_api_contract::SessionEvent,
+        tool_use_id: Option<&str>,
+    ) -> Result<()> {
+        let held = match (tool_use_id, self.fusion_buffer.as_ref()) {
+            (Some(id), Some(buf)) => buf.is_holding(id),
+            _ => false,
+        };
+        if !held {
+            return self.annotate_event(event);
+        }
+        let Some(hook) = self.annotation.as_ref() else {
+            return Ok(());
+        };
+        let batches = lock_stage(&hook.stage).annotate_event(event);
+        for batch in batches {
+            match serde_json::to_vec(&batch) {
+                Ok(payload) => self.feed_session_event(
+                    tool_use_id,
+                    crate::format::session_event_kind_tag(&batch),
+                    payload,
+                    false,
+                )?,
+                Err(e) => warn!(error = %e, "Failed to serialize an identifier-span event"),
+            }
+            if let Some(sink) = self.annotation.as_ref().and_then(|hook| hook.sink.as_ref()) {
+                // A closed sink means the event stream ended; the AHR keeps
+                // the batch.
+                let _ = sink.send(batch);
+            }
+        }
+        Ok(())
+    }
+
     /// The `LinkSpans` spans of every terminal line the recorder's grid still
     /// holds (screen and scrollback), at their absolute line indices: what a
     /// viewer opened on the finished recording places by line.
