@@ -1358,7 +1358,12 @@ So the daemon binds itself to its test run
   normally drops its temporary home, and its daemon goes with it while the
   suite runs on. A directory is watched only from the first poll that finds
   it, so a daemon that creates its home is not taken for one whose home went
-  away.
+  away. A directory found again with another identity (device and inode, on
+  Unix) was removed and created again between two polls, and counts as
+  removed: a daemon that keeps writing into its home re-creates it within the
+  poll interval, and on 2026-12-03 ten test daemons outlived their tests by
+  17 hours that way
+  (`issues/2026-12-03-test-daemons-signed-in-to-the-production-hub-through-the-hosts-managed-config-security.org`).
 
 The shutdown is the graceful one above, entered as if a signal had arrived
 (its reason is logged as `test-run owner gone` or `test home removed`). The

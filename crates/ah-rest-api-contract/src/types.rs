@@ -3890,6 +3890,11 @@ pub struct InboxResponse {
     /// without being listed. Absent when zero.
     #[serde(default, skip_serializing_if = "is_zero_count")]
     pub unknown: u64,
+    /// The cursor named by `?cursor=<name>`, where it is and where the next
+    /// presses go (`specs/REST-Service/API.md` § "Inbox cursors"). Absent
+    /// without the parameter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<crate::InboxCursorPosition>,
 }
 
 /// `GET /api/v1/inbox`'s `backfill`: the sessions whose wait state is
