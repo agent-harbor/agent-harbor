@@ -4801,6 +4801,18 @@ made so:
   snapshot comes from a list read and can differ from the upstream's (the
   hub failed in between), so a snapshot of another view is preceded by a
   `view`, and a `view` it already holds is not repeated.
+- **The outage's probe is light.** The background re-probe (1 s doubling to
+  30 s) asks `GET /api/v1/account-limits/sync/windows?changed_since=<the
+largest i64>`, the AL16 pull of the windows changed after the end of time,
+  never the list. It passes the same data credential and `account-limits`
+  grant as the list, so an answer still proves the reader may read, and the
+  hub answers it with one store query that matches no row. An outage is
+  often a slow hub, and a full list read per probe from every daemon
+  (about 0.4 a second on 2026-12-01, each abandoned after `hub-timeout`)
+  added to the queue that made it slow (OBS-M16's hub volume review). A
+  `2xx` ends the outage without its body being read; a `404` (a hub that
+  predates AL16) is probed with one list read instead; anything else keeps
+  the outage and backs off. A read that succeeds also ends it.
 - **A stream follows every read.** A stream still reading the hub turns to
   the fallback when any read of the same reader starts an outage, not only
   when its own connection fails: a hub that went away can leave the
