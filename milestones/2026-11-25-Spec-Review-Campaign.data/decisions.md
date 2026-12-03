@@ -1,4 +1,4 @@
-<!-- cspell:ignore thier -->
+<!-- cspell:ignore thier CPATH -->
 
 <!-- cspell:words Qubes decentralised dockable -->
 
@@ -347,3 +347,22 @@ turns the new files into review bundles afterwards.
 - 2026-12-02 — Q-1120: a capped full listing resumes from its continuation to reach the tail.
 - 2026-12-02 — Q-1121: the chat-history blob AAD moves to v2 and binds `session_kind`.
 - 2026-12-02 — The campaign branch keeps its repro.lock (it pins the same reprobuild-packages commit as agents); the guard refuses any campaign commit that changes repro.lock, and the operator's sibling checkout is not moved again (coordinator, option 1).
+- 2026-12-02 — Q-1122: `repro infra apply` refuses an undeclared host and always base-checks.
+- 2026-12-02 — Q-1123: Nim Mode B runs a package's nimble build hooks through `nim e` as a monitored action with declared outputs (not the recommendation).
+- 2026-12-02 — Q-1124: `.envrc` authorization binds every sourced input by default, as a configurable setting; the operator's referenced spec was not found, so the setting is drafted as a proposal.
+- 2026-12-02 — Q-1125: checking runner availability before a run is the fleet tooling's job.
+- 2026-12-03 — Q-1127: the compiler step clears the inherited `CPATH`; declared include directories are passed with `--passC:-I`.
+- 2026-12-03 — Q-1128: the operator (Zahary Karadjov) approves `Trace-Writer-Shared-Library-Producer.md` and its amendment as implemented.
+- 2026-12-03 — Q-1130: the 69 µs writer pause budget holds with a spare core.
+- 2026-12-03 — Q-1131: conformance qualification (every MUST checked non-vacuously, plus a writer×reader matrix) is a release gate.
+- 2026-12-03 — Q-1132: `meta.dat` totals stay reserved; readers derive the counts.
+- 2026-12-03 — Q-1126: the Cargo target slot is not retired while any Cargo lock in it is held.
+- 2026-12-03 — Q-1129: a trace with unknown event kinds is refused, never decoded partially; the product says it needs a newer CodeTracer, and the forward-compatibility claim is corrected.
+- 2026-12-03 — Q-1124 (confirmed): no setting was implemented, so `[foreign_env] envrc_binding = "sourced" | "tracked"` (default "sourced") is the decision.
+- 2026-12-03 — Q-1010: `safety-prompts` alone does not permit the Manager to `continue` a session.
+- 2026-12-03 — Q-1011 (standing rule, the operator's): a "keep" answer for a Proposed commit is the operator's approval; the marker becomes "Approved — Zahary Karadjov, <date>" (2026-11-30 for Q-702's and Q-712's commits).
+- 2026-12-03 — Q-1012: the example-recordings lane calls its workflow at `@dev` and reads codetracer's revision from a pin file (not the recommendation).
+- 2026-12-03 — Q-1136: a partner link reaches the checkout as `mcl_ref` plus a 30-day last-click cookie, passed to billing as `metadata.partner_link`.
+- 2026-12-03 — Q-1013: once a production release ships, every released build's local SQLite stores move only by forward migrations.
+- 2026-12-03 — Q-1014: platform's issues move to their own pm repository, not agent-harbor-pm (not the recommendation).
+- 2026-12-03 — Q-1015: the recorder issues no internal calls at hook depth after bootstrap, so the recorder-internal band goes; stub-page placement stays open.
