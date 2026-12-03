@@ -71,6 +71,19 @@ pub struct ManagerSpawnConfig {
     pub feed_state: PathBuf,
 }
 
+/// The `git init` that makes a tenant's Manager journal. It inherits none of
+/// the server's secrets (`server_secrets::scrub_std`; security, 2026-12-02):
+/// `git` reads the environment (`GIT_*`, the global configuration and its
+/// templates), and nothing of the server's is meant for it. `PATH`, `HOME`
+/// and the rest of the environment pass through: `git` needs them to run and
+/// to find the operator's identity and configuration.
+fn journal_init_command(journal: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    ah_core::server_secrets::scrub_std(&mut command);
+    command.arg("-C").arg(journal).args(["init", "-q", "-b", "latest"]);
+    command
+}
+
 impl ManagerSpawnConfig {
     /// Where `tenant`'s Manager is made from. The default tenant (the
     /// single-user server's one tenant) keeps this configuration as it is,
@@ -96,10 +109,7 @@ impl ManagerSpawnConfig {
             anyhow::anyhow!("cannot create the journal {}: {error}", journal.display())
         })?;
         if journal.join(".git").symlink_metadata().is_err() {
-            let status = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&journal)
-                .args(["init", "-q", "-b", "latest"])
+            let status = journal_init_command(&journal)
                 .status()
                 .map_err(|error| anyhow::anyhow!("cannot run git to make a journal: {error}"))?;
             if !status.success() {
@@ -999,7 +1009,18 @@ const ACP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 #[cfg(test)]
 mod tests {
 
-    use super::{ManagerMode, acp_agent_kind, manager_mode};
+    use super::{ManagerMode, acp_agent_kind, journal_init_command, manager_mode};
+
+    /// The `git init` of a tenant's Manager journal inherits none of the
+    /// server's secrets (security, 2026-12-02): the built command removes
+    /// every listed name. Revert check: without the scrub it fails.
+    #[test]
+    fn a_manager_journals_git_init_inherits_no_server_secret() {
+        let command = journal_init_command(std::path::Path::new("/srv/feed/tenant-b/journal"));
+        assert!(ah_core::server_secrets::command_is_scrubbed(&command));
+        assert_eq!(command.get_program(), "git");
+    }
+
     use crate::manager_acp_launch::ManagerAcpAgentKind;
     use ah_domain_types::{AgentSoftware, AgentUiStyle};
 
