@@ -1899,7 +1899,7 @@ the daemon starts as a transient systemd user service of its own
 descriptor from the daemon either, so the daemon serves it the values the same way, once, on that
 socket, whose address it hands the runner in the runner's environment file; the values themselves are
 never in the file or the unit's properties. _Amendment (Agent Session Supervision M4, 2026-12-03),
-pending the operator's review: it extends the one-hop socket to a second hop, whose window lasts until the
+approved by the operator on 2026-12-03: it extends the one-hop socket to a second hop, whose window lasts until the
 runner unit has started._
 Environment-based unlock is unchanged for a person running
 `ah agent start`. Not available on Windows, where a launch needing these values refuses at the

@@ -518,13 +518,13 @@ runner in place under exactly its entries plus the variables the user manager
 set for the unit, so the unit's main process is the runner; a file it cannot
 take starts nothing. The launch's secrets, which a child of the daemon gets on
 an inherited descriptor, are served once on the launch-secrets socket instead,
-whose address is in the file (pending the operator's review: a new decision,
+whose address is in the file (approved by the operator on 2026-12-03: a new decision,
 see [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md)). The daemon keeps `systemd-run --wait` as its
 child to learn the runner's exit status; that watch ending by a signal (the
 daemon's own unit stopping) leaves the runner running. A stop or cancel of the
 session stops the unit through the user manager and waits until it is no
 longer active. A unit of that name that already exists is never adopted or
-stopped: the launch fails (pending the operator's review: until a daemon adopts
+stopped: the launch fails (approved by the operator on 2026-12-03: until a daemon adopts
 a runner that outlived it, deliverable 7 of the M4 plan, a relaunch of a
 session whose runner still runs is refused rather than replacing it). Without a user manager, or for a session id that
 cannot be part of a unit's name, the runner stays the daemon's child in the
