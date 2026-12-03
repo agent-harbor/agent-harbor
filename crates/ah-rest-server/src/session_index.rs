@@ -94,6 +94,89 @@ pub fn set_catch_up_bytes_per_sec_for_tests(rate: u64) {
     CATCH_UP_RATE.store(rate.max(1), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The environment variable that sets the background catch-up's rate,
+/// bytes of recording per second (0.6.18 HF-pacing; default
+/// [`CATCH_UP_BYTES_PER_SEC`]). Read once, when the store opens, so a change
+/// takes a restart, not a build.
+pub const ENV_INDEX_CATCHUP: &str = "AH_HUB_INDEX_CATCHUP";
+
+/// The environment variable that paces the background reindex and segment
+/// upgrade (0.6.18 HF-pacing): `duty=<n>` (the pause after a batch, as a
+/// multiple of the batch's own time; default 3) and `records-per-sec=<r>`
+/// (a rate limit; default none), comma separated, either may be left out
+/// (`ah_local_db::history::ReindexPacing`). Read once, when the store opens.
+pub const ENV_SEGMENT_UPGRADE: &str = "AH_HUB_SEGMENT_UPGRADE";
+
+/// [`ENV_INDEX_CATCHUP`]'s value: a positive whole number of bytes a second.
+fn parse_catch_up_rate(value: &str) -> Result<u64, String> {
+    match value.trim().parse::<u64>() {
+        Ok(rate) if rate > 0 => Ok(rate),
+        _ => Err(format!(
+            "{ENV_INDEX_CATCHUP} must be a positive number of bytes a second"
+        )),
+    }
+}
+
+/// [`ENV_SEGMENT_UPGRADE`]'s value, over the default pacing.
+fn parse_segment_upgrade_pacing(
+    value: &str,
+) -> Result<ah_local_db::history::ReindexPacing, String> {
+    let mut pacing = ah_local_db::history::DEFAULT_REINDEX_PACING;
+    for part in value.split(',').map(str::trim).filter(|part| !part.is_empty()) {
+        let (key, raw) = part
+            .split_once('=')
+            .ok_or_else(|| format!("{ENV_SEGMENT_UPGRADE}: '{part}' is not key=value"))?;
+        match key.trim() {
+            "duty" => {
+                pacing.duty = raw
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("{ENV_SEGMENT_UPGRADE}: duty must be a whole number"))?;
+            }
+            "records-per-sec" => {
+                let rate: f64 = raw.trim().parse().map_err(|_| {
+                    format!("{ENV_SEGMENT_UPGRADE}: records-per-sec must be a number")
+                })?;
+                if !(rate.is_finite() && rate > 0.0) {
+                    return Err(format!(
+                        "{ENV_SEGMENT_UPGRADE}: records-per-sec must be above 0"
+                    ));
+                }
+                pacing.records_per_sec = Some(rate);
+            }
+            other => return Err(format!("{ENV_SEGMENT_UPGRADE}: unknown key '{other}'")),
+        }
+    }
+    Ok(pacing)
+}
+
+/// Apply the pacing the environment sets ([`ENV_INDEX_CATCHUP`],
+/// [`ENV_SEGMENT_UPGRADE`]), keeping the defaults for a value that does not
+/// parse, and log what is in force.
+fn apply_pacing_from_env() {
+    if let Ok(value) = std::env::var(ENV_INDEX_CATCHUP) {
+        match parse_catch_up_rate(&value) {
+            Ok(rate) => CATCH_UP_RATE.store(rate, std::sync::atomic::Ordering::Relaxed),
+            Err(error) => warn!(error = %error, "session index: catch-up rate left at its default"),
+        }
+    }
+    if let Ok(value) = std::env::var(ENV_SEGMENT_UPGRADE) {
+        match parse_segment_upgrade_pacing(&value) {
+            Ok(pacing) => ah_local_db::history::set_reindex_pacing(pacing),
+            Err(error) => {
+                warn!(error = %error, "session index: reindex pacing left at its default")
+            }
+        }
+    }
+    let pacing = ah_local_db::history::reindex_pacing();
+    info!(
+        catch_up_bytes_per_sec = CATCH_UP_RATE.load(std::sync::atomic::Ordering::Relaxed),
+        reindex_duty = pacing.duty,
+        reindex_records_per_sec = pacing.records_per_sec.unwrap_or(0.0),
+        "session index: background pacing"
+    );
+}
+
 /// Paces a run of rebuilds to [`CATCH_UP_RATE`] bytes per second on average:
 /// after each, it sleeps until the bytes read so far are due at the rate.
 struct BytePacer {
@@ -714,6 +797,7 @@ async fn open_index_store(state: &AppState) -> Result<IndexStore, ChatHistoryErr
         // open runs once per process, and the process cache serves the rest.
         let _wal_checkpointer =
             store.spawn_wal_checkpointer(crate::dependencies::HUB_WAL_CHECKPOINT_INTERVAL);
+        apply_pacing_from_env();
         start_segment_upgrade(state, store.clone());
     }
     Ok(backend.into_index_with(state.config.history_index_features))
@@ -922,6 +1006,12 @@ pub struct IndexAccumulator {
 impl IndexAccumulator {
     /// Render one frame.
     pub fn push_frame(&mut self, frame: &IndexedFrame) {
+        self.push_frame_with(frame, may_hold_url_or_import(&frame.payload));
+    }
+
+    /// [`Self::push_frame`], parsing the frame untyped for its URLs and
+    /// import extension only when `untyped` says so.
+    fn push_frame_with(&mut self, frame: &IndexedFrame, untyped: bool) {
         let created_at = timestamp(frame.ts_ns);
         if let Some(at) = &created_at {
             self.metadata.merge_from(&SessionIndexMetadata {
@@ -930,7 +1020,13 @@ impl IndexAccumulator {
                 ..SessionIndexMetadata::default()
             });
         }
-        let raw: Option<Value> = serde_json::from_slice(&frame.payload).ok();
+        // The untyped parse serves only the URLs and the import extension
+        // (0.6.18 HF-index-parse): a payload that cannot hold either skips it.
+        let raw: Option<Value> = if untyped {
+            serde_json::from_slice(&frame.payload).ok()
+        } else {
+            None
+        };
         if let Some(raw) = &raw {
             let mut strings = Vec::new();
             collect_strings(raw, &mut strings);
@@ -1020,6 +1116,24 @@ impl IndexAccumulator {
         }
         metadata
     }
+}
+
+/// Whether the JSON `payload` may hold a URL or the import extension
+/// ([`IMPORT_EXTENSION_FIELD`]), which [`IndexAccumulator::push_frame`] reads
+/// from its untyped parse (0.6.18 HF-index-parse). A URL is found only by its
+/// `http://` / `https://` prefix (`extract_urls`), which JSON spells either
+/// literally, with `\/` for `/`, or with `\u` escapes; the extension's key is
+/// literal or `\u`-escaped too. So a payload with neither `http` nor
+/// `ah_import` nor a `\u` escape holds neither, and its untyped parse would
+/// find nothing. On production (2026-12-03) the two parses of every appended
+/// frame were ~24% of the hub's CPU.
+fn may_hold_url_or_import(payload: &[u8]) -> bool {
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|window| window == needle)
+    }
+    contains(payload, b"http")
+        || contains(payload, IMPORT_EXTENSION_FIELD.as_bytes())
+        || contains(payload, b"\\u")
 }
 
 /// The session fields an import's session-information frame states.
@@ -2279,6 +2393,38 @@ mod tests {
     use super::*;
     use ah_rest_api_contract::SessionToolStatus;
 
+    #[test]
+    fn the_pacing_environment_parses_and_refuses_nonsense() {
+        assert_eq!(parse_catch_up_rate("4194304"), Ok(4 << 20));
+        assert!(parse_catch_up_rate("0").is_err());
+        assert!(parse_catch_up_rate("fast").is_err());
+        let default = ah_local_db::history::DEFAULT_REINDEX_PACING;
+        assert_eq!(parse_segment_upgrade_pacing(""), Ok(default));
+        assert_eq!(
+            parse_segment_upgrade_pacing("duty=5, records-per-sec=20"),
+            Ok(ah_local_db::history::ReindexPacing {
+                duty: 5,
+                records_per_sec: Some(20.0),
+            })
+        );
+        assert_eq!(
+            parse_segment_upgrade_pacing("records-per-sec=2.5"),
+            Ok(ah_local_db::history::ReindexPacing {
+                duty: default.duty,
+                records_per_sec: Some(2.5),
+            })
+        );
+        for bad in [
+            "duty",
+            "duty=x",
+            "records-per-sec=0",
+            "records-per-sec=nan",
+            "speed=1",
+        ] {
+            assert!(parse_segment_upgrade_pacing(bad).is_err(), "{bad}");
+        }
+    }
+
     fn frame(event_idx: u32, payload: Value) -> IndexedFrame {
         IndexedFrame {
             event_idx,
@@ -2905,6 +3051,83 @@ mod tests {
             "command: gh pr list --state open"
         ));
         assert!(!is_pull_request_creation("Bash", "command: gh pr view 7"));
+    }
+
+    /// The fields an accumulator holds, comparable (its URL set's order is
+    /// not).
+    fn rendered(acc: &IndexAccumulator) -> String {
+        format!(
+            "{:?} {:?} {:?} {:?} {}",
+            acc.entries, acc.urls, acc.metadata, acc.first_user_message, acc.text_bytes
+        )
+    }
+
+    #[test]
+    fn the_parse_prefilter_indexes_every_frame_as_before() {
+        let cases: [(&str, &[u8], bool); 6] = [
+            (
+                "a URL",
+                br#"{"type":"log","level":"info","message":"see https://example.test/a","timestamp":1}"#,
+                true,
+            ),
+            (
+                "an escaped URL",
+                br#"{"type":"log","level":"info","message":"see https://example.test/b","timestamp":1}"#,
+                true,
+            ),
+            (
+                "a slash-escaped URL",
+                br#"{"type":"log","level":"info","message":"see https:\/\/example.test/c","timestamp":1}"#,
+                true,
+            ),
+            (
+                "ah_import",
+                br#"{"type":"log","level":"info","message":"m","timestamp":1,"ah_import":{"record":"native","native_type":"x"}}"#,
+                false,
+            ),
+            (
+                "an escaped ah_import",
+                br#"{"type":"log","level":"info","message":"m","timestamp":1,"ah_import":{"record":"native","native_type":"x"}}"#,
+                false,
+            ),
+            (
+                "none of them",
+                br#"{"type":"log","level":"info","message":"plain words","timestamp":1}"#,
+                false,
+            ),
+        ];
+        for (name, payload, has_url) in cases {
+            let frame = IndexedFrame {
+                event_idx: 1,
+                ts_ns: 1_760_000_000_000_000_000,
+                payload: payload.to_vec(),
+            };
+            let mut before = IndexAccumulator::default();
+            before.push_frame_with(&frame, true);
+            assert_eq!(
+                !before.urls.is_empty(),
+                has_url,
+                "{name}: the fixture finds its URL"
+            );
+            let mut filtered = IndexAccumulator::default();
+            filtered.push_frame(&frame);
+            assert_eq!(
+                rendered(&filtered),
+                rendered(&before),
+                "a frame with {name} indexes as before"
+            );
+        }
+        // The import record is read: its turn is a raw log, not the event's.
+        let mut imported = IndexAccumulator::default();
+        imported.push_frame(&IndexedFrame {
+            event_idx: 1,
+            ts_ns: 1,
+            payload: br#"{"type":"log","level":"info","message":"m","timestamp":1,"ah_import":{"record":"session_info","agent":"claude-code","cwd":"/w"}}"#.to_vec(),
+        });
+        assert_eq!(imported.metadata.working_directory.as_deref(), Some("/w"));
+        assert!(!may_hold_url_or_import(
+            br#"{"type":"log","message":"plain words"}"#
+        ));
     }
 
     #[test]

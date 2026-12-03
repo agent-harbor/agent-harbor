@@ -2408,7 +2408,18 @@ list`, `search`, `show` and `status` (its record counts, storage totals
           `idx_history_segments_org` itself, with the hub stopped, or
           leaves the `_rebuilt` index and accepts that open-time build.
           Dropping the first is the recommended choice.
-          Then the server reindexes in bounded batches. Deferred records are counted
+          Then the server reindexes in bounded batches, paced (0.6.18
+          HF-pacing): after each batch it pauses the longest of the writer
+          yield (100 ms), `duty` times the batch's own time (default 3, so
+          at most about a quarter of a core) and what a records-per-second
+          limit leaves (default none). The server reads the pacing once at
+          the store's open from `AH_HUB_SEGMENT_UPGRADE`
+          (`duty=<n>,records-per-sec=<r>`, either optional; it also paces
+          the segment-format upgrade) and the background catch-up's rate
+          from `AH_HUB_INDEX_CATCHUP` (bytes of recording per second,
+          default 8 MiB/s), so changing either takes a restart, not a
+          build; a value that does not parse is logged and the default
+          kept, and the pacing in force is logged at INFO. Deferred records are counted
           (`ah_hub_history_segment_upgrade_records` /
           `ah_hub_history_segment_reindex_records` and
           `ah_hub_history_segment_reindex_bytes`, state `deferred`) and each

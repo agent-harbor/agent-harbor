@@ -666,7 +666,9 @@ impl super::Fts5HistoryStore {
         let mut total = SegmentUpgradeStep::default();
         loop {
             let held = turn().await;
+            let started = std::time::Instant::now();
             let step = self.upgrade_segments_step(UPGRADE_BATCH_RECORDS).await;
+            let elapsed = started.elapsed();
             drop(held);
             let step = step?;
             total.records += step.records;
@@ -677,7 +679,10 @@ impl super::Fts5HistoryStore {
                 total.finished = true;
                 return Ok(total);
             }
-            tokio::time::sleep(super::fts_session_index::SQLITE_WRITER_YIELD).await;
+            // Paced (0.6.18 HF-pacing), as the reindex.
+            let pause = super::fts_segments::reindex_pacing()
+                .pause_after(elapsed, step.records + step.deferred);
+            tokio::time::sleep(pause).await;
         }
     }
 

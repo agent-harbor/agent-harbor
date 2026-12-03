@@ -470,3 +470,38 @@ async fn a_restart_in_an_uncommitted_drop_or_after_a_failed_retire_resumes() {
     assert!(!store.reindex_pending().await.expect("pending"));
     assert_eq!(hits(&store, &mut conn, "kingfisher").await, RECORDS);
 }
+
+/// @tag hub-perf
+#[tokio::test]
+async fn the_reindex_honours_the_pacing_a_server_sets() {
+    let _counters = COUNTERS.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon =
+        Database::open_sqlite_path(&dir.path().join("daemon.sqlite"), &PoolConfig::default())
+            .await
+            .expect("daemon.sqlite");
+    let mut conn = daemon.pool().acquire().await.expect("conn");
+    let store = pending_store(dir.path(), &mut conn, "kingfisher", 100).await;
+    // The table phase first, unpaced: it indexes no record.
+    store.reindex_step().await.expect("a step").expect("the table phase ran");
+
+    // Four records a second: the batch of RECORDS (8) and its pause take at
+    // least two seconds.
+    ah_local_db::history::set_reindex_pacing(ah_local_db::history::ReindexPacing {
+        duty: 0,
+        records_per_sec: Some(4.0),
+    });
+    let started = std::time::Instant::now();
+    let report = store
+        .finish_reindex_in_turns(|| std::future::ready(()), |_| {})
+        .await
+        .expect("the rebuild");
+    let took = started.elapsed();
+    ah_local_db::history::set_reindex_pacing(ah_local_db::history::DEFAULT_REINDEX_PACING);
+    assert_eq!(report.records, RECORDS as u64);
+    assert!(
+        took >= std::time::Duration::from_millis(1900),
+        "the reindex honours its record rate: {RECORDS} records at 4/s took {took:?}"
+    );
+    assert_eq!(hits(&store, &mut conn, "kingfisher").await, RECORDS);
+}

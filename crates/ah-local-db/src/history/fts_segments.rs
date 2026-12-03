@@ -641,9 +641,115 @@ fn word_tables(previous: bool) -> Vec<(&'static str, &'static str, u32)> {
     tables
 }
 
+/// How the background reindex and the segment upgrade pace themselves
+/// between their bounded transactions (0.6.18 HF-pacing). Each batch is
+/// followed by a pause of the LONGEST of: the writer yield
+/// ([`super::fts_session_index::SQLITE_WRITER_YIELD`]); `duty` times the
+/// batch's own time (duty 3 keeps the work at most a quarter of a core); and
+/// what `records_per_sec` leaves of the batch's share of a second.
+///
+/// On production (2026-12-03) the hub sat at its 3-core quota, throttled in
+/// 77% of its periods, before the 10,291-record reindex began: the reindex's
+/// only pacing was the fixed 100 ms yield, so a backlog kept about a core
+/// busy. A server sets this once at start, from its environment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReindexPacing {
+    /// The pause after a batch, as a multiple of the batch's own time.
+    pub duty: u32,
+    /// The most records a second, over a batch and its pause; `None`: no
+    /// rate limit.
+    pub records_per_sec: Option<f64>,
+}
+
+/// The default pacing: duty 3, no rate limit.
+pub const DEFAULT_REINDEX_PACING: ReindexPacing = ReindexPacing {
+    duty: 3,
+    records_per_sec: None,
+};
+
+impl Default for ReindexPacing {
+    fn default() -> Self {
+        DEFAULT_REINDEX_PACING
+    }
+}
+
+impl ReindexPacing {
+    /// The pause after a batch of `records` that took `elapsed`.
+    #[must_use]
+    pub fn pause_after(&self, elapsed: std::time::Duration, records: u64) -> std::time::Duration {
+        let duty = elapsed.saturating_mul(self.duty);
+        let rate = self
+            .records_per_sec
+            .filter(|rate| rate.is_finite() && *rate > 0.0)
+            .map(|rate| {
+                std::time::Duration::from_secs_f64(records as f64 / rate).saturating_sub(elapsed)
+            })
+            .unwrap_or_default();
+        super::fts_session_index::SQLITE_WRITER_YIELD.max(duty).max(rate)
+    }
+}
+
+static REINDEX_PACING: std::sync::RwLock<ReindexPacing> =
+    std::sync::RwLock::new(DEFAULT_REINDEX_PACING);
+
+/// Set the pacing of the background reindex and segment upgrade
+/// (process-wide; a server sets it once at start).
+pub fn set_reindex_pacing(pacing: ReindexPacing) {
+    *REINDEX_PACING.write().unwrap_or_else(std::sync::PoisonError::into_inner) = pacing;
+}
+
+/// The pacing in force ([`set_reindex_pacing`]).
+#[must_use]
+pub fn reindex_pacing() -> ReindexPacing {
+    *REINDEX_PACING.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pacing_pauses_three_times_a_batch_and_honours_a_record_rate() {
+        use std::time::Duration;
+        let pacing = ReindexPacing::default();
+        assert_eq!(
+            pacing.pause_after(Duration::from_secs(1), 64),
+            Duration::from_secs(3),
+            "the reindex sleeps 3x its batch's time: at most a quarter of a core"
+        );
+        // A quick batch still yields the writer.
+        assert_eq!(
+            pacing.pause_after(Duration::from_millis(1), 64),
+            super::super::fts_session_index::SQLITE_WRITER_YIELD
+        );
+        // 64 records at 20 a second take 3.2 s with their pause.
+        let limited = ReindexPacing {
+            duty: 0,
+            records_per_sec: Some(20.0),
+        };
+        assert_eq!(
+            limited.pause_after(Duration::from_millis(200), 64),
+            Duration::from_secs(3)
+        );
+        // The longer of the two wins.
+        let both = ReindexPacing {
+            duty: 3,
+            records_per_sec: Some(1000.0),
+        };
+        assert_eq!(
+            both.pause_after(Duration::from_secs(1), 64),
+            Duration::from_secs(3)
+        );
+        // A nonsensical rate is no limit.
+        let bad = ReindexPacing {
+            duty: 0,
+            records_per_sec: Some(f64::NAN),
+        };
+        assert_eq!(
+            bad.pause_after(Duration::from_secs(1), 64),
+            super::super::fts_session_index::SQLITE_WRITER_YIELD
+        );
+    }
 
     #[test]
     fn the_recorded_format_round_trips() {
@@ -1177,7 +1283,9 @@ impl super::Fts5HistoryStore {
         };
         loop {
             let held = turn().await;
+            let started = std::time::Instant::now();
             let step = Box::pin(self.reindex_step()).await;
+            let elapsed = started.elapsed();
             drop(held);
             let Some(batch) = step? else {
                 return Ok(report);
@@ -1188,7 +1296,9 @@ impl super::Fts5HistoryStore {
             report.deferred_bytes += batch.deferred_bytes;
             progress(&report);
             if batch.records + batch.deferred > 0 {
-                tokio::time::sleep(super::fts_session_index::SQLITE_WRITER_YIELD).await;
+                // Paced (0.6.18 HF-pacing): a duty cycle and a record rate.
+                let pause = reindex_pacing().pause_after(elapsed, batch.records + batch.deferred);
+                tokio::time::sleep(pause).await;
             }
         }
     }

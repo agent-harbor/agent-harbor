@@ -65,8 +65,8 @@ pub use fts_segment_upgrade::{
     whole_record_rebuilds_for_tests,
 };
 pub use fts_segments::{
-    SegmentIndexReport, fail_next_rebuild_drop_for_tests, rebuild_drops_for_tests,
-    reindex_decodes_for_tests,
+    DEFAULT_REINDEX_PACING, ReindexPacing, SegmentIndexReport, fail_next_rebuild_drop_for_tests,
+    rebuild_drops_for_tests, reindex_decodes_for_tests, reindex_pacing, set_reindex_pacing,
 };
 pub use fts_sessions::OpenRepairReport;
 pub use fts_store::{
