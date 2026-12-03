@@ -18,13 +18,30 @@
 //!    else any; ties by the smallest canonical form.
 //! 4. **Merges** are counted per author in their own series, deduplicated by
 //!    commit id.
+//! 5. **Author labels** ([`AuthorPolicy`]): the representative's author is
+//!    labelled after deduplication, so an author whose label is not exported
+//!    (`unresolved-authors = "drop"`, `include-authors`, `exclude-authors`)
+//!    is still deduplicated against and never moves a change to another
+//!    author. The representative's features (its signing key, the forge
+//!    accounts of its no-reply addresses, its email after `.mailmap`) are
+//!    resolved through the author registry ([`crate::registry`], VAM-M3): a
+//!    registered author is labelled by its author key, an unregistered one
+//!    per `unresolved-authors` (`"other"` folds every unknown author of a
+//!    repository into the one label `_unresolved`). A counted commit whose
+//!    features name two authors is an identity conflict. Every unregistered
+//!    author is also listed with one sample commit ([`UnresolvedAuthor`]),
+//!    for the forge import (VAM-M4) to ask the forge about.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
+use ah_config_types::vcs_activity_metrics::UnresolvedAuthors;
 use ah_domain_types::telemetry_badge::{BadgeWindow, MessageFoldRow, message_duplicate_groups};
 
+use crate::identity::SigningKey;
 use crate::mailmap::Mailmap;
-use crate::report::{ChangeKind, LineCounts};
+use crate::registry::{CommitFeatures, Registry};
+use crate::report::{ChangeKind, IdentityConflict, LineCounts};
 
 /// Seconds in a day.
 const DAY: u64 = 86_400;
@@ -70,6 +87,8 @@ pub struct CommitFacts {
     pub lines: LineCounts,
     /// `diff_too_large` when the commit is counted without lines.
     pub skipped: Option<String>,
+    /// The signing key parsed from the commit's signature, if signed.
+    pub signing_key: Option<SigningKey>,
 }
 
 /// The counts of one pass, before rendering.
@@ -83,9 +102,46 @@ pub struct Counts {
     pub merges: BTreeMap<(String, String, BadgeWindow), u64>,
     /// Changes counted without lines because their diff was too large.
     pub diff_too_large: u64,
+    /// Counted commits (changes' representatives and merges) whose features
+    /// named two authors (`ah_vcs_activity_identity_conflicts`).
+    pub identity_conflicts: u64,
+    /// Those commits, at most [`MAX_LISTED_CONFLICTS`] of them.
+    pub conflicts: Vec<IdentityConflict>,
+    /// The counted commits' authors the registry did not resolve, by
+    /// (mailmapped, normalized) email, at most [`MAX_UNRESOLVED_AUTHORS`];
+    /// never exported.
+    pub unresolved: BTreeMap<String, UnresolvedAuthor>,
 }
 
-/// The label of an author with no registry entry (VAM-M1 has no registry):
+/// An author a pass could not resolve: what the forge import asks the forge
+/// about (`specs/VCS-Activity-Metrics.md` § "Forge import", "when a pass
+/// finds an unknown email").
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnresolvedAuthor {
+    /// The email after `.mailmap`, normalized.
+    pub email: String,
+    /// The `repo` label of the first counted commit seen with it.
+    pub repo: String,
+    /// That commit (the sample a forge is asked about).
+    pub commit_id: String,
+    /// The email as that commit carries it, before `.mailmap`.
+    pub raw_email: String,
+    /// How many counted commits carry it (the import asks about the most
+    /// active first).
+    pub commits: u64,
+}
+
+/// The most unresolved authors a pass lists: bounded like the conflicts, so
+/// a repository with thousands of contributors cannot grow the list without
+/// end (the import asks at most `forge-import-max-requests` a run anyway).
+pub const MAX_UNRESOLVED_AUTHORS: usize = 10_000;
+
+/// The most identity conflicts a pass lists (the count is exact): enough to
+/// find the features to fix, bounded so a misconfigured registry cannot
+/// grow the stored report without end.
+pub const MAX_LISTED_CONFLICTS: usize = 1000;
+
+/// The label of an author with no registry entry:
 /// the normalized email (trimmed, lowercased) when it is made of RFC 5322
 /// `atext` characters, `@` and `.` and at most 254 bytes, else `_invalid`
 /// (`specs/VCS-Activity-Metrics.md` § "Label value";
@@ -100,6 +156,104 @@ pub fn author_label(email: &str) -> String {
         normalized
     } else {
         "_invalid".to_string()
+    }
+}
+
+/// The label of every unresolved author under
+/// `unresolved-authors = "other"`.
+pub const UNRESOLVED_LABEL: &str = "_unresolved";
+
+/// How the author globs match: `*`, `?` and `[…]` match any character, `/`
+/// included (an email's local part may hold one), case-sensitively over the
+/// label (labels are lowercase).
+const AUTHOR_GLOB_MATCH: glob::MatchOptions = glob::MatchOptions {
+    case_sensitive: true,
+    require_literal_separator: false,
+    require_literal_leading_dot: false,
+};
+
+/// Which author labels a pass exports (the author registry,
+/// `unresolved-authors`, `include-authors`, `exclude-authors`; spec
+/// § "Label value" and § "Privacy and export controls").
+#[derive(Debug, Clone)]
+pub struct AuthorPolicy {
+    unresolved: UnresolvedAuthors,
+    include: Vec<glob::Pattern>,
+    exclude: Vec<glob::Pattern>,
+    registry: Arc<Registry>,
+}
+
+impl Default for AuthorPolicy {
+    /// Every author, by email (the defaults).
+    fn default() -> Self {
+        Self {
+            unresolved: UnresolvedAuthors::Email,
+            include: Vec::new(),
+            exclude: Vec::new(),
+            registry: Arc::default(),
+        }
+    }
+}
+
+impl AuthorPolicy {
+    /// The policy of the three keys. A malformed glob is an error.
+    pub fn new(
+        unresolved: UnresolvedAuthors,
+        include: &[String],
+        exclude: &[String],
+    ) -> anyhow::Result<Self> {
+        let compile = |patterns: &[String]| -> anyhow::Result<Vec<glob::Pattern>> {
+            patterns
+                .iter()
+                .map(|pattern| {
+                    glob::Pattern::new(pattern)
+                        .map_err(|error| anyhow::anyhow!("author pattern {pattern:?}: {error}"))
+                })
+                .collect()
+        };
+        Ok(Self {
+            unresolved,
+            include: compile(include)?,
+            exclude: compile(exclude)?,
+            registry: Arc::default(),
+        })
+    }
+
+    /// This policy resolving authors through `registry`.
+    pub fn with_registry(mut self, registry: Arc<Registry>) -> Self {
+        self.registry = registry;
+        self
+    }
+
+    /// The registry authors are resolved through.
+    pub fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
+    /// The exported label of an unregistered author whose (mailmapped)
+    /// email is `email`, or `None` when the author is not exported
+    /// ([`Self::label_of`] with no registered author).
+    pub fn label(&self, email: &str) -> Option<String> {
+        self.label_of(None, email)
+    }
+
+    /// The exported label of an author: `registered` (its author key) when
+    /// the registry resolved it, else per `unresolved-authors` from its
+    /// (mailmapped) `email`; `None` when the author is not exported.
+    /// `include-authors` and `exclude-authors` match the label (an author
+    /// key, an email, or `_unresolved` under `other`); an empty include list
+    /// includes everyone, as `["*"]` does.
+    pub fn label_of(&self, registered: Option<&str>, email: &str) -> Option<String> {
+        let label = match (registered, self.unresolved) {
+            (Some(key), _) => key.to_string(),
+            (None, UnresolvedAuthors::Email) => author_label(email),
+            (None, UnresolvedAuthors::Other) => UNRESOLVED_LABEL.to_string(),
+            (None, UnresolvedAuthors::Drop) => return None,
+        };
+        let included = self.include.is_empty()
+            || self.include.iter().any(|p| p.matches_with(&label, AUTHOR_GLOB_MATCH));
+        let excluded = self.exclude.iter().any(|p| p.matches_with(&label, AUTHOR_GLOB_MATCH));
+        (included && !excluded).then_some(label)
     }
 }
 
@@ -186,11 +340,14 @@ fn families(remotes: &[CountedRemote]) -> Vec<String> {
 
 /// Count one pass at `now`: `remotes` as walked, `commits` the facts read of
 /// their commits (a reachable commit with no facts is not counted: it is
-/// pending, so the series are lower bounds).
+/// pending, so the series are lower bounds), each change's author labelled
+/// by `authors` (a change whose author is not exported is still a change:
+/// it is deduplicated, then left out).
 pub fn count(
     now: u64,
     remotes: &[CountedRemote],
     commits: &HashMap<String, CommitFacts>,
+    authors: &AuthorPolicy,
 ) -> Counts {
     let family_of = families(remotes);
     let horizon = BadgeWindow::Days90;
@@ -238,9 +395,54 @@ pub fn count(
             .min_by(|a, b| remotes[*a].repo.cmp(&remotes[*b].repo))
             .unwrap_or(0)
     };
-    let label_of = |facts: &CommitFacts, remote: usize| -> String {
+    // The label of a counted commit's author, resolved from its features
+    // (the email after the counted remote's `.mailmap`); a conflict is
+    // counted, and listed while the list has room.
+    let mut identity_conflicts = 0u64;
+    let mut conflicts: Vec<IdentityConflict> = Vec::new();
+    let mut unresolved: BTreeMap<String, UnresolvedAuthor> = BTreeMap::new();
+    let mut label_of = |facts: &CommitFacts, remote: usize| -> Option<String> {
         let email = remotes[remote].mailmap.email(&facts.author_name, &facts.author_email);
-        author_label(&email)
+        let features = CommitFeatures::new(&facts.author_email, &email, facts.signing_key.clone());
+        let resolution = authors.registry().resolve(&features);
+        if resolution.author.is_none() && !features.email.is_empty() {
+            let room = unresolved.len() < MAX_UNRESOLVED_AUTHORS;
+            match unresolved.get_mut(&features.email) {
+                Some(known) => known.commits += 1,
+                None if room => {
+                    unresolved.insert(
+                        features.email.clone(),
+                        UnresolvedAuthor {
+                            email: features.email.clone(),
+                            repo: remotes[remote].repo.clone(),
+                            commit_id: facts.commit_id.clone(),
+                            raw_email: facts.author_email.trim().to_string(),
+                            commits: 1,
+                        },
+                    );
+                }
+                None => {}
+            }
+        }
+        if let (Some((author, kind)), Some((other, other_kind))) =
+            (&resolution.author, &resolution.conflict)
+        {
+            identity_conflicts += 1;
+            if conflicts.len() < MAX_LISTED_CONFLICTS {
+                conflicts.push(IdentityConflict {
+                    repo: remotes[remote].repo.clone(),
+                    commit_id: facts.commit_id.clone(),
+                    author: author.clone(),
+                    decided_by: kind.as_str().to_string(),
+                    other_author: other.clone(),
+                    other_feature: other_kind.as_str().to_string(),
+                });
+            }
+        }
+        authors.label_of(
+            resolution.author.as_ref().map(|(key, _)| key.as_str()),
+            &email,
+        )
     };
 
     let mut counts = Counts::default();
@@ -253,7 +455,10 @@ pub fn count(
         for merge in merges {
             let facts = &commits[merge];
             let remote = remote_of(&[merge]);
-            let key = (remotes[remote].repo.clone(), label_of(facts, remote));
+            let Some(author) = label_of(facts, remote) else {
+                continue;
+            };
+            let key = (remotes[remote].repo.clone(), author);
             for window in BadgeWindow::ALL {
                 if window.contains(now, date_of(merge)) {
                     *counts.merges.entry((key.0.clone(), key.1.clone(), window)).or_default() += 1;
@@ -301,11 +506,13 @@ pub fn count(
             let facts = &commits[representative];
             let remote = remote_of(&members);
             let repo = remotes[remote].repo.clone();
-            let author = label_of(facts, remote);
-            let date = date_of(representative);
             if facts.skipped.as_deref() == Some("diff_too_large") {
                 counts.diff_too_large += 1;
             }
+            let Some(author) = label_of(facts, remote) else {
+                continue;
+            };
+            let date = date_of(representative);
             for (file_type, kinds) in &facts.lines.0 {
                 for kind in ChangeKind::ALL {
                     if kinds.get(kind) > 0 {
@@ -339,6 +546,9 @@ pub fn count(
             pairs.insert((repo, author));
         }
     }
+    counts.identity_conflicts = identity_conflicts;
+    counts.conflicts = conflicts;
+    counts.unresolved = unresolved;
     // Zeros: every active pair has all three windows; every line series of
     // a pair has all three windows.
     for (repo, author) in &pairs {
@@ -379,6 +589,28 @@ mod tests {
             author_label(&format!("{}@x.io", "a".repeat(260))),
             "_invalid"
         );
+    }
+
+    #[test]
+    fn the_author_policy_labels_drops_and_filters() {
+        let policy = |unresolved, include: &[&str], exclude: &[&str]| {
+            let strings = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            AuthorPolicy::new(unresolved, &strings(include), &strings(exclude)).expect("valid")
+        };
+        let email = policy(UnresolvedAuthors::Email, &["*"], &["bot@*"]);
+        assert_eq!(email.label("Alice@X.io").as_deref(), Some("alice@x.io"));
+        assert_eq!(email.label("bot@x.io"), None);
+        assert_eq!(email.label("a/b@x.io").as_deref(), Some("a/b@x.io"));
+        let other = policy(UnresolvedAuthors::Other, &["*"], &[]);
+        assert_eq!(other.label("alice@x.io").as_deref(), Some(UNRESOLVED_LABEL));
+        assert_eq!(
+            policy(UnresolvedAuthors::Drop, &["*"], &[]).label("alice@x.io"),
+            None
+        );
+        let acme = policy(UnresolvedAuthors::Email, &["*@acme.io"], &[]);
+        assert_eq!(acme.label("bob@x.io"), None);
+        assert_eq!(acme.label("bob@acme.io").as_deref(), Some("bob@acme.io"));
+        assert!(AuthorPolicy::new(UnresolvedAuthors::Email, &["[a".into()], &[]).is_err());
     }
 
     #[test]

@@ -1,0 +1,58 @@
+#+TITLE: The cloud watcher's default coordinator sink runs the operator's personal launcher
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: HMSG7 of milestones/harness-messages.milestones.org (restating the operator's personal launcher out of =specs/=)
+  :area: =crates/ah-cli/src/cloud/watch.rs= (=DEFAULT_COORDINATOR_PROGRAM=, =coordinator_argv=); =specs/3rd-Party-Agents/Claude-Code-Web.md= § Sinks; =specs/Configuration.md= =[cloud.events]=; =specs/configuration-keys-inventory.md=
+  :END:
+
+* Observed
+
+  With =cloud.events.coordinator-command= absent, =ah cloud watch= runs the
+  program =ai= from =PATH= as
+  =ai --record-event --type=<kind> --summary=<summary> --host=<host>=
+  (=DEFAULT_COORDINATOR_PROGRAM = "ai"=), and warns when =ai= is not on
+  =PATH=. That default was a decision of the =cloud-mgr= manager agent
+  (2026-11-25), not of the operator. Because the program name is Agent
+  Harbor's own default, the specs that document it cannot be restated
+  without changing what they say the default is, so HMSG7 left them as they
+  were.
+
+* Expected
+
+  Operator, 2026-11-27 (recorded in the introduction of
+  =milestones/harness-messages.milestones.org=): Agent Harbor's specs do not
+  name the operator's personal launcher from the dotfiles repository. HMSG7
+  restates each mention as the Agent Harbor behaviour it relies on, and its
+  verification grep then finds only false positives.
+
+* Evidence
+
+  HMSG7's verification grep
+  (=git grep -n -E 'ai --ah-lite|`ai`|ai-restore-sessions|dotfiles .?ai' -- specs=)
+  after the restatement still matches these lines, all of them this default:
+  - =specs/3rd-Party-Agents/Claude-Code-Web.md:342= and =:343= (§ Sinks: the
+    default, and the warning without =ai= on =PATH=; =:344= gives a
+    configured command in the same form);
+  - =specs/Configuration.md:1796= (the =cloud.events.coordinator-command=
+    key; =:1765= is the =[cloud.events]= example and =:1795= the default's
+    argv);
+  - =specs/configuration-keys-inventory.md:488=.
+  The code: =crates/ah-cli/src/cloud/watch.rs:71= and =coordinator_argv=;
+  its tests in =crates/ah-cli/tests/cloud_watch.rs=.
+
+* Suggested direction
+
+  Changing the default is a change of behaviour, so it needs the operator's
+  decision. Two candidates:
+  - no coordinator sink by default; the fleet's user configuration names its
+    own =coordinator-command=, as it does for =attention-log=;
+  - keep a default sink, defined as a program name Agent Harbor owns.
+  Either way the code, its tests and the three spec passages change together.
+
+* Related
+
+  - =milestones/harness-messages.milestones.org= § HMSG7.
+  - =specs/3rd-Party-Agents/Claude-Code-Web.md= § Sinks (CLD-M4).

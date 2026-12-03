@@ -28,13 +28,14 @@ use super::proxy_trust::CaCheck;
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// The registry's check ids, in the order the registry runs them.
-pub const CHECK_IDS: [&str; 6] = [
+pub const CHECK_IDS: [&str; 7] = [
     "desktop",
     "daemon",
     "proxy-trust",
     "inbox",
     "automation-host",
     "snapshot-daemon",
+    "session-trust",
 ];
 
 /// The outcome of one check as a whole.
@@ -171,6 +172,7 @@ pub fn registry() -> Vec<Box<dyn HealthCheck>> {
         Box::new(super::inbox_check::InboxCheck),
         Box::new(super::automation_host_check::AutomationHostCheck),
         Box::new(super::snapshot_daemon_check::SnapshotDaemonCheck),
+        Box::new(super::session_trust_check::SessionTrustCheck),
     ]
 }
 

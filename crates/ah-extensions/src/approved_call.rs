@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use ah_domain_types::McpTransportType;
 
 use crate::schema::{
-    ExtraError, ExtraManifest, InjectTarget, SAAS_CONNECTOR_CATEGORY, interpolate_options,
+    ExtensionError, ExtensionManifest, InjectTarget, SAAS_CONNECTOR_CATEGORY, interpolate_options,
 };
 
 /// The `params._meta` key a stdio `tools/call` carries its idempotency key
@@ -158,7 +158,7 @@ pub enum ApprovedCallPlanError {
         connector: String,
         /// The interpolation error.
         #[source]
-        source: ExtraError,
+        source: ExtensionError,
     },
     /// The call's key is not a proposal id (`prop_<ULID>`), so it is not the
     /// idempotency key of an approved proposal.
@@ -195,7 +195,7 @@ pub enum ApprovedCallPlanError {
 pub fn plan_approved_call(
     connector: &str,
     proposal_id: &str,
-    manifest: &ExtraManifest,
+    manifest: &ExtensionManifest,
     builtin: bool,
     sandbox: ApprovedCallSandbox,
 ) -> Result<ApprovedCallPlan, ApprovedCallPlanError> {
@@ -297,7 +297,7 @@ pub fn plan_approved_call(
 /// Whether `tool` is a write-gated tool of `manifest` whose rule declares the
 /// connector's server idempotent for it (`idempotent = true`): a lost answer
 /// may then be re-sent under the same key.
-pub fn tool_is_idempotent(manifest: &ExtraManifest, tool: &str) -> bool {
+pub fn tool_is_idempotent(manifest: &ExtensionManifest, tool: &str) -> bool {
     manifest.connector_policy.as_ref().is_some_and(|policy| {
         policy.write_gated_tools.iter().any(|rule| rule.tool == tool && rule.idempotent)
     })
@@ -323,8 +323,8 @@ pub fn tool_call_request(id: &str, tool: &str, arguments: &serde_json::Value) ->
 mod tests {
     use super::*;
 
-    fn manifest(text: &str) -> ExtraManifest {
-        let manifest: ExtraManifest = toml::from_str(text).expect("parses");
+    fn manifest(text: &str) -> ExtensionManifest {
+        let manifest: ExtensionManifest = toml::from_str(text).expect("parses");
         manifest.validate().expect("validates");
         manifest
     }

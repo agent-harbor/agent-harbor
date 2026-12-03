@@ -157,6 +157,161 @@ pub struct ResolvedSession {
     pub superseded: bool,
 }
 
+/// The `code` of a refused `responsibility:<label>` reference whose label
+/// is bound to nothing and found in no other source (`404`, SH-AREQ9).
+pub const RESPONSIBILITY_NOT_BOUND_CODE: &str = "responsibility_not_bound";
+/// The `code` of a refused `responsibility:<label>` reference whose bound
+/// handle no live session holds (`410`, SH-AREQ7's exception, SH-AREQ10).
+pub const RESPONSIBILITY_WITHOUT_LIVE_HOLDER_CODE: &str = "responsibility_without_live_holder";
+/// The `code` of a refused `responsibility:<label>` reference whose label is
+/// found in more than one source (`409`, SH-AREQ9).
+pub const AMBIGUOUS_RESPONSIBILITY_CODE: &str = "ambiguous_responsibility";
+/// The `code` of a refused `responsibility:<label>` reference whose label
+/// names only a person (`422`, SH-AREQ9).
+pub const RESPONSIBILITY_NAMES_A_PERSON_CODE: &str = "responsibility_names_a_person";
+
+/// The session that held a bound handle last, when no live session holds it
+/// (SH-AREQ10): what the hub knows of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ResponsibilityLastHolder {
+    /// The session's id.
+    pub id: String,
+    /// The handle it held, marked superseded: it no longer holds it live.
+    pub handle: SessionHandleView,
+    /// When the session ended, when the hub recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+}
+
+/// One holder of a label found in several sources (SH-AREQ9): the source,
+/// and the session's handle and id, or the person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ResponsibilityCandidate {
+    /// Where the label was found: `binding` (the operator's binding, the
+    /// explicit directory entry), `standing_agent` (a Delegated Agent's
+    /// purpose or a Scheduled-Task's owner role) or `person` (`org.toml`).
+    pub source: String,
+    /// The session's id, when the candidate is a session that is live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// The handle in full, `<qualifier>:<name>`: for a binding, the bound
+    /// handle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    /// The person's account id, for a person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
+    /// How the source names the candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+}
+
+/// The body of a refused `responsibility:<label>` reference (SH-AREQ9):
+/// `404` ([`RESPONSIBILITY_NOT_BOUND_CODE`]), `409`
+/// ([`AMBIGUOUS_RESPONSIBILITY_CODE`], with every candidate), `410`
+/// ([`RESPONSIBILITY_WITHOUT_LIVE_HOLDER_CODE`], with the bound handle and
+/// its last holder) or `422` ([`RESPONSIBILITY_NAMES_A_PERSON_CODE`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ResponsibilityRefusal {
+    /// One of the four codes above.
+    pub code: String,
+    pub message: String,
+    /// The label as referenced.
+    pub label: String,
+    /// The handle the label is bound to, in full.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    /// For `410`: the session that held the handle last; absent when none
+    /// ever did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_holder: Option<ResponsibilityLastHolder>,
+    /// For `409` and `422`: every holder of the label found.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<ResponsibilityCandidate>,
+}
+
+impl ResponsibilityRefusal {
+    /// The HTTP status a refusal of `code` is answered with.
+    #[must_use]
+    pub fn status_for_code(code: &str) -> Option<u16> {
+        match code {
+            RESPONSIBILITY_NOT_BOUND_CODE => Some(404),
+            AMBIGUOUS_RESPONSIBILITY_CODE => Some(409),
+            RESPONSIBILITY_WITHOUT_LIVE_HOLDER_CODE => Some(410),
+            RESPONSIBILITY_NAMES_A_PERSON_CODE => Some(422),
+            _ => None,
+        }
+    }
+
+    /// Read `text` as a refusal: `None` for any other body, including
+    /// another `409` ([`AmbiguousSessionReference`]).
+    #[must_use]
+    pub fn from_body(text: &str) -> Option<Self> {
+        serde_json::from_str::<Self>(text)
+            .ok()
+            .filter(|refusal| Self::status_for_code(&refusal.code).is_some())
+    }
+}
+
+/// The live session holding a bound handle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ResponsibilityHolder {
+    pub id: String,
+    pub handle: SessionHandleView,
+}
+
+/// One responsibility binding as `GET /api/v1/responsibilities` lists it
+/// (SH-AREQ9, SH-AREQ10): the label, the handle it is bound to, and the
+/// live holder or, with none, what the hub knows of the last one. An ended
+/// session is never shown as the holder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ResponsibilityBindingView {
+    pub label: String,
+    /// The bound handle in full, `<qualifier>:<name>`.
+    pub handle: String,
+    /// `hub` for a binding made with `ah session responsibility bind`,
+    /// `configuration` for one declared under
+    /// `[session-directory.responsibilities]`.
+    pub source: String,
+    /// When it was bound (a hub binding only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_at: Option<String>,
+    /// The live session holding the handle now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<ResponsibilityHolder>,
+    /// With no live holder, the session that held the handle last; absent
+    /// when there is a live holder or none ever held it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_holder: Option<ResponsibilityLastHolder>,
+}
+
+/// The answer of `GET /api/v1/responsibilities`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ResponsibilityBindingList {
+    pub bindings: Vec<ResponsibilityBindingView>,
+}
+
+/// The body of `PUT /api/v1/responsibilities/{label}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct BindResponsibilityRequest {
+    /// The full handle, `<qualifier>:<name>`, the label is bound to.
+    pub handle: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

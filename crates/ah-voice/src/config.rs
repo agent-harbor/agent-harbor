@@ -64,6 +64,31 @@ pub enum VoiceConfigError {
     },
 }
 
+/// The rough notes' settings (`[voice.notes]`; Communication-Channels.md
+/// § Rough Notes): how long a note's audio is kept, the longest note, and when
+/// the unreviewed notes are distilled. Each has the spec's default.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct VoiceNotesConfig {
+    /// Days a note's audio is kept; the transcript stays until the note is
+    /// reviewed or deleted.
+    pub retention_days: u32,
+    /// The longest note, in seconds.
+    pub max_duration_secs: u32,
+    /// When to distil the unreviewed notes; empty means only on request.
+    pub distil_schedule: String,
+}
+
+impl Default for VoiceNotesConfig {
+    fn default() -> Self {
+        Self {
+            retention_days: 30,
+            max_duration_secs: 300,
+            distil_schedule: String::new(),
+        }
+    }
+}
+
 /// Parsed voice backend config.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoiceConfig {
@@ -71,6 +96,8 @@ pub struct VoiceConfig {
     pub pipeline: VoicePipelineConfig,
     pub backends: VoiceBackendsConfig,
     pub privacy: VoicePrivacyConfig,
+    /// The rough notes' settings (`[voice.notes]`).
+    pub notes: VoiceNotesConfig,
 }
 
 /// Parsed voice pipeline defaults.
@@ -124,6 +151,19 @@ pub struct VoiceBackendDefinition {
     pub service: Option<String>,
     pub browser_profile: Option<String>,
     pub virtual_audio: Option<String>,
+    /// A self-hosted server's base URL (`kind = "openai-audio-http"`).
+    pub url: Option<String>,
+    /// The environment variable holding the server's bearer key.
+    pub api_key_env: Option<String>,
+    /// The file holding the server's bearer key.
+    pub api_key_file: Option<PathBuf>,
+    /// The languages a server backend serves; overrides discovery
+    /// (Inference-Node.md IN-AREQ5).
+    #[serde(default)]
+    pub languages: Vec<String>,
+    /// The voice names a server TTS backend offers; overrides discovery.
+    #[serde(default)]
+    pub voice_names: Vec<String>,
 }
 
 impl VoiceConfig {
@@ -172,6 +212,7 @@ impl VoiceConfig {
             },
             backends,
             privacy: voice.privacy.unwrap_or_default(),
+            notes: voice.notes.unwrap_or_default(),
         })
     }
 
@@ -202,6 +243,7 @@ impl VoiceConfig {
                 }],
             },
             privacy: VoicePrivacyConfig::default(),
+            notes: VoiceNotesConfig::default(),
         }
     }
 }
@@ -212,7 +254,14 @@ fn validate_backend(
     definitions: &[VoiceBackendDefinition],
     is_supported: fn(&str) -> bool,
 ) -> std::result::Result<(), VoiceConfigError> {
-    if !is_supported(backend_id) {
+    // A self-hosted server backend has a user-chosen id; its `kind` is what
+    // makes it supported (Voice-Backend-System.md § Self-Hosted Server Backends).
+    let server_kind = definitions.iter().any(|definition| {
+        definition.id == backend_id
+            && definition.kind.as_deref() == Some(crate::OPENAI_AUDIO_HTTP_KIND)
+            && role != VoiceBackendRole::Vad
+    });
+    if !server_kind && !is_supported(backend_id) {
         return Err(VoiceConfigError::UnsupportedBackendId {
             role: role.as_str(),
             backend_id: backend_id.to_string(),
@@ -270,6 +319,7 @@ struct RawVoiceConfig {
     pipeline: Option<RawVoicePipelineConfig>,
     backends: Option<RawVoiceBackendsConfig>,
     privacy: Option<VoicePrivacyConfig>,
+    notes: Option<VoiceNotesConfig>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -296,5 +346,56 @@ impl From<RawVoiceBackendsConfig> for VoiceBackendsConfig {
             tts: raw.tts,
             vad: raw.vad,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PIPELINE: &str = r#"
+[voice.pipeline]
+default_asr = "fixture-asr"
+
+[[voice.backends.asr]]
+id = "fixture-asr"
+kind = "fixture"
+"#;
+
+    #[test]
+    fn notes_settings_default_to_the_spec_values() {
+        let config = VoiceConfig::from_toml_str(&format!("[voice]\n{PIPELINE}")).unwrap();
+        assert_eq!(
+            config.notes,
+            VoiceNotesConfig {
+                retention_days: 30,
+                max_duration_secs: 300,
+                distil_schedule: String::new(),
+            }
+        );
+        assert_eq!(
+            VoiceConfig::fixture_defaults().notes,
+            VoiceNotesConfig::default()
+        );
+    }
+
+    #[test]
+    fn notes_settings_are_read_from_voice_notes() {
+        let config = VoiceConfig::from_toml_str(&format!(
+            "[voice]\n{PIPELINE}\n[voice.notes]\nretention_days = 7\ndistil_schedule = \"daily 18:00\"\n"
+        ))
+        .unwrap();
+        assert_eq!(config.notes.retention_days, 7);
+        assert_eq!(config.notes.max_duration_secs, 300);
+        assert_eq!(config.notes.distil_schedule, "daily 18:00");
+    }
+
+    #[test]
+    fn a_wrong_notes_setting_is_a_parse_error() {
+        let error = VoiceConfig::from_toml_str(&format!(
+            "[voice]\n{PIPELINE}\n[voice.notes]\nretention_days = \"a month\"\n"
+        ))
+        .unwrap_err();
+        assert!(matches!(error, VoiceConfigError::Parse(_)), "{error:?}");
     }
 }

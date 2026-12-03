@@ -1585,6 +1585,12 @@ async fn a_prompt_to_a_fleet_session_reaches_its_server() {
         ended_at: None,
         // The route under test does not read where the session started.
         origin_front_end: Default::default(),
+        host: None,
+        title: None,
+        description: None,
+        handle: None,
+        branch: None,
+        withheld: Vec::new(),
     });
 
     let prompt = |session: String| {
@@ -2072,6 +2078,12 @@ async fn a_users_answer_to_a_fleet_item_wins_over_a_remote_manager() {
         updated_at: None,
         ended_at: None,
         origin_front_end: Default::default(),
+        host: None,
+        title: None,
+        description: None,
+        handle: None,
+        branch: None,
+        withheld: Vec::new(),
     });
 
     fleet.at(ChronoDuration::minutes(54));
@@ -2191,6 +2203,12 @@ async fn a_stop_on_a_daemon_reaches_the_owner_of_a_fleet_item() {
         updated_at: None,
         ended_at: None,
         origin_front_end: Default::default(),
+        host: None,
+        title: None,
+        description: None,
+        handle: None,
+        branch: None,
+        withheld: Vec::new(),
     });
     fleet.at(ChronoDuration::minutes(54));
     fleet.asked().await;

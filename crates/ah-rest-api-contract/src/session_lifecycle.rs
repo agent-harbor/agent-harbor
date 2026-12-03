@@ -128,8 +128,54 @@ pub struct SessionLifecycleEvent {
     #[serde(default)]
     #[cfg_attr(feature = "utoipa", schema(value_type = String, example = "cli"))]
     pub origin_front_end: ah_domain_types::OriginFrontEnd,
+    /// The machine the session runs on ([`crate::Session`]'s
+    /// `workspace.host`), when known: what a direct registration names, or
+    /// the daemon's own device name for a session it runs. Lets a federated
+    /// daemon show where a fleet session runs, not only which server lists
+    /// it (FES-AREQ10; `specs/Session-Lifecycle.md` § Every Session on the
+    /// Lifecycle Feed, "Through the local daemon").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// What a front-end shows a session as, so a federated daemon lists a
+    /// fleet session as its server does, not as a host and an id
+    /// (FES-AREQ9; `specs/REST-Service/API.md` § Session Lifecycle Feed).
+    /// The title is the prompt's first line, at most
+    /// [`SESSION_TITLE_MAX_CHARS`] characters; absent when the prompt is
+    /// withheld or empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<crate::SessionHandleView>,
+    /// The session's branch, as `vcs.branch` names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The fields the session's machine withholds ([`crate::Session`]'s
+    /// `withheld`), so a reader can tell "withheld" from "not known".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withheld: Vec<String>,
     /// When the server recorded the change.
     pub at: DateTime<Utc>,
+}
+
+/// The longest title a lifecycle frame carries, in characters.
+pub const SESSION_TITLE_MAX_CHARS: usize = 160;
+
+/// The title `session` is shown with: its prompt's first non-empty line, at
+/// most [`SESSION_TITLE_MAX_CHARS`] characters (cut at a character, with `…`);
+/// `None` when the prompt is withheld or empty.
+pub fn session_title(session: &Session) -> Option<String> {
+    if session.withholds(crate::SESSION_WITHHELD_PROMPT) {
+        return None;
+    }
+    let line = session.task.prompt.lines().map(str::trim).find(|line| !line.is_empty())?;
+    if line.chars().count() <= SESSION_TITLE_MAX_CHARS {
+        return Some(line.to_string());
+    }
+    let mut title: String = line.chars().take(SESSION_TITLE_MAX_CHARS - 1).collect();
+    title.push('…');
+    Some(title)
 }
 
 impl SessionLifecycleEvent {
@@ -154,6 +200,12 @@ impl SessionLifecycleEvent {
             ended_at: session.ended_at,
             executor: None,
             origin_front_end: session.origin_front_end.clone(),
+            host: session.workspace.host.clone(),
+            title: session_title(session),
+            description: session.description.clone(),
+            handle: session.handle.clone(),
+            branch: session.vcs.branch.clone(),
+            withheld: session.withheld.clone(),
             at,
         }
     }
@@ -293,6 +345,39 @@ mod tests {
         );
     }
 
+    /// A frame's title is the prompt's first non-empty line, cut to
+    /// SESSION_TITLE_MAX_CHARS characters with an ellipsis; a withheld or
+    /// empty prompt gives none.
+    ///
+    /// @tag front-end-surfaces
+    /// @spec specs/REST-Service/API.md#session-lifecycle-feed-federated-remote-daemon-m2
+    #[test]
+    fn a_session_title_is_the_prompts_first_line_bounded() {
+        let mut session: Session = serde_json::from_value(serde_json::json!({
+            "id": "s-1",
+            "task": {"prompt": "\n  fix the parser  \nthen the lexer"},
+            "agent": {"agent": {"software": "claude", "version": "latest"}, "model": "m"},
+            "runtime": {"type": "local"},
+            "workspace": {"snapshotProvider": "git", "mountPath": "/w"},
+            "vcs": {},
+            "status": "running",
+            "createdAt": "2026-11-27T00:00:00Z",
+            "updatedAt": "2026-11-27T00:00:00Z",
+            "links": {"self": "/s", "events": "/e", "logs": "/l"}
+        }))
+        .expect("a session");
+        assert_eq!(session_title(&session).as_deref(), Some("fix the parser"));
+        session.task.prompt = "é".repeat(SESSION_TITLE_MAX_CHARS + 5);
+        let title = session_title(&session).expect("title");
+        assert_eq!(title.chars().count(), SESSION_TITLE_MAX_CHARS);
+        assert!(title.ends_with('…'));
+        session.withheld = vec![crate::SESSION_WITHHELD_PROMPT.to_string()];
+        assert_eq!(session_title(&session), None);
+        session.withheld.clear();
+        session.task.prompt = "  \n ".to_string();
+        assert_eq!(session_title(&session), None);
+    }
+
     #[test]
     fn lifecycle_events_serialize_in_camel_case_with_snake_case_kinds() {
         let event = SessionLifecycleEvent {
@@ -307,6 +392,12 @@ mod tests {
             ended_at: None,
             executor: Some("exec-1".to_string()),
             origin_front_end: ah_domain_types::OriginFrontEnd::AhLite,
+            host: None,
+            title: None,
+            description: None,
+            handle: None,
+            branch: None,
+            withheld: Vec::new(),
             at: DateTime::<Utc>::from_timestamp(1_700_000_000, 0).expect("timestamp"),
         };
         let json = serde_json::to_value(&event).expect("serialize");

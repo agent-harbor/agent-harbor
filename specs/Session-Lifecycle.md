@@ -5,6 +5,7 @@ last_updated: 2026-09-23
 ---
 
 <!-- cspell:words ICRNL -->
+<!-- cspell:ignore federeted -->
 
 # Session Lifecycle and the Session Abstraction
 
@@ -93,11 +94,11 @@ A `Session` wraps:
                           (history is always durable)
 ```
 
-| State      | Meaning                                                                                                                                                                                                   |
-| ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Live`     | An agent process currently backs the session (`RunningAgent` present and running).                                                                                                                        |
-| `Dormant`  | No live process. The session's history is persisted and complete; it can be resumed at any time. A session is `Dormant` after the agent exits, after it parks awaiting input, or after a controlled stop. |
-| `Resuming` | A live process is being materialized from durable state (snapshot restore + session-file regeneration + agent launch). Transient.                                                                         |
+| State      | Meaning                                                                                                                                                                                                                                                                                                                                           |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Live`     | An agent process currently backs the session (`RunningAgent` present and running).                                                                                                                                                                                                                                                                |
+| `Dormant`  | No live process. The session's history is persisted and complete. A session is `Dormant` after the agent exits, after it parks awaiting input, or after a controlled stop. It is resumed under its own id only while its status ends just the execution; a status that ends the work is never resumed ([Glossary](Glossary.md), Terminal Status). |
+| `Resuming` | A live process is being materialized from durable state (snapshot restore + session-file regeneration + agent launch). Transient.                                                                                                                                                                                                                 |
 
 `Live` vs `Dormant` is **authoritative state**, not a probe: the daemon records it, the REST
 surface exposes it, and `deliver()` branches on it. (This replaces today's behavior where
@@ -121,15 +122,17 @@ Manager Agent, a channel adapter) sends a message into a session:
 
   Canonical delivered history is projected only after the chosen transport succeeds.
 
-- **If `Dormant`** -- append the message to the durable inbox and atomically transition to
-  `Resuming`: restore the session (snapshot + session file), launch the agent with its resume
-  flag, and have the resumed process consume the queued messages in order: every queued
-  message but the last is a turn of the regenerated session file, and the last is the prompt
-  the resumed process is launched with. A resumed agent never acts on a trailing user turn in
-  its session (`codex exec resume`, `claude -p --resume`, `gemini --resume` and
-  `opencode run --session` refuse to start without a prompt; the interactive TUIs open the
-  session and wait), so the pending turn must be the launch prompt, and it is not also written
-  to the file, where it would be taken twice.
+- **If `Dormant`** and its status ends only the execution -- append the message to the durable
+  inbox and atomically transition to `Resuming`: restore the session (snapshot + session file),
+  launch the agent with its resume flag, and have the resumed process consume the queued
+  messages in order: every queued message but the last is a turn of the regenerated session
+  file, and the last is the prompt the resumed process is launched with. A resumed agent never
+  acts on a trailing user turn in its session (`codex exec resume`, `claude -p --resume`,
+  `gemini --resume` and `opencode run --session` refuse to start without a prompt; the
+  interactive TUIs open the session and wait), so the pending turn must be the launch prompt,
+  and it is not also written to the file, where it would be taken twice.
+- **If `Dormant`** and its work has ended (`completed`, `failed`, `cancelled`, `finished`,
+  `reclaimed`) -- nothing resumes it, so the delivery is refused with the status as its cause.
 - **If `Resuming`** -- append durably to that same ordered inbox; the already-running
   projection worker consumes it. `Provisioning` uses the same durable queue and its registered
   structured consumer drains it when the launcher becomes ready.
@@ -194,6 +197,80 @@ provider's); otherwise it is detected from the workspace's path.
   the provider's reason. The session stays `Dormant` (a parked one stays due), and the server
   keeps serving. A resume never ends the server.
 
+**The history a resume continues.** The regenerated session holds the conversation the history
+recorded: the user turns, the agent's messages, and each tool call with its result, the two
+folded into one call by their `tool_execution_id`, under the id the agent gave the call. A call
+recorded twice (started, completed) is one call. A call with no recorded result is dangling and
+handled as the agent's session writer declares. A result whose call the history lacks is left out.
+
+**A lost execution's own transcript.** The history is a projection of the agent's transcript that
+the recorder writes as the agent works. An execution lost mid-turn, its process killed with the
+server under it, can leave a transcript holding turns the history never received, and in the
+worst case the history holds none of them. So a relaunch names the workspace the lost execution
+ran in (`ah <agent> --resume-recover-cwd <dir>`), and the launcher of an agent that can read its
+transcript there resumes the more complete of that transcript and the seeded session.
+
+- Only a transcript positively attributed to one of the session's executions is a candidate. The
+  agent's home is shared: the AH-managed one by every session of the agent, and with
+  `--home-isolation host` the user's own. The directory can therefore hold other sessions'
+  transcripts and the user's own, and none of them is ever taken. Without an attribution nothing
+  is recovered, even when the history is empty, and the relaunch is launched as before.
+- Attributions are kept in `$AH_HOME/session-execution-transcripts.jsonl`, one line per
+  attribution in the format of `recorded-native-sessions.jsonl`. Two writers add to it:
+  - the launcher, for every Claude Code launch of an Agent Harbor session, without changing what
+    Claude Code is given (`--session-id` stays the monitor bootstrap's alone,
+    [Agent-Notification-Channel.md](Agent-Notification-Channel.md)):
+    - a launch whose conversation is named before the agent starts is attributed at once:
+      `<id>.jsonl` under the launch's project key, where `<id>` is the id the monitor bootstrap
+      pins, the session the launch resumes in place, or the id a fork names;
+    - a fresh launch lets Claude Code name its conversation, and its transcript is attributed when
+      it appears, on positive evidence only. It must be:
+      - new since before the agent started;
+      - attributed by no one yet;
+      - opened by a first user message recorded in the launch's working directory whose text ends
+        with the launch's prompt. The launcher puts text only in front of a prompt, so a message
+        that goes on past the prompt is another session's;
+      - the only such transcript when it is seen.
+
+      It is attributed at once. The launcher can be killed a moment after its agent starts (a
+      server restart under a live session), and an attribution that waited would be lost with
+      it. For a settle window of three seconds the launcher keeps watching: a second match in
+      that time means the first was not proven, and the attribution is revoked
+      (`$AH_HOME/session-execution-revocations.jsonl`). A revoked transcript is never a
+      candidate again. A revocation newer than every attribution of the session leaves it with
+      none, so nothing is recovered. Two candidates seen at once, or a launch without a prompt,
+      attribute nothing. Each candidate's head is read once per change, and only up to its first
+      user message.
+
+      The evidence is not proof. Another conversation started in the same working directory
+      whose first message ends with the same prompt, and which appears before this launch's own
+      transcript, is attributed to this launch. It is revoked if this launch's own transcript
+      appears within the settle window, and only if the launcher is still alive then. If this
+      launch's transcript appears later, or the launcher is killed first, the attribution stands,
+      and a relaunch can resume that conversation when the seed does not rule it out. The case
+      needs the same directory, the same prompt and another session started within seconds
+      before this launch's agent writes its first message;
+
+    - a launch that continues a session it does not name (`--continue`, the resume picker) is not
+      attributed;
+
+  - the recorder, whenever its attribution follows a main session (`specs/AHR-Event-Fusion.md`
+    § "Native Session Ownership Invariant", rule 3), forks included.
+
+- For Claude Code, the candidate is the most recently attributed transcript of the session that
+  lies under the lost workspace's project key in the configuration directory this launch uses,
+  holds a conversation and is no larger than 256 MiB.
+- The candidate wins only when it holds every user message, tool call and tool result the seed
+  holds, and more than the seed. A recorded turn is never dropped: a seed holding a turn the
+  transcript lacks, such as one delivered while the session was dormant, is kept. A seed message
+  counts as held when it is contained in a transcript user message, so a first turn the launch
+  composed around the recorded prompt (a prompt snapshot's task fragments) holds that prompt.
+- A winning transcript is installed verbatim, except for its records' `cwd` and `sessionId`, as a
+  new session with a fresh id under the relaunch's project key, and the relaunch resumes that id.
+  The lost transcript is not changed. The relaunch is then a continuation: its prompt is the
+  wake-up as given, and the snapshot's first turn is not composed around it. A relaunch that
+  recovers nothing composes its first turn as any launch does.
+
 **The relaunch runs as the first launch did.** It gets the same sandbox, tool allow-list,
 Extensions, model and the task's LLM provider (endpoint and credential), through the same code
 path.
@@ -207,8 +284,7 @@ path.
   that does not unlock, or holds no entry for the session, refuses the relaunch with the reason.
   It never starts without the key or with another credential.
 - The entry is removed when the session completes, fails (a launch refused before it started
-  included), is cancelled or is deleted. A Dormant session (`stopped`, `paused`) keeps it, so
-  resuming a session that already completed, after a restart, is refused for want of its key.
+  included), is cancelled or is deleted. A Dormant session (`stopped`, `paused`) keeps it.
 - The removal is made at the one point every status write passes, the server's session lifecycle
   journal: its observer forgets the entry on a terminal status or a removal, whichever path wrote it
   (a REST update, the status the session's recorder publishes, a deletion). At start-up the server
@@ -250,6 +326,13 @@ on `SessionRecord` (`crates/ah-local-db/src/models.rs`) and in the `.ahr` stream
   and the parent's current `associated_account` (verified against the child's effective
   repository policy) so the fork's first turn hits the parent's warm prompt cache without
   violating repository exposure boundaries.
+
+  For `--seed-from` the warm-cache reason does not apply: "Seeding carries knowledge, not the
+  parent's cache" ([Persistent-Agents.md](Persistent-Agents.md#seeding-a-session)), so a seeded
+  session's first turn is a cache write. It still inherits the parent's history exposure and, when
+  permitted, its account, and it is made by an AHR import, not by `SessionForker` (approved
+  2026-11-29 by the operator, relayed by fm-mgr; FM2 Spec Changes record 14).
+
 - **Executor migration (`switch-os`)**: When leadership migrates to another executor
   ([`Session-Leadership-Migration.md`](Session-Leadership-Migration.md)), the target executor
   resumes the `Session` under the same `associated_account`.
@@ -301,21 +384,33 @@ Unix milliseconds so question and resume events within one second retain their o
 > OPERATOR DIRECTION (2026-11-26, Note 349): FES-AREQ9 and FES-AREQ10
 > approved; `session_removed` is emitted at server deletion; `manager` is its
 > own `originFrontEnd` value.
+>
+> OPERATOR DIRECTION (2026-11-27, Note 373, relayed by the manager): the
+> local ah daemon is the default AH server of a front-end, and it must be
+> "properly federeted. If it isn't, I would consider this a bug". Fleet
+> sessions, direct sessions, `originFrontEnd` and `session_removed` reach a
+> front-end through the daemon's federated fleet index, not only through the
+> hub.
+>
+> OPERATOR DECISIONS (2026-11-30, Note 716, relayed by the manager from
+> agent-upgrades): FES-AREQ9 and FES-AREQ10 approved as written. A
+> Manager-launched session's `originFrontEnd` reads `manager`. A deleted
+> direct session is dropped at server deletion (`session_removed` then).
 
 ### FES-AREQ9: Every session appears live to every front-end, direct sessions included
 
-✓ Approved (operator, 2026-11-26). A session started through any Agent Harbor surface, direct launches
-(`ah claude`, `ai --ah-lite`) included, appears to every front-end that follows
+✓ Approved (operator, 2026-11-26; confirmed as written, operator, 2026-11-30). A session started through any Agent Harbor surface, direct launches
+(`ah claude`, `ah <agent>` in a tmux pane) included, appears to every front-end that follows
 the server's sessions as soon as the server learns of it, shows its status as
 it changes, and disappears when it is deleted. Why: the operator follows all
 running work from whichever front-end is in front of them; a session that only
 its own terminal knows about is invisible work. Observed: with the WebUI open,
-starting `ai --ah-lite` in a terminal adds the session to the WebUI's list
+starting `ah <agent>` in a tmux pane adds the session to the WebUI's list
 within one registration round trip, without a reload.
 
 ### FES-AREQ10: A session shows the front-end it was started from
 
-✓ Approved (operator, 2026-11-26). Every session records the front-end it was started from, and any
+✓ Approved (operator, 2026-11-26; confirmed as written, operator, 2026-11-30). Every session records the front-end it was started from, and any
 front-end can show it beside the session. Why: the operator tells apart work
 they started at the desk, from a phone or by a Manager, and a front-end decides
 which sessions to open on its own by where they came from. Observed: a session
@@ -345,7 +440,7 @@ FES-AREQ9.
 
 **The originating front-end.** A session carries `originFrontEnd`, set once when
 the session is created and never changed: `cli` (an `ah` launcher in a
-terminal, including `ah claude`), `ah-lite` (`ai --ah-lite`), `webui`, `tui`, `manager` (a session a Manager agent launched, whatever launcher it used),
+terminal, including `ah claude`), `ah-lite` (an `ah` launcher started by a wrapper that sets it, below), `webui`, `tui`, `manager` (a session a Manager agent launched, whatever launcher it used),
 or a front-end id an extension contributes (front-end descriptors, FES-M0). It
 is stored on the session row, returned on every row of `GET /api/v1/sessions`
 and in every `lifecycle` frame of `GET /api/v1/session-lifecycle/events`
@@ -370,8 +465,8 @@ operator's approval):_ how a session learns its origin.
   sessions the Manager host launches `manager`.
 - **The launchers.** An `ah` launcher (`ah <agent>`, `ah session new`, `ah
 task`, `ah exec`) records the value of `AH_ORIGIN_FRONT_END`, else `cli`,
-  and sends it with the session's direct registrations. `ai --ah-lite` sets
-  `AH_ORIGIN_FRONT_END=ah-lite`. The launcher takes the variable out of its
+  and sends it with the session's direct registrations. The fleet's tmux launcher sets
+  `AH_ORIGIN_FRONT_END=ah-lite`. The `ah` launcher takes the variable out of its
   agent's environment, so a session the agent starts records `cli`, not the
   front-end that started the agent. The exception is `manager`, which stays:
   the server puts it in the agent environment of a session the Manager host
@@ -382,7 +477,50 @@ task`, `ah exec`) records the value of `AH_ORIGIN_FRONT_END`, else `cli`,
   This is a provisional manager decision (Note 368, 2026-11-26, under
   ACI-AREQ4), awaiting the operator's approval.
 
-**Decisions (operator, 2026-11-26).**
+_Amendment (FES-M2, proposed by the FES-M2 driver 2026-11-27 at the manager's
+request, Note 418, awaiting the operator's approval):_ origins and front-end
+descriptors. An `originFrontEnd` value is an **origin kind**: where the
+session was started. A front-end descriptor id (FES-M0 front-end descriptors)
+names a **front-end with presence**, which presence and attention reports
+carry as `front_end_id`, with the client instance in a field of its own. The
+two vocabularies map one way:
+
+| `originFrontEnd`            | Front-end descriptor id |
+| --------------------------- | ----------------------- |
+| `webui`                     | `ah-webui`              |
+| `tui`                       | `ah-tui`                |
+| an extension's id           | the same id             |
+| `cli`, `ah-lite`, `manager` | none                    |
+| `unknown`                   | none                    |
+
+- An extension's origin _is_ its descriptor id: one namespace, one spelling
+  rule, no translation (`ah-background` is both).
+- A built-in front-end without an origin kind of its own (`telegram`,
+  `ah-gui`) records its descriptor id as its origin, like an extension.
+- The descriptor ids of the front-ends that do have one, `ah-webui` and
+  `ah-tui`, read as `webui` and `tui` wherever an `originFrontEnd` is named.
+  So a client that knows only its descriptor id still records the right
+  origin, the wire always spells the origin kind, and no extension can claim
+  those ids.
+- `cli`, `ah-lite` and `manager` are origins without a front-end with
+  presence; nothing reports presence for them.
+
+**Through the local daemon.** A front-end usually follows the daemon on its
+own machine, which follows its connected servers' sessions in its federated
+index and lists them in its `GET /api/v1/sessions` beside its own. Its
+`GET /api/v1/session-lifecycle/events` carries them too: the daemon records
+each change of its index in its own journal (`session_created` when a session
+first appears, a status change or `session_completed` after, `session_removed`
+when the index drops it and no other catalog name still lists it, the
+difference after a server's sessions are rebuilt from its list), each frame
+with the session's `originFrontEnd` as its server reported it. A session the
+daemon holds itself is announced once, by its own store, even when it comes
+back through a server (a direct session the daemon registered with a hub).
+Relayed sessions are org-level, as the merged list shows them. Serves:
+FES-AREQ9, FES-AREQ10, and the operator direction of 2026-11-27.
+_Proposed by the FES-M2 driver 2026-11-27, awaiting the operator's approval._
+
+**Decisions (operator, 2026-11-26; confirmed 2026-11-30).**
 
 1. `session_removed` is emitted when the server deletes the row, not when the
    origin acknowledges the deletion.

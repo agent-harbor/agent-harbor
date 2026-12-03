@@ -1,0 +1,142 @@
+#+TITLE: ACP and Bearer requests take the acting organization from the JWT org_id claim, the model Superseded-Models #1 retires in favour of a per-request selection
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor @ 63b049eee
+  :area: specs/Hosted-Tenant-Isolation.md, specs/ACP.extensions.md, specs/Superseded-Models.md, crates/ah-rest-server/src/middleware/tenant.rs
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the platform-tenancy-isolation cluster, batch ahp-b3), checked 2026-11-28
+  :END:
+
+* Observed
+
+  Found by reading specs and one doc comment, then demonstrated by a
+  comparison over them (§ "Confirmation").
+
+  The ACP and REST Bearer contract binds the organization to the token.
+  =specs/Hosted-Tenant-Isolation.md= § "ACP tenant binding" (lines 1440-1441
+  at 63b049eee): "ACP `session/new` takes its organization from the
+  authenticated identity only (the JWT `org_id` claim). A client-supplied
+  `tenantId` is ignored and logged." The same section (lines 1463-1466): "the
+  method resolves its caller from the authenticated JWT exactly as the REST
+  tenant middleware resolves a Bearer request
+  (`middleware::tenant::resolve_jwt_caller`: the organization from the signed
+  claim, the role and live membership from the hosted request pool, the
+  active team re-verified)". =specs/ACP.extensions.md= § "Policy & Security
+  Hooks" (line 527): "The organization is never a request hint: `session/new`
+  and `session/list` act in the authenticated identity's organization (the
+  JWT `org_id` claim)". The code follows the specs: the doc comment of
+  =resolve_jwt_caller= (=crates/ah-rest-server/src/middleware/tenant.rs=
+  lines 1061-1063) says "the organization from the signed `org_id` claim".
+
+  The index that records retired models says the opposite.
+  =specs/Superseded-Models.md= § "Index", row 1 (line 27): superseded model
+  "**Authoritative tenant from a JWT claim** — extract `tenant_id` from the
+  JWT and use it as the acting tenant."; authoritative replacement: "The
+  browser session identifies the **user**; the acting `org_id` comes from the
+  request and is **checked against `org_members` every request** — never
+  trusted from a client JWT claim." =Hosted-Tenant-Isolation.md= itself agrees
+  with the index elsewhere, § "Enforcement gaps" (lines 635-637): "the acting
+  org is a session selection that every request revalidates against live
+  membership".
+
+  What does not conflict. Both surfaces re-check live membership on the
+  hosted request pool, so a user who has left an organization is refused,
+  and the claim is server-signed. This is not an authorization bypass. What
+  conflicts is where the acting organization comes from: from a selection
+  the request carries, revalidated each time (the index), or from a claim
+  fixed when the token was minted, with any request hint refused (ACP and
+  Bearer). A user who belongs to two organizations has, under the ACP text,
+  no way to act in the second without a different token, and no document
+  says how such a token is obtained; under the index, a token issuer that
+  follows it mints user-only tokens, and ACP.extensions.md line 527 says "a
+  multi-tenant deployment refuses a connection that authenticated no
+  organization".
+
+* Expected
+
+  One rule for where a human caller's acting organization comes from, on
+  REST, ACP and the browser session alike. =Superseded-Models.md= is the
+  project's "authoritative index" of retired models (its § "Purpose": "This is
+  the **one place** that records, per model, what is superseded and what the
+  authoritative source is"), so either the ACP and Bearer text follows row 1,
+  or row 1 is narrowed to say that a server-signed, membership-checked
+  =org_id= claim is the intended form, and the session-selection sentence of
+  § "Enforcement gaps" is aligned with it.
+
+* Evidence
+
+  Inferred from reading the documents at agent-harbor =63b049eee= (branch
+  =agents=); the review snapshot =d99fdcbdc6= (=dev=) has the same ACP
+  text. Nothing was run at filing.
+
+  An independent checker (a fresh sub-agent given only the claim and its
+  citations) found every quote and upheld the claim as written, kind
+  =contradiction=, severity =medium= (the finder said high): live membership
+  re-checks keep it from being a security failure. It did not read who mints
+  the hosted product JWT, nor the ACP transport code in
+  =crates/ah-rest-server/src/acp=. The finder also cited the commercial
+  platform's identity model, which takes the index's side; this record rests
+  on this repository's documents alone.
+
+  Searched =issues/= at 63b049eee (live files) for =org_id= claim, =tenant
+  claim=, =resolve_jwt_caller=, =ACP tenant binding=, =Superseded-Models=; and
+  the 521 deleted records for the same terms. Three resolved ACP records
+  (2026-10-12 "ACP session methods are not bound to the caller's
+  organization", 2026-10-15 "ACP subscriptions keep streaming after the
+  caller's membership is revoked", 2026-10-15 "ACP session list shows teams
+  the caller has not selected") are about binding and membership, not about
+  where the organization comes from; none is a duplicate.
+
+* Suggested direction
+
+  The choice of rule is the owner's. If the index is kept, ACP and Bearer
+  requests carry an explicit organization selection (a header, or a
+  =session/new= parameter) that is revalidated against =org_members= on every
+  method, with machine tokens keeping their bound organization. If the claim
+  is kept, row 1 of the index says so, and the specs name how a member of
+  several organizations obtains a token for each.
+
+* Related
+
+  - [[file:../specs/Hosted-Tenant-Isolation.md][Hosted-Tenant-Isolation.md]] § "ACP tenant binding", § "Enforcement gaps" (=auth_sessions.acting_org_id=).
+  - [[file:../specs/ACP.extensions.md][ACP.extensions.md]] § "Policy & Security Hooks".
+  - [[file:../specs/Superseded-Models.md][Superseded-Models.md]] row 1, and =milestones/Multi-Tenant-Access-Point.plan.org= (carries the banner for row 1).
+
+* Confirmation
+
+  Confirmed 2026-11-28 by a comparison over the documents at agent-harbor
+  =63b049eee= (=agents=), Linux. It prints the four places that take the
+  acting organization from the JWT =org_id= claim and refuse a request hint
+  (two in =Hosted-Tenant-Isolation.md=, =ACP.extensions.md=, and the
+  =resolve_jwt_caller= doc comment) beside row 1 of =Superseded-Models.md=,
+  which says the acting =org_id= comes from the request, and the
+  session-selection sentence of =Hosted-Tenant-Isolation.md=. The check
+  fails while both groups print; it passes once one rule remains. Run from
+  the repository root:
+
+  #+begin_src bash
+  echo "--- the organization comes from the JWT org_id claim"
+  grep -n 'the JWT `org_id` claim). A client' specs/Hosted-Tenant-Isolation.md
+  grep -n -o 'The organization is never a request hint[^(]*(the JWT `org_id` claim)' specs/ACP.extensions.md
+  grep -n 'the organization from the signed$' crates/ah-rest-server/src/middleware/tenant.rs specs/Hosted-Tenant-Isolation.md
+  echo "--- the acting org comes from the request (Superseded-Models row 1) / is a session selection"
+  grep -n -o 'the acting `org_id` comes from the request and is \*\*checked against `org_members` every request\*\* — never trusted from a client JWT claim' specs/Superseded-Models.md
+  grep -n 'the acting org is a session selection' specs/Hosted-Tenant-Isolation.md
+  #+end_src
+
+  Output:
+
+  #+begin_example
+  --- the organization comes from the JWT org_id claim
+  1441:(the JWT `org_id` claim). A client-supplied `tenantId` is ignored and logged.
+  527:The organization is never a request hint: `session/new` and `session/list` act in the authenticated identity's organization (the JWT `org_id` claim)
+  crates/ah-rest-server/src/middleware/tenant.rs:1062:/// multi-tenant REST tenant middleware does: the organization from the signed
+  specs/Hosted-Tenant-Isolation.md:1465:(`middleware::tenant::resolve_jwt_caller`: the organization from the signed
+  --- the acting org comes from the request (Superseded-Models row 1) / is a session selection
+  27:the acting `org_id` comes from the request and is **checked against `org_members` every request** — never trusted from a client JWT claim
+  636:  relation is user-scoped, because the acting org is a session selection that
+  #+end_example

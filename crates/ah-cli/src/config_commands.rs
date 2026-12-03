@@ -216,6 +216,7 @@ async fn show_config(
 ) -> Result<()> {
     let (_, result) = resolve_here(repo, config_file)?;
     warn_about_undeclared_status_bar_widgets(&result);
+    warn_about_retired_extras_keys(&result.paths);
     let resolved = ResolvedView {
         json: &result.resolved_json,
         provenance: &result.provenance,
@@ -270,7 +271,7 @@ fn warn_about_undeclared_status_bar_widgets(result: &crate::config::ConfigResult
     } else {
         Vec::new()
     };
-    let store = crate::extras_resolve::resolution_store_over(result, roots);
+    let store = crate::extensions_resolve::resolution_store_over(result, roots);
     let declared = ah_extensions::status_bar_widgets::contributed_status_bar_widgets(
         &store,
         &result.resolved_json,
@@ -280,6 +281,56 @@ fn warn_about_undeclared_status_bar_widgets(result: &crate::config::ConfigResult
     {
         eprintln!("{}", undeclared.warning(user));
     }
+}
+
+/// Warn, on standard error, of every entry (`[[review_agents]]`,
+/// `[roles.<role>]`, `[execution-profiles.<name>]`) in a configuration file
+/// that still names its Extension set with the retired `extras` key. It is a warning, not a fault: the loader
+/// reads the key as `extensions`
+/// (`ah_config_types::extensions::rename_retired_extras_keys`), so the
+/// entries keep their Extensions; the warning names the file and the key and
+/// says what to rename it to. An entry that sets both keys is a fault the
+/// loader reports instead.
+fn warn_about_retired_extras_keys(paths: &config_core::paths::Paths) {
+    for message in retired_extras_key_warnings(paths) {
+        eprintln!("{message}");
+    }
+}
+
+/// The warnings [`warn_about_retired_extras_keys`] prints, one per retired key,
+/// in file order (system, user, repository, repository-user, `--config`).
+fn retired_extras_key_warnings(paths: &config_core::paths::Paths) -> Vec<String> {
+    let files = [Some(&paths.system), Some(&paths.user)]
+        .into_iter()
+        .chain([
+            paths.repo.as_ref(),
+            paths.repo_user.as_ref(),
+            paths.cli_config.as_ref(),
+        ])
+        .flatten();
+    let mut warnings = Vec::new();
+    for file in files {
+        // Absent, unreadable or not TOML: the loader reports the last two.
+        let Ok(content) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        let Ok(json) = toml::from_str::<serde_json::Value>(&content) else {
+            continue;
+        };
+        for retired in ah_config_types::extensions::retired_extras_keys(&json)
+            .into_iter()
+            .filter(|retired| !retired.conflicts)
+        {
+            warnings.push(format!(
+                "warning: {}: {} is the retired name of this Extension set; it is read as \
+                 {}, so rename it to that",
+                file.display(),
+                retired.key,
+                retired.replacement
+            ));
+        }
+    }
+    warnings
 }
 
 /// The two parts of a resolution `ah config show` and `ah config get` read.
@@ -1450,6 +1501,57 @@ fn format_scope(scope: config_core::Scope) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `ah config` names each file and retired role key, and what to rename it
+    /// to; an entry that sets both keys is the loader's fault, not a warning,
+    /// and a file without the key (or absent) says nothing.
+    #[test]
+    fn retired_extras_key_warnings_name_the_file_and_the_key() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let user = temp.path().join("config.toml");
+        let repo = temp.path().join("repo.toml");
+        std::fs::write(
+            &user,
+            "[roles.reviewer]\nextras = [\"spec-review\"]\n\n[roles.planning]\nwith = [\"p\"]\n\n\
+             [execution-profiles.web]\nextras = { with = [\"figma\"] }\n",
+        )
+        .expect("write user");
+        std::fs::write(
+            &repo,
+            "[[review_agents]]\nname = \"ok\"\nextensions = [\"a\"]\n\n\
+             [[review_agents]]\nname = \"old\"\nextras = [\"b\"]\n\n\
+             [[review_agents]]\nname = \"both\"\nextras = [\"c\"]\nextensions = [\"d\"]\n",
+        )
+        .expect("write repo");
+        let paths = paths::Paths {
+            system: temp.path().join("absent.toml"),
+            user: user.clone(),
+            repo: Some(repo.clone()),
+            repo_user: None,
+            cli_config: None,
+        };
+        assert_eq!(
+            retired_extras_key_warnings(&paths),
+            vec![
+                format!(
+                    "warning: {}: roles.reviewer.extras is the retired name of this Extension \
+                     set; it is read as roles.reviewer.extensions, so rename it to that",
+                    user.display()
+                ),
+                format!(
+                    "warning: {}: execution-profiles.web.extras is the retired name of this \
+                     Extension set; it is read as execution-profiles.web.extensions, so rename it \
+                     to that",
+                    user.display()
+                ),
+                format!(
+                    "warning: {}: review_agents.1.extras is the retired name of this Extension \
+                     set; it is read as review_agents.1.extensions, so rename it to that",
+                    repo.display()
+                ),
+            ]
+        );
+    }
 
     struct EnvGuard {
         key: &'static str,

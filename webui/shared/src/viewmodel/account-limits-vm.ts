@@ -1882,7 +1882,7 @@ const WINDOW_KIND_LABELS: Record<string, string> = {
   monthly: 'Monthly',
   per_minute: 'Per minute',
   credits: 'Credits',
-  overage: 'Extra usage',
+  overage: 'Extension usage',
   other: 'Other',
 };
 

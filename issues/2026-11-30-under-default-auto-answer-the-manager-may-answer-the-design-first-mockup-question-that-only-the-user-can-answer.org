@@ -1,0 +1,129 @@
+#+TITLE: Under the default auto-answer set the Manager may answer the design-first mockup question, which only the user can answer
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 7a089ee96
+  :area: ah-lib/roles/default-autonomy.md, ah-lib/skills/Design-First-Product-Development.md, ah-lib/roles/planning/full-prompt.md, ah-lib/roles/supervisor/full-prompt.md, specs/Agent-Question-Automation.md
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-ah-lib-roles, batch d004), checked 2026-11-30
+  :END:
+
+* Observed
+
+  The design-first rule exists to learn what the user pictured.
+  =ah-lib/roles/planning/full-prompt.md= § 3: "anything whose success
+  depends on what the user _pictured_ rather than on what they literally
+  said — load =ah-lib/skills/Design-First-Product-Development.md= *before*
+  producing a plan. Its ordering is the point: a visual mockup goes to the
+  user first, research runs concurrently, and the feature map is assembled
+  downstream of their answer." =ah-lib/roles/supervisor/full-prompt.md=
+  § Premise Before Elaboration: "do not let the loop commit to a milestone
+  plan, or keep researching a direction, before a visual mockup has been
+  put to the user and answered."
+
+  The Manager may answer that question in the user's place.
+  =ah-lib/roles/default-autonomy.md= § 1, Moderate Response: "If
+  =time-to-answer= elapses without a reply, act on your researched
+  recommendation." Its large-fleet escalation exceptions (an AREQ
+  contradiction, the consent/safety boundary, two campaigns in conflict)
+  do not name the premise question. =specs/Agent-Question-Automation.md=
+  makes =all= the default auto-answer set for the =agent-harbor= and
+  =manager-harness= engines ("auto-answering every category is the
+  expected long-horizon behavior"), and that set includes =feedback=
+  ("Async feedback requests (=CreateFeedbackRequest=)") and
+  =product-decisions= ("The Manager decides an open product question
+  itself rather than waiting").
+
+  So under defaults, a mockup put to an away operator is answered by the
+  Manager after =time-to-answer=, the supervisor's condition ("put to the
+  user and answered") is met by that answer, and the plan is assembled
+  downstream of the Manager's guess at what the user pictured. An operator
+  can exclude the categories (=--auto-answer=), but nothing says the
+  premise question needs it, and the default does the opposite.
+
+* Expected
+
+  Proposed (needs the operator's decision, below): the design-first
+  premise question is answered by the user only. It is raised in a class
+  that no auto-answer default includes; when =time-to-answer= elapses the
+  Manager drafts a recommendation and steers the worker onto research that
+  does not depend on the answer, but does not answer; a materially revised
+  mockup is a new question.
+
+* Evidence
+
+  Demonstrated by a comparison of the documents at =7a089ee96= (=agents=).
+  Nothing was run.
+
+  #+begin_example
+  $ grep -n "time-to-answer\` elapses" ah-lib/roles/default-autonomy.md
+  31:     - If `time-to-answer` elapses without a reply, act on your researched recommendation.
+  $ grep -n "before a visual mockup has been" -A1 ah-lib/roles/supervisor/full-prompt.md
+  21:  milestone plan, or keep researching a direction, before a visual mockup has been
+  22-  put to the user and answered. See
+  $ grep -n "assembled downstream of their answer" ah-lib/roles/planning/full-prompt.md
+  32:  concurrently, and the feature map is assembled downstream of their answer. A
+  $ grep -n "default \*\*\`all\`\*\*" specs/Agent-Question-Automation.md
+  393:- Engine ∈ {`agent-harbor`, `manager-harness`} → default **`all`** (the orchestrated engines
+  $ grep -n "^| \`feedback\`\|^| \`product-decisions\`" specs/Agent-Question-Automation.md
+  209:| `feedback`          | Async feedback requests (`CreateFeedbackRequest`).                                  |
+  210:| `product-decisions` | The Manager decides an open product question itself rather than waiting.            |
+  $ grep -n -i "auto-answer\|time-to-answer\|on the user's behalf" ah-lib/skills/Design-First-Product-Development.md
+  (no output)
+  #+end_example
+
+  An independent checker upheld the claim in part (contradiction,
+  medium). It corrected one point of the review that found it: the
+  supervisor would not refuse the plan, because its rule asks only that
+  the mockup be "answered", and a Manager answer is an answer. The defect
+  is therefore that defaults let the premise question be answered by the
+  Manager, not that the two roles act incompatibly.
+
+  Searched =issues/= and the full history of =issues/= (=git log -i -S= for
+  =mockup=, =auto-answer=, =time-to-answer=): no record of this.
+
+* Related
+
+  - =specs/Agent-Question-Automation.md= § Category values, § The answering
+    timeline.
+  - =issues/2026-11-05-a-manager-steer-to-a-session-held-on-an-approval-gate-approves-it.org=
+    (another way a Manager answer stands in for the operator's).
+
+* Confirmation
+
+  Awaiting decision; no test can be written until the operator decides
+  which statement governs. A check over the documents stands in for it:
+  the comparison above fails while =default-autonomy.md= lets the Manager
+  act after =time-to-answer= and nothing excludes the premise question
+  from the default set, and passes under either resolution once the
+  documents say which applies. If the operator chooses option A, a test
+  of the answering timeline then asserts that a premise question raised
+  by the design-first loop (=ah-lib/loops/rigid/design-first.ts=) with
+  the default auto-answer set is still open after =time-to-answer=, with a
+  draft attached; its control is an ordinary =feedback= question, which
+  is answered.
+
+* Decision needed
+
+  May the Manager answer the design-first mockup question for an absent
+  operator?
+
+  - A. No (proposed). The premise question is answered by the user only.
+    =Agent-Question-Automation.md= gains a category (for example
+    =premise=) that no default set includes and that =--auto-answer all=
+    does not imply; =default-autonomy.md= names it among the exceptions;
+    the design-first skill raises the mockup question in it. A worker
+    waiting on it keeps researching the answers it might get. Cost: a
+    product loop with an away operator does not commit to a plan until
+    they return.
+  - B. Yes. The Manager's answer after =time-to-answer= counts, and the
+    design-first skill and the supervisor prompt say that the answer may
+    be the Manager's. Cost: the plan can be built on the Manager's guess
+    at what the user pictured, which the skill exists to prevent.
+
+  The project's order of authority does not settle it: none of the texts
+  is an authoritative requirement, and no recorded decision covers the
+  premise question.

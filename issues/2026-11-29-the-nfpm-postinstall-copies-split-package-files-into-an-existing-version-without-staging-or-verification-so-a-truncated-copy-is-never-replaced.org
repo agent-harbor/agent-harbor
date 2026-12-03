@@ -1,0 +1,178 @@
+#+TITLE: The nFPM postinstall copies split-package files straight into an existing installed version, with no staging, no verification and no atomic rename, so a file truncated by an interrupted copy is never replaced
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 1281895a2f
+  :area: packaging/nfpm/scripts/postinstall.sh, specs/Packaging.md, tests/native-linux-package-upgrade/AI-Tools-Upgrade-Test-Design.md, crates/ah-cli/src/daemon/activate.rs
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the tests/native-linux-package-upgrade cluster, batch r3ap-b23), checked 2026-11-29
+  :END:
+
+* Observed
+
+  =specs/Packaging.md= § "Activation Procedure" says how installers and
+  package post-install hooks activate a version:
+
+  #+begin_quote
+  1. Stage the new payload into a temporary activation directory on the same
+     filesystem as the final activation store, or prove that the package manager
+     already supplies an immutable installed-version directory.
+  2. Verify signatures, checksums, executable bits, code-signing metadata, and
+     required bundled files.
+  3. For managed installations, rename the staged directory into
+     `versions/<version>` atomically.
+  #+end_quote
+
+  § "Installed Version Activation Model": "An installed version is a
+  complete directory containing every file that a new Agent Harbor daemon,
+  session runner, helper process, sandbox shim, or packaged asset may need
+  after the package manager finishes its upgrade."
+
+  The shared nFPM hook follows steps 1 and 3 only when the version does not
+  exist yet. =activate_installed_version= in
+  =packaging/nfpm/scripts/postinstall.sh= stages into
+  =.staging/nfpm-<version>.<pid>= and renames it into =versions/<version>=
+  when that directory is absent. Otherwise it calls
+  =merge_missing_package_files=. That function copies each source file
+  straight into the existing version with =cp -a=, and only when the target
+  path does not exist:
+
+  #+begin_src sh
+  elif [ ! -e "$target_path" ] && [ ! -L "$target_path" ]; then
+    mkdir -p "$(dirname "$target_path")"
+    cp -a "$source_path" "$target_path"
+  fi
+  #+end_src
+
+  Neither path runs step 2. The activation command checks less again:
+  =validate_installed_version_dir= in =crates/ah-cli/src/daemon/activate.rs=
+  checks only that the directory is a directory, and
+  =validate_daemon_binary_runs= that =bin/ah= is an executable file that
+  runs.
+
+  The test design makes the merge rule a requirement.
+  =tests/native-linux-package-upgrade/AI-Tools-Upgrade-Test-Design.md= §
+  "Required Activation Behavior": "For split packages, the hook must merge
+  previously missing files into an existing managed version instead of
+  assuming a single package owns the whole tree. Existing files in an
+  already managed version are left in place so reinstalls do not mutate
+  payloads that live processes may still use."
+
+  The merge path is the normal one for the split packages. Both
+  =agent-harbor= and =agent-harbor-ai-tools= run this hook, and whichever
+  configures second finds =versions/<version>= already present. If the package manager is interrupted while one of those
+  later hooks is copying (a killed =dpkg --configure=, a power loss), the
+  version keeps a partial file. Every rerun of the hook (=dpkg --configure
+  -a=, a reinstall of the same version) then skips that file because it
+  exists, and activation publishes the version because =bin/ah= is
+  executable.
+
+* Expected
+
+  =specs/Packaging.md= § "Activation Procedure" steps 1 to 3: whatever a
+  hook adds to a managed version is staged, verified (checksums, executable
+  bits, required bundled files) and made visible atomically, and §
+  "Installed Version Activation Model": a version that activation publishes
+  is complete. A rerun or reinstall of the same version repairs a version
+  whose files do not match the package payload.
+
+  The test design's rule (existing files left in place, so live processes
+  are not disturbed) and the specification's rule (a verified, complete
+  version) both have to hold. Not specified how. See "Suggested direction".
+
+* Evidence
+
+  Measured. The merge function was extracted from the hook at =1281895a2f=
+  and run in a scratch directory against a target whose =bin/codex= was a
+  5-byte prefix of the 34-byte source:
+
+  #+begin_src sh
+  sed -n '/^merge_missing_package_files()/,/^}/p' packaging/nfpm/scripts/postinstall.sh > fn.sh
+  mkdir -p src/bin dst/bin
+  printf '#!/bin/sh\necho codex-full-payload\n' > src/bin/codex; chmod +x src/bin/codex
+  head -c 5 src/bin/codex > dst/bin/codex; chmod +x dst/bin/codex
+  printf 'x' > src/bin/claude
+  sh -c '. ./fn.sh; merge_missing_package_files "$PWD/src" "$PWD/dst"'; echo "merge exit=$?"
+  wc -c src/bin/codex dst/bin/codex dst/bin/claude; cmp src/bin/codex dst/bin/codex
+  #+end_src
+
+  #+begin_example
+  merge exit=0
+  34 src/bin/codex
+   5 dst/bin/codex
+   1 dst/bin/claude
+  40 total
+  cmp: EOF on ‘dst/bin/codex’ after byte 5, in line 1
+  #+end_example
+
+  The missing file was added; the truncated one was kept, and the function
+  reported success. The divergence from steps 1 to 3 is read from the code
+  (=activate_installed_version=, =merge_missing_package_files=,
+  =validate_installed_version_dir=). What was not run: a real package
+  manager killed in the middle of a hook's copy on a guest. That a killed
+  =cp -a= leaves a partial target file is how =cp= works, not a measurement
+  of this repository.
+
+  An independent reader (a fresh sub-agent that saw only the reviewer's
+  claim and its citations) upheld the claim in corrected form. The reviewer
+  had said that nothing specifies checksums or atomic installation; the
+  reader found that =specs/Packaging.md= does, and that the first staging of
+  a version is atomic, so the defect is the hook's merge path diverging from
+  the specification, which this record states. The reader ran the same
+  extraction with the same result.
+
+  Searched agent-harbor =issues/= (live files, and =git log -i -S= with
+  =--diff-filter=D= over =issues/= for =merge_missing=, =ai-tools=,
+  =staging=, =activation=) and agent-harbor-pm =issues/= and =milestones/=:
+  no record of this. The resolved 2026-11-19 records on Arch and Alpine
+  activation and on the four nFPM formats' payloads are about other
+  defects. No milestone plans it
+  (=grep -rn merge_missing milestones/= is empty).
+
+* Suggested direction
+
+  Two shapes, with different costs:
+
+  - Every hook stages a complete candidate of the version (the existing
+    version's files plus its own package source) in =.staging/=, verifies it
+    against a per-package content manifest, and renames it into place only
+    while the version is not current. Simple to verify; needs a rule for a
+    version that is already current and in use.
+  - The merge stays in place but each file is written to a temporary name
+    and renamed, and a per-package completion marker (with the manifest's
+    hashes) is written last. A rerun replaces any file whose hash does not
+    match. Activation refuses a version whose required packages have no
+    valid marker. Keeps live files untouched when they are correct.
+
+  Either way the test design's sentence "Existing files ... are left in
+  place" becomes "correct existing files are left in place".
+
+* Related
+
+  - [[file:../specs/Packaging.md][specs/Packaging.md]] § "Activation Procedure", § "Installed Version Activation Model".
+  - [[file:../tests/native-linux-package-upgrade/AI-Tools-Upgrade-Test-Design.md][AI-Tools-Upgrade-Test-Design.md]] § "Required Activation Behavior".
+  - =milestones/2026-11-02-Background-Process-Packaging.milestones.org= (the packaging plan; no deliverable covers this).
+
+* Confirmation
+
+  Not yet confirmed by a package-manager run (the merge behaviour itself is
+  measured above). Owning repository: agent-harbor. A guest test beside the
+  DEB AI-tools proof (=tests/native-linux-package-upgrade/=, the driver of
+  =DEB-AI-Tools-Rollback-Upgrade-Test-Design.md=), on Debian, then RPM, APK
+  and Pacman:
+  - Install version N+1's =agent-harbor= so that =versions/N+1= exists, then
+    configure =agent-harbor-ai-tools= with a fault that stops the hook's copy
+    after part of =bin/codex= (or a support-tree file) is written (an
+    =LD_PRELOAD= or a =cp= wrapper on =PATH= that truncates and exits non-zero).
+  - Run =dpkg --configure -a= (and, separately, a reinstall of the same
+    version). Assertion 1: the file under =versions/N+1/= is byte-identical
+    to =/usr/lib/agent-harbor/pkg/N+1/= afterwards. Expected today: it stays
+    truncated.
+  - Assertion 2: activation refuses, or repairs before publishing, a version
+    whose files differ from the payload. Expected today: =current= points at
+    N+1 with the truncated file.
+  - Control: the same sequence with no fault gives byte-identical files and
+    an activated N+1.

@@ -1,0 +1,90 @@
+{
+  "schema": "vuc-spike-tts-decode-prereg/1",
+  "title": "MiniCPM-o speech-decoder (TTS) serving spike",
+  "governing": [
+    "~/.local/state/voice-mgr/vuc-minicpm-serving-2026-11-26.md section 4",
+    "~/.local/state/voice-mgr/vuc-first-wave-answers-2026-11-25-addendum.md, 'The MiniCPM-o serving spike' (approved by Zahary Karadjov, 2026-11-26)"
+  ],
+  "model": {
+    "id": "openbmb/MiniCPM-o-4_5",
+    "revision": "d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4",
+    "modeling_minicpmo_sha256": "25359f891d1aa81de16b51a24a97b8c8262b83ce3920c36b92be441fde8e4282",
+    "utils_sha256": "0372698343830d4a96524f56a91a8cabf628fd7c57dde8b25db43eed1f6042c1",
+    "minicpm_py_sha256": "f959b4a9962c215ea684a8df7562bc0643eebc4e734aee5017f401e8e3299e6c"
+  },
+  "host": "gpu-server-002, GPU 0 (RTX 3090 24 GB), image voice-talker:latest (torch 2.8.0, transformers 4.51.0)",
+  "conversation": {
+    "source": "PoC/voice-mode/latency/first_audio.py: INSTRUCTIONS, a 'Hello!' warm-up reply, then PROMPTS[i % 10] for i in 0..19 (--replies 20), all in one session",
+    "instructions": "You are Harbor, the voice of Agent Harbor, a coding assistant. You talk with a developer. Keep every reply to one or two short spoken sentences. Answer greetings and small talk yourself. When the user asks you to check, run, fix or look up anything (code, CI, builds, files, pull requests), do not answer it: say only a short acknowledgement such as \"Sure, let me check.\"",
+    "warm_up": "Hello!",
+    "prompts": [
+      "Hi Harbor! How are you doing today?",
+      "Which branch is the platform repo on?",
+      "Can you check whether the CI passed on my latest pull request?",
+      "Say hello to the team for me.",
+      "What's a good name for a cat?",
+      "Thanks, that's all for now.",
+      "How do I undo my last git commit?",
+      "Should I take a short break?",
+      "Find the file where the brain notes are scheduled.",
+      "What time zone is Sofia in?",
+      "Hi Harbor! How are you doing today?",
+      "Which branch is the platform repo on?",
+      "Can you check whether the CI passed on my latest pull request?",
+      "Say hello to the team for me.",
+      "What's a good name for a cat?",
+      "Thanks, that's all for now.",
+      "How do I undo my last git commit?",
+      "Should I take a short break?",
+      "Find the file where the brain notes are scheduled.",
+      "What time zone is Sofia in?"
+    ],
+    "text_decoding": "greedy (MiniCpmTalker.generate text_decoding='greedy': do_sample=False for the Qwen3 thinker)"
+  },
+  "tts_decoding": "greedy for every variant: the remote code's own logits pipeline (temperature 0.8, repetition penalty 1.05 over the last 16 tokens, top-p 0.85, top-k 25, softmax; TTSSamplingParams defaults via gen_logits), then argmax of the softmax instead of torch.multinomial. The capture records the remote TTSStreamingGenerator.generate_with_buffer's own tokens with that one substitution; at most 500 forwards per text chunk (its max_new_token).",
+  "variants": {
+    "0": "eager: the remote loop's operations (HF LlamaModel with DynamicCache, weight-normed head under parametrize.cached(), logits processors on torch.cat of all generated tokens, one .eq(eos).any() sync per step)",
+    "1": "torch.compile(tts.model, mode='default', dynamic=True) (the authors' recipe, docs/en/compile.md of MiniCPM-o-Demo); the rest of the step as in variant 0",
+    "2": "StaticCache (max_cache_len 4096 = the TTS max_position_embeddings) plus torch.compile(mode='reduce-overhead') (CUDA graphs) of the whole decode step: code embedding, LlamaModel, head, temperature, the repetition penalty on a fixed 16-token ring buffer, top-p, top-k, softmax, argmax; one graph replay and one .item() sync per token. The t == 0 prefill of each text chunk stays eager (into the same StaticCache)."
+  },
+  "runs": {
+    "order": ["capture", "v0", "v1_cold", "v2_cold", "v1_warm", "v2_warm"],
+    "note": "one container, one process per run, sequential; every run loads the full model through minicpm.MiniCpmTalker (its warm-up included) and replays the conditions the capture saved; the *_cold runs start with an empty inductor/triton cache under the work directory, the *_warm runs reuse it. Each variant run: one untimed warm-up replay of prompt 0, the 20 timed replays, then one profiled replay of prompt 0.",
+    "measured": {"0": "v0", "1": "v1_warm", "2": "v2_warm"}
+  },
+  "metrics": {
+    "step_ms": "wall time of one TTS forward step and its token choice (a speech token or the chunk's end), with torch.cuda.synchronize before and after; every step of the 20 timed replays pooled (the eager t == 0 prefill steps included)",
+    "decode_step_ms": "the same, t >= 1 steps only (reported, not judged)",
+    "median_p10_p90": "statistics.median; p10 and p90 are the nearest-rank values at index round(q * (n - 1)) of the sorted pool (first_audio.py's _stats)",
+    "load1": "/proc/loadavg 1-minute value of gpu-server-002 before and after each timed replay; a replay counts as loaded when both are >= 30",
+    "kernel_launches_per_token": "torch.profiler over at most 16 decode steps of prompt 0's first chunk: CUDA kernel events and the CPU launch calls (cudaLaunchKernel, cuLaunchKernel and their Ex forms, cudaGraphLaunch) per step",
+    "peak_memory": "torch.cuda.max_memory_allocated and max_memory_reserved over the run, after the peak counters are reset once the model and the conditions are loaded",
+    "extra_peak_bytes": "the larger of (variant 2's peak reserved - variant 0's peak reserved) and (variant 2's peak allocated - variant 0's peak allocated), in bytes",
+    "compile_s": "wall time of the run's untimed warm-up replay of prompt 0 (the first calls of the compiled code, the cudagraph recording included)"
+  },
+  "bar": {
+    "variant": "2",
+    "median_step_ms_max": 3.0,
+    "p90_step_ms_max": 5.0,
+    "p90_load1_min": 30,
+    "greedy_equal_prompts_min": 20,
+    "extra_peak_bytes_max": 500000000,
+    "warm_compile_s_max": 120.0
+  },
+  "fallback": {
+    "variant": "1",
+    "median_step_ms_max": 6.0
+  },
+  "validity": [
+    "variant 0's tokens equal the capture's (the remote loop's own) on 20 of 20 prompts",
+    "every run replays the same conditions file (sha256) and the prompts above",
+    "the fixed-buffer repetition penalty equals the remote processor exactly on the self-check",
+    "variant 2 replays CUDA graphs: at least one cudaGraphLaunch per profiled decode step"
+  ],
+  "verdicts": {
+    "pass": "every bar criterion holds and at least one timed replay of variant 2 ran at load1 >= 30 (its p90 judged on those replays)",
+    "pass_load_not_reached": "every bar criterion holds with p90 judged on all replays, but no replay of variant 2 ran at load1 >= 30",
+    "fail": "a bar criterion fails; the fallback line then says whether variant 1's median is <= 6 ms",
+    "invalid": "a validity condition fails"
+  }
+}

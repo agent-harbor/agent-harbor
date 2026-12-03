@@ -236,6 +236,178 @@ pub fn mint_manager_jwt_with(
     .map_err(|error| ServerError::Internal(format!("sign the Manager credential: {error}")))
 }
 
+/// The environment variable that carries a Manager session's Bearer JWT; the
+/// ordinary CLI reads it as its credential.
+pub const MANAGER_JWT_ENV: &str = "AH_JWT";
+
+/// The environment variable that names the server a Manager session's CLI
+/// talks to: the server's origin, to which the CLI appends `/api/v1/...`.
+pub const API_BASE_URL_ENV: &str = "AH_API_BASE_URL";
+
+/// The subject of a single-user server's owner, used as the Manager's `sub`
+/// when the server has no user to name (single-user deployments identify no
+/// one but the owner).
+pub const LOCAL_OWNER_SUBJECT: &str = "owner";
+
+/// What the server needs to give a Manager session the credentials of the
+/// ordinary CLI (FM23 step 2, B38): the signing configuration, the server's
+/// URL as a local session reaches it, and how long the credential lives. The
+/// executor holds this, not `jwt_secret`: the minting is the server's, behind
+/// [`Self::environment`], which hands the executor the two variables and
+/// nothing else.
+#[derive(Clone)]
+pub struct ManagerCredentials {
+    config: std::sync::Arc<ServerConfig>,
+    api_base_url: Option<String>,
+    ttl: std::time::Duration,
+}
+
+impl std::fmt::Debug for ManagerCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManagerCredentials")
+            .field("api_base_url", &self.api_base_url)
+            .field("ttl", &self.ttl)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ManagerCredentials {
+    /// Credentials minted from `config` (a clone: the Manager slots it holds
+    /// are shared handles, so the installers recorded later are seen), living
+    /// `ttl`. The URL is the one a session on this host reaches the server by
+    /// ([`crate::sdk_auth::sdk_base_url_for_config`]: `AH_SERVER_PORT`, else
+    /// the configured bind port), without its `/api/v1`; a server bound to an
+    /// ephemeral port has none, and then a Manager session gets no
+    /// credential ([`Self::with_api_base_url`] names one).
+    pub fn new(config: &ServerConfig, ttl: std::time::Duration) -> Self {
+        let api_base_url = crate::sdk_auth::sdk_base_url_for_config(config)
+            .map(|url| url.trim_end_matches("/api/v1").to_string());
+        Self {
+            config: std::sync::Arc::new(config.clone()),
+            api_base_url,
+            ttl,
+        }
+    }
+
+    /// [`Self::new`] living as long as the session capability tokens `issuer`
+    /// mints, so a Manager's credential and its `AH_SESSION_TOKEN` end together.
+    pub fn for_session_tokens(
+        config: &ServerConfig,
+        issuer: &crate::sdk_auth::SdkTokenIssuer,
+    ) -> Self {
+        Self::new(config, issuer.session_capability_ttl())
+    }
+
+    /// Name the URL a Manager session reaches this server by.
+    pub fn with_api_base_url(mut self, url: impl Into<String>) -> Self {
+        self.api_base_url = Some(url.into().trim_end_matches('/').to_string());
+        self
+    }
+
+    /// The environment of Manager session `session_id` of `tenant`:
+    /// [`MANAGER_JWT_ENV`] (a fresh credential naming the session, its `sub`
+    /// the installer) and [`API_BASE_URL_ENV`]. `Err` is the reason there is
+    /// none (no URL a session can reach, no signing key, no installer): the
+    /// launch then goes without, because a credential that cannot be used
+    /// is never minted.
+    pub fn environment(
+        &self,
+        session_id: &str,
+        tenant: &str,
+        principal: Option<&str>,
+    ) -> Result<Vec<(String, String)>, String> {
+        let Some(url) = self.api_base_url.as_deref() else {
+            return Err(
+                "this server knows no URL its sessions reach it by (it is bound to an \
+                 ephemeral port and AH_SERVER_PORT is unset)"
+                    .to_string(),
+            );
+        };
+        manager_session_environment(&self.config, url, self.ttl, session_id, tenant, principal)
+    }
+}
+
+/// The Manager's installer for `tenant` on the server configured by
+/// `config`: the user the launch was admitted for, else the user recorded
+/// when the tenant first talked to its Manager, else, on a single-user
+/// server, its owner. A multi-tenant server with none has no one to name,
+/// and mints nothing.
+fn manager_installer(
+    config: &ServerConfig,
+    tenant: &str,
+    principal: Option<&str>,
+) -> Option<String> {
+    principal
+        .filter(|user| !user.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| config.manager_tenants.installer_of(tenant))
+        .or_else(|| {
+            (config.deployment_mode != crate::config::DeploymentMode::MultiTenant)
+                .then(|| LOCAL_OWNER_SUBJECT.to_string())
+        })
+}
+
+/// The environment of Manager session `session_id` of `tenant`, whose
+/// launch was admitted for `principal`, on the server configured by
+/// `config`: [`MANAGER_JWT_ENV`] (a credential minted now, living `ttl`,
+/// naming the session, its `sub` the installer) and [`API_BASE_URL_ENV`]
+/// (`api_base_url`, the origin the session reaches this server by, without
+/// `/api/v1`). Both a local launch ([`ManagerCredentials::environment`]) and
+/// the dispatch of a session placed on a remote executor
+/// ([`crate::hosted_placement`]) build it here. `Err` is the reason there is
+/// none (no signing key, no installer, an invalid tenant).
+pub(crate) fn manager_session_environment(
+    config: &ServerConfig,
+    api_base_url: &str,
+    ttl: std::time::Duration,
+    session_id: &str,
+    tenant: &str,
+    principal: Option<&str>,
+) -> Result<Vec<(String, String)>, String> {
+    let installer = manager_installer(config, tenant, principal)
+        .ok_or_else(|| format!("organization {tenant} has no recorded installer to act as"))?;
+    let tenant_context = TenantContext::new(
+        ah_local_db::TenantId::new(tenant)
+            .map_err(|error| format!("organization {tenant} is not valid: {error}"))?,
+    );
+    let token = mint_manager_jwt_with(config, &installer, &tenant_context, session_id, ttl)
+        .map_err(|error| error.to_string())?;
+    Ok(vec![
+        (MANAGER_JWT_ENV.to_string(), token),
+        (
+            API_BASE_URL_ENV.to_string(),
+            api_base_url.trim_end_matches('/').to_string(),
+        ),
+    ])
+}
+
+/// The refusal a token that carries the Manager claim gets on the real-hosted
+/// platform router.
+pub const MANAGER_TOKEN_PLATFORM_REFUSAL: &str = "a Manager token may not call the platform routes";
+
+/// Middleware of the real-hosted platform router (`cell.router`, merged into
+/// the app outside the tenant middleware, so [`MANAGER_TOKEN_ALLOWLIST`] never
+/// sees it): a request authenticated by a Bearer that validates and carries
+/// the Manager claim is refused `403`. Without this the Manager's token would
+/// fail there only by accident, because it lacks the `email` and `iat` the
+/// platform's own claims need; this makes the refusal explicit and independent
+/// of what those claims require.
+pub async fn refuse_manager_token_on_platform_router(
+    axum::extract::State(auth_config): axum::extract::State<crate::auth::AuthConfig>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let authorization = request
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok());
+    if auth_config.manager_session_claim(authorization).is_some() {
+        return ServerError::Forbidden(MANAGER_TOKEN_PLATFORM_REFUSAL.to_string()).into_response();
+    }
+    next.run(request).await
+}
+
 /// The refusal a Manager token gets on a route outside
 /// [`MANAGER_TOKEN_ALLOWLIST`].
 pub const MANAGER_TOKEN_REFUSAL: &str = "a Manager token may not call this route";
@@ -285,8 +457,19 @@ const fn allow(method: &'static str, pattern: &'static str, why: &'static str) -
 ///   decision); the handler then enforces the target's consent
 ///   ([`enforce_manager_consent`]).
 ///
-/// FM23 step 3 adds `ah inbox answer` and `ah inbox approve` (B32) here, with
-/// their consent guard, when their routes exist: not before.
+/// - `POST /sessions/:id/messages` (`ah agent command message`) is allowed to
+///   any session of the tenant with NO consent check (approved 2026-11-28 by
+///   operator, relayed by fm-mgr): a briefing is a message the receiving
+///   session may ignore (B33), unlike a prompt, which it acts on. The handler's
+///   own tenant check still answers 404 for another tenant's session.
+///
+/// FM23 step 3a's `ah inbox answer` and `ah inbox approve` (B32) add no entry:
+/// they post to `/sessions/:id/feedback/:request/respond` and
+/// `/sessions/:id/permissions/:req_id` below, which are guarded. The routes that
+/// decide an approval request (`/approval-requests/:id/decision`,
+/// `/areqs/:key/approve|reject`, `/proposals/:id/approve`,
+/// `/conversation-dispatches/:id/approve|reject`) are NOT here: the operator
+/// decides them.
 pub const MANAGER_TOKEN_ALLOWLIST: &[ManagerAllowed] = &[
     // Reads for `ah session list` and `ah agent status`.
     allow("GET", "/sessions", "ah session list"),
@@ -411,7 +594,7 @@ pub const MANAGER_TOKEN_ALLOWLIST: &[ManagerAllowed] = &[
     allow(
         "POST",
         "/sessions/:id/feedback/:request/respond",
-        "guarded: ActKind::AnswerQuestion",
+        "guarded: ActKind::AnswerQuestion (DecidePermission for a held permission gate)",
     ),
     allow(
         "POST",
@@ -432,6 +615,14 @@ pub const MANAGER_TOKEN_ALLOWLIST: &[ManagerAllowed] = &[
         "POST",
         "/sessions/:id/domain-approvals/:rid/decision",
         "guarded: ActKind::DecidePermission",
+    ),
+    // Briefing, NOT consent-guarded (approved 2026-11-28 by operator, relayed
+    // by fm-mgr): `ah agent command message`, to any session of the tenant.
+    allow(
+        "POST",
+        "/sessions/:id/messages",
+        "ah agent command message: brief any session of the tenant, no consent check \
+         (B33: a briefing is a message the receiving session may ignore)",
     ),
 ];
 
@@ -748,7 +939,8 @@ pub mod guarded {
     }
 
     /// `POST /api/v1/sessions/{id}/feedback/{request}/respond`:
-    /// [`ActKind::AnswerQuestion`].
+    /// [`ActKind::AnswerQuestion`], or [`ActKind::DecidePermission`] when the
+    /// request is a held permission gate.
     #[allow(clippy::too_many_arguments)] // Each argument is one axum extractor.
     pub async fn respond_to_session_question(
         Extension(tenant_ctx): Extension<TenantContext>,
@@ -761,14 +953,18 @@ pub mod guarded {
         Json(request): Json<RespondToFeedbackRequest>,
     ) -> ServerResult<Json<Value>> {
         let caller = manager.as_ref().map(|Extension(caller)| caller);
-        enforce_manager_consent(
-            &state,
-            &tenant_ctx,
-            caller,
-            &session_id,
-            ActKind::AnswerQuestion,
-        )
-        .await?;
+        // A gate's answer decides a permission, not a question: it needs
+        // `permissions`, whichever route carries it (`answer_text` maps "Allow
+        // once", `confirm` and the like onto a gate's options).
+        let act = if caller.is_some_and(|caller| caller.0.is_some())
+            && session_question_answer::request_is_permission_gate(&state, &session_id, &request_id)
+                .await?
+        {
+            ActKind::DecidePermission
+        } else {
+            ActKind::AnswerQuestion
+        };
+        enforce_manager_consent(&state, &tenant_ctx, caller, &session_id, act).await?;
         let send = session_question_answer::respond_to_session_question(
             Extension(tenant_ctx),
             Extension(principal),

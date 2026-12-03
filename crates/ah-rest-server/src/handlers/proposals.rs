@@ -374,15 +374,22 @@ fn owner_credential(
 
 /// Who is calling, and the org context their decision is checked against.
 ///
-/// An authenticated principal maps to the org person whose `ah_user_ids` lists
-/// its subject. An unauthenticated caller on the single-user default tenant is
+/// An authenticated principal maps to an org person by the identity chain
+/// ([`crate::grantee_resolver::person_for_principal`], the function the grantee
+/// resolver uses): the person whose `ah_user_ids` lists its subject, else the
+/// person one of its active chat bindings in `tenant` names. No server reaches
+/// that branch today (a multi-tenant server answers `404` to proposals, and a
+/// single-user server's decisions carry no JWT principal); it shares the
+/// resolver's chain so the two agree once one does (operator decision J). An
+/// unauthenticated caller on the single-user default tenant is
 /// the local owner and holds every grant (as in `crate::grantee_resolver`), so
 /// the context is the unrestricted one, **when it proves it**
 /// (`owner_credential`, from [`owner_credential`]); the third value is that
 /// proof, which the decision records. `presents_webui_cookie` only changes the
 /// refusal's reason, for a caller whose sole UI credential is a WebUI cookie
 /// the server did not accept.
-fn approver_for(
+async fn approver_for(
+    db: &std::sync::Arc<ah_local_db::Database>,
     principal: &RequestPrincipal,
     tenant: &TenantContext,
     org: OrgContext,
@@ -391,7 +398,8 @@ fn approver_for(
 ) -> ServerResult<(Approver, OrgContext, Option<&'static str>)> {
     Ok(match &principal.0 {
         Some(claims) => {
-            let person = org.person_for_account(&claims.sub).map(str::to_string);
+            let person =
+                crate::grantee_resolver::person_for_principal(db, &org, &claims.sub, tenant).await;
             (
                 Approver {
                     subject: claims.sub.clone(),
@@ -752,7 +760,7 @@ fn proposal_error(error: ProposalError) -> ServerError {
 /// - **Trusted options:** the one capability [`select_capability`] selects,
 ///   as decision O specifies ("The server selects").
 /// - **No trusted options** (always, today: this server resolves no `json`
-///   option of a connector from a trusted scope; `ExtraManifest::resolve_options`
+///   option of a connector from a trusted scope; `ExtensionManifest::resolve_options`
 ///   leaves every `json` option to the consumer that declared it, and none
 ///   reads one): the server cannot tell whether an `escalate` condition
 ///   really matches, so the call is judged under **every** capability it
@@ -1888,12 +1896,14 @@ async fn decide(
     let holds_approver_token =
         blocking(move || presents_approver_token(&headers, &credential_dir)).await?;
     let (approver, org, decided_with) = approver_for(
+        &state.db,
         &principal,
         &tenant,
         org,
         owner_credential(holds_approver_token, ui_credential.as_ref()),
         presents_webui_cookie,
-    )?;
+    )
+    .await?;
 
     // An approval with nothing registered to run it would approve into the
     // void: refuse before anything is claimed.

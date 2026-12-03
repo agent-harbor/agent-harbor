@@ -138,17 +138,25 @@ def test_the_situation_record_is_the_sessions_question_with_its_context(tmp_path
     record = bfs.situation(session, session.questions[0], snap, kind="call_request")
     assert record["kind"] == "call_request" and record["urgency_reason"] is None
     inp = record["input"]
-    assert "host-a:ai:23.0" in inp["trigger"] and "mgr-y" in inp["trigger"] and "waiting" in inp["trigger"]
+    # The session by its name, not its window id (window 4a: MiniCPM-o read "arch:ai:5.0" out as "archai50").
+    assert "fallback" in inp["trigger"] and "mgr-y" in inp["trigger"] and "waiting" in inp["trigger"]
+    assert "host-a:ai:23.0" not in inp["trigger"] and "host-a:ai:23.0" not in inp["what_happened"]
     assert [o["id"] for o in inp["options"]] == ["A", "B", "C"]
     assert inp["options"][0]["description"].startswith("Second login per account: The standby holds")
     assert inp["recommendation"]["option"] == "A"
     assert inp["sessions"][0]["state"] == "waiting on question FX-Q1"
+    # No window id anywhere the writer sees (4b's briefs still carried "home-pc:ai:7.0" in the
+    # session's facts, and the summaries repeated it): the session is named by its name.
+    assert "host-a:ai:23" not in json.dumps(record)
     # The branch is given, so the writer never has to guess it (window 3a: it wrote "main").
     assert inp["repos"] == [{"name": "agent-harbor", "branch": "llm-ha", "head": "1541b88988d0",
                              "note": "read-only snapshot of /home/u/ws, taken 2026-11-26T10:30:21Z"}]
     assert any(log["source"] == "specs/Proxy.md, FX-Q1: standby logins" for log in inp["logs"])
-    # The other question the session waits on is context, not this call's decision.
-    assert any("FX-Q2" in u for u in inp["unknowns"]) or any("FX-Q2" in str(v) for v in inp.values())
+    # The session's other questions stay out of the brief: in window 4a MiniCPM-o took one of
+    # them ("Premain plan") for the next item. Only that there are others is said.
+    written = json.dumps({k: inp[k] for k in ("trigger", "what_happened", "unknowns", "options")})
+    assert "FX-Q2" not in written and "Hub-down" not in written  # the specs' own text may still name it
+    assert any("other questions" in u for u in inp["unknowns"])
     # It is a writer input: the writer sees exactly these fields.
     import writer
     assert writer.writer_input(record) == {k: record[k] for k in ("id", "kind", "urgency_reason", "input")}
@@ -194,3 +202,113 @@ def test_the_brief_is_written_with_plain_words_first_and_a_summary_that_leads_wi
     assert written.markdown.index("## In plain words") < written.markdown.index("## Situation")
     assert written.summary.index("main login proxy") < written.summary.index("This call is about")
     assert written.within_limit
+
+
+def test_a_question_without_an_id_is_chosen_by_its_header():
+    # The inbox experiment's items (2026-11-27): back-office-db's "Withdrawal" and
+    # mcr-stege0's "Tick source" are asked with a header and no id.
+    s = bfs.find_session(bfs.parse_harvest(HARVEST), "host-b:ai:5")
+    assert bfs.pick_question(s, "Publisher").text == "Which staff role may publish terms?"
+    assert bfs.pick_question(s, None) is s.questions[0]
+    s2 = bfs.find_session(bfs.parse_harvest(HARVEST), "host-a:ai:23")
+    assert bfs.pick_question(s2, "FX-Q2").header == "Hub-down mode"
+    assert bfs.pick_question(s2, "hub-down mode").id == "FX-Q2"  # headers match regardless of case
+    with pytest.raises(bfs.SessionError, match="does not wait on"):
+        bfs.pick_question(s2, "Nothing")
+
+
+def test_a_question_without_ids_is_found_by_its_code_like_terms():
+    # "Tick source" and "Withdrawal" (2026-11-27) name no question ids, but they do
+    # name a flag, a role and code: those find their spec sections.
+    q = bfs.SessionQuestion(header="Tick source", id=None,
+                            text="Compiler ticks: `ct record --tick-source compiler` counts branches. What should it do?",
+                            options=[bfs.Option("Refuse by name", "The new recorder rejects --tick-source compiler.")])
+    terms = bfs.identifiers(q)
+    assert "--tick-source" in terms and "ct record --tick-source compiler" in terms
+    w = bfs.SessionQuestion(header="Withdrawal", id=None, text="Withdrawing published terms checks no role today.",
+                            options=[bfs.Option("Require partner_operator", "Withdrawal cites a partner_operator grant.")])
+    assert "partner_operator" in bfs.identifiers(w)
+
+
+def test_a_flag_finds_its_section(tmp_path):
+    root = tmp_path / "s"
+    (root / "spec").mkdir(parents=True)
+    (root / "spec" / "CLI.md").write_text("# CLI\n\n## Recording\n\n`ct record --tick-source compiler` counts branches.\n"
+                                          "\n## Other\n\nNothing.\n")
+    excerpts = bfs.spec_context(root, ["--tick-source"], max_chars=1000)
+    assert [(e.path, e.heading) for e in excerpts] == [("spec/CLI.md", "Recording")]
+
+
+def test_when_no_term_is_found_the_headers_words_are_tried(tmp_path):
+    # back-office-db's "Withdrawal" (2026-11-27): its one code term, partner_operator, is the
+    # session's proposal, not yet in the specs; the specs do describe withdrawing terms.
+    root = tmp_path / "s"
+    (root / "infra").mkdir(parents=True)
+    (root / "infra" / "terms.md").write_text("# Terms\n\n## Withdrawal of terms\n\nPublished terms may be withdrawn.\n")
+    session = bfs.Session(window="arch:ai:5.0", name="db", manager="m", state="WAITING-QUESTION", cwd="/w",
+                          questions=[bfs.SessionQuestion(header="Withdrawal", id=None,
+                                                         text="Withdrawing published terms checks no role today.",
+                                                         options=[bfs.Option("Require partner_operator", "A grant.")])])
+    snap = bfs.Snapshot(root=root, repo="specs", revision="abc", taken_at="t", workspace="/w")
+    record = bfs.situation(session, session.questions[0], snap)
+    assert [log["source"] for log in record["input"]["logs"]] == ["infra/terms.md, Withdrawal of terms"]
+
+
+def test_the_glossary_terms_the_brief_uses_reach_the_plain_words_writer(tmp_path):
+    """The operator after window 4b (2026-11-28): the project's own terms are used
+    freely. The snapshot's specs/Glossary.md gives them; only those the brief uses
+    are offered to the plain-words writer."""
+    from llm import Client
+
+    replies = [
+        json.dumps({"title": "Standby logins", "situation": "The Manager Agent waits on FX-Q1.",
+                    "questions": [{"question": "How should the standby get logins?",
+                                   "options": [{"label": "A", "description": "Second login per account."},
+                                               {"label": "B", "description": "Shadow copy."}],
+                                   "recommendation": "A", "reason": "No shared refresh token."}],
+                    "facts": {"identifiers": ["FX-Q1"], "figures": []}}),
+        json.dumps({"situation": "The Manager Agent needs a backup way to stay signed in.",
+                    "why_it_matters": "Without it, every agent loses its logins.",
+                    "options": [{"label": "A", "meaning": "You sign in once more per account."},
+                                {"label": "B", "meaning": "The backup borrows a copy."}],
+                    "recommendation": "Sign in once more."}),
+        "This call is about the backup login proxy.",
+    ]
+    sent = []
+
+    def transport(body):
+        sent.append(body)
+        return {"choices": [{"message": {"content": replies.pop(0)}, "finish_reason": "stop"}], "usage": {}}
+
+    root = snapshot(tmp_path)
+    (root / "specs").mkdir(exist_ok=True)
+    (root / "specs" / "Glossary.md").write_text("# Glossary\n\n**Manager Agent**\n\n- x\n\n**Session Status**\n\n- y\n")
+    assert bfs.glossary_terms(root) == ["Manager Agent", "Session Status"]
+    session = bfs.find_session(bfs.parse_harvest(HARVEST), "host-a:ai:23")
+    snap = bfs.Snapshot(root=root, repo="agent-harbor", revision="1541b88988d0", taken_at="2026-11-26T10:30:21Z",
+                        workspace="/home/u/ws")
+    written = bfs.write(Client(transport=transport), bfs.situation(session, session.questions[0], snap),
+                        "call_request", count=lambda s: len(s.split()), terms=bfs.glossary_terms(root))
+    plain_prompt = sent[1]["messages"][0]["content"]
+    assert "Manager Agent" in plain_prompt.split("=== CALL BRIEF ===")[0]
+    assert "Session Status" not in plain_prompt.split("=== CALL BRIEF ===")[0]  # not in this brief
+    assert "Manager Agent" in written.summary
+    # The summary writer gets them too (question 17, B): the talker speaks its words.
+    assert "Manager Agent" in sent[2]["messages"][0]["content"].split("=== CALL BRIEF ===")[0]
+    # The brief's term list (VUC's BG STT prompt, agreed 2026-11-28): the same terms, kept.
+    assert written.terms == ["Manager Agent"]
+
+
+def test_a_written_brief_is_saved_with_its_terms_privately(tmp_path):
+    """brief.md, summary.txt and terms.json (the glossary terms the brief uses, for
+    the call's Bulgarian STT prompt), each 0600."""
+    import stat
+
+    written = bfs.Written(markdown="# Call brief: x\n", summary="This call is about x.", tokens=5,
+                          within_limit=True, terms=["Manager Agent", "Session Status"])
+    bfs.save(tmp_path, written)
+    assert (tmp_path / "brief.md").read_text() == "# Call brief: x\n"
+    assert (tmp_path / "summary.txt").read_text() == "This call is about x."
+    assert json.loads((tmp_path / "terms.json").read_text()) == ["Manager Agent", "Session Status"]
+    for name in ("brief.md", "summary.txt", "terms.json"):
+        assert stat.S_IMODE((tmp_path / name).stat().st_mode) == 0o600

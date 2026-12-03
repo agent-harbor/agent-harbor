@@ -136,14 +136,44 @@ Key environment flags:
   test-daemon and harness scripts); the dev shell deliberately does not, so an
   `ah` you run there outside a test reaches the production daemon
   (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Development Mode").
-- `CI=1` — activates the `ci-skip-tracker` skip path. Leave it **unset**
-  locally so that environment-gated tests actually attempt to run (and you
+- `GITHUB_ACTIONS` — activates the `ci-skip-tracker` skip path. Only CI
+  runners set it ([how-to-skip-tests-in-CI.md](how-to-skip-tests-in-CI.md)),
+  so in the dev shell environment-gated tests actually attempt to run (and you
   discover what's missing) rather than silently recording a skip.
 
 > ⚠️ **Host-side scope warning.** `just test-all` runs the _entire_ workspace
 > validation stack. Prefer the per-suite targets below for issue fixing. Start
 > Rust triage with `just test-rust`, then use focused `just test-rust-single`
 > and `just test-rust-package` commands while iterating.
+
+### Replaying a failed CI run at the same metacraft-github-actions revision
+
+The Windows jobs of `ci.yml` and `release.yml` run `setup-reprobuild` and
+`setup-dev-env` from a checkout of `metacraft-labs/metacraft-github-actions`
+at the `workflow_dispatch` input `mga-ref`, which defaults to `dev`. They
+follow `dev` rather than a pinned commit (operator decision (7),
+2026-12-01, which replaced the full-SHA pins of bpp-answers-2026-11-25
+Part 6). Pull request, merge-queue and tag runs have no inputs, so they run
+whatever `dev` is when the job starts. GitHub's **Re-run jobs** does the
+same, so it can pick up a newer `dev`.
+
+To run a failed workflow again at the revision it used, read the commit from
+the run's log or summary. The step "Report the metacraft-github-actions
+revision" prints `metacraft-github-actions: mga-ref 'dev' (SHA:<40 hex>)`.
+Pass that commit back as `mga-ref`:
+
+```bash
+gh workflow run ci.yml -R agent-harbor/agent-harbor --ref <branch-or-tag> -f mga-ref=<sha>
+```
+
+Dispatch `release.yml` the same way, adding its own inputs. Two limits apply.
+`--ref` runs the head of that branch or tag, not the merge commit a pull
+request run tested. And a commit from before 2026-12-01 still runs
+`setup-nix` from the current `dev`. The pattern, the one-line `grep` that
+reads the commit out of `gh run view --log`, and these limits are documented
+once, in the actions repository's `README.md`, section "Following `dev`, and
+replaying a run at the same revision". `tests/workflow_action_pins_contract.py`
+keeps the workflows on this pattern.
 
 ## The Suites
 
@@ -266,7 +296,7 @@ CI shards the suite (3 Linux shards, 1 macOS) and gates on a single
 `just test-rust-shard 1 3` (the runner selects `AH_DEV_MODE=1` itself).
 
 Some Rust tests are environment-gated through `ci-skip-tracker`
-(`skip_in_ci!`/`skip_in_ci_async!`). Locally (with `CI` unset) they attempt
+(`skip_in_ci!`/`skip_in_ci_async!`). Locally they attempt
 to run. If one needs a daemon, filesystem, or binary, provision it:
 
 ```bash
@@ -703,6 +733,13 @@ repository's `dev`. Promote the two together:
    input follows `ref=dev`, `nix flake update platform` resolves it. Re-run
    the pin checks, push, and open this repository's promotion pull request.
 5. **After both land**, merge `dev` back into `agents` in both repositories.
+
+Between steps 4 and 5 this repository's `dev` still pins the platform commit it
+pinned before, so it keeps working; platform `dev` is the half that waits. If
+this repository's promotion fails there, fix it forward on its
+`agents-to-dev-<date>` branch and land it; do not revert platform `dev`. Until
+it lands, promote nothing else into platform `dev`: its CI would test against
+this repository's `dev`, which lacks the API the landed half uses.
 
 A platform stabilization tip is not the tip of platform `dev`, so `nix flake
 update platform` cannot lock it. Take the values from `nix flake prefetch

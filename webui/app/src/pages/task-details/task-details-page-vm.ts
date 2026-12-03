@@ -70,15 +70,16 @@ import {
 import { type FilePreviewState } from '@agent-harbor/webui-shared/components/task-details/FileDiff';
 import { sharingPolicyFromCapabilities } from '@agent-harbor/webui-shared/components/task-details/ShareControl';
 import {
-  countPreventedHaltEvents,
   deriveTaskHealthChips,
+  readPreventedHaltsPublication,
   type HealthChipNavIntent,
-  type PreventedHaltSourceEvent,
 } from '@agent-harbor/webui-shared/viewmodel/task-health-chips-vm';
 import { useModifiedFiles } from '../../hooks/useModifiedFiles';
 import { useContextFiles } from '../../hooks/useContextFiles';
 import { useTokenUsage } from '../../hooks/useTokenUsage';
 import { useManagerFollowup } from '../../hooks/useManagerFollowup';
+import { useInbox } from '../../contexts/InboxContext';
+import { createReframedQuestionState } from './reframed-question-state';
 import {
   fileInspectionEmptyState,
   sessionFilesErrorText,
@@ -321,6 +322,7 @@ import type {
   ActivityLink,
 } from '@agent-harbor/webui-shared/viewmodel/activity-strip-vm';
 import type { ChatHistorySessionDetailDto } from './history-types';
+import { chatHistoryTurns } from './chat-history-turns';
 import { createWorkspaceSidebarVM } from '../../components/sidebar/workspace-sidebar-vm';
 import type { TaskDetailsServices } from './services';
 import type { SidebarTabId } from '../../components/changes-sidebar/changes-vm';
@@ -330,6 +332,8 @@ import type { SidebarTabId } from '../../components/changes-sidebar/changes-vm';
  * look the way the page they leave does): the Activity or Terminal view they picked and
  * whether the sessions sidebar is open. Pages kept side by side share one of these.
  */
+import type { TaskPagePanel } from './task-page-panel';
+
 export interface TaskDetailsViewerState {
   centerViewChoice: [Accessor<CenterView | null>, Setter<CenterView | null>];
   taskListVisible: [Accessor<boolean>, Setter<boolean>];
@@ -378,10 +382,23 @@ export interface TaskDetailsPageOptions {
   progressOpen?: boolean;
   /** The feedback request whose form opens with the page (a story's). */
   openFeedbackId?: string;
+  /**
+   * The questions a Manager's fork is composing a reframed question for, by
+   * question id, with that fork's session id (its Stop stops it). Stand-in
+   * only: the API carries no such state yet (TDP-AREQ26 "Composing"), so only
+   * stories and tests set it.
+   */
+  managerComposing?: Readonly<Record<string, string>>;
+  /**
+   * The Manager's proposed answers (**Send draft**), by question id. Stand-in
+   * only: the API carries no draft yet (FM-AREQ55 "Pass on"), so only stories
+   * and tests set it.
+   */
+  managerProposals?: Readonly<Record<string, unknown>>;
   /** The model dialog opens with the page, at a step (a story's). */
   modelDialog?: ModelSwitchVMOptions;
   /** The centre group's spend or context popup opens with the page (a story's). */
-  usagePopup?: 'cost' | 'context';
+  usagePopup?: TaskPagePanel;
   /**
    * Whether this is the page on screen (TDP-AREQ1). A warm page, kept mounted
    * off-screen so that Next is a visibility swap, answers no window shortcut
@@ -442,6 +459,26 @@ export function createTaskDetailsPageVM(
   const [openFeedbackId, setOpenFeedbackId] = createSignal<string | null>(
     options.openFeedbackId ?? null,
   );
+  /** The questions a Manager's fork composes a reframed question for: question id → fork. */
+  const [managerComposing, setManagerComposing] = createSignal<Readonly<Record<string, string>>>(
+    options.managerComposing ?? {},
+  );
+  const managerProposal = (questionId: string): unknown => options.managerProposals?.[questionId];
+  /**
+   * Stops the Manager's fork composing a reframed question for `questionId`
+   * (FM-AREQ55: the operator always sees the Manager at work and can act
+   * first): the fork's session is stopped, and the row stops saying so.
+   */
+  const stopManagerComposing = async (questionId: string) => {
+    const fork = managerComposing()[questionId];
+    if (!fork) return;
+    try {
+      await services.api.stopSession(fork);
+      setManagerComposing(({ [questionId]: _stopped, ...rest }) => rest);
+    } catch (error) {
+      console.error('Failed to stop the Manager composing:', error);
+    }
+  };
   /** The composer's attachments: picked files and recorded voice clips. */
   const composer = createComposerAttachments(services.voice);
   /**
@@ -1390,6 +1427,8 @@ export function createTaskDetailsPageVM(
   const [historyReadGeneration, setHistoryReadGeneration] = createSignal(0);
   const [activeChatSession, setActiveChatSession] =
     createSignal<ChatHistorySessionDetailDto | null>(null);
+  /** The chat's turns as the activity feed draws them (`ConversationFeed`). */
+  const activeChatTurns = createMemo(() => chatHistoryTurns(activeChatSession()?.turns ?? []));
 
   // Fetch the decrypted chat session when the route id resolves to a chat session.
   createEffect(() => {
@@ -1859,8 +1898,14 @@ export function createTaskDetailsPageVM(
   /** The focused session's open feedback requests (a request naming no session is the task's). */
   const focusedFeedbackRequests = createMemo((): FeedbackResponseItem[] => {
     const focused = focusedSessionId();
+    // A Manager's reframed question is the asking session's (TDP-AREQ26): it
+    // stands in its original's place on that session's page.
     return pendingFeedbackItems().filter(
-      item => !item.sessionId || !focused || item.sessionId === focused,
+      item =>
+        !item.sessionId ||
+        !focused ||
+        item.sessionId === focused ||
+        item.reframes?.sessionId === focused,
     );
   });
 
@@ -1910,8 +1955,8 @@ export function createTaskDetailsPageVM(
   //
   // - changes-recorded + disk footprint come from the fs-snapshots endpoint
   //   (a live footprint override, set after a reclaim, takes precedence);
-  // - halts-prevented is derived from the session event stream, mirroring the
-  //   analytics metric (`crates/ah-analytics/src/prevented_halts.rs`).
+  // - halts-prevented is the number the session's host published
+  //   (`preventedHaltsCount` below) — this page counts nothing.
   const recordedChanges = createMemo<SessionFsSnapshot[]>(
     () => sessionFsSnapshotsData.latest?.snapshots ?? [],
   );
@@ -1920,9 +1965,45 @@ export function createTaskDetailsPageVM(
     () => footprintOverride() ?? sessionFsSnapshotsData.latest?.footprint ?? null,
   );
 
-  const preventedHaltsCount = createMemo(() =>
-    countPreventedHaltEvents(initialActivityEvents() as unknown as PreventedHaltSourceEvent[]),
+  // The prevented-halts count the session's host published
+  // (`specs/Prevented-Halts-Metric.md` PHM-AREQ1). It is computed once, by
+  // `ah_analytics::SessionPreventedHalts` in the Agent Harbor daemon (or in the
+  // process hosting the session), and arrives on the session event stream as a
+  // `prevented_halts` publication; this page holds the last one it was given.
+  //
+  // `undefined` means "not yet told" and is shown as 0 by the chip. The
+  // publication is a level, not an increment, so a reconnect or a second
+  // publication of the same number is harmless, and the daemon publishes the
+  // count folded over the session's stored history before the live tail — so a
+  // session that already has episodes is never shown as 0 after the stream
+  // opens.
+  const [publishedPreventedHalts, setPublishedPreventedHalts] = createSignal<number | undefined>(
+    undefined,
   );
+  // A new focused session has its own count; drop the previous one so the chip
+  // never shows another session's number.
+  createEffect(() => {
+    focusedSessionId();
+    setPublishedPreventedHalts(undefined);
+  });
+  createEffect(() => {
+    if (isServer) return;
+    const sessionId = liveFocusedSessionId();
+    if (!sessionId) return;
+    // The same multiplexed subscription the activity timeline holds, so this
+    // adds no connection; replayed recent events catch a publication that
+    // arrived before this subscriber joined.
+    const unsubscribe = services.events(
+      sessionId,
+      event => {
+        const published = readPreventedHaltsPublication(event);
+        if (published !== undefined) setPublishedPreventedHalts(published);
+      },
+      { replayRecentEvents: true },
+    );
+    onCleanup(unsubscribe);
+  });
+  const preventedHaltsCount = createMemo(() => publishedPreventedHalts() ?? 0);
 
   const healthChips = createMemo(() => {
     const sessionId = focusedSessionId();
@@ -2632,6 +2713,27 @@ export function createTaskDetailsPageVM(
     active: () => active() && clientMounted(),
   });
 
+  // A Manager's reframed question (TDP-AREQ26): its page state, which the
+  // View reads (the landed-on form, the embedded view, the top bar's pair).
+  const reframed = createReframedQuestionState({
+    inbox: useInbox(),
+    active,
+    focusedSessionId,
+    focusedSessionStatus,
+    sessionOptions,
+    focusedFeedbackRequests,
+    openFeedbackId,
+    setOpenFeedbackId,
+    feedbackRequestAsker,
+    managerComposing,
+    managerProposal,
+    activeAgents: managerFollowup.activeAgents,
+    focusedAgentId: managerFollowup.focusedAgentId,
+    setFocusedAgentId: managerFollowup.setFocusedAgentId,
+    openTerminal: () => setTerminalOpened(true),
+    openRawLlm: () => setRawLlmOpened(true),
+  });
+
   return {
     composerAutocomplete,
     managerAutocomplete,
@@ -2644,6 +2746,7 @@ export function createTaskDetailsPageVM(
     api: services.api,
     events: services.events,
     activeChatSession,
+    activeChatTurns,
     branchOptions,
     forkTitleName,
     capabilities,
@@ -2762,6 +2865,17 @@ export function createTaskDetailsPageVM(
     sharingPolicy,
     openFeedbackId,
     focusedFeedbackRequests,
+    stopManagerComposing,
+    reframed,
+    /**
+     * The Instructions Card's send: to the Manager while the column shows its
+     * transcript (TDP-AREQ26: the card follows the pair), else to the
+     * focused session.
+     */
+    submitComposer: (text: string) =>
+      reframed.managerTranscriptShown()
+        ? managerFollowup.submitManagerInstruction(text).then(() => undefined)
+        : handleSubmitPrompt(text),
     feedbackRequestAsker,
     showSnapshotBrowser,
     statusChips,

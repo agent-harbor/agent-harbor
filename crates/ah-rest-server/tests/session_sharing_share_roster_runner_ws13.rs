@@ -161,7 +161,7 @@ fn make_task_request() -> CreateTaskRequest {
         output: OutputConfig::default(),
         task_executor: None,
         manager: None,
-        extras: None,
+        extensions: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),
         fleet: None,
@@ -728,6 +728,7 @@ impl<'a> ShareRosterRunner<'a> {
             State(self.state.clone()),
             Path(self.session_id.clone()),
             Query(query),
+            axum::extract::RawQuery(None),
         )
         .await
         .expect("events history");

@@ -912,7 +912,9 @@ function factRow(
       row.clampLines = level.outputLines;
       break;
     default:
-      row.title = type;
+      // An event that carries its own sentence (a conversation's system note) says it.
+      row.text = str(first['message']);
+      row.title = firstLine(row.text) || type;
   }
   return row;
 }

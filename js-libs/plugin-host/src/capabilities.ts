@@ -58,6 +58,13 @@ export interface CapabilityGrants {
    * explicit declaration; `data.read` never implies it.
    */
   sessionsRead: boolean;
+  /**
+   * `capabilities.repositories` contains `"read"`: read-only, Git-visible
+   * facts of the tenant's repositories from the repository state fetcher's
+   * model (protocol 1.7, `repositories.read`). Granted only by that explicit
+   * declaration; nothing else implies it.
+   */
+  repositoriesRead: boolean;
 }
 
 /** Parse grants from a manifest `capabilities` object. Missing keys → not granted. */
@@ -71,6 +78,7 @@ export function grantsFromManifest(capabilities: unknown): CapabilityGrants {
     webhook: false,
     poll: false,
     sessionsRead: false,
+    repositoriesRead: false,
   };
   if (!capabilities || typeof capabilities !== 'object') return g;
   const caps = capabilities as Record<string, unknown>;
@@ -87,6 +95,9 @@ export function grantsFromManifest(capabilities: unknown): CapabilityGrants {
   // sessions: ["read"] — its own capability, never implied by `data`.
   const sessions = caps['sessions'];
   g.sessionsRead = Array.isArray(sessions) && sessions.includes('read');
+  // repositories: ["read"] — its own capability, never implied.
+  const repositories = caps['repositories'];
+  g.repositoriesRead = Array.isArray(repositories) && repositories.includes('read');
   g.timeseries = caps['timeseries'] === true;
   g.webhook = caps['webhook'] === true;
   g.poll = caps['poll'] === true;
@@ -111,7 +122,8 @@ export type Capability =
   | { kind: 'network'; host: string }
   | { kind: 'webhook' }
   | { kind: 'poll' }
-  | { kind: 'sessions.read' };
+  | { kind: 'sessions.read' }
+  | { kind: 'repositories.read' };
 
 /**
  * A resolved call context binding a request to a **tier** and a plugin (X9b).
@@ -178,6 +190,8 @@ function capabilityLabel(capability: Capability): string {
       return 'poll';
     case 'sessions.read':
       return 'sessions.read';
+    case 'repositories.read':
+      return 'repositories.read';
   }
 }
 
@@ -335,6 +349,9 @@ export class CapabilityBroker {
         break;
       case 'sessions.read':
         if (!grants.sessionsRead) return notGranted(ctx, 'sessions.read');
+        break;
+      case 'repositories.read':
+        if (!grants.repositoriesRead) return notGranted(ctx, 'repositories.read');
         break;
     }
     return { ok: true, grants };

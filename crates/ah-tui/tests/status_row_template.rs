@@ -113,7 +113,7 @@ fn native(mode: SessionViewerMode, width: u16, layout: StatusBarLayout) -> Sessi
         reclaimable_reportable: true,
     });
     vm.set_footer_cost(Some(CostSegment {
-        approximate: false,
+        mark: ah_llm_cost::session_cost::CostMark::None,
         total: COST.to_string(),
         rate: RATE.to_string(),
     }));
@@ -122,7 +122,7 @@ fn native(mode: SessionViewerMode, width: u16, layout: StatusBarLayout) -> Sessi
     if live {
         // The live recorder's switch: left out of the row (SVSB-AREQ4).
         vm.show_switch_affordance = true;
-        vm.switch_affordance_label = "t Switch to AH TUI".to_string();
+        vm.switch_affordance_label = "Tab Switch to AH TUI".to_string();
         vm.switch_affordance_short = SWITCH_SHORT.to_string();
         vm.switch_hidden_in_row = true;
         vm.live_status = Some(LiveStatusRow::default());

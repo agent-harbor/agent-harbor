@@ -1448,13 +1448,16 @@
     - [ ] Invalidation on teardown closes the reused-executor-id window, and the
       safety controller rejects an action whose expected `resource_generation`
       does not match the descriptor.
+    - [ ] The store is keyed by `ExecutorKey` `(cell_id, executor_id, org_id)`,
+      and the safety controller rejects an action whose capability `org_id` is
+      not the descriptor's (spec §4, `SafetyDescriptorStore`).
     - [ ] Import-on-recovery reconciles descriptors back into Postgres on primary
       recovery, the same way `SafetyActionStore` results are.
     - [ ] Bounded degraded `CostControlCapability` mint under a confirmed primary
       outage: falls back to a read-replica membership join or cryptographically
       verifiable OIDC/JWT claims, but is refused past `max_degraded_mint_window`,
-      binds the tenant's `access_epoch` (rejected on recovery if below the
-      current epoch), and is tenant-policy-gated (an org may forbid JWT-only
+      binds the `access_epoch` (a mint below the current epoch is flagged for
+      audit on recovery; spec §4 item 1 (ii)), and is tenant-policy-gated (an org may forbid JWT-only
       minting, fail-closed); grants ONLY `executor.stop`/`executor.terminate`.
 
 *** Verification
@@ -1468,7 +1471,10 @@
       description: a descriptor signed just before a key rotation still verifies against the bounded key ring, and rotation does not invalidate a live resource's descriptor.
       status: pending
     - test_name: degraded_mint_bounded_by_window_and_access_epoch
-      description: a degraded CostControlCapability mint is refused past max_degraded_mint_window and, if minted, binds access_epoch so a user removed at epoch e is denied at e+1 on recovery; JWT-only minting is refused for a fail-closed tenant policy.
+      description: a degraded CostControlCapability mint is refused past max_degraded_mint_window and, if minted, binds access_epoch, and on recovery a mint whose access_epoch is below the current epoch is flagged for audit; JWT-only minting is refused for a fail-closed tenant policy.
+      status: pending
+    - test_name: safety_descriptor_is_scoped_to_its_organization
+      description: two organizations' executors with the same executor id each hold their own descriptor; a stop under organization A's capability loads only A's descriptor, and a stop whose capability org_id differs from the descriptor's is refused before any provider call. Control: a single organization's stop proceeds.
       status: pending
 
 ** M17: Hosted event-spool numeric profile + inventory_leases single-worker ownership
@@ -1549,6 +1555,12 @@
       `committed` in the side store; a crash between the two leaves a resumable
       `descriptor_pending` record, never a `committed` descriptor pointing at a
       generation the lease row never reached.
+    - [ ] Order an identity change of a running lease (in-place rebuild or
+      restore, disk swap, executor-id reissue) after its descriptor commit: the
+      provider mutation waits for `descriptor_pending → committed` of the new
+      generation, and a degraded stop that meets an unresolved pending successor
+      makes no provider call (spec §4, `SafetyDescriptorStore`, "Atomic with the
+      lease"). Nothing orders the swap against the descriptor today.
     - [ ] Recovery reconciles `descriptor_pending` records forward (commit) or
       back (invalidate) deterministically from the durable lease generation, so
       the safety store and the lease never disagree after a restart.
@@ -1564,6 +1576,9 @@
 *** Verification
     - test_name: safety_descriptor_two_phase_atomic_across_stores
       description: a crash between the descriptor_pending write and the committed transition leaves a resumable pending record and never a committed descriptor referencing a generation the lease row never committed; recovery reconciles it deterministically from the durable lease generation.
+      status: pending
+    - test_name: identity_change_of_running_lease_waits_for_descriptor_commit
+      description: an in-place rebuild of a running lease with the descriptor relay held makes no provider swap until the new generation's descriptor is committed; with Postgres failed between the lease commit and the relay, a degraded stop refuses instead of acting on the generation-N descriptor. Control: a stop with no pending successor proceeds.
       status: pending
     - test_name: reconnect_grace_counts_non_terminal_lease_as_live_for_admission
       description: during the boot reconnect-grace window a non-terminal lease counts as live for admission and quota, so a restarted node does not admit over-capacity work nor double-release a reconnecting session's quota.
@@ -1606,4 +1621,35 @@
       status: pending
     - test_name: mutation_identity_backs_outbox_idempotency_key
       description: a replayed mutation resolves to the same operations-outbox identity via the canonical derivation, so the fenced external effect is not duplicated.
+      status: pending
+
+** M20: Durable restore barrier
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on: M8
+   :END:
+
+   A database restore (§3, "Database restore is a special, dangerous case")
+   must keep every replica and worker from deleting resources until the
+   restore is reconciled, including a replica restarted with its normal
+   configuration halfway through. Today quarantine-only is the per-process
+   =ReconcilerConfig= =RestoreMode=, and =Reconciler::run_restore_runbook= is
+   called only from tests.
+
+*** Deliverables
+    - [ ] A restore row (=restore_id=, restored horizon, per-account inventory
+      progress, =deletion_enabled= generation), written by the restore tooling
+      before any replica serves (spec §3).
+    - [ ] The reaper, the unknown-resource quarantine, the operations worker
+      for a destructive operation and the safety-action importer read the
+      barrier in the same transaction as their claim and make no destructive
+      provider call while it is closed.
+    - [ ] Only the audited operator approval of the runbook's step 5,
+      recorded with the =restore_id= after steps 2-4, opens the barrier by
+      advancing =deletion_enabled=.
+
+*** Verification
+    - test_name: restore_barrier_holds_a_replica_started_mid_restore
+      description: with the restore barrier closed, a second replica started with its normal reconciler configuration claims an inventory lease and finds an old desired=terminated lease and an unknown resource past its quarantine threshold; it deletes neither. After the operator approval opens the barrier, the reaper deletes the terminated lease's resource. Control: with no restore row the same replica reaps as today.
       status: pending

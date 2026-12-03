@@ -6,15 +6,18 @@
 //! on, against **one** `daemon.sqlite`, in which no opener is refused.
 //!
 //! Keying is switched on by the debug test hook
-//! (`ah_local_db::daemon_db_key::TEST_DAEMON_DB_KEYING_ENV`; it is off in
-//! every release build) in every process of the run, and the daemon key lives
+//! (`ah_local_db::daemon_db_key::TEST_DAEMON_DB_KEYING_ENV`; a release build
+//! ignores it and keys on Linux alone) in every process of the run, and the
+//! daemon key lives
 //! in the namespace's injected keys directory (`AH_TEST_INJECTED_KEYS_DIR`),
 //! so no process reaches the host's OS keystore (decision 3a). In order:
 //!
-//! 1. **The daemon.** `ah server start` finds a plaintext `daemon.sqlite` a
-//!    previous build left (with a fixture row and an account-limit window)
-//!    and encrypts it at start under a daemon key it creates (decision 3b);
-//!    it then serves on the keyed file and keeps running.
+//! 1. **The daemon.** A previous build left a plaintext `daemon.sqlite` (with
+//!    a fixture row and an account-limit window). No start converts it
+//!    (SDS-AREQ14): the operator runs the gated step, `ah server
+//!    encrypt-database`, with the daemon key's escrow outside the namespace
+//!    and a backup path, and `ah server start` then serves on the keyed file
+//!    and keeps running.
 //! 2. **A direct launch.** `ah claude --non-interactive`, run by hand outside
 //!    the daemon, with the stand-in agent below, in the default posture: the
 //!    real Linux sandbox. The launcher is not a child of the daemon and is
@@ -556,7 +559,42 @@ fn the_daemon_a_direct_launch_a_sandboxed_agent_and_an_offline_command_share_one
     )
     .expect("write the user configuration");
 
-    // 1. The daemon encrypts the plaintext file at start and serves on it.
+    // 1. The operator converts the plaintext file with the gated step (no
+    // start converts one, SDS-AREQ14); the daemon then serves on it.
+    let escrow_dir = tempfile::tempdir().expect("escrow directory");
+    {
+        let key: [u8; 32] = [0x3c; 32];
+        let keys = run.daemon.injected_keys_dir();
+        std::fs::create_dir_all(&keys).expect("create the injected keys directory");
+        ah_local_db::secret_file::create_secret_file(
+            &keys.join(ah_local_db::chat_history_keys::injected_key_file_name(
+                ah_local_db::history::migration::DAEMON_DB_KEYCHAIN_SERVICE,
+                ah_local_db::history::migration::DAEMON_DB_KEYCHAIN_ACCOUNT,
+            )),
+            &key,
+        )
+        .expect("seed the daemon key");
+        let escrow = escrow_dir.path().join("daemon-db.key.escrow");
+        std::fs::write(&escrow, key).expect("write the escrow");
+        let log = run.log("encrypt-database.log");
+        let status = run
+            .ah(&log)
+            .args(["server", "encrypt-database", "--db-path"])
+            .arg(&run.database)
+            .arg("--backup")
+            .arg(escrow_dir.path().join("daemon.sqlite.pre-encrypt"))
+            .arg("--key-escrow")
+            .arg(&escrow)
+            .arg("--server-is-stopped")
+            .stdin(Stdio::null())
+            .status()
+            .expect("run ah server encrypt-database");
+        assert!(
+            status.success(),
+            "the gated conversion failed{}",
+            run.diagnostics()
+        );
+    }
     let server = start_daemon(&run);
     let deadline = Instant::now() + Duration::from_secs(20);
     while !std::fs::read_to_string(run.daemon.log_file())
@@ -565,7 +603,7 @@ fn the_daemon_a_direct_launch_a_sandboxed_agent_and_an_offline_command_share_one
     {
         assert!(
             Instant::now() < deadline,
-            "the daemon did not report the conversion{}\n{}",
+            "the daemon did not report the keyed file{}\n{}",
             run.diagnostics(),
             std::fs::read_to_string(run.daemon.log_file()).unwrap_or_default()
         );
@@ -573,7 +611,7 @@ fn the_daemon_a_direct_launch_a_sandboxed_agent_and_an_offline_command_share_one
     }
     assert!(
         !ah_local_db::sqlite_file_is_plaintext(&run.database).expect("header"),
-        "the daemon encrypted the file"
+        "the file is encrypted"
     );
 
     // The test, a process outside any sandbox, holds the key as any such
@@ -884,19 +922,25 @@ fn the_daemon_a_direct_launch_a_sandboxed_agent_and_an_offline_command_share_one
         run.diagnostics()
     );
 
-    // Across the run.
-    let mut everything = std::fs::read_to_string(run.daemon.log_file()).unwrap_or_default();
+    // Across the run. A refusal names the log and quotes its line, so the
+    // process that was refused is known without the run's files.
+    let mut logs = vec![run.daemon.log_file()];
     for dir in [&run.logs, &run.records] {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            everything.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
-        }
-    }
-    for refusal in REFUSALS {
-        assert!(
-            !everything.contains(refusal),
-            "no opener is refused, but {refusal:?} is in a log{}",
-            run.diagnostics()
+        logs.extend(
+            std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()),
         );
+    }
+    for log in &logs {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        for refusal in REFUSALS {
+            if let Some(line) = text.lines().find(|line| line.contains(refusal)) {
+                panic!(
+                    "no opener is refused, but {refusal:?} is in {}:\n{line}{}",
+                    log.display(),
+                    run.diagnostics()
+                );
+            }
+        }
     }
     for marked in [run.records.join("sandboxed-ah.log"), hook_log, monitor_log] {
         let log = std::fs::read_to_string(&marked).unwrap_or_default();

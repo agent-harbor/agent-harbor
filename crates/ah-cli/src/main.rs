@@ -182,6 +182,15 @@ const RUNTIME_SHUTDOWN_BOUND: std::time::Duration = std::time::Duration::from_se
 /// (`ReaperHookMissing`). On Windows (no reaper: a kill-on-close Job contains
 /// the tree) it records the hook and returns.
 fn main() -> Result<()> {
+    // A runner's agent joins its session cgroup before it executes anything
+    // (`ah_proc_contain::session_join`, Agent Session Supervision §5): this
+    // re-exec of this executable writes `0` to the cgroup and then executes
+    // the agent in place, so it precedes everything else, and it returns
+    // only when the join or the exec failed.
+    #[cfg(unix)]
+    if let Some(status) = ah_proc_contain::session_join::run_if_requested() {
+        std::process::exit(status);
+    }
     ah_plugin_host::reaper::main_if_requested();
     // The group watchdog of an ACP access point's adapter (`specs/ACP.md`
     // § "Adapter Process Lifetime"): like the reaper above, a private re-exec
@@ -280,6 +289,12 @@ fn main() -> Result<()> {
     // variables; `run` uses this parse.
     if ah_cli::preparse_command_line(&arguments) {
         ah_proc_contain::server_secrets::take_at_server_start();
+        // The server's heap bound (`ah_rest_server::allocator`), here because
+        // it bounds only the arenas created after it: set once the runtime's
+        // workers had started, it left each of them the arena it had taken,
+        // and the daemon's peak while indexing was that of no bound (FSA13,
+        // `specs/Fleet-Session-Archive.md` §4 "Memory while indexing").
+        ah_rest_server::allocator::bound_malloc_arenas();
     }
     let result = ah_core::async_entrypoint::run_on_entrypoint_stack("ah-main", || {
         // Named workers (`ah-worker-N`) and blocking threads (`ah-blocking-N`),
@@ -459,7 +474,7 @@ async fn run() -> Result<()> {
     // The built-in Extensions resolve through the ah-lib chain the global
     // `--ah-lib` / `--ah-lib-overlay` flags name, in every configuration
     // resolution this process makes (Enabled-Practices EP1).
-    ah_cli::extras_resolve::set_command_line_ah_lib(
+    ah_cli::extensions_resolve::set_command_line_ah_lib(
         cli.ah_lib.as_ref().map(std::path::PathBuf::from),
         cli.ah_lib_overlay.as_ref().map(std::path::PathBuf::from),
     );
@@ -1324,7 +1339,7 @@ async fn run() -> Result<()> {
             Ok(()) => Ok(()),
         },
         Some(Commands::Policy(args)) => args.run().await,
-        Some(Commands::Extras(args)) => args.run(&config_result).await,
+        Some(Commands::Extensions(args)) => args.run(&config_result).await,
         Some(Commands::BrowserProfiles(args)) => args.run().await,
         Some(Commands::Browser(args)) => args.run(cli.json).await,
         Some(Commands::Daemon(args)) => args.run(&config_result, cli.json).await,
@@ -1350,7 +1365,7 @@ async fn run() -> Result<()> {
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
                     std::env::current_dir().expect("cannot determine current directory")
                 });
-            ah_cli::search::run(args, &repo_root, &config_result.config).await
+            ah_cli::search::run(args, &repo_root, &config_result).await
         }
         Some(Commands::Server(args)) => args.run(&config_result, cli.json).await,
         Some(Commands::Servers(args)) => args.run(&config_result, cli.json).await,
@@ -1412,6 +1427,9 @@ async fn run() -> Result<()> {
         Some(Commands::Inbox { subcommand }) => {
             ah_cli::inbox_cmd::handle_inbox_command(subcommand, &config_result.config, cli.json)
                 .await
+        }
+        Some(Commands::Notify(args)) => {
+            ah_cli::notify_cmd::run(&config_result.config, cli.json, args).await
         }
         Some(Commands::Cloud { subcommand }) => ah_cli::cloud::commands::handle_cloud_command(
             subcommand,

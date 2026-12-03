@@ -1,0 +1,565 @@
+#+TITLE: TUI Workspace Tools Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: M3: open and focus the tools (new-window, split) on [workspace-tools] and `ah session run`, implementing the WorkspaceTools port M1 defined (replacing UnconfiguredWorkspaceTools in record.rs); the status row's tools chips (M4) then appear and open through it. Open question for the manager: who injects the port into the post-record viewer (`agent_session_loop::build_viewer_session`) and the `.ahr` replay viewer (`ReplayViewer::set_workspace_tools`), which M4 gave a port slot but production leaves unconfigured
+  :last_updated: 2026-11-29
+  :current_milestone: M3
+  :executive_summary: Task window runs only the session TUI; terminal, changes viewer and editor open from leader t/g/e. Spec approved; M0 done (one-pane task window pinned by an e2e test). M1 done: leader t/g/e call a WorkspaceTools port that reports every tool unconfigured until M3; the switch is leader Tab or F4. M2 done: [workspace-tools] is configured and validated (tui-user-shell its alias) and `ah session run` runs a command in a local session's workspace with the user's rights (a snapshot session's in a path-preserving view at the source path, and direct snapshot launches record their workspace: operator's decisions of 2026-11-29); remote, devcontainer and VM sessions are refused as not supported yet until M5 (manager decision, ah-fleet-mgmt 2026-11-28, applying the operator's gating of M5 on Executor-Enrollment). M4 done: the status row's tools widget shows one chip per tool the viewer's WorkspaceTools port says is configured (`t Shell  g Changes  e Editor` in the live recorder, keyless in the post-record and replay viewers), and a click opens the tool through the follower's path; no production port configures a tool until M3.
+  :manager: @ah-fleet-mgmt
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: A task's window holds only the session TUI; a terminal, the configured VCS changes viewer and the configured editor in the task's workspace are one leader chord away (t, g, e), listed in the status row, and run through `ah session run` in the session's runtime with the user's own rights
+  :related_specs: milestones/Executor-Enrollment.milestones.org (external prereq of M5); milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (owns the status-row layout); specs/TUI-PRD.md (Task Window and Workspace Tools, TWT-AREQ1..3); specs/Session-Viewer-Status-Bar.md (SVSB-AREQ13, Leader mode); specs/ah-agent-record.md (§6.0.5 LRK-AREQ2, LRK-AREQ9); specs/TUI-Keyboard-Shortcuts.md; specs/CLI/session.md (ah session run); specs/Configuration.md ([workspace-tools]); specs/Clickable-Identifiers.md (Split routine, CLK-AREQ8); specs/Terminal-Multiplexers/
+  :END:
+
+  The operator asked on 2026-10-23 for the task window to "always open just the agent
+  harbor session TUI, but to offer shortcuts in that TUI for opening a terminal in the
+  task branch, another shortcut for opening a configured VCS changes viewer (e.g. lazy
+  git), another shortcut for opening a configured editor … The shortcuts can be listed in
+  the agent harbor session status bar". On 2026-11-17 the operator assigned leader `t` to
+  the terminal; the switch to the AH TUI moves to leader `Tab` (leader `F4` keeps working).
+
+  Today `ah task` already opens one agent pane per task window
+  (`SessionLauncher`, agent-only layout; `tui-user-shell` is only logged), so TWT-AREQ1
+  needed a regression test and one missing stamp (`@ah_attach_session` on the task pane,
+  added in M0). Nothing of TWT-AREQ2/3 exists: no `ah session
+  run`, no `[workspace-tools]` configuration, no workspace-tool followers, no `tools`
+  widget.
+
+  Coordination (ah-status-row, 2026-11-23): the Status-Row-And-Cost-Meter plan
+  (@ah-status-row) owns the status row's layout. Its 7f2627d9bd already reserves the
+  `tools` widget (`WidgetKind::Tools`, compact form, drop step) with no content; this plan
+  supplies the content. This plan owns the move of switch-to-ah-tui from leader t to Tab,
+  including the leader-mode row and help strings.
+
+  Tests that drive tmux use a private socket (`tmux -L <unique>`) and kill only the
+  server they started.
+
+* Milestones
+
+** M0: The spec lands; the one-pane task window is pinned by a test
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [X] The spec commit "task window runs only the session TUI; workspace tools on leader t, g, e" is on `agents` (517fd20090, approved by the operator 2026-11-27)
+    - [X] A regression test proves `ah task` under tmux creates exactly one pane in the task window, marked `@ah_attach_session`, and no shell or editor pane, also when `tui-user-shell` is set
+
+*** Spec Changes
+    - spec: specs/TUI-PRD.md
+      sections: Task Window and Workspace Tools
+      summary: A task window runs only the session TUI (TWT-AREQ1); a terminal, a changes viewer and an editor open from leader t, g, e (TWT-AREQ2) and are listed in the status row (TWT-AREQ3); placement new-window or split through the one split routine.
+      commits: 517fd20090
+      approval: approved 2026-11-27 by operator (relayed by ah-fleet-mgmt)
+    - spec: specs/ah-agent-record.md
+      sections: 6.0.5 Leader Key; LRK-AREQ2; LRK-AREQ3; LRK-AREQ4; LRK-AREQ9
+      summary: Followers t, g, e open the workspace tools; the switch to the AH TUI moves from leader t to leader Tab; the replay viewer discards the new followers.
+      commits: 517fd20090
+      approval: approved 2026-11-27 by operator (relayed by ah-fleet-mgmt)
+    - spec: specs/Session-Viewer-Status-Bar.md
+      sections: SVSB-AREQ13; Segments; Default templates; Leader mode
+      summary: A `tools` widget lists the configured tools with their followers (click-only in the post-record and replay viewers); the leader-mode row lists Tab for the switch and the tool followers.
+      commits: 517fd20090
+      approval: approved 2026-11-27 by operator (relayed by ah-fleet-mgmt)
+    - spec: specs/CLI/session.md
+      sections: ah session run
+      summary: New `ah session run <SESSION_ID> [--tty] -- <COMMAND>` runs a command in the session's workspace and runtime.
+      commits: 517fd20090
+      approval: approved 2026-11-27 by operator (relayed by ah-fleet-mgmt)
+    - spec: specs/Configuration.md
+      sections: [workspace-tools] Section
+      summary: New `[workspace-tools]` section (terminal, changes, editor, placement); `tui-user-shell` becomes an alias of `workspace-tools.terminal`.
+      commits: 517fd20090
+      approval: approved 2026-11-27 by operator (relayed by ah-fleet-mgmt)
+
+*** Verification
+    - test_name: e2e_task_window_has_only_the_session_pane
+      file: tests/e2e-tests/launcher-commands/tests/launcher_task_window.rs
+      description: Under a private tmux server, `ah task` creates one pane in the task window, marked @ah_attach_session, with tui-user-shell set and unset
+      status: passing
+      vacuity_guard: Exactly one `ah-task-*` window exists; the pane's process tree contains `ah agent record`; the pane's @ah_session_id is non-empty and equals @ah_attach_session; with tui-user-shell set, `ah config show --show-origin tui-user-shell` under the launch's environment reports it from the user layer
+      negative_control: Re-enabling the shell pane in SessionLauncher makes the pane count 2 and the test fails (verified 2026-11-27)
+      falsifying_mutation: Dropping the @ah_attach_session stamp from SessionLauncher leaves the marker empty and the test fails (the state before 2026-11-27)
+      allowed_mocks: mock-agent as the project's ACP agent instead of an LLM-driven agent; no provider or credentials may be used, and the layout under test does not depend on the agent
+
+*** Implementation Details
+    - The test drives the real `ah task create` (local task manager, no remote server) with an isolated AH_HOME, its own daemon and a private tmux server selected through the production `TMUX_TEST_SOCKET` seam (`TMUX` unset). It runs twice: `tui-user-shell` unset, and set to `sh -i` in the user layer (`$AH_HOME/config.toml`). The fixture's Drop stops the daemon by its pid file and kills only its own tmux server.
+    - The pane count was already one (agent-only layout), but the task pane carried only `@ah_task_id` and `@ah_session_id`, not the `@ah_attach_session` marker TWT-AREQ1, tmux.md § Creating a Task Window and CLI/session.md require. `SessionLauncher`'s pane stamp (`best_effort_tag_tmux_task_pane`) now also sets `@ah_attach_session=<session id>` on every tmux task pane (dedicated window, split, shared window). No spec text changed.
+    - `tui-user-shell` is not read by any production caller today (`ah task`, the daemon and the TUI construct the launcher and task manager with `None`); the configured case therefore pins that configuring it in the user layer does not add a pane. Wiring it as the alias of `workspace-tools.terminal` is M2's.
+
+*** Key Source Files
+    - tests/e2e-tests/launcher-commands/tests/launcher_task_window.rs - e2e_task_window_has_only_the_session_pane (TWT-AREQ1)
+    - crates/ah-tui-multiplexer/src/session_launcher.rs - `best_effort_tag_tmux_task_pane` stamps the task pane with `@ah_attach_session`
+    - tests/e2e-tests/launcher-commands/Cargo.toml - registers the launcher_task_window test target
+
+*** Modules to Study & Entry Points
+    - crates/ah-tui-multiplexer/src/session_launcher.rs — `SessionLauncher` (agent-only layout; the `tui-user-shell` log line)
+    - crates/ah-cli/src/task.rs — `launch_via_task_manager`
+    - crates/ah-cli/src/detach.rs — `tag_viewer_pane` (sets `@ah_attach_session`)
+
+** M1: Leader followers for the tools; the switch moves to Tab
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [X] `KeyboardOperation::SwitchToAhTui` defaults to `Tab` instead of `t`; leader `F4` still switches
+    - [X] New operations `open-workspace-terminal` (`t`), `open-workspace-changes` (`g`), `open-workspace-editor` (`e`) in the live recorder's command table, keymap config and command palette; `open-new-workspace-terminal`, `-changes`, `-editor` in the palette with no default key
+    - [X] The followers dispatch to a `WorkspaceTools` port (a trait) that M3 implements; a tool with no command configured reports "not configured" with the key to set
+    - [X] The leader-mode row lists `Tab Switch to AH TUI`, then `t Shell`, `g Changes`, `e Editor` after `Views`, each only while its tool is configured
+    - [X] The `.ahr` replay viewer's leader discards Tab, t, g, e (LRK-AREQ9)
+    - [X] The help modal, the command palette and every status-row hint that names the switch show `Tab` (and `F4`), never `t`
+
+*** Verification
+    - test_name: lrk_follower_tab_switches_to_the_ah_tui
+      file: crates/ah-tui/tests/live_recorder_leader_key.rs
+      description: Leader then Tab switches to the Agent Activity view and back; replaces lrk_follower_t_switches_to_the_ah_tui
+      status: passing
+    - test_name: lrk_follower_t_opens_the_workspace_terminal
+      file: crates/ah-tui/tests/live_recorder_leader_key.rs
+      description: Leader then t (and g, e) calls the WorkspaceTools port with the right tool and writes nothing to the agent's PTY
+      status: passing
+      negative_control: A bare t, g or e reaches the agent's PTY and calls no tool
+    - test_name: lrk_unconfigured_tool_reports_the_key_to_set
+      file: crates/ah-tui/tests/live_recorder_leader_key.rs
+      description: Leader then g with no changes viewer configured shows "not configured" naming workspace-tools.changes
+      status: passing
+    - test_name: lrk_leader_row_lists_configured_tools
+      file: crates/ah-tui/tests/live_recorder_leader_key.rs
+      description: The leader-mode row shows Tab Switch to AH TUI and only the configured tools' followers, in spec order
+      status: passing
+    - test_name: lrk_palette_lists_open_another_tool_commands
+      file: crates/ah-tui/tests/live_recorder_leader_key.rs
+      description: The command palette lists Open another terminal / changes viewer / editor, and Enter on one calls the port with open-new
+      status: passing
+    - test_name: esc_and_other_keys_leave_leader_mode
+      file: crates/ah-tui/tests/replay_viewer_leader.rs
+      description: The .ahr replay viewer's leader discards Tab, t, g and e (with h, ?, a, F4, F10, F6 and its own keys) without opening, scrolling or quitting (LRK-AREQ9)
+      status: passing
+    - test_name: leader_followers_list_only_the_configured_tools
+      file: crates/ah-tui/src/live_keys.rs
+      description: The leader-mode row's items in spec order, with each tool's follower only while it is configured
+      status: passing
+    - test_name: session_palette_adds_the_workspace_tools
+      file: crates/ah-tui/src/live_keys.rs
+      description: The session TUI's palette adds the tools' commands (followers t, g, e; Open another … with no key); the attach viewer's shared rows carry none
+      status: passing
+
+*** Implementation Details
+    **The WorkspaceTools port.** `crates/ah-tui/src/workspace_tools.rs` holds the TUI's
+    side of the tools: `WorkspaceTool` (`Terminal`, `Changes`, `Editor`, with each tool's
+    `config_key()` `workspace-tools.<tool>`, its row label and its two operations),
+    `ToolOpening` (`OpenOrFocus` for the follower, `OpenNew` for the palette's "Open
+    another …"), `WorkspaceToolError` (`NotConfigured(tool)` displays as `<Tool> not
+    configured: set workspace-tools.<tool>`; `Failed { tool, message }`) and the trait:
+
+    #+begin_src rust
+    pub trait WorkspaceTools: Send {
+        fn is_configured(&self, tool: WorkspaceTool) -> bool;
+        fn open(&mut self, tool: WorkspaceTool, opening: ToolOpening) -> Result<(), WorkspaceToolError>;
+        fn configured(&self) -> Vec<WorkspaceTool> { /* ALL filtered by is_configured */ }
+    }
+    #+end_src
+
+    `UnconfiguredWorkspaceTools` answers every tool unconfigured. `SwitchableSession`
+    owns a `Box<dyn WorkspaceTools>` (default `UnconfiguredWorkspaceTools`), replaced by
+    `SwitchableSession::set_workspace_tools`; the live recorder injects
+    `UnconfiguredWorkspaceTools` explicitly in `record.rs`
+    `build_live_switchable_session`, the spot M3 replaces with the `[workspace-tools]`
+    implementation. No configuration is read in M1 (the `[workspace-tools]` parsing is
+    M2's).
+
+    **Dispatch.** The six operations (`OpenWorkspaceTerminal`/`Changes`/`Editor`,
+    defaults `t`/`g`/`e`; `OpenNewWorkspace*`, no default) are `KeyboardOperation`s with
+    `KeymapConfig` fields and defaults. They live in a second command table,
+    `live_keys::WORKSPACE_TOOL_COMMANDS`, beside `LIVE_RECORDER_COMMANDS`;
+    `session_commands()` chains the two, and the follower resolution
+    (`handle_follower`, `live_command_for`) and the session TUI's palette
+    (`session_palette_entries`) walk it. `palette_entries` keeps listing
+    `LIVE_RECORDER_COMMANDS` only, because `ah session attach` (`attach_chrome.rs`)
+    builds its palette from it and has no port to run a tool. `run_live_command` maps a
+    tool operation to `WorkspaceTool::for_operation`, asks `is_configured` and calls
+    `open` only for a configured tool; a not-configured or failed opening is said in the
+    status row's notice place (`StatusTemplateState::announce_widget`, both views, for
+    the template notice's ten seconds). The outcome is `LiveKeyOutcome::Consumed`: nothing
+    reaches the agent and the view stays as it is, over either view.
+
+    **Rows and hints.** `SwitchToAhTui` defaults to `Tab`, so every hint that names the
+    switch by its follower (`command_key_label`: the leader-mode row's `Tab Switch to AH
+    TUI`, the palette's `Ctrl+6 Tab`) changed with the default. `LEADER_ROW` gains `t
+    Shell`, `g Changes`, `e Editor` after `Views`; `leader_followers_offering` takes the
+    configured tools (`WorkspaceTools::configured`) and lists a tool's item only while it
+    is among them. The `?` help modal (`dialogs.rs`) adds `<leader> Tab` "Switch to the
+    AH TUI in the live recorder" beside the bare `F4` row. The `.ahr` replay viewer
+    already discards every key after its leader but `c`, `$` and `v`; M1 adds no code
+    there beyond naming Tab, t, g and e in that branch's comment, and its test now
+    presses them.
+
+    **Decisions.** The palette lists a tool's commands whether or not it is configured
+    (LRK-AREQ4 lists every command; an unconfigured one reports the key to set,
+    TWT-AREQ2); only the leader-mode row filters by configuration. The not-configured
+    wording (`Changes viewer not configured: set workspace-tools.changes`) is this
+    milestone's choice: the specs require only "not configured" and the key.
+
+    **`ah session attach` keeps its switch on leader `t`.** TUI-Keyboard-Shortcuts.md says
+    attach reads the leader followed by `t` or `F4`, and its key scanner
+    (`session_attach_terminal.rs`) is unchanged. Its palette rows, built from the shared
+    `palette_entries`, would have named the live recorder's `Ctrl+6 Tab`; they now come from
+    `live_keys::attach_palette_entries`, which names the switch by
+    `ATTACH_SWITCH_FOLLOWER` (`Ctrl+6 t`). `attach_chrome.rs` `palette_rows` calls it, and
+    `palette_rows_name_the_attach_switch_follower` pins it. The attach key scanner's table
+    (`session_attach_terminal.rs` `LEADER_COMMANDS`) reads the same constant, so the row and
+    the key it names cannot drift apart.
+
+    **Stale strings in tests M1 relies on, brought up to date.** In ah-cli's
+    `recorder_terminal_input_e2e`:
+    - the palette expectation is now the live recorder's `Ctrl+6 Tab`;
+    - `LEADER_CAPTION` is now `Ctrl+6 then key`, the caption the spec
+      (Session-Viewer-Status-Bar.md, `<leader> then key`) and the code render. It read
+      `Ctrl+6 to execute AH commands`, the attach viewer's caption;
+    - `recorder_live_view_switches_to_agent_activity_and_back` no longer expects the
+      caption to be absent from the Agent Activity view: the spec shows it in both views;
+    - the palette search types `between`, a word of the toggle's current name ("Switch
+      between the agent's TUI and the AH TUI"), instead of `activity`.
+
+    `attach_chrome`'s `palette_lists_the_rows_it_is_given` now takes the toggle's name
+    from `KeyboardOperation::english_description` rather than an old literal. So do the
+    attached-viewer tests in `crates/ah-cli/tests/live_upgrades_m3.rs` (`switch_name()`),
+    which looked for "Switch between native and Agent Activity UI", a name the toggle lost
+    before M1 (renamed in 2e99d64e6e, so the three palette tests failed before this change);`attach_palette_lists_the_in_process_entries_and_filters`
+    also checks that the attached palette names the switch `Ctrl+6 t`, never `Ctrl+6 Tab`.
+    `snapshot_session_viewer_status_bar.rs` names the live switch by
+    `live_keys::command_key_label` instead of a literal `t`.
+
+*** Key Source Files
+    - crates/ah-tui/src/workspace_tools.rs - The `WorkspaceTools` port, `WorkspaceTool`, `ToolOpening`, `WorkspaceToolError`, `UnconfiguredWorkspaceTools`
+    - crates/ah-tui/src/settings.rs - `SwitchToAhTui` defaults to `Tab`; the six workspace-tool operations, their `KeymapConfig` fields and defaults
+    - crates/ah-tui/src/live_keys.rs - `WORKSPACE_TOOL_COMMANDS`, `session_commands`, `session_palette_entries`; the tools in `LEADER_ROW` and `leader_followers_offering`
+    - crates/ah-tui/src/switchable.rs - The port on `SwitchableSession` (`set_workspace_tools`, `open_workspace_tool`), follower resolution over both tables, the leader-mode row's configured tools
+    - crates/ah-tui/src/record.rs - `build_live_switchable_session` injects `UnconfiguredWorkspaceTools` (M3 replaces it)
+    - crates/ah-tui/src/view/dialogs.rs - The help modal names the switch's leader `Tab` follower
+    - crates/ah-tui/src/viewer.rs - The replay viewer's discard branch names the new followers
+    - crates/ah-tui/tests/live_recorder_leader_key.rs - The milestone's tests, with the `RecordingTools` fake of the port
+    - crates/ah-tui/tests/replay_viewer_leader.rs - LRK-AREQ9 discard of Tab, t, g, e
+    - crates/ah-cli/src/attach_chrome.rs - The attach palette's rows come from `attach_palette_entries` (switch `Ctrl+6 t`)
+    - crates/ah-cli/tests/recorder_terminal_input_e2e.rs - The live recorder's palette expectation is `Ctrl+6 Tab`
+    - crates/ah-cli/src/session_attach_terminal.rs - The attach key scanner reads `ATTACH_SWITCH_FOLLOWER`
+    - crates/ah-cli/tests/live_upgrades_m3.rs - The attached palette's switch row by its current name and `Ctrl+6 t`
+
+*** Modules to Study & Entry Points
+    - crates/ah-tui/src/settings.rs — `KeyboardOperation`, the default `KeyboardOperationDefinition` list (`SwitchToAhTui` → "t"), `KeymapConfig`
+    - crates/ah-tui/src/live_keys.rs — `LIVE_RECORDER_COMMANDS`, `LEADER_ROW`, `leader_followers()`, `palette_entries()`
+    - crates/ah-tui/src/switchable.rs — `handle_live_key`, `handle_follower`, `live_command_for`, `run_live_command`
+    - crates/ah-tui/src/viewer.rs — replay viewer `handle_key` (its leader is LRK-AREQ9 work owned by its own plan; add only the discard of the new followers)
+
+** M2: `[workspace-tools]` and `ah session run` for local sessions
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [X] `[workspace-tools]` configuration: `terminal` (default the login shell), `changes` (default none), `editor` (default `{editor} .`), `placement` (`new-window` default, `split`); templates `{workspace}`, `{branch}`, `{session}`, `{editor}`; `tui-user-shell` read as an alias of `terminal`
+    - [X] `ah session run <SESSION_ID> [--tty] -- <COMMAND>` for a local session: runs the command in the session's workspace with the user's own rights (not the agent sandbox), forwards the exit status
+    - [X] A remote session reports "not supported yet" naming M5, with a non-zero exit
+    - [X] A snapshot session (its workspace a clone bound over the source path) runs the command in a path-preserving view of that workspace at the source path, as `ah branch exec` does: still the caller's rights, no agent sandbox policy, the exit status forwarded; `sudo` does not work there; other local sessions unchanged
+    - [X] A direct launch whose workspace is a ZFS/Btrfs clone (`--working-copy cow-overlay`, `--fs-snapshots`) records its workspace on its session row before the agent starts: the resolved provider and working-copy mode, the source path, and the bound clone's path and dataset (specs/CLI/README.md § "Session Workspace Recording")
+
+*** Spec Changes
+    - spec: specs/CLI/session.md
+      sections: Branching / Forking Agent-Native Sessions (the status note after the list)
+      summary: Status correction, no behaviour change: the note says `ah session run` is implemented in the CLI for a session on this machine only (870cf06293), and that `ah session attach` is an implemented top-level CLI command with no REST endpoint of its own, attaching a session on another machine over `WS /api/v1/sessions/{id}/terminal` (this commit).
+      commits: 870cf06293, this commit
+      approval: editorial
+    - spec: specs/TUI-PRD.md
+      sections: Task Window and Workspace Tools ("Where the tool runs")
+      summary: A snapshot session's tool runs in a path-preserving view of its workspace (the clone bound over the source path), where `sudo` is unavailable.
+      commits: this commit
+      approval: approved 2026-11-29 by operator (relayed by ah-fleet-mgmt)
+    - spec: specs/CLI/session.md
+      sections: ah session run
+      summary: For a snapshot session, whose workspace is a clone bound over the source path, the command runs in a path-preserving view of that workspace, where `sudo` is unavailable.
+      commits: this commit
+      approval: approved 2026-11-29 by operator (relayed by ah-fleet-mgmt)
+
+*** Verification
+    - test_name: test_workspace_tools_config_defaults_and_alias
+      file: crates/config-core/tests/workspace_tools_layers.rs
+      description: Defaults resolve as specified; tui-user-shell populates workspace-tools.terminal; an explicit terminal wins over the alias
+      status: passing
+      vacuity_guard: Real TOML files through the real loader (`load_all`) with no layer errors; the login shell given to the resolution is a sentinel no file spells, so a terminal equal to it came from the default
+      negative_control: With the alias and the key both set (in one file, and the key in the less specific layer) the key wins; `a_misspelled_workspace_tools_key_is_refused_by_name` refuses an unknown key and an unknown placement, each named
+      falsifying_mutation: Dropping the `tui-user-shell` fallback from `WorkspaceToolsKeys::resolve` makes the aliased terminal the login shell and the test fails (verified 2026-11-28)
+    - test_name: e2e_session_run_local_runs_in_the_workspace
+      file: tests/e2e-tests/launcher-commands/tests/session_run.rs
+      description: `ah session run <id> -- pwd` prints the session's workspace path and returns the command's exit status
+      status: passing
+      vacuity_guard: The session is a real recorded `ah claude` launch registered with the fixture's own daemon; `ah session run` is run from a directory that is not the workspace
+      negative_control: A command that exits 3 makes `ah session run` exit 3, as one shell line (`exit 3`) and as a program with arguments (`sh -c 'exit 3'`)
+      falsifying_mutation: Not setting the command's working directory in `session_run::local_command` makes `pwd` print the caller's directory and the test fails (verified 2026-11-28)
+      allowed_mocks: A shell-script `claude` (AH_CLAUDE_BINARY) instead of the real agent, with a placeholder key and a dead-end base URL; what is observed is the recorded session and `ah session run`, not the agent
+    - test_name: e2e_session_run_is_not_sandboxed
+      file: tests/e2e-tests/launcher-commands/tests/session_run.rs
+      description: A command run through `ah session run` can write outside the paths the agent sandbox allows
+      status: passing
+      vacuity_guard: The same session's agent, launched in the sandbox's static posture, attempts the write outside its workspace and is refused (`denied` recorded in the workspace, no file left); only then does `ah session run` write there
+      allowed_mocks: A shell-script `claude` (AH_CLAUDE_BINARY) that attempts one exact write and records the outcome; the sandbox, daemon and `ah session run` are production code
+    - test_name: e2e_session_run_on_a_remote_session_is_not_supported_yet
+      file: tests/e2e-tests/launcher-commands/tests/session_run.rs
+      description: A session the named server holds and this machine does not run is refused with "not supported yet" naming M5 and a non-zero exit; the command does not run
+      status: passing
+      vacuity_guard: `ah session show --remote-server` finds the session on the real in-process REST server before the refusal is checked
+      negative_control: An id neither this machine nor the server knows fails as "No session …", not as "not supported yet"
+      allowed_mocks: mock-agent as the project's ACP agent for `ah task create`; the read-only server never launches it
+    - test_name: devcontainer_and_vm_sessions_are_routed_to_their_guest_and_refused_on_the_host
+      file: crates/ah-cli/src/session_run.rs
+      description: A session record with the devcontainer runtime, the devcontainer or vm workspace provider, or devcontainer details is classified as that guest, and its command is refused (naming M5) rather than run on the host
+      status: passing
+      negative_control: `a_local_session_runs_in_its_workspace`: a local record classifies as local and is not refused
+    - test_name: e2e_session_run_in_a_snapshot_session_runs_in_its_path_preserving_view
+      file: crates/ah-cli/tests/session_run_snapshot.rs
+      description: On a live direct `ah claude --working-copy cow-overlay --fs-snapshots zfs` session, `ah session run <id> -- …` run from elsewhere prints the source path for `pwd`, reads the file the agent wrote into its clone, writes into the clone and not the source checkout, and exits with the command's status
+      status: passing
+      vacuity_guard: The agent reports that it runs at the source path, and the source checkout seen from the host lacks the agent's file before `ah session run` is called; the repository is on the ZFS test dataset and the clone is a real clone made through the test snapshot daemon (the test fails, never skips, without them)
+      negative_control: A command that exits 7 makes `ah session run` exit 7
+      falsifying_mutation: Classifying every local record as `SessionRuntime::Local` (dropping the `LocalSnapshot` arm of `SessionRuntime::of`) runs the command in the source checkout, `cat` finds no agent file and the test fails (verified 2026-11-29)
+      allowed_mocks: A shell-script `claude` (AH_CLAUDE_BINARY) that writes one file into its workspace and waits to be released, with a placeholder key and a dead-end base URL; the launch, the clone, the daemon and `ah session run` are production code
+    - test_name: e2e_a_direct_snapshot_launch_records_its_workspace
+      file: crates/ah-cli/tests/session_run_snapshot.rs
+      description: The direct launch's session row in the local state database records `snapshotProvider` zfs, `workingCopy` cow-overlay, the source path as `mountPath`, and `boundClone` with the clone's path and dataset; `ah session show` prints `(provider: zfs)` and the `Isolated:` line naming the dataset
+      status: passing
+      vacuity_guard: The recorded clone path holds the file the agent wrote, and the mount it is on has the recorded dataset as its source, a clone of the test dataset
+      negative_control: `ah session show` never prints `provider: in_place` for the session
+      falsifying_mutation: Not calling `record_bound_launch_workspace` from `settle_launch_workspace` leaves the row with no recorded workspace and the test fails (verified 2026-11-29)
+      allowed_mocks: As above
+    - test_name: a_session_with_a_clone_bound_over_its_workspace_runs_in_a_view_of_it
+      file: crates/ah-cli/src/session_run.rs
+      description: A record whose bound clone is at another path than the workspace classifies as a snapshot session; one recorded at the workspace path, or with an empty clone path, stays a plain local session
+      status: passing
+    - test_name: a_snapshot_sessions_missing_clone_is_reported_not_replaced_by_the_source
+      file: crates/ah-cli/src/session_run.rs
+      description: A snapshot session whose clone is gone is refused with a message saying so, not run in the source checkout
+      status: passing
+    - test_name: a_clone_bound_over_its_source_takes_no_automatic_snapshots
+      file: crates/ah-rest-server/src/auto_snapshot.rs
+      description: The REST server's automatic per-event snapshots skip a session whose clone is bound over its source path (its `mountPath` is the source checkout); a clone recorded at the workspace path still opts in by its provider
+      status: passing
+
+*** Implementation Details
+    - `[workspace-tools]` is declared once, self-contained, in `crates/ah-config-types/src/workspace_tools.rs` (`WorkspaceToolsConfig`, `deny_unknown_fields`), and is included by path into `config-core`'s build script, so the checked-in `specs/config.schema.expected.json` is generated from the runtime type; `SchemaRoot` gains `workspace-tools`, and `UiRoot` (both copies) gains `tui-user-shell`. A misspelled key or placement is a fault of its layer naming the key, as for other sections.
+    - Resolution is `WorkspaceToolsKeys::resolve(login_shell)`, read from the merged configuration with `config_core::extract::get`: `terminal` = `workspace-tools.terminal`, else `tui-user-shell`, else the login shell (`login_shell_from_env`: `$SHELL`, else `/bin/sh`); `changes` = none by default; `editor` = `{editor} .`; `placement` = `new-window`. A blank value counts as unset. The alias is read only when the key is unset, in any layer, so an explicit terminal always wins. `expand_template` substitutes `{workspace}`, `{branch}`, `{session}` as one POSIX shell word each (quoted when needed) and `{editor}` verbatim (it is a command). Nothing reads the section at run time yet (M3); `SessionLauncher` still receives no `tui-user-shell`, so the task window stays one pane.
+    - `ah session run` (`crates/ah-cli/src/session_run.rs`) resolves the session as the attach does: the id goes through the `LocalFirst` session-id slot, then this machine's daemon is asked first (`RestTarget::this_machines_daemon`, observer-safe, never for a direct `--api-base-url`), then the server the caller names or configured (`session_exists_in_fleet`), and `resolve_attach` decides the route. A local route is classified from the daemon's record (`SessionRuntime::of`): devcontainer (runtime type, `devcontainer` provider or devcontainer details), VM (`vm` provider; both written by the `vm-sessions/launch` pipeline), remote (a record whose workspace another machine withholds), else local in `workspace.mountPath`.
+    - A local command runs as `$SHELL -c <line>` (one argument is the line; several are quoted word by word, the `<PROCESS> [ARGS...]` form) with the workspace as its working directory and `PWD`, this process's environment and rights, through `ah_proc_contain::forward_signals::run_as_stand_in` (signals reach it; it keeps the caller's terminal and process group). No sandbox is constructed on this path. The exit code is the command's, or 128+N for a signal. `--tty` is accepted; a local command runs in the caller's own terminal.
+    - Devcontainer and VM sessions are refused with a non-zero exit until M5 (DispatchProcess, Executor-Enrollment), and never run on the host; the refusal names M5. Nothing records a session's container or VM id (`WorkspaceInfo::devcontainer_details` is never populated), `DispatchProcess` is unimplemented, and `VmOrchestrator::exec` is a buffered utility the VM spec forbids for interactive use. Manager decision (ah-fleet-mgmt, 2026-11-28), applying the operator's gating of M5 on Executor-Enrollment; not the operator's own ruling: running inside the container or VM is M5's deliverable; no host-side `docker exec` or `ssh -t` path is added.
+    - Resolutions approved by the manager (ah-fleet-mgmt, 2026-11-28): `--tty` uses the caller's terminal for a local session; `{workspace}`, `{branch}` and `{session}` are shell-quoted while `{editor}` is inserted as written.
+    - A remote session (found on a server, or a share link) is refused with "running a command in a remote session is not supported yet (M5 of the TUI Workspace Tools plan)" and exit 1.
+    - Spec: only the status note in `specs/CLI/session.md` (§ "Branching / Forking Agent-Native Sessions", after the list) changed: it says `ah session run` is implemented in the CLI for a session on this machine, and that `ah session attach` is implemented (it had still said it was not); no behaviour changed (see Spec Changes).
+    - Snapshot sessions run in a path-preserving view (operator's decisions of 2026-11-29, relayed by ah-fleet-mgmt; option B). `SessionRuntime::of` classifies a local record whose `workspace.boundClone.clonePath` is set and differs from `workspace.mountPath` as `LocalSnapshot`. `run_in_snapshot_view` plans the view with `branch_context::plan_branch_view` and enters it with `branch_context::run_in_bound_view` (now `pub(crate)`), the machinery `ah branch exec` uses: a user and mount namespace in which the clone, or its whole dataset, is bound over the source path, with Agent Harbor's live state carried. The command runs at the source path as `$SHELL -c <line>`, with the caller's environment and rights and no sandbox policy, and its exit status is forwarded. `sudo` does not work in the view's user namespace, which the operator accepted. Off Linux, where no bound view exists, the command runs at the clone's path. A clone that no longer exists (it is removed when the session ends) is reported as such, and the command does not run in the source checkout. Spec wording: specs/TUI-PRD.md "Where the tool runs" and specs/CLI/session.md "ah session run" (see Spec Changes).
+    - Direct launches record their workspace (operator's decisions of 2026-11-29, relayed by ah-fleet-mgmt). `settle_launch_workspace` calls `record_bound_launch_workspace` once the clone's view is planned and before the re-run starts the agent. It writes through `RunSessions::record_workspace`, the same route the ACP path uses (through the daemon while one runs): `snapshotProvider` is the resolved provider, `workingCopy` the resolved mode (new; the `RecordWorkspace` wire op gains an optional `working_copy`), `mountPath` the source path, and `boundClone` the clone's path and the dataset from the cleanup token. `mountPath` stays the source path for three reasons. The row already named it, every reader of `mountPath` (session Git inspection at the session's end, editor support, snapshot listings) keeps working once the clone is removed, and `BoundClone` documents its path as the clone "before it is bound over the canonical workspace path". The session id is the row registered for this launch: an adopted row, `AH_DETACHED_SESSION_ID` or `AH_LAUNCH_SESSION_REGISTERED`, never an inherited `AH_SESSION_ID`, which can name an enclosing session. Consumer kept correct: a recorded `zfs` provider would have opted the session into the REST server's automatic per-event snapshots of `mountPath`, the source dataset. `auto_snapshot::session_snapshot_provider` now returns none for a clone bound over another path, so those snapshots stay off for such a session, as they were. Btrfs takes the same path. The review checked it by hand on 2026-11-29: a direct `--fs-snapshots btrfs` launch on a Btrfs subvolume recorded `snapshotProvider` btrfs, `workingCopy` cow-overlay, the source path and the bound subvolume snapshot. `ah session run` then printed the source path and read the agent's file there. Not covered: direct Git worktree and AgentHarborFS launches still record nothing, so `ah session run` runs their tools in the source checkout (see issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org, Progress). The ACP path still records the workspace it was handed with `mountPath` set to the clone path. That record overwrites the one written for a recorded direct ACP launch of a bound clone, and it opts an `auto` launch into the REST per-event snapshots (issues/2026-11-29-the-acp-launch-path-records-its-resolved-provider-which-opts-an-auto-launch-into-rest-per-event-snapshots.org).
+
+*** Key Source Files
+    - crates/ah-config-types/src/workspace_tools.rs - `WorkspaceToolsConfig`, `WorkspaceToolsKeys::resolve`, `expand_template`, `login_shell_from_env`
+    - crates/ah-config-types/src/ui.rs - `UiRoot::tui_user_shell`
+    - crates/config-core/src/schema.rs - `SchemaRoot::workspace_tools`
+    - crates/config-core/build.rs - includes `workspace_tools.rs`; mirrors `workspace-tools` and `tui-user-shell`
+    - specs/config.schema.expected.json - regenerated (`just regen-config-schema`)
+    - crates/config-core/tests/workspace_tools_layers.rs - test_workspace_tools_config_defaults_and_alias
+    - crates/ah-cli/src/session_run.rs - `SessionRunArgs`, `SessionRuntime::of`, `run_local`, `handle_session_run`
+    - crates/ah-cli/src/session_cmd.rs - `SessionCommands::Run`, its session-id slot and dispatch
+    - crates/ah-cli/src/rest_cli.rs - `RestTarget::this_machines_daemon`
+    - tests/e2e-tests/launcher-commands/tests/session_run.rs - the e2e tests (local, not sandboxed, remote)
+    - tests/e2e-tests/launcher-commands/Cargo.toml - registers the session_run test target
+    - crates/ah-cli/src/session_run.rs - `SessionRuntime::LocalSnapshot`, `run_in_snapshot_view`
+    - crates/ah-cli/src/branch_context.rs - `run_in_bound_view` (`pub(crate)`, shared with `ah branch exec`)
+    - crates/ah-cli/src/agent/start.rs - `record_bound_launch_workspace`, called from `settle_launch_workspace`; the ACP path passes its working-copy mode
+    - crates/ah-cli/src/run_sessions.rs - `record_workspace` / `record_workspace_direct` record `workingCopy`
+    - crates/ah-cli/src/session_write.rs - `SessionOp::RecordWorkspace::working_copy`
+    - crates/ah-cli/src/daemon/session_writer.rs - passes `working_copy` through
+    - crates/ah-cli/src/session_priority.rs - `launch_registered_session_id`
+    - crates/ah-rest-server/src/auto_snapshot.rs - `session_snapshot_provider` skips a clone bound over its source path
+    - crates/ah-cli/tests/session_run_snapshot.rs - the snapshot-session e2e tests (view, recording)
+    - specs/TUI-PRD.md, specs/CLI/session.md - the path-preserving view wording
+    - issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org - Progress (2026-11-29)
+
+*** Modules to Study & Entry Points
+    - crates/ah-cli/src/session_cmd.rs — `SessionCommands` (add `Run` beside `Attach`), `handle_session_attach` for session resolution
+    - crates/ah-tui/src/tui_config.rs — `TuiConfig`, where the TUI sections are read
+    - crates/ah-core/src/local_task_manager.rs — where `tui_user_shell` is threaded today
+
+** M3: Opening and focusing a tool: new-window and split
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1 M2
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] The `WorkspaceTools` implementation: builds the tool's command from `[workspace-tools]` and runs it through `ah session run`
+    - [ ] `new-window`: a new multiplexer window named after the session and tool, through `Multiplexer::open_window`; with no external multiplexer (or under ah-mux-ah) a full-screen view reached through the view switcher
+    - [ ] `split`: through the viewer's one split routine (the path click-to-open uses), direction `session-viewer.side-split-direction`
+    - [ ] The opened pane is marked (`@ah_workspace_tool=<session>:<tool>` on tmux, the backend's `tag_pane` elsewhere); pressing the key again focuses it, also after the session TUI restarts; open-new opens a second one
+    - [ ] Exit status 0 closes the pane or window; non-zero keeps it open with the status and "press any key to close"; ending the session does not close tools
+
+*** Verification
+    - test_name: e2e_workspace_tool_opens_once_then_focuses
+      description: Private tmux server; leader t twice leaves one marked terminal pane, focused, whose cwd is the workspace
+      status: pending
+      negative_control: Removing the marker lookup makes the second press open a second pane and the test fails
+    - test_name: e2e_workspace_tool_open_new_opens_a_second
+      description: The palette's Open another terminal opens a second marked pane
+      status: pending
+    - test_name: e2e_workspace_tool_split_uses_the_split_routine
+      description: placement = split puts the tool in the viewer's side split and leaves the multiplexer's pane count unchanged
+      status: pending
+    - test_name: e2e_workspace_tool_nonzero_exit_holds_the_pane
+      description: A tool that exits 1 stays open showing the status; one that exits 0 closes
+      status: pending
+    - test_name: e2e_workspace_tool_found_after_tui_restart
+      description: After the session TUI restarts, leader e focuses the editor pane opened before the restart
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-tui/src/agent_session_loop.rs — `dispatch_external_editor_open` (the open_window / split_pane choice to reuse)
+    - crates/ah-tui/src/click_to_open.rs — `EditorPlacement`
+    - crates/ah-mux-core/src/lib.rs — `Multiplexer::open_window`, `split_pane`, `tag_pane`
+    - crates/ah-mux/src/tmux.rs, zellij.rs, screen.rs — `tag_pane` per backend
+    - crates/ah-tui-multiplexer/src/attach_placement.rs — `open_or_focus_attach` (the find-then-focus pattern)
+
+** M4: The status row's `tools` widget
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [X] Content for the reserved `WidgetKind::Tools` (`{tools}`, already in the parser, the three default templates, the compact form and the drop order, from the status-row plan's 7f2627d9bd): one chip per configured workspace tool
+    - [X] Chips `t Shell  g Changes  e Editor` in the live recorder's views (the leader named once by the caption, SVSB-AREQ14), compact form from the status-row layout; `Shell  Changes  Editor` with no keys in the post-record and replay viewers; only configured tools are shown
+    - [X] Each chip registers a hit zone; a click does what the follower does
+
+*** Spec Changes
+    - spec: specs/Session-Viewer-Status-Bar.md
+      sections: Authoritative requirements (status line); SVSB-AREQ13; SVSB-AREQ14 (the not-live note and the default-templates note); Segments (the Tools row); Configuration (the widget table's `tools` row)
+      summary: Status correction, and a record of the built behaviour on one point the spec was silent on; no specified behaviour changes. The `tools` widget is now said to be built but not yet live: the viewers draw it and take its clicks from their WorkspaceTools port, and no production viewer is given a port that configures a tool until the `[workspace-tools]` implementation lands (M3). The Tools row's compact column records, as built, that keyless chips (post-record and replay viewers) have no compact form: the spec was silent, and whether they should is an open question for the operator, so the cell states the current behaviour, not a decision. Its click column says a chip does what its `keys:open-workspace-*` key does.
+      commits: this commit
+      approval: editorial
+
+*** Verification
+    - test_name: status_row_tools_widget_lists_configured_tools
+      file: crates/ah-tui/tests/status_row_layout.rs
+      description: With terminal and editor configured the live recorder's Agent Activity row's right group reads `t Shell  e Editor  F4 Switch to Claude TUI  Ctrl+6 then key` and the native live row's `t Shell  e Editor  Ctrl+6 then key` (exact rows at 202 columns); narrowed one column at a time from 202 until the widget and New conversation are both gone, the widget takes its compact form `t e` (keys only) one column short of its full form, before it drops, and drops before New conversation
+      status: passing
+      vacuity_guard: The rows are compared whole, cell by cell, against rows built from the spec's groups; the narrowing walk asserts that the full form, the compact form and New conversation are each shown at some width, and the compact form at the first width the full form is not
+      negative_control: The same session with no tool configured shows no chip; its right group is the switch and the caption alone
+      falsifying_mutation: Making `StatusWidget::tools` return `None` turns the test red at the first row (verified 2026-11-29)
+      allowed_mocks: `RecordingTools`, a fake of the WorkspaceTools port that answers which tools are configured and records the openings (justified in the file's header)
+    - test_name: status_row_tools_widget_click_opens_the_tool
+      file: crates/ah-tui/tests/status_row_layout.rs
+      description: A click on `e Editor` (its key's cell and its label's) asks the WorkspaceTools port for (Editor, OpenOrFocus), the call leader `e` makes, in both views of the live recorder, without the leader and with the click taken (`Composited`, nothing forwarded to the agent); `t Shell` opens the terminal; the blanks between the chips are no target
+      status: passing
+      vacuity_guard: Leader `e` is first shown to make exactly that call, and each click's recorded call is compared with it
+      negative_control: With the editor not configured the row has no Editor chip, and clicks over the cells it took ask for no editor
+      falsifying_mutation: Removing the `OpenWorkspaceTool` arm of the native view's click dispatch in `SwitchableSession::handle_mouse_click` turns the test red (the click then returns `Native`), and so does removing the Agent Activity view's arm (verified 2026-11-29)
+      allowed_mocks: `RecordingTools` (as above)
+    - test_name: status_row_tools_widget_has_no_keys_without_a_leader
+      file: crates/ah-tui/tests/status_row_layout.rs
+      description: The post-record viewer's row (both its views) shows `Shell  Changes  Editor` before the switch affordance, with no key and no leader caption (exact rows at 202 columns), and a click on `Changes` asks the port for (Changes, OpenOrFocus)
+      status: passing
+      vacuity_guard: Exact whole rows; the click's recorded call is asserted
+      negative_control: With no tool configured the row is the one without the widget, exactly
+      falsifying_mutation: Dropping the post-record branch of `SwitchableSession::refresh_live_status` (the keyless chips) turns the test red (verified 2026-11-29)
+      allowed_mocks: `RecordingTools` (as above)
+    - test_name: the_tools_chips_carry_no_keys_and_a_click_opens_the_tool
+      file: crates/ah-tui/tests/replay_viewer_leader.rs
+      description: The `.ahr` replay viewer over a real recording shows keyless chips `Shell  Editor` before its caption; leader `e` still opens nothing (LRK-AREQ9); clicks between the chips ask for nothing and a click on `Editor` asks the port for (Editor, OpenOrFocus) and opens no popup
+      status: passing
+      vacuity_guard: The ordinary row with its caption is asserted before and after the leader; the recorded calls are asserted after each step
+      negative_control: Before a port is set the row has no chip
+      falsifying_mutation: Making `ReplayViewer::handle_mouse` take a chip's click without calling `open_workspace_tool` turns the test red (verified 2026-11-29)
+      allowed_mocks: `RecordingTools` (justified in the file's header)
+    - test_name: the_tools_widget_with_no_tool_configured_takes_no_space
+      file: crates/ah-tui/src/view/status_bar.rs
+      description: No chip, no widget: `StatusWidget::tools(&[])` is `None` and the row holds the caption alone
+      status: passing
+    - test_name: the_tools_widget_lists_each_chip_with_its_own_hit_zone
+      file: crates/ah-tui/src/view/status_bar.rs
+      description: Only the chips given are drawn, each key and label a hit zone of its tool over exactly its cells; the blanks between chips are no target
+      status: passing
+    - test_name: the_tools_widget_compacts_to_its_keys_then_drops_with_the_caption
+      file: crates/ah-tui/src/view/status_bar.rs
+      description: One column short of the full form the widget is `t g e`, each key its chip's target; one column short of that it drops and the caption with it (the last leader command gone)
+      status: passing
+    - test_name: keyless_chips_show_their_labels_and_have_one_form
+      file: crates/ah-tui/src/view/status_bar.rs
+      description: Keyless chips read `Shell  Changes  Editor`, have one form and are no leader command; a chip whose key is unbound keeps its label in the compact form
+      status: passing
+    - test_name: open_workspace_tool_asks_the_port_only_for_a_configured_tool
+      file: crates/ah-tui/src/workspace_tools.rs
+      description: The shared opening path hands a configured tool to the port with the opening asked for and reports an unconfigured one without calling it
+      status: passing
+
+*** Implementation Details
+    **The widget.** `StatusWidget::tools(chips, theme, hit)` (`crates/ah-tui/src/view/status_bar.rs`) builds the `tools` widget from `ToolChip`s (`tool: WorkspaceTool`, `key: ShortcutKey`), `None` for no chip, so the widget takes no space. Its full form is each chip's key (accent) then its label (`WorkspaceTool::label`: Shell, Changes, Editor), the chips two blanks apart (`TOOL_CHIP_SEPARATOR`: one widget, so no `•`); its compact form is the keys only, single-spaced (`t g e`), which the status-row plan's step 5 already selects (`Level::Form(1)`). A keyless chip shows its label alone, in the compact form too; a widget with no key at all has one form only, so `Shell  Changes  Editor` never shortens (the spec was silent; see Spec Changes). A key typed after the leader makes the widget a leader command (`needs_leader`), so the caption is shown for it and drops with the last of them, by the status-row plan's existing rule. Every key and label piece is a hit zone of its chip's tool; the separators are none. No layout, drop-order or tier logic changed.
+
+    **Where the chips come from.** `StatusShortcuts` gains `tools: Vec<ToolChip>` and `ShortcutHits` gains `tool: fn(WorkspaceTool) -> K`; `shortcut_widgets` adds the widget before the caption, so both renderers (`session_viewer.rs` `native_status_row` with `SessionViewerMouseAction::OpenWorkspaceTool`, `agent_session_view.rs` with `AgentSessionMouseAction::OpenWorkspaceTool`) get it with no code of their own. Configured-ness comes only from each viewer's WorkspaceTools port (`configured()`), asked before every frame:
+    - Live recorder (`SwitchableSession::for_live_recording`): `refresh_live_status` sets `live_tool_chips(keymap, configured)` on both views, each chip's key the tool's follower as the leader-mode row names it (`command_key_label` of `keys:open-workspace-*`, after the leader).
+    - Post-record viewer (`SwitchableSession::new`, `agent_session_loop::build_viewer_session`): the same function's non-live branch sets `keyless_tool_chips(configured)` on both views, replacing only the chips.
+    - `.ahr` replay viewer: `ReplayViewer` gains a port (`set_workspace_tools`, default `UnconfiguredWorkspaceTools`), and its `render` adds `keyless_tool_chips` to `replay_status_shortcuts`.
+    M2's `[workspace-tools]` resolution (`WorkspaceToolsKeys::resolve`) is not read by any viewer: the port is the one source of configured-ness, because a chip must open through the port, and a chip a viewer could not open would contradict TWT-AREQ2. In production every viewer still has `UnconfiguredWorkspaceTools` (the live recorder's injection in `record.rs` is untouched; the post-record and replay viewers set none), so no chip appears until M3's implementation is injected.
+
+    **The click reuses the follower's path.** `workspace_tools::open_workspace_tool(port, tool, opening)` is the one opening routine: it calls `open` only for a configured tool and otherwise returns `NotConfigured`. `SwitchableSession::open_workspace_tool`, which the followers and the palette reach through `run_live_command`, now calls it, and a chip click in either view calls `SwitchableSession::open_workspace_tool(tool, ToolOpening::OpenOrFocus)`, the follower's opening; the click is `Composited`, so the recorder forwards nothing to the agent. The replay viewer's `handle_mouse` calls the same routine and says an error in the relay notice's place (`announce_widget`), as the live recorder does. The replay viewer's leader still discards `t`, `g`, `e` (LRK-AREQ9): the chips are its only way to a tool, as SVSB-AREQ13 says.
+
+*** Key Source Files
+    - crates/ah-tui/src/view/status_bar.rs - `StatusWidget::tools`, `ToolChip`, `TOOL_CHIP_SEPARATOR`, `StatusShortcuts::tools`, `ShortcutHits::tool`, `shortcut_widgets`; unit tests
+    - crates/ah-tui/src/workspace_tools.rs - `open_workspace_tool`, the shared opening path
+    - crates/ah-tui/src/live_keys.rs - `live_tool_chips`, `keyless_tool_chips`
+    - crates/ah-tui/src/switchable.rs - `refresh_live_status` (chips in every mode), `open_workspace_tool`, the chip clicks in `handle_mouse_click`
+    - crates/ah-tui/src/viewer.rs - `ReplayViewer::set_workspace_tools`, its chips and their clicks
+    - crates/ah-tui/src/view_model/session_viewer_model.rs, crates/ah-tui/src/view_model/agent_session_model.rs - `OpenWorkspaceTool` mouse actions
+    - crates/ah-tui/src/view/session_viewer.rs, crates/ah-tui/src/view/agent_session_view.rs - the chips' hit type
+    - crates/ah-tui/tests/status_row_layout.rs - the milestone's three tests, with the `RecordingTools` fake
+    - crates/ah-tui/tests/replay_viewer_leader.rs - the replay viewer's chips
+    - specs/Session-Viewer-Status-Bar.md - status of SVSB-AREQ13 (built, not yet live), keyless chips' compact form
+
+*** Modules to Study & Entry Points
+    - crates/ah-tui/src/view/status_bar.rs — `WidgetKind::from_name`, default templates, `DEFAULT_DROP_ORDER`
+    - crates/ah-config-types/src/status_bar_template.rs — `BUILT_IN_WIDGETS`
+    - crates/ah-tui/src/view/session_viewer.rs — status row rendering and hit zones
+
+** M5: `ah session run` for remote sessions
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :complexity: large
+   :external_prereqs: Executor-Enrollment (the executor.dispatch_process permission gating DispatchProcess / ah session run)
+   :END:
+
+*** Deliverables
+    - [ ] `ah session run` on a remote session runs the command on its executor over the session's attach WebSocket, with a TTY when `--tty` is given; no SSH details are needed
+    - [ ] The tools open locally in the multiplexer and run remotely, as for a local session
+    - [ ] A devcontainer or VM session runs the command inside the container or VM (through DispatchProcess, Executor-Enrollment; moved from M2 by the manager's decision, ah-fleet-mgmt 2026-11-28, applying the operator's gating of M5 on Executor-Enrollment; M2 refuses such sessions)
+
+*** Verification
+    - test_name: e2e_session_run_remote_runs_on_the_executor
+      description: Against a test executor, `ah session run <id> -- hostname` prints the executor's host and forwards the exit status
+      status: pending
+    - test_name: e2e_workspace_terminal_on_a_remote_session
+      description: Leader t on a remote session opens a local pane whose shell runs in the remote workspace
+      status: pending
+    - test_name: e2e_session_run_devcontainer_and_vm_run_inside_the_guest
+      description: `ah session run <id> -- pwd` on a devcontainer session and on a VM session prints the guest's workspace path and forwards the exit status; nothing runs on the host
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-cli/src/session_attach.rs — `connect`, `daemon_terminal_opener`
+    - crates/ah-cli/src/session_attach_resolve.rs — `resolve_attach`
+    - specs/Self-Hosted-Fleet.md §3.5 — session commands and attach

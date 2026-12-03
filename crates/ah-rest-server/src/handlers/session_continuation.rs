@@ -377,7 +377,7 @@ pub async fn launch_continuation(
             team,
             executor_id: executor_id.clone(),
             request: execute,
-            extras_request: None,
+            extensions_request: None,
             workspace_uid: None,
         },
     )
@@ -704,7 +704,7 @@ pub async fn resume_native_session(
             team: team.clone(),
             executor_id: executor_id.clone(),
             request: execute,
-            extras_request: None,
+            extensions_request: None,
             workspace_uid: None,
         },
     )
@@ -837,7 +837,7 @@ fn continuation_session(
     let software = ah_domain_types::AgentSoftware::from_str_flexible(agent)
         .unwrap_or(ah_domain_types::AgentSoftware::Claude);
     crate::models::InternalSession {
-        extras_request: None,
+        extensions_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
         session: Session {

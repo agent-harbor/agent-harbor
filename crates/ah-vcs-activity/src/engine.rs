@@ -21,12 +21,18 @@
 //!    most `max-commits-per-pass`, in batches of [`READ_BATCH`]: metadata
 //!    and the zero-context patch in one `git log -p`, the blinded patch ids
 //!    with the periodic merge detector's options
-//!    ([`ah_badge_attribution::MIRROR_PATCH_LOG_OPTIONS`]), and the
-//!    `linguist-generated` / `linguist-vendored` attributes at the commit.
+//!    ([`ah_badge_attribution::MIRROR_PATCH_LOG_OPTIONS`]), the
+//!    `linguist-generated` / `linguist-vendored` / `linguist-documentation`
+//!    attributes at the commit,
+//!    and the signing key of each commit's own signature header (`git log
+//!    --pretty=raw`, parsed by [`crate::identity`], never verified).
 //!    The rest are `backlog`; a commit whose blobs cannot be read is
 //!    `blob_unavailable` and retried next pass.
-//! 4. **Count** from the cache ([`crate::count::count`]) and store the
-//!    report.
+//! 4. **Count** from the cache ([`crate::count::count`]), each change's
+//!    author resolved through the author registry ([`crate::registry`]),
+//!    built afresh for the pass from the configured authors, the user's
+//!    global `user.email` and `user.signingkey` (read with the fetcher's Git
+//!    and environment) and the stored CLI rows; then store the report.
 //!
 //! **Git.** Every command runs through the fetcher's [`MirrorReader`]: its
 //! fixed list of reading commands, the fetcher's no-prompt environment, its
@@ -44,18 +50,26 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ah_config_types::vcs_activity_metrics::VcsActivityMetricsSettings;
+use ah_config_types::vcs_activity_metrics::{
+    ConfiguredAuthor, ExportSurface, UnresolvedAuthors, VcsActivityMetricsSettings,
+};
 use ah_domain_types::telemetry_badge::BadgeWindow;
 use ah_local_db::{
-    Database, MirrorKind, RemoteRecord, RepositoryFetcherStore, VcsActivityCommit, VcsActivityStore,
+    Database, MirrorKind, RemoteRecord, RepositoryFetcherStore, VcsActivityCommit,
+    VcsActivityStore, VcsAuthorStore,
 };
 use ah_repository_fetcher::{GitFailure, GitFailureKind, MirrorReader, RepositoryFetcher};
 use tracing::{debug, warn};
 
-use crate::count::{CommitFacts, CountedRemote, count, counted_date};
-use crate::file_types::{FILE_TYPE_MAP_VERSION, PathAttributes, file_type};
+use crate::count::{
+    AuthorPolicy, CommitFacts, CountedRemote, UnresolvedAuthor, count, counted_date,
+};
+use crate::file_types::{FILE_TYPE_MAP_VERSION, LINGUIST_ATTRIBUTES, PathAttributes, file_type};
+use crate::forge::ForgeImportSettings;
 use crate::hunks::parse_patch;
+use crate::identity::{FeatureKind, SigningKey, signature_headers, signing_key_of_signature};
 use crate::mailmap::Mailmap;
+use crate::registry::{Registry, read_self_identity};
 use crate::report::{COUNTING_RULES_VERSION, KindCounts, LineCounts, RemoteStatus, Report};
 
 /// The most commits one `git log` of a read names (spec § "Computation and
@@ -77,9 +91,11 @@ const WALK_HORIZON: u64 = 91 * DAY;
 /// A cached commit no counted branch tip reached for this long is dropped.
 const UNREACHED_RETENTION: u64 = 7 * DAY;
 
-/// The engine's settings: the `[vcs-activity-metrics]` keys VAM-M1 reads,
-/// over the approved defaults (counting off, every repository, 2000
-/// commits per pass, 5 minutes between passes).
+/// The engine's settings: the `[vcs-activity-metrics]` keys VAM-M1, VAM-M2
+/// and VAM-M3 read, over the approved defaults (counting off, export off,
+/// every repository and author, 2000 commits per pass, 5 minutes between
+/// passes, series re-recorded every 60 s, 20000 series, unresolved authors
+/// labelled by email, no configured author).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineSettings {
     /// `enabled` (default false).
@@ -92,7 +108,30 @@ pub struct EngineSettings {
     pub max_commits_per_pass: usize,
     /// `min-pass-interval` (default 5 minutes).
     pub min_pass_interval: Duration,
+    /// `export` (default none: nothing leaves the machine).
+    pub export: Vec<ExportSurface>,
+    /// `refresh-interval` (default 60 s).
+    pub refresh_interval: Duration,
+    /// `max-series` (default 20000).
+    pub max_series: usize,
+    /// `unresolved-authors` (default `email`).
+    pub unresolved_authors: UnresolvedAuthors,
+    /// `include-authors` (default `["*"]`).
+    pub include_authors: Vec<String>,
+    /// `exclude-authors` (default none).
+    pub exclude_authors: Vec<String>,
+    /// The `authors` tables: the registry's configuration source (default
+    /// none).
+    pub authors: Vec<ConfiguredAuthor>,
+    /// The forge import's keys (VAM-M4; default off).
+    pub forge_import: ForgeImportSettings,
 }
+
+/// The default `max-series` (spec § "Cardinality").
+pub const DEFAULT_MAX_SERIES: usize = 20_000;
+
+/// The default `refresh-interval` (spec § "Freshness").
+pub const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 impl Default for EngineSettings {
     fn default() -> Self {
@@ -102,6 +141,14 @@ impl Default for EngineSettings {
             exclude_repos: Vec::new(),
             max_commits_per_pass: 2000,
             min_pass_interval: Duration::from_secs(5 * 60),
+            export: Vec::new(),
+            refresh_interval: DEFAULT_REFRESH_INTERVAL,
+            max_series: DEFAULT_MAX_SERIES,
+            unresolved_authors: UnresolvedAuthors::Email,
+            include_authors: vec!["*".to_string()],
+            exclude_authors: Vec::new(),
+            authors: Vec::new(),
+            forge_import: ForgeImportSettings::default(),
         }
     }
 }
@@ -116,6 +163,14 @@ impl EngineSettings {
         for (key, patterns) in [
             ("vcs-activity-metrics.include-repos", &self.include_repos),
             ("vcs-activity-metrics.exclude-repos", &self.exclude_repos),
+            (
+                "vcs-activity-metrics.include-authors",
+                &self.include_authors,
+            ),
+            (
+                "vcs-activity-metrics.exclude-authors",
+                &self.exclude_authors,
+            ),
         ] {
             for pattern in patterns {
                 if let Err(error) = glob::Pattern::new(pattern) {
@@ -137,7 +192,20 @@ impl EngineSettings {
                 .max_commits_per_pass
                 .map_or(self.max_commits_per_pass, |bound| bound as usize),
             min_pass_interval: settings.min_pass_interval.unwrap_or(self.min_pass_interval),
+            export: settings.export.clone().unwrap_or(self.export),
+            refresh_interval: settings.refresh_interval.unwrap_or(self.refresh_interval),
+            max_series: settings.max_series.map_or(self.max_series, |bound| bound as usize),
+            unresolved_authors: settings.unresolved_authors.unwrap_or(self.unresolved_authors),
+            include_authors: settings.include_authors.clone().unwrap_or(self.include_authors),
+            exclude_authors: settings.exclude_authors.clone().unwrap_or(self.exclude_authors),
+            authors: settings.authors.clone().unwrap_or(self.authors),
+            forge_import: self.forge_import.with_config(settings),
         }
+    }
+
+    /// Whether the series go to the daemon's OTLP exporter.
+    pub fn exports_otlp(&self) -> bool {
+        self.export.contains(&ExportSurface::Otlp)
     }
 }
 
@@ -178,6 +246,8 @@ struct EngineState {
     walks: HashMap<RemoteKey, Walk>,
     /// Every remote of the model the last pass considered, counted or not.
     considered: HashSet<RemoteKey>,
+    /// The authors the last pass could not resolve (for the forge import).
+    unresolved: Vec<UnresolvedAuthor>,
 }
 
 /// The counting engine (module documentation).
@@ -187,6 +257,7 @@ pub struct Engine {
     settings: EngineSettings,
     include: Vec<glob::Pattern>,
     exclude: Vec<glob::Pattern>,
+    authors: AuthorPolicy,
     state: tokio::sync::Mutex<EngineState>,
 }
 
@@ -229,12 +300,18 @@ impl Engine {
     ) -> anyhow::Result<Self> {
         let include = compile(&settings.include_repos)?;
         let exclude = compile(&settings.exclude_repos)?;
+        let authors = AuthorPolicy::new(
+            settings.unresolved_authors,
+            &settings.include_authors,
+            &settings.exclude_authors,
+        )?;
         Ok(Self {
             db,
             fetcher,
             settings,
             include,
             exclude,
+            authors,
             state: tokio::sync::Mutex::new(EngineState::default()),
         })
     }
@@ -333,6 +410,33 @@ impl Engine {
             },
             None => reader,
         })
+    }
+
+    /// The authors the last pass could not resolve, each with a sample
+    /// commit: what the forge import asks about.
+    pub async fn unresolved(&self) -> Vec<UnresolvedAuthor> {
+        self.state.lock().await.unresolved.clone()
+    }
+
+    /// The author registry as a pass builds it (module documentation, step
+    /// 4): the configured authors, the self source read now with the
+    /// fetcher's Git and environment, and the stored rows.
+    pub async fn registry(&self) -> anyhow::Result<Registry> {
+        let settings = self.fetcher.settings();
+        let git = settings.git_program.clone();
+        let environment = settings.base_environment.clone();
+        let own = tokio::task::spawn_blocking(move || read_self_identity(&git, environment))
+            .await
+            .map_err(|error| anyhow::anyhow!("self identity worker failed: {error}"))?;
+        let store = VcsAuthorStore::new(self.db.pool());
+        let authors = store.authors().await?;
+        let features = store.features().await?;
+        Ok(Registry::build(
+            &self.settings.authors,
+            &own,
+            &authors,
+            &features,
+        ))
     }
 
     /// Run one pass at `now` (Unix seconds) and store its report. A pass
@@ -538,11 +642,16 @@ impl Engine {
                 }
             })
             .collect();
-        let counts = count(now, &remotes, &facts);
+        let authors = self.authors.clone().with_registry(Arc::new(self.registry().await?));
+        let counts = count(now, &remotes, &facts, &authors);
         let mut report = Report::from_counts(now, &counts);
+        // The series bound (spec § "Cardinality"): whole pairs, least active
+        // first; the report holds what the export surfaces carry.
+        report.apply_series_bound(self.settings.max_series);
         report.pending.insert("backlog".into(), backlog as u64);
         report.pending.insert("blob_unavailable".into(), unavailable);
         report.skipped.insert("future_date".into(), future.len() as u64);
+        state.unresolved = counts.unresolved.values().cloned().collect();
         report.remotes = statuses;
         cache.store_report(now_signed, &serde_json::to_value(&report)?).await?;
         Ok(report)
@@ -565,6 +674,10 @@ fn facts_of(row: VcsActivityCommit) -> CommitFacts {
         message_digest: row.message_digest_sha256,
         lines: serde_json::from_value(row.lines).unwrap_or_default(),
         skipped: row.skipped,
+        signing_key: match (row.signing_key_kind.as_deref(), row.signing_key) {
+            (Some(kind), Some(value)) => FeatureKind::parse(kind).map(|kind| (kind, value)),
+            _ => None,
+        },
     }
 }
 
@@ -786,8 +899,8 @@ fn patch_ids_of(
     Ok(ids)
 }
 
-/// The `linguist-generated` and `linguist-vendored` attributes of `paths`
-/// in `commit`'s own tree (`git check-attr --source`,
+/// The `linguist-generated`, `linguist-vendored` and `linguist-documentation`
+/// attributes of `paths` in `commit`'s own tree (`git check-attr --source`,
 /// <https://git-scm.com/docs/git-check-attr>).
 fn attributes_of(
     reader: &MirrorReader,
@@ -797,25 +910,20 @@ fn attributes_of(
     let source = format!("--source={commit}");
     let mut attributes = HashMap::new();
     for chunk in paths.chunks(ATTRIBUTE_BATCH) {
-        let mut args: Vec<&str> = vec![
-            "check-attr",
-            "-z",
-            &source,
-            "linguist-generated",
-            "linguist-vendored",
-            "--",
-        ];
+        let mut args: Vec<&str> = vec!["check-attr", "-z", &source];
+        args.extend_from_slice(&LINGUIST_ATTRIBUTES);
+        args.push("--");
         args.extend(chunk.iter().map(String::as_str));
         let output = reader.bytes(&args)?;
         let text = String::from_utf8_lossy(&output);
         let fields: Vec<&str> = text.split('\0').collect();
-        // `-z`: `<path> NUL <attribute> NUL <info> NUL`, two per path, in
-        // the order asked.
+        // `-z`: `<path> NUL <attribute> NUL <info> NUL`, one per attribute
+        // per path, in the order asked.
         for (index, triple) in fields.chunks(3).enumerate() {
             let [_, attribute, info] = triple else {
                 continue;
             };
-            let Some(path) = chunk.get(index / 2) else {
+            let Some(path) = chunk.get(index / LINGUIST_ATTRIBUTES.len()) else {
                 continue;
             };
             let set = *info == "set" || *info == "true";
@@ -823,11 +931,39 @@ fn attributes_of(
             match *attribute {
                 "linguist-generated" => entry.generated |= set,
                 "linguist-vendored" => entry.vendored |= set,
+                "linguist-documentation" => entry.documentation |= set,
                 _ => {}
             }
         }
     }
     Ok(attributes)
+}
+
+/// The signing key of each of `commits` from its own signature header
+/// (`git log --pretty=raw` prints a commit object's headers as stored,
+/// `gpgsig` included, <https://git-scm.com/docs/pretty-formats>): parsed,
+/// never verified, and no signature program runs (`--no-show-signature`).
+fn signing_keys_of(
+    reader: &MirrorReader,
+    commits: &[String],
+) -> anyhow::Result<HashMap<String, SigningKey>> {
+    let mut args: Vec<&str> = vec![
+        "log",
+        "--no-walk=unsorted",
+        "--pretty=raw",
+        "--no-show-signature",
+        "--no-decorate",
+        "--no-mailmap",
+    ];
+    args.extend(commits.iter().map(String::as_str));
+    args.push("--");
+    let raw = reader.bytes(&args)?;
+    Ok(signature_headers(&String::from_utf8_lossy(&raw))
+        .into_iter()
+        .filter_map(|(commit, header)| {
+            header.and_then(|text| signing_key_of_signature(&text)).map(|key| (commit, key))
+        })
+        .collect())
 }
 
 /// The cache row of one logged commit.
@@ -837,6 +973,7 @@ fn row_of(
     patch_id: Option<String>,
     lines: LineCounts,
     skipped: Option<&str>,
+    signing_key: Option<&SigningKey>,
     now: i64,
 ) -> VcsActivityCommit {
     VcsActivityCommit {
@@ -854,6 +991,8 @@ fn row_of(
         skipped: skipped.map(str::to_string),
         cached_at: now,
         last_reached_at: now,
+        signing_key_kind: signing_key.map(|(kind, _)| kind.as_str().to_string()),
+        signing_key: signing_key.map(|(_, value)| value.clone()),
     }
 }
 
@@ -870,6 +1009,7 @@ fn read_batch(
         .filter(|one| one.parents <= 1)
         .map(|one| one.commit.as_str())
         .collect();
+    let signing_keys = signing_keys_of(reader, commits)?;
     let patch_ids = match patch_ids_of(reader, &changes) {
         Ok(ids) => ids,
         // A single commit whose -U3 patch is too large but whose zero-context
@@ -903,7 +1043,13 @@ fn read_batch(
         }
         let patch_id = patch_ids.get(&one.commit).cloned();
         reads.push(Read::Row(Box::new(row_of(
-            org_id, one, patch_id, lines, None, now,
+            org_id,
+            one,
+            patch_id,
+            lines,
+            None,
+            signing_keys.get(&one.commit),
+            now,
         ))));
     }
     Ok(reads)
@@ -924,19 +1070,25 @@ fn read_commits(reader: &MirrorReader, commits: &[String], org_id: &str, now: u6
             reads
         }
         Err(error) if too_large(&error) => match log_of(reader, commits, false) {
-            Ok(logged) => logged
-                .iter()
-                .map(|one| {
-                    Read::Row(Box::new(row_of(
-                        org_id,
-                        one,
-                        None,
-                        LineCounts::default(),
-                        Some("diff_too_large"),
-                        now,
-                    )))
-                })
-                .collect(),
+            Ok(logged) => {
+                // The signature header is small; a commit whose diff is too
+                // large keeps its signing key.
+                let signing_keys = signing_keys_of(reader, commits).unwrap_or_default();
+                logged
+                    .iter()
+                    .map(|one| {
+                        Read::Row(Box::new(row_of(
+                            org_id,
+                            one,
+                            None,
+                            LineCounts::default(),
+                            Some("diff_too_large"),
+                            signing_keys.get(&one.commit),
+                            now,
+                        )))
+                    })
+                    .collect()
+            }
             Err(error) => commits
                 .iter()
                 .map(|commit| Read::Unavailable(commit.clone(), format!("{error:#}")))

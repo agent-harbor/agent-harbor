@@ -1634,6 +1634,7 @@ pub(crate) async fn load_handoffs(
         } else {
             query.limit
         }),
+        any_session_of_reference: false,
     };
     let notifications = store
         .list_notifications(org_id, &handoff_recipient(org_id), &filters)

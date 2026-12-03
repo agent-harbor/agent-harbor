@@ -1,0 +1,133 @@
+#+TITLE: Negotiated Access Standard Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: The standard is approved 2026-12-01 by ZK (drop-in package); decisions NS1 to NS7 are written in. Nothing is built; the broker half is M15 and M16 of the Department SaaS Connectors plan.
+  :last_updated: 2026-12-01
+  :current_milestone: NM1
+  :executive_summary: A vendor-neutral open standard: services offer action-and-resource scopes, each action with a required risk tag, and narrowing by API; a broker holds the full credential and narrows it for a session and on request, negotiated like sudo; a service that does not conform is served by a broker-issued credential; a held, approve and resume exchange covers the per-call decisions. Agent Harbor's broker implements it.
+  :status: planned
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Publish the Negotiated Access Standard, a reference implementation and conformance kits for services, brokers and tools, so that stock tools run with narrowed credentials and no per-call gate.
+  :related_specs: [[file:../specs/Negotiated-Access-Standard.md][Negotiated-Access-Standard.md]], [[file:../specs/Department-SaaS-Connectors.md][Department-SaaS-Connectors.md]], [[file:../specs/Connector-Credential-Matrix.md][Connector-Credential-Matrix.md]], [[file:../specs/Sandboxing/Sudo-Broker.md][Sudo-Broker.md]]
+  :END:
+
+  Implementation tracker for specs/Negotiated-Access-Standard.md. Proposed
+  2026-12-01 from the operator's directions of that day: a
+  lightweight standard of granular scopes and attenuation, with our broker
+  implementing it for a service that does not. Every Spec Changes entry is
+  approved 2026-12-01 by ZK (drop-in package). Milestone ids here are NM1 to NM5; N0 to N3 are the standard's levels.
+
+* Milestones
+
+** NM1: Specification approved and schemas published
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [X] The operator's rulings on decisions NS1 to NS7 are written into specs/Negotiated-Access-Standard.md (2026-12-01, relayed by fm-mgr).
+    - [ ] JSON Schemas for the scope entry, the access request and its three answers, the held-request body and the tool declarations are published beside the spec.
+
+*** Verification
+    - test_name: test_nas_schemas_accept_the_spec_examples_and_refuse_their_mutations
+      file: crates/negotiated-access/tests/schemas.rs
+      description: Every example JSON of the specification validates against its schema, and a mutation of each (an action without a risk tag, a resource pattern that crosses a tenant, a missing idempotency key) is refused.
+      status: pending, not written yet
+
+*** Spec Changes
+    - spec: specs/Negotiated-Access-Standard.md
+      sections: the whole document
+      summary: New vendor-neutral specification.
+      commits: none yet (proposed 2026-12-01 on branch gated-dropin)
+      approval: _Approved 2026-12-01 by ZK (drop-in package)._
+
+** NM2: Reference library, fixture service and fixture tool
+   :PROPERTIES:
+   :status: planned
+   :depends_on: NM1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] A Rust library `negotiated-access` with the wire types, the scope subset check, the access-request client and the held-request client, and a fixture broker.
+    - [ ] A fixture service at each of levels N0 to N3 and a fixture stock command-line tool.
+    - [ ] Bindings for Python and TypeScript.
+
+*** Verification
+    - test_name: test_nas_scope_issuance_is_always_a_subset
+      file: crates/negotiated-access/tests/subset.rs
+      description: Every issuance by the fixture broker, and every narrowing by the N3 fixture service, is a subset of its parent, of the ceiling and of the approval; a request that widens is refused at both.
+      status: pending, not written yet
+    - test_name: test_nas_hold_approve_resume_is_exactly_once
+      file: crates/negotiated-access/tests/exchange.rs
+      description: A held request answers 428; the identical re-send is held again with no second proposal; approval runs it once; a repeat returns the recorded outcome; another payload under the same key is refused.
+      status: pending, not written yet
+    - test_name: test_nas_tool_without_a_broker_behaves_as_today
+      file: crates/negotiated-access/tests/no_broker.rs
+      description: With the endpoint variable unset or empty the fixture tool makes no call and its output and exit status are unchanged; set and unreachable, a write is refused and a read proceeds.
+      status: pending, not written yet
+
+** NM3: Conformance kits
+   :PROPERTIES:
+   :status: planned
+   :depends_on: NM2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Language-neutral vectors for each requirement of the vendor side (R1 to R6), the broker and the optional tool declarations.
+    - [ ] A service kit, a broker kit and a tool kit that report pass or fail per rule and level.
+
+*** Verification
+    - test_name: test_nas_service_kit_grades_the_fixture_services_by_level
+      file: crates/negotiated-access-conformance/tests/service_kit.rs
+      description: The kit grades the four fixture services N0 to N3 correctly, and a service whose narrowed credential can exceed its parent, or whose revoked parent leaves a child alive, fails the named requirement.
+      status: pending, not written yet
+    - test_name: test_nas_broker_kit_passes_the_reference_broker_and_fails_a_broken_one
+      file: crates/negotiated-access-conformance/tests/broker_kit.rs
+      description: The reference broker passes; one that widens a request, holds a credential in the sandbox, re-sends an ambiguous call or answers an unmapped request as in scope fails the named rules.
+      status: pending, not written yet
+
+** NM4: Agent Harbor as the reference broker
+   :PROPERTIES:
+   :status: planned
+      :depends_on: NM2, M15, M16
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Agent Harbor's broker passes the broker kit at every level it claims, Path V for the services at N3 and Path B for the rest.
+    - [ ] The optional tool declarations read in place of a map (MCP `_meta`, the CLI manifest) with the strictest-wins rule.
+
+*** Verification
+    - test_name: test_nas_stock_tool_runs_with_a_negotiated_credential
+      file: crates/ah-cli/tests/nas_host.rs
+      description: A stock CLI against a fixture service in a real launched session: pre-approved reads run, a write is refused with an insufficient_scope challenge, the agent requests access, the operator approves, and the same stock command then succeeds with no per-call gate.
+      status: pending, not written yet
+    - test_name: test_nas_declaration_can_only_tighten
+      file: crates/ah-cli/tests/nas_host.rs
+      description: A tool declaring a lower class than the broker's own map is gated by the stricter, and the mismatch is recorded.
+      status: pending, not written yet
+
+** NM5: First adopters and a neutral home
+   :PROPERTIES:
+   :status: planned
+   :depends_on: NM3
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] One service we do not operate is asked to implement the vendor requirements, and one command-line tool to adopt the optional declarations; their results are recorded here.
+    - [ ] The specification, schemas, kits and library move to the home chosen by decision NS1.
+
+*** Verification
+    - test_name: test_nas_adopter_service_is_graded_by_the_kit
+      file: crates/negotiated-access-conformance/tests/adopters.rs
+      description: The adopting service is graded by the service kit and its level and the gaps recorded; a tool wrapped with the reference shim passes the tool kit.
+      status: pending, not written yet

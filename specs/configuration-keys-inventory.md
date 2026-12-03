@@ -1,5 +1,7 @@
 # Configuration Keys Inventory
 
+<!-- cspell:words openpgp -->
+
 This document contains a comprehensive inventory of all configuration keys mentioned across Agent Harbor specifications, organized by subsystem/crate based on Repository-Layout.md.
 
 ## Inventory Methodology
@@ -158,7 +160,7 @@ path unavailable (the default, unchanged behavior).
 
 Configuration keys (under the `[manager]` section):
 
-- `manager.auto-answer` (array of enum strings: `questions`|`permissions`|`feedback`|`product-decisions`|`safety-prompts`|`all`|`none`) - Which classes of interaction Agent Harbor answers automatically (via the Manager) instead of asking a human. Compiled into the Manager's `ConsentBoundary`, except `safety-prompts`, which maps to no boundary flag.
+- `manager.auto-answer` (array of enum strings: `questions`|`permissions`|`feedback`|`product-decisions`|`safety-prompts`|`continue`|`all`|`none`) - Which classes of interaction Agent Harbor answers automatically (via the Manager) instead of asking a human. Compiled into the Manager's `ConsentBoundary`, except `safety-prompts`, which maps to no boundary flag.
   - **CLI**: `--auto-answer <comma-set>` · **Env**: `AH_AUTO_ANSWER` · **REST**: `manager.autoAnswer` on `CreateTaskRequest`
   - **Default**: engine-derived, applied after merge — `all` for engines `agent-harbor`/`manager-harness`, `none` for `native`. Since `all` excludes `safety-prompts`, no default turns that category on.
   - **Sources**: Configuration.md ("[manager] Section"), Agent-Question-Automation.md ("Answering Policy"), Manager-Agent.md ("Manager Decision-Making and Autonomy"), Agent-Safety-Prompts.md ("Auto-accepting safety prompts")
@@ -217,6 +219,7 @@ Configuration keys (under the `[import]` section), read by `ah session import --
 - `import.concurrency` (integer 1-16, default 2) - Sessions converted and uploaded at once.
 - `import.max-upload-bytes-per-second` (integer, default 4194304; 0 unlimited) - The upload rate limit.
 - `import.low-priority` (bool, default `true`) - Idle IO class and lowered CPU priority.
+- `import.conversion-time-limit-secs` (integer, default 600; 0 no limit) - The longest one session's conversion may take; a session still converting then is reported unconvertible and retried by a later run.
 - **Sources**: Configuration.md ("`[import]` Section"), Fleet-Session-Archive.md (§3 "Bulk import")
 
 **Subsystem Config Type**: `ImportConfig`
@@ -279,7 +282,7 @@ Precedence: for ordinary resolution the standard layer precedence applies (CLI/`
 
 **Primary Crates**: `ah-config-types`, `ah-execution-profiles`, `ah-cli`, `ah-rest-server`
 
-- `execution-profiles.<name>.*` — a shared [execution profile](Execution-Profiles.md): `workspace`, `snapshot-preference`, `projects`, `repositories`, `repository-source`, `workspace-path`, `sandbox-profile`, `sandbox`, `sudo`, `secret-shielding`, `starting-point`, `working-copy-mode`, `agent`, `model`, `agents`, `task-executor`, `extras`, `auto-answer`, `workspace-template`, `capabilities`, `credential-refs`, `tools.*`, `network`, `allow-lower-tier-sandbox`, `allow-wildcard-egress`, `runtime`, `executor.*`, `budget`, `max-runtime`, `delivery`, `sub-sessions`, `description`. Merged field by field across layers (including the `execution-profiles` database fragment): `repositories`, `capabilities`, `credential-refs` and the `tools` lists are **grants**, intersected across every contributing layer and never unioned; `network`, `budget`, `max-runtime` and the permission flags narrow; executor requirements accumulate. No `concurrency` key.
+- `execution-profiles.<name>.*` — a shared [execution profile](Execution-Profiles.md): `workspace`, `snapshot-preference`, `projects`, `repositories`, `repository-source`, `workspace-path`, `sandbox-profile`, `sandbox`, `sudo`, `secret-shielding`, `starting-point`, `working-copy-mode`, `agent`, `model`, `agents`, `task-executor`, `extensions` (formerly `extras`, still read with an `ah config` warning), `auto-answer`, `workspace-template`, `capabilities`, `credential-refs`, `tools.*`, `network`, `allow-lower-tier-sandbox`, `allow-wildcard-egress`, `runtime`, `executor.*`, `budget`, `max-runtime`, `delivery`, `sub-sessions`, `description`. Merged field by field across layers (including the `execution-profiles` database fragment): `repositories`, `capabilities`, `credential-refs` and the `tools` lists are **grants**, intersected across every contributing layer and never unioned; `network`, `budget`, `max-runtime` and the permission flags narrow; executor requirements accumulate. No `concurrency` key.
   - **CLI**: `ah execution-profile preview|publish|revision`.
   - **Default**: none.
   - **Sources**: Configuration.md ("`[execution-profiles.<name>]` Sections"), Execution-Profiles.md ("Profile schema", "Merge and narrowing rules")
@@ -495,6 +498,22 @@ Configuration keys (re-read on every scheduler tick):
   configuration only
   - **Sources**: Configuration.md §"`[cloud]` Section", 3rd-Party-Agents/Claude-Code-Web.md
     §"Design: events and waiting states (CLD-M4)"
+- `cloud.preflight.canary-repository` (string `owner/name`, default none) - The GitHub repository
+  the preflight's canary pushes and deletes `claude/canary-<account>` in; unset or malformed fails
+  the `canary` check closed, naming the key. User configuration only
+- `cloud.launch.preflight-max-age`, `cloud.launch.canary-timeout`, `cloud.launch.min-spacing`,
+  `cloud.launch.launch-timeout` (durations, defaults `6h`, `15m`, `20s`, `3m`) - The preflight's
+  validity, the canary's bound, the spacing between launches on a host and one run's bound
+- `cloud.launch.max-in-flight` (integer, default 1), `cloud.launch.max-load` (number, default the
+  logical CPU count) - The host gate's concurrency and load threshold
+- `cloud.launch.clones-dir` (string path, default `<state dir>/cloud-clones`) - The
+  shared clones, one per repository per host
+- `cloud.launch.headroom-floor`, `cloud.launch.session-share` (numbers, defaults `0.05`, `0.003`) -
+  The usage floor and the per-session share of the weekly window
+- `cloud.accounts.<label>` (table `{claude-config-dir, limits-account, headroom-floor,
+session-share}`) - One account the launcher may use, its config dir and its overrides
+  - **Sources**: Configuration.md §"`[cloud]` Section", 3rd-Party-Agents/Claude-Code-Web.md
+    §"Design: preflight, launcher and depletion policy (CLD-M3)"
 
 **Subsystem Config Type**: `CloudConfig`
 
@@ -725,7 +744,7 @@ start` it turns only the detector off (logged with the key).
 `resolve_vcs_activity_metrics`, over the shared machine-wide reader `host_section`); applied to
 `ah_vcs_activity::EngineSettings` by `with_config`, which the REST server's TOML file
 (`[vcs-activity-metrics]`, unknown keys refused) and the daemon's own configuration (`ah-cli`
-`vcs_activity_config`) both use (VAM-M1; approval pending)
+`vcs_activity_config`) both use (VAM-M1, VAM-M2, VAM-M3 and VAM-M4; approved 2026-11-29 by operator, relayed by fm-mgr)
 
 Configuration keys (all security-critical, `TrustedScopesOnly`; `host` scope in the Key scopes
 proposal; the daemon and `ah server start` read the section only from the system, managed and user
@@ -738,15 +757,74 @@ files):
   reads
 - `vcs-activity-metrics.min-pass-interval` (duration, default `5m`, at least `10s`) - Least time
   between passes
+- `vcs-activity-metrics.export` (array of `otlp`, default `[]`; `prometheus` refused until VAM-M5)
+  - Surfaces the series go to (VAM-M2)
+- `vcs-activity-metrics.refresh-interval` (duration, default `60s`, at least `5s`, below `5m`) -
+  Re-recording interval of unchanged exported series (VAM-M2)
+- `vcs-activity-metrics.max-series` (integer at least 1, default `20000`) - Per-author series
+  exported (VAM-M2)
+- `vcs-activity-metrics.unresolved-authors` (`email` | `other` | `drop`, default `email`) - Label of
+  an author no registry entry names (VAM-M2)
+- `vcs-activity-metrics.include-authors` (array of globs, default `["*"]`) - Author labels exported
+  (VAM-M2)
+- `vcs-activity-metrics.exclude-authors` (array of globs, default `[]`) - Author labels never
+  exported (VAM-M2)
+- `vcs-activity-metrics.authors.<key>` (table of `display-name`, `emails`, `openpgp-keys`,
+  `ssh-keys`, `forge-accounts`; default none) - Authors of the registry's configuration source,
+  normalized and checked by `VcsActivityAuthorConfig` (`ConfiguredAuthor`); one templated key
+  `vcs-activity-metrics.authors.*`; layers merge author by author (VAM-M3)
+- `vcs-activity-metrics.forge-import` (bool, default `false`) - The forge import of accounts, public
+  signing keys and the token's verified emails (VAM-M4)
+- `vcs-activity-metrics.forge-import-max-requests` (integer 1 to 5000, default `100`) - Requests one
+  import run sends each forge (VAM-M4)
+- `vcs-activity-metrics.forge-import-github-api-url`, `vcs-activity-metrics.forge-import-gitlab-api-url`
+  (URL, `https://` or loopback `http://`, default the forge's API) - Where each forge's requests and
+  token go (VAM-M4)
+- `vcs-activity-metrics.forge-import-github-token-env`, `-github-token-file`,
+  `vcs-activity-metrics.forge-import-gitlab-token-env`, `-gitlab-token-file` (variable name, or
+  absolute or `~/` path; default none) - Each forge's token reference (`TokenReference`), at most one
+  of the pair, the pair replaced whole by a higher layer (VAM-M4)
   - **Sources** (all keys): Configuration.md §"`[vcs-activity-metrics]` Section",
     VCS-Activity-Metrics.md § "Configuration"
 
 A malformed or out-of-range value stops the standalone REST server; in the daemon and `ah server
 start` it turns only the consumer off (logged with the key). A multi-tenant server refuses
-`enabled = true`.
+`enabled = true` and `forge-import = true`.
 
 **Subsystem Config Type**: `VcsActivityMetricsConfig` → `VcsActivityMetricsSettings` →
 `EngineSettings` (`ServerConfig::vcs_activity_metrics`)
+
+### 6j. Session Supervision (ah-session-supervision, ah-cli, ah-tui crates)
+
+**Primary Crate**: `ah-session-supervision` (`runner_settings::RunnerSupervisionSettings`:
+parsing, bounds and the runner flags); the daemon reads the `host` keys in `ah-cli`
+(`daemon::supervision_settings`) and hands them to each runner it starts as `ah agent record`
+flags (`ah-tui` `RecordArgs`); `supervision.launch` is read by `ah-cli`
+(`supervised_cli_launch`). Spec: Configuration.md § "`[supervision]` Section",
+Agent-Session-Supervision.md §3.2 and §3.3 (operator decision 2026-11-26).
+
+Configuration keys:
+
+- `supervision.launch` (boolean, default `false`; scope `task`; flag `--supervised`) - Launch a
+  direct launcher's session through the daemon's supervised launch. Test:
+  `supervised_cli_launch::tests::the_launch_key_is_read_as_a_boolean`
+- `supervision.report-spool` (boolean, default `false`; scope `host`; runner flag
+  `--report-spool`) - Spool runner reports to disk
+- `supervision.report-spool-max-bytes` (integer, default `65536`; scope `host`; runner flag
+  `--report-spool-max-bytes`) - The spool's cap, 4096 to 16777216
+- `supervision.report-spool-dir` (absolute path, default beside the runner manifest; scope
+  `host`; runner flag `--report-spool-dir`) - Where spool files live
+- `supervision.heartbeat-interval` (duration, default `5s`; scope `host`; runner flag
+  `--heartbeat-interval`) - Heartbeat cadence, 1 s to 30 s
+- `supervision.stale-after` (duration, default three intervals; scope `host`; no flag) - When a
+  runner is stale, at least two intervals and under 120 s
+- `supervision.report-spool-retention` (duration, default `7d`; scope `host`; no flag) - Age
+  after which rehydration removes an undelivered spool of a terminal session (manager
+  decision 2026-11-26, not yet seen by the operator)
+
+Tests of the `host` keys: `runner_settings::tests` (defaults, each key, `ah config set` strings,
+bounds, the flag round trip) and `ah-cli` `daemon::supervision_settings::tests`. Not a key: the
+runner's `--execution-epoch`, the daemon-to-runner hand-off of the launch fence's epoch.
 
 ### Fleet Configuration
 
@@ -791,8 +869,19 @@ Configuration keys:
   (never from a repository, workspace or database layer)
   - **Sources**: Configuration.md §"`[llm-proxy]` Section (server)", Remote-LLM-Proxy-Trust.md
     §"Device authentication" (decision Q29), REST-Service/API.md §"Remote LLM Proxy"
+- `llm-proxy.persist-usage` (boolean, default `false`) - Commit each usage record the remote
+  proxy posts as a database row before answering the post, so a hub restart loses none; off,
+  the records are kept in memory only. A highly available hub needs it on. Read from the same
+  layers as `llm-proxy.allow-plain-http`
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section (server)", LLM-Request-Capture.md
+    LRC-AREQ7, REST-Service/API.md §"Remote LLM Proxy" (`POST /api/v1/llm-proxy/usage`)
+- `llm-proxy.usage-retention-days` (integer ≥ 1, default 30) - With `persist-usage` on, the days
+  a stored usage record is kept after it was written
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section (server)", LLM-Request-Capture.md
+    LRC-AREQ7
 
-**Subsystem Config Type**: `TomlLlmProxyConfig` → `ServerConfig::llm_proxy_allow_plain_http`
+**Subsystem Config Type**: `TomlLlmProxyConfig` → `ServerConfig::llm_proxy_allow_plain_http`,
+`ServerConfig::llm_proxy_persist_usage`, `ServerConfig::llm_proxy_usage_retention_days`
 
 - `usage-summary.keep-alive-millis` (integer, default `15000`, positive) - Retained for existing
   configuration files; it has no effect since the usage-summary stream was removed.

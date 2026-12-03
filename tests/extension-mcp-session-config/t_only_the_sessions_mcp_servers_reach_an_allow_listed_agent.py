@@ -432,7 +432,7 @@ def t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent() -> int:
             # allow, so a planted server that starts can leave its marker.
             "sandbox": {"allow-network": False, "allow-escape": False, "containers": False, "vm": False,
                         "allow-kvm": False},
-            "extras": {"with": [EXTENSION]},
+            "extensions": {"with": [EXTENSION]},
         }
         if case == "allowlisted":
             task["allowedTools"] = ["Read", "mcp__probe__probe"]

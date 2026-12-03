@@ -31,7 +31,9 @@
 //! level-triggered semantics rather than introducing a second mechanism:
 //! appending a kind already present for the same correlation **updates the
 //! existing entry in place** instead of adding a second one, so a
-//! condition that persists costs one line, not one per pass.
+//! condition that persists costs one line, not one per pass.  Only an entry
+//! that still stands is updated so; a withdrawn one is not revived (below,
+//! "A condition that returns is a new entry").
 //!
 //! The update **keeps the entry's id**.  An earlier revision re-keyed it to
 //! the tail of the id sequence, reasoning that a reader which had already
@@ -58,6 +60,23 @@
 //!   * a **material change** — the condition ceasing to hold — is a
 //!     retraction, which *is* a new event with a new id, and so does reach
 //!     a reader that already acted (next section).
+//!
+//! ## A condition that returns is a new entry
+//!
+//! The in-place refresh applies to a **standing** entry only.  Once an entry
+//! has been withdrawn ([`AgentEventQueue::retract`]) its condition is over,
+//! and a later append of the same kind and correlation is the condition
+//! **returning**: a fresh entry at the tail, with a new id.  The withdrawn
+//! entry gives up its correlation to it (as a replaced entry does) and
+//! otherwise stays as it was — withdrawn, with its one retraction event.
+//!
+//! Refreshing the withdrawn row instead — clearing its `retracted` flag where
+//! it sits — was the earlier behaviour, and a real session showed what it
+//! costs: a `thinking.stall` withdrawn at 12:24 came back and was re-armed
+//! at id 1, behind the attached reader's cursor, so the reader was never told
+//! it held again; when it cleared at 13:22 the reader was told, a second
+//! time, that event 1 no longer held
+//! (`specs/Agent-Notification-Channel.md` § "The sink", HMSG4).
 //!
 //! ## A deletion notice is final
 //!
@@ -419,7 +438,11 @@ impl AgentEventQueue {
     }
 
     /// Append `event` to `session_id`'s queue, or update the existing
-    /// entry when `event.correlation_id` already has one for this kind.
+    /// entry when `event.correlation_id` already has a **standing** one for
+    /// this kind. An entry for the correlation that was withdrawn is not
+    /// revived: `event` is a new entry at the tail, and the withdrawn one
+    /// releases the correlation to it (module docs, "A condition that
+    /// returns is a new entry").
     ///
     /// Returns the stored event, including the id the queue assigned.
     pub async fn append(
@@ -480,11 +503,19 @@ impl AgentEventQueue {
             // "Monotonic ids").  `supersedes` is kept too: on an entry that
             // replaced another (`supersede`) it is what tells a reader of the
             // replaced line that it no longer stands.
+            //
+            // Only a **standing** entry is refreshed.  A withdrawn one is
+            // over: re-arming it where it sits would put the returning
+            // condition behind every cursor that already passed it, so a live
+            // reader would never be told it holds again, and the next
+            // withdrawal would be a second retraction of the same id (module
+            // docs, "A condition that returns is a new entry").
             assigned = sqlx::query_as(
                 "UPDATE agent_session_events \
                  SET ts = ?, severity = ?, source = ?, summary = ?, follow_up = ?, \
-                     trust = ?, retracted = 0 \
+                     trust = ? \
                  WHERE org_id = ? AND session_id = ? AND kind = ? AND correlation_id = ? \
+                   AND retracted = ? \
                    AND (source <> ? OR ? = ?) \
                  RETURNING id, supersedes",
             )
@@ -498,6 +529,7 @@ impl AgentEventQueue {
             .bind(session_id)
             .bind(event.kind.as_str())
             .bind(correlation_id)
+            .bind(RETRACTED_NO)
             // A deletion notice is final (module docs): only another one
             // refreshes it.
             .bind(SESSION_DELETION_SOURCE)
@@ -535,6 +567,27 @@ impl AgentEventQueue {
                     tx.commit().await?;
                     return row_to_event(&kept);
                 }
+            }
+            // Nothing standing was refreshed, but a withdrawn entry may still
+            // hold the correlation (a replaced one has already released it,
+            // `supersede`).  It releases it now, as a replaced entry does, so
+            // the unique `(org_id, session_id, kind, correlation_id)` index
+            // admits the returning condition as a fresh row at the tail.  The
+            // withdrawn entry keeps its id, its `retracted` flag and its one
+            // retraction event, so retracting it again still adds nothing.
+            if assigned.is_none() {
+                sqlx::query(
+                    "UPDATE agent_session_events SET correlation_id = NULL \
+                     WHERE org_id = ? AND session_id = ? AND kind = ? AND correlation_id = ? \
+                       AND retracted <> ?",
+                )
+                .bind(org_id)
+                .bind(session_id)
+                .bind(event.kind.as_str())
+                .bind(correlation_id)
+                .bind(RETRACTED_NO)
+                .execute(&mut *tx)
+                .await?;
             }
         }
 

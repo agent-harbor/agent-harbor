@@ -270,7 +270,7 @@ async fn provider_with_limit_headers(dir: &Path) -> (ProviderSim, i64) {
 
 /// Every family `serve-remote` exports (`specs/Remote-LLM-Proxy.md`
 /// § Metrics), without the prefix.
-const SERVE_REMOTE_FAMILIES: [&str; 50] = [
+const SERVE_REMOTE_FAMILIES: [&str; 53] = [
     "requests_total",
     // The cold-cache classifier's class counter (LOSS-AREQ4, LSM8): written
     // from the first scrape, unlike the three loss families.
@@ -295,6 +295,10 @@ const SERVE_REMOTE_FAMILIES: [&str; 50] = [
     // RUM-AREQ3 (EWS12 S2): the list-price dollars and the unpriced exchanges.
     "usage_list_price_cost_usd_total",
     "usage_unpriced_exchanges_total",
+    // M6c: the served requests' tokens per account and kind, which the window
+    // meter's weight fit reads (every configured account's four series from
+    // the first scrape).
+    "account_tokens_total",
     // RUM-AREQ4 (EWS12 S3): the API-key rate-limit headroom.
     "account_ratelimit_limit",
     "account_ratelimit_remaining",
@@ -327,6 +331,9 @@ const SERVE_REMOTE_FAMILIES: [&str; 50] = [
     // LOSS-AREQ1: the unspent limits of the windows that ended.
     "account_unspent_limit_loss_ratio_total",
     "account_windows_ended_total",
+    // LOSS-AREQ6: the refresh behind them, which a scrape never waits on.
+    "loss_last_refresh_timestamp_seconds",
+    "loss_history_reads_total",
     // LOSS-AREQ2: the at-risk gauges of the windows that still run.
     "account_unspent_ratio",
     "account_hours_to_reset",

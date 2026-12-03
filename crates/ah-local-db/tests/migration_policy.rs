@@ -68,7 +68,7 @@ const MIGRATION_CHECKSUM_MANIFEST: &str = include_str!("fixtures/migration_check
 /// SHA-384 of `MIGRATION_CHECKSUM_MANIFEST` itself. Appending a migration
 /// changes the manifest, so this constant moves with it in the same commit,
 /// which makes every manifest change a visible, reviewable act.
-const MIGRATION_CHECKSUM_MANIFEST_SHA384: &str = "4d6ab53fb23452e37b966f2ab0bf769082b3211dc2d3b90489ac99fda88b5f2888d7902ff599452273105666bfde93b3";
+const MIGRATION_CHECKSUM_MANIFEST_SHA384: &str = "961ea09f3b9017cb47d8c8d0c851da5536dbef76387d1564f2cc1038098ba03281785be52ef0e1159644ed644e85a563";
 
 /// Repository-relative directories whose `.sql` files the manifest must pin
 /// completely, with the versioning convention their runner expects.
@@ -648,10 +648,17 @@ fn python_hook_computes_the_same_checksums_for_the_real_migration_files() {
         files.extend(sql_files_on_disk(&repository_root, root.path));
     }
     assert!(!files.is_empty());
+    // The pinned roots alone are already tens of KB of relative paths, which
+    // crosses Windows' ~32,767-character CreateProcess command-line limit
+    // when passed as plain argv (`ERROR_FILENAME_EXCED_RANGE` from
+    // `std::process::Command`). `@listfile` is the hook's argparse
+    // `fromfile_prefix_chars` escape: one path per line, read instead of argv.
+    let list_file = log.path().with_extension("filelist.txt");
+    std::fs::write(&list_file, files.join("\n")).expect("write the checksum file list");
     let output = std::process::Command::new("python3")
         .arg(&hook)
         .arg("--checksum")
-        .args(&files)
+        .arg(format!("@{}", list_file.display()))
         .current_dir(&repository_root)
         .reliable_output()
         .expect("run the migrations hook in --checksum mode (python3 must be on PATH)");

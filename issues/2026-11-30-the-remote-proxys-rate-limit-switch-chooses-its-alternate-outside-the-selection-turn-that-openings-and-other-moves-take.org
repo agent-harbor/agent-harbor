@@ -1,0 +1,111 @@
+#+TITLE: The remote proxy's rate-limit switch chooses its alternate outside the selection turn that openings and the other moves take
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 7a089ee96
+  :area: crates/llm-api-proxy/src/remote/injection.rs (RemoteAccounts::alternate_for, RemoteAccounts::rebind, ConnectionInjection::skip_known_limited, ConnectionInjection::decide_replay); specs/Remote-LLM-Proxy-Account-Selection.md § Which account a session gets, step 4
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the account-selection-policy cluster, batch d001), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/Remote-LLM-Proxy-Account-Selection.md= § Which account a session
+  gets, step 4, as amended by =17a43324c= on branch =spec-review-d001=:
+
+  #+begin_quote
+  Unnamed openings are serialized from their selection to their issue, and
+  every move of a live session (a runtime switch's choice of alternate and
+  its re-bind, a lost-account move, an operator switch) takes the same
+  turn, so concurrent openings and moves count each other and neither the
+  cap nor the alternates' admission is overrun under concurrency;
+  #+end_quote
+
+  In the code, an unnamed opening (=server.rs=, the capture-session
+  handler), the lost-account move (=RemoteAccounts::rebind_lost=) and the
+  operator switch (=RemoteAccounts::operator_switch=) each lock
+  =selection_turn=. The rate-limit switch does not: =alternate_for= and
+  =rebind= take no lock, and their five callers in
+  =ConnectionInjection::skip_known_limited= and
+  =ConnectionInjection::decide_replay= take none either.
+
+  When an account reaches its 5-hour window, every session bound to it
+  meets a =429= at about the same moment. Each switch then runs the scored
+  selection with the 5-hour admission of the alternates
+  (=specs/Credentials-Management.md= § Five-hour admission, "What the gate
+  does not touch": "A runtime re-bind after a rate limit applies admission
+  to the alternates") on a snapshot that does not yet hold the other
+  switches, so several sessions can pass the same alternate's gate and
+  overrun its budget while another account had room.
+
+* Expected
+
+  The specification quoted above: the rate-limit switch's choice of
+  alternate and its re-bind run under =selection_turn=, like the other
+  moves and the openings. Switches stay exempt from the concurrency bound
+  (step 5, "moves a live session and is not a new binding").
+
+* Evidence
+
+  Measured by a search of the code at agent-harbor =7a089ee96=
+  (=origin/agents=, 2026-11-30); no program was run.
+
+  #+begin_example
+  $ grep -n "selection_turn" crates/llm-api-proxy/src/remote/injection.rs crates/llm-api-proxy/src/remote/server.rs
+  crates/llm-api-proxy/src/remote/server.rs:850:            selection_turn: tokio::sync::Mutex::new(()),
+  crates/llm-api-proxy/src/remote/server.rs:1772:    let selection_turn = match body.account {
+  crates/llm-api-proxy/src/remote/server.rs:1773:        None => Some(shared.accounts.selection_turn.lock().await),
+  crates/llm-api-proxy/src/remote/server.rs:1829:    drop(selection_turn);
+  crates/llm-api-proxy/src/remote/injection.rs:3148:    pub(crate) selection_turn: tokio::sync::Mutex<()>,
+  crates/llm-api-proxy/src/remote/injection.rs:3464:        let _turn = self.selection_turn.lock().await;
+  crates/llm-api-proxy/src/remote/injection.rs:3597:        let _turn = self.selection_turn.lock().await;
+  crates/llm-api-proxy/src/remote/injection.rs:5994:            selection_turn: tokio::sync::Mutex::new(()),
+  crates/llm-api-proxy/src/remote/injection.rs:6420:            selection_turn: tokio::sync::Mutex::new(()),
+  $ grep -n "fn rebind_lost\|fn operator_switch\|fn rebind(\|fn alternate_for" crates/llm-api-proxy/src/remote/injection.rs
+  3457:    async fn rebind_lost(
+  3512:    fn rebind(&self, session: &CaptureSession, to: &str, from: &str, reason: SwitchReason) {
+  3531:    async fn alternate_for(
+  3588:    pub(crate) async fn operator_switch(
+  $ grep -n "alternate_for(" crates/llm-api-proxy/src/remote/injection.rs
+  3531:    async fn alternate_for(
+  4248:                .alternate_for(&self.session, std::slice::from_ref(&account))
+  4302:        match self.accounts.alternate_for(&self.session, std::slice::from_ref(&account)).await {
+  4549:                    self.accounts.alternate_for(&self.session, &history.tried).await
+  4584:            let Some(alternate) = self.accounts.alternate_for(&self.session, &history.tried).await
+  4601:        let alternate = self.accounts.alternate_for(&self.session, &history.tried).await;
+  #+end_example
+
+  The two locks at 3464 and 3597 are inside =rebind_lost= (3457) and
+  =operator_switch= (3588). The callers at 4248 and 4302 are in
+  =skip_known_limited= (4232), those at 4549, 4584 and 4601 in
+  =decide_replay= (4407); no =selection_turn= appears in either function.
+
+  An independent reader (a fresh sub-agent given only the claim and the
+  repository) upheld the claim in part: the serialization gap holds, and
+  the harm is to the 5-hour admission of the alternates, not to the
+  concurrency cap, from which switches are exempt by design. The record
+  states it that way.
+
+  Searched =issues/= (live and history) for =selection_turn=,
+  =alternate_for=, =serialized= and =rebind=: no record of this defect.
+
+* Related
+
+  - [[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]] § Which account a session gets (step 4); § Runtime switching and wait-out.
+  - [[file:../specs/Credentials-Management.md][Credentials-Management.md]] § Five-hour admission, "What the gate does not touch".
+
+* Confirmation
+
+  Demonstrated by the code search under * Evidence against the amended
+  step 4. The regression test the fix owes, in =crates/llm-api-proxy/tests/=
+  beside =remote_account_selection_admission.rs=: three accounts A, B and C
+  where B's 5-hour gate admits exactly one more session and C admits
+  several; four capture sessions on A receive a =429= with a far reset at
+  once (a barrier releases their replays together). Assert that at most
+  one of them is re-bound to B and the rest to C. Today the four switches
+  can all pass B's gate on the same snapshot. Control: four concurrent
+  unnamed openings with A excluded, which the existing turn already
+  serializes (at most one on B).

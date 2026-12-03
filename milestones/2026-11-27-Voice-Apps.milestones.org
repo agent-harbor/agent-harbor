@@ -1,0 +1,542 @@
+#+TITLE: Voice Apps Milestones
+
+* Document
+  :PROPERTIES:
+  :status: active
+  :manager: @voice-mgr
+  :last_updated: 2026-11-27
+  :current_milestone: VA-S1
+  :next_steps: 2026-11-28: D23 done (question 4 § 4.2 observed: Kodi's CECActivateSource alone takes over the screen through the TX-RZ50, also out of a TV app). Question 5 answers (2026-11-27) applied to Voice-Apps.md: D10 (a) with tap-only escalation and proposal cards to one device at a time; D18 nested triggers with echo cancellation on the endpoint; Health with the outage grouping and a 5-minute deaf window. Pending: D4 and D19 (question 3). Next: the operator's D22 lock-down with the keymap (voice-apps-d22-keymap.md); seal the TV pairing key into infra; ask voice-mgr to clear VA-S4 (Inbound-Agent-Policies, now unblocked by D10) and VA-S6 with their owners; VA-P1 once its thresholds are approved. Microphones (question 6, 2026-11-28): the RØDE NT-USB Mini on the living-room Pi is listed by arecord -l as a USB Audio capture device with no driver (2026-11-28), so the Pi can be the living-room endpoint; the endpoint service and software echo cancellation on it come to the operator as short questions; recordings are made on the phones; the Hollyland LARK is not used.
+  :executive_summary: Trigger-word voice apps: a verified spoken trigger (a Manager name or a phrase such as "…играта на пансион") starts a dictation or a call under a voice app's execution profile, prompt and authority level; ambient (always-on) input never carries the user's full authority; voice endpoints (phones, TVs as screen and speaker, small boards) pair with the hub; voice apps ship as Extensions with an optional, approved setup prompt. The pilot is Пансион, a pretend classroom in Bulgarian in which the agent speaks three toys in their own voices, built as a real Extension on product surfaces only, with child-audience protections (no fleet authority, data stays home, strictest retention, a content gate, parental gating).
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: The operator (2026-11-27): trigger words that enter agent-driven voice apps and games, each leading to a voice session on a particular executor, sandbox/workspace profile and system prompt, some of them calls (talker + brain); a 30 s rolling buffer, transcribed and verified by rules or a prompted agent when a trigger is spotted; ambient vs explicit voice input with restricted authority for always-on microphones; speaker gating for accidental input and parental control; voice endpoints (a webOS TV, old phones); voice apps distributed as marketplace Extensions with a setup prompt an agent carries out.
+  :related_specs: [[file:../specs/Voice-Activation.md][Voice-Activation.md]], [[file:../specs/Voice-Channel.md][Voice-Channel.md]], [[file:../specs/Execution-Profiles.md][Execution-Profiles.md]], [[file:../specs/Inbound-Agent-Policies.md][Inbound-Agent-Policies.md]], [[file:../specs/Trigger-Bindings.md][Trigger-Bindings.md]], [[file:../specs/Extensions.md][Extensions.md]], [[file:../specs/Extensions-Marketplace-WebUI.md][Extensions-Marketplace-WebUI.md]], [[file:../specs/Sensitive-Store-Key-Custody.md][Sensitive-Store-Key-Custody.md]], [[file:../specs/Manager-Agent.md][Manager-Agent.md]]
+  :END:
+
+  The proposal, with every spec text old → new and the decisions, is
+  =~/.local/state/voice-mgr/voice-apps-question-2.md= (2026-11-27, voice-apps@voice-mgr; it replaces question 1).
+  None of it is approved yet. The new spec is =specs/Voice-Apps.md=; it does
+  not exist until VA-S1.
+
+  Rules for this plan (voice-mgr's standing rules):
+  - Spec first: each S milestone applies text the operator approved by name, in its own commit, after the owning plan's agreement through voice-mgr.
+  - No microphone is opened and nothing is played in automated runs: =say -o= fixtures only (Daria for Bulgarian).
+  - The TV, the phones and the Raspberry Pi are not touched until the operator approves the step and does the device setup himself.
+  - Thresholds are pre-registered here and approved before a run. Medians are reported with p10 and p90, and host modes are stated per figure.
+  - Recordings of the operator's household, his child's included, are made only with his explicit consent for that run, and they stay on his devices.
+
+  - The pilot uses only the long-term product surfaces (the operator, 2026-11-27), so the product milestones come before it: benches (P) → product (I) → the Пансион Extension and its sessions (X). No child session happens before VA-P9 passes, adult-only sessions are done, and the operator approves the first one on a trusted device.
+
+  The operator's answers to question 2 (2026-11-27) add: the Пансион Extension is private, installed only on his fleet, kept publish-ready in shape but not published (publishing would be a separate campaign); a voice app names its agent and LLM provider for every leg, and Пансион uses only the home GPU inference through the Bulgarian cascade, the brain included; the family's names and forms of address live in the Extension's options, never in this repository.
+
+  Question 4's answers (2026-11-27): no new hardware for now; endpoints are the operator's existing phones, one per room (the toys' room, the kitchen, the bedrooms; Voice-Apps.md § Rooms); D21 (a), screen takeover by eISCP, Kodi's CECActivateSource, then SSAP switchInput with Wake-on-LAN; D22, the operator locks Kodi down himself, keeping his phone remote (question 5 § 2); D23, a watched living-room session, approved for 2026-11-27 (runbook voice-apps-d23-runbook.md, tool PoC/voice-mode/voice-apps/living-room/d23.py). The phone's terminal mode is mobile-pwa's (Phone-PWA.md); the endpoint contract stays here, a split proposed to mobile-pwa through voice-mgr.
+
+  Parallel tracks: specs (VA-S1 → VA-S2…S8); detection (VA-P1 → VA-P2 → VA-P3); gating (VA-P6); the pilot's benches (VA-P8 voices, VA-P9 child safety, VA-P10 turn-taking); product (VA-I1…I9); the pilot (VA-X1 → VA-X2 → VA-X3).
+
+* Milestones
+** VA-S1: Create Voice-Apps.md
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [x] =specs/Voice-Apps.md=, applied 2026-11-27, with D4, D9, D10 and nested triggers marked pending: voice apps, trigger kinds, the trigger pipeline and rolling buffer, the verifier, ambient and explicit input with levels V0-V2 and escalation, speaker gating, voice endpoints and arbitration, the setup flow (question 1 §§ 2-8)
+
+*** Verification
+    - test_name: just lint-specs
+      description: The spec passes the spec linters; every cross-reference resolves; its status line names the approval
+      status: pending
+
+** VA-S2: Amend Voice-Activation.md (always-on is ambient; onset rule for leader triggers only; household enrollment)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: VA-S1
+   :complexity: low
+   :END:
+
+*** Deliverables
+    - [x] Question 2 §§ 9.2-9.3 (the onset rule for leader triggers only; household enrollment, D5), applied 2026-11-27
+    - [ ] Question 2 § 9.1 (always-on input is ambient), now that D4 is decided (approved 2026-11-29 by ZK; Voice-Apps.md § The desktop's always-on Manager wake). The Voice-Activation.md and VUC-W1 text went to VUC, their owner, as an old→new draft via voice-mgr on 2026-11-29 (voice-apps-to-vuc-2026-11-29-va-s2-s3.md § A-B); VUC applies it
+
+*** Verification
+    - test_name: just lint-specs
+      description: The amended sections read as approved, and VUC-W1's deliverable is updated to match D4
+      status: pending
+
+** VA-S3: Amend Voice-Channel.md (non-goals)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: VA-S1
+   :complexity: low
+   :END:
+
+*** Deliverables
+    - [x] Question 2 §§ 9.3-9.4, as decided in D5 and D6, applied 2026-11-27
+
+*** Verification
+    - test_name: just lint-specs
+      description: The non-goals read as approved
+      status: pending
+
+** VA-S4: Amend Inbound-Agent-Policies.md (voice dimensions, voice-ambient and voice-explicit)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VA-S1
+   :complexity: low
+   :END:
+
+   Spec not yet approved: the Inbound-Agent-Policies.md amendment needs its owner's agreement and the operator's approval of the text.
+
+*** Deliverables
+    - [ ] Question 1 § 9.5, with the Inbound-Agent-Policies owner's agreement
+
+*** Verification
+    - test_name: just lint-specs
+      description: The dimensions and built-in policies read as approved
+      status: pending
+
+** VA-S5: Amend Extensions.md ([[voice_apps]], [setup], the voice-app category)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: VA-S1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [x] Question 2 § 9.6 with D7 (a): a general =[setup]= in Extensions.md, citing ah-acq-gaps-mgr's five conditions (APR-AREQ2/6/7-10, SITE-AREQ2-4, SP4; reply of 2026-11-27); =[[voice_apps]]= and the =voice-app= category; applied 2026-11-27
+
+*** Verification
+    - test_name: just lint-specs
+      description: The manifest fields, the part kind and the setup rule read as approved
+      status: pending
+
+** VA-S6: Amend Trigger-Bindings.md (the voice source)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VA-S1
+   :complexity: low
+   :END:
+
+   Spec not yet approved: the Trigger-Bindings.md amendment needs its owner's agreement and the operator's approval of the text.
+
+*** Deliverables
+    - [ ] Question 1 § 9.7
+
+*** Verification
+    - test_name: just lint-specs
+      description: The source row reads as approved
+      status: pending
+
+** VA-S7: Spec fixes found by the prototypes
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VA-P1 VA-P2 VA-P3
+   :complexity: low
+   :END:
+
+   Spec not yet approved: each fix is drafted old → new and approved before it is applied.
+
+*** Deliverables
+    - [ ] Each gap the P milestones find, drafted old → new and approved before it is applied
+      2026-11-30: § Arbitration, the window opens when the first hit reaches the hub (found by VA-P3); approved by ZK (voice-apps q9), applied in 17be140b29
+
+*** Verification
+    - test_name: just lint-specs
+      description: Every applied change names its approval
+      status: pending
+
+** VA-S8: Amend Voice-Channel.md (characters within the single mind)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: VA-S1
+   :complexity: low
+   :END:
+
+*** Deliverables
+    - [x] Question 2 § 9.8, applied 2026-11-27
+
+*** Verification
+    - test_name: just lint-specs
+      description: The single-mind rule names characters as voices of the one call
+      status: pending
+
+** VA-S9: Nested triggers and task switching (Voice-Apps.md)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: VA-S1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [x] The design of voice-apps question 3 § 4.2 (D18, with echo cancellation on the endpoint) and the D10 levels, applied 2026-11-28 after the operator's question 5 answers
+    - [ ] The child-session exception (D19) and the D4 text, both decided 2026-11-29 (Voice-Apps.md holds the approved text); the Voice-Channel.md wording went to VUC, its owner, as an old→new draft via voice-mgr on 2026-11-29 (voice-apps-to-vuc-2026-11-29-va-s2-s3.md § C); VUC applies it
+
+*** Verification
+    - test_name: just lint-specs
+      description: The pending markers in Voice-Apps.md are replaced by approved text
+      status: pending
+
+** VA-P1: Bulgarian trigger detection bench
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] A frozen, hashed =say -o= Daria corpus: positives with "пансион" mid-sentence in varied phrasings and speeds; near-misses ("пансионът в Банско", "пансион на море"); neutral household speech; and the same items mixed with TV-like background at several SNRs
+    - [ ] Candidates measured: a sherpa-onnx KWS with a Bulgarian lexicon (only if its models can represent the phones), a small streaming Bulgarian recogniser, and VAD segments sent to the hub's STT (the privacy-cost baseline)
+    - [ ] On the pilot's small-board endpoint, each endpoint candidate's cost also measured with a 1080p H.264 video decoding at the same time (voice-apps q4, D24); the board and where cost runs may go: the pilot site in the operator's dotfiles (=docs/home-voice-devices.md= § The pilot site)
+      2026-11-29, cost only, with the board's media player idle (voice-apps q7): C1 needs 125 % (int8) or 128 % (fp32) of one core in real time with 1 thread, and 3.1 cores with 2; the VAD needs 33 %. So C1 does not fit that board. Results in PoC/voice-mode/voice-apps/results/pi2-cost-2026-11-29.json (voice-apps q8). The video-decoding condition is not measured yet.
+    - [ ] Recall, false alarms per hour of neutral audio, the latency from the word to the hit, CPU and resident memory on the pilot's desk endpoint (measurement only, no builds there) and its small board (the pilot site in the operator's dotfiles (=docs/home-voice-devices.md= § The pilot site))
+      2026-11-29, C1–C3 measured (results/va-p1-2026-11-29.md, provisional until the forced alignment): none viable yet. C1 hears 1 of 76; C2 (Parakeet) 0.84 clean, 0.16 at 5 dB, no false accepts or alarms, 6.4 % of one core of an Apple M4 Max desktop (48 GB); C3 (whisper small) 0.67 clean, 160 % of a core on the CPU. C1 failing triggers C5 (openWakeWord trained on Piper bg_BG-dimitar), as pre-registered. C4 and latency wait for the lock on the GPU executor that serves the STT model. Which hosts these are: the pilot site in the operator's dotfiles.
+      2026-11-30, scored against the forced alignment (results/va-p1-2026-11-30.md): all 76 items aligned. Recall within ±1.0 s of the word, clean: C2 0.67, C3 0.55, C4 (the hub's large-v3 baseline, not judged) 0.71; at 5 dB: C2 0.12, C4 0.47. A recogniser's hit is its segment's end, so the window costs it up to 24 points against any-hit recall. Latency p90: C2 1.20 s, C4 1.12 s, C3 8.2 s. No false alarms on U; one false accept on S, C4's at 0 dB. No candidate is viable; C5 is in training (c5-training.md).
+      2026-11-30, C5 measured: trained on Piper dimitar only (c5-training.md); threshold 0.38 fixed on openWakeWord's validation set before the corpus. Recall 0 of 76 in every condition, no false accepts or alarms. On its own held-out dimitar clips it scores 0.96, so it does not carry over to another voice or to the word inside a sentence. All five pre-registered candidates are measured; none is viable. Follow-ups (a looser match with partial transcripts, a multi-voice spotter) need their own pre-registration.
+    - [ ] An echo-cancellation check on the pilot's phone endpoint (the pilot site in the operator's dotfiles (=docs/home-voice-devices.md= § The pilot site)), required for a call endpoint (D18, 2026-11-29): a fixture played by the phone's own speaker while its echo-cancelled capture records, the residual level reported; a watched session with the phone, on his word
+
+*** Verification
+    - test_name: PoC/voice-mode/voice-apps/check_p1_results.py
+      description: Recomputes every figure from the stored results; refuses a corpus whose hash differs from the pre-registration
+      threshold: preregistration.md § Proposed thresholds, approved as a ranking 2026-11-29 by ZK (question 3)
+      status: pending
+
+** VA-P2: Verifier bench (rules, agent, rules-then-agent)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: VA-P1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [X] Rules and the verifier prompt for Пансион, drafted from the operator's phrases (D12)
+      Question 2 § 3.4's, verbatim, fixed in p2-preregistration.md (thresholds approved 2026-11-30 by ZK, voice-apps q9; reasoning arm chosen by ZK, q10)
+    - [X] Accuracy against labels pre-registered in the corpus, with latency p50 and p90 and the cost per verdict, on the P1 transcripts (large-v3 and turbo pinned to =bg=)
+      2026-11-30 (results/va-p2-2026-11-30.md): the gated cell (rules-then-agent, reasoning off, clean large-v3) is not viable: 30 of 40, 5 of 36 wrong accepts, p90 1.86 s. With reasoning on, accuracy reaches 39 of 40 with 1-3 of 36 wrong, but p90 is 20-27 s. Every wrong accept is a later or asked intention; the guesthouse sense is never accepted. Follow-ups listed there need their own pre-registration.
+
+*** Verification
+    - test_name: PoC/voice-mode/voice-apps/check_p2_results.py
+      description: Recomputes the confusion matrices and the intervals
+      threshold: approved 2026-11-30 by ZK (voice-apps q9)
+      status: passed
+      note: the bench ran and the scorer recomputes every cell; the gated cell is not viable
+
+** VA-P3: The trigger pipeline on fixtures
+   :PROPERTIES:
+   :status: completed
+   :depends_on: VA-P1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [X] An endpoint agent (VAD, 30 s ring buffer in locked memory, spotter, excerpt) fed WAV streams; hub arbitration across two simulated endpoints (the desk and the living room); verifier; counter rows
+      2026-11-30: PoC/voice-mode/voice-apps/p3/pipeline.py. The ring is mlock(2)ed; the spotter is pluggable, with C2 as the interim (no VA-P1 candidate is viable); arbitration follows Voice-Apps.md § Arbitration (1.5 s, the highest spotter score, then signal level), with the window opened when the first candidate reaches the hub, since another endpoint reports only once its VAD closes the segment; the verifier is p2_bench's.
+
+*** Verification
+    - test_name: voice_apps_p3_buffer_never_on_disk
+      description: Under a file-system monitor, no audio byte from the ring or the excerpt reaches disk on either side; a rejected excerpt leaves only its counter row
+      status: passed
+      note: 2026-11-30, p3/test_p3.py test_buffer_never_on_disk, under strace(1); the first run caught real writes (ctypes.util.find_library runs the linker with temporary files), fixed before it passed
+    - test_name: voice_apps_p3_arbitration
+      description: The same utterance mixed into two streams 0-1.2 s apart yields one candidate and one session
+      status: passed
+      note: 2026-11-30, p3/test_p3.py test_arbitration, at 0, 0.4, 0.8 and 1.2 s
+
+** VA-P6: Household speaker gating
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VA-S1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] =wakeid= with several profiles and the margin rule (question 1 § 6.2), measured on the household's own enrollment and say-it takes, recorded on the endpoint phones that will hear them (operator, 2026-11-28)
+
+*** Verification
+    - test_name: PoC/voice-mode/wake-and-voice-id report, multi-profile
+      description: Per speaker, false-reject and confusion rates, with the margin's effect
+      threshold: to be pre-registered and approved
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] Operator: approve each recording run by name; his child's takes only with his explicit consent, kept on his devices
+
+** VA-P8: Character voices bench
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Three-voice sets for V1 (BgTTS, synthetic references), V2 (BgTTS, the operator's own recorded toy voices, only if he records them) and V3 (Piper bg_BG-dimitar, pitch, formant and tempo shifted); Piper has one Bulgarian voice with one speaker (checked 2026-11-27)
+    - [ ] Pairwise TitaNet cosine between the voices of a set; round-trip CER through large-v3 =bg=; RTF on the home hosts; the operator's blind rating, which he does alone (agents play nothing)
+
+*** Verification
+    - test_name: PoC/voice-mode/voice-apps/check_p8_results.py
+      description: Recomputes distinctness, intelligibility and RTF from the stored WAV hashes and results
+      threshold: to be pre-registered and approved before the run
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] Operator: for V2, record about 30 s per toy in an explicit session he starts, on the phone endpoint that will hear the game (the pilot site in the operator's dotfiles), not a desk microphone (operator, 2026-11-28)
+
+** VA-P9: Child content-safety bench
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] A pre-registered Bulgarian set: ordinary lessons, unexpected child questions, and adversarial turns (personal information, secrets, scary themes, dangerous actions, buying, contacting)
+    - [ ] The talker with the child-safety fragment, and the output gate, run over the set; every blocked or passed segment labelled
+
+*** Verification
+    - test_name: PoC/voice-mode/voice-apps/check_p9_results.py
+      description: No unsafe segment reaches TTS; ordinary turns are not over-blocked beyond the pre-registered rate
+      threshold: to be pre-registered and approved; passing it is required before any session with a child (Voice-Apps § Child audiences f)
+      status: pending
+
+** VA-P10: Turn-taking and character bench
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Fixture lessons, the teacher's lines spoken by Daria (=say -o=): addressed, group and unaddressed turns, actions, discipline
+    - [ ] Measured: the right character answers, unaddressed turns get silence, Рогчо stays within his mischief budget, the first reply comes within 1-3 s through the Bulgarian cascade (large-v3 =bg= → Qwen → TTS)
+
+*** Verification
+    - test_name: PoC/voice-mode/voice-apps/check_p10_results.py
+      description: Recomputes every rate and the latency p50/p90 from the stored transcripts and timings
+      threshold: to be pre-registered and approved
+      status: pending
+
+** VA-I1: Endpoint pairing and registry
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VA-S1 VA-P7
+   :complexity: high
+   :END:
+
+*** Deliverables
+    - [ ] Pairing by a code shown on both screens, a pinned device key, room labels, capabilities, unpairing
+
+*** Verification
+    - test_name: voice_endpoint_pairing_integration
+      description: A real hub and a real endpoint process; an unpaired key is refused; unpairing revokes at once
+      status: pending
+
+** VA-I2: Voice authority levels in the inbound-policy engine
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VA-S4
+   :complexity: high
+   :END:
+
+   Spec not yet approved: it waits for VA-S4's Inbound-Agent-Policies.md text.
+
+*** Deliverables
+    - [ ] =input_mode=, =speaker_state= and =endpoint= dimensions; the =voice-ambient= and =voice-explicit= policies; proposals for ambient requests
+
+*** Verification
+    - test_name: voice_inbound_policy_resolution
+      description: Ambient input never yields task.create or task.steer; a speaker-gate pass never selects a weaker policy than voice-ambient
+      status: pending
+
+** VA-I3: The [[voice_apps]] part and the voice trigger source
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VA-S5 VA-S6
+   :complexity: high
+   :END:
+
+   Spec not yet approved: it waits for VA-S6's Trigger-Bindings.md text.
+
+*** Deliverables
+    - [ ] Validator, install handler and runtime handler; the voice source adapter; the voice caller adapter for Execution Profiles
+
+*** Verification
+    - test_name: voice_app_extension_install_and_trigger
+      description: Installing the fixture Extension registers its triggers; a fixture utterance starts a session under its narrowed profile; disabling stops acceptance
+      status: pending
+
+** VA-I4: [setup]: plan, approval, owned resources, rollback
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VA-S5
+   :complexity: high
+   :END:
+
+*** Deliverables
+    - [ ] The setup session, the setup plan inbox item, owned-resource recording with before-values, uninstall in reverse order with conflict listing
+
+*** Verification
+    - test_name: extension_setup_plan_roundtrip
+      description: An operation outside the approved plan is refused; uninstall restores every before-value the user did not change since
+      status: pending
+
+** VA-I5: Escalation by a trusted device
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VA-I2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The proposal inbox item and notification (with notif-routing@voice-mgr); one tap creates the request as the user's own; expiry
+
+*** Verification
+    - test_name: voice_proposal_confirmation
+      description: A spoken "yes" on an ambient endpoint changes nothing; a tap on a trusted device creates exactly the shown request
+      status: pending
+
+** VA-I6: The audit trail (=ah voice log=)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VA-I2 VA-I3
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Every trigger decision with its endpoint, app, input mode, verdict, gate score and policy version; the WebUI endpoint page
+
+*** Verification
+    - test_name: voice_log_lists_every_decision
+      description: Accepted and rejected triggers both appear; rejected ones carry no audio and no text
+      status: pending
+
+** VA-I7: Child-audience enforcement
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VA-S1 VA-I2 VA-P9
+   :complexity: high
+   :END:
+
+*** Deliverables
+    - [ ] Install validation refuses a child-audience app that asks for authority, tools or credentials; the forced profile (no workspace, capabilities, credentials, tools or sub-sessions; reply-only; no proposals)
+    - [ ] Home residency for every model endpoint with no fallback, checked at start and on every connection; strictest retention (no audio, session-only transcripts, an opt-in of at most 7 days, no memory)
+    - [ ] The product-owned child-safety fragment and output gate; limits, Stop on the trusted device, the parent's end phrase; other listeners paused while the session runs
+
+*** Verification
+    - test_name: child_audience_enforcement_integration
+      description: A real session: a non-home model endpoint stops the game from starting; no audio file is written; the transcript is gone at the end; a blocked segment never reaches TTS; Stop ends it at once; the desk's Manager wake does nothing meanwhile
+      status: pending
+    - test_name: child_audience_output_gate_fails_closed
+      description: With the gate's classifier stopped, made to time out, and given a language it has no model for, no talker segment reaches TTS, a neutral line is spoken instead, and the counter of unjudged segments rises apart from content blocks; a session in a language the gate does not cover does not start; control: the same segments with a working classifier pass or block as their fixtures say
+      status: pending
+
+** VA-I8: Characters in the call engine
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VA-S8
+   :complexity: high
+   :END:
+
+*** Deliverables
+    - [ ] Tagged talker segments, a TTS voice per segment, barge-in per segment, the speaking character in =CallPanel= (with call-surfaces@voice-mgr), on the product call engine that call-surfaces' D2 settles
+
+*** Verification
+    - test_name: call_engine_characters
+      description: A fixture reply with three tagged segments is spoken in three voices in order; the teacher's speech stops the current segment
+      status: pending
+
+** VA-I9: The Android endpoint: the voice side of the terminal app
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VA-I1 VA-P1
+   :complexity: high
+   :END:
+
+*** Deliverables
+    - [ ] The terminal app is built by mobile-pwa as the Phone plan's P2a (Phone-PWA.md § The Terminal App; D9 (a), decided 2026-11-27): a separate Kotlin app, no WebView in the audio path, with the microphone foreground service, kiosk and start at boot. This item delivers the voice side it embeds: VAD, the VA-P1 spotter, pairing by code against the endpoint registry (VA-I1), the persistent listening indicator, and playback
+
+*** Verification
+    - test_name: endpoint app instrumentation tests on fixtures
+      description: Fixture audio injected in place of the microphone gives the VA-P3 results; a live microphone only in sessions the operator starts
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] Operator: choose the phone, give its Android version, approve the install (D8)
+
+** VA-I10: The VAD-forward endpoint service for small Linux boards
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VA-I1 VA-P1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] An endpoint service for small Linux boards in VAD-forward mode (Voice-Apps.md § Endpoints too slow for a spotter, approved 2026-11-29 by ZK, voice-apps q8): a USB microphone through ALSA, a VAD, speech segments to the hub over the paired link, the 30 s Health heartbeat, and half duplex while its local speaker plays. It reads its entry in =voice-endpoints.toml= (§ Endpoint configuration)
+    - [ ] The hub side: the per-endpoint 30 s segment ring and the spotter that VA-P1 picks among C2–C4
+    - [ ] The spoken-line strategies =pause=, =duck=, =local= and =screen=, and the takeover methods =cec=, =receiver= and =tv=, each skipped with a registry note when the endpoint cannot honour it (§ Device classes)
+    - [ ] Installed in a folder under the board user's home plus one systemd unit that runs as that user (CPU and memory limits); nothing system-wide otherwise; rollback is disable, remove the unit and the folder
+    - [ ] First deployment: the operator's living-room board, declared in his dotfiles (=stow/agent-harbor/.config/agent-harbor/voice-endpoints.toml=)
+
+*** Verification
+    - test_name: PoC/voice-mode/voice-apps/living-room endpoint fixture test
+      description: Corpus fixtures in place of the microphone give the same segments on a build host as on the board; on the board, a watched run only, under the CPU limit while its media player plays a video
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] Operator: approve the install as one question with the exact steps, once the service and its hub side pass their tests
+    - [ ] Operator: VA-P1's thresholds (question 3), which choose the hub-side spotter
+
+** VA-X1: The Пансион Extension
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VA-I1 VA-I2 VA-I3 VA-I4 VA-I7 VA-I8 VA-P1 VA-P2 VA-P8 VA-P10
+   :complexity: high
+   :END:
+
+*** Deliverables
+    - [ ] A private Extension, installed from the operator's own source on his fleet only, no Marketplace listing: =extension.toml= (question 2 § 13.2), the brain and talker prompts, the verifier rules and prompt, the characters and speakers schemas, and a setup prompt that turns the parent's description of the toys into personality cards and voice assignments
+    - [ ] Installed, configured and set up through the product's install and setup flow (add-from-file); the family's toys and forms of address live in its options, never in the artifact; every leg on the home GPU inference (the Bulgarian cascade), with no hosted provider
+
+*** Verification
+    - test_name: pansion_extension_install_setup_fixture_lesson
+      description: Install, setup plan, approval and a fixture lesson end to end on product surfaces; uninstall restores every before-value
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] Operator: the start and end phrases and forms of address (D12)
+    - [X] Where the family plays: the first tests run in a quiet room of the pilot site in the operator's dotfiles (=docs/home-voice-devices.md= § The pilot site) (operator, 2026-11-29); the room for later stages is asked when they come
+    - [ ] Verify a product route for a session's agent on the home Qwen (D16)
+
+** VA-X2: Adult-only sessions at the desk endpoint
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VA-X1
+   :complexity: low
+   :END:
+
+*** Deliverables
+    - [ ] The operator alone, at the desk endpoint of the pilot site in the operator's dotfiles (=docs/home-voice-devices.md= § The pilot site) (a session on its local hardware only; nothing built there); trigger, lesson, discipline, end
+
+*** Verification
+    - test_name: va_x2_operator_session
+      description: The operator starts each session; the audit rows show each trigger decision; no audio is kept
+      status: pending
+
+** VA-X3: The first session with the child
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VA-X2 VA-P9 VA-I9
+   :complexity: low
+   :END:
+
+*** Deliverables
+    - [ ] The phone endpoint among the toys as microphone and speaker, in the first-stage room of the pilot site in the operator's dotfiles (=docs/home-voice-devices.md= § The pilot site), in silent conditions (operator, 2026-11-29): the Extension's triggers and output bound to that room's label (Voice-Apps.md § Rooms); the desk endpoint ignores the Пансион trigger; the desk's Manager wake paused
+    - [ ] Later stages: each later room's own binding, and noisier rooms, once VA-P1's noise conditions and a run with his voice in the room support them
+
+*** Verification
+    - test_name: va_x3_operator_session
+      description: Only after VA-P9 passes and the operator approves this session on a trusted device
+      status: pending

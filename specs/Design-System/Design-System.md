@@ -156,7 +156,7 @@ else (its fill contrast) identifies it.
 | `--border-subtle`      | `border-bdr-subtle`      | Quieter rule inside a surface (a list's row separators, a popup divider)               | any, below the hairline   |
 | `--border-interactive` | `border-bdr-interactive` | Control edge: inputs, selects, checkboxes, unfilled buttons                            | ≥ 3:1                     |
 | `--border-popup`       | `border-bdr-popup`       | Popup, menu and modal edge (with `--shadow-popup`)                                     | ≥ 3:1, ≥ the control edge |
-| `--border-active`      | `border-bdr-active`      | Focus ring                                                                             | ≥ 3:1                     |
+| `--border-active`      | `border-bdr-active`      | Focus ring colour (its width is `--focus-ring-width`, [Focus States](#focus-states))   | ≥ 3:1                     |
 
 The shared card surface (`SESSION_CARD_SURFACE`, `border-bdr
 bg-surface-elevated`) is the one card look: session, AREQ, approval,
@@ -266,7 +266,38 @@ palette classes.
 
 ### Focus States
 
-- `focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active`
+The keyboard focus ring is one token, the operator's decision of 2026-11-30
+(call-surfaces q5):
+
+| Token                | Value | Where                                                                                              |
+| -------------------- | ----- | -------------------------------------------------------------------------------------------------- |
+| `--focus-ring-width` | 3 px  | the whole WebUI (`:root`, `webui/app/src/app.css`)                                                 |
+| `--focus-ring-width` | 6 px  | large-screen mode (WCALL-AREQ10): under `[data-display="large"]` (`?display=large` or the setting) |
+
+Its colour is `--border-active` (≥ 3:1 on its surface, unchanged). It shows on
+`:focus-visible` only, so a mouse click on a button shows none (a text field
+shows it on click too, as the browser treats typing as keyboard use).
+
+- Markup: `focus-ring` (a Tailwind `@utility`): the ring at
+  `--focus-ring-width` in `--border-active`, the outline transparent (so
+  forced-colours mode still draws one). It composes with `shadow-*` and
+  honours `focus-visible:ring-inset` (a control flush against a clipping
+  edge) and `focus-visible:ring-offset-N focus-visible:ring-offset-<surface>`.
+  - `focus-ring-after`: the same ring on the control's `::after`, for a
+    control whose hit area is stretched over its row.
+  - `focus-ring-within`: the same ring round a frame whose input holds
+    keyboard focus (a search box, a field with its own buttons).
+- Component CSS (`.btn`, `.tab`, `.input`, `.segmented-item`, checkboxes,
+  selects, the activity feed): `outline: var(--focus-ring-width) solid
+var(--border-active)`.
+- Never a raw `focus-visible:ring-2`, `focus:ring-1`, `focus-visible:outline-2`
+  or a ring colour on focus; a reset (`focus:outline-none`, `ring-0` in a
+  pressed state) may stay. `webui/app/src/architecture/focus-ring-utility.test.ts`
+  holds the markup and the CSS to this.
+- A menu row's keyboard highlight is not the focus ring: the hover fill with
+  a 1 px brand outline (see "selection" above).
+- Story: `Design System/Focus ring` (a button, an input, a link and a row, at
+  3 px and in large-screen mode).
 
 ### Scrollbars
 
@@ -360,6 +391,26 @@ speed I guess".
   matches a CSS animation, and `motionEnabled()` / `motionScale()` to skip or
   scale a tween. Each is a Solid signal read, so it is reactive in JSX and
   effects. An inline `transition` style uses the tokens, never a number.
+- **Size changes.** A box whose height follows its content (a dialog whose
+  details open and close) resizes smoothly instead of jumping:
+  `animateHeightChanges(box, content)` in `lib/motion.ts` hears the content's
+  new size (a ResizeObserver, after layout and before paint) and animates
+  the box's height from the height on screen to its new natural height over
+  `--motion-duration-base` (`MOTION_MS.base` × the speed) at
+  `--motion-ease-out` (`MOTION_EASE_OUT`; the token test keeps both equal to
+  the CSS). The content is laid out at its final size from the first frame,
+  and the scroll container's overflow is hidden while the box grows, so
+  nothing inside reflows; only the box's edge moves. A change mid-way starts
+  from the height on screen, so a second click reverses without a jump.
+  Motion off, it is instant. One edge stays put and the other moves: the
+  layout decides which (the shared `Modal`'s `animateSize` keeps the top edge
+  where the dialog opened and grows downward, moving the top up only when
+  the bottom margin stops it). What reads the final geometry (scrolling an
+  opened area into view) waits for it with `afterSizeSettles`. Not a
+  `max-height` transition. Used by the fleet dialog
+  ([Fleet-Summary.md → The dialog](../Fleet-Balance/Fleet-Summary.md#the-dialog));
+  the tray popup does the same in its window
+  ([Fleet-Popup.md → Window](../Fleet-Balance/Fleet-Popup.md#window)).
 - Idle pages still stop their loops after three cycles (PLB-AREQ9), and the
   Terminal view stops them at once.
 - **Other surfaces.** The Desktop App's onboarding wizard and Health page are
@@ -393,7 +444,8 @@ speed I guess".
 - Reduced motion: motion is off while `ui.motion` is `system` and the OS asks
   for reduced motion, and always under `off` (see [Motion](#motion))
 - High contrast mode: `.high-contrast` class available
-- Focus rings: visible on keyboard navigation, hidden on mouse
+- Focus rings: visible on keyboard navigation, hidden on mouse; 3 px,
+  6 px in large-screen mode (`--focus-ring-width`, [Focus States](#focus-states))
 
 ## Brand Reference
 

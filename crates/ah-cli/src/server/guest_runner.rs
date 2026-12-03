@@ -526,7 +526,7 @@ mod unix {
             // where a host daemon would keep it.
             crate::server::in_vm_local_services::set_recordings_root_override(recordings.clone());
             if let Some(extras) = bundle.extras_bundle_base64.as_deref() {
-                std::env::set_var(crate::agent::extras_remote::EXTRAS_BUNDLE_ENV, extras);
+                std::env::set_var(crate::agent::extensions_remote::EXTRAS_BUNDLE_ENV, extras);
             }
             let policy = crate::server::executor_workspace::production_policy(None);
             let workspace = Arc::new(

@@ -1,0 +1,31 @@
+#+TITLE: The SDS3 spec does not say that an ignored child test is skipped by design
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor @ 95cba1f11b (=sds3-macos=, macOS arm64)
+  :area: specs/Encrypted-Chat-History-Database.md ("Built on Linux" test lists); crates/ah-cli/tests/sds3_sandboxed_daemon_routes.rs:835
+  :END:
+
+* Expected
+
+  The spec's lists of SDS3 tests state the expected outcome of a run,
+  including which tests a plain run skips on purpose.
+
+* Observed
+
+  =just test-rust-package-focused ah-cli= over the six SDS3 binaries reports
+  =22 tests run: 22 passed, 1 skipped=. The skipped test is
+  =sds3_sandboxed_daemon_routes= (the =#[ignore]= at line 835): the sandboxed
+  child of =a_sandboxed_snapshot_intent_is_committed_and_closed_through_the_daemon=,
+  which the parent runs by re-executing the binary with the child role. The
+  spec and the milestone give per-binary pass counts ("4/4", "56/65") but
+  never say that one skip is expected, so a reader of "1 skipped" cannot tell
+  a by-design skip from a platform gap.
+
+* Decision needed
+
+  State in the spec's test list that the child test is skipped by design and
+  runs only through its parent, and make the expected total (run, passed,
+  skipped) part of the recorded result.

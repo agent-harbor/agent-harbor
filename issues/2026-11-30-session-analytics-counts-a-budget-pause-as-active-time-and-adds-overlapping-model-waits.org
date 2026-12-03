@@ -1,0 +1,94 @@
+#+TITLE: Session analytics counts a budget pause as active time and adds overlapping model waits
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ f3138169ef
+  :area: crates/ah-analytics/src/activity.rs (=reconstruct=), crates/ah-analytics/src/wait_time.rs (=totals=), specs/Session-Analytics.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the usage-limits-and-telemetry cluster, batch d063), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/Session-Analytics.md= at =f3138169ef=, before the change that
+  accompanies this record: § "Session Activity Model" defined idle as
+  stopping and requiring user action (a question, or a turn end) and never
+  named the dormant =paused_by_budget= state of
+  =specs/Spend-Circuit-Breakers.md=; § "Agent wait time" called the metric
+  "Wall-clock time" and rolled it up as "Summed per session", with no rule
+  for overlapping waits.
+
+  The code follows the gap. =activity::reconstruct= reads only
+  =SessionStarted=, =SessionAwaitingInput=, =SessionResumed= and
+  =SessionEnded=; a budget trip emits no =SessionAwaitingInput=, and the
+  approval's =SessionResumed= with no wait open keeps the turn open, so a
+  session parked from Friday to Monday on a budget approval counts the
+  weekend as active turn time. =wait_time::totals= adds every request's
+  latency, so two concurrent 10 s model requests count as 20 s of
+  wall-clock wait.
+
+* Expected
+
+  =specs/Session-Analytics.md= (changed with this record): a budget pause is
+  idle from its =BudgetCircuitBreakerTripped= to the =SessionResumed= its
+  approval emits; a wait category's seconds are the union of its intervals,
+  and the plain sum is a separate request-seconds measure.
+
+* Evidence
+
+  Demonstrated by a search of the code at =f3138169ef= (branch =agents=).
+  Nothing was built or run.
+
+  #+begin_example
+  $ git grep -n "SessionAwaitingInput\|SessionResumed" f3138169ef -- crates/ah-analytics/src/activity.rs | grep -v '//'
+  crates/ah-analytics/src/activity.rs:192:            SessionEvent::SessionAwaitingInput(e) => Some(Transition::AwaitingInput(e.timestamp)),
+  crates/ah-analytics/src/activity.rs:193:            SessionEvent::SessionResumed(e) => Some(Transition::Resumed {
+  $ git grep -c "BudgetCircuitBreakerTripped\|PausedByBudget\|paused_by_budget" f3138169ef -- crates/ah-analytics/src/; echo "exit $?"
+  exit 1
+  $ git grep -n -A8 "pub fn totals" f3138169ef -- crates/ah-analytics/src/wait_time.rs
+  crates/ah-analytics/src/wait_time.rs:67:pub fn totals<'a>(timings: impl IntoIterator<Item = &'a RequestTiming>) -> WaitBreakdown {
+  crates/ah-analytics/src/wait_time.rs-68-    let mut proxy = 0u64;
+  crates/ah-analytics/src/wait_time.rs-69-    let mut model = 0u64;
+  crates/ah-analytics/src/wait_time.rs-70-    for t in timings {
+  crates/ah-analytics/src/wait_time.rs-71-        let b = decompose(t);
+  crates/ah-analytics/src/wait_time.rs-72-        proxy = proxy.saturating_add(b.proxy_wait_ms);
+  crates/ah-analytics/src/wait_time.rs-73-        model = model.saturating_add(b.model_wait_ms);
+  #+end_example
+
+  No file of =crates/ah-analytics/src= names the budget pause. An
+  independent reader (a fresh sub-agent that saw only the claim and the
+  repository) upheld the finding with corrections: the general idle rule
+  ("requires user action") can be read to cover a budget approval, so the
+  spec gap is the missing boundary events; and the code path is
+  =reconstruct=, not a lifetime-minus-feedback projector. It found no
+  production caller of =reconstruct= or =totals= outside =ah-analytics=, so
+  the wrong figures reach users only through the analytics views and OTel.
+
+  Searched =issues/= at =f3138169ef= (live and deleted names) for
+  =analytics=, =idle=, =wait time=, =budget= with =pause=: no record of
+  this.
+
+* Suggested direction
+
+  Treat =BudgetCircuitBreakerTripped= as opening an idle interval closed by
+  the next =SessionResumed=; compute each wait category as an interval union
+  and expose the sum as request-seconds.
+
+* Related
+
+  - [[file:../specs/Session-Analytics.md][Session-Analytics.md]] § "Session Activity Model", § "Agent wait time".
+  - [[file:../specs/Spend-Circuit-Breakers.md][Spend-Circuit-Breakers.md]] (=paused_by_budget=).
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. A test is owed with the
+  fix, in =crates/ah-analytics= beside the activity tests: a recording with
+  =SessionStarted=, a turn, =BudgetCircuitBreakerTripped= on Friday 18:00
+  and =SessionResumed= on Monday 09:00 reports the 63 hours as idle; two
+  model requests from 0 s to 10 s and 5 s to 15 s report 15 s of model wait
+  and 20 request-seconds. The control is a single request, where both
+  figures are equal. No expected-failure test was added: Rust has no such
+  marker and this host has no Rust toolchain outside the dev shell.

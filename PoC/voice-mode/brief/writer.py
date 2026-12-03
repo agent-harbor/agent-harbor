@@ -208,14 +208,19 @@ def _plain_label(raw: str, labels: list[str]) -> str:
     return raw.strip().rstrip(".").strip()
 
 
-def write_plain(client: Client, markdown: str, brief: tpl.Brief) -> pl.Plain:
+def write_plain(client: Client, markdown: str, brief: tpl.Brief, terms=()) -> pl.Plain:
     """The brief's plain-language layer (plain.py): what it is about, why it
     matters, what each option of the first question means for the user, and
     the recommendation, with no identifiers. Plain words that still name
-    identifiers, or miss an option, are asked for once more; then LlmError."""
+    identifiers, or miss an option, are asked for once more; then LlmError.
+
+    `terms`: the project's glossary terms the brief uses (glossary.py), which the
+    plain words keep as they are (the operator after window 4b, 2026-11-28)."""
     labels = [o.label for o in brief.questions[0].options] if brief.questions else []
-    messages = [{"role": "user", "content": fill(prompt("writer_plain.txt"), brief=markdown,
-                                                 labels=", ".join(labels))}]
+    # The brief last: its own text is never taken for a placeholder.
+    messages = [{"role": "user", "content": fill(prompt("writer_plain.txt"), labels=", ".join(labels),
+                                                 terms=", ".join(terms) or "(none in the glossary)",
+                                                 brief=markdown)}]
     problems: list[str] = []
     for attempt in range(2):
         reply = client.chat(messages, PLAIN_MAX_TOKENS, json_schema=plain_schema())
@@ -229,6 +234,10 @@ def write_plain(client: Client, markdown: str, brief: tpl.Brief) -> pl.Plain:
         except (json.JSONDecodeError, AttributeError, TypeError) as error:
             problems = [f"reply is not the plain layer's JSON ({error})"]
         else:
+            # Labelled by title rather than letter (2026-11-27), one per option: take them in order.
+            if (len(plain.options) == len(labels) and not any(o.label in labels for o in plain.options)):
+                for option, label in zip(plain.options, labels, strict=True):
+                    option.label = label
             problems = pl.validate(plain, brief)
             if not problems:
                 return plain
@@ -239,12 +248,19 @@ def write_plain(client: Client, markdown: str, brief: tpl.Brief) -> pl.Plain:
     raise LlmError(f"the model did not write valid plain words: {'; '.join(problems)}")
 
 
-def write_summary(client: Client, markdown: str, kind: str, count) -> tuple[str, int, bool, int, float]:
+def write_summary(client: Client, markdown: str, kind: str, count, terms=()) -> tuple[str, int, bool, int, float]:
     """The talker summary of a brief: (text, item tokens, within the limit,
-    attempts, model seconds). `count(summary)` gives the talker item's tokens."""
+    attempts, model seconds). `count(summary)` gives the talker item's tokens.
+
+    `terms`: the project's glossary terms the brief uses (glossary.py). The
+    vocabulary rule is the writer's, so the talker's own prompt stays short and
+    speaks the summary's words (question 17, B, the operator, 2026-11-28)."""
     hint = ", in one sentence: why it cannot wait (this is an urgent call)" if kind == "urgent" else ""
-    messages = [{"role": "user", "content": fill(prompt("writer_summary.txt"), brief=markdown, why_now_hint=hint,
-                                                 max_words=str(SUMMARY_MAX_WORDS))}]
+    # The brief last: its own text is never taken for a placeholder.
+    messages = [{"role": "user", "content": fill(prompt("writer_summary.txt"), why_now_hint=hint,
+                                                 max_words=str(SUMMARY_MAX_WORDS),
+                                                 terms=", ".join(terms) or "(none in the glossary)",
+                                                 brief=markdown)}]
     secs = 0.0
     max_words = SUMMARY_MAX_WORDS
     for attempt in range(1, SHORTER_ATTEMPTS + 2):

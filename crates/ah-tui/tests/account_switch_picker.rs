@@ -1574,6 +1574,13 @@ async fn the_post_record_viewer_of_a_live_session_has_the_button_too() {
     )
     .expect("client");
     session.set_account_source(RestAccountSource::new(client, SESSION));
+    // The first poll is drawn within the poll interval (RA-M11): a test's
+    // short interval puts it within moments.
+    session
+        .activity_mut()
+        .session_usage_mut()
+        .account_mut()
+        .set_poll_interval(Duration::from_millis(50));
     session.set_context_source(Arc::new(SharedStub(Arc::clone(&stub))));
     draw_until(
         &mut session,
@@ -1597,4 +1604,21 @@ async fn the_post_record_viewer_of_a_live_session_has_the_button_too() {
     press(&mut session, key(KeyCode::Enter), &mut agent);
     let sent = requests_until(&mut session, &hub, MAX_WIDTH, 1).await;
     assert_eq!(sent, vec![json!({"strategy": "round-robin"})]);
+}
+
+/// A granted popup the server sends this viewer (M9h, the `viewed` path,
+/// `specs/Intents.md` § Where the layer runs) opens the popup it names on the
+/// session the viewer shows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_viewer_intent_opens_the_popup_it_names() {
+    let (_hub, addr) = start_hub().await;
+    let stub = StubBreakdown::new(Reply::Answer(Box::new(breakdown(false, true))), false);
+    let mut session = live_session(addr, &stub);
+    session.apply_viewer_intent(ah_core::dashboard_wire::ViewerIntent::Popup {
+        popup: ah_core::dashboard_wire::ViewerPopup::Cost,
+    });
+    assert_eq!(
+        session.status_popup().expect("the cost popup is open").kind(),
+        &StatusPopupKind::Cost
+    );
 }

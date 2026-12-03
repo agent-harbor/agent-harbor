@@ -427,8 +427,14 @@ async fn vam_runs_no_git_network_command_of_its_own() {
         // Opening a reader reads the mirror's own `core.sshCommand`
         // (`config --get`, read-only), for the reader's lazy fetches.
         let reads_config = command == "config" && line.contains(" config --get ");
+        // The registry's self source (VAM-M3) reads the user's global
+        // `user.email` and `user.signingkey`, read-only, and no other key of
+        // their configuration.
+        let reads_self = command == "config"
+            && line.contains(" config --global --includes ")
+            && (line.ends_with(" --get user.email") || line.ends_with(" --get user.signingkey"));
         assert!(
-            allowed.contains(&command.as_str()) || reads_config,
+            allowed.contains(&command.as_str()) || reads_config || reads_self,
             "the pass ran a Git command outside the mirror reader's reads: {line}"
         );
     }
@@ -658,6 +664,17 @@ fn vam_multi_tenant_server_refuses_counting() {
     check_vcs_activity_deployment(None, DeploymentMode::MultiTenant).expect("refused section");
     check_vcs_activity_deployment(Some(&on), DeploymentMode::SingleUser)
         .expect("a single-tenant server counts");
+    // VAM-M4: nor does it run the forge import, even with counting off.
+    let mut import = EngineSettings::default();
+    import.forge_import.enabled = true;
+    let refused = check_vcs_activity_deployment(Some(&import), DeploymentMode::MultiTenant)
+        .expect_err("a multi-tenant server refuses the forge import");
+    assert!(
+        refused.contains("vcs-activity-metrics.forge-import"),
+        "{refused}"
+    );
+    check_vcs_activity_deployment(Some(&import), DeploymentMode::SingleUser)
+        .expect("a single-tenant server imports");
 
     // The server's TOML file: a multi-tenant server refuses to load it.
     let dir = tempfile::tempdir().expect("tempdir");

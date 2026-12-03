@@ -78,7 +78,7 @@
 //! this API — the coarse flag has no representation here, so it cannot
 //! authorize a brokered call even by accident.
 //!
-//! See [Extras](https://github.com/agent-harbor/agent-harbor/blob/dev/specs/Public/Extras.md#capability-bearing-parts-and-grants).
+//! See [Extensions](https://github.com/agent-harbor/agent-harbor/blob/dev/specs/Public/Extensions.md#capability-bearing-parts-and-grants).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -92,12 +92,12 @@ use crate::capability::{
     ResolvedCapabilities, narrow_capabilities,
 };
 use crate::grants::{
-    ApprovalStatus, GrantBinding, GrantError, GrantRole, PARTS_KEY, PartGrantState,
+    ApprovalStatus, GrantBinding, GrantError, GrantLayer, GrantRole, PARTS_KEY, PartGrantState,
     RepositoryNarrowing, RuntimeSupport, TrustedGrants, TrustedScope, applicable,
 };
 use crate::install::{FragmentStore, InstallError};
 use crate::update::{InstalledRecordError, installed_revision};
-use crate::update_policy::{ExtraRevision, PartKey};
+use crate::update_policy::{ExtensionRevision, PartKey};
 
 /// One installed part's authority as a runtime may actually exercise it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,11 +206,11 @@ impl RuntimeGrant {
     }
 }
 
-/// Every installed part of one Extra, projected for the runtimes.
+/// Every installed part of one Extension, projected for the runtimes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeGrantProjection {
     extra: String,
-    installed: ExtraRevision,
+    installed: ExtensionRevision,
     parts: BTreeMap<PartKey, RuntimeGrant>,
 }
 
@@ -303,14 +303,14 @@ impl RuntimeGrantProjection {
         })
     }
 
-    /// Extra this projection belongs to.
+    /// Extension this projection belongs to.
     pub fn extra(&self) -> &str {
         &self.extra
     }
 
     /// The installed artifact the projection is bound to, rebuilt from the same
     /// record the update planner reads.
-    pub fn installed(&self) -> &ExtraRevision {
+    pub fn installed(&self) -> &ExtensionRevision {
         &self.installed
     }
 
@@ -334,7 +334,7 @@ impl RuntimeGrantProjection {
         self.parts.values().filter(|grant| grant.is_loadable()).collect()
     }
 
-    /// A fingerprint of the whole projection: the Extra, its revision and every
+    /// A fingerprint of the whole projection: the Extension, its revision and every
     /// part's own fingerprint.
     pub fn fingerprint(&self) -> String {
         let canonical = serde_json::json!({
@@ -463,7 +463,7 @@ fn project_part(
     // because nothing was judged — while `required` still names what the
     // publisher made mandatory. For that row `required` is genuinely not a
     // subset of `effective ∪ missing-required`, and it is an honest record, not
-    // an edited one. Checking it here refused the whole Extra's projection, so
+    // an edited one. Checking it here refused the whole Extension's projection, so
     // deselecting one part made every OTHER part unauthorizable too.
     for scope in &required {
         let covered = base.iter().any(|held| held.covers(scope));
@@ -514,7 +514,7 @@ fn project_part(
 /// is recognizable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantReceipt {
-    /// Extra the part belongs to.
+    /// Extension the part belongs to.
     pub extra: String,
     /// Typed part identity.
     pub part: PartKey,
@@ -551,16 +551,16 @@ pub trait GrantState {
     /// declaration is unsupported, and therefore authorizes nothing.
     fn runtime_support(&self) -> Result<RuntimeSupport, RuntimeGrantError>;
 
-    /// Configuration layer the owner document came from. Must classify as
+    /// Layer the owner document came from. Must classify as
     /// [`GrantRole::Owner`].
-    fn owner_scope(&self) -> Scope {
-        Scope::User
+    fn owner_layer(&self) -> GrantLayer {
+        GrantLayer::Config(Scope::User)
     }
 
-    /// Configuration layer the administrator document came from. Must classify
-    /// as [`GrantRole::Administrator`].
-    fn admin_scope(&self) -> Scope {
-        Scope::System
+    /// Layer the administrator document came from. Must classify as
+    /// [`GrantRole::Administrator`].
+    fn admin_layer(&self) -> GrantLayer {
+        GrantLayer::Config(Scope::System)
     }
 }
 
@@ -571,7 +571,7 @@ pub trait GrantState {
 /// loads the file again.
 pub struct LayeredGrantState<'a> {
     owner: &'a dyn FragmentStore,
-    owner_scope: Scope,
+    owner_layer: GrantLayer,
     admin: Option<&'a dyn FragmentStore>,
     admin_scope: Scope,
     repository: Option<&'a dyn FragmentStore>,
@@ -592,7 +592,7 @@ impl<'a> LayeredGrantState<'a> {
     ) -> Self {
         Self {
             owner,
-            owner_scope: Scope::User,
+            owner_layer: GrantLayer::Config(Scope::User),
             admin: None,
             admin_scope: Scope::System,
             repository: None,
@@ -605,6 +605,13 @@ impl<'a> LayeredGrantState<'a> {
     pub fn with_admin(mut self, admin: &'a dyn FragmentStore, scope: Scope) -> Self {
         self.admin = Some(admin);
         self.admin_scope = scope;
+        self
+    }
+
+    /// Read the owner layer as the organization's owner grants record rather
+    /// than the machine owner's configuration.
+    pub fn with_org_owner_record(mut self) -> Self {
+        self.owner_layer = GrantLayer::OrgOwnerRecord;
         self
     }
 
@@ -641,12 +648,12 @@ impl GrantState for LayeredGrantState<'_> {
         Ok(self.runtime.clone())
     }
 
-    fn owner_scope(&self) -> Scope {
-        self.owner_scope
+    fn owner_layer(&self) -> GrantLayer {
+        self.owner_layer
     }
 
-    fn admin_scope(&self) -> Scope {
-        self.admin_scope
+    fn admin_layer(&self) -> GrantLayer {
+        GrantLayer::Config(self.admin_scope)
     }
 }
 
@@ -685,12 +692,12 @@ impl<S: GrantState> RuntimeGrantBroker<S> {
         let owner = TrustedGrants::from_document(
             &owner_document,
             extra,
-            TrustedScope::of(self.state.owner_scope())?,
+            TrustedScope::classify(self.state.owner_layer())?,
         )?;
         let admin = TrustedGrants::from_document(
             &admin_document,
             extra,
-            TrustedScope::of(self.state.admin_scope())?,
+            TrustedScope::classify(self.state.admin_layer())?,
         )?;
         RuntimeGrantProjection::project(
             &owner_document,
@@ -762,7 +769,7 @@ pub enum UseDecision {
 pub struct BrokeredUse {
     /// Allowed or denied.
     pub decision: UseDecision,
-    /// Extra the part belongs to.
+    /// Extension the part belongs to.
     pub extra: String,
     /// Typed part identity.
     pub part: PartKey,
@@ -840,7 +847,7 @@ pub enum RuntimeGrantError {
     /// The record does not contain this part at all.
     #[error("'{extra}' has no installed part {part:?}")]
     UnknownPart {
-        /// Extra that was projected.
+        /// Extension that was projected.
         extra: String,
         /// Part that was asked for.
         part: PartKey,
@@ -850,7 +857,7 @@ pub enum RuntimeGrantError {
         "part {part:?} of '{extra}' is {state:?} and may not run: missing required {missing:?}"
     )]
     NotLoadable {
-        /// Extra the part belongs to.
+        /// Extension the part belongs to.
         extra: String,
         /// Part that refused.
         part: PartKey,
@@ -865,7 +872,7 @@ pub enum RuntimeGrantError {
          ({cause})"
     )]
     NotGranted {
-        /// Extra the part belongs to.
+        /// Extension the part belongs to.
         extra: String,
         /// Part that attempted the use.
         part: PartKey,
@@ -967,7 +974,7 @@ struct PartStateRow {
 
 /// Read every `extensions.<extra>.parts` row, strictly.
 ///
-/// An Extra with an install record but no `parts` object has no capability-
+/// An Extension with an install record but no `parts` object has no capability-
 /// bearing parts; that is honest, and yields an empty projection rather than an
 /// error. A `parts` value that is not the two-level typed object the install
 /// transaction writes is refused.

@@ -197,6 +197,12 @@ pub struct CommonAgentFlags {
     #[arg(long)]
     pub model: Option<String>,
 
+    /// Ask the daemon to launch the session, supervised, and become its
+    /// viewer (`supervision.launch`; Agent Session Supervision §3.2). Linux
+    /// only until milestones M4m and M4w.
+    #[arg(long)]
+    pub supervised: bool,
+
     /// Model to use specifically for Grok agent (overrides --model)
     #[arg(long = "grok-model")]
     pub grok_model: Option<String>,
@@ -392,6 +398,14 @@ pub struct CommonAgentFlags {
     #[arg(long = "role", value_name = "NAME")]
     pub role: Option<String>,
 
+    /// A label on the task a server launch creates, `k=v`; repeatable. The
+    /// Manager marks a worker it starts for a conversation with
+    /// `--label ah.conversation=<id>` (`FM-AREQ52`). It needs a server
+    /// (`--server`, `--api-base-url` / `AH_API_BASE_URL`): a launch on this
+    /// machine records no labels, so it is refused rather than dropped.
+    #[arg(long = "label", value_name = "k=v")]
+    pub labels: Vec<String>,
+
     /// The Manager's proxy-fed baseline feed stage for this launch
     /// (`specs/Manager-Agent.md` FM-AREQ36), as the JSON of a
     /// `ManagerFeedSpec`. Internal surface of the REST server's task
@@ -427,6 +441,15 @@ pub struct CommonAgentFlags {
     /// (a dormant session's relaunch, a session branch's child).
     #[arg(long = "resume-session-file", value_name = "PATH", hide = true)]
     pub resume_session_file: Option<PathBuf>,
+
+    /// The working directory of the execution a relaunch continues: the
+    /// workspace the session's lost process ran in. The launcher resumes that
+    /// execution's own transcript, kept in the agent's home under this
+    /// directory's project key, when it holds more of the conversation than
+    /// the seeded session (`ah_agents::resumed_session::recover_lost_claude_session`).
+    /// Internal surface of the REST server's dormant-session relaunch.
+    #[arg(long = "resume-recover-cwd", value_name = "PATH", hide = true)]
+    pub resume_recover_cwd: Option<PathBuf>,
 
     /// Enable web search capabilities
     #[arg(long)]
@@ -644,8 +667,8 @@ pub struct CommonAgentFlags {
     /// `name[@version][:key=value[,key=value…]]` (the optional inline suffix sets
     /// per-task EX13 option overrides). Repeatable. Resolved AFTER the config
     /// layers merge by the EX12 enablement resolver
-    /// ([`crate::extras_resolve::resolve_enablement`], LIVE at launch via
-    /// [`crate::agent::extras_launch::resolve_launch_enablement`]): the effective
+    /// ([`crate::extensions_resolve::resolve_enablement`], LIVE at launch via
+    /// [`crate::agent::extensions_launch::resolve_launch_enablement`]): the effective
     /// session-affecting set = merged `extensions.<name>.enabled` union + `--with` /
     /// `--without` + disabled/entitlement clamps, mirroring `--auto-answer`. See
     /// `specs/Extras.md`.
@@ -1090,6 +1113,7 @@ impl CommonAgentFlags {
             attach: false,
             attach_split: None,
             role: self.role,
+            labels: self.labels,
             prompt_snapshot: self.prompt_snapshot,
             resolved_prompt: Default::default(),
             agent_ui_style: self.agent_ui_style,
@@ -1105,6 +1129,8 @@ impl CommonAgentFlags {
             cwd: self.cwd,
             collect_output_files: self.collect_output_files,
             resume_session_file: self.resume_session_file,
+            resume_recover_cwd: self.resume_recover_cwd,
+            seed_dir: None,
             acp_agent_cmd,
             from_snapshot: self.from_snapshot,
             starting_point: self.starting_point,
@@ -1172,6 +1198,7 @@ impl CommonAgentFlags {
                 ..Default::default()
             },
             proxy_note: None,
+            notification_section_follow_up: None,
             adopted_session_row: None,
             launch_stop_signals: None,
             remote_llm_proxy: None,
@@ -2537,6 +2564,7 @@ mod tests {
     fn default_flags() -> CommonAgentFlags {
         CommonAgentFlags {
             model: None,
+            supervised: false,
             manager_feed: None,
             grok_model: None,
             muse_model: None,
@@ -2562,10 +2590,12 @@ mod tests {
             non_interactive: false,
             branch: None,
             role: None,
+            labels: Vec::new(),
             prompt_snapshot: None,
             cwd: None,
             collect_output_files: Vec::new(),
             resume_session_file: None,
+            resume_recover_cwd: None,
             web: false,
             desktop: None,
             browser: None,
@@ -3589,7 +3619,8 @@ mod tests {
             format!(
                 "\n[connector_policy]\ndepartment = \"finance\"\n\
                  allowed_egress_hosts = [\"api.{name}.example.com\"]\n\
-                 read_only_tools = [{{ tool = \"{name}.records.list\", capability = \"ledger.read\" }}]\n"
+                 read_only_tools = [{{ tool = \"{tool}.records.list\", capability = \"ledger.read\" }}]\n",
+                tool = name.replace('-', "_"),
             )
         } else {
             String::new()
@@ -3625,16 +3656,17 @@ mod tests {
         with: &[String],
         without: &[String],
     ) -> anyhow::Result<Vec<String>> {
-        let store = crate::agent::extras_launch::DirExtraStore::new(vec![store.to_path_buf()]);
-        let launch = crate::agent::extras_launch::resolve_launch_enablement(
+        let store =
+            crate::agent::extensions_launch::DirExtensionStore::new(vec![store.to_path_buf()]);
+        let launch = crate::agent::extensions_launch::resolve_launch_enablement(
             &serde_json::json!({}),
             &[],
             &config_core::provenance::Provenance::default(),
             with,
             without,
             &store,
-            &ah_extras::RevocationList::empty(),
-            &ah_extras::InMemoryEntitlementSource::new(),
+            &ah_extensions::RevocationList::empty(),
+            &ah_extensions::InMemoryEntitlementSource::new(),
             Some("acme"),
             &|scope| scope.policy_tag().to_string(),
         )?;
@@ -3876,7 +3908,9 @@ mod tests {
         let flags = parse(&["--with", "needs-helper"]);
         let error = launch_extension_names(store, &flags.with_extras, &[]).unwrap_err();
         assert!(
-            error.downcast_ref::<crate::agent::extras_launch::FinalStepRefusal>().is_some(),
+            error
+                .downcast_ref::<crate::agent::extensions_launch::FinalStepRefusal>()
+                .is_some(),
             "{error:#}"
         );
     }

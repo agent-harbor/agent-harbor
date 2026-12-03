@@ -510,6 +510,7 @@
     - [ ] Slow consumers: on =Lagged=, the stream sends a =lagged= event (data ={"after": <seq reached>}=, as the spec names it) and continues from history; logged and counted (F6). Capacity sized by bytes.
     - [ ] Per-topic warmth instead of the global channel (F7); topics evicted after their session ends (F5); the daemon channel's queue bounded (D1).
     - [ ] Watch cards from the topic's metadata (F8).
+    - [ ] One usage subscription for many sessions, the hub side of RA-M3's usage deliverable (=2026-11-25-Single-Instance-Work.milestones.org=, the D2 residual of 2026-11-27): an SSE subscription over the usage bus (=ProxyUsageBus=), filtered to a list of session ids or to an owner, with an id cursor, so a host's daemon holds one usage stream per hub instead of each wrapper holding =GET /sessions/{id}/events=. Today =llm_usage= is served only on the per-session stream, and the bus is keyed by org and session (read on agents 0a98ff9745). Each record keeps the owner pinning of =ProxyUsageBus::stream=. Not yet assigned: hub-perf-lead offered to scope it (2026-11-27), and agent-upgrades assigns it.
 
 *** Verification
     - test_name: reconnect_with_last_event_id_is_served_from_the_ring

@@ -91,3 +91,55 @@ def test_option_labels_written_as_option_a_with_its_title_are_the_briefs_labels(
     script = Script(json.dumps(reply))
     plain = writer.write_plain(Client(transport=script), MD, BRIEF)
     assert [o.label for o in plain.options] == ["A", "B"] and len(script.requests) == 1
+
+
+def test_options_labelled_by_their_title_are_taken_in_order():
+    # gpu-server-001's model, 2026-11-27 ("Withdrawal"): labels "Require operator role" and
+    # "Leave ungated" for options A and B. With one meaning per option, the order decides.
+    reply = json.loads(plain_json())
+    reply["options"] = [{"label": "Keep the work first", "meaning": reply["options"][0]["meaning"]},
+                        {"label": "Stop it now", "meaning": reply["options"][1]["meaning"]}]
+    script = Script(json.dumps(reply))
+    plain = writer.write_plain(Client(transport=script), MD, BRIEF)
+    assert [o.label for o in plain.options] == ["A", "B"] and len(script.requests) == 1
+
+
+def test_the_projects_terms_are_offered_to_the_writer_and_survive_into_the_summary(monkeypatch):
+    """The operator after window 4b (2026-11-28): the voice "is trying to dumb down the
+    terminology"; glossary terms are used freely, identifiers still are not."""
+    monkeypatch.setattr(writer, "SUMMARY_TOKEN_LIMIT", 10_000)
+    reply = plain_json(situation="The Manager Agent's cloud machine is still running and costing money.")
+    script = Script(reply)
+    plain = writer.write_plain(Client(transport=script), MD, BRIEF, terms=["Manager Agent", "Session Status"])
+    sent = script.requests[0]["messages"][0]["content"]
+    assert "does not know the project's internal names" not in sent
+    assert "Manager Agent, Session Status" in sent and "glossary" in sent
+    assert len(script.requests) == 1  # a term is not an identifier: no retry
+    md = pl.render(BRIEF, plain)
+    summary, *_ = writer.write_summary(Client(transport=Script("The written summary.")), md, "urgent",
+                                       lambda s: len(s.split()))
+    assert "Manager Agent" in summary
+
+
+def test_without_terms_the_writer_is_told_there_are_none():
+    script = Script(plain_json())
+    writer.write_plain(Client(transport=script), MD, BRIEF)
+    assert "(none in the glossary)" in script.requests[0]["messages"][0]["content"]
+
+
+def test_q17_b_the_summary_writer_carries_the_vocabulary_rule_with_the_briefs_terms(monkeypatch):
+    """Question 17, B (the operator, 2026-11-28): the brief writer applies the vocabulary rule, so
+    the talker's summary is already in the project's words: names, not ids."""
+    monkeypatch.setattr(writer, "SUMMARY_TOKEN_LIMIT", 10_000)
+    script = Script("The Manager Agent asks about the runner spend.")
+    summary, *_ = writer.write_summary(Client(transport=script), MD, "urgent", lambda s: len(s.split()),
+                                       terms=["Manager Agent"])
+    sent = script.requests[0]["messages"][0]["content"]
+    rules = sent.split("=== CALL BRIEF ===")[0]
+    assert "glossary" in rules and "Manager Agent" in rules
+    assert "by its name, not its id" in rules
+    assert "Manager Agent" in summary
+    # Without terms the rule is still there, with none named.
+    plain_free = Script("x")
+    writer.write_summary(Client(transport=plain_free), MD, "urgent", lambda s: len(s.split()))
+    assert "(none in the glossary)" in plain_free.requests[0]["messages"][0]["content"]

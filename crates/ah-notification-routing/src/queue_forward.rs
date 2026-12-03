@@ -199,6 +199,14 @@ pub enum RefusalKind {
     /// The daemon's allowlist does not admit the kind. The viewer's did, so the
     /// two disagree about the allowlist (version skew), and the viewer writes
     /// directly, as the binary it is says it may.
+    ///
+    /// This is a version matter, not a decision about the peer: admission here is
+    /// the per-producer allowlist of event kinds ([`crate::AdmissionAllowlist`]),
+    /// so an older daemon that does not know a newer viewer's kind answers it. A
+    /// refusal of the peer itself is the control socket's gate, which answers
+    /// [`Self::Failed`] with no fallback (RA-M1b S4a). A reader that appends
+    /// nothing (the LLM API proxy: an empty allowlist, claims and cursor moves
+    /// only) cannot be refused this way.
     NotAdmitted,
     /// The event claimed the reserved retraction source.
     ReservedSource,

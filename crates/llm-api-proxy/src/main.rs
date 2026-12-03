@@ -4042,6 +4042,10 @@ async fn run_raw_tls_mitm_launch(
 
     // Owner-only from the capture root down (decision Q115).
     llm_api_proxy::capture_dir::create_private_dir_all(&out_dir)?;
+    // Held until this launch returns, after the agent has exited, so the
+    // `/tmp` cleaner cannot delete `ca.pem` below while the session runs
+    // (`llm_api_proxy::capture_dir::hold_launch_dir`).
+    let _launch_dir_hold = llm_api_proxy::capture_dir::hold_launch_dir_or_warn(&out_dir);
     // RAR1: profiles are validated before any CA material is written, so a bad
     // `--account-credential` refuses the launch without side effects.
     let account_cache = build_account_cache_capture(&account_cache_args, &out_dir)?;
@@ -4622,9 +4626,10 @@ async fn run_raw_tls_mitm_launch(
     // termination signals are passed on, the agent dies with this process,
     // and the exit code is the agent's (`ah_proc_contain::forward_signals`).
     // The command supervisor's tree-wide stop, which the agent is sent too,
-    // is not passed on: on macOS the launcher names that supervisor in
-    // `AH_TREE_SIGNAL_SENDER`, which this process reads and the agent, whose
-    // own launches run under no such supervisor, does not inherit.
+    // is not passed on: on macOS the launcher names that supervisor's record
+    // of its tree-wide stops in `AH_TREE_STOP_RECORD`, which this process
+    // reads and the agent, whose own launches run under no such supervisor,
+    // does not inherit.
     // The agent draws on the terminal this process shares with it: while it
     // runs, nothing of this process's goes to stderr (its log is a file,
     // `LogDestination`; ah-logging's own notices and a panic's message wait).
@@ -4632,10 +4637,10 @@ async fn run_raw_tls_mitm_launch(
     // notices kept until then go to the log file instead; a stop it outlives
     // leaves them for stderr (`llm_api_proxy::terminal_reservation`).
     // The supervisor this process runs under is not the agent's: it reads
-    // the name, the agent does not inherit it (see
-    // `ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV`).
+    // the record's name, the agent does not inherit it (see
+    // `ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV`).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    child.env_remove(ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV);
+    child.env_remove(ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV);
     let stderr_reservation = inherit_child_stdio.then(ah_logging::reserve_stderr);
     spawn_test_panic_trigger();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -6840,7 +6845,59 @@ fn build_amp_scenario_roles(
     };
 
     let Some(role_configs) = scenario.server.as_ref().and_then(|s| s.roles.as_ref()) else {
-        return Vec::new();
+        // Role-less pure-text scenarios (no tool calls, e.g. screen-parity
+        // markdown rendering scenarios) synthesize one default role from the
+        // untagged `llmResponse` turns so Amp renders the scripted assistant
+        // text instead of falling back to the tool-only default.
+        let has_tools = scenario.timeline.iter().any(|t| {
+            matches!(
+                &t.event,
+                TimelineEvent::AgentToolUse { .. } | TimelineEvent::AgentEdits { .. }
+            ) || matches!(
+                &t.event,
+                TimelineEvent::LlmResponse { llm_response, .. }
+                    if llm_response.iter().any(|el| matches!(
+                        el,
+                        ResponseElement::AgentToolUse { .. } | ResponseElement::AgentEdits { .. }
+                    ))
+            )
+        });
+        if has_tools {
+            return Vec::new();
+        }
+        let mut turns = Vec::new();
+        for tagged in &scenario.timeline {
+            if let TimelineEvent::LlmResponse { llm_response, .. } = &tagged.event {
+                let mut text = String::new();
+                for element in llm_response {
+                    if let ResponseElement::Assistant { assistant } = element {
+                        for step in assistant {
+                            if let ContentBlock::Text(chunk) = &step.content {
+                                if !text.is_empty() && !text.ends_with('\n') {
+                                    text.push('\n');
+                                }
+                                text.push_str(chunk);
+                            }
+                        }
+                    }
+                }
+                if !text.is_empty() {
+                    turns.push(AmpScenarioTurn {
+                        tools: Vec::new(),
+                        text,
+                    });
+                }
+            }
+        }
+        if turns.is_empty() {
+            return Vec::new();
+        }
+        return vec![AmpScenarioRole {
+            name: "default".to_string(),
+            prompt_contains: Vec::new(),
+            prompt_excludes: Vec::new(),
+            turns,
+        }];
     };
 
     let profiles = match &workspace_root {

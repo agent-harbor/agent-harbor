@@ -29,13 +29,16 @@ crates/loop-driver-poc/
 
 **Safety Guards** (`src/safety.rs`):
 
-- Validates workspace paths against allowed test filesystems
-- Prevents accidental modification of production code
+- Refuses to start on a workspace outside the allowed test filesystems, so the
+  driver is not pointed at a production checkout by mistake
 - Allowed prefixes:
   - `/AH_test_zfs/` - ZFS test dataset
   - `/tmp/` - System temporary directory
-  - `$TMPDIR/` - User's temporary directory
+  - `$TMPDIR/`, `$TEMP/`, `$TMP/` - The temporary directories the environment names
   - `{project_root}/test-runs/` - Project-local test runs
+- Checks only where the workspace is. It does not confine the agent: the
+  agent's commands can write wherever the driver's user can, unless the run is
+  started with `--sandbox` (Linux namespaces)
 - Includes comprehensive unit tests
 
 **Evidence Collection** (`src/evidence.rs`):
@@ -53,7 +56,7 @@ crates/loop-driver-poc/
 
 **Automatic Verification** (`src/verification.rs`):
 
-- Runs test command from `AGENTS.md` (e.g., `pytest tests/`)
+- Runs the test command from the workspace's `AGENTS.md` (e.g., `pytest tests/`), a file the agent can edit, as the driver's user and outside any sandbox
 - Checks that expected files exist (README, tests directory)
 - Validates status file structure (_.status.org,_.status.md)
 - Returns structured results for evidence capture

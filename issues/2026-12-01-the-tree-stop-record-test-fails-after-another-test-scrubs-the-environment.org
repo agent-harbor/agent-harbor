@@ -1,0 +1,51 @@
+#+TITLE: The tree-stop record test fails when an earlier test in the same process has scrubbed the environment
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor =agents= =34d85eaeb5= merged into a feature branch; Linux; =cargo test -p ah-cli --lib=
+  :area: =ah-cli= =agent/start.rs= (=launch_tree_stop_record=, =scrub_internal_env_vars=), =agent/start_tests.rs=
+  :END:
+
+* Expected
+
+  =agent::start::tests::test_the_tree_stop_record_is_scrubbed_before_the_agent_starts=
+  (added in =9f3427f0c9d=) passes whatever other tests the same test
+  process runs, in any order.
+
+* Observed
+
+  Run with the other =agent::start=, =vm_provisioning= and
+  =common_agent_flags= library tests (=cargo test -p ah-cli --lib=, 398
+  tests selected), it fails:
+
+  #+begin_example
+  panicked at crates/ah-cli/src/agent/start_tests.rs:9191:5:
+  assertion `left == right` failed: the launch still knows it after the scrub: its stand-in and its wait read it then
+    left: None
+   right: Some("/tmp/ah-tree-stops-test/stops")
+  #+end_example
+
+  Run alone (=cargo test -p ah-cli --lib -- --exact agent::start::tests::test_the_tree_stop_record_is_scrubbed_before_the_agent_starts=),
+  it passes.
+
+* Cause
+
+  =launch_tree_stop_record()= caches =AH_TREE_STOP_RECORD= in a
+  process-wide =OnceLock= the first time it is called, and
+  =scrub_internal_env_vars()= calls it before removing the variable. Every
+  test that scrubs the environment therefore fixes the cached value for the
+  rest of the test process. When one runs before this test, with the variable
+  unset, the cache holds =None=; this test then sets the variable, scrubs it,
+  and reads =None= back from the cache.
+
+  The production launch reads the record once per process, so the cache is
+  correct there; only the test assumes a fresh cache.
+
+* Proposed fix
+
+  Let the test observe the value it sets, without depending on the order:
+  for example, resolve the record through a function that takes the cache as
+  a parameter (the =OnceLock= in production, a fresh one in the test), or run
+  the test in its own process.

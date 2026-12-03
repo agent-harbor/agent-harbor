@@ -997,6 +997,15 @@
             "null"
           ]
         },
+        "conversion-time-limit-secs": {
+          "description": "The longest one session's conversion may take, in seconds (default 600; 0 is no limit).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "exclude": {
           "description": "Native session paths never imported: a path (and everything under it) or a glob pattern; a leading ~/ is the home directory.",
           "items": {
@@ -2476,6 +2485,144 @@
         "null"
       ]
     },
+    "semantic-index": {
+      "additionalProperties": false,
+      "description": "Minimal Semantic Index section for schema generation (mirrors `ah_config_types::semantic_index::SemanticIndexConfig`). `embedding-endpoint` and the `embedding-api-key-*` references are honoured only from trusted scopes.",
+      "properties": {
+        "backend": {
+          "description": "The index backend; only \"sqlite\" is implemented.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bm25-weight": {
+          "description": "The weight of keyword ranking in hybrid fusion (default 0.5).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "chunk-overlap": {
+          "description": "Words repeated between the windows of a long section (default 64).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "chunk-size": {
+          "description": "Words per chunk (default 512).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "db-path": {
+          "description": "The index database, relative to the repository root.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "embedding-api-key-env": {
+          "description": "The environment variable holding the endpoint's bearer token. Honoured only from trusted scopes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "embedding-api-key-file": {
+          "description": "The file holding the endpoint's bearer token. Honoured only from trusted scopes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "embedding-dim": {
+          "description": "The model's vector dimension; required with an endpoint.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "embedding-endpoint": {
+          "description": "The OpenAI-compatible API base URL. Honoured only from trusted scopes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "embedding-model": {
+          "description": "The model: a local model name, or the model an endpoint is asked for.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "embedding-provider": {
+          "anyOf": [
+            {
+              "description": "`semantic-index.embedding-provider` values (mirrors `ah_config_types::semantic_index::EmbeddingProviderKind`).",
+              "oneOf": [
+                {
+                  "description": "The local ONNX model, run in-process (the default).",
+                  "enum": [
+                    "local"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "An OpenAI-compatible embeddings endpoint named by `embedding-endpoint` in a trusted scope.",
+                  "enum": [
+                    "openai-compatible"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "No embeddings: keyword search only, and `ah search` says so.",
+                  "enum": [
+                    "none"
+                  ],
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where embeddings come from (default local)."
+        },
+        "max-results": {
+          "description": "Results `ah search` returns without --limit (default 10).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "vector-weight": {
+          "description": "The weight of vector ranking in hybrid fusion (default 0.5).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "server": {
       "default": [],
       "items": {
@@ -2939,6 +3086,13 @@
         "null"
       ]
     },
+    "tui-user-shell": {
+      "description": "Deprecated alias of `workspace-tools.terminal` (`tui-user-shell`): the terminal workspace tool's command when `workspace-tools.terminal` is unset; an explicit `workspace-tools.terminal` wins.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "ui": {
       "description": "Minimal UI enum for schema generation",
       "enum": [
@@ -2960,6 +3114,67 @@
       "additionalProperties": false,
       "description": "Minimal VCS activity metrics section for schema generation (mirrors `ah_config_types::vcs_activity_metrics::VcsActivityMetricsConfig`, field for field and with the same descriptions). Every key is security-critical (`TrustedScopesOnly`).",
       "properties": {
+        "authors": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "description": "Mirrors `ah_config_types::vcs_activity_metrics::VcsActivityAuthorConfig`.",
+            "properties": {
+              "display-name": {
+                "description": "The author's name for display (`ah vcs-activity authors list`); never exported.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "emails": {
+                "description": "The author's commit email addresses (matched trimmed and without regard to case, after the repository's .mailmap).",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "forge-accounts": {
+                "description": "The author's forge accounts: \"github:<numeric id>\", \"gitlab:<numeric id>\" (gitlab.com) or \"gitlab:<host>:<numeric id>\".",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "openpgp-keys": {
+                "description": "The author's OpenPGP signing keys: a fingerprint (40 or 64 hex) or a 16-hex key id, with or without 0x and spaces.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "ssh-keys": {
+                "description": "The author's SSH signing keys, as SHA256: fingerprints (what `ssh-keygen -l` prints).",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "description": "The authors of the registry's configuration source, by author key (`[vcs-activity-metrics.authors.<key>]`): each with its display name, emails, OpenPGP and SSH signing keys and forge accounts. Configuration wins every conflict with the other sources.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "enabled": {
           "description": "Count every author's commits and lines from the repository state fetcher's mirrors at all, the local `ah vcs-activity` report included (default false).",
           "type": [
@@ -2967,8 +3182,113 @@
             "null"
           ]
         },
+        "exclude-authors": {
+          "description": "Author labels never exported, as globs (default none); their changes are still deduplicated against.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "exclude-repos": {
           "description": "Repositories never counted, as globs over their canonical form (default none).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "export": {
+          "description": "The surfaces the series are exported to: \"otlp\", the daemon's OTLP exporter of [telemetry.otel] (\"prometheus\" is accepted once the daemon's Prometheus surface exists); default none, so nothing leaves the machine.",
+          "items": {
+            "description": "Mirrors `ah_config_types::vcs_activity_metrics::ExportSurface`.",
+            "oneOf": [
+              {
+                "description": "The daemon's OTLP exporter (`[telemetry.otel]`).",
+                "enum": [
+                  "otlp"
+                ],
+                "type": "string"
+              },
+              {
+                "description": "The daemon's Prometheus surface; refused until it exists (VAM-M5).",
+                "enum": [
+                  "prometheus"
+                ],
+                "type": "string"
+              }
+            ]
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "forge-import": {
+          "description": "Ask GitHub and GitLab for the accounts and public signing keys of the authors counted and for the user's own verified emails, once a day and when a pass finds an unknown email (default false). The one part of VCS activity metrics that calls a network API; it takes effect only with enabled = true.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "forge-import-github-api-url": {
+          "description": "The GitHub REST API base URL (default https://api.github.com); https, or http to a loopback host only.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "forge-import-github-token-env": {
+          "description": "The environment variable holding the GitHub import's token (a reference, never the token); without one the import is unauthenticated and skips the user's own emails.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "forge-import-github-token-file": {
+          "description": "The absolute path (or ~/ path) of the file holding the GitHub import's token.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "forge-import-gitlab-api-url": {
+          "description": "The GitLab REST API base URL (default https://gitlab.com/api/v4); https, or http to a loopback host only.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "forge-import-gitlab-token-env": {
+          "description": "The environment variable holding the GitLab import's token (a reference, never the token).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "forge-import-gitlab-token-file": {
+          "description": "The absolute path (or ~/ path) of the file holding the GitLab import's token.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "forge-import-max-requests": {
+          "description": "The most requests one import run sends each forge, 1 to 5000 (default 100); a forge's rate-limit headers stop a run sooner.",
+          "format": "uint32",
+          "maximum": 5000.0,
+          "minimum": 1.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "include-authors": {
+          "description": "Author labels exported, as globs (`*` matches any characters); default [\"*\"].",
           "items": {
             "type": "string"
           },
@@ -2997,18 +3317,124 @@
             "null"
           ]
         },
+        "max-series": {
+          "description": "The most per-author series exported (default 20000); past it whole (repository, author) pairs are dropped, least active first, and counted in ah_vcs_activity_series_dropped.",
+          "format": "uint32",
+          "minimum": 1.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "min-pass-interval": {
           "description": "The least time between two passes, at least 10s (default 5m).",
           "type": [
             "string",
             "null"
           ]
+        },
+        "refresh-interval": {
+          "description": "How often every exported series is recorded again, unchanged, so a Prometheus backend keeps it fresh: at least 5s and below 5m (default 60s).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "unresolved-authors": {
+          "anyOf": [
+            {
+              "description": "Mirrors `ah_config_types::vcs_activity_metrics::UnresolvedAuthors`.",
+              "oneOf": [
+                {
+                  "description": "The normalized email (`_invalid` for one outside RFC 5322 `atext`).",
+                  "enum": [
+                    "email"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "The one label `_unresolved`.",
+                  "enum": [
+                    "other"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "Not exported (still deduplicated against).",
+                  "enum": [
+                    "drop"
+                  ],
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The author label of an author no registry entry names: \"email\" (the normalized email, the default), \"other\" (the one label _unresolved) or \"drop\" (not exported)."
         }
       },
       "type": [
         "object",
         "null"
       ]
+    },
+    "workspace-tools": {
+      "additionalProperties": false,
+      "default": null,
+      "description": "`[workspace-tools]`: the tools the session TUI opens in a task's workspace. Every key is optional; an unset key takes its default.",
+      "properties": {
+        "changes": {
+          "description": "The VCS changes viewer's command template, e.g. `lazygit` (`keys:open-workspace-changes`, leader `g`). Default: none, and the tool is not configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "editor": {
+          "description": "The editor's command template (`keys:open-workspace-editor`, leader `e`). Default: `{editor} .`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "placement": {
+          "anyOf": [
+            {
+              "description": "`workspace-tools.placement`.",
+              "oneOf": [
+                {
+                  "description": "A new multiplexer window named after the session and the tool (or a full-screen view with no external multiplexer).",
+                  "enum": [
+                    "new-window"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "Beside the session, through the viewer's one split routine.",
+                  "enum": [
+                    "split"
+                  ],
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where a tool opens: `new-window` (default) or `split` (the viewer's one split routine, `specs/Clickable-Identifiers.md` § Split routine)."
+        },
+        "terminal": {
+          "description": "The terminal's command template (`keys:open-workspace-terminal`, leader `t`). Default: the login shell. `tui-user-shell` is its deprecated alias.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
     }
   },
   "title": "SchemaRoot",

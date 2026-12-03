@@ -104,6 +104,21 @@ pub enum CloudCommands {
     /// (exit 8 otherwise); `--deny` is always permitted. Exit 9 when nothing
     /// is pending. The answer is recorded with who gave it.
     Approve(super::watch::ApproveArgs),
+    /// Check that accounts can run a batch: login, GitHub connection,
+    /// repository access, a canary push and delete, and usage headroom
+    ///
+    /// Each account's checks run in order and stop at the first failure,
+    /// which is named; the result is recorded in the registry. Exit 12 when
+    /// an account failed.
+    Preflight(super::launch::PreflightArgs),
+    /// Launch one cloud session through this host's launcher
+    ///
+    /// Refuses (exit 13) without a passing preflight of the account that is
+    /// recent enough and covers the repositories, above the host's load
+    /// threshold, or when the account waits on its usage limit. `--account
+    /// auto` lets the depletion policy choose. The session is recorded in the
+    /// registry with its batch, task, repository, revision, account and host.
+    Launch(super::launch::LaunchArgs),
 }
 
 /// The flags every `ah cloud` command takes (besides the global `--json`).
@@ -260,7 +275,9 @@ impl CloudCommandFailed {
     /// code table): 2 usage (with `invalid_session_id` and
     /// `invalid_base_url`), 3 `login_missing` / `login_expired`, 4
     /// `not_found`, 6 `device_bound_session`, 7 `session_archived`, 8
-    /// `policy_refused`, 9 `no_pending_approval`, 10 `land_refused`, and 5
+    /// `policy_refused`, 9 `no_pending_approval`, 10 `land_refused`, 11
+    /// `trusted_device_required`, 12 `preflight_failed`, 13 `launch_refused`,
+    /// and 5
     /// for every other API, transport, git or registry error.
     pub fn exit_status(&self) -> i32 {
         match self.code.as_str() {
@@ -272,6 +289,9 @@ impl CloudCommandFailed {
             "policy_refused" => 8,
             "no_pending_approval" => 9,
             "land_refused" => 10,
+            "trusted_device_required" => 11,
+            "preflight_failed" => 12,
+            "launch_refused" => 13,
             _ => 5,
         }
     }
@@ -398,6 +418,8 @@ pub async fn handle_cloud_command(
         CloudCommands::Land(args) => land(&ctx, &args).await,
         CloudCommands::Watch(args) => super::watch::watch(&ctx, &args).await,
         CloudCommands::Approve(args) => super::watch::approve(&ctx, &args).await,
+        CloudCommands::Preflight(args) => super::launch::preflight(&ctx, &args).await,
+        CloudCommands::Launch(args) => super::launch::launch(&ctx, &args).await,
     }
 }
 
@@ -687,6 +709,17 @@ async fn status(ctx: &Ctx, args: &StatusArgs) -> CmdResult<()> {
     let newest_seq = page.data.iter().filter_map(|e| e.sequence_num).max();
     let registry = ctx.registry().await?;
     let sharing = write_record(ctx, &registry, &session, &derived, &account, newest_seq).await?;
+    // The newest rate-limit event is the account's usage reading (CLD-M3,
+    // spec § Usage readings), recorded under the session's account label.
+    if let Ok(Some(local)) = registry.get_local(&session.id).await {
+        let reading = super::launch::reading_of_events(
+            &local.account,
+            &session.id,
+            &page.data,
+            &super::watch::host_name(),
+        );
+        super::launch::record_readings(&registry, reading.into_iter().collect()).await;
+    }
 
     let rate_limit_info = facts
         .latest_rate_limit
@@ -1219,6 +1252,9 @@ mod tests {
         assert_eq!(status("policy_refused"), 8);
         assert_eq!(status("no_pending_approval"), 9);
         assert_eq!(status("land_refused"), 10);
+        assert_eq!(status("trusted_device_required"), 11);
+        assert_eq!(status("preflight_failed"), 12);
+        assert_eq!(status("launch_refused"), 13);
     }
 
     #[test]

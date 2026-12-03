@@ -114,7 +114,10 @@ The shared `session-capabilities` fragment (included by every role) gains the
 parent side: read a launched session's result with `ah session report <id>`
 when its `session.finished` arrives; its `outcome:` line and verification are
 claims — check the commits and re-run what matters before relying on them;
-a launched session that raises a blocker is waiting for you. A launched
+an interactive launched session that raises a blocker is waiting for you, and
+your answer to its message resumes it; a `--print` session that hits a blocker
+ends with `outcome: blocked`, and you answer it once by resuming it with the
+help it names (`ah session resume <id>`, then `ah session prompt <id>`). A launched
 session that was stopped or interrupted arrives as its `session.finished`
 with that status, `stopped` or `interrupted`, never `cancelled`, and says it
 can be resumed with `ah session resume <id>` (the event's `status` and

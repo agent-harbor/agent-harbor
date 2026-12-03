@@ -1,12 +1,12 @@
 ---
 title: Voice Transcription and Correction
 status: Draft
-last_updated: 2026-11-23
+last_updated: 2026-11-27
 ---
 
 # Voice Transcription and Correction
 
-<!-- cspell:words ASR -->
+<!-- cspell:words ASR realvoice Говорим български имената кода пишем латиница -->
 
 > **Status:** ☐ Planned; the prompt contract (Stage 1) carries the measured findings of the
 > voice prototypes.
@@ -56,6 +56,22 @@ the prompt, 0.262 s with it); identifiers from another screen changed
 nothing. Recall of the identifiers was still 0.27, so Stage 2 remains needed.
 
 _From the voice prototypes' findings (SP5 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
+
+**A Bulgarian call.** The user speaks Bulgarian and says the project's terms in English, so the
+prompt also carries those terms, in Latin script.
+
+- **Its form:** a hint ("Говорим на български, а имената от кода пишем на латиница."), then the
+  glossary terms the call's brief uses, then the glossary's other term names, whole names in
+  glossary order. It stays within the 223 tokens the recogniser keeps of a prompt.
+- **A brief with no terms** gives the hint and glossary names only.
+- **The brief's identifiers** end the prompt, before the hint.
+
+On the operator's own 30 takes, the glossary prompt raised recall of his terms from 0.31 to 0.49.
+Leading with the brief's terms raised it to 0.74 when he spoke about the brief, at a cost of 2
+points when he went beyond it. Bulgarian-only character error stayed at 0.070.
+
+_From the Bulgarian real-voice comparisons (`PoC/voice-mode/bulgarian/realvoice/`); adopted
+2026-11-28 by Zahary Karadjov; this text approved 2026-11-28 by Zahary Karadjov._
 
 ## Stage 2: Domain Error Correction
 
@@ -251,7 +267,12 @@ collecting.
 `$XDG_DATA_HOME/agent-harbor/voice-collection/` elsewhere: the directory is mode 0700 and its
 files 0600. The mode uploads and sends nothing anywhere, except what a shadow strategy is allowed
 to send (below); copying the records to another host is the user's own action. Deleting the
-directory deletes everything collected.
+directory deletes everything collected. Rough notes
+([Communication-Channels.md](Communication-Channels.md#rough-notes)) are kept by the hub that
+transcribed them under the same directory modes and redaction, in a sibling `voice-notes/`
+directory, whether or not collection is enabled. _Approved 2026-11-27 by ZK (relayed by voice-mgr; the phone proposal, rough notes)._
+The hub keeps one subdirectory per organisation, so one tenant's notes are never listed to
+another. _Approved 2026-12-01 by ZK (mobile-pwa approvals, relayed by voice-mgr)._
 
 **Retention.** Records older than `retention_days` (default 30) are deleted at the next start.
 

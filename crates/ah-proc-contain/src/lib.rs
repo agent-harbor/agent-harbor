@@ -185,6 +185,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 pub mod bounded_output;
+mod command_rebuild;
+pub mod contract;
 pub mod error;
 pub mod id;
 pub mod identity;
@@ -257,8 +259,12 @@ pub mod command_supervisor;
 pub mod deferral;
 #[cfg(unix)]
 pub mod retirement;
+#[cfg(unix)]
+pub mod session_join;
 #[cfg(all(test, unix))]
 mod test_log;
+#[cfg(unix)]
+pub mod tree_stops;
 #[cfg(unix)]
 pub mod walk;
 // Termination signals a launcher passes on to the command it waits for.

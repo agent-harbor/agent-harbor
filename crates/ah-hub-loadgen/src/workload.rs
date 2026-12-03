@@ -655,10 +655,72 @@ pub fn effective_wrappers(hub: &Hub, args: &Args) -> (usize, usize) {
 }
 
 /// Run the workload: warm up, then measure for the configured duration.
+/// The session WebUI client `client`'s `card`-th watch card watches. The
+/// last `--watch-ended-cards` of a client's cards watch ended (historical)
+/// sessions, the others active ones, each spread over its set by the card's
+/// global index. With no historical sessions in the plan, every card watches
+/// an active one.
+fn watched_session<'a>(plan: &'a Plan, args: &Args, client: usize, card: usize) -> &'a SessionSpec {
+    let index = client * args.watch_cards + card;
+    let ended = args.watch_ended_cards.min(args.watch_cards);
+    if card >= args.watch_cards - ended && !plan.historical.is_empty() {
+        &plan.historical[index % plan.historical.len()]
+    } else {
+        &plan.active[index % plan.active.len()]
+    }
+}
+
+/// Each follower's last SSE event id, keyed `<follower index>:<session id>`
+/// (stable across runs with the same arguments and seed).
+type FollowCursors = Arc<Mutex<BTreeMap<String, String>>>;
+
+fn follow_cursor_key(follower: usize, session: &str) -> String {
+    format!("{follower}:{session}")
+}
+
+/// Read `--resume-follow-cursors`'s file; no option means no cursors.
+fn load_follow_cursors(path: Option<&std::path::Path>) -> Result<BTreeMap<String, String>> {
+    let Some(path) = path else {
+        return Ok(BTreeMap::new());
+    };
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("read the follower cursors {}", path.display()))?;
+    serde_json::from_str(&text)
+        .with_context(|| format!("parse the follower cursors {}", path.display()))
+}
+
+/// Write `--save-follow-cursors`'s file.
+fn save_follow_cursors(path: &std::path::Path, cursors: &BTreeMap<String, String>) -> Result<()> {
+    let text = serde_json::to_string_pretty(cursors)?;
+    std::fs::write(path, text)
+        .with_context(|| format!("write the follower cursors {}", path.display()))
+}
+
+/// The `id:` field of an SSE event, if it has one.
+fn event_id(event: &[u8]) -> Option<String> {
+    event.split(|b| *b == b'\n').find_map(|line| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let value = line.strip_prefix(b"id:")?;
+        let value = std::str::from_utf8(value).ok()?.trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    })
+}
+
+/// Whether a run measures from its clients' very first requests: with no
+/// warm-up, the measuring window opens before any client task is spawned, so
+/// the startup batch (every client opening at once) is always measured.
+/// With a warm-up, it opens after the warm-up, as before.
+fn measures_from_the_first_request(warmup_secs: u64) -> bool {
+    warmup_secs == 0
+}
+
 pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
     let recorder = Arc::new(Recorder::default());
     let stop = Arc::new(AtomicBool::new(false));
     let mut tasks = tokio::task::JoinSet::new();
+    let cursors: FollowCursors = Arc::new(Mutex::new(load_follow_cursors(
+        args.resume_follow_cursors.as_deref(),
+    )?));
 
     let mut appending: Vec<SessionSpec> =
         plan.active.iter().take(args.appending.max(1)).cloned().collect();
@@ -679,6 +741,19 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
         // Seeding wrote at most this many frames per session.
         0
     };
+
+    // With no warm-up (the restart-shaped runs), the window opens BEFORE any
+    // client task is spawned. The clients' first requests (every card,
+    // follower and poller opening at once, as every WebUI reconnects after a
+    // production restart) are the number those runs exist to measure.
+    // Opening it after the spawns, as a warm-up run does, made their
+    // inclusion a scheduling race: a run whose startup batch called
+    // `begin()` first measured only the later reopens and looked fast.
+    let early = measures_from_the_first_request(args.warmup_secs).then(|| {
+        let proc_start = args.hub_pid.and_then(proc_sample::sample);
+        recorder.open_window();
+        (proc_start, Instant::now())
+    });
 
     // Ingest: Poisson batches at the aggregate rate.
     let per_session_rate = args.ingest_bytes_per_sec as f64 / appending.len() as f64;
@@ -736,9 +811,10 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
         let hub = Arc::clone(&hub);
         let recorder = Arc::clone(&recorder);
         let stop = Arc::clone(&stop);
+        let cursor = Some((Arc::clone(&cursors), follow_cursor_key(i, &session.id)));
         tasks.spawn(async move {
             while !stop.load(Ordering::Relaxed) {
-                follow(&hub, &recorder, &stop, &session.id, None).await;
+                follow(&hub, &recorder, &stop, &session.id, None, cursor.as_ref()).await;
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         });
@@ -772,6 +848,7 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
                         &stop,
                         &session,
                         Some(Duration::from_secs(2)),
+                        None,
                     )
                     .await;
                     timed_get(
@@ -821,7 +898,7 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
             jitter,
         );
         for k in 0..args.watch_cards {
-            let session = plan.active[(c * args.watch_cards + k) % plan.active.len()].id.clone();
+            let session = watched_session(&plan, args, c, k).id.clone();
             let (hub, recorder, stop) =
                 (Arc::clone(&hub), Arc::clone(&recorder), Arc::clone(&stop));
             let mut rng = Prng::fork(args.rng_seed, 40_000 + (c * args.watch_cards + k) as u64);
@@ -914,17 +991,55 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
         ));
     }
     for w in 0..wrappers {
-        let jitter = Duration::from_millis((w as u64 * 97) % 30_000);
-        spawn_poller(
-            &mut tasks,
-            &hub,
-            &recorder,
-            &stop,
-            target::ACCOUNT_LIMITS,
-            "/account-limits",
-            30,
-            jitter,
-        );
+        match args.wrapper_herd {
+            crate::WrapperHerd::Spread => {
+                let jitter = Duration::from_millis((w as u64 * 97) % 30_000);
+                spawn_poller(
+                    &mut tasks,
+                    &hub,
+                    &recorder,
+                    &stop,
+                    target::ACCOUNT_LIMITS,
+                    "/account-limits",
+                    30,
+                    jitter,
+                );
+            }
+            crate::WrapperHerd::Burst => {
+                let mut rng = Prng::fork(args.rng_seed, 60_000 + w as u64);
+                let jitter = Duration::from_secs_f64(rng.unit());
+                spawn_poller(
+                    &mut tasks,
+                    &hub,
+                    &recorder,
+                    &stop,
+                    target::ACCOUNT_LIMITS,
+                    "/account-limits",
+                    30,
+                    jitter,
+                );
+            }
+            crate::WrapperHerd::RaM11 => {
+                let (hub, recorder, stop) =
+                    (Arc::clone(&hub), Arc::clone(&recorder), Arc::clone(&stop));
+                let mut rng = Prng::fork(args.rng_seed, 60_000 + w as u64);
+                tasks.spawn(async move {
+                    let mut backoff = RaM11Backoff::default();
+                    tokio::time::sleep(Duration::from_secs_f64(30.0 * rng.unit())).await;
+                    while !stop.load(Ordering::Relaxed) {
+                        let outcome = timed_get_outcome(
+                            &hub,
+                            &recorder,
+                            target::ACCOUNT_LIMITS,
+                            "/account-limits",
+                        )
+                        .await;
+                        let wait = backoff.next_wait(outcome, &mut rng);
+                        sleep_unless_stopped(wait, &stop).await;
+                    }
+                });
+            }
+        }
     }
     for w in 0..wrapper_streams {
         let (hub, recorder, stop) = (Arc::clone(&hub), Arc::clone(&recorder), Arc::clone(&stop));
@@ -948,11 +1063,19 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
         });
     }
 
-    crate::progress(&format!("warming up for {} s", args.warmup_secs));
-    tokio::time::sleep(Duration::from_secs(args.warmup_secs)).await;
-    let proc_start = args.hub_pid.and_then(proc_sample::sample);
-    recorder.open_window();
-    let started = Instant::now();
+    let (proc_start, started) = match early {
+        Some(opened) => {
+            crate::progress("warming up for 0 s (measuring from the clients' first requests)");
+            opened
+        }
+        None => {
+            crate::progress(&format!("warming up for {} s", args.warmup_secs));
+            tokio::time::sleep(Duration::from_secs(args.warmup_secs)).await;
+            let proc_start = args.hub_pid.and_then(proc_sample::sample);
+            recorder.open_window();
+            (proc_start, Instant::now())
+        }
+    };
     crate::progress(&format!("measuring for {} s", args.duration_secs));
     let mut max_rss_kb = proc_start.map(|s| s.rss_kb).unwrap_or(0);
     while started.elapsed() < Duration::from_secs(args.duration_secs) {
@@ -974,6 +1097,9 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
     recorder.record_incomplete();
+    if let Some(path) = &args.save_follow_cursors {
+        save_follow_cursors(path, &cursors.lock().expect("cursors lock"))?;
+    }
 
     let samples = std::mem::take(&mut *recorder.samples.lock().expect("samples lock"));
     let errors = std::mem::take(&mut *recorder.errors.lock().expect("errors lock"));
@@ -1023,19 +1149,113 @@ fn spawn_poller(
 }
 
 async fn timed_get(hub: &Hub, recorder: &Recorder, target: &'static str, path: &str) {
+    timed_get_outcome(hub, recorder, target, path).await;
+}
+
+/// How a poll ended, as a client's retry policy sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PollOutcome {
+    Success,
+    /// A 5xx, 429, timeout or connect error, with the hub's Retry-After (s).
+    Retryable(Option<u64>),
+    /// Another 4xx, with the hub's Retry-After (s).
+    Refused(Option<u64>),
+}
+
+/// Retry-After as whole seconds (the HTTP-date form is not used by the hub).
+fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim().parse().ok()
+}
+
+async fn timed_get_outcome(
+    hub: &Hub,
+    recorder: &Recorder,
+    target: &'static str,
+    path: &str,
+) -> PollOutcome {
     let ticket = recorder.begin(target);
     let outcome = match hub.request(Method::GET, path).send().await {
         Ok(response) => {
             let status = response.status();
-            response.bytes().await.map(|_| status)
+            let retry_after = retry_after_secs(response.headers());
+            response.bytes().await.map(|_| (status, retry_after))
         }
         Err(error) => Err(error),
     };
     match outcome {
-        Ok(status) if status.is_success() => recorder.finish(ticket, true),
-        Ok(status) => recorder.finish_failed(ticket, status.as_u16().to_string()),
-        Err(error) if error.is_timeout() => recorder.finish_timed_out(ticket),
-        Err(_) => recorder.finish_failed(ticket, "connection".to_string()),
+        Ok((status, _)) if status.is_success() => {
+            recorder.finish(ticket, true);
+            PollOutcome::Success
+        }
+        Ok((status, retry_after)) => {
+            recorder.finish_failed(ticket, status.as_u16().to_string());
+            if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+                PollOutcome::Retryable(retry_after)
+            } else {
+                PollOutcome::Refused(retry_after)
+            }
+        }
+        Err(error) if error.is_timeout() => {
+            recorder.finish_timed_out(ticket);
+            PollOutcome::Retryable(None)
+        }
+        Err(_) => {
+            recorder.finish_failed(ticket, "connection".to_string());
+            PollOutcome::Retryable(None)
+        }
+    }
+}
+
+/// RA-M11's account-limits poll schedule after the first poll (see
+/// `Args::wrapper_herd`): U[24, 36 s] after a success; after a retryable
+/// failure max(U[24, 36], Retry-After + U[0, step]) with the step 30, 60,
+/// 120 s, reset by a success; after another 4xx max(U[24, 36], Retry-After).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RaM11Backoff {
+    step_secs: f64,
+}
+
+impl Default for RaM11Backoff {
+    fn default() -> Self {
+        Self {
+            step_secs: Self::FIRST_STEP_SECS,
+        }
+    }
+}
+
+impl RaM11Backoff {
+    const FIRST_STEP_SECS: f64 = 30.0;
+    const MAX_STEP_SECS: f64 = 120.0;
+    const RETRY_AFTER_CAP_SECS: u64 = 600;
+
+    fn next_wait(&mut self, outcome: PollOutcome, rng: &mut Prng) -> Duration {
+        let period = 24.0 + 12.0 * rng.unit();
+        let cap = |r: Option<u64>| r.unwrap_or(0).min(Self::RETRY_AFTER_CAP_SECS) as f64;
+        let secs = match outcome {
+            PollOutcome::Success => {
+                self.step_secs = Self::FIRST_STEP_SECS;
+                period
+            }
+            PollOutcome::Retryable(retry_after) => {
+                let wait = period.max(cap(retry_after) + self.step_secs * rng.unit());
+                self.step_secs = (self.step_secs * 2.0).min(Self::MAX_STEP_SECS);
+                wait
+            }
+            PollOutcome::Refused(retry_after) => period.max(cap(retry_after)),
+        };
+        Duration::from_secs_f64(secs)
+    }
+}
+
+/// Sleep for `wait`, waking early (within a second) once the run stops.
+async fn sleep_unless_stopped(wait: Duration, stop: &AtomicBool) {
+    let until = Instant::now() + wait;
+    while !stop.load(Ordering::Relaxed) {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        tokio::time::sleep(left.min(Duration::from_secs(1))).await;
     }
 }
 
@@ -1048,18 +1268,25 @@ async fn follow(
     stop: &AtomicBool,
     session: &str,
     for_how_long: Option<Duration>,
+    cursor: Option<&(FollowCursors, String)>,
 ) {
     let connected_ns = now_ns();
     // Until the first event arrives, the connect is a request in flight: a
     // run that ends first records it as incomplete.
     let mut first_event = Some(recorder.begin(target::FOLLOW_FIRST_EVENT));
-    let response = match hub
+    let mut request = hub
         .request(Method::GET, &format!("/sessions/{session}/events"))
         .header(reqwest::header::ACCEPT, "text/event-stream")
-        .timeout(Duration::from_secs(24 * 3600))
-        .send()
-        .await
-    {
+        .timeout(Duration::from_secs(24 * 3600));
+    // A follower with a cursor resumes from it, as an EventSource reconnect
+    // does (`--resume-follow-cursors`, then the last id received).
+    if let Some((cursors, key)) = cursor {
+        let saved = cursors.lock().expect("cursors lock").get(key).cloned();
+        if let Some(id) = saved {
+            request = request.header("Last-Event-ID", id);
+        }
+    }
+    let response = match request.send().await {
         Ok(response) if response.status().is_success() => response,
         _ => {
             if let Some(ticket) = first_event.take() {
@@ -1098,6 +1325,11 @@ async fn follow(
         buffer.extend_from_slice(&chunk);
         while let Some(end) = find_event_end(&buffer) {
             let event: Vec<u8> = buffer.drain(..end).collect();
+            if let Some((cursors, key)) = cursor {
+                if let Some(id) = event_id(&event) {
+                    cursors.lock().expect("cursors lock").insert(key.clone(), id);
+                }
+            }
             let has_data = event.split(|b| *b == b'\n').any(|line| line.starts_with(b"data:"));
             if !has_data {
                 continue;
@@ -1259,6 +1491,102 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_sse_events_id_field_is_found() {
+        assert_eq!(event_id(b"id: 42.1\ndata: {}\n\n").as_deref(), Some("42.1"));
+        assert_eq!(
+            event_id(b"event: x\r\nid:7\r\ndata: y\r\n\r\n").as_deref(),
+            Some("7")
+        );
+        assert_eq!(event_id(b"data: no id\n\n"), None);
+        assert_eq!(event_id(b"id:\ndata: empty\n\n"), None);
+    }
+
+    #[test]
+    fn follower_cursors_survive_a_save_and_a_load() {
+        let dir = std::env::temp_dir().join(format!("hub-loadgen-cursors-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cursors.json");
+        let mut saved = BTreeMap::new();
+        saved.insert(follow_cursor_key(3, "s-1"), "120.2".to_owned());
+        save_follow_cursors(&path, &saved).unwrap();
+        assert_eq!(load_follow_cursors(Some(&path)).unwrap(), saved);
+        assert!(load_follow_cursors(None).unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn args_with(extra: &[&str]) -> Args {
+        let mut argv = vec!["ah-hub-loadgen", "--base-url", "http://127.0.0.1:1"];
+        argv.extend_from_slice(extra);
+        <Args as clap::Parser>::parse_from(argv)
+    }
+
+    #[test]
+    fn by_default_every_watch_card_watches_an_active_session() {
+        let args = args_with(&[]);
+        let plan = Plan::new(&args);
+        for client in 0..args.webui_clients {
+            for card in 0..args.watch_cards {
+                let session = watched_session(&plan, &args, client, card);
+                assert!(plan.active.iter().any(|s| s.id == session.id));
+            }
+        }
+    }
+
+    #[test]
+    fn watch_ended_cards_points_each_clients_last_cards_at_ended_sessions() {
+        let args = args_with(&["--watch-ended-cards", "1"]);
+        let plan = Plan::new(&args);
+        let mut ended = 0;
+        for client in 0..args.webui_clients {
+            for card in 0..args.watch_cards {
+                let session = watched_session(&plan, &args, client, card);
+                let is_ended = plan.historical.iter().any(|s| s.id == session.id);
+                assert_eq!(
+                    is_ended,
+                    card == args.watch_cards - 1,
+                    "client {client} card {card}"
+                );
+                ended += usize::from(is_ended);
+            }
+        }
+        assert_eq!(ended, args.webui_clients);
+    }
+
+    #[test]
+    fn watch_ended_cards_beyond_the_card_count_makes_every_card_ended() {
+        let args = args_with(&["--watch-cards", "2", "--watch-ended-cards", "5"]);
+        let plan = Plan::new(&args);
+        for card in 0..2 {
+            let session = watched_session(&plan, &args, 0, card);
+            assert!(plan.historical.iter().any(|s| s.id == session.id));
+        }
+    }
+
+    #[test]
+    fn a_run_without_warm_up_measures_from_the_first_request() {
+        assert!(measures_from_the_first_request(0));
+        assert!(!measures_from_the_first_request(30));
+    }
+
+    /// The race the restart runs had: a request begun before the window
+    /// opens is not measured. So with no warm-up the window must already be
+    /// open when the clients start, or their startup batch drops out.
+    #[test]
+    fn a_request_begun_before_the_window_opens_is_not_measured() {
+        let recorder = Recorder::default();
+        let early = recorder.begin(target::WATCH_FIRST_FRAME);
+        recorder.open_window();
+        let late = recorder.begin(target::WATCH_FIRST_FRAME);
+        recorder.finish(early, true);
+        recorder.finish(late, true);
+        let samples = recorder.samples.lock().expect("samples lock");
+        assert_eq!(
+            samples.get(target::WATCH_FIRST_FRAME).map(Vec::len),
+            Some(1)
+        );
+    }
+
+    #[test]
     fn a_timed_out_request_is_timed_and_counted_apart_from_errors() {
         let recorder = Recorder::default();
         recorder.open_window();
@@ -1319,6 +1647,55 @@ mod tests {
         assert_eq!(fresh.device, seeded.device);
         assert_eq!(fresh.seed_bytes, 0);
         assert_ne!(fresh_session_spec(&seeded, 1_795_000_001).id, fresh.id);
+    }
+
+    #[test]
+    fn ra_m11_waits_a_jittered_period_after_a_success() {
+        let mut rng = Prng::fork(7, 1);
+        let mut backoff = RaM11Backoff::default();
+        let waits: Vec<f64> = (0..200)
+            .map(|_| backoff.next_wait(PollOutcome::Success, &mut rng).as_secs_f64())
+            .collect();
+        assert!(waits.iter().all(|w| (24.0..=36.0).contains(w)), "{waits:?}");
+        let distinct = waits
+            .iter()
+            .map(|w| (w * 1000.0) as u64)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(
+            distinct.len() > 150,
+            "redrawn every time, not one fixed offset"
+        );
+    }
+
+    #[test]
+    fn ra_m11_backs_off_30_60_120_and_a_success_resets_the_step() {
+        let mut rng = Prng::fork(7, 2);
+        let mut backoff = RaM11Backoff::default();
+        let mut steps = Vec::new();
+        for _ in 0..5 {
+            steps.push(backoff.step_secs);
+            let wait = backoff.next_wait(PollOutcome::Retryable(None), &mut rng).as_secs_f64();
+            assert!((24.0..=120.0).contains(&wait), "{wait}");
+        }
+        assert_eq!(steps, vec![30.0, 60.0, 120.0, 120.0, 120.0]);
+        backoff.next_wait(PollOutcome::Success, &mut rng);
+        assert_eq!(backoff.step_secs, 30.0);
+    }
+
+    #[test]
+    fn ra_m11_honours_retry_after_up_to_600_s() {
+        let mut rng = Prng::fork(7, 3);
+        let mut backoff = RaM11Backoff::default();
+        let wait = backoff.next_wait(PollOutcome::Retryable(Some(90)), &mut rng).as_secs_f64();
+        assert!(
+            (90.0..=120.0).contains(&wait),
+            "Retry-After + U[0, 30]: {wait}"
+        );
+        let wait = backoff.next_wait(PollOutcome::Refused(Some(5_000)), &mut rng).as_secs_f64();
+        assert_eq!(wait, 600.0, "capped");
+        let step = backoff.step_secs;
+        backoff.next_wait(PollOutcome::Refused(None), &mut rng);
+        assert_eq!(backoff.step_secs, step, "another 4xx leaves the step alone");
     }
 
     #[test]

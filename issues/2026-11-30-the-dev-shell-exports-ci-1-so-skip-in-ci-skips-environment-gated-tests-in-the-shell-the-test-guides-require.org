@@ -1,0 +1,105 @@
+#+TITLE: The dev shell exports CI=1, so skip_in_ci! skips environment-gated tests in the very shell the test guides require
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 7a089ee96
+  :area: crates/ci-skip-tracker/src/lib.rs, nix/devshell.nix, docs/contributors/how-to-skip-tests-in-CI.md, docs/contributors/how-to-run-all-test-suites-to-fix-issues.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-docs-contributors-part-1, batch d004), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =ci_skip_tracker::is_ci()= decides whether =skip_in_ci!= skips a test,
+  and it keys on =CI=:
+
+  #+begin_src rust
+  pub fn is_ci() -> bool {
+      if std::env::var("CLAUDECODE").is_ok() {
+          return false;
+      }
+      // ...
+      if std::env::var_os(RUN_CI_SKIPPED_TESTS_ENV).is_some() {
+          return false;
+      }
+      std::env::var("CI").is_ok()
+  }
+  #+end_src
+
+  The dev shell sets =CI=1= on every host. =docs/contributors/Cargo-Target-Disk-Policy.md=
+  § 6: "a package setup hook in the dev shell (hypothesis's) exports =CI=1=
+  into every dev shell on every host", which is why the LRU sweep keys on
+  =GITHUB_ACTIONS=. Measured below.
+
+  So every environment-gated test run from the dev shell by a person or by
+  any agent other than Claude Code (the only carve-out, =CLAUDECODE=) takes
+  the skip path. =agents= has no CI behind it, so the local run is the
+  gate; the before/after comparison of =.ci-skipped-tests/= that the issue
+  procedure asks for only detects new skips, not the ones every run makes.
+
+* Expected
+
+  =docs/contributors/how-to-skip-tests-in-CI.md= § Overview, as amended in
+  this batch: =skip_in_ci!= checks "if running on a CI runner (via the
+  =GITHUB_ACTIONS= environment variable; =CI= does not count, because a
+  package setup hook exports =CI=1= into every dev shell ...)", and
+  § Local Development: "When running tests locally, in the dev shell or
+  outside it, the =skip_in_ci!= macros do nothing". The test-suite guide
+  points to that rule: "in the dev shell environment-gated tests actually
+  attempt to run".
+
+  The documents now describe the design. =is_ci()= still reads =CI=, so
+  the code is what has to change: the fix makes =is_ci()= true only where
+  =GITHUB_ACTIONS= is set (keeping =AH_RUN_CI_SKIPPED_TESTS= as the
+  override), after which the =CLAUDECODE= carve-out is no longer needed.
+
+* Evidence
+
+  Measured at =7a089ee96= on nixos-ci-bare-001 (Linux), in a fresh clone:
+
+  #+begin_example
+  $ nix develop --command sh -c 'echo "CI=${CI-unset} CLAUDECODE=${CLAUDECODE-unset} GITHUB_ACTIONS=${GITHUB_ACTIONS-unset}"; env -u CLAUDECODE sh -c "echo inner CI=\${CI-unset}"'
+  ...
+  CI=1 CLAUDECODE=1 GITHUB_ACTIONS=unset
+  inner CI=1
+  #+end_example
+
+  The shell outside =nix develop= had =CI= unset, so the dev shell sets it.
+  An independent checker found the source: the hypothesis package's
+  =nix-support/setup-hook= in the Nix store contains =export CI=1=.
+  =nix/devshell.nix= says the same in its LRU-sweep comment ("a package
+  setup hook in this shell (hypothesis's) exports CI=1 into every dev
+  shell, so =CI= is set here on every host").
+
+  Search: no script, Justfile recipe or Nix file unsets =CI= for tests
+  (=git grep= for =unset CI= and =env -u CI=); =AH_RUN_CI_SKIPPED_TESTS= is
+  set only in =.github/workflows/ci.yml= and =sandbox-mutants.yml=.
+
+  Before this batch the test-suite guide said "=CI=1= ... Leave it *unset*
+  locally" while the disk policy said the dev shell sets it; the guides
+  were amended in commit =37d6f55a8= ("key the CI skip path on a CI runner,
+  not on CI") to the design above.
+
+  Searched =issues/= and the full history of =issues/= (=git log -i -S= for
+  =CI=1=, =ci-skip-tracker=, =CLAUDECODE=, =export CI=1=): no record of this
+  defect. The 2026-11-27 WebUI vitest record mentions =CI=1= for another
+  reason.
+
+* Related
+
+  - =docs/contributors/Cargo-Target-Disk-Policy.md= § 6 (the same =CI=1=
+    fact, the reason the LRU sweep keys on =GITHUB_ACTIONS=).
+
+* Confirmation
+
+  Not yet written as a test. The measurement above demonstrates the
+  environment; the test that pins the fix is a unit test in
+  =crates/ci-skip-tracker= that runs =is_ci()= with =CI=1= set and
+  =GITHUB_ACTIONS=, =CLAUDECODE= and =AH_RUN_CI_SKIPPED_TESTS= unset, and
+  asserts =false= (it fails today, returning =true=). Its control: with
+  =GITHUB_ACTIONS=true= set, =is_ci()= returns =true=. Each case runs in its
+  own process (nextest), since it sets process environment. Linux and
+  macOS both, as the dev shell exports =CI=1= on both.

@@ -22,9 +22,11 @@ use serde::{Deserialize, Serialize};
 use crate::count::Counts;
 
 /// The version of the counting rules, exported as
-/// `ah_vcs_activity_info{counting_rules="1"}` and recorded with every cached
-/// commit.
-pub const COUNTING_RULES_VERSION: i64 = 1;
+/// `ah_vcs_activity_info{counting_rules="2"}` and recorded with every cached
+/// commit. Version 2 (VAM-M3) attributes commits through the author registry
+/// and caches each commit's signing key; a row read under version 1 has no
+/// signing key and is read again.
+pub const COUNTING_RULES_VERSION: i64 = 2;
 
 /// A kind of changed line (the `change` label).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -114,6 +116,36 @@ pub struct RemoteStatus {
     pub error: Option<String>,
 }
 
+/// A `(repo, author)` pair left out of the export by `max-series`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DroppedPair {
+    /// The `repo` label.
+    pub repo: String,
+    /// The `author` label.
+    pub author: String,
+    /// Its series not exported.
+    pub series: u64,
+}
+
+/// A counted commit whose features named two authors
+/// (`ah vcs-activity authors conflicts`; spec § "Resolution"). Local only:
+/// never exported.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityConflict {
+    /// The `repo` label it is counted under.
+    pub repo: String,
+    /// The commit id.
+    pub commit_id: String,
+    /// The author it is counted for, and the kind of feature that decided.
+    pub author: String,
+    /// That feature's kind (`ssh_key`, `openpgp_key`, `forge_account`, `email`).
+    pub decided_by: String,
+    /// The other author a later feature named.
+    pub other_author: String,
+    /// That feature's kind.
+    pub other_feature: String,
+}
+
 /// One pass's counts and state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
@@ -134,6 +166,31 @@ pub struct Report {
     pub skipped: BTreeMap<String, u64>,
     /// The remotes counted.
     pub remotes: Vec<RemoteStatus>,
+    /// Series not exported because of `max-series`
+    /// (`ah_vcs_activity_series_dropped`; [`Report::apply_series_bound`]).
+    #[serde(default)]
+    pub series_dropped: u64,
+    /// The pairs those series belong to, most active first.
+    #[serde(default)]
+    pub dropped_pairs: Vec<DroppedPair>,
+    /// Counted commits whose features named two authors
+    /// (`ah_vcs_activity_identity_conflicts`).
+    #[serde(default)]
+    pub identity_conflicts: u64,
+    /// Those commits (at most `count::MAX_LISTED_CONFLICTS`).
+    #[serde(default)]
+    pub conflicts: Vec<IdentityConflict>,
+}
+
+/// The `(repo, author)` pair a per-author series belongs to, if it is one.
+pub fn pair_of(series: &Series) -> Option<(&str, &str)> {
+    if !matches!(series.name.as_str(), COMMITS | LINES | MERGES) {
+        return None;
+    }
+    Some((
+        series.labels.get("repo")?.as_str(),
+        series.labels.get("author")?.as_str(),
+    ))
 }
 
 /// `ah_vcs_author_commits`.
@@ -203,6 +260,77 @@ impl Report {
             pending,
             skipped,
             remotes: Vec::new(),
+            series_dropped: 0,
+            dropped_pairs: Vec::new(),
+            identity_conflicts: counts.identity_conflicts,
+            conflicts: counts.conflicts.clone(),
+        }
+    }
+
+    /// Bound the per-author series to `max_series` (spec § "Cardinality"):
+    /// whole `(repo, author)` pairs, never single series, ranked by their
+    /// 90-day lines (every kind), then their 90-day commits (both
+    /// descending), then `(repo, author)` in byte order, are kept in that
+    /// order while their series fit; the first pair that does not fit and
+    /// every pair after it are dropped, so the least active pairs go and
+    /// every machine computing the same pairs drops the same ones. The
+    /// dropped series are counted in [`Self::series_dropped`] and their
+    /// pairs listed in [`Self::dropped_pairs`].
+    pub fn apply_series_bound(&mut self, max_series: usize) {
+        #[derive(Default)]
+        struct Pair {
+            lines: u64,
+            commits: u64,
+            series: u64,
+        }
+        let mut pairs: BTreeMap<(String, String), Pair> = BTreeMap::new();
+        for series in &self.series {
+            let Some((repo, author)) = pair_of(series) else {
+                continue;
+            };
+            let pair = pairs.entry((repo.to_string(), author.to_string())).or_default();
+            pair.series += 1;
+            if series.labels.get("window").map(String::as_str) == Some(BadgeWindow::Days90.as_str())
+            {
+                match series.name.as_str() {
+                    LINES => pair.lines += series.value,
+                    COMMITS => pair.commits += series.value,
+                    _ => {}
+                }
+            }
+        }
+        let mut ranked: Vec<((String, String), Pair)> = pairs.into_iter().collect();
+        ranked.sort_by(|(a_key, a), (b_key, b)| {
+            b.lines
+                .cmp(&a.lines)
+                .then_with(|| b.commits.cmp(&a.commits))
+                .then_with(|| a_key.cmp(b_key))
+        });
+        let mut room = max_series as u64;
+        let mut full = false;
+        let mut dropped: std::collections::BTreeSet<(String, String)> = Default::default();
+        self.series_dropped = 0;
+        self.dropped_pairs.clear();
+        for (key, pair) in ranked {
+            if !full && pair.series <= room {
+                room -= pair.series;
+                continue;
+            }
+            full = true;
+            self.series_dropped += pair.series;
+            self.dropped_pairs.push(DroppedPair {
+                repo: key.0.clone(),
+                author: key.1.clone(),
+                series: pair.series,
+            });
+            dropped.insert(key);
+        }
+        if !dropped.is_empty() {
+            self.series.retain(|series| {
+                pair_of(series).is_none_or(|(repo, author)| {
+                    !dropped.contains(&(repo.to_string(), author.to_string()))
+                })
+            });
         }
     }
 
@@ -380,6 +508,24 @@ const HELP: [(&str, &str); 9] = [
     ),
 ];
 
+/// The JSON document of `ah vcs-activity show --format json`: the pass's
+/// time and versions, its series (of `window` only, when given), what is
+/// pending and skipped, and the series `max-series` dropped. The OTLP export
+/// carries exactly these series.
+pub fn render_json(report: &Report, window: Option<BadgeWindow>) -> serde_json::Value {
+    let series: Vec<&Series> = report.series_in(window).collect();
+    serde_json::json!({
+        "computed_at": report.computed_at,
+        "file_type_map": report.file_type_map,
+        "counting_rules": report.counting_rules,
+        "series": series,
+        "pending": report.pending,
+        "skipped": report.skipped,
+        "series_dropped": report.series_dropped,
+        "identity_conflicts": report.identity_conflicts,
+    })
+}
+
 /// The Prometheus exposition format of `report` (the series of `window`
 /// only, when given; the fixed series always): every family as a gauge.
 pub fn render_prometheus(report: &Report, window: Option<BadgeWindow>) -> String {
@@ -433,11 +579,11 @@ pub fn render_prometheus(report: &Report, window: Option<BadgeWindow>) -> String
     families
         .entry("ah_vcs_activity_identity_conflicts")
         .or_default()
-        .push(sample(&none, 0));
+        .push(sample(&none, report.identity_conflicts));
     families
         .entry("ah_vcs_activity_series_dropped")
         .or_default()
-        .push(sample(&none, 0));
+        .push(sample(&none, report.series_dropped));
     families
         .entry("ah_vcs_activity_last_pass_timestamp_seconds")
         .or_default()
@@ -509,7 +655,7 @@ mod tests {
         assert!(text.contains("change=\"edited\""), "{text}");
         assert!(!text.contains("window=\"30d\""), "{text}");
         assert!(
-            text.contains("ah_vcs_activity_info{counting_rules=\"1\",file_type_map=\"1\"} 1\n"),
+            text.contains("ah_vcs_activity_info{counting_rules=\"2\",file_type_map=\"2\"} 1\n"),
             "{text}"
         );
         assert!(text.contains("ah_vcs_activity_last_pass_timestamp_seconds 1700000000\n"));

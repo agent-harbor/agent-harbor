@@ -36,6 +36,12 @@ mod multiplexer_navigation;
 #[path = "../ah-config-types/src/status_bar_gutter.rs"]
 mod status_bar_gutter;
 
+// `[workspace-tools]` is included from its one declaration too, so the
+// checked-in schema is generated from the runtime type (see the file's header).
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/workspace_tools.rs"]
+mod workspace_tools;
+
 // Share the complete Manager types, including LLM policy, so build-time and
 // runtime validation have the same defaults and closed nested tables.
 #[allow(dead_code)]
@@ -86,6 +92,10 @@ mod schema {
         pub terminal_multiplexer: Option<String>,
         pub editor: Option<String>,
         pub service_base_url: Option<String>,
+        /// Deprecated alias of `workspace-tools.terminal` (`tui-user-shell`):
+        /// the terminal workspace tool's command when `workspace-tools.terminal`
+        /// is unset; an explicit `workspace-tools.terminal` wins.
+        pub tui_user_shell: Option<String>,
     }
 
     /// Minimal repo section for schema generation
@@ -607,6 +617,9 @@ mod schema {
         pub max_upload_bytes_per_second: Option<u64>,
         /// Run at the idle IO priority and a lowered CPU priority (default true).
         pub low_priority: Option<bool>,
+        /// The longest one session's conversion may take, in seconds
+        /// (default 600; 0 is no limit).
+        pub conversion_time_limit_secs: Option<u64>,
     }
 
     /// Minimal history section for schema generation
@@ -943,6 +956,57 @@ mod schema {
         pub subsystems: Option<Vec<String>>,
     }
 
+    /// `semantic-index.embedding-provider` values (mirrors
+    /// `ah_config_types::semantic_index::EmbeddingProviderKind`).
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum EmbeddingProviderKind {
+        /// The local ONNX model, run in-process (the default).
+        Local,
+        /// An OpenAI-compatible embeddings endpoint named by `embedding-endpoint`
+        /// in a trusted scope.
+        OpenaiCompatible,
+        /// No embeddings: keyword search only, and `ah search` says so.
+        None,
+    }
+
+    /// Minimal Semantic Index section for schema generation (mirrors
+    /// `ah_config_types::semantic_index::SemanticIndexConfig`).
+    /// `embedding-endpoint` and the `embedding-api-key-*` references are
+    /// honoured only from trusted scopes.
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct SemanticIndex {
+        /// The index backend; only "sqlite" is implemented.
+        pub backend: Option<String>,
+        /// The index database, relative to the repository root.
+        pub db_path: Option<String>,
+        /// Where embeddings come from (default local).
+        pub embedding_provider: Option<EmbeddingProviderKind>,
+        /// The model: a local model name, or the model an endpoint is asked for.
+        pub embedding_model: Option<String>,
+        /// The model's vector dimension; required with an endpoint.
+        pub embedding_dim: Option<u32>,
+        /// The OpenAI-compatible API base URL. Honoured only from trusted scopes.
+        pub embedding_endpoint: Option<String>,
+        /// The environment variable holding the endpoint's bearer token.
+        /// Honoured only from trusted scopes.
+        pub embedding_api_key_env: Option<String>,
+        /// The file holding the endpoint's bearer token. Honoured only from
+        /// trusted scopes.
+        pub embedding_api_key_file: Option<String>,
+        /// The weight of keyword ranking in hybrid fusion (default 0.5).
+        pub bm25_weight: Option<f64>,
+        /// The weight of vector ranking in hybrid fusion (default 0.5).
+        pub vector_weight: Option<f64>,
+        /// Results `ah search` returns without --limit (default 10).
+        pub max_results: Option<u32>,
+        /// Words per chunk (default 512).
+        pub chunk_size: Option<u32>,
+        /// Words repeated between the windows of a long section (default 64).
+        pub chunk_overlap: Option<u32>,
+    }
+
     /// `repository-fetcher.filter` values (mirrors
     /// `ah_config_types::repository_fetcher::FetcherFilter`).
     #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
@@ -1089,6 +1153,107 @@ mod schema {
         pub max_commits_per_pass: Option<u32>,
         /// The least time between two passes, at least 10s (default 5m).
         pub min_pass_interval: Option<String>,
+        /// The surfaces the series are exported to: "otlp", the daemon's OTLP
+        /// exporter of [telemetry.otel] ("prometheus" is accepted once the
+        /// daemon's Prometheus surface exists); default none, so nothing leaves
+        /// the machine.
+        pub export: Option<Vec<VcsActivityExportSurface>>,
+        /// How often every exported series is recorded again, unchanged, so a
+        /// Prometheus backend keeps it fresh: at least 5s and below 5m (default
+        /// 60s).
+        pub refresh_interval: Option<String>,
+        /// The most per-author series exported (default 20000); past it whole
+        /// (repository, author) pairs are dropped, least active first, and
+        /// counted in ah_vcs_activity_series_dropped.
+        #[schemars(range(min = 1))]
+        pub max_series: Option<u32>,
+        /// The author label of an author no registry entry names: "email" (the
+        /// normalized email, the default), "other" (the one label _unresolved)
+        /// or "drop" (not exported).
+        pub unresolved_authors: Option<VcsActivityUnresolvedAuthors>,
+        /// Author labels exported, as globs (`*` matches any characters);
+        /// default ["*"].
+        pub include_authors: Option<Vec<String>>,
+        /// Author labels never exported, as globs (default none); their changes
+        /// are still deduplicated against.
+        pub exclude_authors: Option<Vec<String>>,
+        /// The authors of the registry's configuration source, by author key
+        /// (`[vcs-activity-metrics.authors.<key>]`): each with its display name,
+        /// emails, OpenPGP and SSH signing keys and forge accounts. Configuration
+        /// wins every conflict with the other sources.
+        pub authors: Option<std::collections::BTreeMap<String, VcsActivityAuthorConfig>>,
+        /// Ask GitHub and GitLab for the accounts and public signing keys of the
+        /// authors counted and for the user's own verified emails, once a day
+        /// and when a pass finds an unknown email (default false). The one part
+        /// of VCS activity metrics that calls a network API; it takes effect
+        /// only with enabled = true.
+        pub forge_import: Option<bool>,
+        /// The most requests one import run sends each forge, 1 to 5000 (default
+        /// 100); a forge's rate-limit headers stop a run sooner.
+        #[schemars(range(min = 1, max = 5000))]
+        pub forge_import_max_requests: Option<u32>,
+        /// The GitHub REST API base URL (default https://api.github.com); https,
+        /// or http to a loopback host only.
+        pub forge_import_github_api_url: Option<String>,
+        /// The environment variable holding the GitHub import's token (a
+        /// reference, never the token); without one the import is
+        /// unauthenticated and skips the user's own emails.
+        pub forge_import_github_token_env: Option<String>,
+        /// The absolute path (or ~/ path) of the file holding the GitHub
+        /// import's token.
+        pub forge_import_github_token_file: Option<String>,
+        /// The GitLab REST API base URL (default https://gitlab.com/api/v4);
+        /// https, or http to a loopback host only.
+        pub forge_import_gitlab_api_url: Option<String>,
+        /// The environment variable holding the GitLab import's token (a
+        /// reference, never the token).
+        pub forge_import_gitlab_token_env: Option<String>,
+        /// The absolute path (or ~/ path) of the file holding the GitLab
+        /// import's token.
+        pub forge_import_gitlab_token_file: Option<String>,
+    }
+
+    /// Mirrors `ah_config_types::vcs_activity_metrics::VcsActivityAuthorConfig`.
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct VcsActivityAuthorConfig {
+        /// The author's name for display (`ah vcs-activity authors list`); never
+        /// exported.
+        pub display_name: Option<String>,
+        /// The author's commit email addresses (matched trimmed and without
+        /// regard to case, after the repository's .mailmap).
+        pub emails: Option<Vec<String>>,
+        /// The author's OpenPGP signing keys: a fingerprint (40 or 64 hex) or a
+        /// 16-hex key id, with or without 0x and spaces.
+        pub openpgp_keys: Option<Vec<String>>,
+        /// The author's SSH signing keys, as SHA256: fingerprints (what
+        /// `ssh-keygen -l` prints).
+        pub ssh_keys: Option<Vec<String>>,
+        /// The author's forge accounts: "github:<numeric id>", "gitlab:<numeric
+        /// id>" (gitlab.com) or "gitlab:<host>:<numeric id>".
+        pub forge_accounts: Option<Vec<String>>,
+    }
+
+    /// Mirrors `ah_config_types::vcs_activity_metrics::ExportSurface`.
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "lowercase")]
+    pub enum VcsActivityExportSurface {
+        /// The daemon's OTLP exporter (`[telemetry.otel]`).
+        Otlp,
+        /// The daemon's Prometheus surface; refused until it exists (VAM-M5).
+        Prometheus,
+    }
+
+    /// Mirrors `ah_config_types::vcs_activity_metrics::UnresolvedAuthors`.
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "lowercase")]
+    pub enum VcsActivityUnresolvedAuthors {
+        /// The normalized email (`_invalid` for one outside RFC 5322 `atext`).
+        Email,
+        /// The one label `_unresolved`.
+        Other,
+        /// Not exported (still deduplicated against).
+        Drop,
     }
 
     /// The root configuration schema
@@ -1128,6 +1293,10 @@ mod schema {
         pub rendezvous: Option<Rendezvous>,
         pub sharing: Option<Sharing>,
         pub tui: Option<TuiSection>,
+        // Mirrors `SchemaRoot::workspace_tools` (attributes included).
+        #[serde(default, rename = "workspace-tools")]
+        #[schemars(with = "super::workspace_tools::WorkspaceToolsConfig")]
+        pub workspace_tools: Option<super::workspace_tools::WorkspaceToolsConfig>,
         #[serde(rename = "inbound-email")]
         pub inbound_email: Option<InboundEmail>,
         pub history: Option<History>,
@@ -1146,6 +1315,8 @@ mod schema {
         pub llm_proxy: Option<LlmProxy>,
         #[serde(rename = "breakage-reports")]
         pub breakage_reports: Option<BreakageReports>,
+        #[serde(rename = "semantic-index")]
+        pub semantic_index: Option<SemanticIndex>,
         #[serde(rename = "repository-fetcher")]
         pub repository_fetcher: Option<RepositoryFetcher>,
         pub badges: Option<Badges>,
@@ -1224,6 +1395,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../ah-config-types/src/manager.rs");
     println!("cargo:rerun-if-changed=../ah-config-types/src/status_bar_gutter.rs");
     println!("cargo:rerun-if-changed=../ah-config-types/src/multiplexer_navigation.rs");
+    println!("cargo:rerun-if-changed=../ah-config-types/src/workspace_tools.rs");
     println!("cargo:rerun-if-changed={}", expected_path.display());
     // Without this, toggling the variable would not re-run the build script and
     // `just regen-config-schema` would be a silent no-op on an up-to-date build.

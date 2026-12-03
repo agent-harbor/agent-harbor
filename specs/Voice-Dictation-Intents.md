@@ -1,7 +1,7 @@
 ---
 title: Voice Dictation Intents
 status: Draft
-last_updated: 2026-11-24
+last_updated: 2026-11-27
 ---
 
 # Voice Dictation Intents
@@ -15,8 +15,9 @@ last_updated: 2026-11-24
 What a voice utterance outside a call is for, and where it goes once the user says OK: feedback
 to a session waiting for input, anchored to what the user was looking at; a new task; a project
 or spec draft; or a question to the Manager. A surface that fixes the intent skips parsing; an
-utterance from a memo, a channel message or an always-on wake is parsed. A long dictation may be
-structured by an agent before it is read back.
+utterance from a memo, a channel message or an always-on wake is parsed, and rough notes are parsed
+together when they are distilled. A long dictation may be structured by an agent before it is read
+back. _The rough-note clause: Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; the phone proposal, rough notes)._
 
 _Approved 2026-11-21 by Zahary Karadjov. Intent Parsing moved here from
 [Voice Channel](Voice-Channel.md) and the Spoken Task Specification Flow from
@@ -48,6 +49,9 @@ and its read-back goes back through the same channel
 ([Communication Channels](Communication-Channels.md#voice-channel)).
 
 _Approved 2026-11-26 by Zahary Karadjov (S-1, G9; relayed by voice-mgr)._
+
+A rough note fixes no intent and is not parsed at capture. Its intent is found when it is
+distilled ([Distilling Notes](#distilling-notes)). _Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; the phone proposal, rough notes)._
 
 <a id="stage-3-intent-parsing"></a>
 
@@ -109,7 +113,7 @@ and risk notes.
 ```typescript
 interface TaskDraft {
   requirements: string[]; // one item per thing asked for, in the user's words
-  constraints: string[];
+  constraints: string[]; // each limit on how it is done (what must not happen, what it must stay compatible with, budgets, deadlines, fixed choices), in the user's words
   repository: string | null; // one of the workspace's
   branch: string | null; // as named; may be new
   agents: string[]; // workspace names
@@ -118,7 +122,8 @@ interface TaskDraft {
 }
 ```
 
-A field the user did not speak to is empty or null; it is never filled in.
+A field the user did not speak to is empty or null; it is never filled in. _(What `constraints`
+holds: Proposed.)_
 
 _Approved 2026-11-26 by Zahary Karadjov (S-1, G12; relayed by voice-mgr)._
 
@@ -160,12 +165,33 @@ a project or spec draft is never approved by either. _Approved 2026-11-24 by Zah
 The id is what `POST /api/v1/voice/readbacks/{readBackId}/confirm` returns
 ([REST-Service/API.md](REST-Service/API.md) § Voice Input, TTS, and Calls).
 
+## Distilling Notes
+
+<a id="distilling-notes"></a>
+
+Distilling turns the user's unreviewed rough notes
+([Communication-Channels.md](Communication-Channels.md#rough-notes)) into proposals:
+
+1. Each note is parsed into a `VoiceIntent` ([Intent Parsing](#intent-parsing)), or "no action".
+2. One Manager pass reads them together: it merges duplicates, joins notes that continue one
+   another, and attaches a note that names a session to it as `feedback`.
+3. Each proposal is one `VoiceIntent` with the ids of the notes it came from.
+
+A proposal is answered like a read-back: accept, edit or drop. Accepting commits it as the table
+in [What OK Commits](#what-ok-commits) says for its intent. A task is saved as a draft, since a
+note carries no launch options. A project or spec is a draft and never approved. Distilling
+commits nothing by itself.
+
+_Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; the phone proposal, rough notes)._
+
 ## Measurements
 
 - Intent accuracy over all parsed surfaces together, also reported per surface, on a fixture of
   feedback, task, project, spec and question utterances. _Approved 2026-11-26 by Zahary Karadjov (S-1, G13; relayed by voice-mgr)._
 - `TaskDraft` field accuracy against a key, and the structuring latency.
 - Anchoring accuracy, per anchor source, with and without gaze.
+- Distilling, on a fixture of notes with a key: proposal intent accuracy, merge precision and
+  recall, and the share of notes no proposal cites. _Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; the phone proposal, rough notes)._
 
 ## Cross-References
 
@@ -176,5 +202,6 @@ The id is what `POST /api/v1/voice/readbacks/{readBackId}/confirm` returns
 - [Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md) — RS-AREQ11's comment form.
 - [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md) — the composer.
 - [CLI/task.md](CLI/task.md) — `ah task --voice-input`.
-- [Communication Channels](Communication-Channels.md) — memos and channel voice messages.
+- [Communication Channels](Communication-Channels.md) — memos, channel voice messages and rough notes.
+- [Phone-PWA.md](Phone-PWA.md) — the phone's voice-note capture.
 - [Spec-Writing.md](Spec-Writing.md) — draft status.

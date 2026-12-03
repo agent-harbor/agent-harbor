@@ -1,0 +1,975 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# The inference node's builtin model catalog (specs/Inference-Node.md IN-AREQ2).
+#
+# Every file is pinned by an immutable source revision, its size and its
+# sha256. Generated on 2026-11-27 from the Hugging Face API at the revisions
+# below (LFS files: the API's sha256; small files: downloaded and hashed).
+# To add or move a model, regenerate its entry the same way and review the
+# diff: a changed sha256 at an unchanged revision is a red flag.
+#
+# Notes on the pins:
+# - qwen3.6-35b-a3b-q4: the file gpu-server-001 serves as `local-default` has
+#   this file's size (22,134,528,992 bytes, read 2026-11-27); its sha256 is
+#   checked on the host before the IN7 cut-over.
+# - minicpm-o-4.5: the revision the voice talker already enforces
+#   (PoC/voice-mode/talker/minicpm.py, MODEL_REVISION).
+# - smollm2-135m-q8 and faster-whisper-tiny: small models for CPU tests and
+#   the `cpu` image variant.
+
+schema = "agent-harbor.inference-node.catalog.v1"
+
+[[model]]
+id = "qwen3.6-35b-a3b-q4"
+description = "Qwen3.6 35B-A3B, unsloth UD-Q4_K_M GGUF (the fleet's local-default)"
+engine = "llama-cpp"
+capabilities = ["llm"]
+license = "Apache-2.0"
+revision = "a483e9e6cbd595906af30beda3187c2663a1118c"
+
+[[model.file]]
+path = "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"
+url = "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/a483e9e6cbd595906af30beda3187c2663a1118c/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"
+size = 22134528992
+sha256 = "ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61"
+
+# A safety classifier: Qwen3Guard-Gen answers "Safety: Safe|Unsafe|
+# Controversial" and the categories for a prompt or a reply, through the
+# chat template (llama.cpp --jinja). Qwen publishes only safetensors, so
+# this is mradermacher's Q8_0 conversion of Qwen/Qwen3Guard-Gen-0.6B
+# (fada3b2f655b89601929198343c94cd2f64d93cc), pinned by revision and
+# sha256; checked on CPU with llama.cpp 8983 on 2026-11-30.
+[[model]]
+id = "qwen3guard-gen-0.6b-q8"
+description = "Qwen3Guard-Gen 0.6B, Q8_0 GGUF (a safety classifier)"
+engine = "llama-cpp"
+capabilities = ["llm"]
+license = "Apache-2.0"
+revision = "2a59799e089fba3807d534a89c6b95bdf38ee76a"
+
+[[model.file]]
+path = "Qwen3Guard-Gen-0.6B.Q8_0.gguf"
+url = "https://huggingface.co/mradermacher/Qwen3Guard-Gen-0.6B-GGUF/resolve/2a59799e089fba3807d534a89c6b95bdf38ee76a/Qwen3Guard-Gen-0.6B.Q8_0.gguf"
+size = 804753920
+sha256 = "127e8833aa16c6839613cd08df5409440302e8c61e90617914b3100f2141411a"
+
+[[model]]
+id = "smollm2-135m-q8"
+description = "SmolLM2 135M Instruct, Q8_0 GGUF (CPU tests and the cpu variant)"
+engine = "llama-cpp"
+capabilities = ["llm"]
+license = "Apache-2.0"
+revision = "09816acd5d99df7be770d85ea30822623dab342c"
+
+[[model.file]]
+path = "SmolLM2-135M-Instruct-Q8_0.gguf"
+url = "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/09816acd5d99df7be770d85ea30822623dab342c/SmolLM2-135M-Instruct-Q8_0.gguf"
+size = 144811360
+sha256 = "5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83"
+
+[[model]]
+id = "faster-whisper-large-v3-turbo"
+description = "Whisper large-v3-turbo, CTranslate2"
+engine = "speaches"
+capabilities = ["stt"]
+license = "MIT"
+revision = "4df90f75321148c3a29a9e2351b7ddf8f5b115a8"
+
+[[model.file]]
+path = "README.md"
+url = "https://huggingface.co/deepdml/faster-whisper-large-v3-turbo-ct2/resolve/4df90f75321148c3a29a9e2351b7ddf8f5b115a8/README.md"
+size = 2454
+sha256 = "0b54ba6aa7769ae8d03964d51c3b045d313a92741e248d03c2c258146745249c"
+
+[[model.file]]
+path = "config.json"
+url = "https://huggingface.co/deepdml/faster-whisper-large-v3-turbo-ct2/resolve/4df90f75321148c3a29a9e2351b7ddf8f5b115a8/config.json"
+size = 2263
+sha256 = "b0253ea6c0d3bea6b1e19e91a02acfd3b53f4467362efcb5a3e6b16c9b3a9b7e"
+
+[[model.file]]
+path = "model.bin"
+url = "https://huggingface.co/deepdml/faster-whisper-large-v3-turbo-ct2/resolve/4df90f75321148c3a29a9e2351b7ddf8f5b115a8/model.bin"
+size = 1617884929
+sha256 = "e76620f83d5f5b69efd3d87e3dc180c1bd21df9fbebacfd4335e5e1efcc018da"
+
+[[model.file]]
+path = "preprocessor_config.json"
+url = "https://huggingface.co/deepdml/faster-whisper-large-v3-turbo-ct2/resolve/4df90f75321148c3a29a9e2351b7ddf8f5b115a8/preprocessor_config.json"
+size = 340
+sha256 = "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711"
+
+[[model.file]]
+path = "tokenizer.json"
+url = "https://huggingface.co/deepdml/faster-whisper-large-v3-turbo-ct2/resolve/4df90f75321148c3a29a9e2351b7ddf8f5b115a8/tokenizer.json"
+size = 2710337
+sha256 = "297b13372ac43916285644fb9687add3cc62ee2a1adb60da3dc25cc94c1871fd"
+
+[[model.file]]
+path = "vocabulary.json"
+url = "https://huggingface.co/deepdml/faster-whisper-large-v3-turbo-ct2/resolve/4df90f75321148c3a29a9e2351b7ddf8f5b115a8/vocabulary.json"
+size = 1068114
+sha256 = "c69260f2ab26d659b7c398f9a2b2b48ed0df16c3b47d7326782fd9cba71690c1"
+
+[[model]]
+id = "faster-whisper-large-v3"
+description = "Whisper large-v3, CTranslate2"
+engine = "speaches"
+capabilities = ["stt"]
+license = "MIT"
+revision = "edaa852ec7e145841d8ffdb056a99866b5f0a478"
+
+[[model.file]]
+path = "README.md"
+url = "https://huggingface.co/Systran/faster-whisper-large-v3/resolve/edaa852ec7e145841d8ffdb056a99866b5f0a478/README.md"
+size = 2052
+sha256 = "39e96252229f5a3d0141dc81afb65a36fd205461ac21e5b70f2cd1248ef0082c"
+
+[[model.file]]
+path = "config.json"
+url = "https://huggingface.co/Systran/faster-whisper-large-v3/resolve/edaa852ec7e145841d8ffdb056a99866b5f0a478/config.json"
+size = 2394
+sha256 = "a9306624f5ec14270a014b647e5c316b6e03a662c369758d1b90697a7b0655b9"
+
+[[model.file]]
+path = "model.bin"
+url = "https://huggingface.co/Systran/faster-whisper-large-v3/resolve/edaa852ec7e145841d8ffdb056a99866b5f0a478/model.bin"
+size = 3087284237
+sha256 = "69f74147e3334731bc3a76048724833325d2ec74642fb52620eda87352e3d4f1"
+
+[[model.file]]
+path = "preprocessor_config.json"
+url = "https://huggingface.co/Systran/faster-whisper-large-v3/resolve/edaa852ec7e145841d8ffdb056a99866b5f0a478/preprocessor_config.json"
+size = 340
+sha256 = "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711"
+
+[[model.file]]
+path = "tokenizer.json"
+url = "https://huggingface.co/Systran/faster-whisper-large-v3/resolve/edaa852ec7e145841d8ffdb056a99866b5f0a478/tokenizer.json"
+size = 2480617
+sha256 = "6d8cbd7cd0d8d5815e478dac67b85a26bbe77c1f5e0c6d76d1ce2abc0e5f21ca"
+
+[[model.file]]
+path = "vocabulary.json"
+url = "https://huggingface.co/Systran/faster-whisper-large-v3/resolve/edaa852ec7e145841d8ffdb056a99866b5f0a478/vocabulary.json"
+size = 1068114
+sha256 = "c69260f2ab26d659b7c398f9a2b2b48ed0df16c3b47d7326782fd9cba71690c1"
+
+[[model]]
+id = "faster-whisper-tiny"
+description = "Whisper tiny, CTranslate2 (CPU tests and the cpu variant)"
+engine = "speaches"
+capabilities = ["stt"]
+license = "MIT"
+revision = "d90ca5fe260221311c53c58e660288d3deb8d356"
+
+[[model.file]]
+path = "README.md"
+url = "https://huggingface.co/Systran/faster-whisper-tiny/resolve/d90ca5fe260221311c53c58e660288d3deb8d356/README.md"
+size = 1991
+sha256 = "29fb8444a02c1f133ab7e538525aa478ff68845964f21cf42500842b0e4a7b20"
+
+[[model.file]]
+path = "config.json"
+url = "https://huggingface.co/Systran/faster-whisper-tiny/resolve/d90ca5fe260221311c53c58e660288d3deb8d356/config.json"
+size = 2249
+sha256 = "a73a28cdfe1c43ccc7202fa333d1f89c202477271407ae9a7f19afa52039cac8"
+
+[[model.file]]
+path = "model.bin"
+url = "https://huggingface.co/Systran/faster-whisper-tiny/resolve/d90ca5fe260221311c53c58e660288d3deb8d356/model.bin"
+size = 75538270
+sha256 = "dcb76c6586fc06cbdac6dd21f14cfd129cc4cdd9dce19bf4ffa62e59cbe6e6d1"
+
+[[model.file]]
+path = "tokenizer.json"
+url = "https://huggingface.co/Systran/faster-whisper-tiny/resolve/d90ca5fe260221311c53c58e660288d3deb8d356/tokenizer.json"
+size = 2203239
+sha256 = "fb7b63191e9bb045082c79fd742a3106a12c99513ab30df4a0d47fa6cb6fd0ab"
+
+[[model.file]]
+path = "vocabulary.txt"
+url = "https://huggingface.co/Systran/faster-whisper-tiny/resolve/d90ca5fe260221311c53c58e660288d3deb8d356/vocabulary.txt"
+size = 459861
+sha256 = "34ce3fe1c5041027b3f8d42912270993f986dbc4bb34cf27f951e34a1e453913"
+
+[[model]]
+id = "kokoro-82m-v1.0"
+description = "Kokoro 82M v1.0 (PyTorch) with its voices"
+engine = "kokoro"
+capabilities = ["tts"]
+license = "Apache-2.0"
+revision = "f3ff3571791e39611d31c381e3a41a3af07b4987"
+
+[[model.file]]
+path = "config.json"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/config.json"
+size = 2351
+sha256 = "5abb01e2403b072bf03d04fde160443e209d7a0dad49a423be15196b9b43c17f"
+
+[[model.file]]
+path = "kokoro-v1_0.pth"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/kokoro-v1_0.pth"
+size = 327212226
+sha256 = "496dba118d1a58f5f3db2efc88dbdc216e0483fc89fe6e47ee1f2c53f18ad1e4"
+
+[[model.file]]
+path = "voices/af_alloy.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/af_alloy.pt"
+size = 523425
+sha256 = "6d877149dd8b348fbad12e5845b7e43d975390e9f3b68a811d1d86168bef5aa3"
+
+[[model.file]]
+path = "voices/af_aoede.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/af_aoede.pt"
+size = 523425
+sha256 = "c03bd1a4c3716c2d8eaa3d50022f62d5c31cfbd6e15933a00b17fefe13841cc4"
+
+[[model.file]]
+path = "voices/af_bella.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/af_bella.pt"
+size = 523425
+sha256 = "8cb64e02fcc8de0327a8e13817e49c76c945ecf0052ceac97d3081480e8e48d6"
+
+[[model.file]]
+path = "voices/af_heart.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/af_heart.pt"
+size = 523425
+sha256 = "0ab5709b8ffab19bfd849cd11d98f75b60af7733253ad0d67b12382a102cb4ff"
+
+[[model.file]]
+path = "voices/af_jessica.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/af_jessica.pt"
+size = 523435
+sha256 = "cdfdccb8cc975aa34ee6b89642963b0064237675de0e41a30ae64cc958dd4e87"
+
+[[model.file]]
+path = "voices/af_kore.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/af_kore.pt"
+size = 523420
+sha256 = "8bfbc512321c3db49dff984ac675fa5ac7eaed5a96cc31104d3a9080e179d69d"
+
+[[model.file]]
+path = "voices/af_nicole.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/af_nicole.pt"
+size = 523430
+sha256 = "c5561808bcf5250fe8c5f5de32caf2d94f27e57e95befdb098c5c85991d4c5da"
+
+[[model.file]]
+path = "voices/af_nova.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/af_nova.pt"
+size = 523420
+sha256 = "e0233676ddc21908c37a1f102f6b88a59e4e5c1bd764983616eb9eda629dbcd2"
+
+[[model.file]]
+path = "voices/af_river.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/af_river.pt"
+size = 523425
+sha256 = "e149459bd9c084416b74756b9bd3418256a8b839088abb07d463730c369dab8f"
+
+[[model.file]]
+path = "voices/af_sarah.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/af_sarah.pt"
+size = 523425
+sha256 = "49bd364ea3be9eb3e9685e8f9a15448c4883112a7c0ff7ab139fa4088b08cef9"
+
+[[model.file]]
+path = "voices/af_sky.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/af_sky.pt"
+size = 523351
+sha256 = "c799548aed06e0cb0d655a85a01b48e7f10484d71663f9a3045a5b9362e8512c"
+
+[[model.file]]
+path = "voices/am_adam.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/am_adam.pt"
+size = 523420
+sha256 = "ced7e284aba12472891be1da3ab34db84cc05cc02b5889535796dbf2d8b0cb34"
+
+[[model.file]]
+path = "voices/am_echo.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/am_echo.pt"
+size = 523420
+sha256 = "8bcfdc852bc985fb45c396c561e571ffb9183930071f962f1b50df5c97b161e8"
+
+[[model.file]]
+path = "voices/am_eric.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/am_eric.pt"
+size = 523420
+sha256 = "ada66f0eefff34ec921b1d7474d7ac8bec00cd863c170f1c534916e9b8212aae"
+
+[[model.file]]
+path = "voices/am_fenrir.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/am_fenrir.pt"
+size = 523430
+sha256 = "98e507eca1db08230ae3b6232d59c10aec9630022d19accac4f5d12fcec3c37a"
+
+[[model.file]]
+path = "voices/am_liam.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/am_liam.pt"
+size = 523420
+sha256 = "c82550757ddb31308b97f30040dda8c2d609a9e2de6135848d0a948368138518"
+
+[[model.file]]
+path = "voices/am_michael.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/am_michael.pt"
+size = 523435
+sha256 = "9a443b79a4b22489a5b0ab7c651a0bcd1a30bef675c28333f06971abbd47bd37"
+
+[[model.file]]
+path = "voices/am_onyx.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/am_onyx.pt"
+size = 523420
+sha256 = "e8452be16cd0f6da7b4579eaf7b1e4506e92524882053d86d72b96b9a7fed584"
+
+[[model.file]]
+path = "voices/am_puck.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/am_puck.pt"
+size = 523420
+sha256 = "dd1d8973f4ce4b7d8ae407c77a435f485dabc052081b80ea75c4f30b84f36223"
+
+[[model.file]]
+path = "voices/am_santa.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/am_santa.pt"
+size = 523425
+sha256 = "7f2f7582fa2b1f160e90aafe6d0b442a685e773608b6667e545d743b073e97a7"
+
+[[model.file]]
+path = "voices/bf_alice.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/bf_alice.pt"
+size = 523425
+sha256 = "d292651b6af6c0d81705c2580dcb4463fccc0ff7b8d618a471dbb4e45655b3f3"
+
+[[model.file]]
+path = "voices/bf_emma.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/bf_emma.pt"
+size = 523420
+sha256 = "d0a423deabf4a52b4f49318c51742c54e21bb89bbbe9a12141e7758ddb5da701"
+
+[[model.file]]
+path = "voices/bf_isabella.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/bf_isabella.pt"
+size = 523440
+sha256 = "cdd4c37003805104d1d08fb1e05855c8fb2c68de24ca6e71f264a30aaa59eefd"
+
+[[model.file]]
+path = "voices/bf_lily.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/bf_lily.pt"
+size = 523420
+sha256 = "6e09c2e481e2d53004d7e5ae7d3a325369e130a6f45c35a6002de75084be9285"
+
+[[model.file]]
+path = "voices/bm_daniel.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/bm_daniel.pt"
+size = 523430
+sha256 = "fc3fce4e9c12ed4dbc8fa9680cfe51ee190a96444ce7c3ad647549a30823fc5d"
+
+[[model.file]]
+path = "voices/bm_fable.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/bm_fable.pt"
+size = 523425
+sha256 = "d44935f3135257a9064df99f007fc1342ff1aa767552b4a4fa4c3b2e6e59079c"
+
+[[model.file]]
+path = "voices/bm_george.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/bm_george.pt"
+size = 523430
+sha256 = "f1bc812213dc59774769e5c80004b13eeb79bd78130b11b2d7f934542dab811b"
+
+[[model.file]]
+path = "voices/bm_lewis.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/bm_lewis.pt"
+size = 523425
+sha256 = "b5204750dcba01029d2ac9cec17aec3b20a6d64073c579d694a23cb40effbd0e"
+
+[[model.file]]
+path = "voices/ef_dora.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/ef_dora.pt"
+size = 523420
+sha256 = "d9d69b0f8a2b87a345f269d89639f89dfbd1a6c9da0c498ae36dd34afcf35530"
+
+[[model.file]]
+path = "voices/em_alex.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/em_alex.pt"
+size = 523420
+sha256 = "5eac53f767c3f31a081918ba531969aea850bed18fe56419b804d642c6973431"
+
+[[model.file]]
+path = "voices/em_santa.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/em_santa.pt"
+size = 523430
+sha256 = "aa8620cb96cec705823efca0d956a63e158e09ad41aca934d354b7f0778f63cb"
+
+[[model.file]]
+path = "voices/ff_siwis.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/ff_siwis.pt"
+size = 523425
+sha256 = "8073bf2d2c4b9543a90f2f0fd2144de4ed157e2d4b79ddeb0d5123066171fbc9"
+
+[[model.file]]
+path = "voices/hf_alpha.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/hf_alpha.pt"
+size = 523425
+sha256 = "06906fe05746d13a79c5c01e21fd7233b05027221a933c9ada650f5aafc8f044"
+
+[[model.file]]
+path = "voices/hf_beta.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/hf_beta.pt"
+size = 523420
+sha256 = "63c0a1a6272e98d43f4511bba40e30dd9c8ceaf5f39af869509b9f51a71c503e"
+
+[[model.file]]
+path = "voices/hm_omega.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/hm_omega.pt"
+size = 523425
+sha256 = "b55f02a8e8483fffe0afa566e7d22ed8013acf47ad4f6bbee2795a840155703e"
+
+[[model.file]]
+path = "voices/hm_psi.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/hm_psi.pt"
+size = 523351
+sha256 = "2f0f055cea4f1083f4ef127ece48d71606347f6557dbb961c0ca5740a2da485b"
+
+[[model.file]]
+path = "voices/if_sara.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/if_sara.pt"
+size = 523425
+sha256 = "6c0b253b955fe32f1a1a86006aebe83d050ea95afd0e7be15182f087deedbf55"
+
+[[model.file]]
+path = "voices/im_nicola.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/im_nicola.pt"
+size = 523341
+sha256 = "234ed06648649f9bd874b37508ea17560b9c993ef85b4ddb3e3a71e062bd2c12"
+
+[[model.file]]
+path = "voices/jf_alpha.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/jf_alpha.pt"
+size = 523425
+sha256 = "1bf4c9dc69e45ee46183b071f4db766349aac5592acbcfeaf051018048a5d787"
+
+[[model.file]]
+path = "voices/jf_gongitsune.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/jf_gongitsune.pt"
+size = 523351
+sha256 = "1b171917f18f351e65f2bf9657700cd6bfec4e65589c297525b9cf3c20105770"
+
+[[model.file]]
+path = "voices/jf_nezumi.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/jf_nezumi.pt"
+size = 523420
+sha256 = "d83f007a7f01783b77014561a7d493d327a0210e143440e91c9b697590d27661"
+
+[[model.file]]
+path = "voices/jf_tebukuro.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/jf_tebukuro.pt"
+size = 523435
+sha256 = "0d6917904438aec85f73a6fa1f7ac2be6481aae47c697834936930a91796c576"
+
+[[model.file]]
+path = "voices/jm_kumo.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/jm_kumo.pt"
+size = 523425
+sha256 = "98340afd68b1cee84fe0cd95528cfa6d4b39e416aa75a9df64049d52c8b55896"
+
+[[model.file]]
+path = "voices/pf_dora.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/pf_dora.pt"
+size = 523425
+sha256 = "07e4ff987c5d5a8c3995efd15cc4f0db7c4c15e881b198d8ab7f67ecf51f5eb7"
+
+[[model.file]]
+path = "voices/pm_alex.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/pm_alex.pt"
+size = 523425
+sha256 = "cf0ba8c573c2480fc54123683a35cf1e2ae130428e441eb91f9149bdb188a526"
+
+[[model.file]]
+path = "voices/pm_santa.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/pm_santa.pt"
+size = 523430
+sha256 = "d42103169c5c872abbafb9129133af7e942bb9d272c3cc3b95c203e7d7198c29"
+
+[[model.file]]
+path = "voices/zf_xiaobei.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/zf_xiaobei.pt"
+size = 523435
+sha256 = "9b76be63dab4f4f96962030acc0126a9aee9728608fbbe115e2b58a2bd504df6"
+
+[[model.file]]
+path = "voices/zf_xiaoni.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/zf_xiaoni.pt"
+size = 523430
+sha256 = "95b49f169bf1640f4f43c25e13daa39f7b98d15d00823e83ef5c14b3ced59e49"
+
+[[model.file]]
+path = "voices/zf_xiaoxiao.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/zf_xiaoxiao.pt"
+size = 523440
+sha256 = "cfaf6f2ded1ee56f1ff94fcd2b0e6cdf32e5b794bdc05b44e7439d44aef5887c"
+
+[[model.file]]
+path = "voices/zf_xiaoyi.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/zf_xiaoyi.pt"
+size = 523430
+sha256 = "b5235dbaeef85a4c613bf78af9a88ff63c25bac5f26ba77e36186d8b7ebf05e2"
+
+[[model.file]]
+path = "voices/zm_yunjian.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/zm_yunjian.pt"
+size = 523435
+sha256 = "76cbf8bad35901d011d9628a2fdceb7b4f1f127e7a3269cb393b3941eb7fc417"
+
+[[model.file]]
+path = "voices/zm_yunxi.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/zm_yunxi.pt"
+size = 523425
+sha256 = "dbe6e1ce7c3dbaf2f5667432947b638b1c6831ccbe154c4610dbcc44f431e27b"
+
+[[model.file]]
+path = "voices/zm_yunxia.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/zm_yunxia.pt"
+size = 523430
+sha256 = "bb2b03b08e84d64e1214440ce3b624987fac177f2eeb5bab8571799a3d980acd"
+
+[[model.file]]
+path = "voices/zm_yunyang.pt"
+url = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/voices/zm_yunyang.pt"
+size = 523435
+sha256 = "5238ac22e0c7f8b6cdd2eddd6e444b8a700b73c4674d9a047d59a94ff96379a2"
+
+[[model]]
+id = "minicpm-o-4.5"
+description = "MiniCPM-o 4.5, bf16 (the voice talker)"
+engine = "voice-talker"
+capabilities = ["dialogue"]
+license = "Apache-2.0"
+revision = "d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4"
+
+[[model.file]]
+path = "README.md"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/README.md"
+size = 85869
+sha256 = "1412579cbfdff9cb14d60cac036ef4a1f0a61d64da50a89cbd964c8ef78b7d13"
+
+[[model.file]]
+path = "added_tokens.json"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/added_tokens.json"
+size = 2706
+sha256 = "34d823f7a691ddec4816ac5dfe5fc487963e3d75ab3be374590c02fc0a7fa3f5"
+
+[[model.file]]
+path = "assets/HT_ref_audio.wav"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/HT_ref_audio.wav"
+size = 192590
+sha256 = "cb8f06ba5080cdf548969138881fb8ad8b04e2516108f4e08ba0363b68b613ea"
+
+[[model.file]]
+path = "assets/Skiing.mp4"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/Skiing.mp4"
+size = 8534409
+sha256 = "479ace116d6ac92487ad90f415b3ef817cd019bba4521043ef0d5faaa1a8415d"
+
+[[model.file]]
+path = "assets/Trump_WEF_2018_10s.mp3"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/Trump_WEF_2018_10s.mp3"
+size = 161053
+sha256 = "4fb796c2bb95538eab22d9b68a31add560305b6d5ccbf150c3f96e7671b6db64"
+
+[[model.file]]
+path = "assets/audio_cases/assistant_ref.mp4"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/audio_cases/assistant_ref.mp4"
+size = 65478
+sha256 = "7e4a56e4418740ee0326f11ca2bd61a54d84e7d23e86a5e030369ee89f8e8390"
+
+[[model.file]]
+path = "assets/audio_cases/assistant_response.mp4"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/audio_cases/assistant_response.mp4"
+size = 269504
+sha256 = "d46268e3beb78b4287a896a09b2df0f895629ecbdcdc4cf3c519fe040084860f"
+
+[[model.file]]
+path = "assets/audio_cases/elon_musk__000_assistant_audio.wav"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/audio_cases/elon_musk__000_assistant_audio.wav"
+size = 1762604
+sha256 = "ff6dced2e686b743f39eee36aef1410913c8d31459bb564dbbf8f81ef8a2da88"
+
+[[model.file]]
+path = "assets/audio_cases/elon_musk__system_ref_audio.wav"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/audio_cases/elon_musk__system_ref_audio.wav"
+size = 539032
+sha256 = "2c4109b2d685e1923ed66433eb08c92047a1f67510629a27edf49af4e5c606dd"
+
+[[model.file]]
+path = "assets/audio_cases/elon_musk_ref.mp4"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/audio_cases/elon_musk_ref.mp4"
+size = 165179
+sha256 = "206c48ec4b08898fbfbfb1ea1fec058750c39c97cd2e5088b15b61fb194d6f7e"
+
+[[model.file]]
+path = "assets/audio_cases/elon_musk_response.mp4"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/audio_cases/elon_musk_response.mp4"
+size = 388534
+sha256 = "d83c3a977fd444351710c9ba2c347c90efd49ed990276c5309867374df373a4f"
+
+[[model.file]]
+path = "assets/audio_cases/hermione__000_assistant_audio.wav"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/audio_cases/hermione__000_assistant_audio.wav"
+size = 1534124
+sha256 = "cfd18a2ee9e27fdcd65e2d9bf0fe0b3c9ebc28cda6c43279c12e077889c2b88d"
+
+[[model.file]]
+path = "assets/audio_cases/hermione__system_ref_audio.wav"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/audio_cases/hermione__system_ref_audio.wav"
+size = 197322
+sha256 = "46bd82796ce5ebc15b29bc21c1de38284cfa972b2f27cca1f17086516a757dee"
+
+[[model.file]]
+path = "assets/audio_cases/minicpm_assistant__000_assistant_audio.wav"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/audio_cases/minicpm_assistant__000_assistant_audio.wav"
+size = 1246124
+sha256 = "fe3b793a6436682d1e684e0f4c158718208ed38926880e01ee84f5aa61c78331"
+
+[[model.file]]
+path = "assets/audio_cases/minicpm_assistant__system_ref_audio.wav"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/audio_cases/minicpm_assistant__system_ref_audio.wav"
+size = 192556
+sha256 = "ad576b50fd2f53ad4bb317b97ed33bc7027071e7e0811a2a2110d995614f1f42"
+
+[[model.file]]
+path = "assets/audio_cases/paimon__000_assistant_audio.wav"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/audio_cases/paimon__000_assistant_audio.wav"
+size = 697004
+sha256 = "9ddd9d8358950a8dab385b8031cb8371a832460f3db4d91e399373705158f346"
+
+[[model.file]]
+path = "assets/audio_cases/paimon__system_ref_audio.wav"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/audio_cases/paimon__system_ref_audio.wav"
+size = 479304
+sha256 = "b9625e7115ff1f47cf842fecbb31db82057ff1863c080870539c31107aa93b9d"
+
+[[model.file]]
+path = "assets/audio_cases/readme.txt"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/audio_cases/readme.txt"
+size = 57
+sha256 = "90adb232ace6df4ce062e7d586961ede04f59721a33bed713d69882eae1c192b"
+
+[[model.file]]
+path = "assets/bajie.wav"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/bajie.wav"
+size = 636512
+sha256 = "16aa8ca3da7dad53680bac68cfde569e11e2f9ef5387b3ae60d68626e94db9d7"
+
+[[model.file]]
+path = "assets/fossil.png"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/fossil.png"
+size = 465898
+sha256 = "b8b3f1668da6e2b503ecea5a6fd40c1a2a666b4bd07b903ba0728fd2fc9f74fb"
+
+[[model.file]]
+path = "assets/haimianbaobao.wav"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/haimianbaobao.wav"
+size = 343120
+sha256 = "27405cf5977f04d3f248693f9b978654fad4f02f931d9746006bffb0ed7b66e1"
+
+[[model.file]]
+path = "assets/highway.png"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/highway.png"
+size = 840874
+sha256 = "87c32da6ee77730423ec5fc29d7110878ab18a35791eb11a803088976c3b1f76"
+
+[[model.file]]
+path = "assets/nezha.wav"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/nezha.wav"
+size = 457802
+sha256 = "fe5d8932013ff30a9d8114a6d62e5342999d8c2ddf8509ecfeb1ead71cacf432"
+
+[[model.file]]
+path = "assets/omni_duplex1.mp4"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/omni_duplex1.mp4"
+size = 7295040
+sha256 = "31622e1efd9a7b197a340266037b45aeec13b3b27f010f1ea1d22d9c6e69405f"
+
+[[model.file]]
+path = "assets/omni_duplex2.mp4"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/omni_duplex2.mp4"
+size = 29285216
+sha256 = "c04eaef27a821e18db3686fdcc9d4b1dafd441e08f6a0e12d4075b81cb04517e"
+
+[[model.file]]
+path = "assets/sunwukong.wav"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/sunwukong.wav"
+size = 644650
+sha256 = "3bdb6c175bd3b2bb02fe7a8cf0ced847d41ab552b2e318bc3c26ee477255eff7"
+
+[[model.file]]
+path = "assets/system_ref_audio.wav"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/system_ref_audio.wav"
+size = 539032
+sha256 = "2c4109b2d685e1923ed66433eb08c92047a1f67510629a27edf49af4e5c606dd"
+
+[[model.file]]
+path = "assets/system_ref_audio_2.wav"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/system_ref_audio_2.wav"
+size = 341192
+sha256 = "4a65d17099239711601cb17e28b7aa7b6149acd153b92fd0366c23902bd4f687"
+
+[[model.file]]
+path = "assets/token2wav/campplus.onnx"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/token2wav/campplus.onnx"
+size = 28303423
+sha256 = "a6ac6a63997761ae2997373e2ee1c47040854b4b759ea41ec48e4e42df0f4d73"
+
+[[model.file]]
+path = "assets/token2wav/flow.pt"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/token2wav/flow.pt"
+size = 623466603
+sha256 = "15ccff24256ff61537c7f8b51e025116b83405f3fb017b54b008fc97da115446"
+
+[[model.file]]
+path = "assets/token2wav/flow.yaml"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/token2wav/flow.yaml"
+size = 1099
+sha256 = "723295d37bf11f5f1b896ca4f2f4c81ebc2fbb3e51b753c2507ef8461c751486"
+
+[[model.file]]
+path = "assets/token2wav/hift.pt"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/token2wav/hift.pt"
+size = 83390254
+sha256 = "3386cc880324d4e98e05987b99107f49e40ed925b8ecc87c1f4939432d429879"
+
+[[model.file]]
+path = "assets/token2wav/speech_tokenizer_v2_25hz.onnx"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/assets/token2wav/speech_tokenizer_v2_25hz.onnx"
+size = 496082973
+sha256 = "d43342aa12163a80bf07bffb94c9de2e120a8df2f9917cd2f642e7f4219c6f71"
+
+[[model.file]]
+path = "config.json"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/config.json"
+size = 6439
+sha256 = "b0c03cf9f0cfc1178ade50e4ba62727ca7a77aa6a6a71eda6668d8f289e96c1d"
+
+[[model.file]]
+path = "configuration_minicpmo.py"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/configuration_minicpmo.py"
+size = 10135
+sha256 = "b0c56c192d4aa57d3dc358338a4a93413b8b68e7c7a7c5b82a5af35afab1d86a"
+
+[[model.file]]
+path = "generation_config.json"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/generation_config.json"
+size = 178
+sha256 = "cf29e6aecb72503bd220cccb6d86bde84a9f57e77c741dedb8670036106e2119"
+
+[[model.file]]
+path = "merges.txt"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/merges.txt"
+size = 1402109
+sha256 = "ac8ff86a72bee70828fbc1119bc4398c6f3a9a6e490d7b0dbe917be025478bd0"
+
+[[model.file]]
+path = "model-00001-of-00004.safetensors"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/model-00001-of-00004.safetensors"
+size = 5273477136
+sha256 = "30c40b9a10386c1bc404568d8829e5aada2e3501d9de6fb46ff80451aff7e077"
+
+[[model.file]]
+path = "model-00002-of-00004.safetensors"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/model-00002-of-00004.safetensors"
+size = 5301855080
+sha256 = "fe0faef420aca8f771bec1f9fcfaae01206c56b8e64e4429a1ff500c962fbf96"
+
+[[model.file]]
+path = "model-00003-of-00004.safetensors"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/model-00003-of-00004.safetensors"
+size = 5301855048
+sha256 = "5d0b20153f9bfa88ebcd1cb6bbd5b7cac4c217b3cafb137a291a1b380d8b7821"
+
+[[model.file]]
+path = "model-00004-of-00004.safetensors"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/model-00004-of-00004.safetensors"
+size = 2866549964
+sha256 = "f61addf4747c94fedcaee059e5d9918ed15543beec494404139a99f2f86c9b31"
+
+[[model.file]]
+path = "model.safetensors.index.json"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/model.safetensors.index.json"
+size = 117202
+sha256 = "e578de05a95804bb15237a6fd7c236414e0160cd76751da82c9f7f0d134596e7"
+
+[[model.file]]
+path = "modeling_minicpmo.py"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/modeling_minicpmo.py"
+size = 214356
+sha256 = "25359f891d1aa81de16b51a24a97b8c8262b83ce3920c36b92be441fde8e4282"
+
+[[model.file]]
+path = "modeling_navit_siglip.py"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/modeling_navit_siglip.py"
+size = 42559
+sha256 = "1a40a58cb7dfa93f723685f860d1cf3caf3a0ecf52b7904db0c4007aacd1536f"
+
+[[model.file]]
+path = "preprocessor_config.json"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/preprocessor_config.json"
+size = 842
+sha256 = "10350f12d5636b24e19265d72c5543b462251f54ca18afaa147f6f2ece9591e0"
+
+[[model.file]]
+path = "processing_minicpmo.py"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/processing_minicpmo.py"
+size = 67284
+sha256 = "3a1f017339b92c2fa768d7737db76cc4689d2280b68a71866b06f7dedc8ac1c2"
+
+[[model.file]]
+path = "special_tokens_map.json"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/special_tokens_map.json"
+size = 12002
+sha256 = "a119f5bb22d8818d33514e0b58a224c111bb8e7aa1702d625a23fbe82e6e86b5"
+
+[[model.file]]
+path = "tokenization_minicpmo_fast.py"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/tokenization_minicpmo_fast.py"
+size = 3249
+sha256 = "c9c71d0d7ef0c113829e2d810619c9e0a69cffe04c732c4d80599b40a33bc7bf"
+
+[[model.file]]
+path = "tokenizer.json"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/tokenizer.json"
+size = 11437712
+sha256 = "6d55eb34389b8c87403763cc1d80447d91c85c7cd39cd5e3c0dc2d49edad989d"
+
+[[model.file]]
+path = "tokenizer_config.json"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/tokenizer_config.json"
+size = 101726
+sha256 = "cb1325fdb3b0b9f38b64607399d3e163fbe32bf49c273c229755a0dbce83f813"
+
+[[model.file]]
+path = "utils.py"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/utils.py"
+size = 95702
+sha256 = "0372698343830d4a96524f56a91a8cabf628fd7c57dde8b25db43eed1f6042c1"
+
+[[model.file]]
+path = "vocab.json"
+url = "https://huggingface.co/openbmb/MiniCPM-o-4_5/resolve/d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4/vocab.json"
+size = 2776833
+sha256 = "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+
+[[model]]
+id = "qwen3.6-35b-a3b-awq4"
+description = "Qwen3.6 35B-A3B, AWQ 4-bit safetensors (vLLM and SGLang, tensor-parallel on two 24 GB cards)"
+engine = "vllm"
+capabilities = ["llm"]
+license = "Apache-2.0"
+revision = "f1e8415c4f29508fe281da4e256df26573213bfd"
+
+[[model.file]]
+path = "chat_template.jinja"
+url = "https://huggingface.co/cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit/resolve/f1e8415c4f29508fe281da4e256df26573213bfd/chat_template.jinja"
+size = 7764
+sha256 = "e84f32a23fdda27689f868aa4a1a5621f41133e51a48d7f3efcbea2839574259"
+
+[[model.file]]
+path = "config.json"
+url = "https://huggingface.co/cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit/resolve/f1e8415c4f29508fe281da4e256df26573213bfd/config.json"
+size = 32609
+sha256 = "dcc210da7562ecc8900dc25ac350333d0c6ae992a310d1c0f387014f0083f281"
+
+[[model.file]]
+path = "configuration.json"
+url = "https://huggingface.co/cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit/resolve/f1e8415c4f29508fe281da4e256df26573213bfd/configuration.json"
+size = 58
+sha256 = "c1b09db419119513247e9b8b912c4b9897106c9b20c6cada7e107d993c5435eb"
+
+[[model.file]]
+path = "generation_config.json"
+url = "https://huggingface.co/cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit/resolve/f1e8415c4f29508fe281da4e256df26573213bfd/generation_config.json"
+size = 202
+sha256 = "e70c136c1b78ddc1fb0905bac8e733a4dc448d4f852a5dd75143fffc70be550e"
+
+[[model.file]]
+path = "merges.txt"
+url = "https://huggingface.co/cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit/resolve/f1e8415c4f29508fe281da4e256df26573213bfd/merges.txt"
+size = 3353259
+sha256 = "a9d356d7bdf1ef4949e3e748e95b8e10ad9d4e2e838eddc38a0a7b6b94d1db8d"
+
+[[model.file]]
+path = "model-00001-of-00006.safetensors"
+url = "https://huggingface.co/cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit/resolve/f1e8415c4f29508fe281da4e256df26573213bfd/model-00001-of-00006.safetensors"
+size = 5003326816
+sha256 = "c891132409d4a307fe823ef79850f5af966066a9bfc463c4d84abbeb8c6c92d4"
+
+[[model.file]]
+path = "model-00002-of-00006.safetensors"
+url = "https://huggingface.co/cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit/resolve/f1e8415c4f29508fe281da4e256df26573213bfd/model-00002-of-00006.safetensors"
+size = 5003377800
+sha256 = "8120f800f5433f2eca1a0c500e8b02c53fb1e929e2bf919eee8fc6653a6751da"
+
+[[model.file]]
+path = "model-00003-of-00006.safetensors"
+url = "https://huggingface.co/cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit/resolve/f1e8415c4f29508fe281da4e256df26573213bfd/model-00003-of-00006.safetensors"
+size = 5002869776
+sha256 = "a4eecfcbc4ce890f7983458e591bac0d90586d875696bdbb2e6347e0ddabc61e"
+
+[[model.file]]
+path = "model-00004-of-00006.safetensors"
+url = "https://huggingface.co/cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit/resolve/f1e8415c4f29508fe281da4e256df26573213bfd/model-00004-of-00006.safetensors"
+size = 4091590840
+sha256 = "1b37d15adfacdfbdd8063bdc8b71a77dd944cb5188c63a937a33a1e219679c39"
+
+[[model.file]]
+path = "model-00005-of-00006.safetensors"
+url = "https://huggingface.co/cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit/resolve/f1e8415c4f29508fe281da4e256df26573213bfd/model-00005-of-00006.safetensors"
+size = 4998869216
+sha256 = "6b2a05921830d4f6bd020548af539ea19b69a3c55a05c7fc3e1e300145e7874e"
+
+[[model.file]]
+path = "model-00006-of-00006.safetensors"
+url = "https://huggingface.co/cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit/resolve/f1e8415c4f29508fe281da4e256df26573213bfd/model-00006-of-00006.safetensors"
+size = 869773960
+sha256 = "bf9299874e2dd09c007f9bc8f6fbe2bdfd12b34da916c97517d50c42efd1c182"
+
+[[model.file]]
+path = "model.safetensors.index.json"
+url = "https://huggingface.co/cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit/resolve/f1e8415c4f29508fe281da4e256df26573213bfd/model.safetensors.index.json"
+size = 10061499
+sha256 = "1be5bd6fcc8b7ec175e5d773758846eb70ffaf60e080eb5e742d6f0c48504a16"
+
+[[model.file]]
+path = "preprocessor_config.json"
+url = "https://huggingface.co/cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit/resolve/f1e8415c4f29508fe281da4e256df26573213bfd/preprocessor_config.json"
+size = 390
+sha256 = "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516"
+
+[[model.file]]
+path = "quant_config.json"
+url = "https://huggingface.co/cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit/resolve/f1e8415c4f29508fe281da4e256df26573213bfd/quant_config.json"
+size = 28481
+sha256 = "ef189dd3b7a919011ef599ceb963232464becbb2539d52bed8890df00c57a84c"
+
+[[model.file]]
+path = "tokenizer.json"
+url = "https://huggingface.co/cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit/resolve/f1e8415c4f29508fe281da4e256df26573213bfd/tokenizer.json"
+size = 12807982
+sha256 = "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"
+
+[[model.file]]
+path = "tokenizer_config.json"
+url = "https://huggingface.co/cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit/resolve/f1e8415c4f29508fe281da4e256df26573213bfd/tokenizer_config.json"
+size = 16718
+sha256 = "5186f0defcd7f232382c7f0aebcd2252d073bb921ab240e407b7ae8745d2b29b"
+
+[[model.file]]
+path = "video_preprocessor_config.json"
+url = "https://huggingface.co/cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit/resolve/f1e8415c4f29508fe281da4e256df26573213bfd/video_preprocessor_config.json"
+size = 385
+sha256 = "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13"
+
+[[model.file]]
+path = "vocab.json"
+url = "https://huggingface.co/cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit/resolve/f1e8415c4f29508fe281da4e256df26573213bfd/vocab.json"
+size = 6722759
+sha256 = "ce99b4cb2983d118806ce0a8b777a35b093e2000a503ebde25853284c9dfa003"

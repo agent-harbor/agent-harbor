@@ -1,0 +1,111 @@
+#+TITLE: The chat-history threat model says the AAD defends a tampered =session_kind=, but the AAD does not bind =session_kind=
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 1eec81d6c5
+  :area: specs/Encrypted-Chat-History-Database.md (§2.1 Threat Model, §3.1 envelope), crates/ah-local-db/src/chat_history.rs
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the chat-history-encrypted-store cluster, batch d084), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/Encrypted-Chat-History-Database.md= § "2.1 Threat Model" lists as
+  defended:
+
+  #+begin_quote
+  *Cross-row ciphertext swapping / tampering* (attacker swaps encrypted
+  blobs between session rows or modifies =origin= / =session_kind=
+  metadata in SQLite) | *Yes* | Every AEAD seal binds canonical metadata
+  (=session_id=, =origin=, =provider=, =schema_version=) into the AEAD
+  Additional Authenticated Data (AAD) ...
+  #+end_quote
+
+  The same document, § "3.1 Compression-before-Encryption Envelope", gives
+  the AAD:
+
+  #+begin_quote
+  aad: "AH/chat-history/blob/v1|{session_id}|{origin_kind}|{provider}|{schema_version}"
+  #+end_quote
+
+  =session_kind= is not in it, and the code builds the same string
+  (=build_session_aad= in =crates/ah-local-db/src/chat_history.rs=). § 7.1
+  applies the =kind= filter as "SQL predicates over the plaintext routing
+  columns, applied before any row is decrypted", so a writer to the
+  database file who flips a row's =session_kind= between =chat= and
+  =coding= moves the session between listings, and no AEAD open sees the
+  change. For coding rows the payload's sealed =extra_metadata= also
+  carries the kind, and it wins once the row is decrypted, but nothing
+  compares it with the column; chat rows carry none.
+
+  The row-encrypted store is the store in use: the page-level SQLCipher
+  store is not yet wired into the daemon (§ Implementation Status).
+
+* Expected
+
+  The two sections cannot both hold. Either the AAD binds =session_kind=
+  (a versioned AAD, =v2=, with a migration of existing rows), or § 2.1
+  stops claiming that the AAD defends =session_kind= and names what does
+  (SQLCipher once wired, or a check of the column against the sealed
+  value). Which one is the owner's choice: see * Decision needed.
+
+* Evidence
+
+  Demonstrated by comparing the two sections and the code at agent-harbor
+  =1eec81d6c5= (branch =agents=):
+
+  #+begin_src sh
+  grep -n 'modifies `origin` / `session_kind` metadata' specs/Encrypted-Chat-History-Database.md | cut -c1-120
+  grep -n 'aad: "AH/chat-history/blob/v1' specs/Encrypted-Chat-History-Database.md
+  grep -n 'AH/chat-history/{blob_role}/v1' crates/ah-local-db/src/chat_history.rs
+  #+end_src
+
+  #+begin_example
+  93:| **Cross-row ciphertext swapping / tampering** (attacker swaps encrypted blobs between session rows or modifies `ori
+  473:  │     - aad: "AH/chat-history/blob/v1|{session_id}|{origin_kind}|{provider}|{schema_version}"
+  719:    format!("AH/chat-history/{blob_role}/v1|{session_id}|{origin_kind}|{provider}|{schema_version}")
+  #+end_example
+
+  An independent reader (a fresh sub-agent that saw only the claim and
+  its citations) upheld it, kind =contradiction=, severity =medium=. It
+  corrected the reviewer's word "legacy" (the row-encrypted store is the
+  live one) and added the coding-row payload copy above. The review read
+  snapshot =f75b7d7ab6=; the passages are the same at =1eec81d6c5=.
+
+  Searched =issues/= on =agents= (=grep -il=) and its history
+  (=git log -i -S=) for =session_kind= and =build_session_aad=: no record.
+
+* Related
+
+  - =issues/2026-11-30-an-ah-ask-consultation-is-promised-to-its-member-only-and-is-also-recorded-in-the-team-visible-coding-session.org=
+    (same spec, a different defect: visibility of =agent_ask= rows).
+
+* Confirmation
+
+  Demonstrated by the comparison under * Evidence: it fails while § 2.1
+  claims the AAD defends =session_kind= and § 3.1 and =build_session_aad=
+  leave it out, and passes under either resolution. Once decided, the
+  attack-shaped test is: seal a chat row, flip its =session_kind= column
+  with plain SQLite, and assert the read fails authentication (option 1)
+  or the mismatch is reported (option 2). Control: a legitimate change
+  of a mutable routing column (the account label) still reads.
+
+* Decision needed
+
+  Which statement governs?
+
+  1. *Bind =session_kind=.* The AAD becomes
+     =AH/chat-history/blob/v2|{session_id}|{origin_kind}|{session_kind}|{provider}|{schema_version}=;
+     rows sealed under =v1= are re-sealed on their next write, and § 3.1
+     and the code change. Supported by § 2.1.
+  2. *Narrow the claim.* § 2.1 lists =session_kind= as not defended by the
+     AAD, and the read path compares the column with the sealed kind
+     where the payload carries one. Supported by § 3.1 and the code.
+
+  The project's order of authority does not settle it: both are design
+  sections of one document. Proposed: option 1, because the column
+  decides which listing a session appears in, and § 2.1 is the stated
+  security goal.
