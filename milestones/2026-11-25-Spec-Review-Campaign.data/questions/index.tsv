@@ -413,7 +413,7 @@ Q-1012	codetracer-pm	inbox ed010/NQ-1	(from Q-961): does the example-recordings 
 Q-1013	agent-harbor	inbox ed014/NQ-1	(from Q-101): do local stores of a production release count as production databases?	answered	needs-operator	2026-12-03	2026-12-03
 Q-1014	platform	inbox ed014/NQ-2	(from Q-004): does platform's in-repo `issues/` move to agent-harbor-pm too?	answered	needs-operator	2026-12-03	2026-12-03
 Q-1015	codetracer-pm	inbox ed022/followup-1	Follow-up to Q-944: what happens to the recorder-internal band's other entries, and to stub pages?	answered	needs-operator	2026-12-03	2026-12-03
-Q-1016	reprobuild-pm	inbox ed028/N1	(from Q-615): how far does a death by signal disable cache hits?	open	needs-operator	2026-12-03	
+Q-1016	reprobuild-pm	inbox ed028/N1	(from Q-615): how far does a death by signal disable cache hits?	answered	needs-operator	2026-12-03	2026-12-03
 Q-1017	reprobuild-pm	inbox ed028/N2	(from Q-619): macOS teardown of a run that io-mon does not monitor	open	needs-operator		
 Q-1018	reprobuild-pm	inbox ed028/N3	(from Q-629): the export marker for build-body bindings	open	needs-operator		
 Q-1019	reprobuild-pm	inbox ed029/N1	(from Q-638): may a host be admitted through the full engine's agent before A20 lands?	open	needs-operator		
@@ -531,8 +531,8 @@ Q-1130	codetracer-trace-format-spec	inbox re054/new:9	trace-format-spec: under w
 Q-1131	codetracer-trace-format-spec	inbox re054/new:10	trace-format-spec: are the conformance non-vacuity checks a release gate?	answered	needs-operator	2026-12-03	2026-12-03
 Q-1132	codetracer-trace-format-spec	inbox re054/new:11	trace-format / codetracer-pm: what do the `meta.dat` totals mean when the file is written once at open?	answered	needs-operator	2026-12-03	2026-12-03
 Q-1133	codetracer-trace-format-spec	inbox re054/new:12	trace-format-spec: add a "not observed" return value for the Bash recorder?	open	needs-operator		
-Q-1134	codetracer-trace-format-spec	inbox re054/new:13	trace-format-spec: must a trace carry its filter files' bytes?	open	needs-operator	2026-12-03	
-Q-1135	codetracer-pm	inbox re054/new:14	codetracer-pm: does `ct shell` promise every build system?	open	needs-operator	2026-12-03	
+Q-1134	codetracer-trace-format-spec	inbox re054/new:13	trace-format-spec: must a trace carry its filter files' bytes?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1135	codetracer-pm	inbox re054/new:14	codetracer-pm: does `ct shell` promise every build system?	answered	needs-operator	2026-12-03	2026-12-03
 Q-1136	metacraft-pm	inbox re054/new:15	metacraft-pm: how does a partner-link click reach the checkout, and how long does it count?	answered	needs-operator	2026-12-03	2026-12-03
 Q-1137	gosti	inbox re055/new:1	Does the gosti-serve liveness probe sit outside the work-handler pool?	open	needs-operator		
 Q-1138	nim-shm-gset	inbox re055/new:2	Must a gset attach name the action it belongs to?	open	needs-operator		
