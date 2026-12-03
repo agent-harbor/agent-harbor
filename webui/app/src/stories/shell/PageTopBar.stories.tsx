@@ -230,6 +230,24 @@ export const StatusBarInboxOpen: Story = {
   play: openPopup(byTestId('input-required-trigger'), s => s.findByTestId('inbox-list')),
 };
 
+/**
+ * The inbox list's way to the inbox page (WINBOX-AREQ1): "Show all" beside the
+ * list's heading leads to `/inbox`, every item as a long list of cards.
+ */
+export const StatusBarInboxShowAll: Story = {
+  name: 'Status bar, inbox open, Show all',
+  render: taskPageBars,
+  play: async (context: { canvasElement: HTMLElement }) => {
+    await openPopup(byTestId('input-required-trigger'), s => s.findByTestId('inbox-list'))(context);
+    const link = await within(context.canvasElement.ownerDocument.body).findByTestId(
+      'inbox-list-show-all',
+    );
+    await expect(link).toBeVisible();
+    await expect(link.getAttribute('href')).toBe('/inbox');
+    await expect(link.textContent).toBe('Show all');
+  },
+};
+
 /** All shortcuts pressed: the shortcut help dialog. */
 export const StatusBarAllShortcutsOpen: Story = {
   name: 'Status bar, all shortcuts open',

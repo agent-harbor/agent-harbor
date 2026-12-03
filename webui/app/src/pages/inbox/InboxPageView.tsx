@@ -1,0 +1,323 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The inbox page, `/inbox` (specs/WebUI-PRD.md, WINBOX-AREQ1), reached from
+ * the bell's list ("Show all"): every waiting item as a card in the browse
+ * page's card list (the workspace index's), in the server's order, in the
+ * task page's shell. Focusing a card (a click, j / k, the arrows) or a click
+ * on the session's name in it shows the item in the right sidebar: why it
+ * waits, its question, a budget pause's top-ups, Open session, and the
+ * session's changes (the changes sidebar in its branch scope, as on the
+ * task page). A quiet control at the top of the list applies the new items
+ * and the new order a refresh held back, so no card moves under the reader.
+ * Renders from its ViewModel only.
+ */
+
+import { Match, Show, Switch, createMemo, type JSX } from 'solid-js';
+import { PriorityChip, WarmthChip } from '@agent-harbor/webui-shared/components/inbox/InboxChips';
+import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
+import { inboxSessionLabel, liveExplanation } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
+
+import { BrowsePageFrame } from '../../components/browse-page/BrowsePageFrame';
+import { CardList, CardListSkeleton } from '../../components/browse-page/CardList';
+import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar';
+import { indexingText } from '../../components/common/InboxNavigation';
+import { InboxItemSummary } from '../../components/inbox/InboxItemSummary';
+import { BudgetPauseCard } from '../../components/task-details/BudgetPauseCard';
+import type { InboxCard, InboxPageVM } from './inbox-page-vm';
+
+/** The chips above a card's summary: priority, the cache's warmth, a card that no longer waits. */
+function CardChips(props: { card: InboxCard; serverNowMs: number; compact?: boolean }) {
+  return (
+    <div class="flex min-h-[1.125rem] flex-wrap items-center gap-1.5">
+      <PriorityChip priority={props.card.item.effectivePriority} />
+      <WarmthChip
+        warmth={props.card.item.cacheWarmth}
+        serverNowMs={props.serverNowMs}
+        compact={props.compact ?? false}
+      />
+      <Show when={!props.card.waiting}>
+        <span class="chip chip-neutral" data-testid="inbox-page-card-left">
+          No longer waiting
+        </span>
+      </Show>
+    </div>
+  );
+}
+
+/** One waiting item's card; its session name is a link that shows the item on the right. */
+function ItemCard(props: { card: InboxCard; vm: InboxPageVM }): JSX.Element {
+  const item = () => props.card.item;
+  return (
+    <div class={`flex min-w-0 flex-col gap-1 text-sm ${props.card.waiting ? '' : 'text-muted'}`}>
+      <CardChips card={props.card} serverNowMs={props.vm.serverNow()} compact />
+      <InboxItemSummary
+        item={item()}
+        serverNowMs={props.vm.serverNow()}
+        label={
+          // The task page's address, so a middle click or "open in new tab"
+          // opens it; a plain click focuses the card and fills the right
+          // sidebar (the operator: links inside a card use the right column).
+          <a
+            href={props.vm.itemHref(item())}
+            class="rounded font-medium text-heading transition-colors hover:text-brand focus-ring"
+            data-testid="inbox-page-card-link"
+            onClick={event => {
+              if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey) return;
+              event.preventDefault();
+              event.stopPropagation();
+              props.vm.open(item().session.id);
+            }}
+          >
+            {inboxSessionLabel(item().session)}
+          </a>
+        }
+      />
+    </div>
+  );
+}
+
+/** The right sidebar: the focused item, then its session's changes. */
+function Contents(props: { vm: InboxPageVM }): JSX.Element {
+  const vm = props.vm;
+  return (
+    <Show
+      // Keyed on the session, so a refresh updates the item in place and
+      // the changes sidebar is built once per focused session.
+      when={vm.focused()?.item.session.id}
+      fallback={
+        <section class="px-4 py-3" aria-label="Contents" data-testid="inbox-page-detail">
+          <Show when={vm.loaded()}>
+            <p class="py-2 text-xs text-secondary">Select an item, or move with j and k.</p>
+          </Show>
+        </section>
+      }
+      keyed
+    >
+      {sessionId => (
+        <section
+          class="flex h-full min-h-0 flex-col"
+          aria-label="Contents"
+          data-testid="inbox-page-detail"
+        >
+          <Show when={vm.cardFor(sessionId)}>{card => <FocusedItem vm={vm} card={card()} />}</Show>
+          {/* The session's changes, as the task page's right sidebar shows them. */}
+          <ChangesSidebar
+            class="min-h-0 flex-1"
+            api={vm.changes}
+            scope={{ kind: 'branch', sessionId }}
+            onOpenSession={id => vm.openSessionId(id)}
+          />
+        </section>
+      )}
+    </Show>
+  );
+}
+
+/** The focused item at the top of the right sidebar: why it waits, its question, its actions. */
+function FocusedItem(props: { vm: InboxPageVM; card: InboxCard }): JSX.Element {
+  const vm = props.vm;
+  const item = () => props.card.item;
+  return (
+    <article
+      class="flex max-h-[50%] flex-none flex-col gap-2 overflow-y-auto border-b border-bdr-subtle px-4 py-3"
+      data-testid="inbox-page-item"
+      data-session-id={item().session.id}
+    >
+      <CardChips card={props.card} serverNowMs={vm.serverNow()} />
+      <h2 class="text-base font-semibold leading-snug text-heading">
+        {inboxSessionLabel(item().session)}
+        <Show when={item().server}>
+          {server => (
+            <span class="ml-2 font-mono text-xs font-normal text-muted">on {server()}</span>
+          )}
+        </Show>
+      </h2>
+      <InboxExplanation vm={vm} card={props.card} />
+      <Show when={item().question}>
+        {question => <Markdown source={question()} class="text-sm" />}
+      </Show>
+      <Show
+        when={
+          props.card.waiting &&
+          item().kind === 'budget_approval_required' &&
+          item().budget &&
+          vm.approveBudget
+        }
+      >
+        {approve => (
+          <BudgetPauseCard
+            compact
+            sessionId={item().session.id}
+            item={item()}
+            serverNowMs={vm.serverNow()}
+            approve={request => approve()(item().session.id, request)}
+            onStale={() => void vm.refresh()}
+          />
+        )}
+      </Show>
+      <div class="flex items-center gap-2 pt-1">
+        <button
+          type="button"
+          class="btn btn-primary btn-sm focus-ring"
+          onClick={() => vm.openSession(item())}
+          data-testid="inbox-page-open-session"
+        >
+          Open session
+        </button>
+      </div>
+    </article>
+  );
+}
+
+function InboxExplanation(props: { vm: InboxPageVM; card: InboxCard }): JSX.Element {
+  return (
+    <p class="text-xs text-secondary">
+      {props.card.waiting
+        ? `${props.card.item.position}. in the inbox · ${liveExplanation(props.card.item, props.vm.serverNow())}`
+        : 'No longer waiting: answered, or the session ended.'}
+    </p>
+  );
+}
+
+export function InboxPageView(props: { vm: InboxPageVM }): JSX.Element {
+  const vm = props.vm;
+  const total = () => vm.cards().filter(card => card.waiting).length;
+  const indexing = createMemo(() => (vm.loaded() ? indexingText(vm.completeness()) : null));
+  const cardByKey = createMemo(() => new Map(vm.cards().map(c => [c.item.session.id, c])));
+
+  const listing = (
+    <section
+      class="flex min-h-0 min-w-0 flex-1 flex-col"
+      aria-label="Inbox"
+      data-testid="inbox-page-center"
+    >
+      {/*
+        One toolbar row of fixed height (the left sidebar's header block): the
+        count, the read's state, and the control that applies a held refresh.
+        Its height never changes, so nothing it shows moves the cards.
+      */}
+      <div class="flex h-12 flex-none items-center gap-3 border-b border-bdr-subtle px-inset-panel">
+        <span
+          class="flex-none whitespace-nowrap font-mono text-[11px] tabular-nums text-secondary"
+          data-testid="inbox-page-count"
+        >
+          <Show when={vm.loaded()}>{total()} waiting</Show>
+        </span>
+        <span
+          class="min-w-0 flex-1 truncate text-xs text-muted"
+          role="status"
+          data-testid="inbox-page-status"
+        >
+          <Switch>
+            <Match when={vm.loaded() && vm.error()}>
+              {error => (
+                <span class="text-status-waiting-text" title={error()}>
+                  Not refreshed: {error()}
+                </span>
+              )}
+            </Match>
+            <Match when={vm.degraded().length > 0}>
+              {`${vm
+                .degraded()
+                .map(d => d.server)
+                .join(', ')} could not be read: their items are not shown.`}
+            </Match>
+            <Match when={indexing()}>{text => text()}</Match>
+          </Switch>
+        </span>
+        <Show when={vm.loaded() && vm.error()}>
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm flex-none focus-ring"
+            onClick={() => void vm.refresh()}
+            data-testid="inbox-page-retry"
+          >
+            Retry
+          </button>
+        </Show>
+        <Show when={vm.pendingLabel()}>
+          {label => (
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm flex-none focus-ring"
+              onClick={() => vm.applyPending()}
+              aria-label={`Show the current order: ${label()}`}
+              data-testid="inbox-page-apply"
+            >
+              {label()}
+            </button>
+          )}
+        </Show>
+      </div>
+
+      <div class="min-h-0 flex-1 scroll-py-inset-panel overflow-y-auto p-inset-panel">
+        <Switch>
+          <Match when={!vm.loaded() && vm.error()}>
+            {error => (
+              <div
+                class="mx-auto flex max-w-md flex-col items-center gap-2 py-16 text-center"
+                role="status"
+                data-testid="inbox-page-error"
+              >
+                <h2 class="text-sm font-semibold text-heading">The inbox could not be read</h2>
+                <p class="text-xs leading-relaxed text-secondary">The request failed: {error()}</p>
+                <button
+                  type="button"
+                  class="btn btn-secondary mt-2 focus-ring"
+                  onClick={() => void vm.refresh()}
+                  data-testid="inbox-page-retry"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+          </Match>
+          <Match when={vm.loading()}>
+            <CardListSkeleton testId="inbox-page-loading" />
+          </Match>
+          <Match when={vm.cards().length === 0}>
+            <div
+              class="mx-auto flex max-w-md flex-col items-center gap-1 py-16 text-center"
+              role="status"
+              data-testid="inbox-page-empty"
+            >
+              <h2 class="text-sm font-semibold text-heading">Nothing waits for you</h2>
+              <p class="text-xs text-secondary">
+                New items show here; the list is read again every minute.
+              </p>
+            </div>
+          </Match>
+        </Switch>
+        <CardList
+          keys={vm.keys()}
+          selected={vm.selected()}
+          idPrefix="inbox"
+          label="Waiting for you"
+          testId="inbox-page-list"
+          cardTestId="inbox-page-card"
+          hidden={vm.cards().length === 0}
+          loading={vm.loading()}
+          onSelect={key => vm.open(key)}
+          onKey={vm.onKey}
+          card={key => (
+            <Show when={cardByKey().get(key)}>{card => <ItemCard card={card()} vm={vm} />}</Show>
+          )}
+          cardAttributes={key => ({ 'data-session-id': key })}
+        />
+      </div>
+    </section>
+  );
+
+  return (
+    <BrowsePageFrame
+      shell={vm}
+      title="Inbox"
+      testId="inbox"
+      rightToggleLabel="Toggle the item's contents sidebar"
+      center={listing}
+      contents={<Contents vm={vm} />}
+    />
+  );
+}

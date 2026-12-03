@@ -1,4 +1,4 @@
-<!-- cspell:words HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert executin shuold instructionscard -->
+<!-- cspell:words HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert executin shuold instructionscard WINBOX INBP -->
 
 ## WebUI — Product Requirements and UI Specification
 
@@ -1036,6 +1036,95 @@ host's daemon, and sessions started from the CLI.
   order. Over HTTP/1.1 the four event-stream slots and the 30-second refresh stay as
   described above. The design is at
   [REST-Service/API.md § Session watch streams](REST-Service/API.md#session-watch-streams).
+
+### WINBOX-AREQ1: "Show all" in the bell's list opens the inbox page, every item as a long list of cards `[status:proposed]`
+
+Operator request, 2026-12-03, verbatim: "the popup displayed when clicking
+the inbox bell icon should offer a way to take the user to a dedicated page
+where all inbox items are displayed as a long scrollable list (the same type
+of display we use to list all issues or AREQs). Focusing a card or clicking
+links inside it would still use the right column to load relevant content.
+The list should be sorted by the regular inbox priority and auto updated from
+time to time (not constantly as this may be too noisy)." (operator,
+2026-12-03). Design brief:
+[Design-System/WebUI/inbox-page.md](Design-System/WebUI/inbox-page.md).
+
+- **The link.** The bell's list
+  ([TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox))
+  has **Show all** beside its heading, "Waiting for you": a link to the
+  inbox page in the scope the current page was opened in (`org_id`,
+  `project_id`). Following it closes the list. It is there whatever the list
+  holds, an empty, loading or failed list included.
+- **The route.** `/inbox`; `?item=<session id>` names the focused item, so a
+  focus survives a reload and can be linked. The page has the workspace
+  index's shell
+  ([WSIX-AREQ4](Workspace-Index.md#wsix-areq4-the-browse-page-lists-filters-sorts-and-shows-one-item-in-detail-statusapproved)):
+  the shared top bar (the title "Inbox", the global search), the left sidebar
+  of running sessions, the centre column, the right sidebar, the shared status
+  bar with the bell.
+- **The list.** The centre column is the browse page's card list, the one the
+  workspace index lists issues and AREQs with (`CardList`): a listbox of cards
+  in columns of at least 20 rem, one column in a narrow centre, as many as fit
+  with the sidebars hidden. There is no second list implementation. A card
+  shows what a row of the bell's list shows (one component draws both): its
+  place in the order, the session's label (and the server it is on, in a
+  merged inbox), why it waits with its countdown, the question clamped to two
+  lines, and the priority and cache-warmth chips. The page lists the whole
+  inbox (`GET /api/v1/inbox` does not page; the inbox is the items waiting on
+  one operator, tens, not thousands).
+- **The order.** The server's: `GET /api/v1/inbox` in its `position` order
+  (the next-item selector,
+  [Inbox-Prioritization.md § Next-Item Selector](Inbox-Prioritization.md#next-item-selector)),
+  taken through the same navigator the bell uses. The page sorts nothing
+  itself and offers no other sort.
+- **Focus and links load the right column.** A click on a card, `j` / `k`
+  and the arrows (one Tab stop: the list; the focused card is its active
+  descendant) focus a card and show it in the right sidebar: the item (its
+  chips, label, why it waits, the whole question, a budget pause's one-click
+  top-ups, **Open session**) above the session's changes (the changes sidebar
+  in the session's branch scope, as on the task page,
+  [RS-AREQ9](Task-Details-Review-Sidebar.md)). A click on the session's name
+  in a card does the same: it does not leave the page (a middle click or
+  "open in new tab" opens the task page, the link's address). Enter on the
+  focused card shows the right sidebar when it is hidden; Escape clears the
+  focus. Only **Open session** goes to the item's task page, as a click in
+  the bell's list does (the app's inbox then has it on screen, so Next and
+  Prev walk on from it).
+- **The refresh rule.** The page reads the inbox when it opens, then once
+  every 60 s while the tab is visible (the shared backed-off poll). A failed
+  read doubles the wait before the next one, up to 5 min, so a failing server
+  is not asked every minute; a read that answers, or Retry, brings the minute
+  back. While the tab is hidden it reads nothing; coming back reads at once if
+  the last read is 60 s old or more. A read never moves a card or the focus: it updates the
+  cards already shown in place (their explanation, chips, question), and
+  marks a card whose item no longer waits ("No longer waiting"), without
+  removing it. New items, a changed order and the items that left are held
+  back and counted by a quiet control in the list's toolbar, a row of fixed
+  height above the cards ("2 new · order changed · 1 no longer waiting");
+  choosing it shows the last read's order, the focused card still focused and
+  brought into view if it moved. While nothing is shown (the first read, an
+  empty inbox) a read is shown as it comes. Retry reads at once and shows what
+  it read. When the WebUI reads the inbox stream
+  ([API.md § The inbox stream](REST-Service/API.md#inbox-stream), FES-M13),
+  the page reads on its `changed` frames instead of polling, still at most
+  once every 60 s, under the same rule.
+- **States.** Loading: card-shaped skeletons in the list's columns, never an
+  empty inbox. Empty: "Nothing waits for you", and that the list is read again
+  every minute. A failed first read: why, and Retry, in the centre. A failed
+  later read: the cards stay, and the toolbar says "Not refreshed: <why>"
+  with Retry. A connected server whose items are missing and a server still
+  indexing its sessions are said in the toolbar, as in the bell's list.
+- **Keyboard.** The list is one Tab stop with the `focus-ring`; `j` /
+  ArrowRight and `k` / ArrowLeft move one card, ArrowDown / ArrowUp one row of
+  the grid, Enter opens the focused card, Escape clears the focus; Alt+[ and
+  Alt+] still walk the inbox. Keys typed into a field are the field's. The
+  links and buttons in a card and in the right sidebar are Tab stops with the
+  `focus-ring`.
+- **Motion.** Under `ui.motion` and `ui.motionSpeed`
+  ([Design-System.md § Motion](Design-System/Design-System.md#motion)): the
+  cards' hover and focus changes use the motion tokens; scrolling a card into
+  view is instant; the skeletons pulse only while motion is on. Nothing
+  animates when a read arrives.
 
 #### Human Feedback System
 
@@ -2230,7 +2319,9 @@ When multiple feedback requests are pending:
   navigation, and at the left end of the status bar on the home, Manager
   conversation and task-details pages, followed by **Next in inbox**
   ([TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox))
-- **Dropdown**: Quick access to all pending requests
+- **Dropdown**: Quick access to all pending requests, and **Show all**, the
+  inbox page with every item as a card
+  ([WINBOX-AREQ1](#winbox-areq1-show-all-in-the-bells-list-opens-the-inbox-page-every-item-as-a-long-list-of-cards-statusproposed))
 
 ##### Feedback Submission Flow
 

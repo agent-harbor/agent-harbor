@@ -10,7 +10,7 @@
  */
 
 import { createSignal, onCleanup, onMount, type JSX } from 'solid-js';
-import type { InboxItem, SessionPriority } from '@agent-harbor/rest-client';
+import type { InboxItem, InboxResponse, SessionPriority } from '@agent-harbor/rest-client';
 
 import {
   InboxContext,
@@ -19,6 +19,9 @@ import {
   type InboxReadStatus,
 } from '../contexts/InboxContext';
 import type { InboxDegradedServer } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
+import type { ChangesApi } from '../components/changes-sidebar/changes-api';
+import type { InboxPageServices } from '../pages/inbox/services';
+import { createMockChangesApi } from './changes';
 
 const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
 
@@ -226,4 +229,135 @@ export function FakeInboxProvider(props: {
     onCleanup(listenForInboxKeys(step => (step === 'next' ? inbox.next() : inbox.prev()))),
   );
   return <InboxContext.Provider value={inbox}>{props.children}</InboxContext.Provider>;
+}
+
+// -----------------------------------------------------------------------------
+// The inbox page (WINBOX-AREQ1)
+// -----------------------------------------------------------------------------
+
+const PAGE_TITLES = [
+  'Rework the vault unsealing',
+  'Inbox M15: feedback routing',
+  'ux-changes: the changes sidebar',
+  'Migrate billing to usage metering',
+  'Fleet pulse: idle hosts',
+  'Session handles in the CLI',
+  'Spec audit of the REST service',
+  'Terminal predictive echo',
+];
+const PAGE_HOSTS = ['nixos-ci-bare-002', 'gpu-server-001', 'mac-studio', undefined];
+const PAGE_PRIORITIES: SessionPriority[] = ['urgent', 'high', 'normal', 'normal', 'low'];
+const PAGE_QUESTIONS = [
+  'Should the pinned file list stay visible when the diff is narrower than 640px?',
+  'The migration drops two unused columns. Run it on the staging copy first, or go straight to production?',
+  'Two specs disagree on the session label (API.md says `<display> · <title>`, the PRD says the title alone). Which one wins?',
+];
+
+/**
+ * `count` waiting items in the server's order (positions 1..count), as varied
+ * as the inbox gets: questions, ended turns, feedback requests and
+ * permission gates, every priority, warm and cold caches, a few on fleet
+ * servers.
+ */
+export function storyInboxPageItems(count: number, now: number = Date.now()): InboxItem[] {
+  return Array.from({ length: count }, (_, index) => {
+    const priority = PAGE_PRIORITIES[index % PAGE_PRIORITIES.length]!;
+    const kinds = ['blocked_question', 'ended_turn', 'async_feedback', 'permission_gate'] as const;
+    const kind = kinds[index % kinds.length]!;
+    const host = PAGE_HOSTS[index % PAGE_HOSTS.length];
+    const title = `${PAGE_TITLES[index % PAGE_TITLES.length]}${index >= PAGE_TITLES.length ? ` #${index + 1}` : ''}`;
+    const waited = 2 + index * 3;
+    const warm = index % 3 === 0;
+    return {
+      id: `sess-page-${index + 1}@${now - waited * 60_000}`,
+      kind,
+      session: {
+        id: `sess-page-${index + 1}`,
+        title,
+        agent: index % 2 ? 'codex' : 'claude',
+        status: kind === 'async_feedback' ? 'running' : 'paused',
+        ...(host ? { host, label: `${title} (${host})` } : {}),
+      },
+      priority,
+      effectivePriority: priority,
+      position: index + 1,
+      explanation: `${priority[0]!.toUpperCase()}${priority.slice(1)} priority${
+        warm ? ' · cache warm, 4:40 left' : ''
+      } · waiting ${waited} min`,
+      enteredAt: new Date(now - waited * 60_000).toISOString(),
+      ...(kind === 'blocked_question'
+        ? { question: PAGE_QUESTIONS[index % PAGE_QUESTIONS.length]! }
+        : {}),
+      ...(warm
+        ? {
+            cacheWarmth: {
+              state: 'warm',
+              deadline: new Date(now + 280_000).toISOString(),
+              confidence: 'exact',
+            },
+          }
+        : {}),
+      ...(index % 7 === 5 ? { server: 'hub-eu' } : {}),
+    } as InboxItem;
+  });
+}
+
+/** A `GET /api/v1/inbox` answer over `items`, generated now. */
+export function storyInboxResponse(items: InboxItem[], now: number = Date.now()): InboxResponse {
+  return {
+    items: items.map((item, index) => ({ ...item, position: index + 1 })),
+    generatedAt: new Date(now).toISOString(),
+  };
+}
+
+export interface StandInInboxPageOptions {
+  /** The items each read answers, in order (default: 24 varied items). */
+  items?: InboxItem[];
+  /** Each read answers the next list; the last one repeats (a refresh that changes the order). */
+  reads?: InboxItem[][];
+  /** The read fails with this message. */
+  fail?: string;
+  /** The read never answers (the loading state). */
+  pending?: boolean;
+  /** Navigation (the story's own router). */
+  navigate?: InboxPageServices['navigate'];
+  /** The sidebars' tree, the global search's source (a story passes the fixture home API). */
+  sidebar: InboxPageServices['sidebar'];
+  /** The changes sidebar's reads (default: the mock changes API). */
+  changes?: ChangesApi;
+  /** Whether the tab is hidden (tests). */
+  isHidden?: () => boolean;
+  now?: () => number;
+}
+
+/**
+ * The inbox page's services over stand-in data, with no network: the reads
+ * answer `items` (or the next of `reads`), opening an item records it.
+ */
+export function createStandInInboxPageServices(
+  options: StandInInboxPageOptions,
+): InboxPageServices & { readonly reads: number; readonly opened: InboxItem[] } {
+  let reads = 0;
+  const opened: InboxItem[] = [];
+  const answers = options.reads ?? [options.items ?? storyInboxPageItems(24)];
+  return {
+    get reads() {
+      return reads;
+    },
+    opened,
+    readInbox: () => {
+      reads += 1;
+      if (options.pending) return new Promise<InboxResponse>(() => undefined);
+      if (options.fail) return Promise.reject(new Error(options.fail));
+      const items = answers[Math.min(reads - 1, answers.length - 1)] ?? [];
+      return Promise.resolve(storyInboxResponse(items, options.now?.()));
+    },
+    openItem: item => void opened.push(item),
+    approveBudget: () => Promise.reject(new Error('No budget approvals in the stories')),
+    changes: options.changes ?? createMockChangesApi(),
+    navigate: options.navigate ?? (() => undefined),
+    sidebar: options.sidebar,
+    ...(options.isHidden ? { isHidden: options.isHidden } : {}),
+    ...(options.now ? { now: options.now } : {}),
+  };
 }

@@ -1,4 +1,4 @@
-<!-- cspell:words cardless maximizable lightbox keycaps autohide configuraton -->
+<!-- cspell:words cardless maximizable lightbox keycaps autohide configuraton WINBOX -->
 <!-- cspell:ignoreRegExp /[a-z0-9]+(-[a-z0-9]+)*--[a-z0-9-]+/g -->
 
 # WebUI — Design Brief
@@ -297,6 +297,11 @@ prose cards at a reading measure, the diff viewer in Code, range comments
   its own at `/dashboard`, reached from the hamburger menu: the session card
   grid with filters ([Dashboard Layout](../WebUI-PRD.md#dashboard-layout)).
   The maximized left sidebar's card grid must look like a sibling of it.
+- **Inbox** — brief: [WebUI/inbox-page.md](WebUI/inbox-page.md). `/inbox`,
+  reached from **Show all** in the bell's list: every waiting item as a card
+  in the workspace index's card list, in the server's order, the focused
+  item in the right sidebar
+  ([WINBOX-AREQ1](../WebUI-PRD.md#winbox-areq1-show-all-in-the-bells-list-opens-the-inbox-page-every-item-as-a-long-list-of-cards-statusproposed)).
 - **Popups and modals** — brief:
   [WebUI/modals-and-popups.md](WebUI/modals-and-popups.md). Every popup has
   the one shared look
