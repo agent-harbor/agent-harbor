@@ -721,11 +721,10 @@ changing modes". When it is built:
 - the widget is drawn only in the Agent Activity view (the Agent Harbor
   TUI), never in the native views, which show the third-party agent's own
   TUI;
-- the native views draw its slot as blank cells of the same width (a
-  reserved slot), and the views' widgets that differ between them share one
-  slot as wide as the wider of them, so that switching views moves no widget
-  the two views share (ETS-AREQ18). A reserved slot is not "not shown": it
-  keeps its width and its separator;
+- the native views simply leave it out; switching views may move other
+  items. Within a view, using a control moves nothing else: the widget is
+  padded to its widest style name, as every widget whose text changes with
+  use is (ETS-AREQ18, clarified by the operator 2026-12-03);
 - its default priority is 40, as All shortcuts' (ETS-AREQ17).
 
 The `.ahr` replay viewer is laid out from the native post-record viewer's
