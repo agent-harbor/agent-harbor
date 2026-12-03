@@ -2559,3 +2559,26 @@ Invalidation.md` (a loss-class row for a set in-flight word), the shim, the fina
   (`hk mod 2^(d+1)`), and an in-turn split of such a bucket only advances `p` (follow-up of Q-976).
 - Applies to: codetracer-trace-format-spec `ctfs-keyed-families.md` § 5.8.4 (Address; Insert step 1) and the issue
   record on H1's unkeyed hash and chain cap. Public repository: cite only public documents.
+
+### Q-1022 — a changed plan id: interactive on a TTY, else hand over to `infra apply` (2026-12-03)
+
+- Decision (operator: "Interactive if an interactive mode is detected (e.g. a real tty present) and not explicitly
+  disabled by the user. Hand over to infra apply otherwise"): `repro anywhere --mode addon` asks on a real TTY unless
+  interaction is disabled, and otherwise keeps the profile text and prints `repro infra apply --plan <id>`, exiting
+  with its own code (follow-up of Q-968).
+- Applies to: reprobuild-pm `spec/ReproOS-Add-On-Mode.md` §6.5.3 step 4 and `spec/CLI/anywhere.md` § "Exit Codes".
+  The flag name `--no-interactive` and exit code 4 are the drafter's proposal. Drafted wording: in `Q-1022.md`.
+
+### Q-1341 — a launch with its own endpoint is captured and forwarded (2026-12-03)
+
+- Decision: the proxy captures the traffic and forwards it to the endpoint the launch named; it is no longer an
+  exception (follow-up of Q-965).
+- Applies to: agent-harbor `specs/LLM-Request-Capture.md` § "When capture runs" (the paragraph "A launch with its own
+  endpoint is not wrapped by default") and `specs/LLM-Traffic-Sources.md` (the chosen-exception entry is removed).
+
+### Q-1342 — an organization may cap each member (2026-12-03)
+
+- Decision: the organization layer may set a per-member cap alongside the user's own cap; the lower applies
+  (follow-up of Q-987).
+- Applies to: agent-harbor `specs/Configuration.md` § `[captcha-solver]` (a per-member key such as
+  `monthly-cap-per-user-minor`) and Browser-Command.md § "Solving a captcha", step 5. Milestone AQ12 is unaffected.
