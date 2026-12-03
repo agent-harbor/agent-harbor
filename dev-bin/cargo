@@ -145,6 +145,19 @@ case "$(cargo_subcommand "$@")" in
       # § "Development Mode"). `cargo test` runs no nextest setup script, so
       # this is where a hand-typed `cargo test` selects it.
       export AH_DEV_MODE=1
+      # For the same reason this is where a hand-typed `cargo test` is
+      # refused while it inherits an installed Agent Harbor's variables, which
+      # scripts/run-test-suite.sh unsets, as the nextest guard
+      # (scripts/check-test-resource-guard.sh) refuses a `cargo nextest run`.
+      # shellcheck source=../scripts/lib/ambient-ah-vars.sh
+      source "$(dirname "${BASH_SOURCE[0]}")/../scripts/lib/ambient-ah-vars.sh"
+      ambient="$(ah_installed_vars_set)"
+      if [[ -n "$ambient" ]]; then
+        echo "ERROR: this test run inherits Agent Harbor variables that name an installed build:" >&2
+        printf '  %s\n' $ambient >&2
+        echo "  scripts/run-test-suite.sh unsets them (see scripts/lib/ambient-ah-vars.sh)." >&2
+        exit 1
+      fi
       exec "$REAL_CARGO" "$@"
     fi
     echo ""
