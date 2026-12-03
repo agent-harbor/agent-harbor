@@ -612,8 +612,8 @@ Q-1306	reproos	reprobuild-pm spec/ReproOS-Mobile-Catalog.md § Tier 5	May the ca
 Q-1307	reproos	reprobuild-pm spec/ReproOS-Mobile-Catalog.md § Modified apps	May the user-defined store patch and re-sign a proprietary APK for the user's own phone?	answered	needs-operator	2026-12-01	2026-12-01
 Q-1308	reproos	reprobuild-pm spec/ReproOS-Personal-Cloud.md § Domain names	Does a public personal-cloud site get a Metacraft-provided domain name?	answered	needs-operator	2026-12-01	2026-12-01
 Q-1309	reproos	reprobuild-pm spec/ReproOS-Roaming-Profiles.md § Group connectivity modes	Who chooses the decentralised group VPN technology, and by when?	answered	needs-operator	2026-12-01	2026-12-01
-Q-1310	codetracer-pm	inbox/d075.md Q1	Does `ct-mcr replay-worker --verify` certify a faithful replay or a successful program?	open	needs-operator		
-Q-1311	codetracer-pm	inbox/d075.md Q2	Should a per-object (non-total-order) recording of a Go program be refused?	open	needs-operator		
+Q-1310	codetracer-pm	inbox/d075.md Q1	Does `ct-mcr replay-worker --verify` certify a faithful replay or a successful program?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1311	codetracer-pm	inbox/d075.md Q2	Should a per-object (non-total-order) recording of a Go program be refused?	open	needs-operator	2026-12-03	
 Q-1312	codetracer-pm	inbox/d075.md Q3	May an acceptance run use an inherited `BB_BINARY_PATH`?	open	needs-operator		
 Q-1313	codetracer-pm	inbox/d075.md Q4	Must a caption's number agree with the engine even when a valid mark is shown?	open	needs-operator		
 Q-1314	codetracer-pm	inbox/d075.md Q5	What counts as a divergence in continuous production sampling?	open	needs-operator		
@@ -645,5 +645,5 @@ Q-1339	agent-harbor, platform	inbox/d123.md Q-d123-1	How do the executor gateway
 Q-1340	agent-harbor, platform	inbox/d123.md Q-d123-2	Does a hosted PostgreSQL database get a rollback contract and a test of its own?	open	needs-operator		
 Q-1341	agent-harbor	inbox/ed067-new.md NQ-1	(from Q-965): does a launch with its own endpoint stay uncaptured?	answered	needs-operator	2026-12-03	2026-12-03
 Q-1342	agent-harbor	inbox/ed067-new.md NQ-2	(from Q-987): who sets the per-user captcha cap?	answered	needs-operator	2026-12-03	2026-12-03
-Q-1343	agent-harbor	inbox/ed067-new.md NQ-3	(from Q-987): approve the overcharge rule?	open	needs-operator		
-Q-1344	codetracer-pm, metacraft-pm	inbox/ed068-new.md followup-1	From Q-1203: may a CodeTracer tab's presence hold a hosted session's compute, given the shared substrate owns idle policy and says it may not?	open	needs-operator		
+Q-1343	agent-harbor	inbox/ed067-new.md NQ-3	(from Q-987): approve the overcharge rule?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1344	codetracer-pm, metacraft-pm	inbox/ed068-new.md followup-1	From Q-1203: may a CodeTracer tab's presence hold a hosted session's compute, given the shared substrate owns idle policy and says it may not?	answered	needs-operator	2026-12-03	2026-12-03
