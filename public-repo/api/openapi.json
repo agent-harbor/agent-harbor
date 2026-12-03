@@ -17,7 +17,535 @@
       "description": "Local Agent Harbor server (`ah server`)"
     }
   ],
-  "paths": {},
+  "paths": {
+    "/api/v1/inbox": {
+      "get": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Every item waiting for the operator, in the next-item selector's order.",
+        "operationId": "get_inbox",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "query",
+            "description": "Only this organization's sessions",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "description": "Only this project's sessions",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The waiting items, in order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/session-lifecycle/events": {
+      "get": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "Every lifecycle change of the sessions the caller may list (SSE), from\nthe cursor a client names, then live.",
+        "operationId": "stream_session_lifecycle",
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Resume after this cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A `text/event-stream` of lifecycle frames",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionLifecycleEvent"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sessions": {
+      "get": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "The sessions the caller may list, newest first, one page at a time.",
+        "operationId": "list_sessions",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "description": "One status, or several separated by commas",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "projectId",
+            "in": "query",
+            "description": "Only the sessions of this project",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "The page, from 1",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "perPage",
+            "in": "query",
+            "description": "Sessions per page",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of sessions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "An unknown status or a malformed parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sessions/{id}": {
+      "get": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "One session: its status, workspace summary, recent events and change\nstatistics.",
+        "operationId": "get_session",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The session id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such session for the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sessions/{id}/events": {
+      "get": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "The session's event stream (SSE): its timeline from the start, or after\nthe id a client names (`?after=` or `Last-Event-ID`), then live. Each\ntimeline frame carries an id.",
+        "operationId": "stream_session_events",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The session id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Resume after this frame id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "description": "Resume after this frame id",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A `text/event-stream` of the session's events",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionEvent"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such session for the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sessions/{id}/events/history": {
+      "get": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "A page of the session's past events, newest first.",
+        "operationId": "get_session_events_history",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The session id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Events per page",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Only events before this time, in Unix milliseconds",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`{\"events\": [SessionEvent], \"has_more\", \"oldest_timestamp\", \"total_count\"}`"
+          },
+          "404": {
+            "description": "No such session for the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sessions/{id}/feedback/{request}/respond": {
+      "post": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "Answer a question or permission gate the session is held on (a\nfeedback request, or a question its recorder parked).",
+        "operationId": "respond_to_session_question",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The session id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "request",
+            "in": "path",
+            "description": "The request the session is held on",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RespondToFeedbackRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The answer was delivered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RespondToFeedbackResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such session or request for the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The request was already answered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sessions/{id}/prompt": {
+      "post": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "Send a prompt to a session. It is committed to the session's delivery\ninbox and delivered whether the session runs or not (a session that is\nnot running is resumed).",
+        "operationId": "prompt_session",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The session id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionPromptRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The durable delivery outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionPromptResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such session for the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sessions/{id}/stop": {
+      "post": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "Ask the session's agent to wrap up and stop.",
+        "operationId": "stop_session",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The session id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The stop was requested"
+          },
+          "404": {
+            "description": "No such session for the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tasks": {
+      "post": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "Create a task: one session per agent the request names.",
+        "operationId": "create_task",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateTaskRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The task and its sessions were created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateTaskResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Fleet requirements cannot be satisfied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
   "components": {
     "schemas": {
       "AccountAvailability": {
@@ -7836,6 +8364,20 @@
                   "$ref": "#/components/schemas/OperationEffect"
                 },
                 "description": "Its effects under the named workspace's policy, one per operation."
+              },
+              "exclude": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "With `?workspace=`, for a capability set whose workspace entry\nexcludes members: those members (`specs/Department-SaaS-Connectors.md`\n§ \"Connector records and surfaces\": \"a set's entry gives its\n`exclude`\")."
+              },
+              "notAdmitted": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "With `?workspace=`, for a capability set with a workspace entry: the\noperations' capabilities of the set the entry neither admits nor\nexcludes ([`not_admitted`]), which its effect can only make stricter."
               }
             }
           }
@@ -16318,6 +16860,133 @@
           }
         }
       },
+      "InboxCursorAhead": {
+        "type": "object",
+        "description": "The targets of the next presses, if nothing changes in between (proposed,\n§ \"Fast Next and Prev\").",
+        "required": [
+          "next",
+          "prev",
+          "basedOn"
+        ],
+        "properties": {
+          "basedOn": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The `cursorVersion` these were computed at.",
+            "minimum": 0
+          },
+          "next": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The item ids the next presses of Next land on, at most\n[`INBOX_CURSOR_AHEAD`]; fewer when the walk has nowhere further to go."
+          },
+          "prev": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The same for Prev."
+          }
+        }
+      },
+      "InboxCursorMoveRequest": {
+        "type": "object",
+        "description": "The optional body of a cursor move (proposed, § \"Fast Next and Prev\").\nAn empty body is a move by the server's rules alone.",
+        "properties": {
+          "expectedVersion": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The `cursorVersion` the press was made against. In a burst of presses\nfrom one `ahead`, press *k* sends `ahead.basedOn + k - 1`, the version\nthe earlier presses leave.",
+            "minimum": 0
+          },
+          "landedOn": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The item id the front-end already switched to. When `expectedVersion`\nis current and the item is listed, the cursor lands on it, so the\nserver agrees with what the operator sees."
+          }
+        },
+        "additionalProperties": false
+      },
+      "InboxCursorMoveResponse": {
+        "type": "object",
+        "description": "The answer to `POST /api/v1/inbox/cursors/{name}/next` and `…/prev`.",
+        "required": [
+          "visitedDepth",
+          "cursorVersion",
+          "ahead"
+        ],
+        "properties": {
+          "ahead": {
+            "$ref": "#/components/schemas/InboxCursorAhead"
+          },
+          "cursorVersion": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "item": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxItem",
+                "description": "The item landed on, as `GET /api/v1/inbox` lists it; `null` when there\nwas nowhere to move, and then the cursor is unchanged."
+              }
+            ]
+          },
+          "visitedDepth": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "InboxCursorPosition": {
+        "type": "object",
+        "description": "Where a cursor is: on `GET /api/v1/inbox?cursor=<name>` and in a `changed`\nframe's `cursors`.",
+        "required": [
+          "name",
+          "visitedDepth",
+          "cursorVersion",
+          "ahead"
+        ],
+        "properties": {
+          "ahead": {
+            "$ref": "#/components/schemas/InboxCursorAhead"
+          },
+          "cursorVersion": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many moves it has made.",
+            "minimum": 0
+          },
+          "itemId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The item it is on, `null` when on none (never moved, or its item left\nthe inbox)."
+          },
+          "name": {
+            "type": "string",
+            "description": "The cursor's name."
+          },
+          "visitedDepth": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many items its visited stack holds.",
+            "minimum": 0
+          }
+        }
+      },
       "InboxDegradedServer": {
         "type": "object",
         "description": "A connected server missing from a merged inbox, and why.",
@@ -16486,6 +17155,17 @@
               {
                 "$ref": "#/components/schemas/InboxBackfill",
                 "description": "How far the server has come building the persisted wait state of the\nsessions it had before it kept one (`specs/REST-Service/API.md`\n§ Inbox, `specs/Session-Activity-States.md` § The wait state is kept\nper session): absent once every session has a complete row, and on a\nserver that keeps none. While present, the items list only the\nsessions whose wait is known."
+              }
+            ]
+          },
+          "cursor": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxCursorPosition",
+                "description": "The cursor named by `?cursor=<name>`, where it is and where the next\npresses go (`specs/REST-Service/API.md` § \"Inbox cursors\"). Absent\nwithout the parameter."
               }
             ]
           },
@@ -28049,6 +28729,145 @@
           }
         }
       },
+      "SessionLifecycleEvent": {
+        "type": "object",
+        "description": "One lifecycle change of one session: the session's coarse state after it.",
+        "required": [
+          "kind",
+          "sessionId",
+          "status",
+          "at"
+        ],
+        "properties": {
+          "agent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The agent software (`claude`, `codex`, ...)."
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the server recorded the change."
+          },
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session's branch, as `vcs.branch` names it."
+          },
+          "createdAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "endedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "executor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The enrolled executor the server routes the session to, when it runs\non one (absent for a server-resident session, and while a session is\nnot placed yet). Not recorded in the journal: the feed fills it in when\nit sends the frame, exactly as `GET /api/v1/sessions/{id}/info` reports\nits `executorId` (the session's executor route, else the executor its\nplacement assigned it to), so a replayed\nchange names where the session runs now. Lets a federated daemon show\na session's origin (server and executor) from the coarse feed alone\n(Self-Hosted-Fleet.md §3.8)."
+          },
+          "handle": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionHandleView"
+              }
+            ]
+          },
+          "host": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The machine the session runs on ([`crate::Session`]'s\n`workspace.host`), when known: what a direct registration names, or\nthe daemon's own device name for a session it runs. Lets a federated\ndaemon show where a fleet session runs, not only which server lists\nit (FES-AREQ10; `specs/Session-Lifecycle.md` § Every Session on the\nLifecycle Feed, \"Through the local daemon\")."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SessionLifecycleKind"
+          },
+          "originFrontEnd": {
+            "type": "string",
+            "description": "The front-end the session was started from\n([`crate::Session::origin_front_end`], FES-AREQ10). On every frame,\n`session_removed` included; a frame from an older server that omits\nit reads `unknown`.",
+            "example": "cli"
+          },
+          "previousStatus": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionStatus",
+                "description": "The status before the change; absent for a new session."
+              }
+            ]
+          },
+          "repo": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The repository URL, without credentials."
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/SessionStatus",
+            "description": "The status after the change (for a removal, the last one known)."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What a front-end shows a session as, so a federated daemon lists a\nfleet session as its server does, not as a host and an id\n(FES-AREQ9; `specs/REST-Service/API.md` § Session Lifecycle Feed).\nThe title is the prompt's first line, at most\n[`SESSION_TITLE_MAX_CHARS`] characters; absent when the prompt is\nwithheld or empty."
+          },
+          "updatedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "withheld": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The fields the session's machine withholds ([`crate::Session`]'s\n`withheld`), so a reader can tell \"withheld\" from \"not known\"."
+          }
+        }
+      },
+      "SessionLifecycleKind": {
+        "type": "string",
+        "description": "What happened to a session.",
+        "enum": [
+          "session_created",
+          "session_status_changed",
+          "session_completed",
+          "session_removed"
+        ]
+      },
       "SessionLinkSpansEvent": {
         "type": "object",
         "description": "The link-span session event payload.\n\nCarries a batch of spans that share a `source` (activity text or terminal\ngrid). Persisted as an AHR `RecAgentEvent` (event-kind tag\n`EVENT_TAG_LINK_SPANS`) and streamed over the existing session-event stream.",
@@ -34256,8 +35075,15 @@
       },
       "UpdateSessionRequest": {
         "type": "object",
-        "description": "Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may\nchange. Today that is only the priority.\n\nUnknown fields are refused rather than ignored, so a client that believes\nit changed something the server does not support is told so.",
+        "description": "Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may\nchange, its priority and its name.\n\nUnknown fields are refused rather than ignored, so a client that believes\nit changed something the server does not support is told so.",
         "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session's new name (`specs/Session-Handles.md` SH-AREQ8), a slug\nunder SH-AREQ2's grammar, which the server checks and never rewrites.\nIt is taken in the scope of the session's handle, and refused (`409`,\nnaming the holder) when a live session of that scope holds it. The\nold name stays in the session's handle history."
+          },
           "priority": {
             "oneOf": [
               {

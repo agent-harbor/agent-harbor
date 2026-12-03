@@ -3834,18 +3834,19 @@ impl<'a> RecordingsIndexStore<'a> {
         Self { pool }
     }
 
-    /// Look up a session's recording index row, if any.
-    pub async fn get(&self, session_id: &str) -> crate::Result<Option<RecordingsIndexRecord>> {
-        let sql = portable(
-            self.pool,
-            r#"
+    /// The statement [`Self::get`] runs, before its placeholder is translated
+    /// to the pool's dialect: one lookup by the primary key. Public so the
+    /// query-plan tests of the import's held lookup check what it runs.
+    pub const GET_SQL: &'static str = r#"
             SELECT session_id, events_ahr_path, acknowledged_seq,
                    finalized, final_event_seq, finalized_at
             FROM recordings_index
             WHERE session_id = ?
-            "#,
-        )
-        .await?;
+            "#;
+
+    /// Look up a session's recording index row, if any.
+    pub async fn get(&self, session_id: &str) -> crate::Result<Option<RecordingsIndexRecord>> {
+        let sql = portable(self.pool, Self::GET_SQL).await?;
         let row = sqlx::query(&sql).bind(session_id).fetch_optional(self.pool).await?;
 
         match row {
@@ -7063,6 +7064,31 @@ impl<'a> LoginRequestStore<'a> {
             result.push(Self::map_row(&row)?);
         }
         Ok(result)
+    }
+
+    /// Every organization (`org_id`) holding a request of `kind`, ordered:
+    /// what a one-time maintenance step at server start walks, such as the
+    /// fill of the capability policies' `admitted` lists
+    /// (`ah_rest_server::handlers::capability_policy::upgrade_admitted_at_start`).
+    /// It is not scoped to a tenant, like
+    /// `ConfigFragmentsStore::list_org_ids_with_fragment`; each organization's
+    /// records are then read through a store for that tenant.
+    pub async fn org_ids_with_kind(
+        database: &crate::Database,
+        kind: RequestKind,
+    ) -> crate::Result<Vec<String>> {
+        let mut conn = database.pool().acquire().await?;
+        // Cast for PostgreSQL, whose `org_id` the `Any` driver does not
+        // decode as a string otherwise.
+        let sql = portable_conn(
+            conn.as_mut(),
+            "SELECT DISTINCT CAST(org_id AS TEXT) AS org_id FROM login_requests \
+             WHERE kind = ? ORDER BY org_id",
+        );
+        let rows = sqlx::query(&sql).bind(kind.as_str()).fetch_all(conn.as_mut()).await?;
+        rows.iter()
+            .map(|row| row.try_get::<String, _>("org_id").map_err(Into::into))
+            .collect()
     }
 
     /// Transition a pending login request into a terminal state.

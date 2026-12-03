@@ -16,6 +16,8 @@ import type {
   WorkspaceIssueList,
 } from '@agent-harbor/rest-client';
 
+import type { SessionSearchServices } from '@agent-harbor/webui-shared/lib/session-search-results';
+
 import type { WorkspaceSidebarServices } from '../../components/sidebar/workspace-sidebar-services';
 import type { NavSection } from '../../lib/nav-registry';
 import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
@@ -41,4 +43,10 @@ export interface WorkspaceIndexServices {
    * its tree also feeds the top bar's global search.
    */
   sidebar: WorkspaceSidebarServices;
+  /**
+   * The top bar search box's session search and the values it completes
+   * (specs/Hub-Synced-Session-Search.md, HSS4); absent: the box searches the
+   * tree's conversations only.
+   */
+  search?: SessionSearchServices;
 }

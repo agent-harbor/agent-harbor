@@ -478,6 +478,7 @@ fn test_dashboard_inbox_order_golden() {
             degraded: Vec::new(),
             backfill: None,
             unknown: 0,
+            cursor: None,
         });
         vm.change_focus(DashboardFocusState::ExistingTask(card_index(
             &vm, "s-urgent",
@@ -520,6 +521,7 @@ fn inbox_of(
         degraded: Vec::new(),
         backfill: None,
         unknown: 0,
+        cursor: None,
     }
 }
 

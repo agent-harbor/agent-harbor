@@ -30,8 +30,9 @@
 //!
 //! **M6** adds the legal and knowledge connectors' writes
 //! (`approving_a_held_legal_write_runs_it_once_with_the_executor_credential`).
-//! M6 S1 builds Notion's and M6 S2 PandaDoc's; the Google Workspace and
-//! DocuSign slices add their cases to that test.
+//! M6 S1 builds Notion's, M6 S2 PandaDoc's and M6 S3a DocuSign's (whose
+//! approved call sends nothing until the per-tenant host template exists);
+//! the Google Workspace slice adds its case to that test.
 //!
 //! What is real: the REST handlers over a real (in-memory) database, the
 //! server's Extension store with its built-in catalog, the proposal store and
@@ -45,8 +46,8 @@
 //! What is a stand-in, and why: **the SaaS APIs are one loopback TLS server**
 //! (`common/connector_saas.rs`) answering for `api.stripe.com`,
 //! `quickbooks.api.intuit.com`, `api.xero.com`, `api.hubapi.com`, the
-//! CMS/social hosts, `api.notion.com` and `api.pandadoc.com` and recording
-//! every request,
+//! CMS/social hosts, `api.notion.com`, `api.pandadoc.com` and
+//! `account.docusign.com` and recording every request,
 //! because which credential and idempotency key reach the provider can only be
 //! read off a receiver. Its answers are minimal provider-shaped JSON (a USD
 //! charge for Stripe's currency check). The broker trusts its test root only
@@ -1021,6 +1022,19 @@ async fn approving_a_held_wordpress_queue_read_runs_it_once_and_returns_the_post
 /// message and never `silent`; the session's token reaches no request; and
 /// the recipients' signing links (`shared_link`) PandaDoc answers with reach
 /// neither the receipt nor the proposal artifact in the workspace.
+///
+/// M6 S3a adds the DocuSign writes to the same connector without a DocuSign
+/// executor credential (`docusign-write-oauth` waits on M6 S3b), and this
+/// test guards that: the vault holds only PandaDoc's credentials for the
+/// connector, as an operator who uses only PandaDoc has it, and the PandaDoc
+/// send above runs (the executor binds every executor credential the
+/// connector declares, so a declared `docusign-write-oauth` the vault lacks
+/// would fail it). Then `docusign.envelopes.send`, held under
+/// `contracts.send`, is approved: the executor binds `pandadoc-write-oauth`
+/// only, the production `ah-mcp-connector` has no DocuSign client until the
+/// per-tenant host template exists, and the call ends `execution_failed`
+/// with that server's tool error stating that nothing was sent; nothing
+/// reaches DocuSign's host (the mock answers for it, and records nothing).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(env)]
 async fn approving_a_held_legal_write_runs_it_once_with_the_executor_credential() {
@@ -1087,7 +1101,7 @@ async fn approving_a_held_legal_write_runs_it_once_with_the_executor_credential(
                 host: "api.pandadoc.com",
             },
         ],
-        &["api.notion.com", "api.pandadoc.com"],
+        &["api.notion.com", "api.pandadoc.com", "account.docusign.com"],
         responder,
     )
     .await;
@@ -1212,5 +1226,38 @@ async fn approving_a_held_legal_write_runs_it_once_with_the_executor_credential(
     assert!(
         !artifact.contains("shared_link") && !artifact.contains("M6signing"),
         "no signing link reaches the workspace; log: {log}"
+    );
+
+    // M6 S3a: a DocuSign send, held under `contracts.send` and approved. The
+    // production server has no DocuSign client, so the approved call is its
+    // tool error that nothing was sent; it is not a refusal to bind the
+    // executor's credentials (the connector declares only
+    // `pandadoc-write-oauth`, which the vault holds).
+    let done = hold_and_approve(
+        &fx,
+        "docusign-pandadoc-legal",
+        "docusign.envelopes.send",
+        json!({"account_id": "8f1c2d3e-4a5b-4c6d-8e7f-9a0b1c2d3e4f",
+               "envelope_id": "93be49ab-afa0-4adf-933c-f752070d71ec"}),
+    )
+    .await;
+    assert_eq!(done.approval_category, "legal.approve");
+    assert!(
+        done.artifact_path.starts_with("departments/legal/outbox/signature-requests/"),
+        "{}",
+        done.artifact_path
+    );
+    assert_eq!(done.execution.state, "failed", "{done:#?}; log: {log}");
+    let receipt = done.execution.receipt.as_ref().expect("a failed proposal's receipt");
+    assert_eq!(receipt.outcome, "execution_failed", "log: {log}");
+    let answer = receipt.response.to_string();
+    assert!(
+        answer.contains("cannot reach DocuSign yet") && answer.contains("Nothing was sent"),
+        "the server ran the call and refused it for want of a DocuSign host: {answer}; log: {log}"
+    );
+    assert_eq!(
+        fx.mock.requests().len(),
+        2,
+        "nothing reached DocuSign or any other provider; log: {log}"
     );
 }

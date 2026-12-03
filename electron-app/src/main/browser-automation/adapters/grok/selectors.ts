@@ -29,7 +29,10 @@ export const grokSelectors = {
    * Main prompt input.
    * Grok uses a contenteditable div with aria-label for the input field.
    */
-  input: selector('div[role="textbox"][aria-label="Ask Grok anything"]')
+  // 2026-12-02: the composer is `div.tiptap.ProseMirror[role="textbox"]`
+  // labelled "Message Grok" (it was "Ask Grok anything").
+  input: selector('div[role="textbox"][aria-label="Message Grok"]')
+    .withFallback('div[role="textbox"][aria-label="Ask Grok anything"]')
     .withFallback('div[role="combobox"][aria-label="Ask Grok anything"]')
     .withFallback('[contenteditable="true"]')
     .withFallback('[data-testid="prompt-textarea"]')
@@ -39,7 +42,9 @@ export const grokSelectors = {
    * Send message button.
    * Appears when text is entered in the input.
    */
-  submit: selector('button[aria-label="Submit"]')
+  // 2026-12-02: `button[type="submit"][aria-label="Send"]`.
+  submit: selector('button[aria-label="Send"]')
+    .withFallback('button[aria-label="Submit"]')
     .withFallback('[data-testid="send-button"]')
     .withFallback('button[type="submit"]')
     .withFallback('button:has-text("Submit")')
@@ -75,8 +80,8 @@ export const grokSelectors = {
    * Assistant message element.
    * Contains responses from Grok.
    */
-  assistantMessage: selector('[data-message-role="assistant"]')
-    .withFallback('[data-testid="assistant-message"]')
+  assistantMessage: selector('[data-testid="assistant-message"]')
+    .withFallback('[data-message-role="assistant"]')
     .withDescription('Assistant message'),
 
   /**
@@ -410,4 +415,27 @@ export const grokVoiceModeSelectors = {
     'textarea[aria-label^="Ask, create images"]',
     'textarea[aria-label="How can Grok help?"]',
   ],
+};
+
+/**
+ * Grok's answer body inside an assistant turn. 2026-12-02:
+ * `[data-testid="assistant-message"] [data-response-markdown="true"]`
+ * (a `role="article"` turn whose `<h2>Grok</h2>` heading and
+ * `[data-testid="response-footer-actions"]` toolbar are not part of the
+ * answer); before that, `.response-content-markdown` inside a
+ * `.message-bubble`.
+ */
+export const GROK_ANSWER_BODY_SELECTOR =
+  '[data-testid="assistant-message"] [data-response-markdown], ' +
+  '[data-testid="assistant-message"] .response-content-markdown, ' +
+  '.message-bubble:not(.bg-surface-user-bubble) .response-content-markdown';
+
+/**
+ * Composer model menu (2026-12-02): `button[aria-label^="Model:"]` ("Model:
+ * Auto") opens a menu of `menuitemcheckbox` rows Auto · Fast · Expert ·
+ * Heavy · Build. There is no Think or DeepSearch toggle any more.
+ */
+export const grokModelMenuSelectors = {
+  button: 'button[aria-label^="Model:"]',
+  row: '[role="menu"] [role="menuitemcheckbox"], [role="menu"] [role="menuitemradio"]',
 };

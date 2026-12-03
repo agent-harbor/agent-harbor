@@ -2686,7 +2686,11 @@ compaction delivers each record once, live.
       record, counts it once by its request id, and marks the figures partial
       from there, because it cannot tell what else was lost. It never drops a
       record for its `seq`.
-- **Reconnecting to the hub's stream**: the hub refuses the stream (`404`)
+- **Reconnecting to the hub's stream**: the hub decides that it does not
+  serve a session with at most one database read, so the refusals a
+  recorder's retries draw cost the hub little (M2f of the Status Row plan:
+  each refusal took four pooled connections, and on 2026-12-02 the fleet hub
+  answered about 1,270 slow ones an hour). The hub refuses the stream (`404`)
   while it does not serve the session's records, which is before the proxy
   announces the capture session, and for a session it never serves. A stream
   it served ends when the hub restarts, or when a session with no row loses

@@ -48,6 +48,10 @@ import {
   type StatusBarShortcut,
 } from './status-bar-shortcuts';
 import { TRAFFIC_KEYS } from '../llm-traffic/traffic-keys';
+import {
+  SEARCH_BOX_SHORTCUTS,
+  searchShortcutKeys,
+} from '@agent-harbor/webui-shared/lib/search-shortcuts';
 
 export interface FooterProps {
   /**
@@ -361,6 +365,11 @@ export const Footer = (props: FooterProps = {}) => {
         { keys: keyLabel(']'), label: 'Next in inbox' },
         { keys: keyLabel('['), label: 'Previous in inbox' },
         { keys: newConversation.keys, label: newConversation.label },
+        // The top bar search box's (HSS-AREQ9), from their one registry.
+        ...SEARCH_BOX_SHORTCUTS.map(shortcut => ({
+          keys: searchShortcutKeys(shortcut, isMac()),
+          label: shortcut.label,
+        })),
         { keys: allShortcuts.keys, label: allShortcuts.label },
       ],
     },

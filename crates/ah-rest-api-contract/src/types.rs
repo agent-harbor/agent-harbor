@@ -3890,6 +3890,11 @@ pub struct InboxResponse {
     /// without being listed. Absent when zero.
     #[serde(default, skip_serializing_if = "is_zero_count")]
     pub unknown: u64,
+    /// The cursor named by `?cursor=<name>`, where it is and where the next
+    /// presses go (`specs/REST-Service/API.md` § "Inbox cursors"). Absent
+    /// without the parameter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<crate::InboxCursorPosition>,
 }
 
 /// `GET /api/v1/inbox`'s `backfill`: the sessions whose wait state is
@@ -9215,6 +9220,34 @@ impl SessionEvent {
         ]
     }
 
+    /// The events that put a supervised session whose execution exited with
+    /// status 0 without a completion proof in the wait for the manager or the
+    /// operator, in order (Agent Session Supervision SS-15, operator decision
+    /// 2026-11-23): the reason as the session's error, which the session shows
+    /// as its failure reason, then the awaiting-input pair under the request
+    /// [`ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST`] with the kind `turn_ended`.
+    ///
+    /// Every writer that settles such an execution's end publishes these
+    /// before the session's `interrupted` status, never `completed`, so the
+    /// event stream and the session row agree whichever writer it was.
+    ///
+    /// [`ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST`]: ah_domain_types::session_supervision::ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST
+    pub fn zero_exit_without_proof_wait(timestamp: u64) -> Vec<Self> {
+        use ah_domain_types::session_supervision::{
+            ZERO_EXIT_WITHOUT_PROOF_REASON, ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST,
+        };
+        let mut events = vec![Self::error(
+            ZERO_EXIT_WITHOUT_PROOF_REASON.to_string(),
+            timestamp,
+        )];
+        events.extend(Self::awaiting_input_pair(
+            ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST,
+            AwaitingInputKind::TurnEnded,
+            timestamp,
+        ));
+        events
+    }
+
     /// An activity observation (LU-M5): `name` is the spec's event name and
     /// `payload` the JSON document the event carries.
     pub fn session_activity_observation(
@@ -13815,6 +13848,37 @@ pub struct RespondToFeedbackRequest {
     /// Optional user comment submitted with the response.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+}
+
+/// Request body of `POST /api/v1/sessions/{id}/permissions/{req_id}`: the
+/// answer to the permission gate `req_id` the session is held on
+/// (`specs/REST-Service/API.md` § Answer a held question, the proposed
+/// amendment of 2026-11-30).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct RunningAgentPermissionRequest {
+    /// `true` chooses the gate's allow-once option (or another that allows),
+    /// `false` its reject-once option (or another that rejects).
+    pub allow: bool,
+}
+
+/// Response body of `POST /api/v1/sessions/{id}/permissions/{req_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct RunningAgentPermissionResponse {
+    pub session_id: String,
+    pub req_id: String,
+    pub allow: bool,
+    /// Whether the session's recorder (or the feedback request) took the
+    /// answer.
+    pub accepted: bool,
+    /// Why nothing took the answer, when `accepted` is `false`:
+    /// `question_not_held` or `no_recorder`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// A sentence for the person who answered, beside `reason`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 impl RespondToFeedbackRequest {
