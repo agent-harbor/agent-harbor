@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-12-03
   :recorded: 2026-11-26
   :observed_in: agent-harbor agents (e981bc0990 and later), reading; found while designing Hub Hot-Path Performance R4 item 1 (the in-memory view of GET /api/v1/account-limits)
   :area: crates/ah-local-db/src/account_limit_changes.rs (=FingerprintProbe=, =POSTGRES_FINGERPRINT=), crates/ah-rest-server/src/account_limits/view.rs
@@ -66,3 +67,24 @@
   Follow-up only if measurement shows the 10 s safety net too coarse or too
   costly (hub-perf-lead, 2026-11-26); agent-upgrades names the migration's
   owner then.
+
+* Resolution 2026-12-03
+
+  =POSTGRES_FINGERPRINT= (=crates/ah-local-db/src/account_limit_changes.rs=)
+  now digests the =xmin= of =account_limit_latest_bindings= too, in
+  primary-key order (=org_id=, =account_id=), with the five tables it
+  already covered. A binding written by another process, such as a second
+  hub replica (FHA-M10), is announced by this process's watcher within a
+  poll. A query change, with no migration.
+
+  Regression test, red with the table left out of the digest:
+  =a_binding_written_through_one_process_is_announced_by_the_others_watcher=
+  (=crates/ah-local-db/tests/account_limit_changes.rs=). Two =Database=
+  handles with separate pools share a fresh PostgreSQL database. A writes
+  only a binding, through a non-notifying store. B's watcher announces the
+  new binding and its replacement by a newer one, and stays quiet on a
+  replay of the stored binding (a no-op upsert leaves the row's =xmin= as it
+  was).
+
+  The counter proposed above is not needed: SQLite has no watcher since
+  RA-M1b S4b, and on PostgreSQL the =xmin= digest is table-precise.

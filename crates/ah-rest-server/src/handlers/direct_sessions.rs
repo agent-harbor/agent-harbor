@@ -784,10 +784,11 @@ async fn update_registered(
                 .await
                 .map_err(internal)?
         }
-        _ => false,
+        _ => None,
     };
     tx.commit().await.map_err(|e| internal(e.into()))?;
-    if renamed {
+    if let Some(binding) = &renamed {
+        crate::session_handles::announce_rename(state, session_id, binding);
         info!(
             target: "ah_audit",
             event = "direct_session_renamed",

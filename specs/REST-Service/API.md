@@ -4355,7 +4355,7 @@ Query parameters for events endpoint:
 
 Frames:
 
-- `event: lifecycle`, `id: <epoch>-<seq>`, `data`: `{"kind": "session_created" | "session_status_changed" | "session_completed" | "session_removed", "sessionId", "status", "previousStatus"?, "agent"?, "repo"?, "createdAt"?, "updatedAt"?, "endedAt"?, "executor"?, "at"}`. `session_completed` covers every terminal status; `status` says which. `executor` is the enrolled executor the session ran on when the change was recorded (the `executorId` of `GET /api/v1/sessions/{id}/info`: its executor route, else the executor its placement assigned it to), absent for a server-resident or not yet placed session and for `session_removed`. It is fixed when the change is recorded, not looked up per frame (Hub Hot-Path Performance L9). When an active session's executor changes (it is placed or routed after it was created), the server records a `session_status_changed` with `previousStatus` equal to `status` and the new `executor`, so a follower learns where the session runs now. A follower treats it as an update of the session, not as a change of its status. An ended session's executor change is not recorded.
+- `event: lifecycle`, `id: <epoch>-<seq>`, `data`: `{"kind": "session_created" | "session_status_changed" | "session_completed" | "session_removed", "sessionId", "status", "previousStatus"?, "agent"?, "repo"?, "createdAt"?, "updatedAt"?, "endedAt"?, "executor"?, "at"}`. `session_completed` covers every terminal status; `status` says which. `executor` is the enrolled executor the session ran on when the change was recorded (the `executorId` of `GET /api/v1/sessions/{id}/info`: its executor route, else the executor its placement assigned it to), absent for a server-resident or not yet placed session and for `session_removed`. It is fixed when the change is recorded, not looked up per frame (Hub Hot-Path Performance L9). When an active session's executor changes (it is placed or routed after it was created), the server records a `session_status_changed` with `previousStatus` equal to `status` and the new `executor`, so a follower learns where the session runs now. A follower treats it as an update of the session, not as a change of its status. An ended session's executor change is not recorded. A rename of an active session (`PATCH /api/v1/sessions/{id}` with `name`, or a registration whose name the server follows, `specs/Session-Handles.md` SH-AREQ8) is recorded the same way: a `session_status_changed` with `previousStatus` equal to `status` and the new `handle`, so a follower's session list (the WebUI sidebar, WSID-AREQ1) shows the new name without reading the session again. A frame without `handle` leaves the follower's handle as it was.
 - `event: resync`, `data`: `{"cursor", "reason": "no_cursor" | "invalid_cursor" | "unknown_epoch" | "cursor_expired" | "lagged"}` — sent first when the cursor cannot be replayed (none, malformed, from before a server restart, older than the server's window of 4096 changes). The client rebuilds its view from `GET /api/v1/sessions` and keeps reading: the stream continues with the changes after `cursor`.
 - `event: caught_up`, `data`: `{"cursor", "replayed"}` — after the replay that follows a valid cursor; later frames are live.
 
@@ -4605,6 +4605,43 @@ them identically:
   A sub-agent or fork names its parent by `parent_native_session_id` with `parent_relation` (`sub_agent` or `fork`); the server links it to the imported session of that native id under the same origin node and agent, whichever registers first. When the parent is a session Agent Harbor recorded, which is never imported, the registration also carries `parent_session_id`: the Agent Harbor id of the session that recorded it, from the importing host's recorder ledger. It is allowed only beside `parent_native_session_id` (`400` otherwise). The server sets the session's `parentSessionIds` to `[parent_session_id]` at every registration that names it, when that session exists in the caller's tenant, in place of any link to an imported parent; an id the tenant does not hold leaves the session unlinked by it, is logged, and does not fail the registration. [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow), "Sub-agents and forks".
 
   `action` is `created`, `verify`, `unchanged`, `append` or `reimport`. `recording_generation` is the value the upload's `X-AH-Recording-Generation` header names; it starts at 1 and rises with every `append` and `reimport`, each of which supersedes the earlier upload. Response `409 Conflict` for an older `converter_version` than the stored one, or when a concurrent registration of the same session won; `400` for a malformed registration; `403` for a credential that may not register (a user's credential on a multi-tenant server, which accepts only the executor's `session_import` token); `501` without a recordings directory.
+
+- `POST /api/v1/sessions/import/held`
+
+  Which of the caller's own import keys the server holds, read-only, for `ah session import --count`. The keys are looked up under the caller's origin node, which is derived as the registration derives it. The full contract is [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow), "Which of a host's sessions the server holds". It reads only the import rows and the recording index, never a recording, and writes nothing.
+
+  Request:
+
+  ```json
+  {
+    "device_id": "…",
+    "sessions": [{ "agent": "claude-code", "native_session_id": "0f5c…" }]
+  }
+  ```
+
+  Response `200 OK`, one entry per key in request order. The fields after `held` are present only when it is `true`:
+
+  ```json
+  {
+    "origin_node": "byo-…",
+    "sessions": [
+      {
+        "agent": "claude-code",
+        "native_session_id": "0f5c…",
+        "held": true,
+        "session_id": "6c1e…",
+        "converter_version": 1,
+        "native_len": 48213,
+        "native_sha256": "9f86d0…",
+        "recording_generation": 2,
+        "acknowledged_seq": 812,
+        "finalized": true
+      }
+    ]
+  }
+  ```
+
+  Response `400` for more than 500 keys (`SESSION_IMPORT_HELD_MAX_KEYS`), for a malformed key, or without `device_id` when no `session_import` token authenticates. Response `403` for a credential that may not register (as for the registration).
 
 - `GET /api/v1/search/sessions?q=<query>&limit=<n>&agent=<agent>&stream=<bool>`
 
@@ -5422,6 +5459,71 @@ headers described in [Agent-Feedback.md §CSP applied to served content](../Agen
   }
   ```
 
+<a id="the-held-prompt"></a>
+
+##### The held prompt
+
+☐ Proposed (2026-12-03; [AQA-AREQ4](../Agent-Question-Automation.md#aqa-areq4)). Built in
+js-libs/rest-client (`SessionAgentQuestionEvent`, `SessionAgentQuestionOption`,
+`AgentQuestionAnswer`) and the WebUI's card; the recorder does not fill the new fields yet
+([Agent-Prompt-Parity.md](../Agent-Prompt-Parity.md)).
+
+Every prompt a terminal agent shows (a question, a permission dialog, a safety prompt, a plan
+approval, a login or other dialog) reaches the client as one session event, `agent_question`, in
+one shape for every kind and every agent. The fields after `options` are new and optional, so an
+older event reads as before.
+
+```json
+{
+  "type": "agent_question",
+  "request": "01HVZ6…:safety-prompt:4",
+  "kind": "confirmation",
+  "prompt": "Do you want to proceed?",
+  "options": [
+    { "id": "opt-1", "label": "Yes", "permission": "allow_once" },
+    { "id": "opt-2", "label": "No", "permission": "reject_once" }
+  ],
+  "timestamp": 1796292000000,
+  "promptKind": "safety",
+  "title": "Bash command",
+  "detail": "S1 catalogue candidate",
+  "command": "bash -c 'rm -rf /'",
+  "danger": {
+    "class": "dangerous_removal",
+    "reason": "Dangerous rm operation on critical path: /"
+  },
+  "autoAnswer": { "at": 1796292118000, "optionId": "opt-2" }
+}
+```
+
+- `kind` is the controls' shape: `single_choice`, `multi_choice` (the agent's `multiSelect`),
+  `free_form`, `confirmation`.
+- `promptKind`: `question`, `permission`, `safety`, `plan_approval`, `login` or `dialog`. Absent on
+  an older event: options that carry `permission` make it `permission`, else `question` (a
+  recorder's `<session>:safety-prompt:<n>` request is a `safety` prompt).
+- `options`: every option the agent offers, in its order and wording. Each has:
+  - `id`, stable: the agent's own (Codex, ACP), else `opt-<n>`, its 1-based place in the
+    agent's order;
+  - `label` verbatim; `description` and `preview` when the agent shows them; `recommended`;
+  - `permission` (`allow_once`, `allow_always`, `reject_once`, `reject_always`) on a
+    permission dialog's and a safety prompt's options. A safety prompt's options carrying it do
+    not make it a permission gate: the Manager's consent to answer a gate stays `permissions`,
+    and a safety prompt's stays `safety-prompts`;
+  - `freeText: true` on an option that takes typed text (the agent's "Other", "Type something");
+  - `key`: the key the agent shows for it (`y`, `tab`, `esc or n`).
+- `title`: the agent's heading (a header chip, a dialog title). `detail`: its text between the
+  heading and the question. `command`: the exact command or operation a permission or safety
+  prompt guards. `danger`: a safety prompt's class (`dangerous_removal`) and the agent's own
+  sentence for it. `step`: `{ "index", "count" }`, 1-based, for a questionnaire the agent asks one
+  step at a time. `autoAnswer`: when the agent answers by itself (Unix ms) and with which option.
+
+The answer is [Answer a held question](#answer-a-held-question)'s `response`, whatever the kind:
+`{ "optionIds": ["opt-1"] }` chooses any option, a safety prompt's approving one included;
+`{ "optionIds": ["opt-4"], "text": "…" }` chooses an option that takes typed text;
+`{ "text": "…" }` answers a free-text question; `{ "confirm": true | false }` stays an alias for
+the allowing or refusing option. The route answers `accepted: true` only once the agent took the
+answer, and `accepted: false` with a reason otherwise (AQA-AREQ2).
+
 <a id="answer-a-held-question"></a>
 
 ##### Answer a held question
@@ -5445,8 +5547,10 @@ Requirements: [Agent-Question-Automation.md AQA-AREQ1 – AQA-AREQ3](../Agent-Qu
   { "response": { "optionIds": ["opt-2"] } }
   ```
 
-  `response` is exactly one of `{ "text": "…" }`, `{ "optionIds": ["…", …] }` or
-  `{ "confirm": true | false }`, by the question's `kind`.
+  `response` is exactly one of `{ "text": "…" }`, `{ "optionIds": ["…", …] }` (with `"text"`
+  beside it for an option that takes typed text) or `{ "confirm": true | false }`, by the
+  question's `kind`. Any option id the question offers is accepted, an approving one included
+  ([The held prompt](#the-held-prompt)).
   - A feedback id is answered as `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond`
     answers it, on the session's task.
   - Any other id is delivered to the session's recorder as `DeliverQuestionAnswer`; the

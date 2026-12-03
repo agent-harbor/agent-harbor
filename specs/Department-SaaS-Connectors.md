@@ -813,11 +813,14 @@ and the server writing no file, with these differences and additions:
 > ("Write tools" below, _Approved 2026-12-01 by ZK (M6 write-tools text)._
 > They follow
 > [Capabilities and Grant Bundles for Connector Tool Calls](#capabilities-and-grant-bundles-for-connector-tool-calls),
-> approved 2026-11-28, and are not built); ☐ `gdocs.suggestions.create`,
-> which stays in no tier until the operator's answer (build both a
+> approved 2026-11-28, and are not built); ☐ `gdocs.suggestions.create`
+> and `gdocs.documents.edit`, the operator's answer (build both a
 > comment carrying the proposed text and a direct edit under a new
-> `docs.edit` capability) is specified, "What `gdocs.suggestions.create`
-> sends" below; ☐ webhook and polling
+> `docs.edit` capability, _Approved 2026-12-01 by ZK
+> (gdocs.suggestions.create)._) as specified in "What
+> `gdocs.suggestions.create` sends" below (M6 S0c, agent-proposed,
+> `approval: pending`, with the `docs.edit` registry entry it needs, also
+> pending), not built, both in no tier until then; ☐ webhook and polling
 > triggers (decisions L, N).
 
 `ah-mcp-connector` serves the Extensions `google-workspace-docs`
@@ -981,8 +984,10 @@ server writing no file, with these differences and additions:
 > `approval: pending`); ✓ the two DocuSign tools and their rules (M6 S3a,
 > built the same way; tested in process, and an approved call sends nothing
 > until the per-tenant host template exists; its amendments, marked below,
-> are agent-proposed, `approval: pending`); ☐ the Google Workspace tool,
-> not built; ☐ `docusign-write-oauth` and the DocuSign session credential's
+> are agent-proposed, `approval: pending`); ☐ the Google Workspace tools,
+> not built (`gdocs.suggestions.create` and `gdocs.documents.edit` are
+> specified by M6 S0c, agent-proposed, `approval: pending`); ☐
+> `docusign-write-oauth` and the DocuSign session credential's
 > removal (operator decision (a), M6 S3b; "Credentials" below says why the
 > executor credential waits).
 > Decision O asked which single
@@ -1005,7 +1010,8 @@ second send of the same request changes nothing at the provider.
 | Connector                 | Tool                                      | `capability`                                                                              | `artifact_dir`                                | `idempotent` |
 | ------------------------- | ----------------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------- | ------------ |
 | `google-workspace-docs`   | `gdocs.comments.reply`                    | `docs.suggest`, escalated on `$.folder_ids` in `legal_folder_ids` to `docs.suggest.legal` | `departments/legal/outbox/comment-replies`    | `false`      |
-| `google-workspace-docs`   | `gdocs.suggestions.create`                | no rule while the operator question below is open                                         |                                               |              |
+| `google-workspace-docs`   | `gdocs.suggestions.create`                | `docs.suggest`, escalated on `$.folder_ids` in `legal_folder_ids` to `docs.suggest.legal` | `departments/legal/outbox/suggestions`        | `false`      |
+| `google-workspace-docs`   | `gdocs.documents.edit`                    | `docs.edit`, escalated on `$.folder_ids` in `legal_folder_ids` to `docs.edit.legal`       | `departments/legal/outbox/document-edits`     | `false`      |
 | `docusign-pandadoc-legal` | `pandadoc.documents.create_from_template` | `contracts.draft`                                                                         | `departments/legal/outbox/contract-drafts`    | `false`      |
 | `docusign-pandadoc-legal` | `docusign.envelopes.create_draft`         | `contracts.draft`                                                                         | `departments/legal/outbox/contract-drafts`    | `false`      |
 | `docusign-pandadoc-legal` | `pandadoc.documents.send`                 | `contracts.send`                                                                          | `departments/legal/outbox/signature-requests` | `false`      |
@@ -1013,9 +1019,19 @@ second send of the same request changes nothing at the provider.
 | `notion-knowledge`        | `notion.pages.update`                     | `knowledge.write`                                                                         | `departments/ops/outbox/notion-page-updates`  | `true`       |
 | `notion-knowledge`        | `notion.databases.create_row`             | `knowledge.write`                                                                         | `departments/ops/outbox/notion-rows`          | `false`      |
 
+_(M6 S0c amendment, agent-proposed, `approval: pending`: the rows of
+`gdocs.suggestions.create`, which had no rule while the operator question
+was open, and `gdocs.documents.edit`, new; "What `gdocs.suggestions.create`
+sends" below.)_
+
 `gdocs.comments.reply`'s rule carries
-`escalate = [{ field = "$.folder_ids", in_option = "legal_folder_ids", capability = "docs.suggest.legal" }]`,
-and `google-workspace-docs` declares that option: `key = "legal_folder_ids"`,
+`escalate = [{ field = "$.folder_ids", in_option = "legal_folder_ids", capability = "docs.suggest.legal" }]`.
+_(M6 S0c amendment, agent-proposed, `approval: pending`:
+`gdocs.suggestions.create`'s rule carries the same entry, and
+`gdocs.documents.edit`'s carries
+`escalate = [{ field = "$.folder_ids", in_option = "legal_folder_ids", capability = "docs.edit.legal" }]`,
+so the same option and the same ancestor chain select the legal
+refinement of each.)_ `google-workspace-docs` declares that option: `key = "legal_folder_ids"`,
 `type = "json"`,
 `schema = { type = "array", items = { type = "string", pattern = "^[A-Za-z0-9_-]{1,255}$" } }`,
 no `default` (a `json` option takes none yet, [Extensions](Extensions.md)),
@@ -1392,7 +1408,21 @@ The reasons for each scope:
   covers the ancestor walk's `files.get` reads. Google lists `drive` as a
   restricted scope: an OAuth client used beyond its owner's organization
   needs Google's verification. The `google-workspace` sign-in profile must
-  allow requesting it for this credential.
+  allow requesting it for this credential. _(M6 S0c amendment,
+  agent-proposed, `approval: pending`.)_ `drive` also covers the two
+  Google Docs tools of "What `gdocs.suggestions.create` sends" below:
+  [comments.create](https://developers.google.com/workspace/drive/api/reference/rest/v3/comments/create)
+  accepts `drive` or `drive.file`,
+  [documents.get](https://developers.google.com/workspace/docs/api/reference/rest/v1/documents/get)
+  accepts `drive` among others, and
+  [documents.batchUpdate](https://developers.google.com/workspace/docs/api/reference/rest/v1/documents/batchUpdate)
+  accepts `documents`, `drive` or `drive.file`. So the direct edit needs no
+  `documents` scope, and `google-workspace-write-oauth` keeps its one
+  scope. `documents` ("See, edit, create, and delete all your Google Docs
+  documents", sensitive) is narrower than `drive` (restricted,
+  [Docs API scopes](https://developers.google.com/workspace/docs/api/auth)),
+  but `replies.create` and `comments.create` do not accept it, so it could
+  not replace `drive`, only be added to it.
 - **Notion.** A Notion token's capabilities belong to its integration, not
   to a scope requested at sign-in
   ([Integration capabilities](https://developers.notion.com/reference/capabilities)).
@@ -1436,6 +1466,9 @@ but it documents no request that creates one, and `documents.batchUpdate`
 edits a document directly. The Drive API creates comments, but the Docs
 editors show a comment created through the API as unanchored
 ([Manage comments and replies](https://developers.google.com/workspace/drive/api/guides/manage-comments)).
+_(M6 S0c correction, agent-proposed, `approval: pending`: the Docs API now
+creates suggestions and anchored comments, and option (b) needs no
+`documents` scope; "What the Google Docs API offers now" below.)_
 Options:
 
 - (a) **A comment that carries the proposed text.** The tool takes
@@ -1474,14 +1507,302 @@ which is expected (_Approved 2026-12-01 by ZK
 [Capabilities and Grant Bundles for Connector Tool Calls](#capabilities-and-grant-bundles-for-connector-tool-calls);
 the tools' text here follows it in a later M6 slice.
 
-Until both are specified and built, `gdocs.suggestions.create` stays as built:
+_(M6 S0c, agent-proposed, `approval: pending`, from here to the end of
+this subsection. The registry entry of `docs.edit` is drafted in that
+section, marked there and pending too.)_
+
+**What the Google Docs API offers now.** The options above say that the
+Docs API "documents no request that creates" a suggestion and that a
+comment created through the API is unanchored. The first is no longer
+true, and the second is true only of the Drive API. Google's Docs API
+release notes
+([Release notes](https://developers.google.com/workspace/docs/release-notes))
+add "Writing edits as suggestions by setting `writeControl.writeMode` to
+`SUGGEST`" and the comment requests, as a Developer Preview on 2026-07-07
+and generally available on 2026-09-30: `documents.batchUpdate`'s
+`WriteControl` has `writeMode` (`EDIT`, the default, or `SUGGEST`, "Apply
+all updates as suggestions",
+[documents.batchUpdate](https://developers.google.com/workspace/docs/api/reference/rest/v1/documents/batchUpdate);
+[Suggestions](https://developers.google.com/workspace/docs/api/how-tos/suggestions),
+"Create suggestions using suggest mode"), and the request union has
+`insertComment`, whose `range` is "The location in the document that is
+tied to this comment"
+([Requests](https://developers.google.com/workspace/docs/api/reference/rest/v1/documents/request)).
+The operator ruled on the options as written, so this subsection specifies
+form (a) as ruled, a Drive comment, and form (b) as ruled, a direct edit.
+Whether form (a) should instead be a real suggestion or an anchored comment
+is an operator question (M6 Outstanding Tasks). Either would reuse the
+locate step and the edit request below, so the choice changes one request,
+not the design. Option (b)'s statement that a direct edit needs Google's
+`documents` scope is also wrong: `documents.batchUpdate` accepts the
+`drive` scope that `google-workspace-write-oauth` already holds (the scope
+reasons above).
+
+**Two tools, not one tool with a mode.** Form (a) is
+`gdocs.suggestions.create`, and form (b) is a new tool,
+`gdocs.documents.edit`:
+
+- A capability belongs to a rule, and a rule to a tool. A `form` argument
+  would give one tool two capabilities selected by an argument that names
+  no target, which "Argument-conditioned selection" item 2 does not allow
+  (§ The manifest rule): a condition tests only an argument that
+  identifies the object the call changes.
+- The gateway hides from `tools/list` a write-gated tool whose rule's own
+  capability the policy makes `denied` (§ Capabilities and Grant Bundles
+  for Connector Tool Calls, slice 4). With two tools, an operator who
+  denies `docs.edit` removes the edit from the agent's tools, and the agent
+  never sees an operation it may not use.
+- The two send different requests to different hosts, with different
+  results. Each write function's request stays fixed.
+- The registry's `docs.suggest` row already names `gdocs.suggestions.create`.
+  A direct edit under that name would not be a suggestion.
+
+Both take the same arguments, so an agent changes form by changing the
+tool, and an approver reads the same proposed change either way. Each
+call proposes one change, so an approver can accept one change of a
+redline and reject another.
+
+**Locating the quoted text.** Both tools locate `quoted_text` in the
+document after the ancestor walk and before they write:
+
+1. The connector reads the document with
+   `GET https://docs.googleapis.com/v1/documents/{document_id}?suggestionsViewMode=SUGGESTIONS_INLINE`
+   ([documents.get](https://developers.google.com/workspace/docs/api/reference/rest/v1/documents/get)),
+   in the executor with the executor credential. `SUGGESTIONS_INLINE` is
+   the only mode whose indexes `documents.batchUpdate` accepts
+   ([Suggestions](https://developers.google.com/workspace/docs/api/how-tos/suggestions):
+   "Only this mode provides the correct indexes"), and it is the mode
+   `gdocs.documents.markdown` reads, so the text the agent saw is the text
+   matched. It does not send `includeTabsContent`, so the content is the
+   document's first tab, which is also the tab a request without `tabId`
+   edits ("When omitted, the request is applied to the first tab",
+   [Requests](https://developers.google.com/workspace/docs/api/reference/rest/v1/documents/request)).
+2. The searched text is every paragraph of the body, including the
+   paragraphs of table cells at any depth. Headers, footers, footnotes and
+   a table of contents are not searched. In a paragraph, each run of
+   consecutive `textRun` elements is one span. Any other element (an
+   inline object, a person chip, a footnote reference) ends a span, and so
+   does the character U+E907 that stands for a non-text element inside a
+   run
+   ([TextRun](https://developers.google.com/workspace/docs/api/reference/rest/v1/documents)).
+   A match lies inside one span, so it never crosses a paragraph or a
+   non-text element.
+3. Matching is exact: case-sensitive, by UTF-16 code unit, with no
+   normalisation of whitespace, quotation marks or Unicode forms. Document
+   indexes are UTF-16 code units (`StructuralElement`, same page).
+   Overlapping matches each count.
+4. Exactly one match is required. None is refused with
+   `quoted_text_not_found`, and more than one with `quoted_text_not_unique`
+   and the count. The agent quotes more of the surrounding text and holds
+   the call again.
+5. A match any character of which lies in a text run with a non-empty
+   `suggestedInsertionIds` or `suggestedDeletionIds` is refused with
+   `quoted_text_in_pending_suggestion`. Such text is a person's pending
+   suggestion, not the document's settled text, and acting on it would
+   decide that suggestion.
+6. A refusal is `-32602` naming the reason, after the reads that found it,
+   and no write is sent. A non-`2xx` answer to the read is the provider
+   error. The read yields the match's start and end indexes and the
+   document's `revisionId`.
+
+Because `quoted_text` holds no line break and is valid Unicode, a match
+never includes a paragraph's final newline and never splits a surrogate
+pair.
+
+**`gdocs.suggestions.create`** (`create_suggestion_comment`). It proposes
+one change to a Google Docs document as a Drive comment that quotes the
+text and its replacement. The document itself is unchanged until a person
+applies the change.
+
+- Arguments:
+  - `document_id`, an id;
+  - `folder_ids`, the document's ancestor chain, as for
+    `gdocs.comments.reply`: optional, and when present an array of 1 to 100
+    distinct ids. Without it the call is under `docs.suggest.legal`;
+  - `quoted_text`, the text to change, exactly as it stands in the
+    document, 1 to 1000 characters, not blank;
+  - `proposed_text`, its replacement, 0 to 1000 characters. Empty proposes
+    deleting `quoted_text`. Unlike other text arguments it may be blank,
+    since replacing a passage with a space is a change. It must differ from
+    `quoted_text`;
+  - `note`, optional, the reason for the change, 1 to 1000 characters, not
+    blank.
+- Neither `quoted_text` nor `proposed_text` may contain a line break
+  (U+000A, U+000B, U+000D), any other control character, or U+E907. `note`
+  may contain line breaks and no other control character.
+- **Errors before anything is sent.** A missing or unknown key, a bad id,
+  `folder_ids` out of its bounds or with a repeated id, a text argument out
+  of its bounds or with a forbidden character, a blank `quoted_text` or
+  `note`, and a `proposed_text` equal to `quoted_text` are each `-32602`
+  with nothing sent.
+- **The ancestor walk** is `gdocs.comments.reply`'s, steps 1 to 3, with its
+  refusals, its depth cap, its time of check and its handling of a call
+  without `folder_ids`. Then the connector locates `quoted_text` (above).
+  A Drive comment is unanchored, so that the quote occurs exactly once is
+  what tells its reader where the change goes.
+- **The request count.** A chain of `n` folders sends at most `n + 2`
+  Drive reads, the Docs read and then the one write. A refusal sends no
+  write.
+- The request:
+  `POST https://www.googleapis.com/drive/v3/files/{document_id}/comments?fields=id,content,createdTime,author(displayName,emailAddress)`
+  with the body `{"content": <content>}`
+  ([comments.create](https://developers.google.com/workspace/drive/api/reference/rest/v3/comments/create);
+  `fields` is required,
+  [Manage comments and replies](https://developers.google.com/workspace/drive/api/guides/manage-comments)).
+  `<content>` is built by the function from fixed labels and the
+  arguments, one item per line:
+
+  ```text
+  Suggested change. Replace:
+  <quoted_text>
+  With:
+  <proposed_text>
+  Reason:
+  <note>
+  ```
+
+  For an empty `proposed_text` the first four lines are
+  `Suggested change. Delete:` and `<quoted_text>`. Without `note` the last
+  two lines are left out. Neither text holds a line break, so each line is
+  exactly what the agent proposed. The function never sends `anchor`,
+  `quotedFileContent`, `resolved`, `replies` or any other field: the Docs
+  editors show a Drive comment anchored through the API as unanchored
+  (same guide), so an anchor would mark nothing.
+
+- **Time of check.** Drive offers no precondition on the document's text
+  for `comments.create`, so an edit between the locate read and the write
+  is not detected. The comment quotes the text it is about, so a stale
+  quote is visible to whoever reads it.
+- The result: `kind` `suggestion_comment`, with the record
+  `{source: "google-docs", kind, source_id, document_id, quoted_text, proposed_text, content, author: {full_name, email}, created_at}`.
+- Not idempotent: a second send adds a second comment.
+
+**`gdocs.documents.edit`** (`edit_document_text`). It replaces one passage
+of a Google Docs document's text directly. A person reading the document
+sees the new text, not a suggestion.
+
+- Arguments: `document_id`, `folder_ids`, `quoted_text` and
+  `proposed_text`, as for `gdocs.suggestions.create`, with the same bounds,
+  character rules and errors. There is no `note`: an edit carries no
+  message to the document's readers, so the reason belongs in the
+  proposal.
+- **The ancestor walk** and **locating the quoted text** are as for
+  `gdocs.suggestions.create`, and so is the request count.
+- The request:
+  `POST https://docs.googleapis.com/v1/documents/{document_id}:batchUpdate`
+  with the body
+
+  ```text
+  {
+    "requests": [
+      { "deleteContentRange": { "range": { "startIndex": <start>, "endIndex": <end> } } },
+      { "insertText": { "location": { "index": <start> }, "text": <proposed_text> } }
+    ],
+    "writeControl": { "requiredRevisionId": <revisionId> }
+  }
+  ```
+
+  where `<start>`, `<end>` and `<revisionId>` come from the locate read.
+  For an empty `proposed_text` the `insertText` request is left out
+  ([documents.batchUpdate](https://developers.google.com/workspace/docs/api/reference/rest/v1/documents/batchUpdate);
+  [DeleteContentRangeRequest and InsertTextRequest](https://developers.google.com/workspace/docs/api/reference/rest/v1/documents/request)).
+
+- **Why this request set.**
+  - **Pinned to the revision read.** `requiredRevisionId`: "If this is not
+    the latest revision of the document, the request is not processed and
+    returns a 400 bad request error." The range the connector computed is
+    therefore the range it edits, and the quote it found exactly once is
+    still there exactly once. A document changed after the locate read is
+    the provider error, with nothing changed. The function never sends
+    `targetRevisionId`, which would merge the edit into collaborators'
+    later changes, at a place the connector did not check.
+  - **All or nothing.** "If any request is not valid, then the entire
+    request will fail and nothing will be applied" (batchUpdate).
+  - **Two request types.** Deleting the passage and inserting the
+    replacement at its start index is the whole edit. The function sends no
+    other request type, so a call cannot change styles, tables, images,
+    headers, named ranges, comments or suggestions, or another tab. It
+    never sends `writeMode`, which defaults to a normal edit, nor `tabId`
+    or `segmentId`, so it edits the first tab's body, the text it searched.
+    `replaceAllText` is not used: it replaces every match, by Google's own
+    matching, which the connector cannot check before the write.
+  - **Valid ranges.** The deleted range lies inside one paragraph and never
+    includes the paragraph's final newline, a table's start or half of a
+    surrogate pair, which are among the deletions `deleteContentRange`
+    refuses. The insertion index is inside an existing paragraph, as
+    `insertText` requires. One change per call means no index moves
+    between requests.
+- **Formatting.** Inserted text takes "the styling of neighboring text"
+  (`InsertTextRequest`), so a replacement inside a bold or linked passage
+  may not keep that style. The edit changes text, not formatting. A person
+  restores a style the replacement lost.
+- **Time of check.** The Docs read and the write are pinned by the
+  revision. A move of the document between the ancestor walk and the write
+  is not detected, as for `gdocs.comments.reply`.
+- The result: `kind` `document_edit`, with the record
+  `{source: "google-docs", kind, source_id: document_id, document_id, quoted_text, proposed_text, start_index, revision_id}`.
+  `revision_id` is the answer's `writeControl.requiredRevisionId`, which
+  "indicates the revision ID of the document after the request was
+  applied".
+- Not idempotent. A second send reads the document again. The quote is
+  usually gone and the call is refused, but a `proposed_text` that contains
+  `quoted_text` matches again, so the rule does not claim it.
+
+**What the agent is told: the policy, an option and the skill.** The
+operator's answer splits the choice in two: what is acceptable, and what
+is desired in a situation.
+
+- **What is acceptable is the capability policy.** An operator sets
+  `docs.suggest`, `docs.suggest.legal`, `docs.edit` and `docs.edit.legal`,
+  at any of their levels (§ Capability sets), to `unattended`, `approval`
+  or `denied`. A `denied` edit is not listed to the agent, and a call of it
+  is refused. Only the policy binds: nothing an agent reads decides which
+  call runs.
+- **What is desired is an option, which the skill reads.**
+  `google-workspace-docs` declares the option `document_change_form`
+  (`type = "enum"`, `enum = ["suggest", "edit", "either"]`,
+  `default = "suggest"`, label "How the agent should propose changes to
+  Google Docs documents"). An operator sets it at any scope, or for one
+  task with `--with google-workspace-docs:document_change_form=edit`
+  ([Extensions → Options & Schema-Driven Dialogs](Extensions.md#options--schema-driven-dialogs)).
+  The connector's skill interpolates `${options.document_change_form}`,
+  so the agent's instructions name the expected form. Nothing in the
+  gateway, the server or the connector reads the option: it guides the
+  agent and grants nothing. The default is `suggest`, because a suggestion
+  leaves the document unchanged until a person acts.
+- **What the skill says.** The skill of `google-workspace-docs`
+  (`skills/google-docs-intake.md`) gains, with the tools:
+  1. the three write tools, their arguments, and how a write is held and
+     decided, as the Notion and contract skills state it;
+  2. the expected form, `${options.document_change_form}`: `suggest`
+     means a suggestion comment, `edit` a direct edit, and `either` that
+     the agent chooses;
+  3. that an instruction in the task about the form wins over the option;
+  4. how to choose under `either`: a suggestion for a change a person must
+     judge, or on a document people outside the organization read, and an
+     edit for a change the task itself states exactly;
+  5. that a tool missing from its tools is denied by the policy. When the
+     expected form is an edit and only the suggestion tool is listed, the
+     agent proposes a suggestion and says why. It never turns an expected
+     suggestion into an edit. With neither tool listed, it writes the
+     redline into the workspace, as the skill says today;
+  6. that `quoted_text` is the document's plain text, without the Markdown
+     escapes, CriticMarkup or emphasis markers `gdocs.documents.markdown`
+     adds, and what each refusal of the locate step asks of it.
+
+  The skill stays general: it names no operator's documents, folders or
+  people.
+
+Until they are built, `gdocs.suggestions.create` stays as built:
 in no manifest tier (the gateway refuses it as unclassified, before any
 policy is consulted), listed by no handler in any mode (a call is
-`-32602`), and sent by no function. It is not put into the write tier
-ahead of the answer. An approved call of a tool with no write function could
+`-32602`), and sent by no function, and `gdocs.documents.edit` does not
+exist. Neither is put into the write tier before its write function
+exists. An approved call of a tool with no write function could
 only end as `execution_failed`, and § The tier attribute keeps a tool that
 no handler implements out of every tier. The registry's `docs.suggest` and
-`docs.suggest.legal` rows still name it, as they name the tools of decision
+`docs.suggest.legal` rows still name `gdocs.suggestions.create`, and the
+`docs.edit` rows `gdocs.documents.edit`, as they name the tools of decision
 P that no installed connector runs.
 
 ### Manifest Validation Rules
@@ -1643,7 +1964,10 @@ field yet.
 > the vault; ✓ (M7d) launching a session with the broker running and the
 > placeholder in every declared target of the sandbox; ✓ (M7f) activating a connector's
 > `shield_patterns` in the live LLM proxy path for a local `ah <agent>`
-> launch. See
+> launch and for a task the REST server launches itself (slice S1,
+> 2026-11-30); ☐ (M7f S2/S3, after M8 delivers the Extension selection on
+> every hand-off) the hand-offs and remote executors, which refuse such a
+> connector until then. See
 > [Delivered by M2, and what is not](#delivered-by-m2-and-what-is-not).
 > ☐ (M8, agent-proposed, revised 2026-11-28 to the operator's answers,
 > approved 2026-11-29 by operator (relayed by fm-mgr); not built) a shared out-of-uid connector broker
@@ -1912,10 +2236,12 @@ and M7f); what each has delivered so far is stated in the item:
      refused.
    - **A task the REST server launches.** The server, which holds no vault,
      materializes the task's set as before and hands its credentialed
-     connectors (their Extension directories) to the `ah agent start` it
-     spawns, in `AH_BROKERED_CONNECTOR_EXTENSIONS` (a platform path list;
-     `ConsumedExtensions::brokered_connectors`), on the first launch and on every
-     relaunch. That launcher runs the same refusals and broker start, writes
+     connectors (their Extension directories) to the launcher it spawns, in
+     `AH_BROKERED_CONNECTOR_EXTENSIONS` (a platform path list;
+     `ConsumedExtensions::handed_off_connectors`, which since M7f S1 also holds
+     the connectors that declare `shield_patterns`,
+     [Where the patterns run](#where-the-patterns-run-the-sessions-llm-proxy)),
+     on the first launch and on every relaunch. That launcher runs the same refusals and broker start, writes
      the placeholders into the connectors' declared targets, gives their
      servers (which reach it in the server's `--mcp-config`) the proxy and
      CA, and removes the variable from its own environment. A role's set is
@@ -2021,14 +2347,19 @@ and M7f); what each has delivered so far is stated in the item:
      (`llm-api-proxy`'s `credential_broker.rs`) still serves the four LLM
      provider hosts only.
 3. _Live shielding._ Delivered by M7f (operator decision E, 2026-11-15) for
-   the local launch path: `llm-api-proxy` links the registry and the launch
-   passes the union of its connectors' `shield_patterns` to it, as described in
+   the local launch path and for a task the REST server launches itself
+   (slice S1, 2026-11-30): `llm-api-proxy` links the registry and the
+   launcher passes the union of the session's connectors' `shield_patterns`
+   to it, as described in
    [Where the patterns run](#where-the-patterns-run-the-sessions-llm-proxy).
-   Every other launch path refuses a connector that declares patterns instead
-   of running it unshielded: a task the REST server launches (whether it runs
-   locally, on a remote REST executor or in a delegated VM) and a launch on a
-   remote executor (`--sandbox-type devcontainer` or `vm`). Carrying the
-   patterns to a proxy on those paths is not built.
+   Every launch path is to hand the patterns to the session's proxy, the
+   receiving side deriving them from the Extension selection the hand-off
+   delivers (M8). Until a path delivers the selection it refuses a connector
+   that declares patterns instead of running it unshielded: a task handed off
+   by its image starting point (to a remote REST access point or a delegated
+   cloud VM), a role's set, and a launch on a remote executor
+   (`--sandbox-type devcontainer` or `vm`), whose executor daemon does not
+   run the patterns either (M7f slices S2 and S3).
 4. _The per-tenant host template_ `${options.<key>}` (M5); until then
    `--egress-host` records the exact tenant host.
 5. _Live provider verification_ needs a registered OAuth application per provider.
@@ -2442,28 +2773,75 @@ connector or tool produced it.
   endpoint override, `--llm-api-proxy-url`), the agent runs behind the remote
   LLM proxy's device relay, or no capture wrapper can be built on the host. A
   pattern that silently does not run is worse than none. A launch whose
-  connectors declare none is unaffected.
-- **Paths that cannot shield refuse.** Only the local `ah <agent>` launch
-  hands the patterns to the proxy. Two paths do not, and refuse a connector
-  that declares any:
-  - _A task the REST server launches._ The server resolves and materializes
-    the task's Extensions itself and starts the agent through a launcher that
-    receives only the patterns of the Extensions it resolves on its own. The
-    executor resolves the task's set and every role's set, exactly as it
-    materializes them, before the session's workspace is provisioned and
-    before the launch is routed to the local host, a remote REST executor or a
-    delegated VM. A pattern-declaring connector fails the session with the
-    refusal in its own event record. Materialization refuses the same set
-    again, which covers a relaunch.
+  connectors declare none is unaffected. The launcher checks this from the
+  patterns of its own set before anything is materialized, and again at the
+  wrapper step for every pattern it exports; an agent `exec`'d without a
+  wrapper (the launch path taken when capture is off) is refused while any
+  pattern is exported (`ah_agents::request_capture::refuse_unwrapped_exec_with_department_shield_patterns`),
+  which is the check that covers the patterns of handed-over connectors.
+- **Every launch path hands the patterns to the session's proxy.** The
+  patterns run in the LLM proxy of the session, wherever the session runs,
+  and the side that starts the agent derives them from the session's own
+  Extension selection: the set it resolved itself, or the selection a
+  hand-off delivered to it. They are never sent apart from the selection,
+  and every side resolves them with the one shared function
+  (`ah_extensions::gateway_launch::connector_shield_patterns`), so an unknown
+  name refuses the launch wherever it is found. A hand-off that cannot
+  deliver the selection refuses the task before its agent starts
+  ([REST API → A task's Extensions are delivered or the task is refused](REST-Service/API.md);
+  [`--with` Selection](#--with-selection) item 2; M8), so a connector that
+  declares patterns never runs unshielded. The paths:
+  - _The local `ah <agent>` launch_ (`ah <agent>`, `ah agent start`, `ah acp
+client`) resolves its own set, as described above.
+  - _A task the REST server launches itself_ (✓ M7f slice S1, 2026-11-30).
+    The server resolves and materializes the task's Extensions itself and
+    runs no LLM proxy; its launcher does. Before the session's workspace is
+    provisioned the executor resolves the task's set and every role's set,
+    exactly as it materializes them, and refuses an unknown pattern name;
+    materialization resolves them again before anything is written, which
+    covers a relaunch. The executor then hands the launcher it spawns every
+    connector of the task's set that declares `shield_patterns` (with those
+    that declare credentials), as their Extension directories in
+    `AH_BROKERED_CONNECTOR_EXTENSIONS`. The launcher loads them, resolves
+    their patterns and adds them to those of its own set, and the
+    `--shield-department-pattern` flags of its capture wrapper carry the
+    union; the previous rule refuses the launch on a route that bypasses the
+    proxy, before the agent starts. A task another server hands to this one
+    over REST is a task of this server's own and is shielded the same way
+    once the hand-off delivers its selection (below).
+  - _A role's set_ is materialized for the role's sessions, and nothing hands
+    its connectors, or their patterns, to those sessions' proxies, as nothing
+    hands them its credentials. A role set holding a connector that declares
+    patterns is refused before provisioning and at materialization.
+
+  Still refused (a dated gap, 2026-11-30): the paths whose hand-off does not
+  deliver the selection yet. Each lifts its refusal once M8 delivers the
+  selection on it and the receiving side shields as above (M7f slices S2 and
+  S3):
+  - _A task handed off by its image starting point._ An image launch, which
+    runs inside provisioning, may route the session to a remote REST access
+    point (`dispatch_remote_rest_task`, which sends no `extensions` until M8) or
+    run it as a child session in a cloud VM (a delegated VM, whose agent the
+    guest's executor daemon starts). The executor refuses a task whose
+    starting point resolves to an image artifact, or does not resolve, before
+    its workspace is provisioned, since which way the launch goes is known
+    only after it; an image launch that would have returned a local workspace
+    is refused too.
+  - _`ah agent start --executor`_ sends the task to a remote REST server
+    without its selection (`build_direct_remote_task_request`, `extensions: None`)
+    until M8; that server then shields what it is delivered as above.
   - _A remote executor_ (`--sandbox-type devcontainer` or `vm`, local or cloud
-    orchestrator). The Extension set reaches the executor as a pre-materialized
-    bundle, and nothing in the executor hands the patterns to an LLM proxy. The
-    launch is refused right after the enablement gate, before argument
-    validation and before the executor is booted, and the bundle builder
-    refuses such a set too.
+    orchestrator). The executor daemon's `execute_agent`, which also starts
+    the agent of a hosted or bring-your-own placement, starts it behind a
+    capture proxy with no department shielding, and receives the Extension
+    set as a pre-translated bundle that carries no manifest, or, from a
+    hosted placement, not at all until M8, so none of that selection's
+    connectors runs there. A `devcontainer` or `vm` launch is refused right
+    after the enablement gate, before argument validation and before the
+    executor is booted, and the bundle builder refuses such a set too.
 
   Every refusal names the declaring connectors, the union of their patterns
-  and what routes the traffic around the proxy, in one shared wording
+  and what keeps the patterns from the session's proxy, in one shared wording
   (`ah_extensions::gateway_launch::refuse_shield_patterns_without_a_shielding_proxy`).
 
 - **Tokens in tool arguments.** In a trusted-local session the agent's tool
@@ -3479,7 +3857,11 @@ The Google Workspace and Notion bundles are as proposed (operator, 2026-11-27
 and `docs.suggest`, `knowledge.read` and `knowledge.write` are under
 `publication.approve`. M6 adds no `docs.read.legal` refinement. An
 organization that wants another split grants the capability to the role it
-wants.
+wants. (M6 S0c amendment, agent-proposed, `approval: pending`, after the
+operator's answer on `gdocs.suggestions.create`, _Approved 2026-12-01 by
+ZK (gdocs.suggestions.create)._) `docs.edit` follows `docs.suggest`: it is
+under `publication.approve`, and its refinement `docs.edit.legal` under
+`legal.approve`, as `docs.suggest.legal` is.
 
 **Read and local capabilities (new).** These cover every `read_only_tools`
 entry of the eleven built-in manifests and the eight reads in
@@ -3562,6 +3944,8 @@ capabilities are derived as for a read (§ Capability sets), so
 | `crm.record.update`         | `publication.approve` | `record`  |                | none         | `hubspot.deals.update_stage`, `hubspot.notes.create`, `hubspot.tasks.create`, `salesforce.opportunities.update_stage`, `salesforce.notes.create` |
 | `docs.suggest`              | `publication.approve` | `outward` |                | none         | `gdocs.suggestions.create`, `gdocs.comments.reply` (decision O)                                                                                  |
 | `docs.suggest.legal`        | `legal.approve`       | `outward` | `docs.suggest` | none         | the same two tools, on a document under a legal folder (decision O)                                                                              |
+| `docs.edit`                 | `publication.approve` | `outward` |                | none         | `gdocs.documents.edit` (M6 S0c, agent-proposed, `approval: pending`)                                                                             |
+| `docs.edit.legal`           | `legal.approve`       | `outward` | `docs.edit`    | none         | the same tool, on a document under a legal folder (M6 S0c, agent-proposed, `approval: pending`)                                                  |
 | `contracts.draft`           | `legal.approve`       | `draft`   |                | none         | `pandadoc.documents.create_from_template`, `docusign.envelopes.create_draft` (decision O)                                                        |
 | `contracts.send`            | `legal.approve`       | `binding` |                | none         | `pandadoc.documents.send`, `docusign.envelopes.send` (decision O)                                                                                |
 | `knowledge.write`           | `publication.approve` | `record`  |                | none         | `notion.pages.update`, `notion.databases.create_row` (decision O)                                                                                |
@@ -3580,6 +3964,32 @@ question 9, option (a)):
 - `ledger.categorize` is of class `record`, because moving a bill to another
   account changes only the organization's books. It is `unattended` from
   `unattended-internal` on.
+
+**`docs.edit` and `docs.edit.legal`** (M6 S0c, agent-proposed,
+`approval: pending`; the operator's answer that the agent can both suggest
+and edit, with a new `docs.edit` capability for the edit, _Approved
+2026-12-01 by ZK (gdocs.suggestions.create)._). `gdocs.documents.edit`
+changes a Google Docs document's text directly (§ Legal and knowledge
+connector handlers, "What `gdocs.suggestions.create` sends"). It is a
+stronger write than a suggestion, so it has its own named capability
+rather than a row under `docs.suggest`, and an admin sets it apart from
+suggestions. Its rule escalates on `$.folder_ids` in `legal_folder_ids` to
+`docs.edit.legal`, as the suggestion rules escalate to
+`docs.suggest.legal`. The class is `outward`, as for `docs.suggest`: a
+document may be shared outside the organization, and the connector cannot
+tell. `record` would make an edit `unattended` from `unattended-internal`
+on, looser than a suggestion on the same document. `docs.edit` refines
+nothing. Refining `docs.suggest` would not make an edit at least as strict
+as a suggestion: refinement compares the same operation under the
+capability refined (APR-AREQ7), and `docs.suggest` has no member for
+`gdocs.documents.edit`. The family is `docs`, so `family:docs` covers
+`docs.read`, `docs.suggest` and `docs.edit`, each at every level. The
+tool capabilities are
+`docs.edit.google_workspace_docs.gdocs_documents_edit` and
+`docs.edit.legal.google_workspace_docs.gdocs_documents_edit`, five
+segments, within the naming rule. With these two rows the write table
+has 20 named capabilities instead of 18, and the legal and knowledge
+connectors have nine write tools instead of eight.
 
 Xero's two draft tools stay `draft` (operator, 2026-11-27 (relayed by
 fm-mgr), open question 10): a DRAFT bill or credit note commits nothing until
@@ -4007,6 +4417,23 @@ and `docs.suggest.legal.google_workspace_docs.gdocs_comments_reply`:
   rule's candidate alone is `approval`, so the reply routes to
   `publication.approve`.
 
+_(M6 S0c, agent-proposed, `approval: pending`.)_ For an edit, the
+candidates are `docs.edit.google_workspace_docs.gdocs_documents_edit` and
+`docs.edit.legal.google_workspace_docs.gdocs_documents_edit`, and the same
+rule gives:
+
+- under `standard` with no entries, both are `approval`, so an edit routes
+  to `legal.approve`;
+- with an entry `"docs.suggest" = "unattended"` or
+  `"docs.suggest.legal" = "unattended"`, an edit is unchanged, because
+  neither entry names a `docs.edit` capability: it still routes to
+  `legal.approve`;
+- with an entry `"docs.edit" = "denied"` and no other, the gateway hides
+  `gdocs.documents.edit` and refuses a call of it (the rule's own
+  capability is `denied`), and the server refuses one that reaches it with
+  `403` `capability-denied`, since the strictest candidate is `denied`.
+  Suggestions are unaffected.
+
 The agent can neither choose nor dodge the selection:
 
 1. **The server selects.** The gateway sends `POST /api/v1/proposals` with the
@@ -4019,7 +4446,8 @@ The agent can neither choose nor dodge the selection:
    identifies the object the call changes, or where that object is, and the
    connector acts on that object and nothing else, and checks the argument
    against it before it sends anything. The Google Docs suggestion and reply
-   tools take `folder_ids` beside `document_id`: the document's ancestor
+   tools take `folder_ids` beside `document_id` (and so does the edit tool,
+   `gdocs.documents.edit`; M6 S0c, agent-proposed, `approval: pending`): the document's ancestor
    folders, its parent first and then each folder's parent, up to and
    including the root folder of its My Drive or shared drive. Drive gives an
    item at most one parent
@@ -4043,7 +4471,9 @@ The agent can neither choose nor dodge the selection:
    rule fails closed to the stricter capability:
    - An agent that cannot list every ancestor (a read fails, a folder is
      hidden from it, or there are more than 100) leaves `folder_ids` out. A
-     missing field matches, so the call is under `docs.suggest.legal`. (Until
+     missing field matches, so the call is under `docs.suggest.legal` (an
+     edit under `docs.edit.legal`; M6 S0c, agent-proposed,
+     `approval: pending`). (Until
      the server has trusted option values, every call takes the strictest
      effect of both capabilities and is routed as the previous paragraph
      says, with or without `folder_ids`.)
@@ -5042,6 +5472,11 @@ only a drafting bundle cannot approve `wordpress.posts.publish`.
 
 - The eight O tools enter the write tier with the capabilities above,
   `gdocs.suggestions.create` only once its request is settled (next item).
+  _(M6 S0c amendment, agent-proposed, `approval: pending`: its request is
+  specified, and the operator's answer adds a ninth tool,
+  `gdocs.documents.edit` under `docs.edit`, escalated to `docs.edit.legal`
+  on `$.folder_ids` in `legal_folder_ids`, which takes `folder_ids` and is
+  walked in the same way.)_
   `gdocs.suggestions.create` and `gdocs.comments.reply` (`docs.suggest`,
   escalated to `docs.suggest.legal` on `$.folder_ids` in `legal_folder_ids`)
   take `folder_ids`, the document's ancestor folders up to its drive's root,
@@ -5054,7 +5489,10 @@ only a drafting bundle cannot approve `wordpress.posts.publish`.
   no tier until the operator answers "What `gdocs.suggestions.create`
   sends" in § Legal and knowledge connector handlers, which specifies the
   other seven tools' requests, results and executor credentials (M6,
-  agent-proposed, pending).
+  agent-proposed, pending). _(M6 S0c amendment, agent-proposed,
+  `approval: pending`: that subsection now specifies
+  `gdocs.suggestions.create` and `gdocs.documents.edit`, and both stay in
+  no tier until their write functions are built.)_
 - The reads `docs.read` (under `legal.approve`), `knowledge.read` (under
   `publication.approve`) and `contracts.read`, and the local
   `contracts.diff`. `docs.suggest` and `knowledge.write` are under
@@ -6356,8 +6794,13 @@ and O, is in the table of
 [Capabilities and Grant Bundles for Connector Tool Calls](#capabilities-and-grant-bundles-for-connector-tool-calls)
 (approved 2026-11-28 by operator (relayed by fm-mgr)). The legal group's write tools are specified in
 § Legal and knowledge connector handlers, "Write tools" (M6,
-agent-proposed, pending); `gdocs.suggestions.create` waits there on an
-operator question.
+agent-proposed, pending); `gdocs.suggestions.create` waited there on an
+operator question, whose answer adds the direct edit `gdocs.documents.edit`
+under `docs.edit` beside the suggestion (_Approved 2026-12-01 by ZK
+(gdocs.suggestions.create)._; both specified by M6 S0c, agent-proposed,
+`approval: pending`). The Google Docs row's write column, "Propose
+tracked-change replies/suggestions", therefore also covers a direct edit
+where the operator's policy allows one.
 
 ### Department Preset Bundles
 
@@ -6719,7 +7162,7 @@ and M6, and the department presets; the triggers are later):
 - The stdio executor of approved calls (M7e, decision I) and the executor's write credential: the plan in [`crates/ah-extensions/src/approved_call.rs`](../crates/ah-extensions/src/approved_call.rs) (`plan_approved_call`, `tool_call_request`) and the `[[executor_credentials]]` table and its rules in [`crates/ah-extensions/src/schema.rs`](../crates/ah-extensions/src/schema.rs) (`ExtraManifest::executor_credentials`, `validate_executor_credentials`); the target choice, the session's profile and the outcome rules in [`crates/ah-rest-server/src/handlers/proposals.rs`](../crates/ah-rest-server/src/handlers/proposals.rs) (`execution_target`, `stdio_target`, `perform_stdio`); the MCP exchange and its classification in [`crates/ah-rest-server/src/operation_effects.rs`](../crates/ah-rest-server/src/operation_effects.rs) (`call_stdio_connector`); the sandbox and the call's broker in [`crates/ah-cli/src/extras/connector_call.rs`](../crates/ah-cli/src/extras/connector_call.rs) (`ah extensions connector-call`), over the broker core shared with the session's in [`crates/ah-cli/src/agent/connector_broker_launch.rs`](../crates/ah-cli/src/agent/connector_broker_launch.rs) (`start_connector_broker`)
 - Approved execution by a built-in connector (M4/M5): the approved call and its claim in [`crates/ah-mcp-connector/src/approved.rs`](../crates/ah-mcp-connector/src/approved.rs) (`ApprovedCall`, read from `AH_CONNECTOR_APPROVED_CALL` by `cli::approved_call_from_env`), the marking of the one call in [`crates/ah-mcp-connector/src/server.rs`](../crates/ah-mcp-connector/src/server.rs) (`ToolCall::approved_execution`), each handler's dispatch to its write functions (`write` in each connector module); the plan's key (`ApprovedCallPlan::idempotency_key`, `APPROVED_CALL_ENV`) in [`crates/ah-extensions/src/approved_call.rs`](../crates/ah-extensions/src/approved_call.rs) and the variable set in [`crates/ah-cli/src/extras/connector_call.rs`](../crates/ah-cli/src/extras/connector_call.rs) (`server_environment`); the manifest refusal in [`crates/ah-extensions/src/schema.rs`](../crates/ah-extensions/src/schema.rs); the gateway's removal of the variable from a session's connector server in [`crates/ah-cli/src/extras/gateway.rs`](../crates/ah-cli/src/extras/gateway.rs) (`server_command`)
 - Shield registry and tokenizer: [`crates/ah-active-proxy/src/shield/`](../crates/ah-active-proxy/src/shield/)
-- Live shielding in the session's LLM proxy (M7f): the department walk in [`crates/llm-api-proxy/src/request_shield.rs`](../crates/llm-api-proxy/src/request_shield.rs) (`RequestShieldRuntime::with_department_patterns`), the components built from the launch flags in [`crates/llm-api-proxy/src/shielding_launch.rs`](../crates/llm-api-proxy/src/shielding_launch.rs); the launch's union and refusals in [`crates/ah-cli/src/agent/extensions_launch.rs`](../crates/ah-cli/src/agent/extensions_launch.rs) (`department_shield_for_launch`) and the wrapper's flags in [`crates/ah-cli/src/agent_launchers.rs`](../crates/ah-cli/src/agent_launchers.rs) (`secret_shielding_launch_args`)
+- Live shielding in the session's LLM proxy (M7f): the department walk in [`crates/llm-api-proxy/src/request_shield.rs`](../crates/llm-api-proxy/src/request_shield.rs) (`RequestShieldRuntime::with_department_patterns`), the components built from the launch flags in [`crates/llm-api-proxy/src/shielding_launch.rs`](../crates/llm-api-proxy/src/shielding_launch.rs); the shared resolution in [`crates/ah-extensions/src/gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs) (`connector_shield_patterns`, `is_handed_off_connector`); the launch's union and refusals in [`crates/ah-cli/src/agent/extensions_launch.rs`](../crates/ah-cli/src/agent/extensions_launch.rs) (`department_shield_for_launch`, `apply_handed_off_connectors`); the REST server's checks and hand-over in [`crates/ah-rest-server/src/extensions_consume.rs`](../crates/ah-rest-server/src/extensions_consume.rs) (`refuse_connector_set_on_server_launch`, `ServerLaunchRoute`) and the wrapper's flags in [`crates/ah-cli/src/agent_launchers.rs`](../crates/ah-cli/src/agent_launchers.rs) (`secret_shielding_launch_args`)
 - Tool-tier decision: [`crates/ah-extensions/src/capability.rs`](../crates/ah-extensions/src/capability.rs) (`evaluate_connector_tool`)
 - Proposals (artifact, approver credential directory, routing, authority, state machine): [`crates/ah-extensions/src/proposal/`](../crates/ah-extensions/src/proposal/); escalation levels: [`crates/ah-org-context/src/lib.rs`](../crates/ah-org-context/src/lib.rs) (`OrgContext::escalation_levels`)
 - The proposal store (both database backends): the tables and their compare-and-swap writes in [`crates/ah-local-db/src/connector_proposals.rs`](../crates/ah-local-db/src/connector_proposals.rs) and migration `20261113000900_connector_proposals`, the state machine over them in [`crates/ah-rest-server/src/proposal_store.rs`](../crates/ah-rest-server/src/proposal_store.rs); the hosted floor in `UNSERVED_TENANT_TABLES` ([`crates/ah-migrate/src/lib.rs`](../crates/ah-migrate/src/lib.rs)) and its boot check ([`crates/ah-rest-server/src/dependencies.rs`](../crates/ah-rest-server/src/dependencies.rs))
@@ -6751,7 +7194,9 @@ and M6, and the department presets; the triggers are later):
 - [`escape.rs`](../crates/ah-credential-broker/src/escape.rs) `test_department_shield_patterns_tokenize_iban_ein_and_crm_pii`: department data is tokenized before the outbound LLM request and cannot be rehydrated in a `third_party_no_store` session
 - [`department_shield_live.rs`](../crates/llm-api-proxy/tests/department_shield_live.rs) `e2e_connector_tool_results_are_tokenized_before_the_provider_sees_them`: the real `raw-tls-mitm-launch` process, given the shipped finance connectors' patterns as `--shield-department-pattern`, between a stand-in agent and a recording provider. A tool result carrying an IBAN, a routing number, an EIN and a contact email reaches the provider as four distinct tokens and in no encoding of any value, and in a trusted-local session the provider's answer naming them reaches the agent with the values; `department_and_secret_tokens_share_one_rehydrator`: a declared secret and an IBAN in one request are restored by the one rehydrator in a trusted-local session, and a `third_party_no_store` session has none
 - [`extensions_launch.rs`](../crates/ah-cli/src/agent/extensions_launch.rs) `the_launch_passes_the_union_of_connector_shield_patterns_to_the_proxy`, `a_connector_with_shield_patterns_is_refused_without_a_shielding_proxy`: two connectors' overlapping patterns become one deduplicated `--shield-department-pattern` list on the proxy's command line, an unknown name refuses the launch before anything is materialized, and a launch whose traffic bypasses the proxy is refused only when a connector declares patterns
-- [`task_create_extensions_consume.rs`](../crates/ah-rest-server/tests/task_create_extensions_consume.rs) `a_rest_task_with_a_shield_pattern_connector_is_refused_at_launch`, `a_rest_task_without_shield_patterns_is_not_refused_at_launch`, `an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector`: the production task executor refuses a REST task whose connector declares patterns before its workspace is touched, failing the session with the refusal in its event record; the server's resolution and its consumption refuse such a connector as task set and as role set, and allow and materialize one declaring none; an Extension of the set that does not load does not hide the connector from the check
+- [`task_create_extensions_consume.rs`](../crates/ah-rest-server/tests/task_create_extensions_consume.rs) `a_rest_task_hands_its_shield_pattern_connector_to_the_launcher`, `a_rest_task_set_hands_over_shield_pattern_connectors_and_a_role_set_refuses_them`, `an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector`: the production task executor starts a REST task whose connector declares patterns, materializes it and hands its Extension directory to the launcher it spawns; the server's resolution and its consumption allow and hand over such a connector in the task's set on a launch the server runs itself, refuse it before provisioning when the task may be handed off, refuse it in a role's set, refuse an unknown pattern name before anything is materialized, and hand over nothing for a connector declaring neither credential nor pattern; an Extension of the set that does not load does not hide the connector from the check
+- [`connector_shield_handed_off_launch.rs`](../crates/ah-cli/tests/connector_shield_handed_off_launch.rs) `a_handed_off_connectors_patterns_shield_the_rest_launched_session`, `a_handed_off_connector_with_patterns_is_refused_without_the_shielding_proxy`: the real `ah claude` started as the REST server starts its launcher, handed a connector declaring `iban` and `routing_number`, wraps the agent in the real `llm-api-proxy` with one `--shield-department-pattern` each, and a tool result carrying an IBAN and a routing number reaches a recording provider as tokens only; with request capture off the same launch is refused, naming the patterns, before the agent starts
+- [`gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs) `connector_shield_patterns_are_the_resolved_union_and_refuse_unknown_names`, `handed_off_connectors_are_the_credentialed_and_the_pattern_declaring_ones`, and [`extensions_launch.rs`](../crates/ah-cli/src/agent/extensions_launch.rs) `handed_off_connectors_add_their_shield_patterns_to_the_proxy`: the one shared resolution, what a REST server's task launch hands over, and the launcher adding the handed-over patterns to its own on the proxy's command line
 - [`extensions_launch.rs`](../crates/ah-cli/src/agent/extensions_launch.rs) `a_third_party_no_store_session_follows_the_decided_broker_rule`, [`task_create_extensions_consume.rs`](../crates/ah-rest-server/tests/task_create_extensions_consume.rs) `a_third_party_task_with_a_credentialed_connector_is_refused_at_launch`, [`connector_shield_remote_executor.rs`](../crates/ah-cli/tests/connector_shield_remote_executor.rs) `a_remote_executor_launch_of_a_credentialed_connector_is_refused_in_a_third_party_session` (decision F3): under a third-party grant a read-only connector declaring a credential is refused by the local launch with nothing materialized or injected, by the REST server before provisioning (task set and role set) and at consumption, and on both remote executor kinds before argument validation; a connector without a credential under the grant, and the credentialed one in a trusted-local session, launch
 - [`gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs) `an_executor_only_connector_is_refused_in_a_third_party_session`, [`extensions_launch.rs`](../crates/ah-cli/src/agent/extensions_launch.rs) `an_executor_only_connector_is_refused_in_a_third_party_no_store_session`, [`task_create_extensions_consume.rs`](../crates/ah-rest-server/tests/task_create_extensions_consume.rs) `a_third_party_task_with_an_executor_only_connector_is_refused_at_launch`, [`connector_shield_remote_executor.rs`](../crates/ah-cli/tests/connector_shield_remote_executor.rs) `a_remote_executor_launch_of_quickbooks_is_refused_in_a_third_party_session` (M8 slice A): under a third-party grant a connector declaring only `[[executor_credentials]]`, and the built-in `quickbooks-accounting`, are refused like any credentialed connector: by the shared function, by the local launch with nothing materialized or injected, by the REST server before provisioning (task set and role set) and at consumption, and on both remote executor kinds; without the grant the executor-only connector launches with no executor credential bound into the session, and a connector with no credential of either kind launches under the grant
 - [`connector_shield_remote_executor.rs`](../crates/ah-cli/tests/connector_shield_remote_executor.rs) `a_remote_executor_launch_with_a_shield_pattern_connector_is_refused`: the `ah` binary refuses a pattern-declaring connector on `--sandbox-type vm` and `devcontainer` before argument validation, and lets one declaring none past the check
@@ -6782,7 +7227,7 @@ and M6, and the department presets; the triggers are later):
 - [`legal_docusign_in_process.rs`](../crates/ah-mcp-connector/tests/legal_docusign_in_process.rs): the DocuSign listing sends exactly the documented request and pages by position, refusals send nothing, and a handler given a DocuSign client runs a write (PandaDoc or, since M6 S3a, DocuSign) only as an approved execution
 - [`legal_gateway_policy.rs`](../crates/ah-mcp-connector/tests/legal_gateway_policy.rs): the production gateway proxy with the packaged `docusign-pandadoc-legal` policy in front of the binary passes a read, refuses a deletion and an unclassified tool with no proposal held for either on a real server, and (since M6 S3a) holds the DocuSign draft and send
 - [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `legal_connector_tests`: the three packages and `legal-suite` validate, no connector forbids the catch-all, the one without a write tier is read-only with a fixed mode and decision C lets it launch, the decision-O tools not yet built are unclassified, egress hosts are the fixed hosts, shield patterns resolve, and `--with` expands each and the preset
-- ✓ for Notion (M6 S1), PandaDoc (M6 S2) and the DocuSign writes (M6 S3a), ☐ for the Google Workspace tool, which extends the same tests (M6, agent-proposed, pending; the names are M6's Verification entries): `legal_connector_tiers_capabilities_and_modes` in [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) (each manifest's rules, capabilities, `escalate`, `artifact_dir`s, `idempotent` flags, `access_mode` option, executor credentials and scopes, `gdocs.suggestions.create` still unclassified, and decision C refusing each connector and `legal-suite` only where nothing brokers); `legal_write_functions.rs` in `crates/ah-mcp-connector/tests/` (through the binary and the intercepting proxy, each write function sends exactly the specified request, a malformed argument and a folder mismatch send no write, and only an approved execution runs one); `legal_docusign_in_process.rs` (the DocuSign write functions' requests, and the production build sending nothing); `connector_builtin_approved_call.rs` (an approved legal write runs once with its executor credential and no session credential); and `legal_gateway_policy.rs` (the packaged policies hold each of the seven writes under its capability, and still refuse `gdocs.suggestions.create` as unclassified)
+- ✓ for Notion (M6 S1), PandaDoc (M6 S2) and the DocuSign writes (M6 S3a), ☐ for the Google Workspace tools, which extend the same tests (M6, agent-proposed, pending; the names are M6's Verification entries, and `gdocs.suggestions.create` and `gdocs.documents.edit` add the planned M6 S0c entries there, also pending): `legal_connector_tiers_capabilities_and_modes` in [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) (each manifest's rules, capabilities, `escalate`, `artifact_dir`s, `idempotent` flags, `access_mode` option, executor credentials and scopes, `gdocs.suggestions.create` still unclassified, and decision C refusing each connector and `legal-suite` only where nothing brokers); `legal_write_functions.rs` in `crates/ah-mcp-connector/tests/` (through the binary and the intercepting proxy, each write function sends exactly the specified request, a malformed argument and a folder mismatch send no write, and only an approved execution runs one); `legal_docusign_in_process.rs` (the DocuSign write functions' requests, and the production build sending nothing); `connector_builtin_approved_call.rs` (an approved legal write runs once with its executor credential and no session credential); and `legal_gateway_policy.rs` (the packaged policies hold each of the seven writes under its capability, and still refuse `gdocs.suggestions.create` as unclassified)
 - [`connector_catalog.rs`](../crates/ah-rest-server/tests/connector_catalog.rs): over a real server and the real `ah-rest-client`, the connector catalog lists every built-in connector with its manifest's policy, access mode and declared session and executor credentials (each with the `ah credentials add` command the `ah workspace init --with` hint prints; QuickBooks with only its executor sign-in), the preset catalog lists `legal-suite` with its members, the template listing keeps its shape, and an unserved category is `400`
 - [`connector_credentials.rs`](../crates/ah-rest-server/tests/connector_credentials.rs) `test_credential_status_reports_sealed_credentials_without_any_secret`: over a real server and a real vault holding an OAuth bundle and a static key sealed with known secrets, the credential status reports each declared credential as sealed or missing, the OAuth expiry and refresh-token presence, and the hosts both the sealed list and the manifest name, and no sealed secret, token or client secret appears in any response body; `test_credential_status_refusals_and_a_locked_vault`: a vault the daemon cannot unlock leaves every credential unknown, an unknown Extension is `404`, a malformed name `400`, and a server with no device vault `404`; `test_credential_status_reports_executor_credentials_with_their_role` (the operator's ruling of 2026-11-23 on M4's QuickBooks credential-card question): read through `ah-rest-client`, `stripe-finance` with its session key sealed and its write key not sealed lists `stripe-restricted-key` (`session`, `sealed`) and then `stripe-write-key` (`executor`, `missing`), which makes the card _Needs Setup_, and `quickbooks-accounting` lists only `qbo-write-oauth` (`executor`, `missing`), not an empty list; `test_credential_status_reports_a_sealed_executor_credential`: `stripe-write-key` sealed under `stripe` as `ah credentials add` seals it is `sealed`, `executor`, with the hosts the approved-call executor's broker releases it to, and its secret appears in no body; `test_credential_status_locked_vault_leaves_both_roles_unknown`: a vault the daemon cannot unlock leaves the session and the executor credentials `unknown`, each with its role. The contract test `credential_status_wire_shape_round_trips` pins `role` on the wire and reads an entry without it as `session`
 - [`marketplace-connectors.test.tsx`](<../webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx>): the Marketplace route's Department Connectors tab groups the catalog by department with each card's mode, hosts, tiers and vault credential health badge (`Connected`, `Token Expired`, `Needs Setup`, or none with the reason), and renders held proposals read-only (parameters, authority, role spend envelope, route, decision, receipt) with no decision control; each card's Configure Credentials wizard lists the session and the executor-only credentials with their commands and their reported states, copies a command, and re-checks the status, refreshing the badge; a missing executor credential makes the card _Needs Setup_, QuickBooks included, whose only credential is the executor's; with [`connector-credential-health-vm.test.ts`](../webui/app/src/viewmodel/__tests__/connector-credential-health-vm.test.ts) and [`configure-credentials-vm.test.ts`](../webui/app/src/viewmodel/__tests__/configure-credentials-vm.test.ts), which also read an entry without `role` (an older server) as a session credential

@@ -34,7 +34,6 @@
 //! account rows and labels such records need, and the seeding links them to
 //! sync rows, as the spec describes.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
@@ -45,7 +44,7 @@ use super::fts_store::Fts5HistoryStore;
 use super::sessions::{ChatSessionRecord, ChatSessionStore, SESSION_COLUMNS};
 use super::sessions::{ChatSyncState, no_sync_state};
 use crate::chat_history::structured::{
-    RecordTable, facets_in, list_structured_in, search_structured_in,
+    CANDIDATE_CHUNK, RecordTable, facets_in, list_structured_in, search_structured_ranked_in,
 };
 use crate::chat_history::sync::{
     PAGED_SOURCE_COLUMN, RecordConn, SyncWriteMode, WriteIdentity, apply_page_in,
@@ -57,11 +56,12 @@ use crate::chat_history::{
     ChatHistoryFacets, ChatHistoryFilter, ChatHistoryResult, ChatModelFacetCache, ChatOriginFilter,
     ChatSearchHit, ChatSearchQuery, ChatSessionCount, ChatSessionSummary, ChatSourceCapture,
     ChatStorageTotals, ChatStructuredSearchHit, ConflictingConversation, DecryptedChatSession,
-    EncryptedChatHistoryStore, EnvelopePage, HistoryScope, ImmediateTx, ImportTarget,
+    EncryptedChatHistoryStore, EnvelopePage, HistoryScope, ImmediateTx, ImportTarget, IndexRanked,
     ListingFilter, OpenMaintenanceReport, PageComparison, SearchProbes, SessionColumns,
     SessionKind, SessionKindFilter, SyncReadStored, SyncReadWrite, UpsertChatSessionRequest,
-    classify_upsert, compress_framed, decompress_framed, format_chat_timestamp, kept_identity,
-    listing_fetch_limit, normalize_chat_timestamp, origin_columns, select_listed, summary_of,
+    classify_upsert, compress_framed, decompress_framed, format_chat_timestamp, index_search_hit,
+    kept_identity, listing_fetch_limit, normalize_chat_timestamp, order_index_ranked,
+    origin_columns, search_admits, select_listed, summary_of,
 };
 
 /// The source-capture column of `history.sqlite`'s `chat_sessions`.
@@ -655,14 +655,42 @@ impl Fts5HistoryStore {
         )
     }
 
-    /// The candidate sessions of a search, by the blind index's rule: those
-    /// whose tokens would hold every word, and those whose tokens would hold
-    /// every 3-gram. The segment tables find them, and each is checked
-    /// against the tokens its payload yields
-    /// (`Fts5HistoryStore::record_candidates`), so the candidate set, and
-    /// the ranking over it, are the SDS8 store's.
-    async fn token_candidates(&self, probes: &SearchProbes) -> ChatHistoryResult<BTreeSet<String>> {
-        Box::pin(self.record_candidates(&probes.word_tokens, &probes.trigram_tokens)).await
+    /// The records a search finds, scored from the segment index alone
+    /// (`Fts5HistoryStore::index_scores`), with the plaintext columns of
+    /// each: what the filters and the ranking read before any payload is
+    /// decompressed.
+    async fn index_ranked(
+        &self,
+        probes: &SearchProbes,
+    ) -> ChatHistoryResult<Vec<(IndexRanked, SessionColumns)>> {
+        let scores = Box::pin(self.index_scores(&probes.query_words, &probes.query_lower)).await?;
+        let ids: Vec<&String> = scores.keys().collect();
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(CANDIDATE_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT {SESSION_COLUMNS} FROM chat_sessions WHERE session_id IN ({placeholders})"
+            );
+            let mut query = sqlx::query(&sql);
+            for id in chunk {
+                query = query.bind(id.as_str());
+            }
+            for row in &query.fetch_all(&self.pool).await? {
+                let columns = SessionColumns::from_row(row)?;
+                let Some(score) = scores.get(&columns.session_id) else {
+                    continue;
+                };
+                out.push((
+                    IndexRanked {
+                        session_id: columns.session_id.clone(),
+                        score: *score,
+                        updated_at: columns.updated_at.clone(),
+                    },
+                    columns,
+                ));
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -725,17 +753,25 @@ impl ChatSessionStore for Fts5HistoryStore {
         let Some(probes) = SearchProbes::of(&query.query) else {
             return Ok(Vec::new());
         };
-        let candidate_ids = self.token_candidates(&probes).await?;
-        if candidate_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut candidates = Vec::new();
-        for session_id in &candidate_ids {
-            if let Some(session) = ChatSessionStore::get_session(self, session_id).await? {
-                candidates.push(session);
+        // The filters first, on the plaintext columns; then the index's
+        // order; then only the hits returned are decompressed, for their
+        // snippet and turn (`specs/Encrypted-Chat-History-Database.md`
+        // § "One ranking for chat-history and coding-session search").
+        let mut ranked: Vec<IndexRanked> = self
+            .index_ranked(&probes)
+            .await?
+            .into_iter()
+            .filter(|(_, columns)| search_admits(columns, query, kind_filter))
+            .map(|(ranked, _)| ranked)
+            .collect();
+        order_index_ranked(&mut ranked);
+        let mut hits = Vec::new();
+        for ranked in ranked.into_iter().take(query.limit.max(1)) {
+            if let Some(session) = self.session_exact(&ranked.session_id).await? {
+                hits.push(index_search_hit(&session, &probes, ranked.score));
             }
         }
-        Ok(probes.rank(candidates, query, kind_filter))
+        Ok(hits)
     }
 
     async fn has_session_source(&self, session_id: &str) -> ChatHistoryResult<bool> {
@@ -825,7 +861,13 @@ impl ChatSessionStore for Fts5HistoryStore {
         let Some(probes) = SearchProbes::of(text) else {
             return Ok(Vec::new());
         };
-        let candidates = self.token_candidates(&probes).await?;
+        let mut ranked: Vec<IndexRanked> = self
+            .index_ranked(&probes)
+            .await?
+            .into_iter()
+            .map(|(ranked, _)| ranked)
+            .collect();
+        order_index_ranked(&mut ranked);
         let select = full_select();
         let decode = |row: &AnyRow| Self::decode_session(row);
         let table = RecordTable {
@@ -833,7 +875,7 @@ impl ChatSessionStore for Fts5HistoryStore {
             select: &select,
             decode: &decode,
         };
-        search_structured_in(&table, &probes, candidates, filter, limit).await
+        search_structured_ranked_in(&table, &probes, ranked, filter, limit).await
     }
 
     async fn facets(&self, cache: &ChatModelFacetCache) -> ChatHistoryResult<ChatHistoryFacets> {
