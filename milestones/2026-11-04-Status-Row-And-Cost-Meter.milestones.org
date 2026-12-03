@@ -371,10 +371,10 @@
    LLM-Request-Capture.md LRC-AREQ1, "Remote proxy": the proxy numbers each capture session's records (=seq=), so a record dropped by the bounded queue or the backlog, or held by a hub that restarted, is a missing =seq= the reader marks partial. Today the gap marker covers only a stream that fell behind and a backlog cut at the hub; a drop at the proxy (=UsageForwarder::backlog_dropped=, the full queue) or a hub restart reaches the reader as nothing.
 
 *** Deliverables
-    - [ ] Proxy (owned by selection-and-accounts, selmetrics; lands with their LSM8-D16; not this campaign's code, =crates/llm-api-proxy/src/remote/usage_feed.rs=): the proxy stamps each usage record's =seq= when it produces it, from 1 per capture session, before the request-side queue (LLM-Request-Capture.md LRC-AREQ1, "Record numbers").
-    - [ ] Proxy (selection-and-accounts): each capture session's next =seq= is kept in =usage-seq.json= in =--state-dir=, on the backlog file's write schedule, so it survives a restart whether or not the backlog file exists.
-    - [ ] Proxy (selection-and-accounts): every drop after stamping is counted by reason in =ah_llm_proxy_usage_feed_dropped_total{reason}= (=queue_full=, =backlog_full=, =refused=, =backlog_file=).
-    - [ ] Proxy (selection-and-accounts): a re-post keeps each record's original =seq=, including the halves of a batch split after =400 llm_usage_item_invalid= (LSM8-D16).
+    - [x] Proxy (owned by selection-and-accounts, selmetrics; lands with their LSM8-D16; not this campaign's code, =crates/llm-api-proxy/src/remote/usage_feed.rs=): the proxy stamps each usage record's =seq= when it produces it, from 1 per capture session, before the request-side queue (LLM-Request-Capture.md LRC-AREQ1, "Record numbers").
+    - [x] Proxy (selection-and-accounts): each capture session's next =seq= is kept in =usage-seq.json= in =--state-dir=, on the backlog file's write schedule, so it survives a restart whether or not the backlog file exists.
+    - [x] Proxy (selection-and-accounts): every drop after stamping is counted by reason in =ah_llm_proxy_usage_feed_dropped_total{reason}= (=queue_full=, =backlog_full=, =refused=, =backlog_file=).
+    - [x] Proxy (selection-and-accounts): a re-post keeps each record's original =seq=, including the halves of a batch split after =400 llm_usage_item_invalid= (LSM8-D16).
     - [ ] The hub stores and forwards =seq= and keeps no state for it beyond the record.
     - [ ] The recorder marks its figures partial (=source: gap=) from the first missing =seq= on, and records the hole.
     - [ ] The recorder ignores a =seq= it holds with the same request id (a re-post), and keeps a record whose =seq= goes backwards with a new request id, counting it once and marking the figures partial from there; it never drops a record for its =seq=.
@@ -388,15 +388,15 @@
     - test_name: a_dropped_record_leaves_a_counted_hole
       file: =crates/llm-api-proxy= tests (selection-and-accounts, with LSM8-D16)
       description: records stamped 1-4 where the queue is full at record 2 and the hub answers the post holding record 4 with a final =4xx=; the posted =seq= values are 1 and 3, and =ah_llm_proxy_usage_feed_dropped_total= counts one =queue_full= and one =refused=. Control: with room and a =200=, 1-4 are posted and nothing is counted.
-      status: pending
+      status: passing 2026-12-03 (unit test in =crates/llm-api-proxy/src/remote/usage_feed.rs=); mutations "stamp at post time" and "queue_full counted before stamping" red (posted [1, 2], want [1, 3])
     - test_name: the_seq_counter_survives_a_proxy_restart_without_a_backlog
       file: =crates/llm-api-proxy= tests (selection-and-accounts)
       description: a capture session's records 1-3 are posted and taken (the backlog file is removed); the proxy restarts and the session's next record is stamped 4, read from =usage-seq.json=. Control: with =usage-seq.json= removed before the restart the next record is stamped 1, which the reader test below handles.
-      status: pending
+      status: passing 2026-12-03 (=crates/llm-api-proxy/tests/usage_feed_seq.rs=; red on the unmodified proxy: no =usage-seq.json=); mutation "counter not persisted" red
     - test_name: a_repost_keeps_its_original_seq
       file: =crates/llm-api-proxy= tests (selection-and-accounts, with LSM8-D16)
       description: a batch of records 5-8 answered =400 llm_usage_item_invalid= for record 7 is split and re-posted; the hub receives 5, 6 and 8 with those numbers, and record 7 is counted =refused=. Variant: a backlog re-post after a timeout carries the same numbers as the first post.
-      status: pending
+      status: passing 2026-12-03 (=crates/llm-api-proxy/tests/usage_feed_seq.rs=, stub hub; the timeout variant is the unit test =a_repost_after_a_timeout_keeps_its_numbers=); mutation "renumber on split" red
     - test_name: the_reader_ignores_a_reposted_seq_and_keeps_a_backward_one
       file: the recorder's live usage feed tests (=ah_tui::live_usage_feed=)
       description: after 1-3, a second 3 with the same request id is ignored and the figures stay complete; then a 2 with a new request id (a reused number) is kept, counted once, and marks the figures partial. Control: a stream of 1-3 with no repeat stays complete.
