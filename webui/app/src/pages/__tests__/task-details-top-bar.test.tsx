@@ -311,12 +311,7 @@ describe('the task details top bar', () => {
     for (const control of order) expect(control.className).toContain('h-6');
     // The priority trigger is styled as the other crumb icons (the bar's icon
     // button): same box, hover, ring and pressed fill.
-    for (const cls of [
-      'rounded-md',
-      'text-secondary',
-      'hover:bg-surface-hover',
-      'focus-visible:ring-brand/60',
-    ]) {
+    for (const cls of ['rounded-md', 'text-secondary', 'hover:bg-surface-hover', 'focus-ring']) {
       expect(light.className.split(/\s+/)).toContain(cls);
     }
     // The editor stays reachable from the IDE icon's own caret.

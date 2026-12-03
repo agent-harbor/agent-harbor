@@ -310,6 +310,7 @@ mod keyboard {
             activity: vec![],
             delivery_status: vec![DeliveryStatus::BranchCreated],
             working_dir: None,
+            handle: None,
         };
 
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
@@ -399,6 +400,7 @@ mod keyboard {
             activity: vec![],
             delivery_status: vec![],
             working_dir: None,
+            handle: None,
         };
 
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
@@ -482,6 +484,7 @@ mod keyboard {
             activity: vec![],
             delivery_status: vec![],
             working_dir: None,
+            handle: None,
         };
 
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
@@ -1103,6 +1106,7 @@ mod keyboard {
             activity: vec![],
             delivery_status: vec![DeliveryStatus::BranchCreated],
             working_dir: None,
+            handle: None,
         };
 
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
@@ -1338,6 +1342,7 @@ mod keyboard {
             activity: vec![],
             delivery_status: vec![],
             working_dir: None,
+            handle: None,
         };
 
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
@@ -2330,6 +2335,7 @@ mod mouse {
             activity: vec![],
             delivery_status: vec![DeliveryStatus::BranchCreated],
             working_dir: None,
+            handle: None,
         };
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
             TaskExecutionViewModel {
@@ -2823,6 +2829,7 @@ mod mouse {
             activity: vec![],
             delivery_status: vec![DeliveryStatus::BranchCreated],
             working_dir: None,
+            handle: None,
         };
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
             TaskExecutionViewModel {
@@ -2922,6 +2929,7 @@ mod mouse {
             activity: vec![],
             delivery_status: vec![],
             working_dir: None,
+            handle: None,
         };
 
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
@@ -3133,6 +3141,7 @@ esac
             activity: vec![],
             delivery_status: vec![],
             working_dir: None,
+            handle: None,
         };
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
             TaskExecutionViewModel {
@@ -3314,6 +3323,7 @@ esac
             activity: vec![],
             delivery_status: vec![],
             working_dir: None,
+            handle: None,
         };
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
             TaskExecutionViewModel {
@@ -4519,6 +4529,7 @@ esac
             activity: vec![],
             delivery_status: vec![DeliveryStatus::BranchCreated],
             working_dir: None,
+            handle: None,
         };
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
             TaskExecutionViewModel {

@@ -2726,6 +2726,11 @@ impl DaemonState {
                 true
             }
         });
+        // The agent-sandbox marker (SDS3, `specs/Encrypted-Chat-History-Database.md`
+        // § "The sandbox marker"): the workload's environment is exactly
+        // `env` (the spawn below clears its own first), and the marker is
+        // its last entry, whatever the request carried.
+        ah_domain_types::agent_harbor_state::mark_agent_sandbox_env(&mut env);
 
         let workdir = String::from_utf8(request.workdir).unwrap_or_else(|_| "/".to_string());
         let chroot_path = String::from_utf8(request.chroot).unwrap_or_default();
@@ -4798,6 +4803,69 @@ mod tests {
             ah_core::task_manager_wire::TaskManagerMessage::ExitStatus(code) => assert_eq!(code, 0),
             other => panic!("unexpected second msg {:?}", other),
         }
+    }
+
+    /// The daemon's sandboxed workload is marked as running in an agent's
+    /// sandbox (`AH_AGENT_SANDBOX=1`, SDS3 § "The sandbox marker"), over a
+    /// value the request carries: the request's environment is the
+    /// workload's whole environment, and the marker comes after it.
+    #[tokio::test]
+    async fn the_sandboxed_workload_is_marked_over_the_requests_environment() {
+        use ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV;
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let sock_path = tmp.path().join("sess.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind");
+        let accept_fut = tokio::spawn(async move {
+            use ah_core::task_manager_wire::TaskManagerMessage;
+            use std::time::Duration;
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("accept timeout")
+                .expect("accept");
+            let mut stdout = Vec::new();
+            loop {
+                match TaskManagerMessage::read_from(&mut stream).await.expect("read") {
+                    TaskManagerMessage::CommandChunk(chunk) if chunk.stream == 0 => {
+                        stdout.extend_from_slice(&chunk.data)
+                    }
+                    TaskManagerMessage::ExitStatus(code) => return (stdout, code),
+                    _ => {}
+                }
+            }
+        });
+
+        let mut req = base_request();
+        req.argv = vec![
+            b"/bin/sh".to_vec(),
+            b"-c".to_vec(),
+            format!("printf 'marker=%s' \"${{{AGENT_SANDBOX_ENV}-unset}}\"").into_bytes(),
+        ];
+        req.env = vec![(AGENT_SANDBOX_ENV.as_bytes().to_vec(), b"0".to_vec())];
+        req.session_socket = sock_path.as_os_str().as_bytes().to_vec();
+        req.allow_exec = vec![b"/bin".to_vec(), b"/usr".to_vec(), b"/System".to_vec()];
+        req.allow_read = vec![b"/".to_vec()];
+
+        let daemon = DaemonState::new(
+            "info".to_string(),
+            false,
+            get_log_directory(),
+            vec![],
+            vec![],
+        );
+        let resp = daemon
+            .handle_launch_agentharborfs_sandbox(
+                req,
+                ReceivedFdGuard::new(Vec::new()),
+                ActiveSessions::new(),
+            )
+            .await;
+        assert!(
+            matches!(resp, Response::AgentHarborFsLaunchResult(_)),
+            "unexpected response {resp:?}"
+        );
+        let (stdout, code) = accept_fut.await.expect("join");
+        assert_eq!(code, 0, "the workload failed");
+        assert_eq!(String::from_utf8_lossy(&stdout), "marker=1");
     }
 
     /// Verifies that signals sent via session socket terminate the child process.

@@ -17,6 +17,9 @@
 
 import { Show, untrack, type JSX } from 'solid-js';
 import type { FeedbackResponseItem } from '@agent-harbor/rest-client';
+import type { LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
+
+import { linkDescription, type DescriptionLinkResolver } from '../../lib/description-links';
 
 import {
   managerChipKind,
@@ -59,6 +62,13 @@ export interface OpenQuestionsProps {
    * per open form (untracked: it follows the question through `reframed`).
    */
   sessionView?: (reframed: () => FeedbackResponseItem) => JSX.Element;
+  /**
+   * Resolves the paths and URLs in an option's description (the terminal's
+   * resolver, TLINK-AREQ2), against the asking session's workspace.
+   */
+  linkResolver?: DescriptionLinkResolver;
+  /** Opens a linked file in the files sidebar (TLINK-AREQ3). */
+  onOpenFileLink?: (target: LinkTarget) => void;
 }
 
 export function OpenQuestions(props: OpenQuestionsProps): JSX.Element {
@@ -138,6 +148,7 @@ export function OpenQuestions(props: OpenQuestionsProps): JSX.Element {
                     feedbackType={item().type}
                     question={item().question}
                     {...(item().options != null ? { options: item().options! } : {})}
+                    {...(item().questions != null ? { questions: item().questions! } : {})}
                     {...(item().attachments != null ? { attachments: item().attachments! } : {})}
                     {...(item().context != null ? { context: item().context } : {})}
                     {...(item().expiresAt != null ? { expiresAt: item().expiresAt! } : {})}
@@ -146,6 +157,13 @@ export function OpenQuestions(props: OpenQuestionsProps): JSX.Element {
                       : {})}
                     onRespond={respond}
                     onCancel={() => props.onOpen(null)}
+                    {...(props.linkResolver
+                      ? {
+                          linkify: (text: string) =>
+                            linkDescription(props.linkResolver, item().sessionId, text),
+                        }
+                      : {})}
+                    {...(props.onOpenFileLink ? { onOpenFileLink: props.onOpenFileLink } : {})}
                   />
                 </Show>
               </div>

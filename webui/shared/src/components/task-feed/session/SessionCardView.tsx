@@ -81,7 +81,7 @@ export const SESSION_CARD_SELECTED = 'border-brand bg-brand/[0.06]';
 
 /** A card's keyboard focus: the 2 px brand ring, only on `:focus-visible`. */
 export const CARD_FOCUS =
-  'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page';
+  ' focus-ring focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page';
 
 /**
  * The frame's surface by what the person has to do about the card, shared
@@ -424,7 +424,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
             data-testid="task-title-link"
             class={`
               cursor-pointer hover:text-brand hover:underline
-              focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand
+               focus-ring
             `}
             title={props.prompt}
             onClick={e => e.stopPropagation()}

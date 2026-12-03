@@ -329,7 +329,7 @@ export function EmbeddedSessionView(props: EmbeddedSessionViewProps): JSX.Elemen
                 // The terminal's leave key (none bound yet) leaves the view.
                 element.addEventListener(TERMINAL_LEAVE_EVENT, () => leave());
               }}
-              class="flex min-h-0 flex-1 flex-col overflow-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand"
+              class="flex min-h-0 flex-1 flex-col overflow-auto focus-ring focus-visible:ring-inset"
               tabindex="0"
               role="region"
               aria-label={

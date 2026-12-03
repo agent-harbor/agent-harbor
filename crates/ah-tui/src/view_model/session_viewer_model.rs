@@ -600,7 +600,7 @@ pub struct SessionViewerViewModel {
     /// configured one ([`Self::status_row_gutter`]).
     status_row_gutter_setting: crate::view::status_bar::GutterSetting,
 
-    /// The status row's configured template and drop order
+    /// The status row's configured templates, with their priorities
     /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8).
     status_template: crate::view::status_bar::StatusTemplateState,
 
@@ -2021,7 +2021,7 @@ impl SessionViewerViewModel {
     }
 
     /// Apply the status row's configured layout (`tui.status-bar.template`,
-    /// the native views' templates, `drop-order`; SVSB-AREQ8).
+    /// the native views' templates; SVSB-AREQ8, SVSB-AREQ15).
     /// The announcement of a rejected template survives setting the same
     /// layout again.
     pub fn set_status_bar_layout(&mut self, layout: crate::view::status_bar::StatusBarLayout) {

@@ -456,7 +456,7 @@ slot]`. Measured at 900, 1280, 1600, 1920 with both sidebars open, and
 - **CARD-40** Text area focus: a visible focus state on the card or the
   field (≥ 3:1 ring or border change), never only a caret.
 - **CARD-41** Icon buttons and chips: rest, hover (fill), pressed, focus
-  (2 px ring ≥ 3:1), disabled, and "open" (the chip whose popup is open
+  (the focus ring, 3 px `--focus-ring-width`, ≥ 3:1), disabled, and "open" (the chip whose popup is open
   shows a pressed or selected state while open).
 - **CARD-52** Keyboard: Tab order is view switch → verbosity → chips (model,
   spend, context, halts, changes) → attach → record → options → Go; the

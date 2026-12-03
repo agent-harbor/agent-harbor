@@ -526,6 +526,41 @@ mod interpose_cleanup_token_tests {
         assert_eq!(fuse_branch_from_cleanup_token("ah_1234_5678_1"), None);
     }
 
+    /// With no FUSE mount containing the path and no ah-fs-snapshots daemon to
+    /// bring a host up, AgentHarborFS is unusable and scores 0, so
+    /// `--fs-snapshots auto` never selects it. It scored 5 before, which won
+    /// whenever every other provider scored 0 (a directory that is not a Git
+    /// repository), and the launch then failed instead of falling back.
+    #[cfg(target_os = "linux")]
+    #[serial_test::serial(agentharborfs_mount_env)]
+    #[test]
+    fn an_unstartable_host_scores_zero_so_auto_never_selects_it() {
+        struct RestoreEnv(&'static str, Option<std::ffi::OsString>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match &self.1 {
+                    Some(v) => std::env::set_var(self.0, v),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+        let socket_var = ah_fs_snapshots_daemon::client::DaemonClient::SOCKET_ENV_VAR;
+        let _restore = RestoreEnv(socket_var, std::env::var_os(socket_var));
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A daemon socket path that does not exist: nothing can bring a host up.
+        std::env::set_var(socket_var, dir.path().join("no-daemon.sock"));
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace");
+
+        let caps = AgentHarborFsProvider::new().detect_capabilities(&workspace);
+        assert_eq!(caps.score, 0, "notes: {:?}", caps.notes);
+        assert!(
+            caps.notes.iter().any(|n| n.contains("daemon is not running")),
+            "the reason is reported: {:?}",
+            caps.notes
+        );
+    }
+
     /// The on-demand mount point is keyed per workspace (so distinct workspaces
     /// never collide on one mount) and stable for a given workspace (so repeated
     /// branch-creates reuse its host); an explicit override is honoured verbatim.
@@ -1586,10 +1621,18 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                                         repo.display(),
                                         err
                                     ));
-                                    // Baseline experimental score, below Git
-                                    // (10), so `--fs-snapshots auto` does not
-                                    // pick a provider that cannot start a host.
-                                    score = 5;
+                                    // Unusable: nothing can bring a host up, so
+                                    // score 0, which `auto` never selects and an
+                                    // explicit request refuses with these notes
+                                    // (`provider_for_kind`). A non-zero "baseline"
+                                    // was selectable whenever every other provider
+                                    // scored 0 (a directory that is not a Git
+                                    // repository), and the launch then failed
+                                    // instead of falling back (FS-Snapshots-
+                                    // Overview.md § Provider Selection (Auto):
+                                    // "preferred when its host can be brought up
+                                    // for the path, and below Git otherwise").
+                                    score = 0;
                                 }
                             }
                         }
@@ -1646,10 +1689,10 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                                      bundle that ships the host binary beside ah.exe, or build \
                                      it with: cargo build --release -p agentharborfs-winfsp-host"
                                 ));
-                                // Baseline experimental score, below Git (10),
-                                // so `--fs-snapshots auto` does not pick a
-                                // provider that cannot start its host.
-                                score = 5;
+                                // Unusable without its host helper: score 0,
+                                // which `auto` never selects (see the Linux
+                                // branch above for why not a non-zero baseline).
+                                score = 0;
                             }
                         }
                     }

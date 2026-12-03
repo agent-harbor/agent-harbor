@@ -3122,6 +3122,11 @@ mod startup_facts_tests {
             "sqlite:{}?mode=ro",
             tmp.path().join("no-such-dir/hub.sqlite").display()
         );
+        let missing = sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(2))
+            .connect_lazy(&missing)
+            .expect("a lazy pool");
         crate::wait_facts_watch::start_at(&state, database_scope(&state), missing)
             .expect("no watcher runs for this database yet")
             .await

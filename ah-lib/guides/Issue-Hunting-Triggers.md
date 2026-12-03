@@ -96,7 +96,9 @@ the backlog runs low after plenty until it is refilled.
 ### Hunt at night while the operator is away
 
 A binding on `fleet.away_spare`, or a nightly schedule whose first step
-checks `GET /api/v1/fleet/away` and ends when the state is `inactive`. Put
+checks `GET /api/v1/fleet/away` and ends when the state is `inactive`. Either
+is away work and stops when the operator returns
+([Away-Hours.md § Stopping when the operator returns](../../specs/Fleet-Balance/Away-Hours.md#stopping-when-the-operator-returns)). Put
 `confirmation` campaigns first, so the morning has demonstrated issues to
 fix, not a pile to triage. Coordinate with the away-hours policy if there
 is one ([Away-Hours-Work.md](Away-Hours-Work.md)); one policy should own

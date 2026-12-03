@@ -59,3 +59,34 @@
   (agent-upgrades) can read now that its =daemon.sqlite= is encrypted. The hub was restarted and patched several
   times on 2026-11-30 and 2026-12-01, so the first step is a test of the
   sequence (import, finalize, grow, import again) against the current tree.
+
+* Checked against the tree (2026-12-02, gpu-server-002)
+
+  The sequence the notes ask for runs green on =session-archive= at
+  =95df940fcd69= (=agents= =8118001eddcc=):
+  - client and server end to end: =session_import_upload=
+    =an_appended_transcript_uploads_only_its_new_events_and_a_rewritten_one_is_reimported=
+    (import, finalize, grow, import again: =appended=, only the new events
+    uploaded, the same session) passes;
+  - server: =session_import_api= =single_user_register_reregister_append_and_grow=
+    and =a_finalize_racing_an_append_registration_cannot_close_the_reopened_recording=
+    pass.
+
+  Read against the code: the state the hub reported (=finalized= at 786
+  with =acknowledged_seq= 1042) needs a finalize recorded after a reopen and
+  the appends that followed it. For an imported session
+  =finalize_recording= takes the session's events lock, checks the
+  presented recording generation under it, and holds it through the badge
+  read and =mark_finalized=; an append refuses a finalized recording
+  (=refuse_finalized=). The only finalize branches without the lock are a
+  session with no recording generation or a server without the event
+  writer registry, neither of which an imported session on the hub is.
+  Since the hub's pin (=f7b0ea0c78=) these handlers changed only in HF0
+  (=94310f55e8a6=, the finalize's badge decode single-flight), which does not
+  touch the order above.
+
+  So the cause is not reproduced on the current tree. The next evidence is
+  on the hub: the two sessions' =recordings_index= and =imported_sessions=
+  rows and the hub's log for their registrations and finalizes, which only
+  agent-upgrades can read (its =daemon.sqlite= is encrypted). Left open for
+  that.

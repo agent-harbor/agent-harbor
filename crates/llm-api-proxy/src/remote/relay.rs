@@ -2421,6 +2421,10 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
     let ca_pem = load_verified_ca(&ca_path, &ca_sha256, remote.bare_host())?;
     // Owner-only from the capture root down (decision Q115).
     crate::capture_dir::create_private_dir_all(&out_dir)?;
+    // Held until this function returns, after the agent has exited, so the
+    // `/tmp` cleaner cannot delete the CA copy below while the session runs
+    // ([`crate::capture_dir::hold_launch_dir`]).
+    let _launch_dir_hold = crate::capture_dir::hold_launch_dir_or_warn(&out_dir);
     // Room for many tunnels at once; the agent keeps the limit it would have
     // had (decision Q115, [`super::fd_limit`]).
     #[cfg(unix)]
