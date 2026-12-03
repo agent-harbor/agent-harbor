@@ -219,7 +219,9 @@ The listening session judges the result as heard.
 
 The sheet:
 
-- **Clips:** 12 texts per candidate, 84 clips in all (72 if `drama` doesn't run):
+- **Clips:** 12 texts per measured candidate, so 84 clips when all seven run. A candidate without
+  a measured run has no clips. In this round `zonos` and `drama` weren't measured, so the sheet
+  has 60 clips. _Approved 2026-12-03 by ZK (via voice-mgr)._ The texts:
   - 2 each from `everyday`, `question`, `emotion` and `stress`;
   - 4 from `mixed`, the 2 with the most glossary terms and 2 drawn with seed 20261130.
 - **Order:** labels hidden, in an order drawn with seed 20261130. The key is kept in a separate
@@ -240,7 +242,7 @@ The bench writes the sheet and the clips. Only the operator plays them, in a ses
 `~/Documents/bg-tts-bakeoff-2026-12/`, over scp. Nothing is played or built there.
 
 - **First upload, `listening/`:**
-  - the blind clips, named `c01.wav` to `c84.wav`;
+  - the blind clips, named `c01.wav` onward (to `c84.wav` with all seven candidates);
   - the rating sheet.
 - **After he has rated, `by-model/<candidate>/<text id>.wav`:**
   - every synthesized WAV, labelled;
