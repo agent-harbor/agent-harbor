@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: part fixed (the queue scan, branch queue-scan-rowid-range); the stream fan-out open
+  :status: resolved: the queue scan (queue-scan-rowid-range, agents 3e650444a6ca) and the stream fan-out (account-limits-shared-stream-read)
   :recorded: 2026-12-03
   :observed_in: nixos-ci-bare-003 user daemon 0.6.19 (about 12:00 EET); re-measured 23:00 EET on arch and xps-nixos (0.6.20) and bare-001, -003, -004 (0.6.17); code read on agents 412adb4dcd
   :area: crates/ah-notification-routing/src/queue_signal.rs (=ForeignQueueWrites=), crates/ah-rest-server/src/handlers/account_limits.rs (=account_limits_events=, =Feed::refresh=)
@@ -70,7 +70,7 @@
   (=crates/ah-notification-routing/tests/agent_session_queue.rs=) holds its
   plan to the rowid range and fails on the statement as it was.
 
-* Cause 2: every account-limits stream re-reads the store on every change (open)
+* Cause 2: every account-limits stream re-reads the store on every change (fixed)
 
   =GET /api/v1/account-limits/events= is the stream each session's wrapper
   (and the TUI, the CLI) holds. On every account-limits change of its
@@ -87,13 +87,20 @@
   (=AccountLimitsView=, R4) on purpose: it must see another process's writes,
   which its change notices announce.
 
-  *Fix (proposed, medium: about a day with tests):* read once per change and
-  share it. A per-organization cache keyed by the change notice's sequence
-  holds the latest =read_accounts_from_store= result (an =Arc=); the first
-  stream woken by a notice reads and the others reuse it, so N streams cost
-  one read per change. The diff stays per stream (each has its own =sent=),
-  and the registry's on-disk checks move to the blocking pool. A test opens
-  several streams, makes one write, and counts the store reads (one).
+  *Fix (branch account-limits-shared-stream-read):* change notices carry a
+  sequence number (=AccountLimitChange::seq=, =AccountLimitChanges::generation=),
+  and the streams of an organization share one read per change
+  (=SharedStoreReads=): a read is tagged with the generation taken before it
+  began, a stream reuses it when the tag covers the newest notice it must
+  see and otherwise reads again behind the organization's lock, so the
+  streams woken by one notice share one read; each still diffs against what
+  it sent. A stream's opening snapshot reads fresh, as before (the
+  credential registry changes without a notice). The registry's on-disk
+  checks stay where they were: they now run once per change instead of once
+  per stream and change.
+  =e2e_account_limits_streams_share_one_store_read_per_change= opens six
+  streams, makes one write, and requires at most one read per notice; with
+  every stream reading for itself it fails (6 reads for 1 notice).
 
 * Not attributed
 
