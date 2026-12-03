@@ -150,7 +150,8 @@ export interface FeedbackGateConfig {
 export interface CreateFeedbackRequest {
   type?: string;
   question: string;
-  sessionId?: string;
+  /** Required: the server refuses a feedback request that names no session. */
+  sessionId: string;
 }
 
 export interface SessionsListResponse {

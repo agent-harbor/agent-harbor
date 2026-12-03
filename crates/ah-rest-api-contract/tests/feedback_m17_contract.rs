@@ -1123,3 +1123,45 @@ fn test_a_pending_request_carries_the_set_of_answers_being_explored() {
         log.hint()
     );
 }
+
+/// A create request names the session that asks it: one without `sessionId`,
+/// or with a blank one, fails the contract with a refusal naming the field,
+/// while its body alone is valid; the published schema lists `sessionId` as
+/// required and as a plain string. Fails if a request that no session owns
+/// can pass the contract the server applies to `POST .../feedback`.
+///
+/// @tag agent-question
+/// @spec specs/REST-Service/API.md
+#[test]
+fn feedback_create_requires_the_asking_session() {
+    for body in [
+        json!({ "type": "question", "question": "Ship it?" }),
+        json!({ "type": "question", "question": "Ship it?", "sessionId": null }),
+        json!({ "type": "question", "question": "Ship it?", "sessionId": "  " }),
+    ] {
+        let request: CreateFeedbackRequest =
+            serde_json::from_value(body.clone()).expect("the request reads");
+        assert_eq!(request.named_session(), None, "{body}");
+        let refusal = request.validate_contract().expect_err("no session is refused");
+        assert_eq!(refusal, ah_rest_api_contract::FEEDBACK_SESSION_REQUIRED);
+        assert!(refusal.contains("sessionId"), "{refusal}");
+        request.validate_body().expect("the body itself is valid");
+    }
+
+    let request: CreateFeedbackRequest = serde_json::from_value(json!({
+        "type": "question",
+        "question": "Ship it?",
+        "sessionId": "session-1"
+    }))
+    .expect("the request reads");
+    assert_eq!(request.named_session(), Some("session-1"));
+    request.validate_contract().expect("a request naming its session is valid");
+
+    let openapi = serde_json::to_value(ah_rest_api_contract::openapi_schema()).expect("openapi");
+    let schema = &openapi["components"]["schemas"]["CreateFeedbackRequest"];
+    assert_eq!(schema["required"], json!(["sessionId"]), "{schema}");
+    assert_eq!(
+        schema["properties"]["sessionId"]["type"], "string",
+        "{schema}"
+    );
+}

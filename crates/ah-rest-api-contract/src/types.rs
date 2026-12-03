@@ -12508,6 +12508,11 @@ impl std::fmt::Display for FeedbackStatus {
     }
 }
 
+/// The refusal of a feedback request that names no session
+/// ([`CreateFeedbackRequest::validate_contract`]).
+pub const FEEDBACK_SESSION_REQUIRED: &str =
+    "sessionId is required: every feedback request names the session that asks it";
+
 /// Request body for creating a new feedback request.
 ///
 /// POST /api/v1/tasks/{id}/feedback
@@ -12545,12 +12550,22 @@ pub struct CreateFeedbackRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<serde_json::Value>,
 
-    /// Optional session ID that created this request
+    /// The session that asks. Every feedback request names its session, so an
+    /// async request is an inbox item of that session; a request without it
+    /// is refused with `400`.
+    //
+    // Required on the wire (`specs/REST-Service/API.md` § "Create a feedback
+    // request"), and enforced by `validate_contract`. It is an `Option` in
+    // Rust only so a request that omits it is read and then refused with a
+    // problem naming the field, rather than rejected by the JSON extractor
+    // with a generic deserialization error.
     #[serde(
         rename = "sessionId",
         alias = "session_id",
+        default,
         skip_serializing_if = "Option::is_none"
     )]
+    #[cfg_attr(feature = "utoipa", schema(required = true, value_type = String))]
     pub session_id: Option<String>,
 
     /// Path to directory containing HTML content (relative to .ah/feedback/)
@@ -12615,9 +12630,25 @@ impl CreateFeedbackRequest {
             .unwrap_or_default()
     }
 
-    /// Validate feedback-type-specific request fields that cannot be expressed
-    /// with field-level validators alone.
+    /// The session the request names, if it names a non-blank one.
+    #[must_use]
+    pub fn named_session(&self) -> Option<&str> {
+        self.session_id.as_deref().map(str::trim).filter(|session| !session.is_empty())
+    }
+
+    /// Validate the request as the wire contract requires it: the body
+    /// ([`Self::validate_body`]) and the `sessionId` every request names.
     pub fn validate_contract(&self) -> Result<(), String> {
+        if self.named_session().is_none() {
+            return Err(FEEDBACK_SESSION_REQUIRED.to_string());
+        }
+        self.validate_body()
+    }
+
+    /// Validate feedback-type-specific request fields that cannot be expressed
+    /// with field-level validators alone — everything [`Self::validate_contract`]
+    /// checks except the asking session.
+    pub fn validate_body(&self) -> Result<(), String> {
         if let Some(questions) = &self.questions {
             // Related options (specs/Agent-Feedback.md § "Related options"):
             // the questions replace `options`, and a request in which some

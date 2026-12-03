@@ -10269,6 +10269,9 @@
       "CreateFeedbackRequest": {
         "type": "object",
         "description": "Request body for creating a new feedback request.\n\nPOST /api/v1/tasks/{id}/feedback",
+        "required": [
+          "sessionId"
+        ],
         "properties": {
           "attachments": {
             "type": [
@@ -10333,11 +10336,8 @@
             "description": "Up to four related questions asked together, whose options may\nrequire choices in other questions (`specs/Agent-Feedback.md`\n§ \"Related options\"). Only on an \"options\" request, instead of\n`options`; answered with `{ \"answers\": { \"<header>\": [...] } }`."
           },
           "sessionId": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Optional session ID that created this request"
+            "type": "string",
+            "description": "The session that asks. Every feedback request names its session, so an\nasync request is an inbox item of that session; a request without it\nis refused with `400`."
           },
           "timeout": {
             "type": [
@@ -34256,8 +34256,15 @@
       },
       "UpdateSessionRequest": {
         "type": "object",
-        "description": "Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may\nchange. Today that is only the priority.\n\nUnknown fields are refused rather than ignored, so a client that believes\nit changed something the server does not support is told so.",
+        "description": "Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may\nchange, its priority and its name.\n\nUnknown fields are refused rather than ignored, so a client that believes\nit changed something the server does not support is told so.",
         "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session's new name (`specs/Session-Handles.md` SH-AREQ8), a slug\nunder SH-AREQ2's grammar, which the server checks and never rewrites.\nIt is taken in the scope of the session's handle, and refused (`409`,\nnaming the holder) when a live session of that scope holds it. The\nold name stays in the session's handle history."
+          },
           "priority": {
             "oneOf": [
               {

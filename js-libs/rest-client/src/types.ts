@@ -6933,8 +6933,12 @@ export interface CreateFeedbackRequest {
   attachments?: FeedbackAttachment[];
   /** Agent-supplied structured context */
   context?: unknown;
-  /** Optional session ID that created this request */
-  sessionId?: string;
+  /**
+   * The session that asks. Every feedback request names its session, so an
+   * async request is an inbox item of that session; the server refuses a
+   * request without it with `400`.
+   */
+  sessionId: string;
   /** Optional content directory metadata */
   contentDir?: string;
   /** Human-friendly timeout metadata */

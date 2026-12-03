@@ -397,12 +397,126 @@ async fn create_m17_server(temp: &Path) -> anyhow::Result<RunningServer> {
         ..ServerConfig::default()
     };
     let deps = DefaultServerDependencies::new_read_only(config).await?;
-    let (state, abort_handles) = deps.into_state_with_abort_handles();
+    let (mut state, abort_handles) = deps.into_state_with_abort_handles();
     assert!(
         abort_handles.is_empty(),
         "M17 tests use read-only dependencies and should not start task execution"
     );
+    // Every feedback request names the session that asks it, so an answer is
+    // delivered to that session, which needs a task controller. The harness's
+    // recording controller stands in for a running agent: these tests are
+    // about the feedback API, and a real agent cannot run in them.
+    state.task_controller = Some(std::sync::Arc::new(
+        ah_rest_server::test_harness::test_controller::TestTaskController::new(),
+    )
+        as std::sync::Arc<dyn ah_rest_server::dependencies::TaskController>);
     start_server(state).await
+}
+
+/// Every feedback request names the session that asks it: a create without
+/// `sessionId` (or with a blank one) is refused with `400` naming the field,
+/// and nothing is stored; the same create naming the task's session succeeds,
+/// and the request records that session, so it is listed under it.
+///
+/// Fails if the server accepts a request that no session owns, which would
+/// leave an async request that is no session's inbox item, or if it drops the
+/// session it was given.
+///
+/// @tag agent-question
+/// @tag ah-rest-server
+/// @spec specs/REST-Service/API.md
+#[tokio::test]
+async fn test_feedback_create_requires_the_asking_session() -> anyhow::Result<()> {
+    let mut log = TestLog::new("feedback-create-requires-session");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+
+    let server = create_m17_server(temp.path()).await?;
+    let rest_client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = rest_client
+        .create_task(&sample_task_request(&workspace, "m17 session required"))
+        .await?;
+    let session_id = task.session_ids.first().cloned().expect("session id");
+    let task_id = task.task_id;
+    log.record(format!("task_id={task_id} session_id={session_id}"));
+    let http = reqwest::Client::new();
+    let create = |body: serde_json::Value| {
+        http.post(format!(
+            "{}/api/v1/tasks/{task_id}/feedback",
+            server.base_url
+        ))
+        .json(&body)
+        .send()
+    };
+    let question = json!({ "type": "question", "question": "Ship it?" });
+
+    for (label, body) in [
+        ("missing", question.clone()),
+        (
+            "blank",
+            json!({ "type": "question", "question": "Ship it?", "sessionId": "  " }),
+        ),
+        (
+            "null",
+            json!({ "type": "question", "question": "Ship it?", "sessionId": null }),
+        ),
+    ] {
+        let response = create(body).await?;
+        let status = response.status();
+        let text = response.text().await?;
+        log.record(format!("{label}: status={status} body={text}"));
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: body={text}");
+        let problem: serde_json::Value = serde_json::from_str(&text)?;
+        assert!(
+            problem["detail"].as_str().is_some_and(|detail| detail.contains("sessionId")),
+            "{label}: the refusal names the field: {text}"
+        );
+    }
+    let listed: serde_json::Value = http
+        .get(format!(
+            "{}/api/v1/tasks/{task_id}/feedback",
+            server.base_url
+        ))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(
+        listed["total"], 0,
+        "a refused create stores nothing: {listed}"
+    );
+
+    let mut named = question;
+    named["sessionId"] = json!(session_id);
+    let response = create(named).await?;
+    let status = response.status();
+    let text = response.text().await?;
+    log.record(format!("named: status={status} body={text}"));
+    assert_eq!(status, StatusCode::OK, "body={text}");
+    let created: serde_json::Value = serde_json::from_str(&text)?;
+    let feedback_id = created["id"].as_str().expect("feedback id");
+
+    let stored = get_feedback(&http, &server.base_url, &task_id, feedback_id).await?;
+    assert_eq!(stored["sessionId"], session_id, "stored={stored}");
+    let by_session: serde_json::Value = http
+        .get(format!(
+            "{}/api/v1/tasks/{task_id}/feedback?sessionId={session_id}",
+            server.base_url
+        ))
+        .send()
+        .await?
+        .json()
+        .await?;
+    log.record(format!("listed by session: {by_session}"));
+    assert_eq!(
+        by_session["total"], 1,
+        "listed under its session: {by_session}"
+    );
+    assert_eq!(by_session["items"][0]["id"], feedback_id);
+
+    server.stop().await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -1769,6 +1883,7 @@ async fn test_annotations_are_returned_as_structured_data() -> anyhow::Result<()
             "m17 structured annotations",
         ))
         .await?;
+    let session_id = task.session_ids.first().cloned().expect("session id");
     let task_id = task.task_id;
     let http = reqwest::Client::new();
 
@@ -1779,6 +1894,7 @@ async fn test_annotations_are_returned_as_structured_data() -> anyhow::Result<()
         json!({
             "type": "confirmation",
             "question": "Ship this settings page?",
+            "sessionId": session_id,
             "attachments": [
                 { "id": "settings", "type": "image", "src": "assets/settings.png", "width": 800, "height": 600 },
                 { "id": "walkthrough", "type": "video", "src": "assets/walkthrough.mp4" }
@@ -1949,6 +2065,7 @@ async fn test_variant_comparison_annotates_each_candidate_independently() -> any
     let task = rest_client
         .create_task(&sample_task_request(&workspace, "m17 variant comparison"))
         .await?;
+    let session_id = task.session_ids.first().cloned().expect("session id");
     let task_id = task.task_id;
     let http = reqwest::Client::new();
 
@@ -1973,6 +2090,7 @@ async fn test_variant_comparison_annotates_each_candidate_independently() -> any
         json!({
             "type": "options",
             "question": "Which dashboard layout? Mark what you would change.",
+            "sessionId": session_id,
             "options": options
         })
     };
@@ -2122,6 +2240,7 @@ async fn test_variant_comparison_annotates_each_candidate_independently() -> any
         json!({
             "type": "options",
             "question": "Same mockup, two captions",
+            "sessionId": session_id,
             "options": [
                 { "id": "x", "label": "X", "attachments": [{ "type": "image", "src": "assets/same.png" }] },
                 { "id": "y", "label": "Y", "attachments": [{ "type": "image", "src": "assets/same.png" }] }

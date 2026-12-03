@@ -169,6 +169,10 @@ struct RunningServer {
     base_url: String,
     handle: JoinHandle<()>,
     http: reqwest::Client,
+    /// The session each task [`Self::create_task`] created runs in: the
+    /// session that asks the task's feedback requests, which every request
+    /// names.
+    sessions: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
 impl RunningServer {
@@ -187,10 +191,33 @@ impl RunningServer {
         let client = RestClient::from_url(&self.base_url, AuthConfig::default())?;
         let task = client.create_task(&task_request(workspace, origin)).await?;
         let session_id = task.session_ids.first().cloned().expect("session id");
+        self.sessions
+            .lock()
+            .expect("sessions lock")
+            .insert(task.task_id.clone(), session_id.clone());
         Ok((task.task_id, session_id))
     }
 
+    /// The body of a feedback request asked by `task_id`'s session: `body`
+    /// with `sessionId` set to that session unless it names one already.
+    fn asked_by_task_session(&self, task_id: &str, mut body: Value) -> Value {
+        if body.get("sessionId").is_none() {
+            let session_id = self
+                .sessions
+                .lock()
+                .expect("sessions lock")
+                .get(task_id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    panic!("task {task_id} was not created by this harness; name its session")
+                });
+            body["sessionId"] = json!(session_id);
+        }
+        body
+    }
+
     async fn create_feedback(&self, task_id: &str, body: Value) -> anyhow::Result<Value> {
+        let body = self.asked_by_task_session(task_id, body);
         let response = self
             .http
             .post(format!("{}/api/v1/tasks/{task_id}/feedback", self.base_url))
@@ -365,11 +392,19 @@ async fn server_state_at(temp: &Path, public_base_url: &str) -> anyhow::Result<A
         ..ServerConfig::default()
     };
     let deps = DefaultServerDependencies::new_read_only(config).await?;
-    let (state, abort_handles) = deps.into_state_with_abort_handles();
+    let (mut state, abort_handles) = deps.into_state_with_abort_handles();
     assert!(
         abort_handles.is_empty(),
         "read-only dependencies start no task execution"
     );
+    // Every feedback request names the session that asks it, so an answer is
+    // delivered to that session, which needs a task controller. The harness's
+    // recording controller stands in for a running agent: these tests are
+    // about the feedback API, and a real agent cannot run in them.
+    state.task_controller = Some(std::sync::Arc::new(
+        ah_rest_server::test_harness::test_controller::TestTaskController::new(),
+    )
+        as std::sync::Arc<dyn ah_rest_server::dependencies::TaskController>);
     Ok(state)
 }
 
@@ -387,6 +422,7 @@ async fn start_server(state: AppState) -> anyhow::Result<RunningServer> {
         base_url,
         handle,
         http: reqwest::Client::new(),
+        sessions: Default::default(),
     })
 }
 
@@ -1570,7 +1606,7 @@ async fn test_a_handed_off_task_returns_its_requests_on_the_originating_channel(
     executor.start_task(&session_id).await?;
 
     // The hand-off created the task on the remote server.
-    let remote_task_id = eventually("the hand-off delegation", || {
+    let remote_task = eventually("the hand-off delegation", || {
         let session_store = Arc::clone(&session_store);
         let session_id = session_id.clone();
         async move {
@@ -1580,20 +1616,27 @@ async fn test_a_handed_off_task_returns_its_requests_on_the_originating_channel(
                     .payload
                     .as_deref()
                     .and_then(|payload| serde_json::from_slice::<Value>(payload).ok())
-                    .and_then(|payload| payload["remoteTaskId"].as_str().map(str::to_string)),
+                    .and_then(|payload| {
+                        Some((
+                            payload["remoteTaskId"].as_str()?.to_string(),
+                            payload["remoteSessionIds"][0].as_str()?.to_string(),
+                        ))
+                    }),
                 _ => None,
             }))
         }
     })
     .await;
-    let remote_task_id = match remote_task_id {
-        Ok(id) => id,
+    let (remote_task_id, remote_session_id) = match remote_task {
+        Ok(ids) => ids,
         Err(error) => {
             let events = session_store.get_session_events(&session_id).await?;
             panic!("{error}; source session events: {events:?}");
         }
     };
-    log.record(format!("remote task={remote_task_id}"));
+    log.record(format!(
+        "remote task={remote_task_id} session={remote_session_id}"
+    ));
 
     // The agent on the remote server raises a request with a mockup it
     // uploaded there.
@@ -1603,6 +1646,7 @@ async fn test_a_handed_off_task_returns_its_requests_on_the_originating_channel(
             json!({
                 "type": "question",
                 "question": "Does the handed-off checkout match the mockup?",
+                "sessionId": remote_session_id,
                 "attachments": [
                     { "id": "mockup", "type": "image", "src": "assets/mockup.png" }
                 ]
@@ -1662,6 +1706,9 @@ async fn test_a_handed_off_task_returns_its_requests_on_the_originating_channel(
         "Does the handed-off checkout match the mockup?"
     );
     assert_eq!(mirror["status"], "pending");
+    // The mirror is an inbox item of the session that handed the task off,
+    // the one that stands for the remote agent here.
+    assert_eq!(mirror["sessionId"], session_id, "{mirror}");
     let relayed_delivery = delivery(&mirror);
     assert_eq!(relayed_delivery["channel"], "telegram");
     assert_eq!(relayed_delivery["state"], "delivered", "{mirror}");
@@ -1722,7 +1769,11 @@ async fn test_a_handed_off_task_returns_its_requests_on_the_originating_channel(
     let second = remote
         .create_feedback(
             &remote_task_id,
-            json!({ "type": "question", "question": "Keep the guest checkout?" }),
+            json!({
+                "type": "question",
+                "question": "Keep the guest checkout?",
+                "sessionId": remote_session_id,
+            }),
         )
         .await?;
     let second_remote_fid = id_of(&second);
@@ -2233,8 +2284,9 @@ async fn test_a_request_withdrawn_while_its_send_is_in_flight_is_retracted_from_
     let creation = {
         let http = server.http.clone();
         let url = format!("{}/api/v1/tasks/{task_id}/feedback", server.base_url);
+        let body = server.asked_by_task_session(&task_id, plain_question());
         tokio::spawn(async move {
-            let response = http.post(url).json(&plain_question()).send().await?;
+            let response = http.post(url).json(&body).send().await?;
             let status = response.status();
             let text = response.text().await?;
             anyhow::ensure!(status == StatusCode::OK, "create feedback {status}: {text}");

@@ -147,10 +147,18 @@ async fn start_server(temp: &Path) -> (String, tokio::task::JoinHandle<()>) {
         enable_cors: true,
         ..ServerConfig::default()
     };
-    let state = DefaultServerDependencies::new_read_only(config.clone())
+    let mut state = DefaultServerDependencies::new_read_only(config.clone())
         .await
         .expect("dependencies")
         .into_state();
+    // Every feedback request names the session that asks it, so an answer is
+    // delivered to that session, which needs a task controller. The harness's
+    // recording controller stands in for a running agent: these tests are
+    // about the feedback API, and a real agent cannot run in them.
+    state.task_controller = Some(std::sync::Arc::new(
+        ah_rest_server::test_harness::test_controller::TestTaskController::new(),
+    )
+        as std::sync::Arc<dyn ah_rest_server::dependencies::TaskController>);
     let server = Server::with_state(config, state).await.expect("server");
     let bound = server.bind().await.expect("bind");
     let base_url = format!("http://{}", bound.local_addr());
@@ -250,15 +258,17 @@ async fn test_feedback_retrieval_defaults_to_response_alone() {
 
     let client = RestClient::from_url(&base_url, AuthConfig::default()).expect("client");
     let task = client.create_task(&task_request(&workspace)).await.expect("create task");
+    let session_id = task.session_ids.first().cloned().expect("session id");
     let task_id = task.task_id;
     let http = reqwest::Client::new();
     let park = |question: &'static str| {
         let http = http.clone();
         let url = format!("{base_url}/api/v1/tasks/{task_id}/feedback");
+        let session_id = session_id.clone();
         async move {
             let response = http
                 .post(url)
-                .json(&json!({ "type": "question", "question": question }))
+                .json(&json!({ "type": "question", "question": question, "sessionId": session_id }))
                 .send()
                 .await
                 .expect("park the question");

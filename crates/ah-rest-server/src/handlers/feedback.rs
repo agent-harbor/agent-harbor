@@ -860,10 +860,9 @@ pub async fn create_feedback_for_task(
 /// Create a feedback request on `task_id` and deliver it on the task's origin
 /// channel — the whole of `POST /tasks/{id}/feedback` short of the response.
 ///
-/// Shared with the human-response `wait` operation
-/// (`handlers::operations`), so a wait raises exactly the request a Manager
-/// would: the same validation, the same recorded origin (refused, never
-/// defaulted, when the task has none), the same channel delivery.
+/// The request must name the session that asks it: a request without
+/// `sessionId` is refused with `400` before anything is stored
+/// (`specs/REST-Service/API.md` § "Create a feedback request").
 pub(crate) async fn create_task_feedback(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -874,6 +873,43 @@ pub(crate) async fn create_task_feedback(
     ah_rest_api_contract::channels::ChannelOrigin,
 )> {
     request.validate_contract().map_err(ServerError::BadRequest)?;
+    raise_task_feedback(state, tenant_ctx, task_id, request).await
+}
+
+/// Create the feedback request of a human-response `wait` operation
+/// (`handlers::operations`).
+///
+/// The same request a Manager would raise — the same body validation, the
+/// same recorded origin (refused, never defaulted, when the task has none),
+/// the same channel delivery — except that it may name no session. A wait is
+/// started by whoever holds the task's SDK token, including callers that run
+/// in no session at all (a workflow run's node, an `ah exec` script), and the
+/// operation does not record the session of a caller that has one. Which
+/// session such a request belongs to is an open question for the spec, not
+/// something to invent here.
+pub(crate) async fn create_wait_feedback(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    request: &CreateFeedbackRequest,
+) -> ServerResult<(
+    FeedbackRequestRecord,
+    ah_rest_api_contract::channels::ChannelOrigin,
+)> {
+    request.validate_body().map_err(ServerError::BadRequest)?;
+    raise_task_feedback(state, tenant_ctx, task_id, request).await
+}
+
+/// Store and deliver a request its caller has already validated.
+async fn raise_task_feedback(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    request: &CreateFeedbackRequest,
+) -> ServerResult<(
+    FeedbackRequestRecord,
+    ah_rest_api_contract::channels::ChannelOrigin,
+)> {
     let task_id = task_id.to_string();
 
     // The request returns on the channel its task arrived on. The origin is
@@ -906,7 +942,7 @@ pub(crate) async fn create_task_feedback(
         questions: questions_json,
         attachments: attachments_json,
         context: request.context.clone(),
-        session_id: request.session_id.clone(),
+        session_id: request.named_session().map(str::to_string),
         content_dir: request.content_dir.clone(),
         timeout: request.timeout.clone(),
         expires_at: request.expires_at.clone(),
@@ -1994,6 +2030,7 @@ mod tests {
         let mut request: CreateFeedbackRequest = serde_json::from_value(serde_json::json!({
             "type": "question",
             "question": "Which layout did you mean?",
+            "sessionId": "session-from-launcher",
         }))
         .expect("question request parses");
         request.origin = origin;
@@ -2200,6 +2237,7 @@ mod tests {
             serde_json::json!({
                 "type": "question",
                 "question": "Is this the change you want on the settings screen?",
+                "sessionId": "session-from-launcher",
                 "attachments": [mockup]
             })
         };

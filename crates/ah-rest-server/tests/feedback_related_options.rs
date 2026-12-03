@@ -86,7 +86,15 @@ async fn start_server(temp: &Path) -> anyhow::Result<RunningServer> {
         ..ServerConfig::default()
     };
     let deps = DefaultServerDependencies::new_read_only(config.clone()).await?;
-    let (state, _aborts) = deps.into_state_with_abort_handles();
+    let (mut state, _aborts) = deps.into_state_with_abort_handles();
+    // Every feedback request names the session that asks it, so an answer is
+    // delivered to that session, which needs a task controller. The harness's
+    // recording controller stands in for a running agent: these tests are
+    // about the feedback API, and a real agent cannot run in them.
+    state.task_controller = Some(std::sync::Arc::new(
+        ah_rest_server::test_harness::test_controller::TestTaskController::new(),
+    )
+        as std::sync::Arc<dyn ah_rest_server::dependencies::TaskController>);
     let server = Server::with_state(config, state).await?;
     let bound = server.bind().await?;
     let base_url = format!("http://{}", bound.local_addr());
@@ -233,13 +241,15 @@ async fn test_a_request_with_an_option_that_can_never_be_chosen_is_refused() -> 
     let server = start_server(temp.path()).await?;
     let http = reqwest::Client::new();
     let api = |path: &str| format!("{}/api/v1{path}", server.base_url);
-    let (task_id, _) = create_task(&server, &workspace, 1).await?;
+    let (task_id, sessions) = create_task(&server, &workspace, 1).await?;
+    let session = &sessions[0];
 
     // "Scope: Nowhere" needs "Scope: Per run", another answer of the same
     // single-select question, so no answer can contain both.
     let (status, body) = send(
         http.post(api(&format!("/tasks/{task_id}/feedback"))).json(&json!({
             "type": "options",
+            "sessionId": session,
             "questions": [
                 { "header": "Scope", "question": "Where?", "options": [
                     { "label": "Per run" },
@@ -267,6 +277,7 @@ async fn test_a_request_with_an_option_that_can_never_be_chosen_is_refused() -> 
     let (status, body) = send(
         http.post(api(&format!("/tasks/{task_id}/feedback"))).json(&json!({
             "type": "options",
+            "sessionId": session,
             "questions": [{ "header": "A", "question": "?", "options": [
                 { "label": "x", "requires": "B: y" }
             ]}]
@@ -289,8 +300,11 @@ async fn test_a_request_with_an_option_that_can_never_be_chosen_is_refused() -> 
     );
 
     let (status, created) = send(
-        http.post(api(&format!("/tasks/{task_id}/feedback")))
-            .json(&json!({ "type": "options", "questions": scope_and_store() })),
+        http.post(api(&format!("/tasks/{task_id}/feedback"))).json(&json!({
+            "type": "options",
+            "sessionId": session,
+            "questions": scope_and_store(),
+        })),
         &mut log,
         "create",
     )
@@ -328,11 +342,15 @@ async fn test_a_response_that_breaks_a_requirement_is_refused_naming_it() -> any
     let server = start_server(temp.path()).await?;
     let http = reqwest::Client::new();
     let api = |path: &str| format!("{}/api/v1{path}", server.base_url);
-    let (task_id, _) = create_task(&server, &workspace, 1).await?;
+    let (task_id, sessions) = create_task(&server, &workspace, 1).await?;
+    let session = &sessions[0];
 
     let (status, created) = send(
-        http.post(api(&format!("/tasks/{task_id}/feedback")))
-            .json(&json!({ "type": "options", "questions": scope_and_store() })),
+        http.post(api(&format!("/tasks/{task_id}/feedback"))).json(&json!({
+            "type": "options",
+            "sessionId": session,
+            "questions": scope_and_store(),
+        })),
         &mut log,
         "create",
     )
