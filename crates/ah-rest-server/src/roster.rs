@@ -472,6 +472,7 @@ pub fn recording_folded(
     let Some(topics) = topics else {
         return;
     };
+    topics.recent_recordings.written(session_id, row);
     let recording = row.and_then(RosterRecording::of_row).map(Arc::new);
     update_facts(topics, session_id, |facts| {
         facts.recording = recording.clone()

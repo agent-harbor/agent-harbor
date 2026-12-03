@@ -1276,8 +1276,10 @@ impl RestApiClient for ah_rest_client::RestClient {
         >,
         Box<dyn std::error::Error + Send + Sync>,
     > {
+        // The TUI follows the session live: resume when the hub ends the
+        // stream, rather than lose the rest of its events.
         let stream = self
-            .stream_session_events(session_id)
+            .follow_session_events(session_id, None)
             .await
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
         let mapped_stream = stream

@@ -7612,3 +7612,32 @@ integrating session runs; not committed).*
 - test_name: ah search --sessions https://github.com/metacraft-labs/infra/pull/1917 --server macbook-2012
   description: Returns m3:7e1ec050 (creator) and high-mem-server:9c88e054 (closer); the 50-PR comparison table in Implementation Details shows every baseline creator and closer found, or the difference explained
   status: pending
+
+*** Implementation Details
+*2026-12-03, gpu-server-002: the baseline* (operator go-ahead relayed by
+fsa-mgr, read-only, no transcript content kept outside the stores). In
+=~/.local/state/fsa/baseline/= on gpu-server-002:
+- =census.tsv=: =fleet-session-search census= (open PRs and PRs closed
+  without merging, 120 days), 437 PRs.
+- =sample.tsv= and =sample.method=: the 50 PRs, the seven pilot PRs of the
+  dotfiles' =docs/unmerged-pr-triage.md= (none of them is in the census
+  window any more, so they are added by URL) plus 22 open and 21 closed
+  PRs created 2026-10-01..2026-11-25, drawn with a fixed seed.
+- =find/<owner>-<repo>-<n>.tsv=: =fleet-session-search find= for each, over
+  every POSIX and Windows host (this host as =local=), with the operator's
+  forwarded SSH agent (m1, m3, m4 and nixos-ci-bare-002 accept no other
+  key; a first run without it reported them unreachable and is kept aside
+  as =find-incomplete-no-agent/=).
+- =baseline-summary.tsv=: per PR, rows, non-triage rows and the hosts of
+  =LINKED=/=CREATED= sessions. 41 of the 50 have a creator candidate; nine
+  have none (agent-harbor#640, #643, #646, blocktracer#104,
+  devops-modules#847, infra#2032, infra#2435, isonim-tui#12, dotfiles#5);
+  for #643 the pilot already found only later readers.
+- infra#1917 matches the pilot and the Verification entry: creator
+  =m3:7e1ec050= (=LINKED= 1 s after creation), closer
+  =high-mem-server:9c88e054= (=LINKED= at the close).
+
+Gaps: eli-gpu-laptop was unreachable throughout, and m4 for 32 of the 50
+(=m4-rerun.list=; m4 itself stopped answering ssh during the run).
+=rerun-m4.sh= fills m4's rows in once it answers. The comparison with
+=ah search --sessions= waits for FSA8's backfill.

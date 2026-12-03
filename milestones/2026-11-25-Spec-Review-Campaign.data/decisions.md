@@ -371,3 +371,9 @@ turns the new files into review bundles afterwards.
 - 2026-12-03 — Q-1016 (supersedes Q-615): the io-mon shim sets a per-thread in-flight word in shared memory around each hooked call; a death with the word set is event loss, and a death by signal alone is not.
 - 2026-12-03 — Q-1134: a trace embeds each active filter file as `filters/<sha256>` (how filters apply to memory recorders is being researched).
 - 2026-12-03 — Q-1135: `ct shell` uses instruction-0 injection to see every build child; uninjectable macOS binaries (hardened runtime without get-task-allow) are reported as uninstrumented.
+- 2026-12-03 — Q-1018: reprobuild build-body bindings are exported with Nim's `*` marker (`let x* = ...`).
+- 2026-12-03 — Q-1019: until A20 lands, high-stakes hosts are not admitted through the full engine's agent at stages 2–3; others may be.
+- 2026-12-03 — Q-1020: a stale `RUNQUOTA_PARENT_LEASE` falls back to a host lease; a daemon below `SubLeaseMinor` is refused (exit 1, names the upgrade).
+- 2026-12-03 — Q-1134 (follow-up): trace filters apply only to materialized traces (MCR/rr recordings are not filtered); Trace-Filters.md is renamed to say so and opens by explaining the scope.
+- 2026-12-03 — Q-1017: spawn helpers and RunQuota's kqueue tree tracker move into one shared process library (RunQuota, ct test, reprobuild, io-mon); unmonitored macOS runs tear down by its member list.
+- 2026-12-03 — Q-1151: H1 records a per-bucket out-of-turn split depth in the bucket block's reserved bytes, keeping the per-insert bound.
