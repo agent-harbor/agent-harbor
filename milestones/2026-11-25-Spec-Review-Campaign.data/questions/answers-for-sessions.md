@@ -2505,3 +2505,57 @@ Invalidation.md` (a loss-class row for a set in-flight word), the shim, the fina
   > starts the child through `execve`, `posix_spawn` or a raw system call. On macOS a binary that refuses injection
   > (hardened runtime without `get-task-allow`) is not instrumented; at the end of each command the shell lists every
   > such process by path.
+
+### Q-1018 — build-body exports use Nim's `*` marker (2026-12-03)
+
+- Decision: `let x* = ...` marks a binding for export (follow-up of Q-629); the DSL macro strips the marker.
+- Applies to: reprobuild-pm `spec/Project-DSL-Composition.md` § "Binding visibility" (the Decision Needed block),
+  M3's reject test. Drafted wording: in `Q-1018.md`.
+
+### Q-1019 — before A20, high-stakes hosts are not admitted through the full agent (2026-12-03)
+
+- Decision: password-vault hosts, mainnet validators and comparable hosts wait for A20; other hosts may be admitted at stages
+  2–3 (follow-up of Q-638).
+- Applies to: reprobuild-pm `spec/ReproOS-Add-On-Mode.md` § 12.4 (D8 bullet) and the threat model's D8 "Until A20
+  lands". Drafted wording: in `Q-1019.md`.
+
+### Q-1020 — keep the stale-parent fallback, refuse on an old daemon (2026-12-03)
+
+- Decision: a parent that is not live falls back to a host lease; a daemon below `SubLeaseMinor` makes the client exit
+  1 naming the upgrade (follow-up of Q-670; removes `b49dc27a`'s old-daemon fallback).
+- Applies to: `spec/RunQuota-Protocol-And-Client-Libraries.md` § Nested bridges, runquota client code and its test.
+  Drafted wording: in `Q-1020.md`.
+
+### Q-1134 (follow-up) — trace filters apply only to materialized traces (2026-12-03)
+
+- Decision (operator: "Filters are only for materialized traces because materialized traces work even when we haven't
+  recorded the full program. Details can be omitted anywhere. The spec should probably be renamed to hint at this more
+  strongly and it should be explained in the opening paragraphs"): trace filters apply only to materialized traces
+  (value-emitting recorders and materialized outputs), because a materialized trace stays usable with any detail
+  omitted. MCR and rr recordings are not filtered. Embedding the filter files (the earlier Q-1134 decision) stands.
+- Applies to: codetracer's `Trace-Filters.md`, renamed to say its scope (the session proposes the name, e.g.
+  `Materialized-Trace-Filters.md`, and updates every link to it); its opening paragraphs explain that filters exist
+  because a materialized trace works without the full program, and that full-memory recordings are out of scope.
+- Drafted wording (the spec's opening paragraph):
+
+  > Filters apply to materialized traces only. A materialized trace stays useful when any detail is left out, so a
+  > recorder that emits values can drop whole scopes and redact values as it records. A full-memory recording (MCR,
+  > rr) replays the program's whole memory and is not filtered.
+
+### Q-1017 — a shared process library tears down unmonitored runs (2026-12-03)
+
+- Decision: the spawn helpers (`child_process`, `spawn_guard`, `runquota_process`) and RunQuota's kqueue tree tracker
+  move into one shared process library used by RunQuota, `ct test`, reprobuild and io-mon (io-mon depends on it, not
+  the reverse). An unmonitored macOS `runquota run` tears down by the library's member list; no io-mon shims. The
+  library's name and repository are the session's proposal (follow-up of Q-619).
+- Residual, named in the spec: a short-lived intermediate that exits before the tracker records its child can leave
+  that child untracked.
+- Applies to: RunQuota's teardown and process specs, io-mon's process-tree guard spec, the macOS teardown text drafted
+  for Q-619; gap plan: a milestone for the extraction with a `setsid()` escaper test on macOS.
+
+### Q-1151 — H1 tracks a per-bucket split depth (2026-12-03)
+
+- Decision: the bucket block's reserved bytes 2-7 record the depth of an out-of-turn split; addressing follows it
+  (`hk mod 2^(d+1)`), and an in-turn split of such a bucket only advances `p` (follow-up of Q-976).
+- Applies to: codetracer-trace-format-spec `ctfs-keyed-families.md` § 5.8.4 (Address; Insert step 1) and the issue
+  record on H1's unkeyed hash and chain cap. Public repository: cite only public documents.
