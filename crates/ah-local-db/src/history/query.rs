@@ -175,9 +175,10 @@ impl HistoryQuery {
         })
     }
 
-    /// The lowercased words of the query the blind index can narrow by: words
-    /// of at least three characters that the indexer keeps (not stop words,
-    /// not secret-shaped; `crate::chat_history::tokenize_words`).
+    /// The lowercased words of the query a 3-gram lookup can narrow by
+    /// (`Fts5HistoryStore`'s adapter-conversation candidates): words of at
+    /// least three characters that `crate::chat_history::tokenize_words`
+    /// keeps (not stop words, not secret-shaped).
     pub fn index_words(&self) -> Vec<String> {
         let mut words = Vec::new();
         for term in &self.terms {

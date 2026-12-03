@@ -647,6 +647,22 @@ test-nixos-fleet-hub-volume:
 test-nixos-oss-hub-appliance:
     {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh appliance
 
+# The hub's PostgreSQL pair (FHA-M6): Patroni with etcd, synchronous
+# replication and the router; the primary is powered off (t_hub_pg_failover).
+test-nixos-hub-pg-failover:
+    {{nix}} build -L ".#checks.$({{nix}} eval --impure --expr builtins.currentSystem --raw).ah-hub-pg-failover-test"
+
+# The hub database's backups (FHA-M6): LUKS volumes, an encrypted SFTP
+# repository, the restore drill, and a point-in-time restore behind the
+# restore-barrier hook (t_hub_pg_backup_restore).
+test-nixos-hub-pg-backup-restore:
+    {{nix}} build -L ".#checks.$({{nix}} eval --impure --expr builtins.currentSystem --raw).ah-hub-pg-backup-restore-test"
+
+# The hub database modules without a VM: their evaluation and refusals, and
+# the alert rules' promtool unit tests (FHA-M6).
+test-hub-database-modules-nix:
+    system=$({{nix}} eval --impure --expr builtins.currentSystem --raw) && {{nix}} build -L ".#checks.${system}.ah-hub-database-eval-test" ".#checks.${system}.ah-hub-database-alerts-test"
+
 # Exercise the exact SC28 devcontainer entrypoint in a NixOS VM, including
 # AgentHarborFS socket permissions, readiness failures, and process cleanup.
 test-devcontainer-agentharborfs-entrypoint:
@@ -5535,8 +5551,9 @@ test-private-submodule-checkout-contract:
 test-workflow-reprobuild-paths-contract:
     @bash "{{root-dir}}/tests/workflow-reprobuild-paths-contract-test"
 
-# Validate that every workflow runs metacraft-github-actions at a full commit
-# SHA, and that setup-dev-env's pin names the ref it was taken from.
+# Validate that every workflow runs metacraft-github-actions' setup-reprobuild
+# and setup-dev-env from a checkout at the `mga-ref` dispatch input (default
+# `dev`), so a failed run can be replayed at the revision it used.
 test-workflow-action-pins-contract:
     @python3 "{{root-dir}}/tests/workflow_action_pins_contract.py"
 

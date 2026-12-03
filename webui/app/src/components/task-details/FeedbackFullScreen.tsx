@@ -96,7 +96,7 @@ const isTyping = (target: EventTarget | null): boolean => {
 // overlay tokens, never the theme's (the light theme's remapped gray and cyan
 // classes would draw them dark on dark).
 const controlShape =
-  'inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border px-2 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-overlay-accent disabled:cursor-not-allowed disabled:opacity-40';
+  'inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border px-2 text-xs transition-colors focus-ring disabled:cursor-not-allowed disabled:opacity-40';
 /** A control of the viewer's bar: at rest, pressed (on) or the primary action. */
 const control = (tone: 'rest' | 'on' | 'primary' = 'rest') =>
   `${controlShape} ${
@@ -107,7 +107,7 @@ const control = (tone: 'rest' | 'on' | 'primary' = 'rest') =>
         : 'border-overlay-border bg-overlay-control text-overlay-text hover:bg-overlay-control-hover hover:text-overlay-heading'
   }`;
 const navButton =
-  'absolute top-1/2 z-10 flex h-8 w-8 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-overlay-border bg-overlay-nav text-xl leading-none text-overlay-heading transition-colors hover:bg-overlay-control-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-overlay-accent';
+  'absolute top-1/2 z-10 flex h-8 w-8 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-overlay-border bg-overlay-nav text-xl leading-none text-overlay-heading transition-colors hover:bg-overlay-control-hover focus-ring';
 
 export function FeedbackFullScreen(props: FeedbackFullScreenProps): JSX.Element {
   const count = () => props.items.length;

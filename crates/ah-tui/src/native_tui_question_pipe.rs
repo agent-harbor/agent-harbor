@@ -256,6 +256,13 @@ pub struct RecorderQuestionPipe {
     /// difference is only that no notification can be published, so the
     /// recorder logs it loudly instead.
     safety: Option<SafetyPromptHandling>,
+    /// Whether the rolling window or the geometry changed since the last
+    /// settle. Recognition is a pure function of the window, the size and the
+    /// agent, so an idle pipe whose inputs did not change has nothing new to
+    /// find: its safety tick skips the vt100 replay (RA-M4, AD-AREQ9 R6).
+    changed_since_settle: bool,
+    /// How many settles actually ran recognition or a state step.
+    settle_runs: u64,
 }
 
 /// What the pipe needs in order to decide a safety prompt: the gate, and the
@@ -290,6 +297,8 @@ impl RecorderQuestionPipe {
             size,
             pending_proxy: None,
             safety: None,
+            changed_since_settle: false,
+            settle_runs: 0,
         }
     }
 
@@ -322,6 +331,22 @@ impl RecorderQuestionPipe {
     /// detection/confirmation runs at the new size.
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.size = ScreenSize::new(cols, rows);
+        self.changed_since_settle = true;
+    }
+
+    /// Whether a settle can find anything new: output or a resize arrived
+    /// since the last settle, or a question is parked and its state machine
+    /// has a confirmation or a deadline to look at. The recorder arms its
+    /// safety tick only while this is true, so an idle session's pipe costs
+    /// no wakeups and no vt100 replay.
+    pub fn needs_settle(&self) -> bool {
+        self.changed_since_settle || self.is_parked()
+    }
+
+    /// How many settles ran (the ones skipped by [`Self::needs_settle`] do not
+    /// count). Lets a test prove an idle pipe replays nothing.
+    pub fn settle_runs(&self) -> u64 {
+        self.settle_runs
     }
 
     /// Supply the authoritative question content the LLM API proxy extracted
@@ -371,6 +396,9 @@ impl RecorderQuestionPipe {
     ///
     /// Called from the recorder loop on every `PtyEvent::Data`.
     pub fn observe(&mut self, data: &[u8]) {
+        if !data.is_empty() {
+            self.changed_since_settle = true;
+        }
         self.buffer.extend_from_slice(data);
         if self.buffer.len() > ROLLING_WINDOW_BYTES {
             let overflow = self.buffer.len() - ROLLING_WINDOW_BYTES;
@@ -382,6 +410,9 @@ impl RecorderQuestionPipe {
     /// The recorder uses this on both debounce and safety-tick paths so a fast
     /// answer cannot tie its question after REST/SSE reorder the event copies.
     pub fn on_settled(&mut self) -> Vec<SessionEvent> {
+        if !self.needs_settle() {
+            return Vec::new();
+        }
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default();
         self.last_settle_timestamp = now.max(self.last_settle_timestamp.saturating_add(1));
         self.on_settled_at(self.last_settle_timestamp)
@@ -394,6 +425,8 @@ impl RecorderQuestionPipe {
     /// answer — `SessionResumed`). Injection into the PTY happens as a side
     /// effect through the shared writer.
     fn on_settled_at(&mut self, now: u64) -> Vec<SessionEvent> {
+        self.changed_since_settle = false;
+        self.settle_runs += 1;
         match std::mem::replace(&mut self.state, PipeState::Idle) {
             PipeState::Idle => self.settle_idle(now),
             PipeState::Parked { request, .. } => self.settle_parked(request, now),
@@ -2230,5 +2263,74 @@ mod tests {
             }
             other => panic!("expected AgentQuestion, got {other:?}"),
         }
+    }
+    /// RA-M4 (AD-AREQ9 R6): the safety tick of an idle session builds no
+    /// parser and replays nothing while no PTY bytes arrived since the last
+    /// settle.
+    #[test]
+    fn an_idle_safety_tick_replays_nothing() {
+        let (writer, _sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Claude,
+            writer,
+            true,
+            "sess-idle",
+            ScreenSize::default(),
+        );
+        assert!(!pipe.needs_settle(), "a new pipe has nothing to settle");
+        pipe.observe(b"ordinary agent output\r\n");
+        assert!(pipe.needs_settle());
+        assert!(pipe.on_settled().is_empty());
+        assert_eq!(pipe.settle_runs(), 1);
+
+        // The 500 ms tick for an hour: nothing runs.
+        for _ in 0..7200 {
+            assert!(pipe.on_settled().is_empty());
+        }
+        assert_eq!(
+            pipe.settle_runs(),
+            1,
+            "idle ticks must not replay the window"
+        );
+        assert!(!pipe.needs_settle());
+
+        // A resize changes what the window means, so it is settled once.
+        pipe.resize(100, 30);
+        assert!(pipe.needs_settle());
+        let _ = pipe.on_settled();
+        assert_eq!(pipe.settle_runs(), 2);
+    }
+
+    /// RA-M4: skipping idle ticks must not blind the pipe. A safety prompt
+    /// that is painted after a long idle period is recognized by the first
+    /// settle after its bytes, and a parked prompt is still re-checked by
+    /// every tick.
+    #[test]
+    fn a_safety_prompt_is_still_recognized_after_an_idle_hour() {
+        let (writer, _sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Claude,
+            writer,
+            true,
+            "sess-hour",
+            ScreenSize::default(),
+        );
+        pipe.observe(b"\x1b[2J\x1b[Hready\r\n");
+        assert!(pipe.on_settled().is_empty());
+        let runs = pipe.settle_runs();
+        // An hour of 500 ms safety ticks with nothing painted.
+        for _ in 0..7200 {
+            assert!(pipe.on_settled().is_empty());
+        }
+        assert_eq!(pipe.settle_runs(), runs);
+        assert!(!pipe.is_parked());
+
+        pipe.observe(&claude_safety_frame());
+        assert!(pipe.needs_settle(), "new bytes re-arm the settle");
+        let events = pipe.on_settled();
+        assert!(!events.is_empty(), "the safety prompt must be reported");
+        assert!(pipe.is_parked());
+        // Parked: the tick keeps looking, whatever the buffer did.
+        assert!(pipe.needs_settle());
     }
 }

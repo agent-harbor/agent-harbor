@@ -319,7 +319,7 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
               type="button"
               // Open: a brand glyph on a brand tint with a 1 px edge; the 2 px
               // brand ring is the keyboard focus only (no browser ring).
-              class={`absolute top-1/2 right-0.5 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md border transition-colors focus:outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-brand ${
+              class={`absolute top-1/2 right-0.5 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md border transition-colors focus:outline-none focus-ring ${
                 panelOpen()
                   ? 'border-bdr-interactive bg-brand/10 text-brand'
                   : 'border-transparent text-muted hover:bg-surface-hover hover:text-primary'

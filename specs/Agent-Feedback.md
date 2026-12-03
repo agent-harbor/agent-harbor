@@ -86,7 +86,9 @@ controls. `custom_form` REQUIRES a content directory with at minimum an
 
 ### Related options
 
-☐ Approved 2026-11-27 by ZK (ah-manager-questions q2); not built.
+☐ Approved 2026-11-27 by ZK (ah-manager-questions q2); built for the server, the WebUI and the
+CLI, not yet for the TUI, chat or voice. The 2026-12-02 amendments (the headline, the option
+limit, partial answers, the matrix rule, `show`): _Approved 2026-12-02 by ZK (ah-manager-questions q4)._
 [milestones/2026-11-27-AH-Manager-Questions.milestones.org](../milestones/2026-11-27-AH-Manager-Questions.milestones.org)
 MQ5. The operator: "how the manager prenents a tree or matrix of interconnected options. Our
 own UI may be more sophisticated to what is currently being implemneted in the terminal agent
@@ -101,6 +103,10 @@ and its options, each option a `label` and a `description`. One optional field r
 
 - **`requires`** on an option: the choices it needs, as `"<header>: <label>"`, or a list of
   them when any one will do. The option can be chosen only when such a choice is made.
+
+A request with `questions` needs no top-level `question`: its headline is the first
+question's text. A question offers at most 26 options, so the CLI can letter them. A request
+carries `options` or `questions`, not both.
 
 ```json
 {
@@ -130,7 +136,8 @@ Everything else happens behind that surface:
 
 - **The server** reads the `requires` as constraints and refuses (`400`) a request in which
   some option can never be chosen, naming it. It checks each response against them and
-  refuses one that breaks them, naming the requirement. The response gives the chosen
+  refuses one that breaks them, naming the requirement. A response answers at least one
+  question and may leave the others unanswered. The response gives the chosen
   labels per header: `{ "answers": { "<header>": ["<label>", ...] } }`.
 - **The WebUI** draws the questions as one decision:
   - An option whose requirement is not met looks unavailable (`aria-disabled`, still
@@ -147,16 +154,22 @@ Everything else happens behind that surface:
     cell is one choice of both answers, named "<row label> × <column label>". Arrow keys move
     between cells and skip the ones that cannot be chosen. The matrix is drawn only when it
     fits the form's width; otherwise, and always below 600 px, the two questions are asked in
-    order. With `multiSelect` on either question the matrix is not used.
+    order. The matrix is used only for two single-select questions, and a question is part
+    of at most one matrix.
   - Revealed questions follow `ui.motion` and `ui.motionSpeed`, and the form's height
     changes use the shared size-change helper
     ([Design-System.md → Motion](Design-System/Design-System.md#motion)).
   - Each option's description (its implications) and its links show beside it. A
     workspace path opens in the files sidebar
-    ([WebUI-Terminal-Links.md → TLINK-AREQ3](WebUI-Terminal-Links.md)).
+    ([WebUI-Terminal-Links.md → TLINK-AREQ3](WebUI-Terminal-Links.md)). A description is not
+    session activity, so the server sends no link spans for it: the WebUI resolves its paths
+    with the terminal's resolver and draws them with the activity feed's link renderer. This is
+    the one place the WebUI finds paths in text itself
+    ([Clickable-Identifiers.md → CLK-AREQ9](Clickable-Identifiers.md)).
 - **The CLI, the TUI, chat channels and voice** ask the questions in order as numbered
   questions with lettered options. An option's requirement is read as part of its
-  description, and a question with no option available is skipped.
+  description, and a question with no option available is skipped. `ah feedback show`,
+  which asks nothing, lists every question with its requirements.
 - **Why this shape.** Prior art informed it without settling it.
   - The terminal agents' question tools ask flat, independent questions: Claude Code's
     `AskUserQuestion` asks 1–4 questions of 2–4 options

@@ -2194,6 +2194,9 @@ mod credential_transport;
 // Unix or Linux, so on Windows the module would hold only unused fixtures.
 #[cfg(unix)]
 mod managed_launch;
+// The settlement of a supervised session's launcher exit (Agent Session
+// Supervision SS-15, `executor/tests/supervised_settlement.rs`).
+mod supervised_settlement;
 
 #[test]
 #[serial_test::parallel(env)]
@@ -6656,6 +6659,7 @@ async fn direct_noninteractive_feedback_answer_is_consumed_by_pending_request() 
         .await?;
     let feedback = ah_local_db::FeedbackRequestStore::new(db.pool(), &tenant)
         .create(&ah_local_db::CreateFeedbackRequestParams {
+            questions: None,
             task_id: session_id.clone(),
             feedback_type: ah_local_db::FeedbackType::Question,
             question: "Which database?".to_string(),

@@ -177,6 +177,38 @@ session already has records nothing. An unknown level is refused before any
 request is sent. A fork or a child session took its parent's level when it was
 created and is not affected by later changes to the parent.
 
+### ah session rename
+
+```text
+ah session rename <SESSION_ID> <NAME> [OPTIONS]
+
+DESCRIPTION: Rename a live session
+
+OPTIONS:
+  --remote-server <URL>       REST server to address (default: the local daemon)
+  --api-key <KEY>             API key for the REST server
+  --bearer-token <TOKEN>      Bearer token for the REST server
+  --team <TEAM>               Active team for the request
+
+ARGUMENTS:
+  SESSION_ID                  The session: an id, a handle (host:name, @name) or an id prefix
+  NAME                        Its new name (Session-Handles.md SH-AREQ2)
+```
+
+Sends `PATCH /api/v1/sessions/{id}` with `{ "name": "<NAME>" }` and prints the
+session's id and its new handle in full (the updated session with the global
+`--json`). The name is taken in the scope of the session's handle
+([Session-Handles.md](../Session-Handles.md) SH-AREQ8). A name that breaks
+SH-AREQ2's grammar is refused before any request is sent, naming the rule. A
+name a live session of the scope holds is refused, naming that session
+(SH-AREQ5). An ended session cannot be renamed. The old name stays in the
+session's handle history, which `ah session show` prints under `Names:`.
+
+A session renamed on its machine's daemon carries the new name to every server
+it is registered with in its next registration, and each server moves its
+handle when the name is free there. The fleet's tmux launcher renames a session
+whenever its window is renamed (`~/dotfiles/bin/tmux-ah-rename`).
+
 ### ah session list
 
 ```text
@@ -2426,8 +2458,9 @@ options) accepts:
 
 ✓ `--description` is implemented (2026-10-31) for `ah session new` and every
 direct launcher, with `list` and `show` printing it; see
-[Which description](#ah-session-new). `--name`, `--replace`, `ah session
-rename` and handle resolution are specified in
+[Which description](#ah-session-new). `--name`, `--replace`, the `name:`
+column of `list`, the `Name:` line of `show` and [`ah session
+rename`](#ah-session-rename) are implemented; handle resolution is specified in
 [Session-Handles.md](../Session-Handles.md) and tracked by its milestone.
 The rest of this item is planned.
 
@@ -2448,7 +2481,7 @@ by practice <title>"; `ah session pause` and `resume` work on them, while `stop`
 and `cancel` are refused with the owning practice named
 ([Persistent Agents → Lifecycle](../Persistent-Agents.md#lifecycle)).
 
-☐ `--seed-from` starts the new session with the named session's history up to its
+✓ `--seed-from` starts the new session with the named session's history up to its
 latest completed turn, with the new session's own role, working directory and
 task; the named session is not changed. The history is the parent's recording,
 imported into the agent `--agent` names, which may differ from the parent's,
@@ -2457,8 +2490,12 @@ or reconstruction fork. A recording with no completed turn, and a launch with no
 task (`PROMPT` or `--prompt-file`), are refused; a lossy import prints a
 `note: seeded from …` line to stderr and `--json` reports the import's coverage;
 the new session's record names the parent as `forkedFrom`. Approved 2026-11-29 by
-the operator (relayed by fm-mgr; FM2 Spec Changes record 10); not built yet (FM2
-slice S3). See
+the operator (relayed by fm-mgr; FM2 Spec Changes record 10); built in FM2 slice
+S3 (2026-11-29). The coverage is reported in the launch's single `--json` object,
+never on a line of its own, with or without `--detach`: the object gains
+`seededFrom` (the import record) and `coverage` (the import's coverage), and a
+foreground launch, whose stdout is the agent's, prints no object and no seed line.
+_Approved 2026-12-01 by ZK (where --json reports a seed's coverage)._ See
 [Persistent Agents → Seeding a session](../Persistent-Agents.md#seeding-a-session).
 
 ☐ **Questions and forking.** `ah session prompt` gains:

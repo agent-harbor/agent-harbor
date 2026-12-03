@@ -61,10 +61,10 @@ export const TOP_ROW_HEIGHT = 'h-[calc(var(--spacing-sidebar-header)-var(--spaci
  * truncates (Fleet-Summary.md § The top row → Widths; `StripFits` checks it).
  */
 const TILE =
-  'flex min-w-0 flex-1 basis-0 flex-col justify-center gap-[3px] rounded-lg bg-surface-inset px-[3px] text-left transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active';
+  'flex min-w-0 flex-1 basis-0 flex-col justify-center gap-[3px] rounded-lg bg-surface-inset px-[3px] text-left transition-colors hover:bg-surface-hover focus-ring';
 /** The one tile of a strip whose activity stream is unavailable. */
 const UNAVAILABLE_TILE =
-  'flex min-w-0 flex-1 items-center gap-1.5 rounded-lg bg-surface-inset px-2 text-left text-[11px] text-secondary transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active';
+  'flex min-w-0 flex-1 items-center gap-1.5 rounded-lg bg-surface-inset px-2 text-left text-[11px] text-secondary transition-colors hover:bg-surface-hover focus-ring';
 /** The cpu tile shows from a 250 px row. */
 const CPU_TILE = `${TILE} hidden @min-[250px]/pulse:flex`;
 /** A graphic fills its cell's width without adding to it: the text sets the width. */
@@ -412,7 +412,7 @@ export function NewConversationButton(props: {
       aria-label="New Conversation"
       title="New Conversation"
       data-testid="sidebar-new-conversation"
-      class={`flex ${TOP_ROW_HEIGHT} ${props.wide ? 'flex-1' : 'flex-none'} items-center justify-center gap-1 rounded-lg border px-2.5 text-xs font-medium text-primary transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active ${
+      class={`flex ${TOP_ROW_HEIGHT} ${props.wide ? 'flex-1' : 'flex-none'} items-center justify-center gap-1 rounded-lg border px-2.5 text-xs font-medium text-primary transition-colors hover:bg-surface-hover focus-ring ${
         props.selected ? 'border-brand bg-brand/10' : 'border-bdr-interactive bg-transparent'
       }`}
     >

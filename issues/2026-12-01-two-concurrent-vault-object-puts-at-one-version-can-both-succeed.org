@@ -1,0 +1,38 @@
+#+TITLE: Two concurrent vault object PUTs at one version can both succeed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: agents 42f384304a, reading the code (found while fixing the client's re-push of unchanged vault objects, OBS-M16)
+  :area: =crates/ah-rest-server/src/handlers/vault_objects.rs= (=put_object=)
+  :related: [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]] §3.6.2 "What a pass pushes"
+  :END:
+
+* Observed
+
+  =put_object= reads the stored version (=read_stored=), checks the request
+  against it (=check_version=: the version must advance by one, the base must
+  equal the stored version), then writes =<id>.json.tmp= and renames it over
+  =<id>.json=. Nothing holds a lock between the read and the rename. Two
+  requests for one object at the same version that arrive together both read
+  version /v/, both pass the check, and both answer =200= with version /v+1/.
+  The second rename wins, so the first writer's content is lost while that
+  writer records the version as stored. Both writers also use the same
+  temporary path, so their bytes can interleave in it before either rename.
+
+  The handler also does blocking file I/O on the async runtime.
+
+* Expected
+
+  The optimistic-concurrency check is atomic with the write: of two writes at
+  one version, exactly one is stored and the other gets =409=, so the losing
+  client fetches the winner and resolves the conflict, as the client's sync
+  pass expects. A per-object lock (or a compare-and-swap on a store with
+  transactions) and a unique temporary file per write would give that.
+
+* Notes
+
+  The client fix of the same day (a pass pushes only objects changed since
+  the platform last confirmed them) makes concurrent PUTs of one object much
+  rarer, but two hosts that change one object at once still race.

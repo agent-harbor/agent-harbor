@@ -20,6 +20,11 @@ import { Footer } from './Footer';
 export interface AppFrameProps {
   /** The global navigation; a page with its own top bar passes none. */
   navbar?: JSX.Element;
+  /**
+   * Rows of the shell's bottom band above the status bar, as the call bar
+   * (WebUI-PRD.md WCALL-AREQ4). The status bar itself stays one row.
+   */
+  band?: JSX.Element;
   children: JSX.Element;
 }
 
@@ -47,16 +52,22 @@ export function AppFrame(props: AppFrameProps): JSX.Element {
             here so the OS window controls sit in it, not over the page
             (WUI-SH-9; hidden otherwise, see app.css). */}
         <div class="window-titlebar-band" aria-hidden="true" data-testid="window-titlebar-band" />
-        {props.navbar}
+        {/* The top band pads by the safe-area insets once (WUI-PHONE-AREQ1). */}
+        <div data-shell-band="top">{props.navbar}</div>
         <main id="main" class="min-h-0 flex-1 overflow-hidden">
           {props.children}
         </main>
-        <Footer
-          slotRef={setElement}
-          startSlotRef={setStartElement}
-          inboxSlotRef={setInboxElement}
-          pageBar={pageBars() > 0}
-        />
+        {/* The bottom band: the rows above the status bar (the call bar) and the
+            status bar; its last row clears the home indicator, once. */}
+        <div data-shell-band="bottom">
+          {props.band}
+          <Footer
+            slotRef={setElement}
+            startSlotRef={setStartElement}
+            inboxSlotRef={setInboxElement}
+            pageBar={pageBars() > 0}
+          />
+        </div>
       </div>
     </StatusBarSlotContext.Provider>
   );
