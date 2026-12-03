@@ -48,7 +48,7 @@
  *   --view <name>       Capture only this view group
  *   --story <id>        Capture only this story id (repeatable; with --view or
  *                       --group, only the ids inside that group)
- *   --size <name>       Capture only this viewport size (wide|desktop|tablet|mobile|pixel|900|1280|1600|1920)
+ *   --size <name>       Capture only this viewport size (wide|desktop|tablet|mobile|pixel|phone360|900|1280|1600|1920)
  *   --list              List available views and exit
  *   --theme <name>      Capture in this WebUI theme (a theme id, both or all); each
  *                       screenshot name then ends in the theme. Without it
@@ -102,6 +102,8 @@ const SIZES: Record<string, { width: number; height: number }> = {
   mobile: { width: 390, height: 844 },
   // A Pixel 7, beside `mobile` (an iPhone 13) for the `phone` review group.
   pixel: { width: 412, height: 915 },
+  // A 360 px phone, for the `phone` group's on-screen keyboard story.
+  phone360: { width: 360, height: 640 },
   // The design campaign's sizes, named by width (specs/Design-System/WebUI/README.md).
   ...Object.fromEntries(DESIGN_SIZES.map(w => [w, { width: Number(w), height: 1000 }])),
 };
