@@ -610,6 +610,19 @@ struct OverloadArgs {
     /// further retry (default 1000).
     #[arg(long = "overload-initial-backoff-ms", value_name = "MS")]
     overload_initial_backoff_ms: Option<u64>,
+
+    /// The agent's stream-idle timeout (ms): an overload hold during which
+    /// that timer runs (the Responses WebSocket after `response.create`)
+    /// ends `--overload-agent-deadline-margin-ms` before it, whatever the
+    /// budget allows. `0` disables that deadline (default 300000, Codex's
+    /// measured `stream_idle_timeout_ms`).
+    #[arg(long = "overload-agent-stream-idle-ms", value_name = "MS")]
+    overload_agent_stream_idle_ms: Option<u64>,
+
+    /// How long before the agent's stream-idle timeout such a hold ends and
+    /// the overload is handed to the agent (ms; default 30000).
+    #[arg(long = "overload-agent-deadline-margin-ms", value_name = "MS")]
+    overload_agent_deadline_margin_ms: Option<u64>,
 }
 
 impl OverloadArgs {
@@ -617,6 +630,10 @@ impl OverloadArgs {
         llm_api_proxy::overload::OverloadPolicy::with_overrides(
             self.overload_retry_budget_ms,
             self.overload_initial_backoff_ms,
+        )
+        .with_agent_timer_overrides(
+            self.overload_agent_stream_idle_ms,
+            self.overload_agent_deadline_margin_ms,
         )
     }
 }

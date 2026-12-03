@@ -666,8 +666,16 @@
       =codex_overload_absorption.rs=: the =codex_*= timeout tests and the
       =proxy_hold_against_codex_idle_timeout_*= and
       =handoff_resends_open_fresh_budgets_*= cells.)
-    - [ ] The proxy's overload hold ends before the agent's timeout, with a
+    - [X] The proxy's overload hold ends before the agent's timeout, with a
       margin, and hands back the retryable error the spec names.
+      (On the MITM Responses WebSocket, 30 s before Codex's 300 s stream-idle
+      timer, measured from =response.create=; =--overload-agent-stream-idle-ms=
+      and =--overload-agent-deadline-margin-ms=. The HTTP paths hold before
+      any response header, under no Codex timer, so the budget stands.
+      The deadline also bounds a re-send still awaiting the provider's
+      answer. =proxy_deadline_hands_off_before_codex_idle_timeout_mitm_websocket=
+      and =proxy_deadline_bounds_the_resend_in_flight_mitm_websocket=, red
+      then green on 0.154.0 and 0.167.1.)
     - [ ] The proxy publishes the delivered hand-off; the recorder opens an
       overload-resume episode when the turn then ends.
     - [ ] The schedule (doubling from =first_interval= to =max_interval=), the
@@ -695,5 +703,10 @@
     - The schedule: wake times follow the doubling and stay at the cap.
     - The proxy deadline: with the hold longer than the measured agent
       timeout, the agent sees a timeout (red); with the deadline, it sees the
-      retryable hand-off (green).
+      retryable hand-off (green). On the MITM Responses WebSocket only: on
+      both HTTP paths the proxy sends Codex nothing, not even the =200=,
+      until the stream hold-back ends, and forwards the stream without a hold
+      after it, so no HTTP hold runs under Codex's stream-idle timer and
+      Codex waits for response headers without one; there the budget stands
+      and an HTTP red/green has nothing to fail.
     - Every test proven by a falsifying mutation of the code it guards.

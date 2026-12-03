@@ -38,7 +38,7 @@
 //! `invalid_request`) among them — is recognised by nothing here and passes
 //! through unchanged.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -61,6 +61,18 @@ pub const DEFAULT_MAX_ATTEMPTS: u32 = 10;
 /// released even if no output event arrived (a stream that only carries
 /// lifecycle events this long is not stalled on an overload).
 pub const DEFAULT_HOLD_BACK_BYTES: usize = 256 * 1024;
+/// Default length of the agent's stream-idle timer: how long the agent waits
+/// for the next event of a stream it is reading before it abandons the
+/// request. Codex's `stream_idle_timeout_ms`, measured at 300 s on Codex
+/// 0.154.0 and 0.167.1 (`specs/Halt-Discovery.md` § "The proxy gives up
+/// before the agent does").
+pub const DEFAULT_AGENT_STREAM_IDLE_MS: u64 = 300_000;
+/// Default margin the overload hold keeps below the agent's stream-idle
+/// timer. It covers what the proxy does not control: the provider's answer to
+/// the last re-send (an overload answers within seconds) and the delivery of
+/// the hand-off. The same 30 s the rate-limit wait-out keeps below a measured
+/// client timeout (`rate_limit_wait::CLIENT_HOLD_SAFETY_MARGIN`).
+pub const DEFAULT_AGENT_DEADLINE_MARGIN_MS: u64 = 30_000;
 
 /// How the proxy absorbs provider overloads. One policy is shared by both
 /// proxy paths; tests shrink the budget to exercise the hand-off quickly.
@@ -77,6 +89,13 @@ pub struct OverloadPolicy {
     pub max_attempts: u32,
     /// Bytes of a Responses stream held back while waiting for output.
     pub hold_back_bytes: usize,
+    /// The agent's stream-idle timer, ms: a hold during which the agent's
+    /// timer runs (the Responses WebSocket after `response.create`) ends
+    /// [`Self::agent_deadline_margin_ms`] before it, whatever the budget and
+    /// the attempt cap allow. `0` means the agent runs no such timer.
+    pub agent_stream_idle_ms: u64,
+    /// How far before the agent's stream-idle timer such a hold ends, ms.
+    pub agent_deadline_margin_ms: u64,
 }
 
 impl Default for OverloadPolicy {
@@ -87,6 +106,8 @@ impl Default for OverloadPolicy {
             max_backoff_ms: DEFAULT_MAX_BACKOFF_MS,
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             hold_back_bytes: DEFAULT_HOLD_BACK_BYTES,
+            agent_stream_idle_ms: DEFAULT_AGENT_STREAM_IDLE_MS,
+            agent_deadline_margin_ms: DEFAULT_AGENT_DEADLINE_MARGIN_MS,
         }
     }
 }
@@ -105,6 +126,35 @@ impl OverloadPolicy {
         policy
     }
 
+    /// The policy with the agent's stream-idle timer and the deadline margin
+    /// a command line set, keeping the current values for whatever it left
+    /// out.
+    pub fn with_agent_timer_overrides(
+        mut self,
+        agent_stream_idle_ms: Option<u64>,
+        agent_deadline_margin_ms: Option<u64>,
+    ) -> Self {
+        if let Some(idle_ms) = agent_stream_idle_ms {
+            self.agent_stream_idle_ms = idle_ms;
+        }
+        if let Some(margin_ms) = agent_deadline_margin_ms {
+            self.agent_deadline_margin_ms = margin_ms;
+        }
+        self
+    }
+
+    /// How long after the agent's stream-idle timer started an overload hold
+    /// must have ended: the timer minus the margin (zero when the margin is
+    /// not smaller than the timer, so the first overload is handed over at
+    /// once). `None` when the agent runs no stream-idle timer.
+    pub fn agent_deadline(&self) -> Option<Duration> {
+        (self.agent_stream_idle_ms > 0).then(|| {
+            Duration::from_millis(
+                self.agent_stream_idle_ms.saturating_sub(self.agent_deadline_margin_ms),
+            )
+        })
+    }
+
     /// The backoff before retry number `attempt` (0-based).
     fn backoff(&self, attempt: u32) -> Duration {
         let factor = 1u64.checked_shl(attempt.min(32)).unwrap_or(u64::MAX);
@@ -119,33 +169,81 @@ pub struct OverloadRetry {
     policy: OverloadPolicy,
     attempts: u32,
     waited: Duration,
+    /// When the agent's stream-idle timer for this request started, on a
+    /// transport where one runs during the hold (see [`Self::with_agent_timer`]).
+    agent_timer_started: Option<Instant>,
 }
 
 impl OverloadRetry {
-    /// A request that has not retried yet.
+    /// A request that has not retried yet, held where the agent runs no
+    /// timer (an HTTP request before its response header: Codex waits for
+    /// that without a timeout), so only the budget and the attempt cap bound
+    /// the hold.
     pub fn new(policy: OverloadPolicy) -> Self {
         Self {
             policy,
             attempts: 0,
             waited: Duration::ZERO,
+            agent_timer_started: None,
+        }
+    }
+
+    /// A request held while the agent's stream-idle timer runs, the timer
+    /// having started at `started`: the Responses WebSocket, where Codex
+    /// times the wait for the next event from the moment it sent
+    /// `response.create`. Besides the budget and the attempt cap, the hold
+    /// then ends by [`OverloadPolicy::agent_deadline`] after `started`
+    /// (`specs/Halt-Discovery.md` § "The proxy gives up before the agent
+    /// does").
+    pub fn with_agent_timer(policy: OverloadPolicy, started: Instant) -> Self {
+        Self {
+            agent_timer_started: Some(started),
+            ..Self::new(policy)
         }
     }
 
     /// The wait before the next retry, which is then counted, or `None` when
-    /// another retry would exceed the attempt cap or the wall-clock budget:
-    /// the overload must then be handed to the agent
+    /// another retry would exceed the attempt cap, the wall-clock budget or
+    /// the agent's deadline: the overload must then be handed to the agent
     /// ([`Self::handoff_retry_after_secs`]).
     pub fn next_wait(&mut self) -> Option<Duration> {
+        self.next_wait_at(Instant::now())
+    }
+
+    /// [`Self::next_wait`], decided at `now`.
+    pub fn next_wait_at(&mut self, now: Instant) -> Option<Duration> {
         let wait = self.policy.backoff(self.attempts);
         let total = self.waited.saturating_add(wait);
         if self.attempts >= self.policy.max_attempts
             || total > Duration::from_millis(self.policy.budget_ms)
+            || self.wait_crosses_agent_deadline(now, wait)
         {
             return None;
         }
         self.attempts += 1;
         self.waited = total;
         Some(wait)
+    }
+
+    /// The instant by which the hold must have ended: the agent's timer start
+    /// plus [`OverloadPolicy::agent_deadline`]. `None` where no agent timer
+    /// runs. Besides refusing a backoff that would end past it
+    /// ([`Self::next_wait_at`]), the caller bounds a re-sent request still
+    /// awaiting the provider's answer by it, so a slow answer cannot carry
+    /// the hold past the agent's timer.
+    pub fn agent_deadline_at(&self) -> Option<Instant> {
+        let deadline = self.policy.agent_deadline()?;
+        // A deadline past what an `Instant` can represent is none.
+        self.agent_timer_started.and_then(|started| started.checked_add(deadline))
+    }
+
+    /// Whether a wait of `wait` starting at `now` would end past the agent's
+    /// deadline. The deadline counts the wall time since the agent's timer
+    /// started, so the time spent waiting for the provider's answers counts
+    /// as well as the backoff. Never, where no agent timer runs.
+    fn wait_crosses_agent_deadline(&self, now: Instant, wait: Duration) -> bool {
+        self.agent_deadline_at()
+            .is_some_and(|deadline| now.checked_add(wait).is_none_or(|end| end > deadline))
     }
 
     /// The `Retry-After` (whole seconds, at least one) the proxy hands the
@@ -1038,6 +1136,133 @@ mod tests {
             retry.handoff_retry_after_secs(),
             1,
             "never hands off a zero delay"
+        );
+    }
+
+    /// The agent deadline is the agent's stream-idle timer minus the margin:
+    /// 270 s at the defaults (Codex's measured 300 s, 30 s margin), zero when
+    /// the margin is not smaller than the timer, and none when the agent runs
+    /// no such timer.
+    #[test]
+    fn agent_deadline_is_the_agent_timer_minus_the_margin() {
+        assert_eq!(
+            OverloadPolicy::default().agent_deadline(),
+            Some(Duration::from_secs(270))
+        );
+        let scaled = OverloadPolicy::default().with_agent_timer_overrides(Some(1_500), Some(500));
+        assert_eq!(scaled.agent_deadline(), Some(Duration::from_millis(1_000)));
+        let kept = scaled.with_agent_timer_overrides(None, None);
+        assert_eq!(kept, scaled, "an omitted override keeps the value");
+        assert_eq!(
+            OverloadPolicy::default()
+                .with_agent_timer_overrides(Some(20_000), Some(30_000))
+                .agent_deadline(),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            OverloadPolicy::default()
+                .with_agent_timer_overrides(Some(0), None)
+                .agent_deadline(),
+            None
+        );
+    }
+
+    /// A policy whose budget and attempt cap would hold for 31 s of
+    /// backoff (1, 2, 4, 8, 16 s), against an agent timer of 20 s with a 5 s
+    /// margin.
+    fn long_hold_against_a_20s_agent_timer() -> OverloadPolicy {
+        OverloadPolicy {
+            budget_ms: 60_000,
+            initial_backoff_ms: 1_000,
+            max_backoff_ms: 60_000,
+            max_attempts: 10,
+            ..OverloadPolicy::default()
+        }
+        .with_agent_timer_overrides(Some(20_000), Some(5_000))
+    }
+
+    /// Where the agent's timer runs, the hold ends by the deadline (15 s
+    /// after the timer started) whatever the budget allows: a wait that
+    /// would end past it is refused, and the overload is handed over with
+    /// the backoff that wait would have been.
+    #[test]
+    fn agent_deadline_ends_the_hold_before_the_budget() {
+        let started = Instant::now();
+        let mut retry =
+            OverloadRetry::with_agent_timer(long_hold_against_a_20s_agent_timer(), started);
+        let mut now = started;
+        let mut waits = Vec::new();
+        while let Some(wait) = retry.next_wait_at(now) {
+            waits.push(wait.as_secs());
+            now += wait;
+        }
+        assert_eq!(
+            waits,
+            vec![1, 2, 4, 8],
+            "1+2+4+8 = 15 s; 16 s more would cross the deadline"
+        );
+        assert_eq!(retry.handoff_retry_after_secs(), 16);
+    }
+
+    /// The deadline counts wall-clock time since the timer started, not only
+    /// the backoff: time spent waiting for the provider's answers counts too.
+    #[test]
+    fn agent_deadline_counts_time_outside_the_backoff() {
+        let started = Instant::now();
+        let mut retry =
+            OverloadRetry::with_agent_timer(long_hold_against_a_20s_agent_timer(), started);
+        assert_eq!(retry.next_wait_at(started), Some(Duration::from_secs(1)));
+        // The re-sent request took 12 s to be answered: 13 s have passed, and
+        // the 2 s wait would end at 15 s, exactly at the deadline.
+        assert_eq!(
+            retry.next_wait_at(started + Duration::from_secs(13)),
+            Some(Duration::from_secs(2))
+        );
+        // At 15.001 s the 4 s wait would end past it.
+        assert_eq!(
+            retry.next_wait_at(started + Duration::from_millis(15_001)),
+            None
+        );
+    }
+
+    /// The deadline that bounds a re-send in flight is the agent's timer start
+    /// plus the agent deadline; none where no agent timer runs or the policy
+    /// disables it.
+    #[test]
+    fn agent_deadline_at_is_the_timer_start_plus_the_deadline() {
+        let started = Instant::now();
+        let policy = long_hold_against_a_20s_agent_timer();
+        assert_eq!(
+            OverloadRetry::with_agent_timer(policy, started).agent_deadline_at(),
+            Some(started + Duration::from_secs(15))
+        );
+        assert_eq!(OverloadRetry::new(policy).agent_deadline_at(), None);
+        assert_eq!(
+            OverloadRetry::with_agent_timer(
+                policy.with_agent_timer_overrides(Some(0), None),
+                started
+            )
+            .agent_deadline_at(),
+            None
+        );
+    }
+
+    /// Where the agent runs no timer (an HTTP request before its response
+    /// header), the configured budget stands: the same policy holds past the
+    /// agent deadline.
+    #[test]
+    fn no_agent_timer_keeps_the_budget() {
+        let mut retry = OverloadRetry::new(long_hold_against_a_20s_agent_timer());
+        let mut now = Instant::now();
+        let mut waits = Vec::new();
+        while let Some(wait) = retry.next_wait_at(now) {
+            waits.push(wait.as_secs());
+            now += wait;
+        }
+        assert_eq!(
+            waits,
+            vec![1, 2, 4, 8, 16],
+            "31 s of backoff, within the 60 s budget"
         );
     }
 

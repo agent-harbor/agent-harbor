@@ -259,8 +259,8 @@ after 15 s and is not an attempt of the turn.
   built-in provider and a provider overloaded throughout, the first overload
   to the hand-off took 181.4 s (0.154.0) and 181.3 s (0.167.1), so Codex saw
   the hand-off.
-  Codex's timer fires first only when the policy is configured to hold past
-  300 s on that path.
+  Codex's timer would fire first only if the policy were configured to hold
+  past 300 s on that path; the deadline below ends such a hold first.
 - **Each re-send opens a fresh budget.** The budget belongs to one HTTP
   request, or to one `response.create` on the WebSocket. A request Codex
   re-sends, whether after its own stream-idle timeout (on a new socket) or
@@ -287,6 +287,81 @@ after 15 s and is not an attempt of the turn.
   then hands the overload back exactly as § Provider overload absorption
   says: a retryable `server_error` with a retry-after delay, never a bare
   `server_is_overloaded`.
+
+**The deadline.** Per transport, the hold ends at the shortest agent timer
+that runs during it, minus a margin. Where no agent timer runs, the
+configured budget stands:
+
+| Proxy path               | Where the hold sits                                                                                                    | Codex timer running during the hold (0.154.0, 0.167.1) | The hold ends at                                                                   |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------- |
+| Request rewriting (HTTP) | before any response header: the provider's answer is buffered whole                                                    | none                                                   | the budget (300 s, 10 retries: 181 s of backoff at the defaults)                   |
+| MITM over HTTP           | before any response header: a held-back stream start is withheld together with its `200` status line and headers       | none                                                   | the budget                                                                         |
+| MITM Responses WebSocket | after the upgrade, between `response.create` and the turn's first forwarded frame: the turn's frames are all held back | stream idle, 300 s, from `response.create`             | the budget or 270 s after `response.create` (300 s − 30 s margin), whichever first |
+
+- **Measured from when the timer starts.** Codex starts its stream-idle
+  timer as it sends `response.create`, and each event frame it receives
+  restarts it. While a turn is held back no frame of it reaches Codex, so the proxy
+  measures the deadline from the moment it relays that `response.create`.
+  Every re-send opens a fresh budget and a fresh deadline, because Codex
+  starts a fresh timer for it.
+- **Enforced at each retry decision and on the re-send in flight.** A
+  backoff wait that would end past the deadline is not started; the overload
+  in hand is handed back at once with the `Retry-After` that wait would have
+  been. The deadline counts wall time since the timer started, so time spent
+  waiting for the provider's answers counts as well as the backoff. A
+  re-sent `response.create` whose answer has not arrived by the deadline is
+  abandoned: the proxy hands back the overload that re-send answered, with
+  the same `Retry-After`, and closes the socket (upstream and to Codex), so
+  the abandoned attempt's answer can never reach Codex as part of a later
+  turn and the provider stops generating it. Codex retires a socket on a
+  stream error in any case and re-sends on a new one. Without this bound a
+  backoff ending just inside the deadline leaves only the margin for the
+  provider's answer, and a slow answer would carry the hold past Codex's
+  timer.
+- **The margin, 30 s,** covers what the proxy does not control: the
+  delivery of the hand-off, and the gap between Codex starting its timer and
+  the proxy relaying `response.create`. It is the margin the
+  rate-limit wait-out keeps below a measured client timeout
+  (`CLIENT_HOLD_SAFETY_MARGIN` in `crates/llm-api-proxy/src/rate_limit_wait.rs`).
+  At the defaults the deadline never binds (the retry cap ends the hold at
+  181 s); it binds when the budget, the attempt cap or the backoff is
+  configured to hold longer.
+- **Configuration.** `OverloadPolicy` in
+  `crates/llm-api-proxy/src/overload.rs`, set on the proxy's command line
+  like the rest of the policy: `agent_stream_idle_ms`
+  (`--overload-agent-stream-idle-ms`, default 300000, Codex's measured
+  `stream_idle_timeout_ms`; `0` means the agent runs no such timer and only
+  the budget applies) and `agent_deadline_margin_ms`
+  (`--overload-agent-deadline-margin-ms`, default 30000). A margin not
+  smaller than the timer hands the first overload back at once. The proxy
+  is told the agent's timer; it does not read Codex's configuration. Agent
+  Harbor sets no `stream_idle_timeout_ms`, so Codex's default applies; a
+  user who lowers it in their own Codex configuration below the proxy's
+  `agent_stream_idle_ms` makes the deadline late by the difference.
+- **HTTP has no held-back stream with a running timer.** On both HTTP paths
+  the proxy sends Codex nothing, not even the `200`, until the hold-back
+  ends; after it ends a later overload is rewritten as it is forwarded, with
+  no hold. So no HTTP hold meets Codex's stream-idle timer, and the deadline
+  applies to the WebSocket alone. A change that forwarded the status line
+  before the hold-back ends would put that hold under the 300 s timer and
+  must take the WebSocket's deadline.
+- **Reproduce.** `proxy_deadline_hands_off_before_codex_idle_timeout_mitm_websocket`
+  in `codex_overload_absorption.rs`, scaled: Codex's stream idle and the
+  proxy's `agent_stream_idle_ms` both 1.5 s, a 0.5 s margin, and a policy
+  that alone would hold for 0.4 s, 0.8 s, 1.6 s … within 60 s. Without the
+  deadline Codex reports "idle timeout waiting for websocket"; with it the
+  proxy retries once, hands the second overload back, and Codex re-sends.
+  Measured on 0.154.0 and 0.167.1 alike. A release Codex does not report
+  its first retry on the WebSocket as an `error` event, so
+  the test gives the provider enough overloads that Codex retries more than
+  once either way.
+  `proxy_deadline_bounds_the_resend_in_flight_mitm_websocket` covers the
+  re-send in flight: Codex's stream idle and `agent_stream_idle_ms` 4 s, a
+  1 s margin, a provider that takes 2 s to answer anything and a 0.4 s
+  backoff, so the re-send leaves at 2.4 s, within the deadline, and its
+  answer would arrive at 4.4 s. Bounded only at the retry decision, Codex
+  reports "idle timeout waiting for websocket"; bounded in flight, the
+  proxy hands the overload back at 3 s and Codex re-sends.
 
 ### The recorder resumes the session
 

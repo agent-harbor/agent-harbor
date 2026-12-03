@@ -4343,6 +4343,10 @@ where
         crate::overload::FrameHoldBack::idle(context.overload_policy.hold_back_bytes);
     let mut ws_retry = crate::overload::OverloadRetry::new(context.overload_policy);
     let mut ws_turn_create: Option<WsMessage> = None;
+    // The overload whose `response.create` the proxy re-sent and whose answer
+    // it is still waiting for: what Codex is handed if the agent deadline
+    // comes first (see the upstream arm).
+    let mut ws_resent_overload: Option<WsMessage> = None;
     let mut ws_absorbed: u32 = 0;
     let mut ws_waited = std::time::Duration::ZERO;
     // HD-AREQ5: the turn in flight, captured as one exchange (its
@@ -4466,7 +4470,17 @@ where
                     if inference_endpoint {
                         ws_turn_create = Some(message.clone());
                         ws_hold_back.start_turn();
-                        ws_retry = crate::overload::OverloadRetry::new(context.overload_policy);
+                        // Codex's stream-idle timer for this turn starts as
+                        // it sends `response.create`, and nothing of the turn
+                        // reaches it while the turn is held back, so the
+                        // overload hold is bounded by the agent's deadline
+                        // from now (`specs/Halt-Discovery.md` § "The proxy
+                        // gives up before the agent does").
+                        ws_retry = crate::overload::OverloadRetry::with_agent_timer(
+                            context.overload_policy,
+                            std::time::Instant::now(),
+                        );
+                        ws_resent_overload = None;
                         // A new turn: retries of an earlier turn that never
                         // completed (handed over, or abandoned) are not
                         // carried into this one's episode.
@@ -4491,91 +4505,129 @@ where
                     break;
                 }
             }
-            upstream = upstream_ws.next() => {
+            upstream = next_frame_before(
+                &mut upstream_ws,
+                // The agent deadline bounds a re-sent `response.create` still
+                // awaiting the provider's answer, not only the backoff before
+                // it: the hold ends by the deadline however slowly the
+                // provider answers (`specs/Halt-Discovery.md` § "The proxy
+                // gives up before the agent does").
+                ws_resent_overload
+                    .as_ref()
+                    .filter(|_| ws_hold_back.is_holding())
+                    .and_then(|_| ws_retry.agent_deadline_at()),
+            ) => {
                 let message = match upstream {
-                    Some(Ok(message)) => message,
-                    Some(Err(err)) => {
+                    Ok(Some(Ok(message))) => Some(message),
+                    Ok(Some(Err(err))) => {
                         tracing::debug!(error = %err, "upstream websocket read ended");
                         let _ = downstream_ws.close(None).await;
                         break;
                     }
-                    None => {
+                    Ok(None) => {
                         let _ = downstream_ws.close(None).await;
                         break;
                     }
+                    Err(_deadline) => None,
                 };
+                // The agent deadline passed before the provider answered the
+                // re-sent `response.create`: hand Codex the overload that
+                // re-send answered, as the budget's hand-off does, and then
+                // end the relay. The abandoned attempt's answer must not reach
+                // Codex as part of a later turn, and Codex retires a socket on
+                // a stream error anyway (`responses_websocket.rs` drops the
+                // socket when the response stream fails), so closing the
+                // upstream socket also stops the provider generating an
+                // answer nobody reads.
+                let deadline_handoff = message.is_none();
                 // Overload absorption on the Responses-over-WebSocket
                 // transport (`specs/Halt-Discovery.md` § "Provider overload
                 // absorption"): hold the turn's frames until its first output,
                 // re-send its `response.create` on an overload before that,
                 // and give a later overload a retry delay.
                 let mut ws_rewrites: u32 = 0;
-                let frames: Vec<WsMessage> = if !inference_endpoint {
-                    vec![message]
-                } else {
-                    let kind = websocket_payload_json(&message)
-                        .as_ref()
-                        .map(crate::overload::classify_responses_event_value)
-                        .unwrap_or(crate::overload::ResponsesEventKind::Other);
-                    let len = websocket_payload_bytes(&message).len();
-                    match ws_hold_back.push(message, len, kind) {
-                        crate::overload::FrameDecision::Hold => Vec::new(),
-                        crate::overload::FrameDecision::Forward(frames) => frames
-                            .into_iter()
-                            .map(|frame| {
-                                match websocket_overload_with_retry_after(
-                                    &frame,
-                                    ws_retry.handoff_retry_after_secs(),
-                                ) {
-                                    Some(rewritten) => {
-                                        ws_rewrites += 1;
-                                        rewritten
-                                    }
-                                    None => frame,
-                                }
-                            })
-                            .collect(),
-                        crate::overload::FrameDecision::OverloadBeforeOutput(frame) => {
-                            match (ws_turn_create.clone(), ws_retry.next_wait()) {
-                                (Some(create), Some(wait)) => {
-                                    ws_hold_back.discard();
-                                    tracing::warn!(
-                                        origin_host = %origin_host,
-                                        attempt = ws_retry.attempts(),
-                                        wait_ms = wait.as_millis(),
-                                        "Provider overloaded (server_is_overloaded) on the WebSocket; re-sending response.create"
-                                    );
-                                    if let Some(turn) = ws_otel.as_mut() {
-                                        turn.waits.push(crate::metrics::WaitInterval::starting_now(
-                                            crate::metrics::WaitPhase::RateLimit,
-                                            wait,
-                                        ));
-                                    }
-                                    tokio::time::sleep(wait).await;
-                                    ws_absorbed += 1;
-                                    ws_waited = ws_waited.saturating_add(wait);
-                                    if let Err(err) = upstream_ws.send(create).await {
-                                        tracing::debug!(error = %err, "upstream websocket write ended");
-                                        break 'relay;
-                                    }
-                                    Vec::new()
-                                }
-                                _ => {
-                                    tracing::warn!(
-                                        origin_host = %origin_host,
-                                        attempts = ws_retry.attempts(),
-                                        "Overload retry budget exhausted; handing the WebSocket overload to the agent with a retry delay"
-                                    );
-                                    // The overload reaches the agent: this turn's
-                                    // retries prevented no halt.
-                                    ws_absorbed = 0;
-                                    ws_waited = std::time::Duration::ZERO;
-                                    let handed = websocket_overload_with_retry_after(
+                let frames: Vec<WsMessage> = match message {
+                    // The deadline is armed only while a re-sent overload is
+                    // held, so there is always one to hand over.
+                    None => match ws_resent_overload.take() {
+                        None => Vec::new(),
+                        Some(overload) => {
+                            tracing::warn!(
+                                origin_host = %origin_host,
+                                attempts = ws_retry.attempts(),
+                                waited_ms = ws_retry.waited().as_millis(),
+                                "Overload hold reached the agent's stream-idle deadline before the provider answered the re-sent response.create; handing the WebSocket overload to the agent with a retry delay"
+                            );
+                            // Nothing of the abandoned attempt goes to Codex.
+                            ws_hold_back.discard();
+                            ws_absorbed = 0;
+                            ws_waited = std::time::Duration::ZERO;
+                            websocket_overload_handoff(&mut ws_hold_back, overload, &ws_retry)
+                        }
+                    },
+                    Some(message) if !inference_endpoint => vec![message],
+                    Some(message) => {
+                        let kind = websocket_payload_json(&message)
+                            .as_ref()
+                            .map(crate::overload::classify_responses_event_value)
+                            .unwrap_or(crate::overload::ResponsesEventKind::Other);
+                        let len = websocket_payload_bytes(&message).len();
+                        match ws_hold_back.push(message, len, kind) {
+                            crate::overload::FrameDecision::Hold => Vec::new(),
+                            crate::overload::FrameDecision::Forward(frames) => frames
+                                .into_iter()
+                                .map(|frame| {
+                                    match websocket_overload_with_retry_after(
                                         &frame,
                                         ws_retry.handoff_retry_after_secs(),
-                                    )
-                                    .unwrap_or(frame);
-                                    ws_hold_back.release(handed)
+                                    ) {
+                                        Some(rewritten) => {
+                                            ws_rewrites += 1;
+                                            rewritten
+                                        }
+                                        None => frame,
+                                    }
+                                })
+                                .collect(),
+                            crate::overload::FrameDecision::OverloadBeforeOutput(frame) => {
+                                match (ws_turn_create.clone(), ws_retry.next_wait()) {
+                                    (Some(create), Some(wait)) => {
+                                        ws_hold_back.discard();
+                                        tracing::warn!(
+                                            origin_host = %origin_host,
+                                            attempt = ws_retry.attempts(),
+                                            wait_ms = wait.as_millis(),
+                                            "Provider overloaded (server_is_overloaded) on the WebSocket; re-sending response.create"
+                                        );
+                                        if let Some(turn) = ws_otel.as_mut() {
+                                            turn.waits.push(crate::metrics::WaitInterval::starting_now(
+                                                crate::metrics::WaitPhase::RateLimit,
+                                                wait,
+                                            ));
+                                        }
+                                        tokio::time::sleep(wait).await;
+                                        ws_absorbed += 1;
+                                        ws_waited = ws_waited.saturating_add(wait);
+                                        if let Err(err) = upstream_ws.send(create).await {
+                                            tracing::debug!(error = %err, "upstream websocket write ended");
+                                            break 'relay;
+                                        }
+                                        ws_resent_overload = Some(frame);
+                                        Vec::new()
+                                    }
+                                    _ => {
+                                        tracing::warn!(
+                                            origin_host = %origin_host,
+                                            attempts = ws_retry.attempts(),
+                                            waited_ms = ws_retry.waited().as_millis(),
+                                            "Overload hold ended (retry budget, attempt cap or the agent's stream-idle deadline); handing the WebSocket overload to the agent with a retry delay"
+                                        );
+                                        // The overload reaches the agent: this turn's
+                                        // retries prevented no halt.
+                                        ws_absorbed = 0;
+                                        ws_waited = std::time::Duration::ZERO;
+                                        websocket_overload_handoff(&mut ws_hold_back, frame, &ws_retry)
+                                    }
                                 }
                             }
                         }
@@ -4782,6 +4834,11 @@ where
                         break 'relay;
                     }
                 }
+                if deadline_handoff {
+                    let _ = upstream_ws.close(None).await;
+                    let _ = downstream_ws.close(None).await;
+                    break 'relay;
+                }
             }
         }
     }
@@ -4818,6 +4875,35 @@ where
     };
     publish_capture(&context, &capture, None);
     Ok(())
+}
+
+/// The next frame of `upstream`, or `Err` once `deadline`, when given, passes
+/// first. Cancel-safe, as `StreamExt::next` is, so it can be a `select!` arm.
+async fn next_frame_before<S>(
+    upstream: &mut S,
+    deadline: Option<std::time::Instant>,
+) -> std::result::Result<Option<S::Item>, tokio::time::error::Elapsed>
+where
+    S: futures::Stream + Unpin,
+{
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline.into(), upstream.next()).await,
+        None => Ok(upstream.next().await),
+    }
+}
+
+/// Hand a WebSocket turn's overload to the agent once the proxy stops
+/// absorbing it: the frames `hold_back` still holds, then `overload` with the
+/// retry delay [`crate::overload::OverloadRetry::handoff_retry_after_secs`]
+/// names (`specs/Halt-Discovery.md` § "Provider overload absorption").
+fn websocket_overload_handoff(
+    hold_back: &mut crate::overload::FrameHoldBack<WsMessage>,
+    overload: WsMessage,
+    retry: &crate::overload::OverloadRetry,
+) -> Vec<WsMessage> {
+    let handed = websocket_overload_with_retry_after(&overload, retry.handoff_retry_after_secs())
+        .unwrap_or(overload);
+    hold_back.release(handed)
 }
 
 async fn write_websocket_plaintext_payload(

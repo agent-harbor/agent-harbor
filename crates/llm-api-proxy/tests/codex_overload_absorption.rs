@@ -1774,6 +1774,163 @@ per_path!(assert_proxy_hold_against_codex_idle_timeout:
     proxy_hold_against_codex_idle_timeout_mitm_websocket => Transport::MitmWebSocket,
 );
 
+/// The proxy's deadline (HD-AREQ6, § "The proxy gives up before the agent
+/// does"): on the Responses WebSocket, where Codex's stream-idle timer runs
+/// while the proxy holds a turn, the hold ends the deadline margin before
+/// that timer, whatever the budget and attempt cap allow, and Codex receives
+/// the retryable hand-off instead of timing out.
+///
+/// Scaled: Codex's stream-idle timeout is 1.5 s and the proxy is told so
+/// (`--overload-agent-stream-idle-ms`), with a 0.5 s margin, so the hold must
+/// end within 1 s of `response.create`. The policy alone would hold far
+/// longer: backoff 0.4 s, 0.8 s, 1.6 s… within a 60 s budget, so without the
+/// deadline Codex's timer fires during the third wait. With it, the proxy
+/// retries once (0.4 s), refuses the 0.8 s wait that would cross the
+/// deadline and hands the second overload back as a retryable
+/// `server_error`; Codex re-sends, and the turn completes once the provider
+/// recovers.
+///
+/// Eight overloads, so that Codex fails more than once either way: a release
+/// Codex hides its first WebSocket retry (`report_error` in
+/// `codex-rs/core/src/responses_retry.rs`) and reports the later ones as
+/// `error` events. With the deadline, four hand-offs (two overloads each)
+/// precede the answer; without it, Codex's timer fires on two sockets in a
+/// row.
+async fn assert_deadline_hands_off_before_codex_idle_timeout(path: Transport) {
+    let test = "deadline";
+    let run = run_codex_with(
+        test,
+        path,
+        &overloads_then_pongs(test, 8),
+        &[
+            "--overload-initial-backoff-ms",
+            "400",
+            "--overload-retry-budget-ms",
+            "60000",
+            "--overload-agent-stream-idle-ms",
+            &SCALED_IDLE_MS.to_string(),
+            "--overload-agent-deadline-margin-ms",
+            "500",
+        ],
+        &CodexKnobs {
+            stream_idle_timeout_ms: Some(SCALED_IDLE_MS),
+            ..CodexKnobs::default()
+        },
+    )
+    .await;
+    let log = strip_ansi(&run.proxy_log());
+    assert!(
+        !run.error_events().iter().any(|message| message.contains("idle timeout")),
+        "the hold ends before Codex's stream-idle timer fires; {}",
+        run.context()
+    );
+    // The retry decision refuses the wait that would cross the deadline (the
+    // log line of that hand-off, not of the one that abandons a re-send in
+    // flight).
+    assert!(
+        log.contains("Overload hold ended ("),
+        "the proxy refuses a backoff crossing its deadline and hands the overload back; {}",
+        run.context()
+    );
+    assert!(
+        run.error_events().iter().any(|message| message.contains(AT_CAPACITY)),
+        "Codex receives the hand-off (a retryable error keeping the provider's message) \
+         and re-sends; {}",
+        run.context()
+    );
+    assert!(
+        budgets_started(&log) >= 1,
+        "the proxy still retries within the deadline; {}",
+        run.context()
+    );
+    assert!(run.turn_completed(), "{}", run.context());
+    discard(&run);
+}
+
+per_path!(assert_deadline_hands_off_before_codex_idle_timeout:
+    proxy_deadline_hands_off_before_codex_idle_timeout_mitm_websocket => Transport::MitmWebSocket,
+);
+
+/// `scenario` with every answer of its Codex session's role delayed by
+/// `delay_ms` (the scenario mock's `responseDelayMs`): a provider that is
+/// slow to answer, overloads included.
+fn slow_provider(scenario: &str, delay_ms: u64) -> String {
+    let (name, timeline) = scenario.split_once("\ntimeline:").expect("a scenario with a timeline");
+    let timeline = timeline.replace("  - llmResponse:", "  - role: main_agent\n    llmResponse:");
+    format!(
+        "{name}\nserver:\n  roles:\n    main_agent:\n      matchApiKey: true\n      \
+         responseDelayMs: {delay_ms}\ntimeline:{timeline}"
+    )
+}
+
+/// The deadline also bounds a re-sent `response.create` the provider has not
+/// answered yet (§ "The proxy gives up before the agent does", "Enforced at
+/// each retry decision and on the request in flight"): a backoff that ends
+/// within the deadline does not let a slow answer to the re-send carry the
+/// hold past Codex's timer.
+///
+/// Scaled: Codex's stream-idle timeout and the proxy's
+/// `agent_stream_idle_ms` are 4 s, the margin 1 s, so the hold must end 3 s
+/// after `response.create`. The provider takes 2 s to answer anything. The
+/// first overload arrives at 2 s; the 0.4 s backoff ends at 2.4 s, within the
+/// deadline, so the proxy re-sends, and the re-send's answer would arrive at
+/// 4.4 s, after Codex's timer fires at 4 s. With the deadline bounding the
+/// request in flight the proxy hands the first overload back at 3 s instead,
+/// as a retryable `server_error`, and Codex re-sends on a new socket.
+///
+/// Four overloads: each Codex attempt consumes two (its own and the
+/// abandoned re-send's), so Codex fails twice, and a release Codex reports
+/// only its second WebSocket failure as an `error` event (see
+/// [`assert_deadline_hands_off_before_codex_idle_timeout`]). The third
+/// attempt is answered.
+async fn assert_deadline_bounds_the_resend_in_flight(path: Transport) {
+    let test = "deadline-in-flight";
+    const IDLE_MS: u64 = 4_000;
+    let run = run_codex_with(
+        test,
+        path,
+        &slow_provider(&overloads_then_pongs(test, 4), 2_000),
+        &[
+            "--overload-initial-backoff-ms",
+            "400",
+            "--overload-retry-budget-ms",
+            "60000",
+            "--overload-agent-stream-idle-ms",
+            &IDLE_MS.to_string(),
+            "--overload-agent-deadline-margin-ms",
+            "1000",
+        ],
+        &CodexKnobs {
+            stream_idle_timeout_ms: Some(IDLE_MS),
+            ..CodexKnobs::default()
+        },
+    )
+    .await;
+    let log = strip_ansi(&run.proxy_log());
+    assert!(
+        !run.error_events().iter().any(|message| message.contains("idle timeout")),
+        "the hold ends before Codex's stream-idle timer fires, the re-send's answer \
+         notwithstanding; {}",
+        run.context()
+    );
+    assert!(
+        log.contains("deadline before the provider answered the re-sent response.create"),
+        "the proxy hands the overload back while its re-send is in flight; {}",
+        run.context()
+    );
+    assert!(
+        run.error_events().iter().any(|message| message.contains(AT_CAPACITY)),
+        "Codex receives the hand-off and re-sends; {}",
+        run.context()
+    );
+    assert!(run.turn_completed(), "{}", run.context());
+    discard(&run);
+}
+
+per_path!(assert_deadline_bounds_the_resend_in_flight:
+    proxy_deadline_bounds_the_resend_in_flight_mitm_websocket => Transport::MitmWebSocket,
+);
+
 /// Every request Codex re-sends after a hand-off opens a fresh proxy budget:
 /// with a budget that admits one retry, a provider that never recovers is
 /// asked twice per Codex request, and Codex's 30 requests (see
