@@ -2323,6 +2323,8 @@ impl RecordingAggregator {
             | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
             | TaskManagerMessage::NativeWatchVerdict(_)
             | TaskManagerMessage::NativeFilesChanged(_)
+            | TaskManagerMessage::InterruptTurn(_)
+            | TaskManagerMessage::RegisterTurnControl(_)
             | TaskManagerMessage::ScreenBacklogRequest(_) => {
                 debug!(
                     session_id = %session_id,
@@ -3073,6 +3075,8 @@ fn variant_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::NativeWatchVerdict(_) => "NativeWatchVerdict",
         TaskManagerMessage::NativeFilesChanged(_) => "NativeFilesChanged",
         TaskManagerMessage::EventsAcknowledged(_) => "EventsAcknowledged",
+        TaskManagerMessage::InterruptTurn(_) => "InterruptTurn",
+        TaskManagerMessage::RegisterTurnControl(_) => "RegisterTurnControl",
     }
 }
 
