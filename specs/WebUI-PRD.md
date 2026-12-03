@@ -157,6 +157,37 @@ services used by the ViewModels." The numbered requirements (`WTA-AREQ3` to
 The Storybook page designs are the target design of the dashboard and the task
 details page.
 
+### WUI-PHONE-AREQ1: The shell on a phone
+
+_☐ Proposed 2026-12-01 (Phone-PWA PHN-M1, "a narrow-screen layout of the
+shell's navigation"), approval pending._
+
+The shell's narrow widths are already specified: the sidebars show one at a
+time below 808 px and open as full-screen overlays below 584 px
+([top-bar.md](Design-System/WebUI/top-bar.md) TOP-69, WUI-SH-12), and the bar
+hides the workspace name and Open in IDE below 640 px (TOP-40). A phone, and
+the installed app of [Phone-PWA.md](Phone-PWA.md) in particular, adds:
+
+- **Safe areas.** The installed app runs edge to edge
+  (`<meta name="viewport" content="…, viewport-fit=cover">`), so the top bar
+  keeps clear of the notch and the status bar, and anything fixed to the bottom
+  (the status bar, the install banner, an overlay's last row) keeps clear of the
+  home indicator, by `env(safe-area-inset-*)` padding. In a browser tab the
+  insets are zero and nothing changes.
+- **Touch targets.** On a touch screen (`pointer: coarse`) every control in the
+  top bar, the status bar and a sidebar overlay has a hit area of at least
+  44 × 44 px, as Apple's Human Interface Guidelines and WCAG 2.5.5 ask; the
+  drawn icon keeps its size and the hit area grows around it. With a mouse,
+  nothing changes.
+- **No sideways scrolling.** At 360 px wide (the narrowest common phone) the
+  page never scrolls sideways; only content that is wide by nature (a diff, a
+  terminal) scrolls inside its own panel.
+- _Observed by:_ Playwright on the Pixel 7 and iPhone 13 profiles of the phone
+  suite: the document is no wider than the viewport on the home, task-details,
+  notes and settings pages; each top-bar control's box is at least 44 px; a
+  sidebar toggle opens its overlay and Escape closes it; the viewport meta has
+  `viewport-fit=cover`.
+
 <a id="home-the-conversation-page"></a>
 
 ### Home: the Conversation Page
@@ -1869,6 +1900,11 @@ changes both chips and survives a reload, the popup shows both figures, and the
 cards show the compact chip in the same figure and nothing else about money.
 The chips apply [WUI-AREQ1](#wui-areq1): the real cost is the subscription-equivalent
 figure, and the popup labels the API-equivalent one.
+The cost popup also names the account in use, its current limits and when they
+reset, in the two rows the status row's cost popup has
+([SVSB-AREQ17](Session-Viewer-Status-Bar.md#svsb-areq17), operator
+2026-12-02: the runway's purpose was mainly to show which account is in use),
+and a click on its `Account` row opens the account popup (WPAR-AREQ3).
 
 <a id="wpar-areq2"></a>
 
@@ -2881,36 +2917,64 @@ scope always a host.
   handle and no placeholder, and never its raw id as a "handle". A superseded
   handle is shown struck through with a title that says the session no longer
   holds it.
+- _Amended 2026-11-30 (operator, relayed by agent-upgrades):_ the session
+  names on every surface match the fleet's tmux window names. A session
+  holding a handle is titled by it. The narrow sidebar row shows only the
+  handle's `name`, which is the window name (for example
+  `session-handles@agent-upgrades`). It never truncates that name and wraps it
+  instead. The host and the session's old title are in the row's tooltip. The
+  dashboard's session cards, the task page header and the inbox item title
+  show the full `display`. A session with no handle keeps today's title: the
+  description, else the derived title. A superseded handle is not the
+  session's name, so it titles nothing. It is shown struck through as before.
+  This replaces the 2026-11-19 rules below that kept the description as the
+  title and put the handle only in a tooltip or the meta line.
 - _Full or short:_ SH-AREQ6 has the full form shown when the viewer can see
   sessions of more than one scope, and a short form otherwise. The page shows
-  the full `display` always until the hub names the short form on the wire
-  (not built).
-- _Task details page:_ the handle is a monospace chip beside the branch name in
-  the top row of the progress popup the pie opens (since 2026-11-18, when the
-  header's info row went; Header model and TDP-AREQ19, a default the operator
-  may revise), with a copy button (`aria-label` "Copy handle <handle>") and the
-  full handle as its text, never truncated in the middle. The page title and
-  the breadcrumb's title stay as they are. The chip follows the focused
-  session.
-- _Session list and cards:_ the sidebar's session rows carry the handle in
-  their title's tooltip (the operator, 2026-11-19: a sidebar row shows only its
-  pie, its title and its sub-session count); the dashboard's session cards
-  show it first in the meta line. A long handle truncates at its end with the
-  whole handle in the `title` attribute. The description stays the title.
+  the full `display` on the wide surfaces above and the name part in the
+  sidebar, by the operator's rule of 2026-11-30.
+- _Task details page:_ the breadcrumb's title is the focused session's full
+  handle, with the prompt's title in its tooltip (2026-11-30). The handle is
+  also a monospace chip in the status bar, with a copy button (`aria-label`
+  "Copy handle <handle>") and the full handle as its text, never truncated in
+  the middle. The chip follows the focused session.
+- _Session list and cards:_ a sidebar session row shows only its pie, its
+  title and its sub-session count (the operator, 2026-11-19). Its title is the
+  handle's name, wrapped and never truncated, with the full handle and the old
+  title in its tooltip (2026-11-30). A dashboard session card is titled by the
+  full handle, with the prompt or description in the title's tooltip. Its meta
+  line shows the handle only when it is superseded.
+- _Inbox:_ an inbox item is titled by its session's full handle, with the
+  server's `label` in its tooltip (2026-11-30).
 - _Sidebar rows and the server:_ a row shows its handle when its record carries
   one. `GET /tasks/{id}/sessions` does not carry `handle` yet, so on a task
   route only the focused session's row shows it; on a standalone session route,
   whose graph is built from `GET /sessions`, every row does.
+- _Renames while the sidebar is open (2026-12-03):_ the sidebar reads the
+  sessions once and then follows the lifecycle feed (OBS-M16). The server
+  publishes a rename as a `session_status_changed` frame with the status
+  unchanged and the new `handle` (`specs/REST-Service/API.md` § Session
+  Lifecycle Feed; `PATCH /api/v1/sessions/{id}` and the hub following a
+  daemon's rename, SH-AREQ8), and the row takes the frame's handle, in place
+  and without reading the session again. A frame without a handle keeps the
+  row's (agent-upgrades and ux-home, 2026-12-03). Test:
+  `sh_areq8_renames_a_row_from_the_frame_without_a_read` in
+  `workspace-sidebar.test.tsx`.
 - _Search (not built):_ the sidebar search matching a handle (a substring of the
   display, or a `handle:` filter of the history query) needs the history query
   to know the field; it is open.
-- _Test:_ `wsid_areq1_*` in `webui/shared/src/lib/session-handle.test.ts`
-  (display as sent, child, superseded, none), `SessionCard.test.tsx` (card),
+- _Test:_ `wsid_areq1_*` and `sh_areq6_*` in
+  `webui/shared/src/lib/session-handle.test.ts` (display as sent, child,
+  superseded, none, name part, title choice), `sh_areq6_*` in
+  `webui/shared/src/viewmodel/inbox-vm.test.ts` (inbox title),
+  `SessionCard.test.tsx` (card title),
   `SessionHandleChip.test.tsx` (chip and copy), `TaskListItem.test.tsx` (row),
   `task-details-session-resolution-vm.test.ts` (standalone graph) and
-  `stand-ins/__tests__/task-details.test.tsx` (the page: chip and focused row, none
-  without a handle). End to end against a real hub: open a session whose
-  `GET /sessions/{id}` carries `handle` and read the chip.
+  `stand-ins/__tests__/task-details.test.tsx` (the page: header title, chip and
+  the sidebar row's name, none without a handle). Storybook: the
+  `NamedSession` and `SupersededHandle` stories of `Pages/TaskDetails`. End
+  to end against a real hub: open a session whose `GET /sessions/{id}`
+  carries `handle` and read the header and the chip.
 - _Depends on:_ SH-AREQ6 (landed on `agents` in 179b4ed2d).
 
 ### Health Page (Electron only) `(proposed)`
@@ -3257,8 +3321,8 @@ The REST routes are in
 
 The surfaces were prototyped on the labs page `/labs/call-demo` (VUC-D1), where
 the operator took real calls; the product components replace that page's
-components. _Approved 2026-11-27 by Zahary Karadjov (call-demo question 10,
-decision 1; the text: call-surfaces question 1; relayed by voice-mgr)._
+components. _Approved 2026-11-27 by ZK (call-demo question 10,
+decision 1; the text: call-surfaces question 1)._
 
 ### WCALL-AREQ1: A call rings as a toast on every page `[status:proposed]`
 
@@ -3363,10 +3427,11 @@ open: the labs page's "open in N tabs" notice is not carried over.
 ### WCALL-AREQ4: The call panel, and the call bar that follows the user `[status:proposed]`
 
 Answering opens the **call panel**. It takes the right sidebar's place on
-pages that have one (the sidebar's contents return when the panel closes or
-collapses into the call bar), and is an overlay of the same width on pages that
-don't; below the narrow breakpoint it is `/calls/{id}`'s full-size layout
-(WCALL-AREQ7). It shows:
+pages that show one (the sidebar's contents stay loaded, and return when the
+panel closes or collapses into the call bar), and is an overlay at the right on
+pages that don't, including a page whose right sidebar the user hid: opening
+the panel does not change the user's sidebar choice. Below the narrow
+breakpoint it is `/calls/{id}`'s full-size layout (WCALL-AREQ7). It shows:
 
 - the call state, in Voice-Channel.md's states (connecting, listening, you're
   speaking, thinking, speaking, interrupted, reconnecting, ended, error), and
@@ -3394,6 +3459,9 @@ since the answer, **Hang up** and a control that reopens the panel. The status
 bar stays one row. Toasts placed bottom-right (POP-27) sit above the band's top
 row. A reload or a closed tab ends the call (`client_closed`); its
 record and its verdict are still written.
+
+_WCALL-AREQ4's placement on a page with a hidden right sidebar or none: approved 2026-12-02 by ZK
+(call-surfaces q6)._
 
 ### WCALL-AREQ5: After the call, the verdict is reviewed `[status:proposed]`
 
@@ -3453,11 +3521,121 @@ call, it shows the call's state and offers no audio.
 
 Settings → **Calls**, a tab of its own
 ([SET-50](Design-System/WebUI/settings.md)), holds: Ring sound; Notify me of calls when this tab is in
-the background (WCALL-AREQ3); This device's name (WCALL-AREQ2); the activation
-mode; the TTS engine and voice
+the background (WCALL-AREQ3); This device's name and its surface (WCALL-AREQ2;
+[Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities));
+Large-screen mode (WCALL-AREQ9); the inbox voice mode's navigation, its three settings under
+one heading: who moves between items, when verdicts are reviewed, and when they are read back
+([Voice-Channel.md → Moving between items](Voice-Channel.md#moving-between-items),
+`[voice.inbox_mode]`); the activation mode; the TTS engine and voice
 ([Voice-Channel.md → WebUI And Desktop Voice Surfaces](Voice-Channel.md#webui-and-desktop-voice-surfaces));
 Show call timings; and the call settings of `[voice.call]` the user may change
 (`accept_call_requests`, `urgent_calls`).
+
+### WCALL-AREQ9: A large-screen mode, readable across the room `[status:proposed]`
+
+**Large-screen mode** lays the call out for a screen seen from across a room: a TV, or a monitor.
+It is turned on in Settings → Calls → **Large-screen mode** on that device, or by opening a call
+page with `?display=large`. A surface in it declares `screen = "large"`
+([Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities)).
+
+- **The call alone.** Large-screen mode shows the call alone: no top bar, no sidebars and no
+  bottom band (the status bar, the running-items line and the call bar; TDP-AREQ21). Back from
+  the call leaves the mode, unless the device opened the page with `?display=large`.
+- **Rings and toasts.** A ring or a toast in large-screen mode is a banner across the top of the
+  safe area, in large-screen type. It never covers the decision or the verdict buttons, and it
+  never moves the focus: the remote reaches it with Up. POP-27's placement stays as it is in
+  every other mode.
+
+- **Type and contrast:**
+  - body text at least 32 px and the decision at least 56 px, on a 1920 × 1080 CSS px viewport,
+    scaled with the viewport;
+  - contrast at least 7:1 ([WCAG 2.2, 1.4.6](https://www.w3.org/TR/WCAG22/#contrast-enhanced)):
+    text is drawn only in `--text-primary` on `--surface-*`, and status only with an icon and a
+    word. A theme whose primary text is below 7:1 on its surface is replaced, in this mode, by
+    the matching high-contrast theme. The theme test checks 7:1 for each theme's large-screen
+    pair;
+  - no text over images, and no meaning carried by colour alone.
+- **Layout:**
+  - one column of at most 40 characters per line;
+  - nothing within 5 % of the screen's edges, which a TV may crop;
+  - at most three buttons in a row.
+- **The call:** the state, the microphone state of the audio surface, the item ("Item 2 of 5:
+  <title>"), and the last two spoken turns in large type. The assistant's activity and the
+  timings are not shown.
+- **The verdict card** shows, in this order: the decision, largest; the conditions and
+  follow-ups, with who acts; the open items; a low confidence, as a line above the decision.
+  Below them: **Confirm**, **Change** and **Discard**.
+  - **Change** opens the verdict's text with the on-screen keyboard and also accepts a spoken
+    correction.
+  - A confirm or a discard shows "Done", with **Undo**, for 10 s.
+  - "Done" and its Undo, the card's change after a spoken answer, and the ring banner follow
+    `ui.motion` and `ui.motionSpeed` ([Design System → Motion](Design-System/Design-System.md#motion)). With motion
+    off, the 10 s countdown is shown as text, not as a shrinking bar.
+- **The read-back.** The verdict is also read back on the call's audio
+  ([Voice-Read-Back.md → What Is Read Back](Voice-Read-Back.md#what-is-read-back)). The first
+  answer, spoken or pressed, wins, and the card follows it.
+- **As a companion display**
+  ([Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities)), the page
+  shows the call held on another of the user's surfaces, with no audio of its own.
+  - **Show on…** in the call panel lists the user's online surfaces that have a screen, and
+    sends the call to the one chosen.
+  - That surface opens `/calls/{id}?display=large` (WCALL-AREQ7).
+- **Older TV browsers.** Large-screen mode is part of the ordinary WebUI and runs in any current
+  browser (a computer or a streaming box on the TV, or a cast tab). For a TV whose built-in
+  browser engine is too old for the WebUI's bundle, a **display-only page** shows the call and
+  the verdict card with D-pad input only. It is the same call and verdict components, built for
+  the oldest supported engine: a legacy build target of the WebUI's bundle, with its transforms
+  and polyfills, whose engine is a build setting, not a fixed device. It drops what that engine
+  cannot run: audio, live updates beyond polling, and motion. It is not a separately written
+  page.
+
+### WCALL-AREQ10: Every call surface works by keyboard and D-pad; the pointer is optional `[status:proposed]`
+
+Everything on the call surfaces works from a keyboard or a TV remote's D-pad alone: the ring, the
+call panel and bar, the verdict review and card, the inbox voice mode and the calls settings, in
+large-screen mode and in every other mode. Pointer and touch work too, but no action depends on
+them, on hover, on a drag or on a double click.
+
+- **Focus.**
+  - It moves in reading order: Tab and Shift+Tab, and the arrow keys between the controls of a
+    group and across groups, to the nearest control in that direction.
+  - Spatial arrow-key movement applies when the focused control does not use the arrows
+    itself. In a text field, a slider, a select, or a composite widget (a radio group, a
+    listbox, a grid), the arrows keep their role, and Back, or Tab, leaves the control. In
+    large-screen mode and on the display-only page it is always on; on other pages it is
+    limited to the call panel, the call bar and the verdict review.
+  - The focus is always visible: the Design System's focus ring (`--border-active`, at least
+    3:1; [Design System → Focus States](Design-System/Design-System.md#focus-states)), whose width is a token: 3 px normally, 6 px
+    in large-screen mode ([WCAG 2.2, 2.4.7](https://www.w3.org/TR/WCAG22/#focus-visible),
+    [2.4.13](https://www.w3.org/TR/WCAG22/#focus-appearance)). A wider ring for the whole
+    WebUI, if wanted, changes the token, not the call surfaces.
+  - Focus is never trapped. In large-screen mode and on the display-only page, the page always
+    has a focused control.
+- **Keys:**
+  - OK or Enter activates the focused control.
+  - **Back** goes back one level: it closes an open editor, then the panel. The Back key is
+    Escape, a remote's Back key, or the browser's back. For example, webOS reports a remote's
+    Back as `keyCode` 461 and its arrows and OK as 37–40 and 13
+    ([LG, Magic Remote](https://webostv.developer.lge.com/develop/guides/magic-remote)).
+  - Back never hangs up and never confirms.
+  - The inbox voice mode's next and back are the on-screen **Next** and **Back to item**
+    buttons, which the D-pad reaches, and Page Down/Up on a keyboard
+    ([Voice-Channel.md → Moving between items](Voice-Channel.md#moving-between-items)).
+  - A remote's channel keys are not used: TV platforms do not reliably give them to web apps
+    (for example webOS; LG, Magic Remote).
+- **Where focus starts.**
+  - On a verdict card it starts on **Confirm**, so OK confirms, with Undo for 10 s.
+  - On a ring it starts on Answer (Accept), unless a text field has the focus (WCALL-AREQ1). A
+    key press that began before the focus moved, or within 500 ms of the move, does not
+    activate Answer.
+- **The pointer.** A remote's pointer moves the focus to what it points at, and a click is OK on
+  it. Nothing appears only on hover. Where a platform hides the pointer on the first arrow key
+  and shows it again on a gesture (for example webOS's 5-way mode and `cursorStateChange`), the
+  page keeps a focused control in either mode.
+
+_WCALL-AREQ9, WCALL-AREQ10 and WCALL-AREQ8's additions: approved 2026-11-30 by ZK
+(call-surfaces q4); ux-home@agent-upgrades agreed 2026-11-30, with changes. ux-home's changes:
+approved 2026-11-30 by ZK (call-surfaces q5)._
 
 ### Real-Time Behavior
 

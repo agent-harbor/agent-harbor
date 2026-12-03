@@ -2947,6 +2947,7 @@ mod tests {
         // naming it, with nothing translated in between.
         let settings = &manifest.screens[1];
         let request = CreateFeedbackRequest {
+            questions: None,
             feedback_type: FeedbackType::Question,
             question: "Is this the settings screen you want changed?".to_string(),
             options: None,

@@ -95,7 +95,9 @@ Group ids are stable; the capture tool (`just webui-screenshot-stories
 | `states-workspace-index` | the index page's tabs, sidebars, grid, a click opening the sidebar, loading, not hosted; counters  |
 | `themes`                 | the same stories in dark and light                                                                 |
 | `secondary-pages`        | Settings, account limits, auth, arena, leaderboard, portal, admin: one family of pages             |
+| `phone`                  | home, task details, notes and settings at a phone's size with its insets: targets, safe areas      |
 | `cross-screen`           | M3: all surfaces at 1600 px, dark and light                                                        |
 
 Sizes are named by width: `900`, `1280`, `1600`, `1920` (height 1000 unless
-a brief says otherwise). Themes: `dark`, `light`.
+a brief says otherwise); the `phone` group uses `mobile` (390 × 844) and
+`pixel` (412 × 915). Themes: `dark`, `light`.

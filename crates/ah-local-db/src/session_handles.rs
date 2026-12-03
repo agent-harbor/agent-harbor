@@ -147,7 +147,9 @@ pub enum ReleaseReason {
 }
 
 impl ReleaseReason {
-    fn as_str(self) -> &'static str {
+    /// The reason as the table stores it, and as the REST handle history
+    /// shows it.
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Replaced => "replaced",
             Self::HolderEnded => "holder_ended",
@@ -497,7 +499,9 @@ impl SessionHandles {
     /// session with no handle history are refused with
     /// [`crate::Error::Conflict`].
     ///
-    /// The check and the writes are separate statements: call this inside a
+    /// Its first statement takes SQLite's write lock (see
+    /// [`Self::take_write_lock`]). The check and the writes are separate
+    /// statements: call this inside a
     /// transaction (the REST handler's tenant transaction), so a concurrent
     /// claim cannot leave the session without a name. Outside one, a claim
     /// racing in between surfaces as [`crate::Error::SessionNameHeld`].
@@ -508,6 +512,7 @@ impl SessionHandles {
         new_name: &SessionName,
         replace: bool,
     ) -> crate::Result<HandleBinding> {
+        Self::take_write_lock(conn, org_id, session_id).await?;
         let history = Self::history(conn, org_id, session_id).await?;
         let last = history
             .last()
@@ -548,6 +553,28 @@ impl SessionHandles {
                 holder_session_id: holder,
             }),
         }
+    }
+
+    /// Take SQLite's write lock before [`Self::rename_on`] reads: in WAL mode
+    /// a transaction that reads first and then writes fails at once with
+    /// SQLITE_BUSY_SNAPSHOT (extended code 517) when another connection
+    /// committed in between, whatever the busy timeout
+    /// (<https://www.sqlite.org/wal.html#sometimes_queries_return_sqlite_busy_in_wal_mode>;
+    /// `session_responsibilities.rs` `take_write_lock` does the same). A write
+    /// statement takes the lock even when it matches no row; on PostgreSQL it
+    /// only locks the session's own rows, which the rename writes anyway.
+    async fn take_write_lock(
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        session_id: &str,
+    ) -> crate::Result<()> {
+        let sql = portable_conn(
+            conn,
+            "UPDATE session_handles SET session_id = session_id \
+             WHERE org_id = ? AND session_id = ?",
+        );
+        sqlx::query(&sql).bind(org_id).bind(session_id).execute(&mut *conn).await?;
+        Ok(())
     }
 
     /// The live session holding `name` in the request's scope, other than

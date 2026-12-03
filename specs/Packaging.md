@@ -2236,8 +2236,20 @@ with bundled libs) or musl static binaries. These declare system dependencies li
 
 #### 3. Portable Tarballs
 
-Patchelf'd binaries with bundled `libseccomp.so.2`. The ELF interpreter is patched to
-use the system dynamic linker. Distributed as `.tar.gz` — extract anywhere and run.
+A `.tar.gz` per architecture (x86_64, aarch64) — extract anywhere and run. Every
+executable in it is a static musl build ([§ 4](#4-musl-static-binaries)) except two
+objects that run against the host's glibc: `agentharborfs-daemon`, whose ELF interpreter
+is set to the system dynamic linker and whose RPATH is removed, and
+`libagentharborfs_interpose_shim.so`, which is preloaded into the host's own processes
+and so must use their C library. The tarball bundles no shared library of its own.
+
+**glibc floor.** The portable tarball supports any distribution whose glibc is at least
+the floor of [§ Supported Linux systems](#supported-linux-systems). The release reads
+the `GLIBC_*` symbol versions every dynamically linked ELF object in the tarball
+requires (`objdump -T`) and fails when one is newer than the floor, so the two
+glibc-linked objects are built against a C library no newer than the floor. The
+release also runs `ah`, `agentharborfs-daemon` and a command under the interpose shim
+on the oldest supported distribution, not only `--version` on a current one.
 
 ```
 agent-harbor-portable-<version>-x86_64-linux.tar.gz
@@ -2250,7 +2262,6 @@ agent-harbor-portable-<version>-x86_64-linux.tar.gz
     bin/ah-fs-snapshots-daemon
     bin/llm-api-proxy            # capture proxy (static musl), beside ah
     lib/libagentharborfs_interpose_shim.so
-    lib/libseccomp.so.2
     share/ah-lib/
     share/polkit-1/actions/org.agentharbor.approval.policy  # approval polkit action (APR-AREQ6)
 ```
@@ -2258,8 +2269,8 @@ agent-harbor-portable-<version>-x86_64-linux.tar.gz
 The release checks this layout for both architectures with
 `scripts/verify-portable-linux-tarball-contents.sh` (run by
 `just verify-portable-linux-tarballs`, and in the aarch64 job by
-`just verify-portable-linux-tarball-contents`): every entry listed above except
-`lib/libseccomp.so.2`, which the tarball does not ship, must be present, and the
+`just verify-portable-linux-tarball-contents`): every entry listed above must be
+present, and the
 polkit action must be byte-identical to
 `packaging/linux/polkit/org.agentharbor.approval.policy` (the file the native
 packages install), readable by all, in directories all can list, because the polkit
@@ -2273,7 +2284,18 @@ Fully static binaries linked against [musl libc](https://musl.libc.org/). Zero e
 dependencies — works on _any_ Linux including Alpine (musl-based) and older distributions
 (Ubuntu 20.04, Debian 11, CentOS 7) where glibc is too old for the portable approach.
 
-Built via `pkgsStatic` in Nix with `CARGO_BUILD_TARGET = "x86_64-unknown-linux-musl"`.
+Built via `pkgsStatic` in Nix with `CARGO_BUILD_TARGET` set to the musl target of the
+package's architecture (`x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`).
+
+### Supported Linux systems
+
+The portable tarball runs on x86_64 and aarch64 Linux, the musl static tarball on x86_64.
+The static musl executables have no C library requirement. The glibc-linked objects of the
+portable tarball ([§ 3](#3-portable-tarballs)) require glibc 2.31 or newer (Ubuntu
+20.04, Debian 11, RHEL 9 and their successors).
+
+> **Decision Needed:** the glibc floor. 2.31 is proposed; RHEL 8 (glibc 2.28) is then
+> served by the musl static tarball only.
 
 ### Why Self-Contained Packages
 
@@ -2291,7 +2313,8 @@ Nix-built binaries cannot run on standard Linux systems as-is because:
 
 The three portable approaches solve this differently:
 
-- **Patchelf**: rewrites the interpreter and RPATH to use system paths + bundled libs
+- **Patchelf**: rewrites the interpreter and RPATH to use system paths, for the two
+  portable-tarball objects that must use the host's glibc
 - **Musl static**: eliminates dynamic linking entirely
 - **Nix bundler**: embeds the entire Nix store closure into the package
 

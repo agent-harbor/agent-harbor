@@ -2701,3 +2701,46 @@ async fn a_reposted_usage_batch_the_hub_took_part_of_is_taken_once() {
         );
     }
 }
+
+/// M2f (LLM-Request-Capture.md LRC-AREQ1, "Record numbers"; REST-Service/API.md
+/// `POST /api/v1/llm-proxy/usage`): the hub takes an item that carries the
+/// proxy's `seq` and, from a proxy that predates it, one that does not; and it
+/// refuses a malformed item's batch with `400`, the stable code
+/// `llm_usage_item_invalid` and the item's index, naming no record content, so
+/// the proxy can split the batch and log why.
+#[tokio::test]
+async fn usage_items_carry_seq_and_a_malformed_item_is_named_by_its_index() {
+    let fx = TenantFixture::start().await;
+    let service = usage_service(&fx).await;
+    let (device, token) = fx.device(&fx.member_a).await;
+    let session = format!("ses-seq-{}", uuid::Uuid::new_v4());
+
+    let mut numbered = usage_item(&session, &device, &token, Some("req_seq_1"));
+    numbered["seq"] = json!(1);
+    let unnumbered = usage_item(&session, &device, &token, Some("req_seq_2"));
+    let (accepted, refused) = usage_post(&fx, &service, vec![numbered, unnumbered]).await;
+    assert_eq!(
+        (accepted, refused),
+        (json!(2), json!(0)),
+        "an item with seq and one without are both taken"
+    );
+
+    let good = usage_item(&session, &device, &token, Some("req_seq_3"));
+    let mut bad = usage_item(&session, &device, &token, Some(""));
+    bad["record"]["model"] = json!("model-name-that-must-not-leak");
+    let (status, body) = fx
+        .send(
+            reqwest::Method::POST,
+            "/usage",
+            &format!("Bearer {service}"),
+            Some(json!({"items": [good, bad]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "llm_usage_item_invalid", "{body}");
+    assert_eq!(body["itemIndex"], 1, "{body}");
+    assert!(
+        !body.to_string().contains("model-name-that-must-not-leak"),
+        "the refusal names no record content: {body}"
+    );
+}

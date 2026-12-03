@@ -10,6 +10,8 @@
 
 #![allow(dead_code)]
 
+pub mod aws_fakes;
+
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};

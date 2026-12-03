@@ -38,6 +38,7 @@ fn make_running_task_vm(task_id: &str) -> TaskExecutionViewModel {
         activity: vec!["Working".to_string()],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
 
     TaskExecutionViewModel {

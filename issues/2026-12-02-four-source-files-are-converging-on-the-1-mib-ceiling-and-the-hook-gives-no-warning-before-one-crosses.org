@@ -1,0 +1,183 @@
+#+TITLE: Four source files are converging on the repository's 1 MiB ceiling and the hook gives no warning before one crosses: =agent/start.rs= is 2924 bytes under it with 137 commits in three weeks, and the two files with no record of their own are =handlers/sessions.rs= and =special.rs=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: agent-harbor @ origin/agents 435b21e8d4
+  :area: scripts/hooks/check-added-large-files.py, .pre-commit-config.yaml, crates/ah-cli/src/agent/start.rs, crates/ah-rest-server/src/handlers/sessions.rs, crates/agentharborfs-test-helper/src/special.rs, crates/ah-tui/src/record.rs
+  :END:
+
+* Observed
+
+  The repository refuses a file over =1048576= bytes, and the refusal is
+  measured against the *file*, not the diff. So the commit that pays for a
+  file's growth is not the commit that caused it: once a file is over the
+  line, every later change to it is refused, a one-line fix included, and the
+  cost lands on whoever touches it next.
+
+  Four source files are now close enough that an ordinary commit crosses the
+  line. Measured on =origin/agents= =435b21e8d4=:
+
+  | file                                              |   bytes | under the ceiling | commits, last 3 weeks |
+  |---------------------------------------------------+---------+-------------------+-----------------------|
+  | =crates/ah-cli/src/agent/start.rs=                  | 1045652 |              2924 |                   137 |
+  | =crates/agentharborfs-test-helper/src/special.rs=   | 1040631 |              7945 |                     0 |
+  | =crates/ah-tui/src/record.rs=                       | 1035698 |             12878 |                   110 |
+  | =crates/ah-rest-server/src/handlers/sessions.rs=    | 1005882 |             42694 |                   137 |
+
+  Two of those four have an issue record of their own and two do not. This
+  record is for the two that did not: =handlers/sessions.rs= and =special.rs=.
+  For the other two see § "Related" — they are open, and their numbers there
+  are now stale.
+
+  The trajectories differ, and they fail in different ways.
+
+  =agent/start.rs= is the urgent one: =2924= bytes of headroom against 137
+  commits in three weeks. Its last twelve changes, oldest first:
+
+  #+begin_example
+  2026-11-29 e35f43b1a0  1033786
+  2026-11-29 0b805d4b4c  1043593
+  2026-11-30 3c5c697616  1030058
+  2026-12-01 317f03286c  1044473
+  2026-12-01 8d947bc5e4  1045652
+  #+end_example
+
+  It gained =11866= bytes across three days while individual commits moved it
+  by one to three kilobytes in either direction. At that rate its remaining
+  headroom is a day or two of mainline traffic, and the crossing commit will
+  be an unrelated one.
+
+  =handlers/sessions.rs= is the same shape one week behind: =137= commits in
+  three weeks and =990823= → =1005882= bytes in two days, =+15059=. It has
+  =42694= bytes left.
+
+  =special.rs= is the opposite shape and the clearer illustration of the
+  asymmetry. It has not changed since =d82e91115a= (2026-09-13) and will not
+  cross on its own. It simply sits =7945= bytes under the line, so the next
+  change that needs more than eight kilobytes of it is refused — eleven weeks
+  after the growth that put it there, to whoever happens to have an unrelated
+  reason to edit a test helper.
+
+  Nothing warns before a crossing. =check-added-large-files.py= compares
+  against the limit and prints only on a refusal; it has no threshold, no
+  warning path and no report of headroom. Every one of these four files would
+  have been named weeks earlier by a warning anywhere in the last 5 % of the
+  ceiling: =996147= bytes names exactly these four and the two data files
+  below, and nothing else in the tree.
+
+  Two data files are in the same band, with no record and no exemption
+  available to them either: =PoC/voice-mode/brief/results/2026-11-24-c9-nudging.json=
+  at =1034009= (=14567= under) and
+  =PoC/voice-mode/latency/results/2026-11-14-m1-mini-brain.json= at =1028852=
+  (=19724= under).
+
+* Expected
+
+  A source file that is edited often stays far enough under =1048576= bytes
+  that an ordinary change never trips the gate, and a file approaching the
+  ceiling is noticed on the way up rather than by the commit that crosses it.
+
+  No exemption is available to a hand-written source module, so proximity to
+  the ceiling has to be fixed by splitting the file. The hook offers exactly
+  two escapes and neither applies:
+
+  - =REVIEWED_LARGE_FILES=, an exact path/size/SHA-256 allowlist holding one
+    entry (=.yarn/releases/yarn-4.13.0.cjs=). Its own comment scopes it:
+    "Approve its reviewed bytes, not a directory, extension or unbounded
+    filename exception."
+  - the generated OpenAPI schema, accepted structurally by path and by
+    equality with the generator's output (=GENERATED_OPENAPI_PATH=,
+    =LANDED_REFS=).
+
+  =.pre-commit-config.yaml= also excludes two paths outright
+  (=^third_party/detours-rs/= and =^yarn\.lock$=), which is why =yarn.lock=
+  sits at =1124320= bytes — over the ceiling — without refusing anything. The
+  exclusion is at the prek layer, not in the hook: run the script directly on
+  that path and it still refuses it ("File too large: yarn.lock (1124320
+  bytes)"). That is a declared exclusion for a lockfile, not a precedent for
+  source, and it is the reason the hook script's own escapes are the only ones
+  a source file could appeal to.
+
+* Evidence
+
+  - The limit and its escapes: =scripts/hooks/check-added-large-files.py=,
+    =main= (=limit = int(os.environ.get("LIMIT", "") or "1048576")=),
+    =is_reviewed_large_file=, =REVIEWED_LARGE_FILES=,
+    =GENERATED_OPENAPI_PATH=, =LANDED_REFS=.
+  - Where it runs: =.pre-commit-config.yaml=, id =check-added-large-files=,
+    =stages: [pre-commit, pre-push, manual]=, =exclude:
+    (^third_party/detours-rs/|^yarn\.lock$)=.
+  - No warning path: =grep -n -i -e warn -e threshold -e headroom
+    scripts/hooks/check-added-large-files.py= matches only a URL in a comment.
+  - Sizes: =git ls-files -z | xargs -0 stat -c '%s %n'= in a clean checkout of
+    =435b21e8d4=, cross-checked against =git ls-tree -r -l origin/agents=.
+  - Per-file history: =git log --format=%h -12 origin/agents -- <file>= with
+    =git cat-file -s <commit>:<file>= for each, and =git log --since=3.weeks
+    --oneline origin/agents -- <file> | wc -l= for the commit counts.
+
+* Suggested direction
+
+  Two things, and the first is cheap.
+
+  1. *Warn below the ceiling.* Have the hook print a warning, without
+     failing, for a file above some fraction of the limit. This converts the
+     failure mode from "an unrelated commit is refused" to "a file is named
+     while there is still room to act", and it is a few lines in a hook that
+     already measures every file it is given. The question was raised when
+     =executor.rs= crossed on 2026-10-29 and has not been answered since.
+
+     Where to put the threshold, measured rather than assumed. At 95 %
+     (=996147= bytes) it names six files: the four source files above and the
+     two =PoC/voice-mode= results. At 80 % (=838861=) it names fourteen, and
+     the eight it adds are recorded data and milestone files
+     (=milestones/2026-11-25-Spec-Review-Campaign.data/*.json=, further
+     =PoC/voice-mode= results, =milestones/Active-Proxy.milestones.org=) plus
+     =crates/agentharborfs-core/src/vfs.rs= at =889247=. A recorded result set
+     is written once at its final size and never grows by a kilobyte a day, so
+     a low threshold mostly warns about files that will never cross. Either
+     keep the threshold high, or scope the warning to the extensions that grow
+     incrementally and leave the data files to the ceiling itself.
+
+  2. *Split the two files that are growing.* =agent/start.rs= first, on
+     headroom, then =handlers/sessions.rs=.
+
+  The precedent to follow is =crates/ah-rest-server/src/executor.rs=, which
+  crossed the ceiling on 2026-10-29 at =1054047= bytes and is =609483= today,
+  =439093= under: its test module moved to =executor/tests/= and a
+  =executor/managed_launch.rs= (=24764= bytes) came out of it. What made that
+  work was that it was structural — a test module is 50 % or more of these
+  files and moves without a decision per item. The stopgap to avoid is the
+  few-kilobyte extraction: the first attempt on =executor.rs= bought =18987=
+  bytes and mainline spent it inside a day. An extraction that buys less than
+  a day of headroom on a file taking 137 commits in three weeks is a
+  treadmill, not a fix.
+
+  Weigh against both: every split makes =git blame= and conflict resolution
+  worse on files that several branches touch at once, and these are the four
+  busiest files in the repository. That cost is real; it is smaller than
+  refusing every commit that touches them.
+
+* Related
+
+  - [[file:2026-10-13-agent-start-rs-exceeds-the-large-file-hook-so-every-edit-skips-it.org][2026-10-13 agent/start.rs exceeds the large-file hook]] — open. The same
+    file, recorded when it was =1055831= bytes and *over* the ceiling, and the
+    record that a branch committed through it with
+    =SKIP=check-added-large-files=. It is =1045652= today, so something
+    brought it back under; the headroom it has now is =2924= bytes.
+  - [[file:2026-10-15-the-large-file-hook-rejects-the-already-tracked-agent-start-module.org][2026-10-15 the large-file hook rejects the already tracked agent start module]]
+    — open. Asks the policy question this record does not: whether an existing
+    oversized source file should have a defined path through the gate at all.
+  - [[file:2026-11-24-crates-ah-tui-src-record-rs-is-close-to-the-large-file-hook.org][2026-11-24 record.rs is close to the large-file hook]] — open. Same
+    subject for the third file above; it closes at =1022184= bytes, "26 KB
+    under the limit", and the file is =1035698= today.
+  - [[file:2026-10-30-the-1-mib-file-ceiling-is-not-enforced-on-every-push.org][2026-10-30 the 1 MiB file ceiling is not enforced on every push]] — open.
+    Whether the ceiling holds, rather than which files are near it. The two
+    questions compound: a file can arrive over the line on mainline and be
+    discovered by the next person to touch it.
+  - =crates/ah-rest-server/src/executor.rs= — the resolved case, cited above
+    as the precedent. Its own record (=2026-10-29=) was written on a branch
+    whose refactor mainline superseded and was never landed; its conclusion is
+    carried forward here rather than landed stale, since the file it was about
+    is now =439093= bytes under the ceiling.

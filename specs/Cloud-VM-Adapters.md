@@ -436,6 +436,27 @@ valid and fails the request once they are not. Long-lived keys (no
 expiry) are not re-resolved. Re-resolution never changes the region the
 first resolution settled on.
 
+#### Minted sessions (`credential.source`)
+
+The chain above is what the adapter uses, unchanged, when the host
+configuration has no `[cloud.aws.credential]` table and the vault holds no
+`aws-provisioner` credential (logged as `legacy-ambient (not
+contract-conformant)`), or when `credential.source` is `auto`, `env`, `file`
+or `imds`. With no table and that credential in the vault, the contract's
+default `vault-static-key` is used instead (the compatibility rule of
+`credential.source`, in the contract's "Configuration"). The five
+sources of the AWS account contract (`vault-static-key`, `roles-anywhere`,
+`profile`, `web-identity`, `ambient`) instead mint a **one-hour STS session
+named after the launch, narrowed by a session policy to the launch's run tag**,
+on the first request and again before it expires, and sign every EC2 call
+with it. Their parameters, exchanges and the vault credential they read are
+in [Cloud-VM-AWS-Account-Contract.md § Credential
+details](Cloud-VM-AWS-Account-Contract.md#credential-details). The
+`profile` source is the profile chain above, with its section rule (`[name]`
+in the credentials file, `[profile name]` in the config file); the shared
+helper `creds::read_profile_section` applies the same rule for other
+callers.
+
 ### Request signing
 
 Every request is signed with Signature Version 4

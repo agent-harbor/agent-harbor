@@ -174,11 +174,11 @@ async fn browse_marketplace_lists_published_extras_with_capability_surface() {
     log.record(&body);
 
     // Two published Extensions, sorted by name (publishers.toml is not an Extension).
-    assert_eq!(body.extras.len(), 2, "catalog: {:?}", body.extras);
-    assert_eq!(body.extras[0].name, "figma-wireframing");
-    assert_eq!(body.extras[1].name, "spec-review");
+    assert_eq!(body.extensions.len(), 2, "catalog: {:?}", body.extensions);
+    assert_eq!(body.extensions[0].name, "figma-wireframing");
+    assert_eq!(body.extensions[1].name, "spec-review");
 
-    let figma = &body.extras[0];
+    let figma = &body.extensions[0];
     assert_eq!(
         figma.versions,
         vec!["1.0.0".to_string(), "1.2.0".to_string()]
@@ -216,9 +216,9 @@ async fn browse_marketplace_lists_published_extras_with_capability_surface() {
     );
 
     // The plain Extension exposes no privileged capabilities.
-    assert!(!body.extras[1].privileged);
-    assert!(body.extras[1].mcp_servers.is_empty());
-    assert!(body.extras[1].credentials.is_empty());
+    assert!(!body.extensions[1].privileged);
+    assert!(body.extensions[1].mcp_servers.is_empty());
+    assert!(body.extensions[1].credentials.is_empty());
 }
 
 /// The `q` search term filters the catalog by name/description (case-insensitive).
@@ -242,12 +242,12 @@ async fn browse_marketplace_filters_by_search_term() {
     log.record(&body);
 
     assert_eq!(
-        body.extras.len(),
+        body.extensions.len(),
         1,
         "only figma matches: {:?}",
-        body.extras
+        body.extensions
     );
-    assert_eq!(body.extras[0].name, "figma-wireframing");
+    assert_eq!(body.extensions[0].name, "figma-wireframing");
 }
 
 /// Browsing an empty/nonexistent registry succeeds with an empty catalog.
@@ -268,7 +268,7 @@ async fn browse_marketplace_empty_registry_is_empty() {
     assert!(resp.status().is_success());
     let body: MarketplaceBrowseResponse = resp.json().await.expect("browse json");
     log.record(&body);
-    assert!(body.extras.is_empty());
+    assert!(body.extensions.is_empty());
 }
 
 /// Minimal percent-encoding for the registry path query value (spaces / a few

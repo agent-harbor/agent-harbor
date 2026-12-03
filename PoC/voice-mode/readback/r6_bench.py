@@ -66,13 +66,14 @@ from urllib.parse import urlparse
 HERE = Path(__file__).resolve().parent
 LATENCY = HERE.parent / "latency"
 CONDUCTOR = HERE.parent / "conductor"
-for _p in (HERE, LATENCY, CONDUCTOR):
+for _p in (HERE, LATENCY, CONDUCTOR, HERE.parent / "keys"):
     sys.path.insert(0, str(_p))
 
 import closing_phrases as cp  # noqa: E402
 import corpus_manifest as cm  # noqa: E402
 import end_silence_bench as es  # noqa: E402
 import guard  # noqa: E402
+from inference_node_key import auth_headers  # noqa: E402
 import r6_corpus as corpus  # noqa: E402
 
 SCHEMA = "voice-poc.readback.r6-closing-phrases.v1"
@@ -457,7 +458,9 @@ async def transcribe_words(stt, pcm16: bytes) -> tuple[str, list]:
     form.add_field("timestamp_granularities[]", "word")
     if stt.language:
         form.add_field("language", stt.language)
-    async with stt.session().post(stt.url, data=form, timeout=aiohttp.ClientTimeout(total=60)) as r:
+    # The inference node's key, when this host has one (IN-AREQ9; keys/inference_node_key.py).
+    async with stt.session().post(stt.url, data=form, headers=auth_headers(stt.url),
+                                  timeout=aiohttp.ClientTimeout(total=60)) as r:
         if r.status != 200:
             raise RuntimeError(f"STT {r.status}: {(await r.text())[:200]}")
         body = await r.json(content_type=None)

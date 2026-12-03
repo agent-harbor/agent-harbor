@@ -545,10 +545,19 @@ fn usage_event(completed: u64) -> SessionEvent {
 
 /// A live recorder session reading its account data, sending its switch and
 /// asking its context breakdown as the production wiring does, with a fixed
-/// gutter of 2 at both ends (a Claude Code session's).
+/// gutter of 2 at both ends (a Claude Code session's). Its template names the
+/// runway, which no default template does since SVSB-AREQ17 (M16): the
+/// default row's widgets with `{runway}` after the spending rate.
 fn live_session(addr: SocketAddr, breakdown: &Arc<StubBreakdown>) -> SwitchableSession {
     let settings = Settings {
-        status_bar_layout: StatusBarLayout::default(),
+        status_bar_layout: StatusBarLayout {
+            template: Some(
+                "{leader} {new} {help} {tools} {switch} {acp} {spacer} {model} {cost} \
+                 {cost-rate} {runway} {context} {halts} {changes}"
+                    .to_string(),
+            ),
+            ..StatusBarLayout::default()
+        },
         status_bar_gutter: Some(GutterSetting::Fixed(Gutter::both(2))),
         ..Settings::default()
     };
@@ -1604,4 +1613,21 @@ async fn the_post_record_viewer_of_a_live_session_has_the_button_too() {
     press(&mut session, key(KeyCode::Enter), &mut agent);
     let sent = requests_until(&mut session, &hub, MAX_WIDTH, 1).await;
     assert_eq!(sent, vec![json!({"strategy": "round-robin"})]);
+}
+
+/// A granted popup the server sends this viewer (M9h, the `viewed` path,
+/// `specs/Intents.md` § Where the layer runs) opens the popup it names on the
+/// session the viewer shows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_viewer_intent_opens_the_popup_it_names() {
+    let (_hub, addr) = start_hub().await;
+    let stub = StubBreakdown::new(Reply::Answer(Box::new(breakdown(false, true))), false);
+    let mut session = live_session(addr, &stub);
+    session.apply_viewer_intent(ah_core::dashboard_wire::ViewerIntent::Popup {
+        popup: ah_core::dashboard_wire::ViewerPopup::Cost,
+    });
+    assert_eq!(
+        session.status_popup().expect("the cost popup is open").kind(),
+        &StatusPopupKind::Cost
+    );
 }

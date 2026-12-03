@@ -32,6 +32,7 @@
 use std::convert::Infallible;
 use std::time::Duration;
 
+use ah_domain_types::session_handle::SessionName;
 use ah_local_db::{DirectSessionRecord, DirectSessions, SessionRecord, TenantContext};
 use ah_rest_api_contract::{
     DAEMON_ANSWER_MAX_BYTES, DAEMON_ATTACH_STREAM_CONTENT_TYPE, DAEMON_CHANNEL_HELLO_EVENT,
@@ -404,8 +405,10 @@ fn runtime_config(registration: &DirectSessionRegistration) -> String {
 /// session a generated name rather than refusing the registration, unless
 /// the launch passed `--replace` and the registration names its host (one
 /// with none is claimed in this server's own scope, where `replace` is not
-/// honoured). Re-registrations rewrite the identity
-/// only: the store claims a handle once, when the row is first written.
+/// honoured). Re-registrations rewrite the identity, and move the session's
+/// name only when it was renamed on its machine (SH-AREQ8,
+/// [`crate::session_handles::follow_registered_name`]): the store claims a
+/// handle once, when the row is first written.
 fn first_runtime_config(registration: &DirectSessionRegistration) -> String {
     let mut config: serde_json::Value = serde_json::from_str(&runtime_config(registration))
         .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
@@ -770,7 +773,30 @@ async fn update_registered(
     )
     .await
     .map_err(internal)?;
+    // A name other than the one the session holds here: the session was
+    // renamed on its machine (`specs/Session-Handles.md` SH-AREQ8), and the
+    // hub follows when the name is free here. Applied before the status, so
+    // a rename that reaches the hub only with the session's last
+    // registration is still applied while the session is live.
+    let renamed = match registration.name.as_deref().map(SessionName::parse) {
+        Some(Ok(name)) if crate::session_handles::serves_handles(&state.db) => {
+            crate::session_handles::follow_registered_name(tx.as_mut(), org_id, session_id, &name)
+                .await
+                .map_err(internal)?
+        }
+        _ => None,
+    };
     tx.commit().await.map_err(|e| internal(e.into()))?;
+    if let Some(binding) = &renamed {
+        crate::session_handles::announce_rename(state, session_id, binding);
+        info!(
+            target: "ah_audit",
+            event = "direct_session_renamed",
+            session_id = %loggable_id(session_id),
+            origin_device_id = %origin,
+            "a registered session took the name its machine renamed it to"
+        );
+    }
     crate::ingest_facts::invalidate(state, session_id);
     // The status and end time only, on the row: never through the session
     // store's lifecycle write, which records a status event of the server's
