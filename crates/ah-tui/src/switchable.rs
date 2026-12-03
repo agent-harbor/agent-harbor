@@ -783,7 +783,7 @@ impl SwitchableSession {
         // The native views' gutter is measured or configured
         // (`tui.status-bar.gutter`, SVSB-AREQ5).
         native.set_status_row_gutter_setting(settings.status_bar_gutter());
-        // The configured templates and drop order (SVSB-AREQ8).
+        // The configured templates, with their priorities (SVSB-AREQ8, SVSB-AREQ15).
         native.set_status_bar_layout(settings.status_bar_layout.clone());
         activity.set_status_bar_layout(settings.status_bar_layout.clone());
         let mut session = Self {
