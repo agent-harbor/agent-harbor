@@ -2707,22 +2707,34 @@ async fn connect_turn_control(
     Ok(stream)
 }
 
-/// Read `stream` until it closes, passing each `InterruptTurn` to
-/// `interrupts`. Other frames are not addressed to this link.
+/// What the turn-control link brings the dispatch loop.
+#[derive(Debug, PartialEq, Eq)]
+enum TurnControl {
+    /// Interrupt the agent's current turn.
+    Interrupt,
+    /// A person's answer to the permission request the session holds.
+    Answer(String),
+}
+
+/// Read `stream` until it closes, passing each `InterruptTurn` and each
+/// answer to a held permission request (`DeliverQuestionAnswer`) to
+/// `controls`. Other frames are not addressed to this link.
 async fn run_turn_control_reader(
     mut stream: ah_core::task_manager_ipc::BoxedIpcStream,
-    interrupts: tokio::sync::mpsc::UnboundedSender<()>,
+    controls: tokio::sync::mpsc::UnboundedSender<TurnControl>,
 ) {
     use ah_core::task_manager_wire::TaskManagerMessage;
     loop {
-        match TaskManagerMessage::read_from(&mut stream).await {
-            Ok(TaskManagerMessage::InterruptTurn(_)) => {
-                if interrupts.send(()).is_err() {
-                    return;
-                }
+        let control = match TaskManagerMessage::read_from(&mut stream).await {
+            Ok(TaskManagerMessage::InterruptTurn(_)) => TurnControl::Interrupt,
+            Ok(TaskManagerMessage::DeliverQuestionAnswer(bytes)) => {
+                TurnControl::Answer(String::from_utf8_lossy(&bytes).into_owned())
             }
-            Ok(_) => {}
+            Ok(_) => continue,
             Err(_) => return,
+        };
+        if controls.send(control).is_err() {
+            return;
         }
     }
 }
@@ -3732,10 +3744,16 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     // The turn-control link: an interrupt of the session's turn arrives here
     // and becomes the agent's `session/cancel`. Without a task manager there
     // is nothing to interrupt from, and the session runs as before.
-    let (interrupt_tx, mut interrupt_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (interrupt_tx, mut interrupt_rx) = tokio::sync::mpsc::unbounded_channel::<TurnControl>();
     let turn_control_reader = match config.task_manager_socket.as_deref() {
         Some(socket) => match connect_turn_control(socket, &socket_session_id).await {
-            Ok(stream) => Some(tokio::spawn(run_turn_control_reader(stream, interrupt_tx))),
+            Ok(stream) => {
+                // With a link to take a person's answer over, the agent's
+                // permission requests are held as questions rather than
+                // approved by this client.
+                session.set_hold_permission_requests(true);
+                Some(tokio::spawn(run_turn_control_reader(stream, interrupt_tx)))
+            }
             Err(error) => {
                 tracing::debug!(
                     socket = %socket.display(),
@@ -3937,12 +3955,17 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
             // An interrupt of the turn (the daemon's `InterruptTurn`): the
             // agent is sent `session/cancel`, and its answer ends the turn,
             // not the session (`interrupted_turn_end`).
-            Some(()) = interrupt_rx.recv() => {
-                match session.cancel_turn().await {
+            Some(control) = interrupt_rx.recv() => match control {
+                TurnControl::Interrupt => match session.cancel_turn().await {
                     Ok(()) => interrupt_pending = true,
                     Err(error) => tracing::warn!(%error, "could not interrupt the agent's turn"),
-                }
-            }
+                },
+                TurnControl::Answer(answer) => match session.answer_held_permission(&answer).await {
+                    Ok(true) => tracing::debug!("answered the agent's held permission request"),
+                    Ok(false) => tracing::warn!(%answer, "no held permission request takes the answer"),
+                    Err(error) => tracing::warn!(%error, "could not answer the agent's permission request"),
+                },
+            },
 
             Some(socket_prompt) = socket_prompt_rx.recv(), if !one_turn => {
                 tracing::debug!(
@@ -4513,10 +4536,22 @@ mod tests {
             .write_to(&mut server)
             .await
             .expect("write the interrupt");
-        tokio::time::timeout(std::time::Duration::from_secs(5), interrupt_rx.recv())
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), interrupt_rx.recv())
+                .await
+                .expect("the interrupt within 5 s"),
+            Some(TurnControl::Interrupt)
+        );
+        TaskManagerMessage::DeliverQuestionAnswer(b"Allow once".to_vec())
+            .write_to(&mut server)
             .await
-            .expect("the interrupt within 5 s")
-            .expect("an interrupt");
+            .expect("write an answer");
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), interrupt_rx.recv())
+                .await
+                .expect("the answer within 5 s"),
+            Some(TurnControl::Answer("Allow once".to_string()))
+        );
         assert!(
             interrupt_rx.try_recv().is_err(),
             "only the interrupt was passed on"

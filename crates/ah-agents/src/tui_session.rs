@@ -318,6 +318,25 @@ impl TuiAcpSession {
         self.inner.send_prompt(prompt).await.context("Failed to send prompt to agent")
     }
 
+    /// Hold the agent's permission requests for a person's answer
+    /// ([`AcpAgentSession::set_hold_permission_requests`]).
+    pub fn set_hold_permission_requests(&self, holding: bool) {
+        self.inner.set_hold_permission_requests(holding);
+    }
+
+    /// Answer the oldest held permission request
+    /// ([`AcpAgentSession::answer_held_permission`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the answer cannot be written to the agent.
+    pub async fn answer_held_permission(&mut self, answer: &str) -> Result<bool> {
+        self.inner
+            .answer_held_permission(answer)
+            .await
+            .context("Failed to answer the agent's permission request")
+    }
+
     /// Interrupt the agent's current turn and keep the session (ACP
     /// `session/cancel`; see [`AcpAgentSession::cancel_turn`]).
     ///

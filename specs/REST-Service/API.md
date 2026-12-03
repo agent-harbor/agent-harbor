@@ -959,6 +959,13 @@ WebUI clients call this on startup to gate platform-only UI (executor provisioni
 
 #### Create Task / Session
 
+_Proposed amendment 2026-12-01 (Notes 743, 747; finding (1)): a task that
+names no `sandbox` (and no top-level `sudo`) runs unrestricted. Its agent
+starts no `ah-sandbox-*.scope` unit, so it needs no user systemd bus, which
+an isolated test server cannot reach. The default AgentHarborFS working copy
+needs a FUSE mount. A test server that has none uses
+`"working_copy_mode": "in_place"` or `"git_worktree"`._
+
 - `POST /api/v1/tasks`
 
 > **Durability, idempotency, and active-active semantics.** When a task/
@@ -5644,6 +5651,27 @@ gate stayed held. From now on:
   `question_not_held` or `no_recorder` when nothing took the answer.
 - Manager consent is unchanged: the act is deciding a permission, which
   needs `permissions`.
+
+_Proposed amendment 2026-12-01 (Notes 743, 757; finding (1) of a client's
+session-driving findings): an ACP session the server launches holds its
+agent's permission gates._ Until now the session's ACP client approved every
+`session/request_permission` itself, choosing the first option that allows,
+and the gate never reached anyone. From now on:
+
+- **Holding.** The ACP client of a session the server launches has a
+  turn-control link (§ Interrupt the Current Turn). While it does, it holds
+  each `session/request_permission`. The session records an
+  `agent_question` of kind `confirmation`: its `request` is
+  `<session>:permission:<jsonrpc id>`, its `prompt` is the tool call's
+  title, and its options are the gate's options, each with its permission
+  kind. Nothing is sent to the agent until a person answers. Without a
+  turn-control link, the client approves the gate itself, as before.
+- **Answering.** The answer comes through this route, with `confirm`, an
+  option id or an option label, or through
+  `POST /api/v1/sessions/{sessionId}/permissions/{reqId}`. It reaches the
+  ACP client over its turn-control link (`DeliverQuestionAnswer`), and the
+  client answers the agent's request with the option the answer names.
+  An answer that names no option leaves the gate held.
 
 _Proposed amendment 2026-12-02 (Note 743; finding (3) of a client's
 session-driving findings): one answer payload._ This route answered a
