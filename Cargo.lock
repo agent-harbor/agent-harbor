@@ -4840,6 +4840,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-search-query"
+version = "0.6.18"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ah-secret-prompt"
 version = "0.6.18"
 dependencies = [

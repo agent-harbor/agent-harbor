@@ -84,7 +84,7 @@ to SDS30, and merge =origin/agents= before starting backend work.
 
 ** HSS2: Extend the shared filter language for session search
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: FSA5
 :complexity: large
 :END:
@@ -94,15 +94,15 @@ the History search box: =key:value= terms, the sigils =#=, =@= and =!=, =-=
 negation, =?= opening the menu of keys, =?key:= as an alias of =key:=. One
 grammar for CLI and WebUI; this milestone extends it, it does not fork it.
 *** Deliverables
-- [ ] Read the amendment's current key set and sigil meanings; list the gaps
+- [X] Read the amendment's current key set and sigil meanings; list the gaps
   for session search.
-- [ ] Add the scope keys of HSS-AREQ7: =title:=, =session:=, =content:=,
+- [X] Add the scope keys of HSS-AREQ7: =title:=, =session:=, =content:=,
   =issue:=, =milestone:=; a query with no scope searches every kind.
-- [ ] Add keys: =agent:=, =host:=, =repo:=, =branch:=, =cwd:=, =model:=,
+- [X] Add keys: =agent:=, =host:=, =repo:=, =branch:=, =cwd:=, =model:=,
   =tool:=, =file:=, =url:=, =pr:=, =role:=, =source:= (native, imported, chat,
   browser), =has:=; time keys =after:=, =before:=, =since:= with relative
   forms (=7d=). Keys already in the language keep their meaning.
-- [ ] The text operators are those the FTS5 store supports (SDS30,
+- [X] The text operators are those the FTS5 store supports (SDS30,
   Encrypted-Chat-History-Database.md): phrases, =prefix*=, and substring
   match through trigrams. There is NO regular-expression operator; the
   grammar does not define one, and a query that uses one gets the HSS2
@@ -114,7 +114,51 @@ grammar for CLI and WebUI; this milestone extends it, it does not fork it.
 - [ ] One parser, shared by the hub, the CLI and the WebUI (a Rust crate
   compiled to WASM for completion, or a served key catalogue); the key
   catalogue also feeds the =?= menu so help and completion cannot drift.
-- [ ] Bad queries return an error naming the operator and position.
+- [X] Bad queries return an error naming the operator and position.
+*** Implementation Notes
+- 2026-12-02 (parser and catalogue pass, no backend; the backend waits for
+  SDS30). The deliverables ticked above are the language, the parser and the
+  catalogue; none is wired to a store or to =GET /api/v1/search/sessions=,
+  so the verification below stays pending.
+- Spec: [[file:../specs/Hub-Synced-Session-Search.md][Hub-Synced-Session-Search.md]]
+  section "The session-search query language (HSS2)": the gap list, the key
+  catalogue, scopes, text operators, regular-expression rejection, the error
+  shape, and the design (one JSON catalogue, Rust parser, conformance
+  fixtures, no WebAssembly). The decisions it records are marked /Decision/
+  for the operator's review.
+- Catalogue: =webui/shared/src/lib/session-search-catalogue.json=, embedded
+  by the Rust crate and imported by the WebUI.
+- Parser: =crates/ah-search-query= (=parse=, =SessionQuery::parse=,
+  =QueryErrors::reports=). Tests: unit tests in =src/{catalogue,lex,text,values}.rs=,
+  =tests/session_query.rs=, =tests/conformance.rs=
+  (=conformance_fixtures_parse_as_expected=, over
+  =tests/fixtures/session_query_conformance.json=, 126 cases).
+- WebUI: =webui/shared/src/lib/session-search-query.ts= (parse, canonical
+  form, completion language with the scope keys first in the =?= menu);
+  =filter-language.ts= gains the =regex_unsupported= and =prefix_too_short=
+  codes and the offset of an unclosed quote. =session-search-query.test.ts=:
+  143 tests, including every conformance fixture; run with
+  =cd webui/shared && node ../../node_modules/vitest/vitest.mjs run src/lib/session-search-query.test.ts=.
+- The "One parser" deliverable stays open: the design implemented (one JSON
+  catalogue embedded by the Rust crate and imported by the WebUI, a Rust
+  parser for the hub and the CLI, the WebUI's TypeScript reading checked
+  against the same conformance fixtures, no WebAssembly) is neither of the
+  plan's two options, and the spec records it as a Proposed /Decision/
+  awaiting the operator.
+- 2026-12-03 review run (only =ah-search-query= built; disk exception
+  approved by the manager):
+  =scripts/run-test-suite.sh cargo nextest run -p ah-search-query=: exit 0,
+  40 tests passed, 0 skipped (24 unit, 15 in =tests/session_query.rs=, 1 in
+  =tests/conformance.rs=). The conformance test compares all 126 fixtures: a
+  copy of the fixture file with every case altered made it report
+  "126 cases differ". =cargo clippy -p ah-search-query --all-targets -- -D
+  warnings=: exit 0, no findings. vitest (=session-search-query=,
+  =filter-language=, =history-query=, =history-query-edit=,
+  =history-completion=): 5 files, 182 tests passed; =tsc --noEmit -p
+  webui/shared=: exit 0. Not run: the =milestone-lint= hook, which builds
+  =ah-cli= (disk).
+- Not done here: HSS3 (CLI wiring) and HSS4 (the search box) consume this;
+  the operator matrix needs the backend.
 *** Verification
 - test_name: query operator matrix against a seeded index
   description: Each key, sigil and a representative combination finds exactly the seeded sessions it should; =?key:= and =key:= parse identically.
