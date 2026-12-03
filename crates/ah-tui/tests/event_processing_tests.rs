@@ -95,6 +95,7 @@ mod event_processing_tests {
             activity: vec![],
             delivery_status: vec![],
             working_dir: None,
+            handle: None,
         };
 
         use ah_tui::view_model::{

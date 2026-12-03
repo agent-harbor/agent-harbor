@@ -31,8 +31,13 @@ function fakeMedia() {
   const media: CallMedia = {
     microphone,
     framesSent: () => 0,
-    mute: () => setMicrophone('muted'),
-    unmute: () => setMicrophone('live'),
+    // As media.ts does: muting changes only a live microphone, unmuting only a muted one.
+    mute: () => {
+      if (microphone() === 'live') setMicrophone('muted');
+    },
+    unmute: () => {
+      if (microphone() === 'muted') setMicrophone('live');
+    },
     close,
   };
   return {

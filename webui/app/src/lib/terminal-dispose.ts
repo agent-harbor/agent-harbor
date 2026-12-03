@@ -42,7 +42,11 @@ export function disposeTerminal(term: DisposableTerminal): void {
     return;
   }
   try {
-    term.write('', () => requestAnimationFrame(dispose));
+    // Checked again when the write lands: the window may be gone by then (a
+    // test environment torn down after the viewer unmounted).
+    term.write('', () =>
+      typeof requestAnimationFrame === 'function' ? requestAnimationFrame(dispose) : dispose(),
+    );
   } catch {
     dispose();
   }

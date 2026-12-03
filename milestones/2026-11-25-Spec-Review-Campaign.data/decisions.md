@@ -338,3 +338,7 @@ turns the new files into review bundles afterwards.
 - 2026-12-02 — Q-1112: the bootstrap trusted base is accounted for now.
 - 2026-12-02 — Q-1114: when two voice triggers fire, the earliest verified onset wins.
 - 2026-12-02 — Campaign commits carry only files under milestones/2026-11-25-Spec-Review-Campaign.data and the broker's brief; never repro.lock (coordinator). The stray repro.lock re-pin of d476d67261 is reverted.
+- 2026-12-02 — Q-1116: a session that hangs before its first request is reported as `awaiting_first_request` by the proxy.
+- 2026-12-02 — Q-1117: a prevented halt counts only when the stalled command or its exact re-run exits 0 (not the recommendation).
+- 2026-12-02 — Q-1118: a branch stays active in the AREQ ledger until it has landed.
+- 2026-12-02 — Q-1119: AREQ card numbers are allocated workspace-wide, and colliding cards are flagged.

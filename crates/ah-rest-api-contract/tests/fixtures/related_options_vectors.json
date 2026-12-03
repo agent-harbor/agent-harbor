@@ -1,0 +1,181 @@
+{
+  "about": "Shared test vectors for related options (specs/Agent-Feedback.md § Related options). Run by crates/ah-rest-api-contract/tests/related_options_vectors.rs and webui/shared/src/viewmodel/related-options.test.ts, so the server's rules and the WebUI's mirror of them cannot drift apart. `resolveError` is the exact refusal of the request; `availability` lists, for a set of chosen references, every reference that can be chosen beside them; each response is accepted (`ok`) or refused with the exact `error`.",
+  "requests": [
+    {
+      "name": "scope and store (the spec's example)",
+      "questions": [
+        {
+          "header": "Scope",
+          "question": "Where does the retry budget apply?",
+          "options": [
+            { "label": "Per run", "description": "No spec change." },
+            { "label": "Fleet-wide", "description": "Adds an FM-AREQ." }
+          ]
+        },
+        {
+          "header": "Store",
+          "question": "Where is the budget kept?",
+          "options": [
+            { "label": "In the RunSpec", "requires": "Scope: Per run" },
+            { "label": "On the hub", "requires": "Scope: Fleet-wide" }
+          ]
+        }
+      ],
+      "availability": [
+        { "chosen": [], "available": ["Scope: Per run", "Scope: Fleet-wide"] },
+        {
+          "chosen": ["Scope: Per run"],
+          "available": ["Scope: Per run", "Scope: Fleet-wide", "Store: In the RunSpec"]
+        },
+        {
+          "chosen": ["Scope: Fleet-wide"],
+          "available": ["Scope: Per run", "Scope: Fleet-wide", "Store: On the hub"]
+        }
+      ],
+      "responses": [
+        { "answers": { "Scope": ["Per run"], "Store": ["In the RunSpec"] }, "ok": true },
+        { "answers": { "Scope": ["Fleet-wide"] }, "ok": true },
+        {
+          "answers": { "Scope": ["Per run"], "Store": ["On the hub"] },
+          "error": "Store: On the hub requires Scope: Fleet-wide, which is not chosen"
+        },
+        {
+          "answers": { "Store": ["In the RunSpec"] },
+          "error": "Store: In the RunSpec requires Scope: Per run, which is not chosen"
+        },
+        {
+          "answers": { "Scope": ["Per run", "Fleet-wide"] },
+          "error": "Question Scope takes one answer"
+        },
+        { "answers": {}, "error": "A related-options response must answer at least one question" },
+        { "answers": { "Colour": ["Red"] }, "error": "Unknown question in answers: Colour" },
+        { "answers": { "Scope": ["Somewhere"] }, "error": "Unknown option in answers: Scope: Somewhere" }
+      ]
+    },
+    {
+      "name": "any one of a list will do",
+      "questions": [
+        {
+          "header": "Engine",
+          "question": "Which engine?",
+          "options": [{ "label": "SQLite" }, { "label": "Postgres" }, { "label": "None" }]
+        },
+        {
+          "header": "Backups",
+          "question": "Back up how?",
+          "multiSelect": true,
+          "options": [
+            { "label": "Snapshots", "requires": ["Engine: SQLite", "Engine: Postgres"] },
+            { "label": "WAL shipping", "requires": "Engine: Postgres" }
+          ]
+        }
+      ],
+      "availability": [
+        {
+          "chosen": ["Engine: SQLite"],
+          "available": ["Engine: SQLite", "Engine: Postgres", "Engine: None", "Backups: Snapshots"]
+        },
+        {
+          "chosen": ["Engine: Postgres"],
+          "available": [
+            "Engine: SQLite",
+            "Engine: Postgres",
+            "Engine: None",
+            "Backups: Snapshots",
+            "Backups: WAL shipping"
+          ]
+        }
+      ],
+      "responses": [
+        {
+          "answers": { "Engine": ["Postgres"], "Backups": ["Snapshots", "WAL shipping"] },
+          "ok": true
+        },
+        {
+          "answers": { "Engine": ["None"], "Backups": ["Snapshots"] },
+          "error": "Backups: Snapshots requires one of Engine: SQLite, Engine: Postgres, which is not chosen"
+        },
+        {
+          "answers": { "Engine": ["SQLite"], "Backups": ["Snapshots", "Snapshots"] },
+          "error": "Duplicate option in answers: Backups: Snapshots"
+        }
+      ]
+    },
+    {
+      "name": "a chain three questions deep",
+      "questions": [
+        { "header": "A", "question": "First?", "options": [{ "label": "yes" }, { "label": "no" }] },
+        {
+          "header": "B",
+          "question": "Second?",
+          "options": [{ "label": "deep", "requires": "A: yes" }]
+        },
+        {
+          "header": "C",
+          "question": "Third?",
+          "options": [{ "label": "deeper", "requires": "B: deep" }]
+        }
+      ],
+      "availability": [
+        { "chosen": ["A: yes"], "available": ["A: yes", "A: no", "B: deep"] },
+        { "chosen": ["A: yes", "B: deep"], "available": ["A: yes", "A: no", "B: deep", "C: deeper"] }
+      ],
+      "responses": [
+        { "answers": { "A": ["yes"], "B": ["deep"], "C": ["deeper"] }, "ok": true },
+        {
+          "answers": { "A": ["no"], "C": ["deeper"] },
+          "error": "C: deeper requires B: deep, which is not chosen"
+        }
+      ]
+    },
+    {
+      "name": "an option whose only requirement is impossible",
+      "questions": [
+        {
+          "header": "A",
+          "question": "?",
+          "options": [{ "label": "x" }, { "label": "y", "requires": "A: x" }]
+        }
+      ],
+      "resolveError": "Option A: y can never be chosen: no answer meets its requirement (A: x)"
+    },
+    {
+      "name": "impossibility that propagates through a chain",
+      "questions": [
+        {
+          "header": "A",
+          "question": "?",
+          "options": [{ "label": "x" }, { "label": "y", "requires": "A: x" }]
+        },
+        { "header": "B", "question": "?", "options": [{ "label": "z", "requires": "A: y" }] }
+      ],
+      "resolveError": "Option A: y can never be chosen: no answer meets its requirement (A: x)"
+    },
+    {
+      "name": "a reference to nothing",
+      "questions": [
+        { "header": "A", "question": "?", "options": [{ "label": "x", "requires": "B: y" }] }
+      ],
+      "resolveError": "Option A: x requires B: y, which is not an option of this request"
+    },
+    {
+      "name": "duplicate headers",
+      "questions": [
+        { "header": "A", "question": "?", "options": [{ "label": "x" }] },
+        { "header": "A", "question": "?", "options": [{ "label": "y" }] }
+      ],
+      "resolveError": "Duplicate question header: A"
+    },
+    {
+      "name": "five questions",
+      "questions": [
+        { "header": "A", "question": "?", "options": [{ "label": "x" }] },
+        { "header": "B", "question": "?", "options": [{ "label": "x" }] },
+        { "header": "C", "question": "?", "options": [{ "label": "x" }] },
+        { "header": "D", "question": "?", "options": [{ "label": "x" }] },
+        { "header": "E", "question": "?", "options": [{ "label": "x" }] }
+      ],
+      "resolveError": "A related-options request asks at most 4 questions"
+    }
+  ]
+}

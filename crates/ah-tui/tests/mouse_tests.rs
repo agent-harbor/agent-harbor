@@ -315,6 +315,7 @@ mod tests {
             activity: vec![],
             delivery_status: vec![],
             working_dir: None,
+            handle: None,
         };
 
         let metadata = TaskMetadataViewModel {

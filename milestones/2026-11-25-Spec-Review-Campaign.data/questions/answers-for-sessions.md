@@ -2111,3 +2111,35 @@ read` and the chrome title `No known input required`." For `control-center-error
   > Hits of different triggers within one utterance (one VAD segment) are one arbitration, and one utterance starts at most one session. The hub verifies the candidates in the order of their onsets; the first the verifier passes wins, and the others are dropped, their excerpts with them. A trigger word inside the winning excerpt is part of the request the winner receives.
 
   Gap record once decided: ledger `L-F4` (an integration test of the hub's arbitration).
+
+### Q-1116 — `awaiting_first_request` (2026-12-02)
+
+- Decision: a session that hangs before its first request is detected by the proxy and reported as `awaiting_first_request`, whatever the agent kind.
+- Applies to: Inbox entry `re053/new:4` (`questions/inbox/re053-new.md`), and the batch entries it reconciles: `d084/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Recommendation and drafted wording, verbatim from `Q-1116.md`: Option 1. HD-AREQ2 asks for detection whatever the cause, and the proxy is the only detector that sees every agent kind. Drafted wording for the table, a new first row: "| `awaiting_first_request` | none: the capture session was opened and no request followed | the agent is stuck at startup (a prompt, a login, a crash loop) |". In the paragraph after the table: "`awaiting_first_request`, like `turn_ended`, is a halt only in an unattended session."
+
+### Q-1118 — Active until landed (2026-12-02)
+
+- Decision: a branch stays active in the AREQ ledger until it has landed, even when its milestones are complete.
+- Applies to: Inbox entry `re053/new:6` (`questions/inbox/re053-new.md`), and the batch entries it reconciles: `d084/Q3`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Recommendation and drafted wording, verbatim from `Q-1118.md`: Option 1. Drafted wording for FM-AREQ43: "A branch is **active** while at least one milestones file declares it and has a milestone that is not completed, while a live session works on it, or while it holds an approved AREQ card that its repository's agentic mainline does not, until it lands or the operator withdraws the card."
+
+### Q-1119 — Workspace-wide numbers, flag (2026-12-02)
+
+- Decision: a proposed AREQ card takes the next free number of its namespace across every branch the ledger reads, and colliding cards are flagged.
+- Applies to: Inbox entry `re053/new:7` (`questions/inbox/re053-new.md`), and the batch entries it reconciles: `d084/Q4`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Recommendation and drafted wording, verbatim from `Q-1119.md`: Option 1. Drafted wording: "A proposed card takes the next free number of its namespace across every branch the ledger reads, its pending writes included. Two different cards with one id on two branches are a collision: the ledger lists both, flagged, and an approval of either waits until the one that lands second is renumbered at its merge."
+
+### Q-1117 — a prevented halt counts only when the stalled command succeeds (2026-12-02)
+
+- Decision: option 1, not the recommendation. An anti-halting incident is confirmed only by the stalled command
+  exiting 0, or by a re-run of it (same executable and arguments) started after the conclusion exiting 0. Nothing
+  else counts as a prevented halt; there is no second "activity resumed" count in the metric.
+- Applies to: Inbox entry `re053/new:5` (`questions/inbox/re053-new.md`), and the batch entries it reconciles: `d084/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. `Agent-Anti-Halting.md` and `Prevented-Halts-Metric.md`.
+- Drafted wording (Agent-Anti-Halting.md):
+
+  > The incident is **confirmed** by the stalled command exiting 0, or by a command the agent started after the
+  > conclusion with the same executable and arguments exiting 0. Any other recovery, such as a different command
+  > exiting 0 or a file written, leaves the incident open and is not a prevented halt.
+
+  and Prevented-Halts-Metric.md: "Only `AntiHaltingResumeConfirmed` counts as a prevented halt."
