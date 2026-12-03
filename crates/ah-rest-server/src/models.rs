@@ -4611,8 +4611,28 @@ impl DatabaseSessionStore {
             );
         }
         self.event_observers.notify(session_id, &event);
+        if is_terminal_status_event(&event) {
+            self.release_ended_session_events(session_id).await;
+        }
 
         Ok(true)
+    }
+
+    /// Under the append lock, after a session's terminal status is stored
+    /// and broadcast (HF-mem2): its in-memory history is dropped (durable
+    /// history answers its reads, and an append after it seeds the entry
+    /// again: [`Self::seed_event_cache_for_append`]), and so is its
+    /// broadcaster, unless someone is subscribed to it. Only when events are
+    /// durable in SQLite: otherwise the cache is the history.
+    async fn release_ended_session_events(&self, session_id: &str) {
+        if !self.event_storage_policy.writes_to_sqlite() {
+            return;
+        }
+        self.events.write().await.remove(session_id);
+        let mut broadcasters = self.broadcasters.write().await;
+        if broadcasters.get(session_id).is_some_and(|sender| sender.receiver_count() == 0) {
+            broadcasters.remove(session_id);
+        }
     }
 
     /// Broadcast an event whose durable/cache projections are already
@@ -10336,6 +10356,9 @@ mod tests {
             result??;
         }
 
+        // The cache before the end: the terminal status releases it (HF-mem2).
+        let cached_events = store.cached_session_events(&session_id).await;
+
         // A terminal event flushes buffered AHR frames before reconstruction.
         store
             .add_session_event(
@@ -10356,11 +10379,11 @@ mod tests {
         let ahr_events = crate::ahr_events::reconstruct_session_events(
             &crate::ahr_events::events_ahr_path(tmp.path(), &session_id),
         )?;
-        let cached_events = store.cached_session_events(&session_id).await;
 
         assert_eq!(durable_events.len(), PRODUCER_COUNT + 2);
         assert_eq!(
-            durable_events, cached_events,
+            durable_events[..PRODUCER_COUNT + 1],
+            cached_events[..],
             "the cache and durable sequence must share one producer order"
         );
         assert_eq!(
@@ -10911,8 +10934,9 @@ mod tests {
             .await?;
 
         let after = DatabaseSessionStore::new(Arc::clone(&db));
-        let completed = SessionEvent::status(SessionStatus::Completed, 2_000);
-        after.push_event(&id, completed.clone()).await?;
+        // Not a terminal status: the end releases the entry (HF-mem2).
+        let appended = SessionEvent::status(SessionStatus::Running, 2_000);
+        after.push_event(&id, appended.clone()).await?;
 
         let durable = after.load_session_events_from_sqlite(&id).await?;
         let cached = after.cached_session_events(&id).await;
@@ -10921,12 +10945,8 @@ mod tests {
             durable.len(),
             cached.len()
         ))?;
-        assert_eq!(
-            durable.last(),
-            Some(&completed),
-            "the completion is appended"
-        );
-        assert!(durable.len() >= 2, "running, then the completion");
+        assert_eq!(durable.last(), Some(&appended), "the event is appended");
+        assert!(durable.len() >= 2, "running, then the appended event");
         assert_eq!(
             cached, durable,
             "the appending store's entry is the whole history, so the append was numbered after it"
@@ -10965,6 +10985,93 @@ mod tests {
         assert!(
             !cached.contains_key(&foreign),
             "the other session is not added"
+        );
+        Ok(())
+    }
+
+    /// HF-mem2: a session's terminal status drops its in-memory history and
+    /// its unsubscribed broadcaster; reads answer from durable history, and
+    /// an append after the end is numbered after that history.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_ended_session_keeps_no_history_in_memory() -> anyhow::Result<()> {
+        let mut log = TestLog::new("hf-mem2-ended-session-released")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let id = store.create_session(&test_request(None)).await?.pop().expect("session id");
+        store
+            .push_event(&id, SessionEvent::status(SessionStatus::Running, 1_000))
+            .await?;
+        assert!(
+            store.events.read().await.contains_key(&id),
+            "a running session is cached"
+        );
+        store
+            .push_event(&id, SessionEvent::status(SessionStatus::Completed, 2_000))
+            .await?;
+
+        let cached = store.events.read().await.contains_key(&id);
+        let broadcaster = store.broadcasters.read().await.contains_key(&id);
+        log.record(format!(
+            "after the end: cached {cached}, broadcaster {broadcaster}"
+        ))?;
+        assert!(
+            !cached,
+            "the ended session's history is dropped from memory"
+        );
+        assert!(
+            !broadcaster,
+            "its broadcaster, with no subscriber, is dropped"
+        );
+        assert!(
+            statuses(&store.get_session_events(&id).await?)
+                .ends_with(&[SessionStatus::Running, SessionStatus::Completed]),
+            "a read answers the durable history"
+        );
+        assert!(
+            !store.events.read().await.contains_key(&id),
+            "and does not cache it"
+        );
+
+        let resumed = SessionEvent::status(SessionStatus::Running, 3_000);
+        store.push_event(&id, resumed.clone()).await?;
+        let durable = store.load_session_events_from_sqlite(&id).await?;
+        assert_eq!(durable.last(), Some(&resumed));
+        assert_eq!(
+            store.cached_session_events(&id).await,
+            durable,
+            "an append after the end is numbered after the durable history"
+        );
+        Ok(())
+    }
+
+    /// HF-mem2: a subscribed broadcaster outlives the session's end, and its
+    /// subscriber receives the terminal status.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_subscribed_broadcaster_outlives_the_end() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let id = store.create_session(&test_request(None)).await?.pop().expect("session id");
+        let mut receiver = store.subscribe_session_events(&id).await.expect("a broadcaster");
+        let completed = SessionEvent::status(SessionStatus::Completed, 2_000);
+        store.push_event(&id, completed.clone()).await?;
+        assert!(
+            store.broadcasters.read().await.contains_key(&id),
+            "a subscriber keeps it"
+        );
+        assert!(
+            !store.events.read().await.contains_key(&id),
+            "the history is still dropped"
+        );
+        let mut received = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            received.push(event);
+        }
+        assert_eq!(
+            received.last(),
+            Some(&completed),
+            "the subscriber saw the end"
         );
         Ok(())
     }

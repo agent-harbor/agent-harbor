@@ -54,7 +54,10 @@ export default function App() {
     <MetaProvider>
       <Title>Agent Harbor</Title>
       <Meta name="description" content="Create and manage AI agent coding sessions" />
-      <Meta name="viewport" content="width=device-width, initial-scale=1.0" />
+      <Meta
+        name="viewport"
+        content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
+      />
       {/*
         Outermost application boundary. It wraps the providers too, not just the
         router: a provider that reads the API during setup can throw as readily
