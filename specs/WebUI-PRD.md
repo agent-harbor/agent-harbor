@@ -159,76 +159,34 @@ details page.
 
 ### WUI-PHONE-AREQ1: The shell on a phone
 
-_Approved 2026-12-02 by ZK (Phone-PWA PHN-M1, "a narrow-screen layout of the
-shell's navigation"; revised after ux-home's review, together with the
-Design Brief's `phone` review group; relayed by voice-mgr). The on-screen
-keyboard bullet and its observation: approved 2026-12-03 by ZK (call-surfaces
-q7: a live call's compact bar stays above the keyboard, its microphone state a
-mute toggle)._
+_☐ Proposed 2026-12-01 (Phone-PWA PHN-M1, "a narrow-screen layout of the
+shell's navigation"), approval pending._
 
 The shell's narrow widths are already specified: the sidebars show one at a
 time below 808 px and open as full-screen overlays below 584 px
 ([top-bar.md](Design-System/WebUI/top-bar.md) TOP-69, WUI-SH-12), and the bar
 hides the workspace name and Open in IDE below 640 px (TOP-40). A phone, and
-the installed app of [Phone-PWA.md](Phone-PWA.md) in particular, adds the
-following. Their design rules are in the Design System (top-bar.md TOP-70 to
-TOP-72, status-bar.md STAT-29, Design-System.md § Touch targets and safe
-areas).
+the installed app of [Phone-PWA.md](Phone-PWA.md) in particular, adds:
 
 - **Safe areas.** The installed app runs edge to edge
   (`<meta name="viewport" content="…, viewport-fit=cover">`), so the top bar
-  keeps clear of the notch and the status bar by `env(safe-area-inset-top)`.
-  The bottom band (TDP-AREQ21: call bar, running-items line, status bar) pads
-  its last row by `env(safe-area-inset-bottom)`, once for the band; toasts
-  placed bottom-right (POP-27) sit above the band; the install banner and a
-  full-screen overlay's last row pad their own bottom the same way. Held
-  sideways, the top bar, the bottom band and a sidebar overlay also pad their
-  sides by `env(safe-area-inset-left)` and `env(safe-area-inset-right)`; the
-  content panels inherit that and do not repeat it. In a browser tab the insets
-  are zero and nothing changes.
+  keeps clear of the notch and the status bar, and anything fixed to the bottom
+  (the status bar, the install banner, an overlay's last row) keeps clear of the
+  home indicator, by `env(safe-area-inset-*)` padding. In a browser tab the
+  insets are zero and nothing changes.
 - **Touch targets.** On a touch screen (`pointer: coarse`) every control in the
-  top bar, the bottom band, a sidebar overlay, a dialog or popup (POP), and the
-  question and feedback forms (TDP-AREQ22, TDP-AREQ26) has a hit area of at
-  least 44 × 44 px (the `--touch-target` token), as Apple's Human Interface
-  Guidelines and WCAG 2.5.5 ask; the drawn icon keeps its size and only the hit
-  area grows. Hit areas never overlap: where the controls do not fit at 44 px,
-  the lowest-priority ones move into the bar's overflow menu in TOP-40's
-  narrowing order, rather than shrinking. On a touch screen the status bar and
-  the running-items line are 44 px tall. With a mouse, nothing changes.
-- **The on-screen keyboard.** The viewport resizes for it
-  (`interactive-widget=resizes-content` in the viewport meta), and the shell
-  follows the visual viewport (`window.visualViewport`): while the keyboard is
-  up, the bottom band (the status bar and its rows) hides, so the field being
-  typed into keeps the room. A live call's bar is the exception: it stays on
-  the keyboard's top edge in its compact form
-  ([WCALL-AREQ4](#wcall-areq4-the-call-panel-and-the-call-bar-that-follows-the-user-statusproposed)),
-  its controls 44 px tall like the other touch targets, and fits at 320 px
-  wide.
-- **No sideways scrolling.** At 320 px wide (WCAG 2.2 1.4.10 Reflow; also a
-  360 px phone with larger text) the page never scrolls sideways; only content
-  that is wide by nature (a diff, a terminal) scrolls inside its own panel.
-- **Touch only.** No action depends on hover, a drag or a double tap; anything
-  shown on hover is also reachable by a tap (as WCALL-AREQ10). The focus ring
-  is the shared token (3 px), not restyled for touch.
+  top bar, the status bar and a sidebar overlay has a hit area of at least
+  44 × 44 px, as Apple's Human Interface Guidelines and WCAG 2.5.5 ask; the
+  drawn icon keeps its size and the hit area grows around it. With a mouse,
+  nothing changes.
+- **No sideways scrolling.** At 360 px wide (the narrowest common phone) the
+  page never scrolls sideways; only content that is wide by nature (a diff, a
+  terminal) scrolls inside its own panel.
 - _Observed by:_ Playwright on the Pixel 7 and iPhone 13 profiles of the phone
-  suite:
-  - at 320 px and at each profile's own width, the document is no wider than
-    the viewport on the home, task-details, notes and settings pages, also with
-    a sidebar overlay open and with a question form open;
-  - each control of the top bar, the bottom band and an open overlay has a box
-    of at least 44 px, and no two boxes overlap;
-  - a sidebar toggle opens its overlay and Escape closes it;
-  - the viewport meta has `viewport-fit=cover` and
-    `interactive-widget=resizes-content`;
-  - with simulated insets, the bands are padded once;
-  - with a simulated keyboard (a reduced visual viewport, 360 × 640) the
-    bottom band is hidden, and during a live call the compact call bar shows
-    above the keyboard with the microphone toggle muting and unmuting and Hang
-    up last.
-    Storybook stories at 390 × 844 and 412 × 915 of the home, task-details, notes
-    and settings pages, over stand-ins with no network, show the safe-area
-    padding by setting `--safe-area-inset-*` in the story; their ids are listed
-    in the WebUI Design Brief's `phone` review group.
+  suite: the document is no wider than the viewport on the home, task-details,
+  notes and settings pages; each top-bar control's box is at least 44 px; a
+  sidebar toggle opens its overlay and Escape closes it; the viewport meta has
+  `viewport-fit=cover`.
 
 <a id="home-the-conversation-page"></a>
 
@@ -365,53 +323,6 @@ progress)").
   following the inbox rank and stable within the minute and under the
   pointer); a parity test that the home page and the task-details page render
   the same sidebar DOM for the same services.
-
-**How the tree stays current** (_amendment from OBS-M16, the operator's
-request-volume review, 2026-12-01; proposed_). The review found the sidebar
-re-reading `GET /api/v1/manager/conversations`, `GET /api/v1/initiatives` and
-`GET /api/v1/sessions` every 5 s while visible (`HOME_POLL_MS`): 363 reads in
-ten minutes. The sidebar now follows the
-[session lifecycle feed](REST-Service/API.md#session-lifecycle-feed-federated-remote-daemon-m2):
-
-- The session list is read once when the sidebar is shown, and again on
-  `resync`. Each `lifecycle` frame is applied to the session rows in place,
-  through the tree that is reconciled by id, so scroll, focus and expansion
-  stay. A frame that names a session the tree does not hold is followed,
-  300 ms later and together with the others named meanwhile, by a read of that
-  one session (`GET /api/v1/sessions/{id}`) and one read of conversations and
-  initiatives, since the session may belong to a plan or a conversation's fork.
-  More than 20 such sessions at once re-read the list instead.
-- Conversations and initiatives have no feed. They are read on the shared
-  backed-off poll at its slow rates: every 15 s while shown (`POLL_IDLE_MS`),
-  and a tick every 30 s while hidden (`POLL_HIDDEN_MS`) that reads nothing.
-- When the feed is unavailable (501 from a server that keeps no journal, a
-  refusal, a network error, a stream that drops and cannot be reopened), the
-  sessions join that slow poll. The feed is retried meanwhile, with a doubling
-  delay with 20 % jitter: from 2 s to 60 s, or from 60 s to 10 min after a
-  501 answer. A stream that had been up for 30 s and drops is reopened after
-  1 s, from its cursor, and the sessions are not polled meanwhile.
-- A hidden tab reads nothing, as before. Its stream stays open and its frames
-  are applied; a stream dropped while hidden is reopened from its cursor when
-  a tab is shown again, and the reads that waited (a `resync`, a session to
-  look up) run then.
-- Browsers allow about six HTTP/1.1 connections per origin across all tabs,
-  and a hub reached over plain HTTP (a local daemon, a load balancer without
-  TLS) speaks HTTP/1.1. So one tab of the browser holds the stream and relays
-  its frames to the others on a `BroadcastChannel`. The owner is elected with
-  a Web Lock; when it closes, the next tab takes the lock and reconnects from
-  the last relayed cursor. A browser without Web Locks or `BroadcastChannel`
-  opens one stream per tab.
-
-In ten minutes, shown, the sidebar now sends 41 reads of conversations, 41 of
-initiatives and 1 of the session list with the feed up (plus one session read
-per new session), and 41 of each with the feed down.
-
-- _Observed by:_ `components/sidebar/__tests__/sidebar-request-budget.test.ts`
-  (the requests over ten minutes on a fake clock, with the feed up, down and
-  absent, and while hidden); `lib/__tests__/session-lifecycle-feed.test.ts` (the
-  retry, the resume cursor, and the cross-tab owner and relay); the
-  `LiveLifecycle` story and a View test where a session appears, changes
-  status and ends from the stand-in feed's frames.
 
 <a id="whome-areq3-a-full-screen-button-expands-the-sidebar-into-the-current-dashboard-page"></a>
 
@@ -3006,36 +2917,64 @@ scope always a host.
   handle and no placeholder, and never its raw id as a "handle". A superseded
   handle is shown struck through with a title that says the session no longer
   holds it.
+- _Amended 2026-11-30 (operator, relayed by agent-upgrades):_ the session
+  names on every surface match the fleet's tmux window names. A session
+  holding a handle is titled by it. The narrow sidebar row shows only the
+  handle's `name`, which is the window name (for example
+  `session-handles@agent-upgrades`). It never truncates that name and wraps it
+  instead. The host and the session's old title are in the row's tooltip. The
+  dashboard's session cards, the task page header and the inbox item title
+  show the full `display`. A session with no handle keeps today's title: the
+  description, else the derived title. A superseded handle is not the
+  session's name, so it titles nothing. It is shown struck through as before.
+  This replaces the 2026-11-19 rules below that kept the description as the
+  title and put the handle only in a tooltip or the meta line.
 - _Full or short:_ SH-AREQ6 has the full form shown when the viewer can see
   sessions of more than one scope, and a short form otherwise. The page shows
-  the full `display` always until the hub names the short form on the wire
-  (not built).
-- _Task details page:_ the handle is a monospace chip beside the branch name in
-  the top row of the progress popup the pie opens (since 2026-11-18, when the
-  header's info row went; Header model and TDP-AREQ19, a default the operator
-  may revise), with a copy button (`aria-label` "Copy handle <handle>") and the
-  full handle as its text, never truncated in the middle. The page title and
-  the breadcrumb's title stay as they are. The chip follows the focused
-  session.
-- _Session list and cards:_ the sidebar's session rows carry the handle in
-  their title's tooltip (the operator, 2026-11-19: a sidebar row shows only its
-  pie, its title and its sub-session count); the dashboard's session cards
-  show it first in the meta line. A long handle truncates at its end with the
-  whole handle in the `title` attribute. The description stays the title.
+  the full `display` on the wide surfaces above and the name part in the
+  sidebar, by the operator's rule of 2026-11-30.
+- _Task details page:_ the breadcrumb's title is the focused session's full
+  handle, with the prompt's title in its tooltip (2026-11-30). The handle is
+  also a monospace chip in the status bar, with a copy button (`aria-label`
+  "Copy handle <handle>") and the full handle as its text, never truncated in
+  the middle. The chip follows the focused session.
+- _Session list and cards:_ a sidebar session row shows only its pie, its
+  title and its sub-session count (the operator, 2026-11-19). Its title is the
+  handle's name, wrapped and never truncated, with the full handle and the old
+  title in its tooltip (2026-11-30). A dashboard session card is titled by the
+  full handle, with the prompt or description in the title's tooltip. Its meta
+  line shows the handle only when it is superseded.
+- _Inbox:_ an inbox item is titled by its session's full handle, with the
+  server's `label` in its tooltip (2026-11-30).
 - _Sidebar rows and the server:_ a row shows its handle when its record carries
   one. `GET /tasks/{id}/sessions` does not carry `handle` yet, so on a task
   route only the focused session's row shows it; on a standalone session route,
   whose graph is built from `GET /sessions`, every row does.
+- _Renames while the sidebar is open (2026-12-03):_ the sidebar reads the
+  sessions once and then follows the lifecycle feed (OBS-M16). The server
+  publishes a rename as a `session_status_changed` frame with the status
+  unchanged and the new `handle` (`specs/REST-Service/API.md` § Session
+  Lifecycle Feed; `PATCH /api/v1/sessions/{id}` and the hub following a
+  daemon's rename, SH-AREQ8), and the row takes the frame's handle, in place
+  and without reading the session again. A frame without a handle keeps the
+  row's (agent-upgrades and ux-home, 2026-12-03). Test:
+  `sh_areq8_renames_a_row_from_the_frame_without_a_read` in
+  `workspace-sidebar.test.tsx`.
 - _Search (not built):_ the sidebar search matching a handle (a substring of the
   display, or a `handle:` filter of the history query) needs the history query
   to know the field; it is open.
-- _Test:_ `wsid_areq1_*` in `webui/shared/src/lib/session-handle.test.ts`
-  (display as sent, child, superseded, none), `SessionCard.test.tsx` (card),
+- _Test:_ `wsid_areq1_*` and `sh_areq6_*` in
+  `webui/shared/src/lib/session-handle.test.ts` (display as sent, child,
+  superseded, none, name part, title choice), `sh_areq6_*` in
+  `webui/shared/src/viewmodel/inbox-vm.test.ts` (inbox title),
+  `SessionCard.test.tsx` (card title),
   `SessionHandleChip.test.tsx` (chip and copy), `TaskListItem.test.tsx` (row),
   `task-details-session-resolution-vm.test.ts` (standalone graph) and
-  `stand-ins/__tests__/task-details.test.tsx` (the page: chip and focused row, none
-  without a handle). End to end against a real hub: open a session whose
-  `GET /sessions/{id}` carries `handle` and read the chip.
+  `stand-ins/__tests__/task-details.test.tsx` (the page: header title, chip and
+  the sidebar row's name, none without a handle). Storybook: the
+  `NamedSession` and `SupersededHandle` stories of `Pages/TaskDetails`. End
+  to end against a real hub: open a session whose `GET /sessions/{id}`
+  carries `handle` and read the header and the chip.
 - _Depends on:_ SH-AREQ6 (landed on `agents` in 179b4ed2d).
 
 ### Health Page (Electron only) `(proposed)`
@@ -3488,10 +3427,11 @@ open: the labs page's "open in N tabs" notice is not carried over.
 ### WCALL-AREQ4: The call panel, and the call bar that follows the user `[status:proposed]`
 
 Answering opens the **call panel**. It takes the right sidebar's place on
-pages that have one (the sidebar's contents return when the panel closes or
-collapses into the call bar), and is an overlay of the same width on pages that
-don't; below the narrow breakpoint it is `/calls/{id}`'s full-size layout
-(WCALL-AREQ7). It shows:
+pages that show one (the sidebar's contents stay loaded, and return when the
+panel closes or collapses into the call bar), and is an overlay at the right on
+pages that don't, including a page whose right sidebar the user hid: opening
+the panel does not change the user's sidebar choice. Below the narrow
+breakpoint it is `/calls/{id}`'s full-size layout (WCALL-AREQ7). It shows:
 
 - the call state, in Voice-Channel.md's states (connecting, listening, you're
   speaking, thinking, speaking, interrupted, reconnecting, ended, error), and
@@ -3519,6 +3459,9 @@ since the answer, **Hang up** and a control that reopens the panel. The status
 bar stays one row. Toasts placed bottom-right (POP-27) sit above the band's top
 row. A reload or a closed tab ends the call (`client_closed`); its
 record and its verdict are still written.
+
+_WCALL-AREQ4's placement on a page with a hidden right sidebar or none: approved 2026-12-02 by ZK
+(call-surfaces q6)._
 
 ### WCALL-AREQ5: After the call, the verdict is reviewed `[status:proposed]`
 

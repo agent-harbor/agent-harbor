@@ -800,13 +800,7 @@ async fn install_for(state: &AppState, tenant: &str) -> anyhow::Result<()> {
                 ManagerAcpAgentKind::ClaudeCodeAcp => {
                     (ManagerAgent::ClaudeCodeAcp, Mechanism::ProxyFedBaseline)
                 }
-                ManagerAcpAgentKind::Agy => {
-                    // ☐ agy's ForkConversation agent is not built (M15).
-                    anyhow::bail!(
-                        "the Manager's ACP mode runs agy through its in-process fork, which is \
-                         not built yet"
-                    )
-                }
+                ManagerAcpAgentKind::Agy => (ManagerAgent::Agy, Mechanism::AgyInProcessFork),
             };
             let acp_host = acp_host(state, choice, spawn, kind, &command)?;
             (

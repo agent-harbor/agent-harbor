@@ -11007,6 +11007,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::RegisterNativeWatchSubscriber(_) => "RegisterNativeWatchSubscriber",
         TaskManagerMessage::NativeWatchVerdict(_) => "NativeWatchVerdict",
         TaskManagerMessage::NativeFilesChanged(_) => "NativeFilesChanged",
+        TaskManagerMessage::EventsAcknowledged(_) => "EventsAcknowledged",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
         TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
     }
@@ -11983,7 +11984,8 @@ async fn handle_recorder_connection(
                 | TaskManagerMessage::SessionControlAck(_)
                 | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
                 | TaskManagerMessage::NativeWatchVerdict(_)
-                | TaskManagerMessage::NativeFilesChanged(_),
+                | TaskManagerMessage::NativeFilesChanged(_)
+                | TaskManagerMessage::EventsAcknowledged(_),
             ) => {
                 // Acknowledgements of session-socket commands travel between a
                 // recorder and its followers only.

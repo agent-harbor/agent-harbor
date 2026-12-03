@@ -3890,6 +3890,11 @@ pub struct InboxResponse {
     /// without being listed. Absent when zero.
     #[serde(default, skip_serializing_if = "is_zero_count")]
     pub unknown: u64,
+    /// The cursor named by `?cursor=<name>`, where it is and where the next
+    /// presses go (`specs/REST-Service/API.md` § "Inbox cursors"). Absent
+    /// without the parameter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<crate::InboxCursorPosition>,
 }
 
 /// `GET /api/v1/inbox`'s `backfill`: the sessions whose wait state is
@@ -13843,6 +13848,37 @@ pub struct RespondToFeedbackRequest {
     /// Optional user comment submitted with the response.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+}
+
+/// Request body of `POST /api/v1/sessions/{id}/permissions/{req_id}`: the
+/// answer to the permission gate `req_id` the session is held on
+/// (`specs/REST-Service/API.md` § Answer a held question, the proposed
+/// amendment of 2026-11-30).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct RunningAgentPermissionRequest {
+    /// `true` chooses the gate's allow-once option (or another that allows),
+    /// `false` its reject-once option (or another that rejects).
+    pub allow: bool,
+}
+
+/// Response body of `POST /api/v1/sessions/{id}/permissions/{req_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct RunningAgentPermissionResponse {
+    pub session_id: String,
+    pub req_id: String,
+    pub allow: bool,
+    /// Whether the session's recorder (or the feedback request) took the
+    /// answer.
+    pub accepted: bool,
+    /// Why nothing took the answer, when `accepted` is `false`:
+    /// `question_not_held` or `no_recorder`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// A sentence for the person who answered, beside `reason`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 impl RespondToFeedbackRequest {

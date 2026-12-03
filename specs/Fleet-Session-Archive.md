@@ -692,7 +692,10 @@ for each session file:
       (the `issued_svids` row) as a claim. The token names no session, and
       it has the same lifetime as a recording-upload token.
     - The tenant middleware accepts a `session_import` token on
-      `POST /api/v1/sessions/import`, and on the append and finalize routes
+      `POST /api/v1/sessions/import`, on the read-only
+      `POST /api/v1/sessions/import/held`, which looks keys up only under
+      the token's executor ("Which of a host's sessions the server holds"
+      below; operator, 2026-12-02, relayed by agent-upgrades), and on the append and finalize routes
       of a session under recording generations whose `imported_sessions`
       row has the token's executor id as `origin_node` and the token's
       organization. Every other route refuses it.
@@ -1004,6 +1007,70 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
     2026-12-01): it runs on the server's host, by whoever may read that
     host's key storage. A database without the table (no import yet)
     prints no rows and a zero total.
+- **Which of a host's sessions the server holds** (HSS1). The census above
+  is aggregate and runs on the server's host only. A host also needs to know,
+  for each of its own sessions, whether the server holds it as it is now. That
+  is a per-key question, and the route below answers it.
+  - **Requirement (operator, 2026-12-02, relayed by agent-upgrades).** The server answers, read-only and
+    in bounded batches, which import keys it holds, and with which
+    native-file values and upload state. A key is
+    `(origin_node, agent, native_session_id)`. It reads only
+    `imported_sessions` and the recording index, never a recording. _Why:_ every other read of a session loads its recording,
+    which on the memory-bound fleet hub costs a full decode per session.
+    _Observed by:_ `ah session import --count` on a host, and the tests
+    `session_import_held_api` (ah-rest-server) and `session_import_count`
+    (ah-cli).
+  - **It does not replace the census.** The census stays local to the
+    server's host and aggregate, with no REST route (the 2026-12-01 decision
+    stands). This route answers per key, only for keys the caller names, at
+    most 500 per request, and only under the caller's own origin node.
+  - **Route.** `POST /api/v1/sessions/import/held`. It is a `POST` because a
+    batch of keys does not fit a URL. It writes nothing and repeating it
+    changes nothing. The body has `device_id`, read exactly as the
+    registration reads it, and `sessions`, a list of
+    `{"agent": "<agent>", "native_session_id": "<id>"}`.
+  - **Identity, authentication and tenant.** As the registration's
+    ("Registration" above): the same credentials are accepted, a
+    `session_import` token included, with the same tenant, and the origin
+    node is derived the same way. With a token it is the token's executor.
+    With another credential on a single-user server it is the request's
+    `device_id`, scoped as self-enrollment scopes it. A multi-tenant server
+    accepts only the token. The caller names no origin node. A token asks
+    only about its own executor's keys, in its own tenant, and learns only
+    the values its registrations are answered with. A single-user server's
+    owner names a device, as the registration lets it, and holds every
+    session on that server anyway. Native ids and paths are the host's own
+    business, and the question is per host.
+    No owner filter is applied: on a multi-tenant server any token for
+    executor X in organization O sees X's keys whoever owns them, exactly
+    as the registration answers them. Decided for the single-owner fleet
+    (agent-upgrades, 2026-12-03; the operator may overrule): a host's
+    import keys describe the host, not a user, and the fleet has one owner.
+    A multi-tenant hosted deployment revisits it
+    ([issue](../issues/2026-12-03-the-held-sessions-lookup-applies-no-owner-filter-on-a-multi-tenant-server.org)).
+  - **Bound.** At most 500 keys per request
+    (`SESSION_IMPORT_HELD_MAX_KEYS`); a larger batch is refused with `400`,
+    which names the bound. Each key is one lookup by the table's unique key
+    `(org_id, origin_node, agent, native_session_id)` and one by the
+    recording index's primary key, so a request costs at most 1,000 point
+    lookups whatever the size of the archive. The answer carries no session
+    content: it is the values the registration already answers. So it is not
+    charged to a read budget, as the registration is not.
+  - **Response.**
+    `{"origin_node": "<node>", "sessions": [ … ]}`, one entry per key, in
+    request order. Each entry has `agent`, `native_session_id` and `held`.
+    A held entry adds the following:
+    - `session_id`, `converter_version`, `native_len`, `native_sha256` and
+      `recording_generation`, as stored;
+    - `acknowledged_seq` and `finalized`, from the recording index. A key
+      with no index row reports `0` and `false`.
+
+    A held session whose recording is not finalized is registered with its
+    upload unfinished: a killed run, or an append registered but not yet
+    finalized.
+
+  - **Not a recording read.** A session whose `events.ahr` is missing or
+    unreadable is answered from its rows alone.
 
 ## 4. Index
 
@@ -1065,7 +1132,15 @@ stores, searches and excerpts entries).
   records keep 2 KiB; the text left out is counted in the turn. An entry
   holds at most 16 MiB of turn text (`SESSION_INDEX_MAX_TEXT_BYTES`); events
   past it count as indexed, keep their URLs and metadata, and mark the entry
-  truncated. The blind index holds every distinct character 3-gram of the
+  truncated. An entry lists at most 4,096 URLs (`SESSION_INDEX_MAX_URLS`). A
+  rebuild holds no more of a recording than the entry keeps, however long the
+  recording is: the turns within the text bound, at most that many URLs, and
+  of the events past the bound only the newest one's position
+  (`IndexAccumulator` in `crates/ah-rest-server/src/session_index.rs`). It
+  used to hold an empty turn per event past the bound and every distinct URL,
+  which grew a daemon past 5 GB on an 11.6 GB recording; killed before it
+  wrote the entry, every later daemon started the same rebuild
+  (`issues/2026-12-03-a-session-index-rebuild-of-a-very-long-recording-grows-without-bound.org`). The blind index holds every distinct character 3-gram of the
   entry's words (at most 262,144) and every distinct word (at most 65,536), so
   any word of any turn is a candidate; the chat history's own builder stops
   after the first 4,096 words.

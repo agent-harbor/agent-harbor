@@ -3388,8 +3388,9 @@ data: {"epoch":"3f6c2a9d1e0b4c77","seq":2,"left":["01HVZ6K9T1N8S6M3V3Q3F0X5B7@17
 
 > **Status:** ✓ FES-AREQ11 and the cursor contract below approved by the
 > operator, 2026-11-26. The latency mechanism in § Fast Next and Prev is ☐
-> proposed, awaiting operator approval. Not implemented yet: FES-M13 of
-> `milestones/2026-11-03-Front-End-Surfaces.milestones.org` builds it. It gives
+> proposed, awaiting operator approval, and so are the clarifications marked
+> ☐ below (FES-M13, 2026-11-27). Being implemented on branch `fes-m13` (FES-M13
+> of `milestones/2026-11-03-Front-End-Surfaces.milestones.org`); not landed. It gives
 > the shared cursor of [Inbox-Prioritization.md § CLI and Streaming](../Inbox-Prioritization.md#cli-and-streaming)
 > ("server state per user: the item it is on and the items it visited") a wire
 > contract, so that every front-end walks the inbox with one cursor.
@@ -3438,21 +3439,80 @@ it survives a restart. Serves: FES-AREQ11.
   not the item the cursor is on, and pushes the item it was on onto the visited
   stack. With no other item waiting the cursor is unchanged and `item` is
   `null`.
+  - ☐ Clarification (proposed, FES-M13, 2026-11-27): "not the item the cursor
+    is on" is read as "neither the item the cursor is on nor one visited in
+    the current lap". Read literally, three items A, B, C walk A, B, A, so
+    Next could never reach C while the operator views items without answering
+    them. When every listed item has been visited in the lap, `next` starts a
+    new lap at the top of the order. An item that enters the inbox ahead of
+    the walk is visited next.
 - `prev` pops the visited stack to the most recent item that is still listed,
   skipping and discarding items that left the inbox (answered, dismissed, their
   session deleted). At the first item, with nothing left on the stack, Prev
   past the start wraps to the last item of the order (operator, 2026-11-27,
   confirmed 2026-11-30).
   With no item at all, `item` is `null`.
+  - ☐ Clarification (proposed, FES-M13, 2026-11-27): with nothing left on the
+    stack, `prev` steps one place back in the order from wherever the cursor
+    is, so the wrap from the first item to the last is the case at the top.
+    A cursor never moved, or on nothing, goes to the last item. The item
+    `prev` leaves is not pushed: Next from the item `prev` landed on goes
+    forward again. When the only item listed is the one the cursor is on,
+    `prev` is unchanged and `item` is `null`, as `next` is. The stack keeps the
+    256 most recent items; Prev past them steps back through the order.
 - An item that leaves the inbox stays on no cursor: a cursor on it moves to
-  nothing, and the next `next` starts from the top of the order.
+  nothing, and the next `next` starts from the top of the order (☐ skipping
+  the items visited in the current lap, as above).
+- ☐ The request body is optional. An empty body, or `{}`, is a move by the
+  rules above. The only fields are the two of § Fast Next and Prev,
+  `{"expectedVersion": <n>, "landedOn": "<item id>"}`, both optional. A body
+  that is not that object (malformed JSON, or an unknown field such as
+  `landed_on`) is `400`, so a client never believes it sent a field the server
+  ignored.
 - The answer is `200` with
   `{"item": <the inbox item, as GET /api/v1/inbox lists it> | null, "visitedDepth": <n>, "cursorVersion": <n>, "ahead": {...}}`
-  (`ahead`: see below).
+  (`ahead`: see below). ☐ `item` is `null` exactly when there was nowhere to
+  move, and the cursor, its version included, is then unchanged.
+  `cursorVersion` counts the cursor's moves: `0` for a cursor never moved,
+  plus one for each move. `visitedDepth` is the length of the visited stack.
+- ☐ A move whose `expectedVersion` is stale (another device moved the cursor
+  first) is not refused. It is answered `200` like any other: the server
+  ignores `landedOn` and moves by the rules above from the cursor's current
+  state, so `item` may differ from `landedOn`. The client tells the two apart
+  by comparing `item.id` with the `landedOn` it sent (§ Fast Next and Prev,
+  point 3, says what it then shows). There is no `409`: two presses on two
+  devices both apply, one after the other.
+- ☐ A cursor name that is not `default` or `[a-z0-9-]{1,64}` is `400`.
+- ☐ Reading a cursor without moving it: `GET /api/v1/inbox?cursor=<name>`
+  answers the inbox as usual plus a top-level `cursor`, the cursor's position:
+  `{"name": "<name>", "itemId": "<item id>" | null, "visitedDepth": <n>, "cursorVersion": <n>, "ahead": {...}}`.
+  `itemId` is `null` for a cursor never moved and for one whose item left the
+  inbox, and a cursor never moved reads as version `0`, depth `0`. This is the
+  only cursor read: there is no separate cursor endpoint, so a front-end reads
+  the order and its position together, from one ranking. Without `?cursor=`
+  the inbox carries no `cursor`.
 - A move is told to other readers by the inbox stream: a `changed` frame with
   `reasons: ["cursor"]` and `cursors: [{"name", "itemId", "cursorVersion"}]` on
   each of the caller's streams, so a front-end showing the cursor's item
   follows a move made in another (Serves: FES-AREQ11).
+  - ☐ Each `cursors` entry is the whole position object of
+    `GET /api/v1/inbox?cursor=`, `visitedDepth` and `ahead` included. Its
+    `ahead` is the one the mover's answer carried, computed over the inbox the
+    move read. The frame is sent as soon as the move is written, not after the
+    250 ms coalescing and the one-second least interval that the stream's
+    inbox reads keep. It goes to the streams of the same user in the same
+    organization, whatever their `org_id`/`project_id` filters, since the
+    cursor is the user's. A move announced before a connection's `resync` is
+    not sent on it: the reader reads its cursor on the `resync`. A stream that
+    falls behind the moves starts its reader over with a `resync`.
+- ☐ Whose cursor: the caller's user, as the credentials identify it (on a
+  single-user server, the user an API key maps to or the cooperative
+  `X-User-Id`). A single-user server's operator who names no user has one
+  walk, which is the one every unnamed client shares.
+- ☐ A multi-tenant server keeps no cursors and answers `404` to both endpoints
+  and to `?cursor=`. Its inbox reads the per-session wait state, which no
+  hosted serving path serves yet, and the cursors' table takes the same
+  unserved posture (`inbox_cursors` in `UNSERVED_TENANT_TABLES`).
 - The mock server serves both endpoints for fleet scenarios
   ([Scenario-Format.md § Fleet scenarios](../Scenario-Format.md#fleet-scenarios-fes-m0)).
 
@@ -3472,9 +3532,16 @@ Serves: the design requirement above, and FES-AREQ11.
    the first id of `ahead.next` or `ahead.prev`, shifts its local `ahead`, and
    sends the matching `POST …/next` or `…/prev` with
    `{"expectedVersion": <the cursorVersion its ahead was based on>, "landedOn": <the id it switched to>}`
-   without waiting for the answer. Presses made before an answer arrives queue in
-   order behind it; with three ids each way a burst of up to three presses never
-   waits.
+   without waiting for the answer. In a burst of presses from one `ahead`, press
+   _k_ sends `basedOn + k − 1`, the version the presses before it leave, so
+   each is current when it arrives and lands where the screen already is.
+   Presses made before an answer arrives queue in order behind it; with three
+   ids each way a burst of up to three presses never waits. Shifting `ahead`
+   (☐ FES-M13, 2026-11-27): after a Next from item X, `next` drops its first id
+   and `prev` becomes X followed by the first two ids of the old `prev`, which is
+   exactly where Prev goes. After a Prev, `prev` drops its first id and `next`
+   is empty until the answer (or the stream's frame) brings a new `ahead`,
+   because which items a lap has visited is the server's.
 3. **Reconciled on the stream.** The server applies the move, records
    `landedOn` as the cursor's item when `expectedVersion` is current (so the
    server agrees with what the operator sees), and otherwise applies its own
@@ -4288,7 +4355,7 @@ Query parameters for events endpoint:
 
 Frames:
 
-- `event: lifecycle`, `id: <epoch>-<seq>`, `data`: `{"kind": "session_created" | "session_status_changed" | "session_completed" | "session_removed", "sessionId", "status", "previousStatus"?, "agent"?, "repo"?, "createdAt"?, "updatedAt"?, "endedAt"?, "executor"?, "at"}`. `session_completed` covers every terminal status; `status` says which. `executor` is the enrolled executor the session ran on when the change was recorded (the `executorId` of `GET /api/v1/sessions/{id}/info`: its executor route, else the executor its placement assigned it to), absent for a server-resident or not yet placed session and for `session_removed`. It is fixed when the change is recorded, not looked up per frame (Hub Hot-Path Performance L9). When an active session's executor changes (it is placed or routed after it was created), the server records a `session_status_changed` with `previousStatus` equal to `status` and the new `executor`, so a follower learns where the session runs now. A follower treats it as an update of the session, not as a change of its status. An ended session's executor change is not recorded.
+- `event: lifecycle`, `id: <epoch>-<seq>`, `data`: `{"kind": "session_created" | "session_status_changed" | "session_completed" | "session_removed", "sessionId", "status", "previousStatus"?, "agent"?, "repo"?, "createdAt"?, "updatedAt"?, "endedAt"?, "executor"?, "at"}`. `session_completed` covers every terminal status; `status` says which. `executor` is the enrolled executor the session ran on when the change was recorded (the `executorId` of `GET /api/v1/sessions/{id}/info`: its executor route, else the executor its placement assigned it to), absent for a server-resident or not yet placed session and for `session_removed`. It is fixed when the change is recorded, not looked up per frame (Hub Hot-Path Performance L9). When an active session's executor changes (it is placed or routed after it was created), the server records a `session_status_changed` with `previousStatus` equal to `status` and the new `executor`, so a follower learns where the session runs now. A follower treats it as an update of the session, not as a change of its status. An ended session's executor change is not recorded. A rename of an active session (`PATCH /api/v1/sessions/{id}` with `name`, or a registration whose name the server follows, `specs/Session-Handles.md` SH-AREQ8) is recorded the same way: a `session_status_changed` with `previousStatus` equal to `status` and the new `handle`, so a follower's session list (the WebUI sidebar, WSID-AREQ1) shows the new name without reading the session again. A frame without `handle` leaves the follower's handle as it was.
 - `event: resync`, `data`: `{"cursor", "reason": "no_cursor" | "invalid_cursor" | "unknown_epoch" | "cursor_expired" | "lagged"}` — sent first when the cursor cannot be replayed (none, malformed, from before a server restart, older than the server's window of 4096 changes). The client rebuilds its view from `GET /api/v1/sessions` and keeps reading: the stream continues with the changes after `cursor`.
 - `event: caught_up`, `data`: `{"cursor", "replayed"}` — after the replay that follows a valid cursor; later frames are live.
 
@@ -4538,6 +4605,43 @@ them identically:
   A sub-agent or fork names its parent by `parent_native_session_id` with `parent_relation` (`sub_agent` or `fork`); the server links it to the imported session of that native id under the same origin node and agent, whichever registers first. When the parent is a session Agent Harbor recorded, which is never imported, the registration also carries `parent_session_id`: the Agent Harbor id of the session that recorded it, from the importing host's recorder ledger. It is allowed only beside `parent_native_session_id` (`400` otherwise). The server sets the session's `parentSessionIds` to `[parent_session_id]` at every registration that names it, when that session exists in the caller's tenant, in place of any link to an imported parent; an id the tenant does not hold leaves the session unlinked by it, is logged, and does not fail the registration. [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow), "Sub-agents and forks".
 
   `action` is `created`, `verify`, `unchanged`, `append` or `reimport`. `recording_generation` is the value the upload's `X-AH-Recording-Generation` header names; it starts at 1 and rises with every `append` and `reimport`, each of which supersedes the earlier upload. Response `409 Conflict` for an older `converter_version` than the stored one, or when a concurrent registration of the same session won; `400` for a malformed registration; `403` for a credential that may not register (a user's credential on a multi-tenant server, which accepts only the executor's `session_import` token); `501` without a recordings directory.
+
+- `POST /api/v1/sessions/import/held`
+
+  Which of the caller's own import keys the server holds, read-only, for `ah session import --count`. The keys are looked up under the caller's origin node, which is derived as the registration derives it. The full contract is [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow), "Which of a host's sessions the server holds". It reads only the import rows and the recording index, never a recording, and writes nothing.
+
+  Request:
+
+  ```json
+  {
+    "device_id": "…",
+    "sessions": [{ "agent": "claude-code", "native_session_id": "0f5c…" }]
+  }
+  ```
+
+  Response `200 OK`, one entry per key in request order. The fields after `held` are present only when it is `true`:
+
+  ```json
+  {
+    "origin_node": "byo-…",
+    "sessions": [
+      {
+        "agent": "claude-code",
+        "native_session_id": "0f5c…",
+        "held": true,
+        "session_id": "6c1e…",
+        "converter_version": 1,
+        "native_len": 48213,
+        "native_sha256": "9f86d0…",
+        "recording_generation": 2,
+        "acknowledged_seq": 812,
+        "finalized": true
+      }
+    ]
+  }
+  ```
+
+  Response `400` for more than 500 keys (`SESSION_IMPORT_HELD_MAX_KEYS`), for a malformed key, or without `device_id` when no `session_import` token authenticates. Response `403` for a credential that may not register (as for the registration).
 
 - `GET /api/v1/search/sessions?q=<query>&limit=<n>&agent=<agent>&stream=<bool>`
 
@@ -5355,6 +5459,71 @@ headers described in [Agent-Feedback.md §CSP applied to served content](../Agen
   }
   ```
 
+<a id="the-held-prompt"></a>
+
+##### The held prompt
+
+☐ Proposed (2026-12-03; [AQA-AREQ4](../Agent-Question-Automation.md#aqa-areq4)). Built in
+js-libs/rest-client (`SessionAgentQuestionEvent`, `SessionAgentQuestionOption`,
+`AgentQuestionAnswer`) and the WebUI's card; the recorder does not fill the new fields yet
+([Agent-Prompt-Parity.md](../Agent-Prompt-Parity.md)).
+
+Every prompt a terminal agent shows (a question, a permission dialog, a safety prompt, a plan
+approval, a login or other dialog) reaches the client as one session event, `agent_question`, in
+one shape for every kind and every agent. The fields after `options` are new and optional, so an
+older event reads as before.
+
+```json
+{
+  "type": "agent_question",
+  "request": "01HVZ6…:safety-prompt:4",
+  "kind": "confirmation",
+  "prompt": "Do you want to proceed?",
+  "options": [
+    { "id": "opt-1", "label": "Yes", "permission": "allow_once" },
+    { "id": "opt-2", "label": "No", "permission": "reject_once" }
+  ],
+  "timestamp": 1796292000000,
+  "promptKind": "safety",
+  "title": "Bash command",
+  "detail": "S1 catalogue candidate",
+  "command": "bash -c 'rm -rf /'",
+  "danger": {
+    "class": "dangerous_removal",
+    "reason": "Dangerous rm operation on critical path: /"
+  },
+  "autoAnswer": { "at": 1796292118000, "optionId": "opt-2" }
+}
+```
+
+- `kind` is the controls' shape: `single_choice`, `multi_choice` (the agent's `multiSelect`),
+  `free_form`, `confirmation`.
+- `promptKind`: `question`, `permission`, `safety`, `plan_approval`, `login` or `dialog`. Absent on
+  an older event: options that carry `permission` make it `permission`, else `question` (a
+  recorder's `<session>:safety-prompt:<n>` request is a `safety` prompt).
+- `options`: every option the agent offers, in its order and wording. Each has:
+  - `id`, stable: the agent's own (Codex, ACP), else `opt-<n>`, its 1-based place in the
+    agent's order;
+  - `label` verbatim; `description` and `preview` when the agent shows them; `recommended`;
+  - `permission` (`allow_once`, `allow_always`, `reject_once`, `reject_always`) on a
+    permission dialog's and a safety prompt's options. A safety prompt's options carrying it do
+    not make it a permission gate: the Manager's consent to answer a gate stays `permissions`,
+    and a safety prompt's stays `safety-prompts`;
+  - `freeText: true` on an option that takes typed text (the agent's "Other", "Type something");
+  - `key`: the key the agent shows for it (`y`, `tab`, `esc or n`).
+- `title`: the agent's heading (a header chip, a dialog title). `detail`: its text between the
+  heading and the question. `command`: the exact command or operation a permission or safety
+  prompt guards. `danger`: a safety prompt's class (`dangerous_removal`) and the agent's own
+  sentence for it. `step`: `{ "index", "count" }`, 1-based, for a questionnaire the agent asks one
+  step at a time. `autoAnswer`: when the agent answers by itself (Unix ms) and with which option.
+
+The answer is [Answer a held question](#answer-a-held-question)'s `response`, whatever the kind:
+`{ "optionIds": ["opt-1"] }` chooses any option, a safety prompt's approving one included;
+`{ "optionIds": ["opt-4"], "text": "…" }` chooses an option that takes typed text;
+`{ "text": "…" }` answers a free-text question; `{ "confirm": true | false }` stays an alias for
+the allowing or refusing option. The route answers `accepted: true` only once the agent took the
+answer, and `accepted: false` with a reason otherwise (AQA-AREQ2).
+
 <a id="answer-a-held-question"></a>
 
 ##### Answer a held question
@@ -5378,8 +5547,10 @@ Requirements: [Agent-Question-Automation.md AQA-AREQ1 – AQA-AREQ3](../Agent-Qu
   { "response": { "optionIds": ["opt-2"] } }
   ```
 
-  `response` is exactly one of `{ "text": "…" }`, `{ "optionIds": ["…", …] }` or
-  `{ "confirm": true | false }`, by the question's `kind`.
+  `response` is exactly one of `{ "text": "…" }`, `{ "optionIds": ["…", …] }` (with `"text"`
+  beside it for an option that takes typed text) or `{ "confirm": true | false }`, by the
+  question's `kind`. Any option id the question offers is accepted, an approving one included
+  ([The held prompt](#the-held-prompt)).
   - A feedback id is answered as `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond`
     answers it, on the session's task.
   - Any other id is delivered to the session's recorder as `DeliverQuestionAnswer`; the

@@ -1054,6 +1054,14 @@ pub struct DetachableWork {
     /// registers. `None` for a command that takes no `--auto-answer`, or a
     /// launch that grants nothing.
     pub manager: Option<ah_rest_api_contract::ManagerRequest>,
+    /// Fields the command adds to its `--json` payload beside the detach
+    /// coordinates, in the one JSON object a detached launch prints
+    /// ([`crate::common_agent_flags::detach_coordinates_json`]). Empty for
+    /// every command but a seeded `ah session new --seed-from`, which adds
+    /// `seededFrom` and `coverage`
+    /// ([`crate::session_seed::SeedPlan::launch_json_fields`];
+    /// `specs/Persistent-Agents.md` § Seeding a session).
+    pub payload_fields: serde_json::Map<String, serde_json::Value>,
 }
 
 /// How a direct agent launch's **final message** appears in its detached log,
@@ -1788,7 +1796,10 @@ async fn hand_off_with(
                 // for its declaration. The diagnostic line is not repeated
                 // here: it is not part of the advertised interface, and its log
                 // is an artifact of `ah session report <id>`.
-                println!("{}", detach_coordinates_json(&session_id));
+                println!(
+                    "{}",
+                    detach_coordinates_json(&session_id, &work.payload_fields)
+                );
             } else {
                 println!("{}", detach_coordinates(&session_id));
                 println!("{}", launch.diagnostic_line());
@@ -4550,6 +4561,7 @@ mod tests {
                 description: None,
                 name: None,
                 manager: None,
+                payload_fields: serde_json::Map::new(),
             };
             let mut slot_seen = false;
             // The body stands where a recorded launch's recorder runs: it

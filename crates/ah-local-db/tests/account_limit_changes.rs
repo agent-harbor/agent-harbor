@@ -27,8 +27,8 @@ use ah_account_limits::{
     WindowKind, WindowObservation, WindowStatus, WindowValues,
 };
 use ah_local_db::{
-    AccountLimitChange, AccountLimitStore, ChangeOrigin, DEFAULT_TENANT_ID, Database, PoolConfig,
-    PostgresConfig, SslMode,
+    AccountLimitChange, AccountLimitStore, ChangeOrigin, DEFAULT_TENANT_ID, Database,
+    LatestBindingRow, PoolConfig, PostgresConfig, SslMode,
 };
 use sqlx::ConnectOptions as _;
 use sqlx::postgres::PgConnectOptions;
@@ -366,9 +366,16 @@ async fn open_postgres(url: &str) -> Database {
 ///
 /// The test owns a fresh database: the fingerprint covers whole tables, and
 /// other tests writing to the shared one would make "idle" untestable.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_postgres_watcher_sees_other_connections_writes() {
-    let mut log = TestLog::new("account-limit-changes-postgres");
+/// Run `body` against a fresh database of its own in the PostgreSQL that
+/// `DATABASE_URL` names, dropped afterwards whatever `body` did. The
+/// fingerprint covers whole tables, so other tests writing to a shared
+/// database would make "idle" untestable.
+async fn in_fresh_postgres<F, Fut>(label: &str, body: F)
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut log = TestLog::new(label);
     let admin_url = std::env::var("DATABASE_URL").expect(
         "DATABASE_URL must name a real PostgreSQL (scripts/with-ephemeral-postgres.sh); refusing \
          a vacuous pass",
@@ -387,7 +394,20 @@ async fn the_postgres_watcher_sees_other_connections_writes() {
     log.record(format!("created {database}"));
     let url = with_database(&admin_url, &database);
 
-    let outcome = tokio::spawn(async move {
+    let outcome = tokio::spawn(body(url)).await;
+
+    sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
+        .execute(&mut admin_connection)
+        .await
+        .expect("drop database");
+    if let Err(error) = outcome {
+        std::panic::resume_unwind(error.into_panic());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_postgres_watcher_sees_other_connections_writes() {
+    in_fresh_postgres("account-limit-changes-postgres", |url| async move {
         let daemon = open_postgres(&url).await;
         let other_process = open_postgres(&url).await;
         let mut log = TestLog::new("account-limit-changes-postgres-run");
@@ -434,12 +454,77 @@ async fn the_postgres_watcher_sees_other_connections_writes() {
         assert_quiet(&mut watched, Duration::from_millis(2_500), "idle again").await;
     })
     .await;
+}
 
-    sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
-        .execute(&mut admin_connection)
-        .await
-        .expect("drop database");
-    if let Err(error) = outcome {
-        std::panic::resume_unwind(error.into_panic());
-    }
+/// A binding (milestone EWS10, `account_limit_latest_bindings`) written
+/// through one hub process is announced by another process's watcher. That
+/// is the second replica's case: replica A's proxy ingest records a binding,
+/// and replica B's account-limits subscribers must hear of it within a poll,
+/// not with the next write to some other account-limits table
+/// (issues/2026-11-26-the-account-limits-change-fingerprints-miss-the-latest-bindings-and-on-sqlite-move-with-every-commit.org).
+///
+/// A writes through a non-notifying store, as another process would: only
+/// B's watcher, never B's in-process broadcast, can announce it. Both a new
+/// binding and its replacement by a newer one are announced, and a replay of
+/// the stored binding (a no-op `upsert`) leaves the database idle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_binding_written_through_one_process_is_announced_by_the_others_watcher() {
+    in_fresh_postgres("account-limit-changes-binding", |url| async move {
+        let replica_b = open_postgres(&url).await;
+        let replica_a = open_postgres(&url).await;
+        let mut log = TestLog::new("account-limit-changes-binding-run");
+
+        let mut watched = replica_b.watch_account_limit_changes();
+        // Let the watcher take its baseline before writing.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let binding = |at_ms: i64| LatestBindingRow {
+            account_id: "claude:pg-binding".into(),
+            reason: "policy".into(),
+            reset_ordering_decided: false,
+            at_ms,
+            device_id: "proxy:binding-fixture".into(),
+            received_at_ms: 0,
+        };
+        let store_a = AccountLimitStore::new(replica_a.pool());
+        assert!(
+            store_a
+                .upsert_latest_binding(DEFAULT_TENANT_ID, &binding(NOW), NOW)
+                .await
+                .expect("a binding from replica A"),
+            "the first binding is stored"
+        );
+        let change = next_change(&mut watched).await;
+        log.record(format!("watched new binding: {change:?}"));
+        assert_eq!(change.origin, ChangeOrigin::Watcher);
+
+        assert_quiet(&mut watched, Duration::from_millis(2_500), "idle").await;
+
+        assert!(
+            store_a
+                .upsert_latest_binding(DEFAULT_TENANT_ID, &binding(NOW + 10), NOW + 10)
+                .await
+                .expect("a newer binding from replica A"),
+            "the newer binding replaces the stored one"
+        );
+        let change = next_change(&mut watched).await;
+        log.record(format!("watched replaced binding: {change:?}"));
+        assert_eq!(change.origin, ChangeOrigin::Watcher);
+
+        // A replay of the stored binding changes no row version.
+        assert!(
+            !store_a
+                .upsert_latest_binding(DEFAULT_TENANT_ID, &binding(NOW + 10), NOW + 20)
+                .await
+                .expect("a replayed binding from replica A"),
+            "a replay stores nothing"
+        );
+        assert_quiet(
+            &mut watched,
+            Duration::from_millis(2_500),
+            "idle after a replay",
+        )
+        .await;
+    })
+    .await;
 }

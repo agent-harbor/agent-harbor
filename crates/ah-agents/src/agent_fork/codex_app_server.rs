@@ -266,6 +266,7 @@ impl CodexAppServerHost {
             turn_id: Some(turn_id),
             started_at,
             finished_at,
+            updates: Vec::new(),
         })
     }
 

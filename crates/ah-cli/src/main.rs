@@ -299,11 +299,19 @@ fn main() -> Result<()> {
     // variables; `run` uses this parse.
     if ah_cli::preparse_command_line(&arguments) {
         ah_proc_contain::server_secrets::take_at_server_start();
-        // The server's heap bound (`ah_rest_server::allocator`), here because
-        // it bounds only the arenas created after it: set once the runtime's
-        // workers had started, it left each of them the arena it had taken,
-        // and the daemon's peak while indexing was that of no bound (FSA13,
-        // `specs/Fleet-Session-Archive.md` §4 "Memory while indexing").
+    }
+    // The heap bound of every long-lived `ah` process, the daemon and the
+    // agent wrappers (`ah_rest_server::allocator`;
+    // `specs/Process-Memory-Bounds.md` PMB-AREQ5): the commands whose
+    // runtime is sized for a session or the host. Here, before the runtime,
+    // because it bounds only the arenas created after it: set once the
+    // runtime's workers had started, it left each of them the arena it had
+    // taken, and the daemon's peak while indexing was that of no bound
+    // (FSA13, `specs/Fleet-Session-Archive.md` §4 "Memory while indexing").
+    // `mallopt` changes this process only: the agent a wrapper executes
+    // starts with its own allocator's defaults, and no `MALLOC_ARENA_MAX`
+    // is exported for it.
+    if ah_cli::preparsed_runtime_size() != ah_cli::RuntimeSize::Small {
         ah_rest_server::allocator::bound_malloc_arenas();
     }
     let result = ah_core::async_entrypoint::run_on_entrypoint_stack("ah-main", || {

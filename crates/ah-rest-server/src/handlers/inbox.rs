@@ -8,7 +8,11 @@
 //! and the ranking live in [`crate::inbox`].
 
 use ah_local_db::TenantContext;
-use ah_rest_api_contract::{FilterQuery, InboxClaim, InboxClaimRequest, InboxResponse};
+use ah_rest_api_contract::{
+    FilterQuery, InboxClaim, InboxClaimRequest, InboxCursorMoveRequest, InboxCursorMoveResponse,
+    InboxResponse,
+};
+use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
@@ -16,6 +20,8 @@ use axum::response::{IntoResponse, Json, Response};
 use crate::ServerResult;
 use crate::config::DeploymentMode;
 use crate::error::ServerError;
+use crate::inbox_cursors::Direction;
+use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
 
 /// The session list's scoping filters `GET /api/v1/inbox` accepts.
@@ -28,12 +34,29 @@ pub struct InboxQuery {
     pub project_id: Option<String>,
 }
 
+/// `GET /api/v1/inbox`'s query: the scoping filters, and the cursor whose
+/// position the answer carries.
+#[derive(Debug, Default, serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct InboxReadQuery {
+    /// Only sessions of this organization (as on `GET /api/v1/sessions`).
+    pub org_id: Option<String>,
+    /// Only sessions of this project.
+    pub project_id: Option<String>,
+    /// A cursor of the caller (`default`, or `[a-z0-9-]{1,64}`): the answer
+    /// carries where it is and where its next presses go, without moving it
+    /// (`specs/REST-Service/API.md` § Inbox cursors).
+    pub cursor: Option<String>,
+}
+
 #[utoipa::path(
     get,
     path = "/api/v1/inbox",
-    params(InboxQuery),
+    params(InboxReadQuery),
     responses(
         (status = 200, description = "Every waiting item, in order, with its explanation", body = InboxResponse),
+        (status = 400, description = "The cursor name is not one"),
+        (status = 404, description = "A cursor was named on a multi-tenant server, which keeps none"),
         (status = 500, description = "The sessions could not be read")
     ),
     tag = "sessions"
@@ -41,9 +64,43 @@ pub struct InboxQuery {
 pub async fn get_inbox(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(team_ctx): Extension<ah_local_db::TeamContext>,
+    principal: Option<Extension<AuthenticatedTenantPrincipal>>,
     State(state): State<AppState>,
-    Query(scope): Query<InboxQuery>,
+    Query(query): Query<InboxReadQuery>,
 ) -> ServerResult<Json<InboxResponse>> {
+    let scope = InboxQuery {
+        org_id: query.org_id,
+        project_id: query.project_id,
+    };
+    // The name is checked before the read, so a bad one costs nothing.
+    let key = query
+        .cursor
+        .as_deref()
+        .map(|name| cursor_key(&state, &tenant_ctx, principal.as_deref(), name))
+        .transpose()?;
+    let mut inbox = read_caller_inbox(&state, &tenant_ctx, &team_ctx, scope).await?;
+    if let Some(key) = key {
+        let walk = crate::inbox_cursors::read_cursor(&state.db, &key).await.map_err(|error| {
+            ServerError::Internal(format!("the inbox cursor could not be read: {error:#}"))
+        })?;
+        inbox.cursor = Some(crate::inbox_cursors::position(
+            &key.name,
+            &walk,
+            &item_ids(&inbox),
+        ));
+    }
+    Ok(Json(inbox))
+}
+
+/// The caller's inbox, as `GET /api/v1/inbox` lists it: scoped like the
+/// session list and narrowed by `scope`, with a fleet's items on a daemon
+/// that has one. The cursor routes walk this same order.
+pub(crate) async fn read_caller_inbox(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    team_ctx: &ah_local_db::TeamContext,
+    scope: InboxQuery,
+) -> ServerResult<InboxResponse> {
     // The same scoping as the session list: the tenant's sessions, the
     // caller's team, and in single-user mode the sessions recorded without
     // a tenant; `org_id` and `project_id` narrow it as they narrow the list.
@@ -58,16 +115,171 @@ pub async fn get_inbox(
         project_id: scope.project_id,
         ..FilterQuery::default()
     };
-    let inbox = crate::inbox::inbox_for(&state, &filters, &org_id, team, allow_unscoped)
+    let inbox = crate::inbox::inbox_for(state, &filters, &org_id, team, allow_unscoped)
         .await
         .map_err(|error| ServerError::Internal(format!("the inbox could not be read: {error}")))?;
     // A daemon with a fleet serves its servers' items too
     // (`specs/Inbox-Prioritization.md` § "A fleet's inbox through the local
     // daemon"); a server without one serves its own unchanged.
     if scoped {
-        return Ok(Json(inbox));
+        return Ok(inbox);
     }
-    Ok(Json(crate::inbox::with_fleet(&state, inbox).await))
+    Ok(crate::inbox::with_fleet(state, inbox).await)
+}
+
+/// The selector's order: the inbox's item ids, first to last.
+fn item_ids(inbox: &InboxResponse) -> Vec<String> {
+    inbox.items.iter().map(|item| item.id.clone()).collect()
+}
+
+/// The caller's cursor `name`: `400` for a name that is not one, `404` on a
+/// multi-tenant server, which keeps no cursors (the inbox's wait state they
+/// walk is not served there). The owner is the caller's user, or `""` for a
+/// single-user server's operator who names none, so that every device of one
+/// user walks one inbox (operator, 2026-11-26).
+fn cursor_key(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    principal: Option<&AuthenticatedTenantPrincipal>,
+    name: &str,
+) -> ServerResult<ah_local_db::InboxCursorKey> {
+    if state.config.deployment_mode == DeploymentMode::MultiTenant {
+        return Err(ServerError::NotFound(
+            "inbox cursors are not kept on this server".into(),
+        ));
+    }
+    if !ah_rest_api_contract::is_valid_inbox_cursor_name(name) {
+        return Err(ServerError::BadRequest(format!(
+            "{name:?} is not a cursor name: `default`, or 1 to 64 of a-z, 0-9 and -"
+        )));
+    }
+    Ok(ah_local_db::InboxCursorKey {
+        org_id: tenant_ctx.org_id().as_ref().to_string(),
+        owner_user_id: crate::inbox_cursors::cursor_owner(principal),
+        name: name.to_string(),
+    })
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/inbox/cursors/{name}/next",
+    params(("name" = String, Path, description = "The cursor: `default` (the caller's one walk), or a tool's own `[a-z0-9-]{1,64}`"), InboxQuery),
+    request_body(content = Option<InboxCursorMoveRequest>, description = "Optional: the version the press was made against and the item the front-end switched to (proposed, § Fast Next and Prev)"),
+    responses(
+        (status = 200, description = "The item landed on (`null`: nowhere to move, the cursor is unchanged), with the cursor's version and the next presses' targets", body = InboxCursorMoveResponse),
+        (status = 400, description = "The cursor name is not one, or the body is not a move request"),
+        (status = 404, description = "A multi-tenant server, which keeps no cursors"),
+        (status = 500, description = "The inbox or the cursor could not be read or written")
+    ),
+    tag = "sessions"
+)]
+/// Move the caller's cursor `name` to the next item of the inbox
+/// (`specs/REST-Service/API.md` § Inbox cursors).
+pub async fn post_inbox_cursor_next(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<ah_local_db::TeamContext>,
+    principal: Option<Extension<AuthenticatedTenantPrincipal>>,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Query(scope): Query<InboxQuery>,
+    body: Bytes,
+) -> ServerResult<Json<InboxCursorMoveResponse>> {
+    let caller = Caller {
+        tenant_ctx,
+        team_ctx,
+        principal: principal.map(|Extension(p)| p),
+    };
+    move_inbox_cursor(&state, &caller, &name, scope, &body, Direction::Next).await
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/inbox/cursors/{name}/prev",
+    params(("name" = String, Path, description = "The cursor: `default` (the caller's one walk), or a tool's own `[a-z0-9-]{1,64}`"), InboxQuery),
+    request_body(content = Option<InboxCursorMoveRequest>, description = "Optional: the version the press was made against and the item the front-end switched to (proposed, § Fast Next and Prev)"),
+    responses(
+        (status = 200, description = "The item landed on (`null`: nowhere to move, the cursor is unchanged), with the cursor's version and the next presses' targets", body = InboxCursorMoveResponse),
+        (status = 400, description = "The cursor name is not one, or the body is not a move request"),
+        (status = 404, description = "A multi-tenant server, which keeps no cursors"),
+        (status = 500, description = "The inbox or the cursor could not be read or written")
+    ),
+    tag = "sessions"
+)]
+/// Move the caller's cursor `name` back along its visited stack, or one
+/// place back in the order once the stack is empty, wrapping from the first
+/// item to the last (`specs/REST-Service/API.md` § Inbox cursors).
+pub async fn post_inbox_cursor_prev(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<ah_local_db::TeamContext>,
+    principal: Option<Extension<AuthenticatedTenantPrincipal>>,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Query(scope): Query<InboxQuery>,
+    body: Bytes,
+) -> ServerResult<Json<InboxCursorMoveResponse>> {
+    let caller = Caller {
+        tenant_ctx,
+        team_ctx,
+        principal: principal.map(|Extension(p)| p),
+    };
+    move_inbox_cursor(&state, &caller, &name, scope, &body, Direction::Prev).await
+}
+
+/// Who is moving a cursor.
+struct Caller {
+    tenant_ctx: TenantContext,
+    team_ctx: ah_local_db::TeamContext,
+    principal: Option<AuthenticatedTenantPrincipal>,
+}
+
+/// One press of `dir` on the caller's cursor `name`: read the inbox as
+/// `GET /api/v1/inbox` does, move the cursor in the store, announce the move
+/// on the caller's inbox streams, and answer where it landed.
+async fn move_inbox_cursor(
+    state: &AppState,
+    caller: &Caller,
+    name: &str,
+    scope: InboxQuery,
+    body: &[u8],
+    dir: Direction,
+) -> ServerResult<Json<InboxCursorMoveResponse>> {
+    let key = cursor_key(state, &caller.tenant_ctx, caller.principal.as_ref(), name)?;
+    // An empty body is a move by the server's rules alone; a body that is
+    // not a move request is refused rather than ignored, so a client that
+    // believes it sends `landedOn` learns that it does not.
+    let request = if body.iter().all(u8::is_ascii_whitespace) {
+        InboxCursorMoveRequest::default()
+    } else {
+        serde_json::from_slice::<InboxCursorMoveRequest>(body).map_err(|error| {
+            ServerError::BadRequest(format!("not an inbox cursor move: {error}"))
+        })?
+    };
+    let inbox = read_caller_inbox(state, &caller.tenant_ctx, &caller.team_ctx, scope).await?;
+    let order = item_ids(&inbox);
+    let outcome = crate::inbox_cursors::move_cursor(&state.db, &key, &order, dir, &request)
+        .await
+        .map_err(|error| {
+            ServerError::Internal(format!("the inbox cursor could not move: {error:#}"))
+        })?;
+    let position = crate::inbox_cursors::position(&key.name, &outcome.walk, &order);
+    if outcome.moved {
+        state.inbox.cursor_moves().publish(crate::inbox_cursors::CursorMove {
+            org_id: key.org_id.clone(),
+            owner_user_id: key.owner_user_id.clone(),
+            position: position.clone(),
+        });
+    }
+    let item = outcome
+        .moved
+        .then_some(position.item_id.as_ref())
+        .flatten()
+        .and_then(|id| inbox.items.into_iter().find(|item| &item.id == id));
+    Ok(Json(InboxCursorMoveResponse {
+        item,
+        visited_depth: position.visited_depth,
+        cursor_version: position.cursor_version,
+        ahead: position.ahead,
+    }))
 }
 
 /// `DELETE /api/v1/inbox/items/{itemId}/claim`'s query: who releases.
