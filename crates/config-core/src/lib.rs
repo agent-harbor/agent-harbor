@@ -707,7 +707,14 @@ pub fn load_all_with_workspace_file(
     // `IgnoreInvalid` a layer that is present and unusable lands in `layer_errors`
     // instead of vanishing — see `load_file_layer`.
     let mut layer_errors: Vec<LayerLoadError> = Vec::new();
-    let system_layer = load_file_layer(&paths.system, System, policy, &mut layer_errors)?;
+    // Under a test run the machine's real system file is not a layer
+    // (`paths::host_layers_withheld`): it can declare the host's production
+    // server, which no test may reach.
+    let system_layer = if paths::host_layers_withheld(&paths.system) {
+        None
+    } else {
+        load_file_layer(&paths.system, System, policy, &mut layer_errors)?
+    };
     // The account's managed file (Configuration.md §"The managed layer"):
     // resolved from the system path and the environment, not carried in
     // `Paths`, so every caller that builds its own `Paths` loads it the same way.
