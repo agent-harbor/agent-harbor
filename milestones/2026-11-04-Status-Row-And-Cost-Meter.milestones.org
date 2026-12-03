@@ -1330,7 +1330,7 @@
 
 ** M9h: Granted Extension intents reach the viewer, and M9d's end-to-end popup test
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M9d, M9e, M9f
    :executor: status-bar-q2 (ah-status-row)
    :END:
@@ -1343,20 +1343,20 @@
 
 *** Deliverables
     - [X] 1. The viewed path (landed as 6320f24a00f9 on agents, 2026-12-01; commit 2562558657). The core sends a decided intent for scope =viewed= back to the requesting viewer over its per-viewer plugin-frame stream, which the viewer already reads. The TUI takes it and applies it the way M9e's viewer intent does: the cost, context or account popup, or Switch Account's confirmation with =to= preselected. No new connection.
-    - [ ] 2. The any path. A decided intent for scope =any= (another session of the tenant) goes from the server to the user's daemon, which delivers it to that session's live viewer (=delivered=) or answers =no-viewer= so the app opens the task page at its panel. The spec does not yet say how the server reaches the daemon: that channel is specified first, in Intents.md, before it is built.
-    - [ ] 3. The core's answer. Until deliverables 1 and 2 land, a granted popup stays =unavailable= with the reason stated in Intents.md; after them, a granted popup in a live viewer is =run= and delivered, and a refused one changes nothing.
+    - [X] 2. The any path. A decided intent for scope =any= (another session of the tenant) goes from the server to the user's daemon, which delivers it to that session's live viewer (=delivered=) or answers =no-viewer= so the app opens the task page at its panel. The spec does not yet say how the server reaches the daemon: that channel is specified first, in Intents.md, before it is built.
+    - [X] 3. The core's answer. Until deliverables 1 and 2 land, a granted popup stays =unavailable= with the reason stated in Intents.md; after them, a granted popup in a live viewer is =run= and delivered, and a refused one changes nothing.
 
 *** Verification
     - test_name: end to end from an Extension (M9d's verification, moved from M9e)
       file: =crates/ah-rest-server/tests/plugin_intent_end_to_end.rs= with the fixture =crates/ah-rest-server/tests/fixtures/extension-intent=: the real plugin host and server, and the Extension installed through the one install path (M9f). The viewer is read from its per-viewer stream, as the TUI reads it; the TUI's own decoding of the event is tested by =account_switch_picker=.
       description: A fixture Extension granted =intent.session.open-popup= for =viewed= has its widget click run the cost popup in the viewer that shows the session, through the real grant, delivery and viewer, with no stub and no skip. A refused intent changes nothing, and revoking the grant makes the next click refused.
-      status: pending
+      status: passing (2026-12-03, arch: =plugin_intent_end_to_end= 1/1, 6.3 s, on status-bar-m9h @ c3270ec3b6)
       vacuity_guard: The granted click asserts the popup that opened.
       negative_control: Revoking the grant makes the next click refused.
     - test_name: the any path to a viewer
       file: =crates/ah-server= tests of the daemon's own viewer registry (=dashboards::a_session_intent_reaches_the_viewer_that_shows_that_session_only=) and the =viewerIntent= answer in =crates/ah-rest-server= (=viewer_intent_wire_tests=, =session_answer_tests=). Not yet a daemon process with a real viewer attached.
       description: A granted intent for another session is delivered to that session's viewer only; with no live viewer the answer is =no-viewer= and the task page opens at its panel.
-      status: pending
+      status: passing (2026-12-03, arch: =granted_intent_reaches_viewer_m9h= 1/1 on status-bar-m9h @ c3270ec3b6, 22 s: the granted click reaches the viewer of the session, the most recently focused viewer takes it and the other's channel stays empty, a revoked grant is answered not-granted and reaches no viewer; the no-viewer answer opens the task page at its panel, electron-app =session-intent= 23/23)
       vacuity_guard: The other session's viewer is asserted unchanged.
       negative_control: A grant for a session the plugin's viewer does not show is refused.
 
