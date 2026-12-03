@@ -1362,7 +1362,7 @@ monitor's use of it is planned. The direction (a branch-prefix
 filter, a comparison call and a change notification, as the promotion
 monitor's decision 3 of 2026-11-26 asked):
 _Approved 2026-12-01 by ZK (RSF-M4: build the prefix filter, the compare call and repositories/changed)._
-The details below are approval: pending.
+The details below: _Approved 2026-12-03 by ZK (RSF-M4 repositories.read prefix, compare and change notices)._
 
 RSF-M3 answers one repository's branches and named relations. A monitor
 that shows the state of a promotion needs three more Git-visible facts
@@ -1410,8 +1410,8 @@ capability and no new grant.
   as an unknown method (the host answers `unavailable` at its timeout) and
   sends no notices.
 
-As implemented, the details the text above left open (amended in RSF-M4,
-approval: pending):
+As implemented, the details the text above left open (amended in RSF-M4;
+_Approved 2026-12-03 by ZK (RSF-M4 repositories.read prefix, compare and change notices)._):
 
 - **The prefix** is compared byte for byte with the start of each branch
   name, as Git compares ref names; the empty prefix lists every branch. It

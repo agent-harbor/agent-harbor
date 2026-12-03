@@ -1424,7 +1424,7 @@ the repositories its own options name.
   stays in the server log). A later minor may add codes, which a plugin
   treats as `failed`.
 - **Protocol 1.8 (◐ implemented 2026-12-01, RSF-M4).** The direction: _Approved 2026-12-01 by ZK (RSF-M4: build the prefix filter, the compare call and repositories/changed)._ The details
-  are approval: pending
+  are _Approved 2026-12-03 by ZK (RSF-M4 repositories.read prefix, compare and change notices)._
   ([Repository-State-Fetcher.md](Repository-State-Fetcher.md#promotion-monitor-part-two-prefixes-comparisons-and-change-notices-rsf-m4)).
   `ctx.repositories.query(url, { branchPrefix? })` lists only the branches
   whose names start with the prefix (at most 255 bytes).
@@ -1435,7 +1435,7 @@ the repositories its own options name.
   notices for the repositories the plugin holds interest in; they are not
   durable, so a plugin re-reads on start and on a suspected gap. With 1.8 the
   capability is no longer one-shot, but still writes nothing. As
-  implemented (amended in RSF-M4, approval: pending): `compare` resolves
+  implemented (amended in RSF-M4; _Approved 2026-12-03 by ZK (RSF-M4 repositories.read prefix, compare and change notices)._): `compare` resolves
   with `canonical`, `fetched` and per remote `baseTip`, `heads` (`head`,
   `known`, and when known `ahead`, `behind`, `committedAt`) and
   `truncated`; a notice reaches the handler as
@@ -1890,8 +1890,8 @@ with the `1.6` record kept beside the others. A core of an older minor drops
 same way; a host of an older minor never sends them, so its plugins find no
 `ctx.repositories`.
 
-Protocol `1.8` (◐ implemented 2026-12-01, RSF-M4; the direction: _Approved 2026-12-01 by ZK (RSF-M4: build the prefix filter, the compare call and repositories/changed)._ this wording
-approval: pending) extends [`repositories.read`](#repositories-read) as one
+Protocol `1.8` (◐ implemented 2026-12-01, RSF-M4; the direction: _Approved 2026-12-01 by ZK (RSF-M4: build the prefix filter, the compare call and repositories/changed)._ this wording:
+_Approved 2026-12-03 by ZK (RSF-M4 repositories.read prefix, compare and change notices)._) extends [`repositories.read`](#repositories-read) as one
 **additive minor**: the optional `branchPrefix` of `repositories/query`, the
 `repositories/compare` request with its `repositories/compare-result` reply
 (echoing `requestId` and `plugin`, exactly one of `remotes` and `error`), and
