@@ -53,6 +53,9 @@ import type { InboxPageServices } from './services';
 /** How often the page reads the inbox while the tab is visible (WINBOX-AREQ1, "Refresh"). */
 export const INBOX_PAGE_REFRESH_MS = 60_000;
 
+/** Where the viewer's Expand all / Collapse all choice is kept (INBP-9). */
+export const INBOX_CARDS_STORAGE_KEY = 'ah.inbox.cards';
+
 /** The longest wait between reads while they keep failing (the minute, doubled, capped). */
 export const INBOX_PAGE_BACKOFF_MAX_MS = 5 * 60_000;
 
@@ -81,8 +84,18 @@ export interface InboxPending {
 export function reconcileInbox(
   shown: readonly InboxItem[],
   latest: readonly InboxItem[],
+  /** Cards whose form has unsent input or the focus: they keep the item they show. */
+  held: ReadonlySet<string> = new Set(),
 ): { cards: InboxCard[]; pending: InboxPending } {
-  const fresh = new Map(latest.map(item => [item.session.id, item]));
+  const fresh = new Map(
+    latest.filter(item => !held.has(item.session.id)).map(item => [item.session.id, item] as const),
+  );
+  for (const item of latest) {
+    if (held.has(item.session.id)) {
+      const kept = shown.find(s => s.session.id === item.session.id);
+      fresh.set(item.session.id, kept ?? item);
+    }
+  }
   const shownIds = new Set(shown.map(item => item.session.id));
   const cards = shown.map(item => {
     const now = fresh.get(item.session.id);
@@ -131,6 +144,41 @@ export interface InboxPageOptions {
   backoffMaxMs?: number;
 }
 
+/** The order a held read shows once applied: `latest`, with held cards that left kept in place. */
+export function applyOrder(
+  shown: readonly InboxItem[],
+  latest: readonly InboxItem[],
+  held: ReadonlySet<string>,
+): InboxItem[] {
+  const before = new Map(shown.map(item => [item.session.id, item] as const));
+  // A held card keeps the copy it shows, wherever the new order puts it.
+  const next = latest.map(item =>
+    held.has(item.session.id) ? (before.get(item.session.id) ?? item) : item,
+  );
+  const listed = new Set(latest.map(item => item.session.id));
+  shown.forEach((item, index) => {
+    if (held.has(item.session.id) && !listed.has(item.session.id)) {
+      next.splice(Math.min(index, next.length), 0, item);
+    }
+  });
+  return next;
+}
+
+const readStorage = (storage: InboxPageServices['storage'], key: string): string | null => {
+  try {
+    return storage?.getItem(key) ?? null;
+  } catch {
+    return null;
+  }
+};
+const writeStorage = (storage: InboxPageServices['storage'], key: string, value: string) => {
+  try {
+    storage?.setItem(key, value);
+  } catch {
+    // A blocked storage only forgets the choice.
+  }
+};
+
 /** Whether two lists of keys are the same keys in the same order. */
 const sameKeys = (left: readonly string[], right: readonly string[]) =>
   left.length === right.length && left.every((key, index) => right[index] === key);
@@ -157,6 +205,26 @@ export function createInboxPageVM(services: InboxPageServices, opts: InboxPageOp
   const [lastReadAt, setLastReadAt] = createSignal<number | null>(null);
   // The countdowns ("cache warm, 3:12 left") follow the server's now.
   const [tick, setTick] = createSignal(now());
+
+  // The cards' own state (WINBOX-AREQ2/3): expanded or collapsed (the
+  // toolbar's choice, remembered, and each card's own), answered, holding a
+  // form the person is working in, peeking.
+  const [expandAll, setExpandAll] = createSignal(
+    readStorage(services.storage, INBOX_CARDS_STORAGE_KEY) !== 'collapsed',
+  );
+  const [expandedOwn, setExpandedOwn] = createSignal<ReadonlyMap<string, boolean>>(new Map());
+  const [answered, setAnswered] = createSignal<ReadonlySet<string>>(new Set());
+  const [held, setHeld] = createSignal<ReadonlySet<string>>(new Set());
+  const [peek, setPeek] = createSignal<string | null>(null);
+  /** The card whose first control takes the keyboard next (after an answer). */
+  const [focusFormOf, setFocusFormOf] = createSignal<string | null>(null);
+  const withKey = (set: ReadonlySet<string>, key: string, on: boolean) => {
+    if (set.has(key) === on) return set;
+    const next = new Set(set);
+    if (on) next.add(key);
+    else next.delete(key);
+    return next;
+  };
 
   let inFlight: Promise<void> | null = null;
   let disposed = false;
@@ -227,7 +295,7 @@ export function createInboxPageVM(services: InboxPageServices, opts: InboxPageOp
     });
   }
 
-  const reconciled = createMemo(() => reconcileInbox(shown(), latest()));
+  const reconciled = createMemo(() => reconcileInbox(shown(), latest(), held()));
   const cards = () => reconciled().cards;
   // The same array while a read only updates the cards in place, so the list
   // does not re-run its reveal (which would scroll back to the focused card).
@@ -246,23 +314,60 @@ export function createInboxPageVM(services: InboxPageServices, opts: InboxPageOp
   /** Focus a card and show its contents in the right sidebar. */
   const open = (key: string) => {
     if (key !== opts.item()) select(key);
+    // A collapsed card expands on a click (INBP-9).
+    if (!isExpanded(key)) setExpanded(key, true);
     shell.showContents();
   };
 
   const onKey = (key: string, typing: boolean, columns = 1): KeyOutcome =>
     cardListKey(key, typing, columns, {
       move,
+      // Enter moves the keyboard into the focused card's form (INBP-11),
+      // expanding a collapsed card first.
       open: () => {
         const item = opts.item();
-        if (item) open(item);
-        return !!item;
+        if (!item) return false;
+        if (!isExpanded(item)) setExpanded(item, true);
+        return 'focus-card';
       },
       clear: () => {
+        if (peek() !== null) {
+          setPeek(null);
+          return true;
+        }
         if (!opts.item()) return false;
         select(undefined);
         return true;
       },
+      peek: () => {
+        const item = opts.item();
+        if (!item) return false;
+        setPeek(open => (open === item ? null : item));
+        return true;
+      },
     }) ?? null;
+
+  /** Applies the last read, keeping the cards whose form is in use (INBP-5). */
+  const applyHeld = () => {
+    const keep = held();
+    setShown(applyOrder(shown(), latest(), keep));
+    // An answered card leaves with the read that no longer lists it.
+    const listed = new Set(latest().map(item => item.session.id));
+    setAnswered(set => new Set([...set].filter(key => listed.has(key) || keep.has(key))));
+  };
+
+  const isExpanded = (key: string) => expandedOwn().get(key) ?? expandAll();
+  const setExpanded = (key: string, on: boolean) =>
+    setExpandedOwn(own => new Map(own).set(key, on));
+  /** The next card after `key` that still waits for an answer. */
+  const nextOpen = (key: string) => {
+    const list = keys();
+    const done = answered();
+    for (let index = list.indexOf(key) + 1; index < list.length; index += 1) {
+      if (!done.has(list[index]!)) return list[index];
+    }
+    return undefined;
+  };
 
   const focused = () => {
     const key = opts.item();
@@ -288,7 +393,7 @@ export function createInboxPageVM(services: InboxPageServices, opts: InboxPageOp
     pending: () => reconciled().pending,
     pendingLabel: () => pendingLabel(reconciled().pending),
     /** Shows the last read's order: new items in, the items that left out, the focus kept. */
-    applyPending: () => setShown(latest()),
+    applyPending: () => applyHeld(),
     /** Reads now (Retry), shows what it read, and brings the minute's cadence back. */
     refresh: async () => {
       if (poll && !isHidden()) {
@@ -297,7 +402,7 @@ export function createInboxPageVM(services: InboxPageServices, opts: InboxPageOp
         poll.pollNow();
       }
       await read(true);
-      setShown(latest());
+      applyHeld();
     },
     /** When the last read finished (this browser's clock), or `null`. */
     lastReadAt,
@@ -324,6 +429,47 @@ export function createInboxPageVM(services: InboxPageServices, opts: InboxPageOp
     approveBudget: services.approveBudget,
     changes: services.changes,
     onKey,
+
+    /** The per-kind reads and calls of the cards. */
+    cardServices: services.cards ?? {},
+    /** The toolbar's choice: every card expanded (default) or collapsed (INBP-9). */
+    expandAll,
+    /** Sets every card expanded or collapsed, and remembers it in this browser. */
+    setExpandAll: (on: boolean) => {
+      setExpandAll(on);
+      setExpandedOwn(new Map());
+      writeStorage(services.storage, INBOX_CARDS_STORAGE_KEY, on ? 'expanded' : 'collapsed');
+    },
+    isExpanded,
+    /** Expands or collapses one card. */
+    setExpanded,
+    /** Whether the card's form was sent (it shows "Answered" until the next read applies). */
+    isAnswered: (key: string) => answered().has(key),
+    /**
+     * The card's form was sent: it collapses to its "Answered" line, keeps its
+     * slot, and the keyboard moves to the next waiting card's first control.
+     */
+    markAnswered: (key: string) => {
+      setAnswered(set => withKey(set, key, true));
+      setHeld(set => withKey(set, key, false));
+      const next = nextOpen(key);
+      if (next !== undefined) {
+        select(next);
+        setFocusFormOf(next);
+      }
+    },
+    /** Undo: the answer was withdrawn, the form is the card's again. */
+    unmarkAnswered: (key: string) => setAnswered(set => withKey(set, key, false)),
+    /** The card holds a form with unsent input or the focus: a read does not replace it. */
+    setHeld: (key: string, on: boolean) => setHeld(set => withKey(set, key, on)),
+    isHeld: (key: string) => held().has(key),
+    focusFormOf,
+    /** The View moved the keyboard into the card's form. */
+    formFocused: () => setFocusFormOf(null),
+    /** The card whose peek is open (one at a time, WINBOX-AREQ3). */
+    peek,
+    togglePeek: (key: string) => setPeek(open => (open === key ? null : key)),
+    closePeek: () => setPeek(null),
   };
 }
 

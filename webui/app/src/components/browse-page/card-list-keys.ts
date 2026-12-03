@@ -5,8 +5,8 @@
  * The keys of a browse page's card list ({@link ../CardList}), one definition
  * for every page that lists cards: `j` / ArrowRight the next card, `k` /
  * ArrowLeft the previous one, ArrowDown / ArrowUp a grid row (`columns` cards),
- * Enter opens the focused card, Escape clears the focus, `/` focuses the
- * filter box. A page adds its own keys around it (the workspace index's `[`
+ * Enter opens the focused card (or moves into its form), Escape clears the
+ * focus, `/` focuses the filter box, `p` / Space peeks (where a page has it). A page adds its own keys around it (the workspace index's `[`
  * and `]` switch tabs).
  */
 
@@ -22,18 +22,39 @@ export function moveSelection(
   return keys[Math.max(0, Math.min(keys.length - 1, at + delta))];
 }
 
-/** What a key press did: the View focuses the filter box for `focus-filter`. */
-export type KeyOutcome = 'handled' | 'focus-filter' | null;
+/**
+ * What a key press did: the View focuses the filter box for `focus-filter`,
+ * and the focused card's first control for `focus-card`.
+ */
+export type KeyOutcome = 'handled' | 'focus-filter' | 'focus-card' | null;
+
+/**
+ * Whether a key pressed on `target` is typed into something: a field, an
+ * editable element, a textbox, or a terminal (xterm's input is a textarea, and
+ * an element inside `.xterm` is the terminal's). Such keys are never the list's.
+ */
+export function isTypingTarget(target: EventTarget | null): boolean {
+  if (typeof HTMLElement === 'undefined' || !(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return true;
+  if (target.getAttribute('role') === 'textbox') return true;
+  return target.closest('.xterm') !== null;
+}
 
 export interface CardListKeyActions {
   /** Move the focus `delta` cards (negative: back). */
   move: (delta: number) => void;
-  /** Open the focused card; `false` when no card is focused. */
-  open: () => boolean;
+  /**
+   * Open the focused card; `false` when no card is focused. `'focus-card'`:
+   * the page moves the keyboard into the card's form instead (the inbox).
+   */
+  open: () => boolean | 'focus-card';
   /** Clear the focus; `false` when no card was focused. */
   clear: () => boolean;
   /** Whether the page has a filter box `/` focuses. */
   filter?: boolean;
+  /** `p` / Space: toggle the focused card's peek (the inbox); absent: not the list's keys. */
+  peek?: () => boolean;
 }
 
 /**
@@ -64,8 +85,14 @@ export function cardListKey(
       return 'handled';
     case '/':
       return actions.filter ? 'focus-filter' : undefined;
-    case 'Enter':
-      return actions.open() ? 'handled' : null;
+    case 'Enter': {
+      const opened = actions.open();
+      return opened === 'focus-card' ? 'focus-card' : opened ? 'handled' : null;
+    }
+    case 'p':
+    case ' ':
+      if (!actions.peek) return undefined;
+      return actions.peek() ? 'handled' : null;
     case 'Escape':
       return actions.clear() ? 'handled' : null;
     default:

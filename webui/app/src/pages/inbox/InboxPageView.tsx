@@ -14,17 +14,21 @@
  * Renders from its ViewModel only.
  */
 
-import { Match, Show, Switch, createMemo, type JSX } from 'solid-js';
+import { Match, Show, Switch, createEffect, createMemo, onCleanup, type JSX } from 'solid-js';
 import { PriorityChip, WarmthChip } from '@agent-harbor/webui-shared/components/inbox/InboxChips';
 import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
 import { inboxSessionLabel, liveExplanation } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 
 import { BrowsePageFrame } from '../../components/browse-page/BrowsePageFrame';
-import { CardList, CardListSkeleton } from '../../components/browse-page/CardList';
+import {
+  CardList,
+  CardListSkeleton,
+  cardDomId,
+  focusCardControl,
+} from '../../components/browse-page/CardList';
 import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import { indexingText } from '../../components/common/InboxNavigation';
-import { InboxItemSummary } from '../../components/inbox/InboxItemSummary';
-import { BudgetPauseCard } from '../../components/task-details/BudgetPauseCard';
+import { InboxCardBody, InboxPeek } from './InboxCardBody';
 import type { InboxCard, InboxPageVM } from './inbox-page-vm';
 
 /** The chips above a card's summary: priority, the cache's warmth, a card that no longer waits. */
@@ -46,34 +50,67 @@ function CardChips(props: { card: InboxCard; serverNowMs: number; compact?: bool
   );
 }
 
-/** One waiting item's card; its session name is a link that shows the item on the right. */
+/** One waiting item's card: its header, its kind's form (or its summary), its peek. */
 function ItemCard(props: { card: InboxCard; vm: InboxPageVM }): JSX.Element {
+  const vm = props.vm;
   const item = () => props.card.item;
+  const key = () => item().session.id;
   return (
-    <div class={`flex min-w-0 flex-col gap-1 text-sm ${props.card.waiting ? '' : 'text-muted'}`}>
-      <CardChips card={props.card} serverNowMs={props.vm.serverNow()} compact />
-      <InboxItemSummary
-        item={item()}
-        serverNowMs={props.vm.serverNow()}
-        label={
-          // The task page's address, so a middle click or "open in new tab"
-          // opens it; a plain click focuses the card and fills the right
-          // sidebar (the operator: links inside a card use the right column).
-          <a
-            href={props.vm.itemHref(item())}
-            class="rounded font-medium text-heading transition-colors hover:text-brand focus-ring"
-            data-testid="inbox-page-card-link"
+    <div class={`flex min-w-0 flex-col gap-2 text-sm ${props.card.waiting ? '' : 'text-muted'}`}>
+      <div class="flex min-w-0 items-center gap-2">
+        <CardChips card={props.card} serverNowMs={vm.serverNow()} compact />
+        {/* The task page's address, so a middle click or "open in new tab"
+            opens it; a plain click focuses the card and fills the right
+            sidebar (the operator: links inside a card use the right column). */}
+        <a
+          href={vm.itemHref(item())}
+          class="min-w-0 truncate rounded font-medium text-heading transition-colors hover:text-brand focus-ring"
+          data-testid="inbox-page-card-link"
+          onClick={event => {
+            if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey) return;
+            event.preventDefault();
+            event.stopPropagation();
+            vm.open(key());
+          }}
+        >
+          {inboxSessionLabel(item().session)}
+        </a>
+        <Show when={item().server}>
+          {server => <span class="flex-none font-mono text-xs text-muted">on {server()}</span>}
+        </Show>
+        <span class="ml-auto flex flex-none items-center gap-1">
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm focus-ring"
+            aria-expanded={vm.peek() === key()}
+            data-testid="inbox-card-peek-toggle"
             onClick={event => {
-              if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey) return;
-              event.preventDefault();
               event.stopPropagation();
-              props.vm.open(item().session.id);
+              vm.togglePeek(key());
             }}
           >
-            {inboxSessionLabel(item().session)}
-          </a>
-        }
-      />
+            Peek
+          </button>
+          <Show when={!vm.isAnswered(key())}>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm focus-ring"
+              aria-expanded={vm.isExpanded(key())}
+              data-testid="inbox-card-expand"
+              onClick={event => {
+                event.stopPropagation();
+                vm.setExpanded(key(), !vm.isExpanded(key()));
+              }}
+            >
+              {vm.isExpanded(key()) ? 'Collapse' : 'Expand'}
+            </button>
+          </Show>
+        </span>
+      </div>
+      <InboxCardBody vm={vm} card={props.card} />
+      <Show when={vm.peek() === key()}>
+        <InboxPeek vm={vm} item={item()} />
+      </Show>
     </div>
   );
 }
@@ -138,25 +175,6 @@ function FocusedItem(props: { vm: InboxPageVM; card: InboxCard }): JSX.Element {
       <Show when={item().question}>
         {question => <Markdown source={question()} class="text-sm" />}
       </Show>
-      <Show
-        when={
-          props.card.waiting &&
-          item().kind === 'budget_approval_required' &&
-          item().budget &&
-          vm.approveBudget
-        }
-      >
-        {approve => (
-          <BudgetPauseCard
-            compact
-            sessionId={item().session.id}
-            item={item()}
-            serverNowMs={vm.serverNow()}
-            approve={request => approve()(item().session.id, request)}
-            onStale={() => void vm.refresh()}
-          />
-        )}
-      </Show>
       <div class="flex items-center gap-2 pt-1">
         <button
           type="button"
@@ -186,6 +204,18 @@ export function InboxPageView(props: { vm: InboxPageVM }): JSX.Element {
   const total = () => vm.cards().filter(card => card.waiting).length;
   const indexing = createMemo(() => (vm.loaded() ? indexingText(vm.completeness()) : null));
   const cardByKey = createMemo(() => new Map(vm.cards().map(c => [c.item.session.id, c])));
+
+  // After an answer the keyboard moves to the next card's first control
+  // (INBP-10), once that card is drawn.
+  createEffect(() => {
+    const next = vm.focusFormOf();
+    if (!next) return;
+    const frame = requestAnimationFrame(() => {
+      focusCardControl(document.getElementById(cardDomId('inbox', next)));
+      vm.formFocused();
+    });
+    onCleanup(() => cancelAnimationFrame(frame));
+  });
 
   const listing = (
     <section
@@ -237,6 +267,15 @@ export function InboxPageView(props: { vm: InboxPageVM }): JSX.Element {
             Retry
           </button>
         </Show>
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm flex-none focus-ring"
+          aria-pressed={vm.expandAll()}
+          onClick={() => vm.setExpandAll(!vm.expandAll())}
+          data-testid="inbox-page-expand-all"
+        >
+          {vm.expandAll() ? 'Collapse all' : 'Expand all'}
+        </button>
         <Show when={vm.pendingLabel()}>
           {label => (
             <button
@@ -275,7 +314,7 @@ export function InboxPageView(props: { vm: InboxPageVM }): JSX.Element {
             )}
           </Match>
           <Match when={vm.loading()}>
-            <CardListSkeleton testId="inbox-page-loading" />
+            <CardListSkeleton testId="inbox-page-loading" layout="column" />
           </Match>
           <Match when={vm.cards().length === 0}>
             <div
@@ -298,6 +337,7 @@ export function InboxPageView(props: { vm: InboxPageVM }): JSX.Element {
           testId="inbox-page-list"
           cardTestId="inbox-page-card"
           hidden={vm.cards().length === 0}
+          layout="column"
           loading={vm.loading()}
           onSelect={key => vm.open(key)}
           onKey={vm.onKey}

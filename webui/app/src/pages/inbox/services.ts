@@ -19,6 +19,7 @@ import type {
 
 import type { BrowseShellServices } from '../../components/browse-page/browse-shell-vm';
 import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
+import type { InboxCardServices } from './card-services';
 
 export interface InboxPageServices extends BrowseShellServices {
   /** `GET /api/v1/inbox` in the page's scope: the server's order (API.md § Inbox). */
@@ -37,6 +38,10 @@ export interface InboxPageServices extends BrowseShellServices {
   changes: ChangesApi;
   /** The page's URL query beside `item` (the request scope: `org_id`, `project_id`). */
   scopeQuery?: () => Record<string, string>;
+  /** The cards' per-kind reads and calls (WINBOX-AREQ2/3); absent: summary cards. */
+  cards?: InboxCardServices;
+  /** The viewer's remembered settings (`localStorage`); absent: nothing is remembered. */
+  storage?: Pick<Storage, 'getItem' | 'setItem'>;
   /** This browser's now (ms); default `Date.now`. */
   now?: () => number;
   /** Whether the document is hidden; default `document.visibilityState`. */

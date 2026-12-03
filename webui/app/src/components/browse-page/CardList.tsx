@@ -26,7 +26,7 @@
 import { For, createEffect, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
-import type { KeyOutcome } from './card-list-keys';
+import { isTypingTarget, type KeyOutcome } from './card-list-keys';
 
 /** A card's DOM id within the list `prefix` (keys may hold any character). */
 export const cardDomId = (prefix: string, key: string) =>
@@ -42,10 +42,30 @@ export const cardClass = (selected: boolean) =>
 
 /** The grid's tracks: as many columns of at least 20 rem as fit. */
 const GRID_CLASS = 'grid grid-cols-[repeat(auto-fill,minmax(20rem,1fr))] gap-gutter-grid';
+/**
+ * One column of full-width cards, at most 60 rem, centred (the inbox: a card
+ * holds a form, and the related-options matrix needs ≥ 600 px; INBP-2).
+ */
+const COLUMN_CLASS = 'mx-auto grid w-full max-w-[60rem] grid-cols-1 gap-gutter-grid';
 
-const isTyping = (target: EventTarget | null) =>
-  target instanceof HTMLElement &&
-  (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName));
+/** What takes the keyboard in a card, in document order (its first control). */
+const CARD_CONTROLS =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]), [contenteditable="true"]';
+
+/** Moves the keyboard into a card: its form's first control, else the card's first. */
+export function focusCardControl(card: Element | null | undefined): boolean {
+  // A card's form (`data-card-body`) first: its header's link is not where
+  // the person answers.
+  const first =
+    card?.querySelector<HTMLElement>(
+      CARD_CONTROLS.split(', ')
+        .map(control => `[data-card-body] ${control}`)
+        .join(', '),
+    ) ?? card?.querySelector<HTMLElement>(CARD_CONTROLS);
+  if (!first) return false;
+  first.focus();
+  return true;
+}
 
 export interface CardListProps {
   /** The cards' keys, in the order shown. */
@@ -61,6 +81,8 @@ export interface CardListProps {
   cardTestId: string;
   /** Hidden (an error, or no card to list) while the page shows its own state. */
   hidden?: boolean;
+  /** `grid` (default): columns of cards; `column`: one column of full-width cards. */
+  layout?: 'grid' | 'column';
   /** Whether the listing is loading: a linked focus is revealed only once it has loaded. */
   loading?: boolean;
   /** A click on a card. */
@@ -119,16 +141,40 @@ export function CardList(props: CardListProps): JSX.Element {
     const onKeyDown = (event: KeyboardEvent) => {
       if (!props.onKey) return;
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
-      // Enter opens the focused card only from the list: elsewhere it is the
-      // focused control's own (a button, a menu item).
+      // Enter opens the focused card only from the list itself: elsewhere
+      // (a button, a menu item, a control inside a card) it is the focused
+      // control's own.
+      if (event.key === 'Enter' && event.target !== grid) return;
+      // Space presses a focused button or checks a box; it is the list's only
+      // from the list itself or from nowhere in particular.
       if (
-        event.key === 'Enter' &&
-        !(event.target instanceof Node && grid?.contains(event.target))
+        event.key === ' ' &&
+        event.target !== grid &&
+        event.target !== document.body &&
+        event.target !== document.documentElement
       ) {
         return;
       }
-      const outcome = props.onKey(event.key, isTyping(event.target), columns());
+      const typing = isTypingTarget(event.target);
+      // Escape from a control inside a card returns the keyboard to the list
+      // (a terminal keeps its own Escape: it leaves by its leave key).
+      if (
+        event.key === 'Escape' &&
+        grid &&
+        event.target instanceof HTMLElement &&
+        event.target !== grid &&
+        grid.contains(event.target) &&
+        !event.target.closest('.xterm')
+      ) {
+        grid.focus();
+        event.preventDefault();
+        return;
+      }
+      const outcome = props.onKey(event.key, typing, columns());
       if (outcome === 'focus-filter') props.onFocusFilter?.();
+      if (outcome === 'focus-card' && props.selected) {
+        focusCardControl(grid?.querySelector(`#${cardDomId(props.idPrefix, props.selected)}`));
+      }
       if (outcome) event.preventDefault();
     };
     document.addEventListener('keydown', onKeyDown);
@@ -162,7 +208,7 @@ export function CardList(props: CardListProps): JSX.Element {
       aria-label={props.label}
       aria-activedescendant={props.selected ? cardDomId(props.idPrefix, props.selected) : undefined}
       tabindex="0"
-      class={`${GRID_CLASS} rounded-md focus-ring`}
+      class={`${props.layout === 'column' ? COLUMN_CLASS : GRID_CLASS} rounded-md focus-ring`}
       data-testid={props.testId}
       hidden={props.hidden}
     >
@@ -186,9 +232,17 @@ export function CardList(props: CardListProps): JSX.Element {
 }
 
 /** Card-shaped skeletons in the list's columns while it loads (WSI-42). */
-export function CardListSkeleton(props: { testId: string }): JSX.Element {
+export function CardListSkeleton(props: {
+  testId: string;
+  layout?: 'grid' | 'column';
+}): JSX.Element {
   return (
-    <div class={GRID_CLASS} aria-busy="true" aria-label="Loading" data-testid={props.testId}>
+    <div
+      class={props.layout === 'column' ? COLUMN_CLASS : GRID_CLASS}
+      aria-busy="true"
+      aria-label="Loading"
+      data-testid={props.testId}
+    >
       <For each={[0, 1, 2, 3, 4, 5]}>
         {i => (
           <div

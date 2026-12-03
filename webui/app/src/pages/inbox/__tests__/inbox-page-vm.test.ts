@@ -25,6 +25,7 @@ import {
   type StandInInboxPageOptions,
 } from '../../../stand-ins/inbox';
 import {
+  INBOX_CARDS_STORAGE_KEY,
   INBOX_PAGE_BACKOFF_MAX_MS,
   INBOX_PAGE_REFRESH_MS,
   createInboxPageVM,
@@ -278,10 +279,9 @@ describe('inbox page view model', () => {
     expect(reads).toBe(6);
   });
 
-  it('winbox_areq1_keys_move_the_focus_and_enter_shows_the_contents', async () => {
+  it('winbox_areq2_keys_move_the_focus_and_enter_moves_into_the_card', async () => {
     const { vm, item } = mount({ items: [a, b, c] });
     await settle();
-    expect(vm.layout().isFilesVisible).toBe(false);
     expect(vm.onKey('j', false)).toBe('handled');
     expect(item()).toBe(a.session.id);
     vm.onKey('ArrowDown', false, 1);
@@ -291,8 +291,17 @@ describe('inbox page view model', () => {
     // A key typed into a field is not the list's.
     expect(vm.onKey('j', true)).toBeNull();
     expect(item()).toBe(a.session.id);
-    expect(vm.onKey('Enter', false)).toBe('handled');
-    expect(vm.layout().isFilesVisible).toBe(true);
+    // Enter moves the keyboard into the card's form, expanding it first.
+    vm.setExpandAll(false);
+    expect(vm.isExpanded(a.session.id)).toBe(false);
+    expect(vm.onKey('Enter', false)).toBe('focus-card');
+    expect(vm.isExpanded(a.session.id)).toBe(true);
+    // `p` peeks; Escape closes the peek, then clears the focus.
+    expect(vm.onKey('p', false)).toBe('handled');
+    expect(vm.peek()).toBe(a.session.id);
+    expect(vm.onKey('Escape', false)).toBe('handled');
+    expect(vm.peek()).toBeNull();
+    expect(item()).toBe(a.session.id);
     expect(vm.onKey('Escape', false)).toBe('handled');
     expect(item()).toBeUndefined();
     // The page has no filter box: `/` is not the list's.
@@ -305,6 +314,119 @@ describe('inbox page view model', () => {
     vm.openSession(b);
     expect((services as unknown as { opened: InboxItem[] }).opened).toEqual([b]);
     expect(vm.itemHref(b)).toBe(`/tasks/${b.session.id}`);
+  });
+});
+
+describe('inbox page cards (WINBOX-AREQ2)', () => {
+  it('winbox_areq2_expand_all_is_the_default_and_is_remembered', async () => {
+    const stored = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => void stored.set(key, value),
+    };
+    const { vm } = mount({ items: [a, b], storage });
+    await settle();
+    expect(vm.expandAll()).toBe(true);
+    expect(vm.isExpanded(a.session.id)).toBe(true);
+    vm.setExpandAll(false);
+    expect(vm.isExpanded(a.session.id)).toBe(false);
+    expect(stored.get(INBOX_CARDS_STORAGE_KEY)).toBe('collapsed');
+    // One card expands on its own.
+    vm.open(b.session.id);
+    expect(vm.isExpanded(b.session.id)).toBe(true);
+    expect(vm.isExpanded(a.session.id)).toBe(false);
+    dispose?.();
+    // The next page load starts collapsed.
+    const again = mount({ items: [a, b], storage });
+    await settle();
+    expect(again.vm.expandAll()).toBe(false);
+  });
+
+  it('winbox_areq2_a_blocked_storage_only_forgets', async () => {
+    const storage = {
+      getItem: () => {
+        throw new Error('blocked');
+      },
+      setItem: () => {
+        throw new Error('blocked');
+      },
+    };
+    const { vm } = mount({ items: [a], storage });
+    await settle();
+    expect(vm.expandAll()).toBe(true);
+    expect(() => vm.setExpandAll(false)).not.toThrow();
+    expect(vm.expandAll()).toBe(false);
+  });
+
+  it('winbox_areq2_an_answer_keeps_the_slot_and_moves_on_to_the_next_card', async () => {
+    const { vm, item } = mount(
+      {
+        reads: [
+          [a, b, c],
+          [b, c],
+        ],
+      },
+      a.session.id,
+    );
+    await settle();
+    vm.markAnswered(a.session.id);
+    expect(vm.isAnswered(a.session.id)).toBe(true);
+    expect(item()).toBe(b.session.id);
+    expect(vm.focusFormOf()).toBe(b.session.id);
+    // The answered card keeps its slot through a read, until it is applied.
+    await vi.advanceTimersByTimeAsync(INBOX_PAGE_REFRESH_MS);
+    expect(ids(vm)).toEqual(sessionIds([a, b, c]));
+    vm.applyPending();
+    expect(ids(vm)).toEqual(sessionIds([b, c]));
+    expect(vm.isAnswered(a.session.id)).toBe(false);
+  });
+
+  it('winbox_areq2_a_read_never_replaces_a_card_whose_form_is_in_use', async () => {
+    const fresher = { ...b, question: 'A different question now' };
+    const { vm } = mount({
+      reads: [
+        [a, b, c],
+        [a, fresher],
+      ],
+    });
+    await settle();
+    vm.setHeld(b.session.id, true);
+    await vi.advanceTimersByTimeAsync(INBOX_PAGE_REFRESH_MS);
+    // The held card shows what the person is answering.
+    expect(vm.cardFor(b.session.id)?.item.question).toBe(b.question);
+    vm.applyPending();
+    // c left and goes; the held card stays.
+    expect(ids(vm)).toEqual(sessionIds([a, b]));
+    expect(vm.cardFor(b.session.id)?.item.question).toBe(b.question);
+    // Once the form is sent or emptied, the next read shows the fresh copy.
+    vm.setHeld(b.session.id, false);
+    expect(vm.cardFor(b.session.id)?.item.question).toBe(fresher.question);
+  });
+
+  it('winbox_areq2_a_held_card_that_left_stays_when_the_read_is_applied', async () => {
+    const { vm } = mount({
+      reads: [
+        [a, b, c],
+        [a, c],
+      ],
+    });
+    await settle();
+    vm.setHeld(b.session.id, true);
+    await vi.advanceTimersByTimeAsync(INBOX_PAGE_REFRESH_MS);
+    vm.applyPending();
+    expect(ids(vm)).toEqual(sessionIds([a, b, c]));
+    expect(vm.cardFor(b.session.id)?.waiting).toBe(false);
+  });
+
+  it('winbox_areq3_one_peek_at_a_time', async () => {
+    const { vm } = mount({ items: [a, b] });
+    await settle();
+    vm.togglePeek(a.session.id);
+    expect(vm.peek()).toBe(a.session.id);
+    vm.togglePeek(b.session.id);
+    expect(vm.peek()).toBe(b.session.id);
+    vm.togglePeek(b.session.id);
+    expect(vm.peek()).toBeNull();
   });
 });
 

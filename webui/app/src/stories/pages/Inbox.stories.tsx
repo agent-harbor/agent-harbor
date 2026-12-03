@@ -21,6 +21,7 @@ import { InboxPageView } from '../../pages/inbox/InboxPageView';
 import { standInServices } from '../../stand-ins';
 import {
   createStandInInboxPageServices,
+  managerActiveInboxItems,
   storyInboxPageItems,
   type StandInInboxPageOptions,
 } from '../../stand-ins/inbox';
@@ -44,7 +45,18 @@ interface PageOptions extends Partial<Omit<StandInInboxPageOptions, 'sidebar' | 
   sidebars?: { left?: boolean; right?: boolean };
   /** A refresh period other than the page's minute (the held-refresh story). */
   refreshMs?: number;
+  /** The cards start collapsed (the viewer's remembered Collapse all). */
+  collapsed?: boolean;
 }
+
+/** A storage of the story's own, so a story's toggle does not reach another story. */
+const storyStorage = (collapsed: boolean) => {
+  const values = new Map<string, string>(collapsed ? [['ah.inbox.cards', 'collapsed']] : []);
+  return {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => void values.set(key, value),
+  };
+};
 
 /** The page over the stand-in inbox; focus changes stay in the story. */
 function page(opts: PageOptions = {}) {
@@ -53,9 +65,10 @@ function page(opts: PageOptions = {}) {
     const url = new URL(path, 'http://story.local');
     if (url.pathname === '/inbox') setItem(url.searchParams.get('item') ?? undefined);
   };
-  const { sidebars, refreshMs, ...inbox } = opts;
+  const { sidebars, refreshMs, collapsed, ...inbox } = opts;
   delete inbox.item;
   const services = createStandInInboxPageServices({
+    storage: storyStorage(collapsed ?? false),
     ...inbox,
     navigate,
     sidebar: createStandInWorkspaceSidebarServices({
@@ -171,4 +184,156 @@ export const RefreshHeld: Story = {
 /** Both sidebars hidden: the cards in as many columns as fit. */
 export const Grid: Story = {
   render: () => page({ items: ITEMS, sidebars: { left: false, right: false } }),
+};
+
+// -----------------------------------------------------------------------------
+// The Manager-active inbox (WINBOX-AREQ2/3): the design target
+// -----------------------------------------------------------------------------
+
+const MANAGER = managerActiveInboxItems();
+const ofKind = (kind: string, nth = 0) => MANAGER.filter(item => item.kind === kind)[nth]!;
+
+/**
+ * The design target: under an active Manager nearly every item is a
+ * (reframed) question or an approval, answered in its card, top to bottom.
+ */
+export const ManagerActive: Story = {
+  render: () => page({ item: MANAGER[0]!.session.id }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await waitFor(() =>
+      expect(canvas.getAllByTestId('inbox-page-card')).toHaveLength(MANAGER.length),
+    );
+    await canvas.findAllByTestId('inbox-card-body');
+  },
+};
+
+/** Collapse all: every card is the bell list's row; a click expands one. */
+export const Collapsed: Story = {
+  render: () => page({ collapsed: true }),
+};
+
+/** Collapsed, with two cards expanded on their own. */
+export const Mixed: Story = {
+  render: () => page({ collapsed: true }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const cards = await waitFor(() => {
+      const found = canvas.getAllByTestId('inbox-page-card');
+      expect(found.length).toBeGreaterThan(3);
+      return found;
+    });
+    cards[1]!.click();
+    cards[3]!.click();
+    await waitFor(() => expect(canvas.getAllByTestId('inbox-card-body')).toHaveLength(2));
+  },
+};
+
+/** A permission gate approved in its card: "Answered", its slot kept until the next read. */
+export const AnsweredPendingRefresh: Story = {
+  render: () =>
+    page({
+      items: [ofKind('permission_gate'), ofKind('ended_turn'), ofKind('areq_approval')],
+    }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const approve = await canvas.findByTestId('agent-question-approve', {}, { timeout: 5000 });
+    approve.click();
+    await canvas.findByTestId('inbox-card-answered');
+  },
+};
+
+/** A question the Manager reframed: the reframed form, the agent's original under it. */
+export const KindReframedQuestion: Story = {
+  render: () => page({ items: [MANAGER[0]!] }),
+};
+
+/** A reframed question with related options: the matrix. */
+export const KindRelatedOptions: Story = {
+  render: () => page({ items: [MANAGER[2]!] }),
+};
+
+/** A question the Manager passed on, with its note. */
+export const KindPassedOnQuestion: Story = {
+  render: () => page({ items: [MANAGER[4]!] }),
+};
+
+/** A blocked question with choices. */
+export const KindBlockedQuestion: Story = {
+  render: () => page({ items: [MANAGER[6]!] }),
+};
+
+/** A permission gate: Approve / Reject. */
+export const KindPermissionGate: Story = {
+  render: () => page({ items: [ofKind('permission_gate')] }),
+};
+
+/** An async feedback request: the feedback form. */
+export const KindAsyncFeedback: Story = {
+  render: () => page({ items: [MANAGER[11]!] }),
+};
+
+/** An ended turn: the agent's last message, bounded, and the reply composer. */
+export const KindEndedTurn: Story = {
+  render: () => page({ items: [ofKind('ended_turn')] }),
+};
+
+/** An AREQ the Manager proposed: the changes sidebar's AREQ card. */
+export const KindAreqApproval: Story = {
+  render: () => page({ items: [ofKind('areq_approval')] }),
+};
+
+/** An outward step waiting on approval. */
+export const KindApprovalRequest: Story = {
+  render: () => page({ items: [ofKind('approval_request')] }),
+};
+
+/** A sudo gate. */
+export const KindSecuritySudo: Story = {
+  render: () => page({ items: [ofKind('security_approval', 0)] }),
+};
+
+/** An egress gate. */
+export const KindSecurityEgress: Story = {
+  render: () => page({ items: [ofKind('security_approval', 1)] }),
+};
+
+/** A command waiting on its terminal, handed to a person (AAH-AREQ5). */
+export const KindInteractiveCommand: Story = {
+  render: () => page({ items: [ofKind('interactive_command')] }),
+};
+
+/** A budget pause. */
+export const KindBudget: Story = {
+  render: () => page({ items: [ofKind('budget_approval_required')] }),
+};
+
+/** A login request. */
+export const KindLogin: Story = {
+  render: () => page({ items: [ofKind('login_request')] }),
+};
+
+const openPeek =
+  (index: number) =>
+  async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const cards = await waitFor(() => {
+      const found = canvas.getAllByTestId('inbox-page-card');
+      expect(found.length).toBeGreaterThan(index);
+      return found;
+    });
+    within(cards[index]!).getByTestId('inbox-card-peek-toggle').click();
+    await canvas.findByTestId('inbox-card-peek');
+  };
+
+/** A question's card with its session's latest activity open under it. */
+export const PeekQuestion: Story = {
+  render: () => page({ items: [MANAGER[0]!, MANAGER[1]!] }),
+  play: openPeek(0),
+};
+
+/** An interactive command's card with its peek open. */
+export const PeekInteractiveCommand: Story = {
+  render: () => page({ items: [ofKind('interactive_command'), MANAGER[1]!] }),
+  play: openPeek(0),
 };

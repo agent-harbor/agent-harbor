@@ -21,6 +21,7 @@ import type { InboxItem } from '@agent-harbor/rest-client';
 import { createStandInWorkspaceSidebarServices } from '../../../stand-ins/sidebar';
 import { createFixtureHomeApi } from '../../../stand-ins/home';
 import {
+  createStandInInboxCardServices,
   createStandInInboxPageServices,
   storyInboxPageItems,
   type StandInInboxPageOptions,
@@ -113,22 +114,83 @@ describe('inbox page', () => {
     expect(page.services.opened.map(i => i.session.id)).toEqual([a.session.id]);
   });
 
-  it('winbox_areq1_keys_move_the_focus_and_enter_opens_from_the_list', async () => {
+  it('winbox_areq2_keys_move_the_focus_and_enter_moves_into_the_cards_form', async () => {
     const page = renderPage({ items }, undefined, { left: false, right: false });
     await waitFor(() => expect(cards().length).toBeGreaterThan(0));
     fireEvent.keyDown(document, { key: 'j' });
     fireEvent.keyDown(document, { key: 'ArrowDown' });
     expect(page.item()).toBe(b.session.id);
-    // Enter outside the list is not the list's.
-    fireEvent.keyDown(document, { key: 'Enter' });
-    expect(screen.queryByTestId('inbox-page-item')).toBeNull();
     const list = screen.getByTestId('inbox-page-list');
+    expect(list.getAttribute('aria-activedescendant')).toBe(cards()[1]!.id);
+    // Enter outside the list is not the list's.
+    const outside = document.activeElement;
+    fireEvent.keyDown(document, { key: 'Enter' });
+    expect(document.activeElement).toBe(outside);
     list.focus();
     fireEvent.keyDown(list, { key: 'Enter' });
-    expect((await screen.findByTestId('inbox-page-item')).getAttribute('data-session-id')).toBe(
-      b.session.id,
-    );
-    expect(list.getAttribute('aria-activedescendant')).toBe(cards()[1]!.id);
+    // The keyboard is in the focused card's form now, on its first control.
+    expect(
+      within(cards()[1]!).getByTestId('inbox-card-body').contains(document.activeElement),
+    ).toBe(true);
+    // Escape returns it to the list.
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    expect(document.activeElement).toBe(list);
+  });
+
+  it('winbox_areq2_keys_typed_into_a_cards_form_are_the_forms', async () => {
+    const page = renderPage({ items: [a, b] }, a.session.id);
+    const body = await screen.findAllByTestId('inbox-card-body');
+    const field = await waitFor(() => {
+      const found = body[0]!.querySelector('textarea, input[type="text"]');
+      expect(found).not.toBeNull();
+      return found as HTMLElement;
+    });
+    field.focus();
+    fireEvent.keyDown(field, { key: 'j' });
+    fireEvent.keyDown(field, { key: 'p' });
+    expect(page.item()).toBe(a.session.id);
+    expect(screen.queryByTestId('inbox-card-peek')).toBeNull();
+  });
+
+  it('winbox_areq2_collapse_all_shows_the_summaries_and_a_click_expands_one', async () => {
+    renderPage({ items: [a, b] }, undefined, { left: false, right: false });
+    await waitFor(() => expect(screen.getAllByTestId('inbox-card-body')).toHaveLength(2));
+    fireEvent.click(screen.getByTestId('inbox-page-expand-all'));
+    expect(screen.queryAllByTestId('inbox-card-body')).toHaveLength(0);
+    expect(screen.getByTestId('inbox-page-expand-all').textContent).toBe('Expand all');
+    fireEvent.click(cards()[1]!);
+    expect(screen.getAllByTestId('inbox-card-body')).toHaveLength(1);
+  });
+
+  it('winbox_areq2_answering_a_question_in_its_card', async () => {
+    const cardServices = createStandInInboxCardServices();
+    renderPage({ items: [a, c], cards: cardServices }, a.session.id);
+    // `a` is a blocked question: the task page's question form.
+    const field = await waitFor(() => {
+      const found = cards()[0]!.querySelector('textarea');
+      expect(found).not.toBeNull();
+      return found as HTMLTextAreaElement;
+    });
+    fireEvent.input(field, { target: { value: 'Postgres' } });
+    fireEvent.click(within(cards()[0]!).getByTestId('agent-question-submit'));
+    await screen.findByTestId('inbox-card-answered');
+    expect(cardServices.calls.answers).toEqual([
+      expect.objectContaining({ sessionId: a.session.id, answer: { text: 'Postgres' } }),
+    ]);
+    // It keeps its slot.
+    expect(cardIds()).toEqual([a, c].map(i => i.session.id));
+  });
+
+  it('winbox_areq3_peek_reads_the_session_only_when_opened', async () => {
+    const cardServices = createStandInInboxCardServices();
+    renderPage({ items: [a, b], cards: cardServices });
+    await waitFor(() => expect(cards()).toHaveLength(2));
+    expect(cardServices.calls.peeks).toEqual([]);
+    fireEvent.click(within(cards()[1]!).getByTestId('inbox-card-peek-toggle'));
+    const peek = await screen.findByTestId('inbox-card-peek');
+    expect(cardServices.calls.peeks).toEqual([b.session.id]);
+    fireEvent.keyDown(peek, { key: 'Escape' });
+    expect(screen.queryByTestId('inbox-card-peek')).toBeNull();
   });
 
   it('winbox_areq1_a_refresh_is_held_behind_the_quiet_control', async () => {

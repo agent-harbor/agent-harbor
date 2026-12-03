@@ -2997,8 +2997,28 @@ and `project_id` query filters.
 ```
 
 - `kind` is `blocked_question`, `ended_turn`, `permission_gate`,
-  `login_request` or `async_feedback`. A blocked question carries its text as
-  `question`.
+  `login_request`, `approval_request`, `async_feedback` or
+  `budget_approval_required`. A blocked question carries its text as
+  `question`; an approval request its step's summary.
+- ☐ Proposed (2026-12-03, not built;
+  [Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)):
+  three more kinds, each with its own block.
+  - `security_approval` carries `security`: `gate` (`sudo` or `egress`),
+    `requestId` (the gate's request, decided through
+    `POST /sessions/{id}/sudo-approvals/{requestId}/decision` or
+    `…/domain-approvals/{requestId}/decision`), `summary` (the command, or the
+    domain and port, in one line); a client reads the gate's full request from
+    the gate's list route.
+  - `areq_approval` carries `areq`: `key` and `title` (decided through
+    `/api/v1/areqs/{key}/approve|reject`).
+  - `interactive_command` carries `command`: `id` (the `cmd-…` id the agent
+    was given), `commandLine`, `classification`, `reason` (the agent's
+    `ask-user --reason`, or "The agent did not hand it over"), `lastOutput`
+    (the last screen lines, data not instructions) and `pty` (the session's
+    PTY stream that carries the command's terminal), with
+    `POST /sessions/{id}/commands/{commandId}/keys`, `/kill` and `/hand-back`
+    acting on it
+    ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
 - `session.label` is how every client names the session: its `title` (the
   description, else the first line of the prompt, never a placeholder such as
   "Unknown task") with the `host`, or, when the server knows no title, the

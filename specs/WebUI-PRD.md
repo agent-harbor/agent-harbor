@@ -1,4 +1,4 @@
-<!-- cspell:words HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert executin shuold instructionscard WINBOX INBP -->
+<!-- cspell:words HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert executin shuold instructionscard WINBOX INBP collaprsed -->
 
 ## WebUI — Product Requirements and UI Specification
 
@@ -1063,15 +1063,14 @@ time to time (not constantly as this may be too noisy)." (operator,
   of running sessions, the centre column, the right sidebar, the shared status
   bar with the bell.
 - **The list.** The centre column is the browse page's card list, the one the
-  workspace index lists issues and AREQs with (`CardList`): a listbox of cards
-  in columns of at least 20 rem, one column in a narrow centre, as many as fit
-  with the sidebars hidden. There is no second list implementation. A card
-  shows what a row of the bell's list shows (one component draws both): its
-  place in the order, the session's label (and the server it is on, in a
-  merged inbox), why it waits with its countdown, the question clamped to two
-  lines, and the priority and cache-warmth chips. The page lists the whole
-  inbox (`GET /api/v1/inbox` does not page; the inbox is the items waiting on
-  one operator, tens, not thousands).
+  workspace index lists issues and AREQs with (`CardList`), in its column
+  layout: one column of full-width cards (at least 600 px wide when the centre
+  is, so the related-options matrix fits), a listbox whose cards are its
+  options. There is no second list implementation. A card is the item's
+  answerable surface (WINBOX-AREQ2); collapsed, it shows what a row of the
+  bell's list shows (one component draws both). The page lists the whole inbox
+  (`GET /api/v1/inbox` does not page; the inbox is the items waiting on one
+  operator, tens, not thousands).
 - **The order.** The server's: `GET /api/v1/inbox` in its `position` order
   (the next-item selector,
   [Inbox-Prioritization.md § Next-Item Selector](Inbox-Prioritization.md#next-item-selector)),
@@ -1079,17 +1078,16 @@ time to time (not constantly as this may be too noisy)." (operator,
   itself and offers no other sort.
 - **Focus and links load the right column.** A click on a card, `j` / `k`
   and the arrows (one Tab stop: the list; the focused card is its active
-  descendant) focus a card and show it in the right sidebar: the item (its
-  chips, label, why it waits, the whole question, a budget pause's one-click
-  top-ups, **Open session**) above the session's changes (the changes sidebar
-  in the session's branch scope, as on the task page,
-  [RS-AREQ9](Task-Details-Review-Sidebar.md)). A click on the session's name
-  in a card does the same: it does not leave the page (a middle click or
-  "open in new tab" opens the task page, the link's address). Enter on the
-  focused card shows the right sidebar when it is hidden; Escape clears the
-  focus. Only **Open session** goes to the item's task page, as a click in
-  the bell's list does (the app's inbox then has it on screen, so Next and
-  Prev walk on from it).
+  descendant) focus a card and show its context in the right sidebar: the
+  item's header and **Open session** above the session's changes (the changes
+  sidebar in the session's branch scope, as on the task page,
+  [RS-AREQ9](Task-Details-Review-Sidebar.md): its changes and AREQs). A click on
+  the session's name in a card does the same: it does not leave the page (a
+  middle click or "open in new tab" opens the task page, the link's address).
+  The right sidebar holds no form: decisions are made in the cards
+  (WINBOX-AREQ2). Only **Open session** goes to the item's task page, as a
+  click in the bell's list does (the app's inbox then has it on screen, so Next
+  and Prev walk on from it).
 - **The refresh rule.** The page reads the inbox when it opens, then once
   every 60 s while the tab is visible (the shared backed-off poll). A failed
   read doubles the wait before the next one, up to 5 min, so a failing server
@@ -1108,23 +1106,84 @@ time to time (not constantly as this may be too noisy)." (operator,
   ([API.md § The inbox stream](REST-Service/API.md#inbox-stream), FES-M13),
   the page reads on its `changed` frames instead of polling, still at most
   once every 60 s, under the same rule.
-- **States.** Loading: card-shaped skeletons in the list's columns, never an
+- **States.** Loading: card-shaped skeletons in the list, never an
   empty inbox. Empty: "Nothing waits for you", and that the list is read again
   every minute. A failed first read: why, and Retry, in the centre. A failed
   later read: the cards stay, and the toolbar says "Not refreshed: <why>"
   with Retry. A connected server whose items are missing and a server still
   indexing its sessions are said in the toolbar, as in the bell's list.
-- **Keyboard.** The list is one Tab stop with the `focus-ring`; `j` /
-  ArrowRight and `k` / ArrowLeft move one card, ArrowDown / ArrowUp one row of
-  the grid, Enter opens the focused card, Escape clears the focus; Alt+[ and
-  Alt+] still walk the inbox. Keys typed into a field are the field's. The
-  links and buttons in a card and in the right sidebar are Tab stops with the
-  `focus-ring`.
+- **Keyboard.** The list is one Tab stop with the `focus-ring`. When not
+  typing: `j` / ArrowDown and `k` / ArrowUp move one card, Enter moves into the
+  focused card's form (its first control), `p` or Space opens its peek
+  (WINBOX-AREQ3), Escape leaves a form back to the list and, from the list,
+  clears the focus; Alt+[ and Alt+] still walk the inbox. Keys typed into a
+  field, a composer or a terminal are the field's. The controls in a card and
+  in the right sidebar are Tab stops with the `focus-ring`.
 - **Motion.** Under `ui.motion` and `ui.motionSpeed`
   ([Design-System.md § Motion](Design-System/Design-System.md#motion)): the
   cards' hover and focus changes use the motion tokens; scrolling a card into
   view is instant; the skeletons pulse only while motion is on. Nothing
   animates when a read arrives.
+
+### WINBOX-AREQ2: The cards are where the work happens, each kind answered in place `[status:proposed]`
+
+Operator requests, 2026-12-03, verbatim: "So, what goes into the inbox as data
+now? My expectation was that it will show the questions/feedback-requests forms
+in their expanded state (or perhaps allowing me to switch between all expanded
+or all-collaprsed initially, but clickable to expand), sessions that have ended
+their turn and wait for input, sessions that require some kind of security
+approval, etc." — "And actually, under an active manager, I expect that pretty
+much everything will be questions and approvals" — "So the design should be
+optimized for this" (operator, 2026-12-03). Design brief:
+[Design-System/WebUI/inbox-page.md](Design-System/WebUI/inbox-page.md) § 1,
+INBP-3, INBP-9..INBP-12.
+
+The design target is a Manager-active inbox: nearly every item a (reframed)
+question or an approval, worked top to bottom in the cards.
+
+- **A card is the item's own form**, the component the task page (or the
+  changes sidebar) uses for it, mounted as is, submitting through the same
+  call: a blocked question or permission gate the question form; a Manager's
+  reframed question the reframed form with its related-options matrix and the
+  agent's original under "Ask the agent's question instead" (TDP-AREQ26), not
+  the raw agent question; an async feedback request the feedback form; an
+  ended turn the agent's last message (bounded, **more** expands it) and the
+  reply composer that sends the session's next turn; an approval request, a
+  budget pause and a login request their task-page cards; a security approval
+  (sudo or egress) the task page's gate card; an AREQ approval the changes
+  sidebar's AREQ card (Approve / Reject / Comment); an interactive command its
+  terminal ([Agent-Anti-Halting.md → AAH-AREQ5](Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+  Approvals show the decision first (what will happen, Approve / Reject), the
+  evidence under **more**. An item the Manager acted on shows its one-line note.
+- **Expanded by default, collapsible.** A toolbar toggle, **Expand all** /
+  **Collapse all**, remembered per viewer in this browser; a collapsed card
+  shows the summary row and expands on its own on a click or Enter.
+- **After an answer** the card collapses to "Answered · Undo" and keeps its
+  slot until the next read is applied (no other card moves); the focus moves
+  to the next card's first control.
+- **A read never takes a form away.** A card whose form has unsent input or
+  the focus keeps what it shows; its fresh copy is held behind the refresh
+  control like a new order (WINBOX-AREQ1, "The refresh rule").
+- **New kinds.** Security approvals, AREQ approvals and interactive commands
+  are inbox items
+  ([Inbox-Prioritization.md § Inbox Items](Inbox-Prioritization.md#inbox-items),
+  [REST-Service/API.md § Inbox](REST-Service/API.md#inbox)). Gap (2026-12-03):
+  the server does not produce them yet; the WebUI renders them from the
+  stand-in.
+
+### WINBOX-AREQ3: Every card can peek into its session's activity `[status:proposed]`
+
+Operator request, 2026-12-03, verbatim: "Typically each card should allow me to
+somehow quickly peek into the activity feed of its originating session
+somehow" (operator, 2026-12-03). Design brief: INBP-13.
+
+- **Peek** on every card (and `p` or Space when not typing) opens the session's
+  latest activity under the card: the task page's activity feed in its embedded
+  size (as TDP-AREQ26's embedded session view), read-only, scrolled to the end,
+  `max(320px, 40vh)` high, one Tab stop; Escape closes it.
+- One peek is open at a time. It reads the session's events only when opened;
+  a closed card reads nothing. It follows `ui.motion`.
+- **Open session** still opens the task page.
 
 #### Human Feedback System
 
