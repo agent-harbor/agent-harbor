@@ -1,10 +1,10 @@
 ---
 title: Session Starting Points
 status: Draft, Partially Implemented
-last_updated: 2026-12-02
+last_updated: 2026-12-03
 ---
 
-<!-- cspell:words runquota -->
+<!-- cspell:words runquota MAKEFLAGS -->
 
 # Session Starting Points
 
@@ -1276,6 +1276,10 @@ worker, service, catalog, backoff, status and child-command bridge. It adds no
 parallel loop. Where the existing paths already settle a question, this section
 says only that the answer applies unchanged.
 
+The target is **Linux only**. A Windows or macOS host refuses a `local-host`
+tracked ref at startup. Native sandboxes on Windows hosts are a later step that
+is specified and proven separately.
+
 ### What is maintained
 
 - ☐ `[status:proposed]` **Target.** A `starting-point.tracked-refs` entry whose
@@ -1284,8 +1288,9 @@ says only that the answer applies unchanged.
   host starting point. Its key is the existing `BranchMaintenanceKey`
   `(project, repo-url, ref, environment, architecture, artifact-kind)`
   ([`branch_maintenance.rs:31-87`](../crates/ah-starting-point/src/branch_maintenance.rs)).
-  The environment name is `local-sandbox`. An entry whose `os`/`arch` is not
-  the host's (`StartingPointArchitecture::current()`) is rejected at startup.
+  The environment name is `local-sandbox`. An entry whose `os` is not `linux`,
+  or whose `os`/`arch` is not the host's (`StartingPointArchitecture::current()`),
+  is rejected at startup.
 - ☐ `[status:proposed]` **Where it is written.** The starting point is created
   in the store from which the `local-sandbox` substrate resolves jobs: the
   daemon database, default tenant and branching snapshot provider that
@@ -1394,8 +1399,12 @@ says only that the answer applies unchanged.
   The candidate workspace and a private `/tmp` are the only writable paths.
   Agent Harbor's state is hidden. `HOME` is a fresh directory inside the
   candidate. Network access is the job default, because fetching is the point
-  of a warm build. No repository credential is released, as for named
-  starting-point maintenance. Today a host clean build runs its command
+  of a warm build. No repository credential is released into the sandbox, as
+  for named starting-point maintenance. The build has no container runtime and
+  no `/dev/kvm`. An entry that sets `containers = true` gives its build the
+  leased container runtime that sandbox jobs get
+  ([Local Sandboxing on Linux §23](Sandboxing/Local-Sandboxing-on-Linux.md)),
+  under the build's lease, and nothing else. Today a host clean build runs its command
   unconfined ([`host_fs.rs:1066-1090`](../crates/ah-starting-point/src/host_fs.rs));
   without `--sandbox static` that behaviour is unchanged for an interactive
   `ah starting-points create`.
@@ -1406,15 +1415,48 @@ says only that the answer applies unchanged.
   starting-point maintenance, a multi-tenant server does not run these builds.
 - ☐ `[status:proposed]` **Limits.** `build-timeout` (default `1h`) kills the
   build's process tree and fails the build. `build-limits` sets the cgroup v2
-  `memory-max`, `cpu-max` and `pids-max` of the sandbox; when it is unset, the
-  static sandbox's defaults apply. A build that exceeds a limit fails.
-- ☐ `[status:proposed]` **Host lease.** When the entry sets
-  `resource-lease = { runquota = "<profile>" }`, the child acquires a lease
-  from the host's RunQuota daemon before it allocates the candidate, and holds
-  it until the build command exits. While it waits for the lease the key is
-  in flight (`waiting-for-lease`), not failed. When a configured lease cannot
-  be obtained, for example because no daemon runs, the build fails. It never
-  runs unleased.
+  `memory-max` and `pids-max` of the sandbox as safety limits; when it is
+  unset, the static sandbox's defaults apply. A build that exceeds one fails.
+  There is no CPU limit key: the build's width is its lease (next item), and a
+  fixed `cpu.max` would hold a build below a width the lease grants. Without a
+  lease the static sandbox's default applies, which sets no CPU quota.
+- ☐ `[status:proposed]` **Host lease, by default.** On a host whose
+  `[sandbox-jobs.runquota]` endpoint is configured
+  ([Configuration § Sandbox RunQuota endpoint](Configuration.md)), every
+  maintenance build holds a RunQuota lease. It needs no per-entry setting, and
+  an entry cannot turn it off: on such a host RunQuota is the only admission
+  gate, and a seed build is among the heaviest steps the host runs. The child
+  acquires the lease before it allocates the candidate and holds it until the
+  build command exits:
+  - **Class** `ci`, claimed through the class socket that the endpoint names,
+    as for sandbox jobs.
+  - **Session group** `ci/<org>/<seed>/maintenance`, where `<org>/<seed>` are
+    the last two path components of `repo-url`. All builds of one seed share
+    one group, whose priority an operator can change with
+    `runquota session set`.
+  - **Width** a range, `1:<host CPUs>` by default, so RunQuota can grant a
+    narrower lease under load and a wider one when the host is idle. The
+    entry's `resource-lease = { width = "MIN:PREF" }` overrides the range;
+    that is the key's only effect.
+
+  While it waits for the lease the key is in flight (`waiting-for-lease`), not
+  failed. When the configured endpoint cannot grant a lease, for example
+  because its daemon is down, the build fails and backs off. It never runs
+  unleased. A host without a configured endpoint runs builds unleased, one at
+  a time (§ Concurrency).
+
+- ☐ `[status:proposed]` **The lease reaches the build.** The sandboxed build
+  gets the job-owned `/run/runquota` that sandbox jobs get
+  ([Local Sandboxing on Linux §5.4.2](Sandboxing/Local-Sandboxing-on-Linux.md)),
+  and its environment carries `RUNQUOTA_PARENT_LEASE` naming the build's
+  lease. A `repro`, `nix`, `make` or `cargo` inside the build therefore takes
+  a sub-lease of the build's lease instead of queueing at the host behind it.
+  The build command runs under `runquota jobserver`, which holds the lease and
+  serves `make` and `cargo` a jobserver with one token per granted CPU slot;
+  its FIFO is reachable inside the sandbox at the path `MAKEFLAGS` and
+  `CARGO_MAKEFLAGS` name. The tree is placed in the sandbox's RunQuota
+  placement root, so it runs at the granted width
+  (Local Sandboxing on Linux §5.4.2).
 
 ### Publication
 
@@ -1450,6 +1492,15 @@ says only that the answer applies unchanged.
   checkout. It is then captured, versioned, branched and retired with the
   snapshot. Agent Harbor keeps no separate warm-cache store and does not set a
   job's environment from it; the pool's launch request does.
+- ☐ `[status:proposed]` **Nix roots.** The Nix store paths that a warm build
+  realizes lie outside the snapshot. Agent Harbor registers one
+  garbage-collection root per publication, under the daemon state directory,
+  for the store paths the build realized, and drops it when that publication is
+  retired. A published warm build keeps its store paths through any host
+  collection, and a retired one releases them. Roots that the build writes into
+  the checkout are not relied on, because they would point from clones that
+  disappear, and the host's collection policy alone could remove the store
+  paths of a published build.
 - ☐ `[status:proposed]` **Abandoned candidates.** A failed or crashed
   candidate is never published, and the existing intent recovery reclaims it.
 
@@ -1470,9 +1521,11 @@ says only that the answer applies unchanged.
 ### Concurrency
 
 - ☐ `[status:proposed]` The existing key lock allows one build per key.
-  Builds of different keys run one at a time per server
-  (`max-concurrent-builds`, default `1`). When a RunQuota lease is configured,
-  the lease arbitrates between servers on the host.
+  Under a host lease, builds of different keys are not limited by the server:
+  each waits for its own lease, and RunQuota decides how many run at once on
+  the host. Without a lease, builds of different keys run one at a time per
+  server. `max-concurrent-builds` sets an explicit bound in either case; it is
+  unset (no bound) under a lease and `1` without one.
 
 ### Observability
 
@@ -1511,8 +1564,10 @@ checkout = "/path/on/the/snapshotted/filesystem/ci-seed"   # proposed
 debounce = "30s"                                           # proposed
 rebuild = "incremental"                                    # proposed: incremental | clean
 build-timeout = "1h"                                       # proposed
-build-limits = { memory-max = "16G", cpu-max = "8", pids-max = 4096 }  # proposed
-resource-lease = { runquota = "starting-point-build" }     # proposed, optional
+build-limits = { memory-max = "16G", pids-max = 4096 }    # proposed, safety limits only
+resource-lease = { width = "2:16" }                        # proposed, optional: overrides the width range
+containers = false                                         # proposed, optional (default false)
+fetch-credential = "…"                                     # proposed; form open, see Open questions
 execution-environments = [
   { kind = "local-host", name = "local-sandbox", os = "linux", arch = "x86_64", artifact-kind = "filesystem-snapshot" },
 ]
@@ -1569,29 +1624,46 @@ that the AH5 job tests use
   - `e2e_local_sandbox_retention_keeps_in_use_and_retires_unused`.
   - `e2e_local_sandbox_crash_before_publication_keeps_previous_and_reclaims_candidate`,
     using an abort point before the publication transaction, as NSP3 does.
-  - `e2e_local_sandbox_build_holds_a_runquota_lease`, against a real RunQuota
-    daemon that the test starts.
-- ☐ Integration, AgentHarborFS on every OS:
+  - `e2e_local_sandbox_build_holds_a_ci_lease_by_default`, against a real
+    RunQuota daemon that the test starts and that serves `class-ci.sock`: an
+    entry with no `resource-lease` builds under a lease of class `ci`, in
+    session group `ci/<org>/<seed>/maintenance`, whose width is a range.
+    Negative control: with the endpoint configured and the daemon stopped, the
+    build fails and nothing is published.
+  - `e2e_local_sandbox_build_sub_leases_inside_the_build`: a `runquota run`
+    inside the build command takes a sub-lease of the build's lease (its
+    parent in `runquota leases --json`), and a `make -j` inside it receives
+    jobserver tokens.
+  - `e2e_local_sandbox_builds_of_two_keys_run_concurrently_under_leases`, and
+    its control `..._run_one_at_a_time_without_an_endpoint`.
+  - `e2e_local_sandbox_build_has_no_container_runtime_or_kvm` by default.
+  - `e2e_local_sandbox_publication_holds_nix_roots_until_retirement`: a store
+    path the build realized survives `nix-store --gc` while its publication is
+    current and is collected after retirement.
+- ☐ Integration, AgentHarborFS on Linux hosts without ZFS:
   `agentharborfs_ref_move_publishes_clean_build_and_jobs_resolve_it` and
   `agentharborfs_failed_build_keeps_previous_starting_point`.
 
 ### Open questions
 
-- **Decision needed (operator).** The Nix store paths that a warm build
-  realizes live outside the snapshot. Who holds their garbage-collection
-  roots? Option A: the build command writes roots into the checkout, and they
-  then point into clones that disappear. Option B: Agent Harbor registers a
-  root per publication and drops it on retirement. Option C: the host's
-  garbage-collection policy alone.
+- **Decision needed (operator).** How the fetch authenticates. Seed
+  repositories are private, per organisation. Maintenance fetches the tracked
+  ref into the checkout outside the sandbox, so the fetch needs a credential
+  that the build never sees. The proposed shape is a per-entry
+  `fetch-credential` reference that names a credential held by the server's
+  credential store; its form, and which store holds it, are pending with the
+  operator.
+- **Decision needed (operator).** Confirm the Nix-roots rule above (one root
+  per publication, dropped on retirement). The alternatives were roots written
+  by the build into the checkout, which dangle once their clones are deleted,
+  and the host's collection policy alone, which can remove a published warm
+  build's store paths.
 - **Decision needed (developer).** Reading the build command from the seed
   repository's `.agents/config.toml` treats the operator's tracked-ref entry as
   consent to run that repository's command. The interim rule for named
   starting points refuses commands from an untrusted in-tree layer (issue of
   2026-11-17). Confirm that a tracked-ref entry is sufficient trust here, or
   require the command to come from a commit the operator has accepted.
-- **Decision needed (developer).** The RunQuota client interface, the meaning
-  of the lease profile that `resource-lease` names, and whether a host that
-  provides RunQuota leases every maintenance build by default.
 - **Decision needed (developer).** Whether a clean rebuild should also run
   periodically, every N incremental generations, to bound the drift of a seed
   that only ever advances incrementally.

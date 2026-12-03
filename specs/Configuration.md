@@ -3484,7 +3484,8 @@ Starting-point selection and warm-cache policy
 
 `[status:proposed]` A `tracked-refs` entry for a `local-host` /
 `filesystem-snapshot` environment gains `checkout`,
-`debounce`, `rebuild`, `build-timeout`, `build-limits` and `resource-lease`
+`debounce`, `rebuild`, `build-timeout`, `build-limits` (`memory-max`,
+`pids-max`), `resource-lease` (`width`), `containers` and `fetch-credential`
 ([Session Starting Points § Planned Changes: Filesystem-Snapshot Maintenance for `local-sandbox` Starting Points](Session-Starting-Points.md#planned-changes-filesystem-snapshot-maintenance-for-local-sandbox-starting-points)).
 
 ### `[fleetctl]` Section and `[[fleet-followers]]`
