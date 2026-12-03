@@ -561,6 +561,41 @@ ENVIRONMENT (hub database)
                               import). The notification routing store
                               and inbox are in the PostgreSQL database.
 
+ENVIRONMENT (hub replicas; Durable-Execution-State-and-HA.md § 10)
+  AH_COORDINATION_MODE        `single-node` (the default) or
+                              `db-claimed`. `db-claimed` makes this
+                              server one of several active-active
+                              replicas of one hub on one PostgreSQL
+                              database (FHA-AREQ1) and needs
+                              AH_HUB_POSTGRES_URL. Each replica holds a
+                              node lease (its `server_nodes` row,
+                              renewed in database time every third of
+                              AH_NODE_LEASE_TTL_SECS) and owns the
+                              sessions its executor claims, which may
+                              be sessions a peer inserted (a session no
+                              executor has claimed yet belongs to the
+                              replica that inserted it). At start it
+                              reconciles only the sessions it owns, in
+                              both the database and its recordings
+                              directory: a peer's sessions are left
+                              alone.
+                              A restart within the lease keeps the
+                              replica's own sessions running for one
+                              lease lifetime (the reconnect grace)
+                              before reconciling them; a start adopts
+                              the sessions of every replica whose lease
+                              has expired. Any other value is refused.
+  AH_NODE_ID                  This replica's id: stable across its
+                              restarts, distinct between replicas.
+                              Required in `db-claimed` mode; a single
+                              node defaults to `<hostname>-<pid>`.
+  AH_DEPLOYMENT_ID            The deployment the replicas form, carried
+                              on its leases and cloud resources.
+                              Required in `db-claimed` mode; a single
+                              node defaults to `ah-local`.
+  AH_NODE_LEASE_TTL_SECS      The node lease's lifetime, at least 3.
+                              Default: 30.
+
 OPTIONS (ACP access-point)
   --acp-uds <PATH>            Unix-domain socket for ACP clients
                               (default: platform-specific).

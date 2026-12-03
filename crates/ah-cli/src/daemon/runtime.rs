@@ -1987,6 +1987,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // Self-Hosted-Fleet M20: the REST state the daemon answers a connected
     // server's attach and diff requests from. `None` without REST.
     let mut direct_upstream_state: Option<ah_rest_server::state::AppState> = None;
+    // FHA-M8 (G1): the sessions this replica owns once the REST start-up's
+    // reconciliation has adopted its expired peers' ones; `None` on a single
+    // node. The recording aggregator's own startup pass is limited to them.
+    let mut replica_owned_sessions: Option<HashSet<String>> = None;
     let mut prompt_subscriber_controller: Option<
         Arc<dyn ah_rest_server::dependencies::TaskController>,
     > = None;
@@ -2230,6 +2234,20 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 "hub state lives in PostgreSQL (single-owner mode)"
             );
         }
+        // FHA-M8 (G7): who this replica is and how it coordinates with its
+        // peers, resolved once. Several replicas share one database only in
+        // the explicit `db-claimed` mode, which needs PostgreSQL and a stable
+        // node and deployment id; a start that cannot honour it stops here.
+        let replica = super::replica::resolve_replica_identity(&hub_database)
+            .context("resolving this hub replica's identity")?;
+        if replica.mode.is_multi_replica() {
+            info!(
+                node_id = %replica.node_id,
+                deployment_id = %replica.deployment_id,
+                node_lease_ttl_secs = replica.node_lease_ttl_secs(),
+                "this hub is one replica of several on one database (db-claimed coordination)"
+            );
+        }
 
         // Account limits (AL1): import the accounts.toml usage snapshot into
         // the daemon database's limit store, in the background. Idempotent,
@@ -2243,6 +2261,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 format!("opening daemon DB for session reconciliation at {db_url}")
             })?;
             let ended_at = Utc::now().to_rfc3339();
+            // FHA-M8 (G1): with peers on the same database, this start
+            // reconciles only the sessions this replica owns, after adopting
+            // those whose owner's node lease has expired. `None` on a single
+            // node, which owns every session.
+            let replica_scope = super::replica::claim_reconciliation_scope(db.pool(), &replica)
+                .await
+                .context("scoping the startup reconciliation to this replica's sessions")?;
+            let owned_sessions = replica_scope.as_ref().map(|scope| scope.now.clone());
+            replica_owned_sessions = replica_scope
+                .as_ref()
+                .map(|scope| scope.now.union(&scope.after_grace).cloned().collect());
             let (failed_vm_sessions, stopped_sessions) = {
                 let tenant = ah_local_db::TenantContext::default();
                 let session_store = ah_local_db::SessionStore::new(db.pool(), &tenant);
@@ -2264,7 +2293,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     );
                 }
                 let failed_vm_sessions = session_store
-                    .mark_active_vm_sessions_failed(&ended_at)
+                    .mark_active_vm_sessions_failed_among(&ended_at, owned_sessions.as_ref())
                     .await
                     .context("marking stale persisted VM sessions failed")?;
                 // A row whose recording still awaits its recorder is left to
@@ -2276,11 +2305,33 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         .clone()
                         .unwrap_or_else(ah_server::recorder::default_recordings_dir)
                 });
+                let mut spared = live_runners.sessions();
+                if let Some(owned) = owned_sessions.as_ref() {
+                    spared.extend(
+                        super::replica::running_sessions_outside(&session_store, owned)
+                            .await
+                            .context("listing the running sessions other replicas own")?,
+                    );
+                }
+                if let Some(scope) = replica_scope.as_ref() {
+                    let activation_store =
+                        std::env::var_os("AH_ACTIVATION_STORE").map(PathBuf::from);
+                    super::replica::spawn_reconciliation_after_grace(
+                        hub_database.clone(),
+                        scope,
+                        aggregated_recordings.clone(),
+                        move || {
+                            startup_stale_session_reconciliation(None, activation_store.as_deref())
+                                .map(|runners| runners.sessions())
+                                .unwrap_or_default()
+                        },
+                    );
+                }
                 let stopped_sessions = mark_stale_persisted_running_sessions_interrupted(
                     db.pool(),
                     &tenant,
                     aggregated_recordings.as_deref(),
-                    &live_runners.sessions(),
+                    &spared,
                     &ended_at,
                 )
                 .await?;
@@ -2370,6 +2421,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             // §4), under the history key this server configures below.
             index_recordings_on_upload: true,
             database_path,
+            // FHA-M8 (G1): the sessions this replica inserts are its own.
+            replica_node_id: replica.session_owner(),
             token_encryption_key_path,
             public_base_url,
             platform_bot_token_source,
@@ -2781,6 +2834,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         let unconfigured_vm_launcher = state.vm_session_launcher.clone();
         let vm_hub_database = hub_database.clone();
         let vm_fleet_server_leaf = fleet_server_leaf.clone();
+        let vm_deployment_id = replica.deployment_id.clone();
         let vm_launchers = ready_or_deferred(
             defer_slow_startup,
             &database_ready,
@@ -2915,8 +2969,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     match vm_hub_database.open().await {
                         Ok(db) => {
                             let identity = crate::agent::cloud_vm_session_launcher::LeaseIdentity {
-                                deployment_id: std::env::var("AH_DEPLOYMENT_ID")
-                                    .unwrap_or_else(|_| "ah-local".to_string()),
+                                deployment_id: vm_deployment_id.clone(),
                                 org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
                                 team_id: "default".to_string(),
                                 region: std::env::var("AH_CLOUD_REGION").ok(),
@@ -3121,8 +3174,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             let presence = state.executor_presence.clone();
             match hub_database.open().await {
                 Ok(db) => {
-                    let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
-                        .unwrap_or_else(|_| "ah-local".to_string());
+                    let deployment_id = replica.deployment_id.clone();
                     let interval_secs = std::env::var("AH_RECONCILE_INTERVAL_SECS")
                         .ok()
                         .and_then(|s| s.parse::<u64>().ok())
@@ -3136,6 +3188,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         Some(db_budget.clone()),
                         state.sandbox_jobs.clone(),
                         Duration::from_secs(state.config.platform.max_session_lifetime_secs()),
+                        super::replica::singleton_gate(db.pool().clone(), &replica, "reconciler"),
                     )
                     .await;
                     tracing::info!(
@@ -3172,6 +3225,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         ),
                     );
                     presence.set_checkpoint_sink(sink).await;
+                    // FHA-M8: not a singleton. Each replica's registry holds
+                    // only the executors connected to it, so each checkpoints
+                    // its own (FHA-M9 moves presence into rows).
                     let interval_secs = std::env::var("AH_PRESENCE_CHECKPOINT_INTERVAL_SECS")
                         .ok()
                         .and_then(|s| s.parse::<u64>().ok())
@@ -3216,15 +3272,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             match hub_database.open().await {
                 Ok(db) => {
                     let pool = db.pool().clone();
-                    let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
-                        .unwrap_or_else(|_| "ah-local".to_string());
-                    let node_id = std::env::var("AH_NODE_ID").unwrap_or_else(|_| {
-                        format!(
-                            "{}-{}",
-                            gethostname::gethostname().to_string_lossy(),
-                            std::process::id()
-                        )
-                    });
+                    let deployment_id = replica.deployment_id.clone();
+                    let node_id = replica.node_id.clone();
                     // Register the replica (DB-time heartbeat).
                     let node_store = ah_local_db::ServerNodeStore::new(&pool);
                     if let Err(e) =
@@ -3232,6 +3281,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     {
                         tracing::warn!(error = %e, "M4: server_nodes registration failed");
                     }
+                    // FHA-M8: keep the node lease live, so peers neither adopt
+                    // this replica's sessions nor take its singleton jobs.
+                    super::replica::spawn_node_lease_renewal(pool.clone(), &replica);
 
                     let orchestrators = resolve_operations_worker_orchestrators().await;
                     let interval_secs = std::env::var("AH_OPERATIONS_WORKER_INTERVAL_SECS")
@@ -3289,15 +3341,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         // file-backed connections alive after `db` drops — same
                         // pattern the M4/M5/M7 workers use.
                         let pool = db.pool().clone();
-                        let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
-                            .unwrap_or_else(|_| "ah-local".to_string());
-                        let node_id = std::env::var("AH_NODE_ID").unwrap_or_else(|_| {
-                            format!(
-                                "{}-{}",
-                                gethostname::gethostname().to_string_lossy(),
-                                std::process::id()
-                            )
-                        });
+                        let deployment_id = replica.deployment_id.clone();
+                        let node_id = replica.node_id.clone();
                         let interval_secs = std::env::var("AH_CRASH_RECOVERY_INTERVAL_SECS")
                             .ok()
                             .and_then(|s| s.parse::<u64>().ok())
@@ -3314,6 +3359,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                             String,
                             Arc<dyn ah_cloud_vm::CloudOrchestrator>,
                         > = resolve_operations_worker_orchestrators().await.into_iter().collect();
+                        let gate = super::replica::singleton_gate(
+                            pool.clone(),
+                            &replica,
+                            "crash-recovery",
+                        );
                         crate::agent::crash_recovery::spawn_crash_recovery_loop(
                             pool,
                             ah_local_db::DEFAULT_CELL_ID.to_string(),
@@ -3325,6 +3375,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                             lease_ttl_secs,
                             default_salvage_window,
                             Duration::from_secs(interval_secs.max(1)),
+                            gate,
                         );
                         tracing::info!(
                             interval_secs,
@@ -3418,6 +3469,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 );
             } else {
                 let prewarm_database = hub_database.clone();
+                let prewarm_replica = replica.clone();
                 let server_url = format!("{rest_scheme}://{bound}");
                 tokio::spawn(async move {
                     let prewarm_cloud = std::env::var("AH_PREWARM_CLOUD")
@@ -3463,8 +3515,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     // file-backed connections alive after `db` drops — same
                     // pattern as the M4/M5 workers.
                     let pool = db.pool().clone();
-                    let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
-                        .unwrap_or_else(|_| "ah-local".to_string());
+                    let deployment_id = replica.deployment_id.clone();
                     // Deployment-wide enrollment coordinates the warm VM dials
                     // once booted. `server_url` is this daemon's REST endpoint;
                     // the leaf-cert pin is a deployment secret
@@ -3487,8 +3538,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         },
                         None => crate::agent::prewarm::PreWarmConfig::default(),
                     };
+                    let gate =
+                        super::replica::singleton_gate(pool.clone(), &prewarm_replica, "prewarm");
                     crate::agent::prewarm::spawn_prewarmer_with_system_clock(
-                        pool, warm_pool, config,
+                        pool, warm_pool, config, gate,
                     );
                     tracing::info!(
                         cloud = %prewarm_cloud,
@@ -4157,7 +4210,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 recording_index_db.clone(),
             )
             .with_startup_reconciliation_candidates(
-                startup_reconciliation_candidates.unwrap_or_default(),
+                // FHA-M8 (G1): a replica's recordings directory also holds the
+                // first events of sessions it inserted and a peer's executor
+                // claimed and runs; only the owner may judge them.
+                match replica_owned_sessions.as_ref() {
+                    Some(owned) => startup_reconciliation_candidates
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|session_id| owned.contains(session_id))
+                        .collect(),
+                    None => startup_reconciliation_candidates.unwrap_or_default(),
+                },
             )
             .with_prompt_subscriber_controller(prompt_subscriber_controller.clone())
             .with_direct_upstream(direct_upstream)

@@ -5369,7 +5369,8 @@ impl DefaultServerDependencies {
             .with_server_workspace_inspection(crate::hosted_placement::local_execution_allowed(
                 &config,
             ))
-            .with_badge_deployment_mode(config.deployment_mode);
+            .with_badge_deployment_mode(config.deployment_mode)
+            .with_owner_node(config.replica_node_id.clone());
         // The persisted per-session wait state (`crate::wait_state`) is kept
         // by a single-user server only: a multi-tenant server's logins hold
         // no authority on `session_wait_state` yet
