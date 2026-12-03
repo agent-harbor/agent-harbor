@@ -105,7 +105,36 @@ aside[data-overlay] {
 /* While the on-screen keyboard is up the bottom band steps aside, so the
    focused field and its form's submit row stay visible (lib/keyboard.ts). */
 :root[data-keyboard-open] [data-shell-band='bottom'] {
+  /* The keyboard covers the home indicator. */
+  padding-bottom: 0;
+}
+:root[data-keyboard-open] [data-shell-band='bottom'] > :not(:has([data-call-live])) {
   display: none;
+}
+/* A live call's bar stays, on the keyboard's top edge (WUI-PHONE-AREQ1,
+   WCALL-AREQ4): Safari's layout keeps its height under the keyboard, so the
+   band is lifted by the part the keyboard covers (0 where the layout shrank).
+   The lift follows the keyboard at the motion tokens' pace; with motion off
+   it is immediate. */
+[data-shell-band='bottom'] {
+  transition: transform var(--motion-duration-fast, 0s) ease-out;
+}
+:root[data-keyboard-open] [data-shell-band='bottom'] {
+  transform: translateY(calc(-1 * var(--keyboard-inset, 0px)));
+}
+/* Above the keyboard the call bar takes its compact form (WCALL-AREQ4): its
+   full-size parts (title, microphone indicator, time) hide, and the
+   compact-only microphone toggle shows. The bar marks the parts
+   (CallPanel.tsx); this rule picks between them. */
+:root[data-keyboard-open] [data-call-bar-full] {
+  display: none;
+}
+:root[data-keyboard-open] [data-call-bar-compact] {
+  display: inline-flex;
+}
+/* The field being typed into scrolls clear of the bar above the keyboard. */
+:root[data-keyboard-open]:has([data-call-live]) {
+  scroll-padding-bottom: calc(var(--keyboard-inset, 0px) + var(--touch-target));
 }
 /* The one touch-target utility: on a coarse pointer every control in the
    bands and in a full-screen overlay has a hit area of at least

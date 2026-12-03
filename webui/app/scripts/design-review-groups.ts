@@ -334,7 +334,7 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
   // its phone's own size, its safe areas shown (src/stories/phone-frame.tsx).
   phone: {
     description:
-      'home, task details, notes and settings on an iPhone 13 and a Pixel 7: touch targets, safe areas, no sideways scroll',
+      'home, task details, notes and settings on an iPhone 13 and a Pixel 7, and a live call under the keyboard on a 360 px phone: touch targets, safe areas, no sideways scroll',
     entries: [
       { id: 'pages-home--new-conversation-i-phone', sizes: ['mobile'] },
       { id: 'pages-home--new-conversation-pixel', sizes: ['pixel'] },
@@ -344,6 +344,8 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       { id: 'pages-notes--new-note-pixel', sizes: ['pixel'] },
       { id: 'pages-settings--notifications-i-phone', sizes: ['mobile'] },
       { id: 'pages-settings--general-pixel', sizes: ['pixel'] },
+      // A live call with the on-screen keyboard up (WCALL-AREQ4).
+      { id: 'pages-taskdetails--phone-keyboard-live-call', sizes: ['phone360'] },
     ],
   },
 

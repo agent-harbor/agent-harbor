@@ -525,7 +525,9 @@ The `phone` group (also owned by this brief) is the installed app on a phone
 `pages-settings--notifications-i-phone` at `mobile` (390 × 844), and
 `pages-home--new-conversation-pixel`, `pages-taskdetails--default-pixel`,
 `pages-notes--new-note-pixel` and `pages-settings--general-pixel` at `pixel`
-(412 × 915), dark and light. Each story sets the shell's
+(412 × 915), and `pages-taskdetails--phone-keyboard-live-call` (a live call
+with a simulated on-screen keyboard) at `phone360` (360 × 640), dark and
+light. Each story sets the shell's
 `--safe-area-inset-*` tokens to its phone's insets, because Storybook cannot
 create real ones. It checks WUI-PHONE-AREQ1: 44 px targets that do not
 overlap, the bands padded once by the insets, and no sideways scroll.
