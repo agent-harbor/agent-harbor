@@ -349,9 +349,14 @@ server, so it neither mints a self-enroll capability nor enrolls there. "On
 this host" means every address of the URL's host is a loopback address: an
 IP literal is checked as written, and a host name is resolved, so the
 stand-in names a test maps to loopback keep working, while a name that does
-not resolve is refused (`crates/ah-cli/src/fleet/test_isolation.rs`). Every
-server a test uses is a stand-in on loopback; the rule holds whatever a test's
-environment or configuration says. It is the second guarantee beside the
+not resolve is refused (`ah_rest_client::test_isolation::off_host_refusal`).
+The same check holds for the CLI's own commands and for every request: the
+CLI's server resolution (`ah login --server`, `--server <NAME|URL>` of every
+REST-backed command, the configured remote server) refuses such a server
+before it reads a credential, and the REST client refuses to send any request,
+or open a session-event stream, to one, with `RestClientError::RefusedUnderTest`
+naming the server. Every server a test uses is a stand-in on loopback; the
+rule holds whatever a test's environment or configuration says. It is the second guarantee beside the
 configuration loader's withholding of the host layers (Configuration.md
 §"Host layers under a test run"): on 2026-12-03 test daemons signed in to the
 production hub with the host's API key and asked it, hour after hour, to
