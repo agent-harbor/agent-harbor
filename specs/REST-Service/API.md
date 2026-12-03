@@ -5459,6 +5459,71 @@ headers described in [Agent-Feedback.md §CSP applied to served content](../Agen
   }
   ```
 
+<a id="the-held-prompt"></a>
+
+##### The held prompt
+
+☐ Proposed (2026-12-03; [AQA-AREQ4](../Agent-Question-Automation.md#aqa-areq4)). Built in
+js-libs/rest-client (`SessionAgentQuestionEvent`, `SessionAgentQuestionOption`,
+`AgentQuestionAnswer`) and the WebUI's card; the recorder does not fill the new fields yet
+([Agent-Prompt-Parity.md](../Agent-Prompt-Parity.md)).
+
+Every prompt a terminal agent shows (a question, a permission dialog, a safety prompt, a plan
+approval, a login or other dialog) reaches the client as one session event, `agent_question`, in
+one shape for every kind and every agent. The fields after `options` are new and optional, so an
+older event reads as before.
+
+```json
+{
+  "type": "agent_question",
+  "request": "01HVZ6…:safety-prompt:4",
+  "kind": "confirmation",
+  "prompt": "Do you want to proceed?",
+  "options": [
+    { "id": "opt-1", "label": "Yes", "permission": "allow_once" },
+    { "id": "opt-2", "label": "No", "permission": "reject_once" }
+  ],
+  "timestamp": 1796292000000,
+  "promptKind": "safety",
+  "title": "Bash command",
+  "detail": "S1 catalogue candidate",
+  "command": "bash -c 'rm -rf /'",
+  "danger": {
+    "class": "dangerous_removal",
+    "reason": "Dangerous rm operation on critical path: /"
+  },
+  "autoAnswer": { "at": 1796292118000, "optionId": "opt-2" }
+}
+```
+
+- `kind` is the controls' shape: `single_choice`, `multi_choice` (the agent's `multiSelect`),
+  `free_form`, `confirmation`.
+- `promptKind`: `question`, `permission`, `safety`, `plan_approval`, `login` or `dialog`. Absent on
+  an older event: options that carry `permission` make it `permission`, else `question` (a
+  recorder's `<session>:safety-prompt:<n>` request is a `safety` prompt).
+- `options`: every option the agent offers, in its order and wording. Each has:
+  - `id`, stable: the agent's own (Codex, ACP), else `opt-<n>`, its 1-based place in the
+    agent's order;
+  - `label` verbatim; `description` and `preview` when the agent shows them; `recommended`;
+  - `permission` (`allow_once`, `allow_always`, `reject_once`, `reject_always`) on a
+    permission dialog's and a safety prompt's options. A safety prompt's options carrying it do
+    not make it a permission gate: the Manager's consent to answer a gate stays `permissions`,
+    and a safety prompt's stays `safety-prompts`;
+  - `freeText: true` on an option that takes typed text (the agent's "Other", "Type something");
+  - `key`: the key the agent shows for it (`y`, `tab`, `esc or n`).
+- `title`: the agent's heading (a header chip, a dialog title). `detail`: its text between the
+  heading and the question. `command`: the exact command or operation a permission or safety
+  prompt guards. `danger`: a safety prompt's class (`dangerous_removal`) and the agent's own
+  sentence for it. `step`: `{ "index", "count" }`, 1-based, for a questionnaire the agent asks one
+  step at a time. `autoAnswer`: when the agent answers by itself (Unix ms) and with which option.
+
+The answer is [Answer a held question](#answer-a-held-question)'s `response`, whatever the kind:
+`{ "optionIds": ["opt-1"] }` chooses any option, a safety prompt's approving one included;
+`{ "optionIds": ["opt-4"], "text": "…" }` chooses an option that takes typed text;
+`{ "text": "…" }` answers a free-text question; `{ "confirm": true | false }` stays an alias for
+the allowing or refusing option. The route answers `accepted: true` only once the agent took the
+answer, and `accepted: false` with a reason otherwise (AQA-AREQ2).
+
 <a id="answer-a-held-question"></a>
 
 ##### Answer a held question
@@ -5482,8 +5547,10 @@ Requirements: [Agent-Question-Automation.md AQA-AREQ1 – AQA-AREQ3](../Agent-Qu
   { "response": { "optionIds": ["opt-2"] } }
   ```
 
-  `response` is exactly one of `{ "text": "…" }`, `{ "optionIds": ["…", …] }` or
-  `{ "confirm": true | false }`, by the question's `kind`.
+  `response` is exactly one of `{ "text": "…" }`, `{ "optionIds": ["…", …] }` (with `"text"`
+  beside it for an option that takes typed text) or `{ "confirm": true | false }`, by the
+  question's `kind`. Any option id the question offers is accepted, an approving one included
+  ([The held prompt](#the-held-prompt)).
   - A feedback id is answered as `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond`
     answers it, on the session's task.
   - Any other id is delivered to the session's recorder as `DeliverQuestionAnswer`; the
