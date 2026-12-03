@@ -4,8 +4,9 @@
 //! 0.6.18 HF-rebuild-bg: a store's open never rebuilds its segment tables
 //! inline. When the recorded segment index is of another format (or its
 //! features are unreadable) and nothing asks for features, the open records
-//! the rebuild and returns; the server drops the old tables ONE PER
-//! TRANSACTION in the background, creates the new ones and reindexes.
+//! the rebuild and returns; the server RETIRES the old tables (renames them,
+//! 0.6.18 HF-rebuild-retire) and creates the new ones in one short
+//! transaction in the background, then reindexes.
 //!
 //! On production (2026-12-02) every history open fell into this branch and
 //! dropped every FTS table (~48 GB of pages walked and freed) in one
@@ -16,9 +17,12 @@
 //! left to the background too, and its open reads no legacy token table
 //! (0.6.18 HF-rebuild-nometa).
 //!
-//! Revert checks: the open rebuilds inline (it drops tables), the drops
-//! run in one transaction (one step drops them all), and a store without
-//! the meta rebuilt inline.
+//! hff7 dropped the old tables one per transaction: production's first DROP
+//! (`history_words_v2`) read the whole table to free its pages and held the
+//! writer for over an hour, failing every live append.
+//!
+//! Revert checks: a store without the meta rebuilt inline, and the step
+//! DROPS the old tables instead of renaming them (it frees their pages).
 //!
 //! CRITICAL SAFETY: invented fixtures in a temporary directory; a fixed test
 //! key.
@@ -87,109 +91,6 @@ async fn meta(store: &Fts5HistoryStore, key: &str) -> Option<String> {
 
 /// @tag hub-perf
 #[tokio::test]
-async fn a_store_whose_index_must_be_rebuilt_opens_at_once_and_drops_a_table_per_transaction() {
-    let _counters = COUNTERS.lock().await;
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("history.sqlite");
-    let daemon =
-        Database::open_sqlite_path(&dir.path().join("daemon.sqlite"), &PoolConfig::default())
-            .await
-            .expect("daemon.sqlite");
-    let mut conn = daemon.pool().acquire().await.expect("conn");
-    let store = Fts5HistoryStore::open(&path, SymmetricKey::from_bytes(KEY))
-        .await
-        .expect("open");
-    for n in 0..RECORDS {
-        let doc = document(&session(n), format!("the kingfisher dived for minnows {n}"));
-        store.replace_session_index(&mut conn, &doc).await.expect("a record");
-    }
-    // A segment index of a format this build does not serve: the open's
-    // catch-all (production's case).
-    let recorded = meta(&store, "segment-index").await.expect("segment-index meta");
-    assert!(recorded.contains("format=3"), "{recorded}");
-    sqlx::query("UPDATE history_meta SET value = ? WHERE key = 'segment-index'")
-        .bind(recorded.replace("format=3", "format=1"))
-        .execute(store.pool())
-        .await
-        .expect("an older format");
-    let tables_before = old_tables(&store).await;
-    // The default features' tables: history_words, history_subs and
-    // history_segments (the vocabulary tables come with other features).
-    assert!(tables_before.len() >= 3, "{tables_before:?}");
-    drop(store);
-
-    // The open records the rebuild and drops nothing.
-    let drops = ah_local_db::history::rebuild_drops_for_tests();
-    let store = Fts5HistoryStore::open(&path, SymmetricKey::from_bytes(KEY))
-        .await
-        .expect("reopen");
-    assert_eq!(
-        ah_local_db::history::rebuild_drops_for_tests() - drops,
-        0,
-        "the open dropped no table: the rebuild is left to the background"
-    );
-    assert_eq!(old_tables(&store).await, tables_before);
-    assert!(meta(&store, "segment-index-rebuild-pending").await.is_some());
-    assert!(store.reindex_pending().await.expect("pending"));
-
-    // One step drops ONE table, committed: a restart keeps it.
-    let first = store.reindex_step().await.expect("a step");
-    assert!(first.is_some());
-    let after_one = old_tables(&store).await;
-    assert_eq!(
-        after_one.len() + 1,
-        tables_before.len(),
-        "one step dropped exactly one table: {tables_before:?} -> {after_one:?}"
-    );
-    drop(store);
-    let store = Fts5HistoryStore::open(&path, SymmetricKey::from_bytes(KEY))
-        .await
-        .expect("restart");
-    assert_eq!(
-        old_tables(&store).await,
-        after_one,
-        "the drop survived the restart"
-    );
-
-    // The rest of the rebuild: the drops, the new tables, the records.
-    let decodes = ah_local_db::history::reindex_decodes_for_tests();
-    store
-        .finish_reindex_in_turns(|| std::future::ready(()), |_| {})
-        .await
-        .expect("the rebuild");
-    assert_eq!(
-        ah_local_db::history::reindex_decodes_for_tests() - decodes,
-        RECORDS as u64,
-        "every record was indexed again"
-    );
-    assert!(!store.reindex_pending().await.expect("pending"));
-    assert!(meta(&store, "segment-index-rebuild-pending").await.is_none());
-    assert!(
-        meta(&store, "segment-index").await.expect("meta").contains("format=3"),
-        "the tables record the current format"
-    );
-    let hits = store
-        .search_session_index(
-            &mut conn,
-            ORG,
-            &SessionIndexQuery {
-                query: "kingfisher".to_string(),
-                agent: None,
-                limit: 100,
-            },
-        )
-        .await
-        .expect("search")
-        .hits;
-    assert_eq!(
-        hits.len(),
-        RECORDS,
-        "every record is found after the rebuild"
-    );
-}
-
-/// @tag hub-perf
-#[tokio::test]
 async fn a_store_that_records_no_segment_index_but_holds_data_opens_at_once() {
     let _counters = COUNTERS.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
@@ -250,7 +151,15 @@ async fn a_store_that_records_no_segment_index_but_holds_data_opens_at_once() {
     assert!(!store.reindex_pending().await.expect("pending"));
     assert!(
         !old_tables(&store).await.iter().any(|table| table == "chat_session_tokens"),
-        "the legacy token table is dropped"
+        "the legacy token table is gone"
+    );
+    assert!(
+        meta(&store, "segment-index-retired")
+            .await
+            .expect("retired list")
+            .split(',')
+            .any(|name| name == "chat_session_tokens_retired"),
+        "the legacy token table is retired"
     );
     assert!(meta(&store, "segment-index").await.expect("meta").contains("format=3"));
     let hits = store
@@ -266,58 +175,43 @@ async fn a_store_that_records_no_segment_index_but_holds_data_opens_at_once() {
         .await
         .expect("search")
         .hits;
-    assert_eq!(hits.len(), RECORDS, "every record is found after the rebuild");
+    assert_eq!(
+        hits.len(),
+        RECORDS,
+        "every record is found after the rebuild"
+    );
 }
 
-/// The WAL's frames, from its size: a 32-byte header, then frames of a
-/// 24-byte header and a page.
-fn wal_frames(db: &std::path::Path, page: i64) -> u64 {
-    let wal = std::path::PathBuf::from(format!("{}-wal", db.display()));
-    let len = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
-    len.saturating_sub(32) / (24 + u64::try_from(page).expect("page size"))
-}
-
-async fn secure_delete(conn: &mut sqlx::AnyConnection) -> i64 {
-    sqlx::query_scalar("PRAGMA secure_delete")
-        .fetch_one(conn)
-        .await
-        .expect("secure_delete")
-}
-
-/// @tag hub-perf
-#[tokio::test]
-async fn a_drop_step_writes_no_freed_page_to_the_wal_and_restores_secure_delete() {
-    const ROWS: i64 = 2400;
-    const ROW_BYTES: i64 = 2000;
-    let _counters = COUNTERS.lock().await;
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("history.sqlite");
-    let daemon =
-        Database::open_sqlite_path(&dir.path().join("daemon.sqlite"), &PoolConfig::default())
-            .await
-            .expect("daemon.sqlite");
-    let mut conn = daemon.pool().acquire().await.expect("conn");
+/// A store whose segment index is of another format, holding
+/// [`RECORDS`] records with `word` and a large old `history_words_v2`
+/// (`rows` of 2000 B), reopened: the rebuild is pending.
+async fn pending_store(
+    dir: &std::path::Path,
+    conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+    word: &str,
+    rows: i64,
+) -> Fts5HistoryStore {
+    let path = dir.join("history.sqlite");
     let store = Fts5HistoryStore::open(&path, SymmetricKey::from_bytes(KEY))
         .await
         .expect("open");
     for n in 0..RECORDS {
-        let doc = document(&session(n), format!("the plover ran along the shore {n}"));
-        store.replace_session_index(&mut conn, &doc).await.expect("a record");
+        let doc = document(&session(n), format!("the {word} came at dawn {n}"));
+        store.replace_session_index(&mut *conn, &doc).await.expect("a record");
     }
-    // A large old table, the first a rebuild drops, and a segment index of
-    // another format.
     sqlx::query("CREATE TABLE history_words_v2 (body BLOB NOT NULL)")
         .execute(store.pool())
         .await
         .expect("old table");
     sqlx::query(&format!(
-        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {ROWS}) \
-         INSERT INTO history_words_v2 (body) SELECT randomblob({ROW_BYTES}) FROM n"
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows}) \
+         INSERT INTO history_words_v2 (body) SELECT randomblob(2000) FROM n"
     ))
     .execute(store.pool())
     .await
     .expect("old rows");
     let recorded = meta(&store, "segment-index").await.expect("segment-index meta");
+    assert!(recorded.contains("format=3"), "{recorded}");
     sqlx::query("UPDATE history_meta SET value = ? WHERE key = 'segment-index'")
         .bind(recorded.replace("format=3", "format=1"))
         .execute(store.pool())
@@ -328,68 +222,251 @@ async fn a_drop_step_writes_no_freed_page_to_the_wal_and_restores_secure_delete(
         .await
         .expect("reopen");
     assert!(meta(&store, "segment-index-rebuild-pending").await.is_some());
+    store
+}
+
+async fn hits(
+    store: &Fts5HistoryStore,
+    conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+    word: &str,
+) -> usize {
+    store
+        .search_session_index(
+            &mut *conn,
+            ORG,
+            &SessionIndexQuery {
+                query: word.to_string(),
+                agent: None,
+                limit: 1000,
+            },
+        )
+        .await
+        .expect("search")
+        .hits
+        .len()
+}
+
+async fn scalar(store: &Fts5HistoryStore, sql: &str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(store.pool()).await.expect(sql)
+}
+
+async fn retired(store: &Fts5HistoryStore) -> Vec<String> {
+    let mut names: Vec<String> = meta(store, "segment-index-retired")
+        .await
+        .unwrap_or_default()
+        .split(',')
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    names
+}
+
+/// @tag hub-perf
+#[tokio::test]
+async fn a_rebuild_retires_the_old_tables_in_one_step_and_frees_no_page() {
+    const ROWS: i64 = 2400;
+    let _counters = COUNTERS.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("history.sqlite");
+    let daemon =
+        Database::open_sqlite_path(&dir.path().join("daemon.sqlite"), &PoolConfig::default())
+            .await
+            .expect("daemon.sqlite");
+    let mut conn = daemon.pool().acquire().await.expect("conn");
+    let drops = ah_local_db::history::rebuild_drops_for_tests();
+    let store = pending_store(dir.path(), &mut conn, "kingfisher", ROWS).await;
+    assert_eq!(
+        ah_local_db::history::rebuild_drops_for_tests() - drops,
+        0,
+        "the open retired no table: the rebuild is left to the background"
+    );
     let tables_before = old_tables(&store).await;
-    let page: i64 = sqlx::query_scalar("PRAGMA page_size")
-        .fetch_one(store.pool())
-        .await
-        .expect("page size");
-    let table_pages = u64::try_from(ROWS * ROW_BYTES / page).expect("pages");
+    assert!(tables_before.len() >= 4, "{tables_before:?}");
+    let page = scalar(&store, "PRAGMA page_size").await;
+    let table_pages = ROWS * 2000 / page;
+    let free_before = scalar(&store, "PRAGMA freelist_count").await;
 
-    // The pool's other connections (it holds 4): the step runs on the
-    // fourth. SQLCipher keys every connection with `secure_delete` on.
-    let mut others = Vec::new();
-    for _ in 0..3 {
-        others.push(store.pool().acquire().await.expect("a pooled connection"));
-    }
-    for other in &mut others {
-        assert_eq!(secure_delete(other).await, 1, "SQLCipher turns secure_delete on");
-    }
-    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-        .execute(store.pool())
-        .await
-        .expect("checkpoint");
-    assert_eq!(wal_frames(&path, page), 0, "the WAL starts empty");
+    // ONE step retires every old table and creates the new ones.
+    store.reindex_step().await.expect("a step").expect("the table phase ran");
+    let freed = scalar(&store, "PRAGMA freelist_count").await - free_before;
+    assert!(
+        freed * 10 < table_pages,
+        "the step freed no page: the old tables were retired, not dropped \
+         ({freed} pages freed, the old table has {table_pages})"
+    );
+    let expected: Vec<String> =
+        tables_before.iter().map(|table| format!("{table}_retired")).collect();
+    assert_eq!(
+        retired(&store).await,
+        expected,
+        "every old table is listed as retired"
+    );
+    assert_eq!(
+        scalar(&store, "SELECT COUNT(*) FROM history_words_v2_retired").await,
+        ROWS,
+        "the retired table keeps its rows"
+    );
+    assert!(
+        !old_tables(&store).await.iter().any(|table| table == "history_words_v2"),
+        "the old name is free"
+    );
+    assert!(meta(&store, "segment-index-rebuild-pending").await.is_none());
+    assert!(meta(&store, "segment-index").await.expect("meta").contains("format=3"));
+    // The new history_segments has its index, under a free name.
+    let indexed = scalar(
+        &store,
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' \
+         AND tbl_name = 'history_segments' AND name LIKE 'idx_history_segments_org%'",
+    )
+    .await;
+    assert_eq!(indexed, 1, "the new segment table is indexed");
 
-    // A step that fails inside its DROP: rolled back, and its connection
-    // back to secure_delete on.
+    // A restart keeps it, and the rebuild finishes.
+    drop(store);
+    let store = Fts5HistoryStore::open(&path, SymmetricKey::from_bytes(KEY))
+        .await
+        .expect("restart");
+    assert_eq!(
+        retired(&store).await,
+        expected,
+        "the retirement survived the restart"
+    );
+    let decodes = ah_local_db::history::reindex_decodes_for_tests();
+    store
+        .finish_reindex_in_turns(|| std::future::ready(()), |_| {})
+        .await
+        .expect("the rebuild");
+    assert_eq!(
+        ah_local_db::history::reindex_decodes_for_tests() - decodes,
+        RECORDS as u64,
+        "every record was indexed again"
+    );
+    assert!(!store.reindex_pending().await.expect("pending"));
+    assert_eq!(hits(&store, &mut conn, "kingfisher").await, RECORDS);
+    // Opening again changes nothing.
+    drop(store);
+    let store = Fts5HistoryStore::open(&path, SymmetricKey::from_bytes(KEY))
+        .await
+        .expect("third open");
+    assert!(!store.reindex_pending().await.expect("pending"));
+    assert_eq!(hits(&store, &mut conn, "kingfisher").await, RECORDS);
+}
+
+/// @tag hub-perf
+#[tokio::test]
+async fn appends_that_arrive_while_the_tables_are_retired_are_all_found() {
+    let _counters = COUNTERS.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon =
+        Database::open_sqlite_path(&dir.path().join("daemon.sqlite"), &PoolConfig::default())
+            .await
+            .expect("daemon.sqlite");
+    let mut conn = daemon.pool().acquire().await.expect("conn");
+    let store = pending_store(dir.path(), &mut conn, "kingfisher", 400).await;
+
+    // Live writes keep arriving, before, during and after the table phase:
+    // a fixed number, spaced out (an unbounded writer of ever newer records
+    // would keep the rebuild's cursor chasing it).
+    const LIVE_WRITES: usize = 24;
+    let appender = {
+        let store = store.clone();
+        let pool = daemon.pool().clone();
+        tokio::spawn(async move {
+            let mut conn = pool.acquire().await.expect("appender conn");
+            for n in 0..LIVE_WRITES {
+                let doc = document(
+                    &session(1000 + n),
+                    format!("an egret stood in the reeds {n}"),
+                );
+                store
+                    .replace_session_index(&mut conn, &doc)
+                    .await
+                    .expect("a live write while the tables are retired");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    store
+        .finish_reindex_in_turns(|| std::future::ready(()), |_| {})
+        .await
+        .expect("the rebuild");
+    tokio::time::timeout(std::time::Duration::from_secs(60), appender)
+        .await
+        .expect("the live writes ended")
+        .expect("appender");
+    let written = LIVE_WRITES;
+    assert!(!store.reindex_pending().await.expect("pending"));
+    assert_eq!(hits(&store, &mut conn, "kingfisher").await, RECORDS);
+    assert_eq!(
+        hits(&store, &mut conn, "egret").await,
+        written,
+        "every live write is found after the rebuild"
+    );
+}
+
+/// @tag hub-perf
+#[tokio::test]
+async fn a_restart_in_an_uncommitted_drop_or_after_a_failed_retire_resumes() {
+    let _counters = COUNTERS.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("history.sqlite");
+    let daemon =
+        Database::open_sqlite_path(&dir.path().join("daemon.sqlite"), &PoolConfig::default())
+            .await
+            .expect("daemon.sqlite");
+    let mut conn = daemon.pool().acquire().await.expect("conn");
+    let store = pending_store(dir.path(), &mut conn, "kingfisher", 400).await;
+    let tables_before = old_tables(&store).await;
+
+    // hff7 in the middle of its DROP when the hub restarts: the transaction
+    // never commits.
+    let mut dropping = store.pool().acquire().await.expect("conn").detach();
+    for statement in [
+        "BEGIN IMMEDIATE",
+        "PRAGMA secure_delete = OFF",
+        "DROP TABLE history_words_v2",
+    ] {
+        sqlx::query(statement).execute(&mut dropping).await.expect(statement);
+    }
+    sqlx::Connection::close(dropping).await.expect("the restart");
+    drop(store);
+    let store = Fts5HistoryStore::open(&path, SymmetricKey::from_bytes(KEY))
+        .await
+        .expect("restart");
+    assert_eq!(
+        old_tables(&store).await,
+        tables_before,
+        "the uncommitted drop rolled back"
+    );
+    assert!(meta(&store, "segment-index-rebuild-pending").await.is_some());
+
+    // A step that fails after renaming a table: it rolls back whole.
     let drops = ah_local_db::history::rebuild_drops_for_tests();
     ah_local_db::history::fail_next_rebuild_drop_for_tests();
     assert!(store.reindex_step().await.is_err(), "the injected failure");
     assert_eq!(ah_local_db::history::rebuild_drops_for_tests(), drops);
-    {
-        let mut dropping = store.pool().acquire().await.expect("the dropping connection");
-        assert_eq!(
-            secure_delete(&mut dropping).await,
-            1,
-            "the dropping connection has secure_delete back on after a failed step"
-        );
-    }
-    assert_eq!(old_tables(&store).await, tables_before, "the failed step dropped nothing");
+    assert_eq!(
+        old_tables(&store).await,
+        tables_before,
+        "the failed step renamed nothing"
+    );
+    assert!(retired(&store).await.is_empty());
+    assert!(meta(&store, "segment-index-rebuild-pending").await.is_some());
 
-    // One step: the old table is dropped, writing no freed page.
-    store.reindex_step().await.expect("a step").expect("a drop ran");
-    assert!(
-        !old_tables(&store).await.iter().any(|table| table == "history_words_v2"),
-        "the step dropped the old table"
-    );
-    let frames = wal_frames(&path, page);
-    assert!(
-        frames * 10 < table_pages,
-        "the drop wrote no freed page to the WAL: {frames} frames for a table of {table_pages} pages"
-    );
-    {
-        let mut dropping = store.pool().acquire().await.expect("the dropping connection");
-        assert_eq!(
-            secure_delete(&mut dropping).await,
-            1,
-            "the dropping connection has secure_delete back on after a drop"
-        );
-    }
-    for other in &mut others {
-        assert_eq!(
-            secure_delete(other).await,
-            1,
-            "the pool's other connections are untouched"
-        );
-    }
+    // A restart after it, and the rebuild finishes.
+    drop(store);
+    let store = Fts5HistoryStore::open(&path, SymmetricKey::from_bytes(KEY))
+        .await
+        .expect("second restart");
+    store
+        .finish_reindex_in_turns(|| std::future::ready(()), |_| {})
+        .await
+        .expect("the rebuild");
+    let expected: Vec<String> =
+        tables_before.iter().map(|table| format!("{table}_retired")).collect();
+    assert_eq!(retired(&store).await, expected);
+    assert!(!store.reindex_pending().await.expect("pending"));
+    assert_eq!(hits(&store, &mut conn, "kingfisher").await, RECORDS);
 }

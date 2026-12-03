@@ -683,11 +683,11 @@ const META_REBUILD_CURSOR: &str = "segment-index-rebuild-cursor";
 /// are created and the rebuild cursor takes over.
 const META_REBUILD_PENDING: &str = "segment-index-rebuild-pending";
 
-/// The tables a rebuild drops, the largest first: each is dropped in its own
-/// transaction, so a stopped rebuild keeps every drop it committed. Dropping a
-/// table walks and frees every one of its pages; production's open dropped
-/// them all in ONE transaction (~48 GB of FTS pages), which never committed
-/// before the hub restarted.
+/// The tables a rebuild replaces. They are retired by renaming, never
+/// dropped (0.6.18 HF-rebuild-retire): dropping a table walks and frees every
+/// one of its pages; production's open dropped them all in ONE transaction
+/// (~48 GB of FTS pages), which never committed before the hub restarted, and
+/// hff7's first single-table DROP held the writer for over an hour.
 const REBUILD_DROPPED_TABLES: [&str; 9] = [
     super::fts_segment_upgrade::PREVIOUS_WORDS,
     "history_words",
@@ -699,6 +699,11 @@ const REBUILD_DROPPED_TABLES: [&str; 9] = [
     "conversations_subs",
     "chat_session_tokens",
 ];
+
+/// The `history_meta` key listing the tables rebuilds retired, comma
+/// separated (0.6.18 HF-rebuild-retire): dead pages a maintenance window
+/// drops (or VACUUMs) with the store stopped.
+pub(crate) const META_REBUILD_RETIRED: &str = "segment-index-retired";
 
 /// The most records one rebuild transaction indexes.
 const REBUILD_BATCH_RECORDS: i64 = 64;
@@ -939,7 +944,7 @@ impl super::Fts5HistoryStore {
         }
     }
 
-    /// Drop the segment tables, create them for `features` and index every
+    /// Retire the segment tables, create them for `features` and index every
     /// coding record again ([`Self::reindex_records`]).
     async fn rebuild_segment_tables(
         &self,
@@ -952,34 +957,72 @@ impl super::Fts5HistoryStore {
         Ok(report)
     }
 
-    /// One step of a pending rebuild's table phase (0.6.18 HF-rebuild-bg):
-    /// drop the next old table that still exists, in its own transaction;
-    /// once none is left, create the tables for the pending features and
-    /// hand over to the rebuild cursor, in one short transaction. Returns
-    /// whether a step ran (`false`: no rebuild is pending).
+    /// The table phase of a pending rebuild, in ONE short transaction
+    /// (0.6.18 HF-rebuild-retire): every old table that still exists is
+    /// RENAMED out of the way (`<name>_retired`, recorded in
+    /// [`META_REBUILD_RETIRED`]), the tables for the pending features are
+    /// created and the rebuild cursor takes over. A rename rewrites the schema
+    /// rows only (FTS5 renames its shadow tables), so the step holds the
+    /// writer for milliseconds and never reads the old tables' pages. The
+    /// retired tables stay, dead, until a maintenance window drops them or
+    /// VACUUMs the file. Returns whether a step ran (`false`: no rebuild is
+    /// pending).
+    ///
+    /// hff6/hff7 DROPPED the old tables, one per transaction: a DROP reads
+    /// every page of the table to free it, and production's first one
+    /// (`history_words_v2`, most of a 52 GB file) held the writer for over an
+    /// hour, failing every live append meanwhile. A DROP interrupted by a
+    /// restart rolls back, so its table is still there for this step.
     async fn rebuild_drop_step(&self) -> ChatHistoryResult<bool> {
         let mut tx = crate::chat_history::ImmediateTx::begin(&self.pool).await?;
         let step = Box::pin(async {
             let Some(target) = meta_get(tx.conn(), META_REBUILD_PENDING).await? else {
-                return Ok(DropStep::NotPending);
+                return Ok(None);
             };
-            for table in REBUILD_DROPPED_TABLES {
-                let exists = sqlx::query(
-                    "SELECT 1 AS one FROM sqlite_master WHERE type = 'table' AND name = ?",
-                )
-                .bind(table)
-                .fetch_optional(&mut *tx.conn())
+            let mut retired: Vec<String> = meta_get(tx.conn(), META_REBUILD_RETIRED)
                 .await?
-                .is_some();
-                if exists {
-                    return Ok(DropStep::Drop(table));
+                .map(|list| {
+                    list.split(',').filter(|name| !name.is_empty()).map(str::to_string).collect()
+                })
+                .unwrap_or_default();
+            let mut renamed = 0u64;
+            for table in REBUILD_DROPPED_TABLES {
+                if !schema_has(tx.conn(), table).await? {
+                    continue;
                 }
+                let name = retired_name(tx.conn(), table).await?;
+                // The injected failure comes after a first rename, so the
+                // step it fails has renamed a table already.
+                let statement = if renamed > 0
+                    && FAIL_NEXT_DROP.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    "ALTER TABLE rebuild_retire_injected_failure RENAME TO never".to_string()
+                } else {
+                    format!("ALTER TABLE {table} RENAME TO {name}")
+                };
+                sqlx::query(&statement).execute(&mut *tx.conn()).await?;
+                retired.push(name);
+                renamed += 1;
             }
-            // Every old table is gone: the new ones, and the cursor.
+            meta_set(tx.conn(), META_REBUILD_RETIRED, &retired.join(",")).await?;
+            // The previous format's upgrade is over with its tables retired;
+            // its index went with `history_segments` (never dropped here: a
+            // DROP INDEX reads every page of the index).
+            sqlx::query("DELETE FROM history_meta WHERE key = ?")
+                .bind(super::fts_segment_upgrade::META_UPGRADE)
+                .execute(&mut *tx.conn())
+                .await?;
             let features = parse_meta(&target).map(|(_, features)| features).unwrap_or_default();
-            super::fts_segment_upgrade::drop_previous_tables(tx.conn()).await?;
+            // A retired `history_segments` keeps its index's name, so the new
+            // table's index takes a free one: `CREATE ... IF NOT EXISTS`
+            // under a taken name would create none.
+            let segments_index = segments_index_for_new_table(tx.conn()).await?;
             for statement in schema_for(features) {
-                sqlx::query(statement).execute(&mut *tx.conn()).await?;
+                if statement == SEGMENTS_INDEX {
+                    sqlx::query(&segments_index).execute(&mut *tx.conn()).await?;
+                } else {
+                    sqlx::query(statement).execute(&mut *tx.conn()).await?;
+                }
             }
             reset_vocabulary_mirror(tx.conn()).await?;
             meta_set(tx.conn(), META_SEGMENT_INDEX, &meta_value(features)).await?;
@@ -988,29 +1031,23 @@ impl super::Fts5HistoryStore {
                 .bind(META_REBUILD_PENDING)
                 .execute(&mut *tx.conn())
                 .await?;
-            self.set_index_features(features);
-            Ok(DropStep::Created)
+            Ok(Some((features, renamed)))
         })
         .await;
-        let table = match step {
-            Ok(DropStep::Drop(table)) => table,
-            Ok(DropStep::NotPending) => return tx.finish(Ok(false)).await,
-            Ok(DropStep::Created) => return tx.finish(Ok(true)).await,
+        let ran = match step {
+            Ok(Some((features, renamed))) => {
+                tx.finish(Ok(())).await?;
+                self.set_index_features(features);
+                REBUILD_DROPS.fetch_add(renamed, std::sync::atomic::Ordering::Relaxed);
+                true
+            }
+            Ok(None) => {
+                tx.finish(Ok(())).await?;
+                false
+            }
             Err(error) => return tx.finish(Err(error)).await,
         };
-        // The DROP alone runs with `secure_delete` off ([`SecureDeleteOff`]).
-        let mut off = SecureDeleteOff::begin(tx).await?;
-        let statement = if FAIL_NEXT_DROP.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            "DROP TABLE rebuild_drop_injected_failure".to_string()
-        } else {
-            format!("DROP TABLE {table}")
-        };
-        let dropped = sqlx::query(&statement).execute(off.conn()).await;
-        let tx = off.restore().await?;
-        if dropped.is_ok() {
-            REBUILD_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        tx.finish(dropped.map(|_| true).map_err(Into::into)).await
+        Ok(ran)
     }
 
     /// Index every record after the rebuild cursor, then every adapter
@@ -1075,7 +1112,7 @@ impl super::Fts5HistoryStore {
     ///
     /// A database error, or a record whose payload does not decode.
     pub async fn reindex_step(&self) -> ChatHistoryResult<Option<SegmentIndexReport>> {
-        // A pending rebuild drops its old tables first, one per step.
+        // A pending rebuild retires its old tables first, in one step.
         if Box::pin(self.rebuild_drop_step()).await? {
             return Ok(Some(SegmentIndexReport {
                 rebuilt: true,
@@ -1157,66 +1194,65 @@ impl super::Fts5HistoryStore {
     }
 }
 
-/// What one table-phase step of a pending rebuild found to do.
-enum DropStep {
-    /// No rebuild is pending.
-    NotPending,
-    /// The next old table to drop.
-    Drop(&'static str),
-    /// No old table was left: the new tables and the cursor were written.
-    Created,
+/// Whether the schema holds a table named `name`.
+async fn schema_has(conn: &mut AnyConnection, name: &str) -> ChatHistoryResult<bool> {
+    Ok(
+        sqlx::query("SELECT 1 AS one FROM sqlite_master WHERE name = ?")
+            .bind(name)
+            .fetch_optional(&mut *conn)
+            .await?
+            .is_some(),
+    )
 }
 
-/// `secure_delete` off on a rebuild's dropping connection, for its DROP only
-/// (0.6.18 HF-rebuild-nometa; agent-upgrades, 2026-12-03).
-///
-/// SQLCipher turns `secure_delete` on for every keyed connection, so a DROP
-/// overwrites every page it frees with zeros: the whole table is written to
-/// the WAL, then again into the file by the checkpoint (production: hours for
-/// one FTS table). Off, a drop writes only the freelist's trunk pages. The
-/// freed pages keep their old content, which stays SQLCipher ciphertext under
-/// the same key, and they belong to derived indexes whose source rows stay in
-/// the same file (`specs/Encrypted-Chat-History-Database.md`).
-///
-/// The guard owns the transaction until [`Self::restore`] gives it back with
-/// the previous setting: a guard dropped before that (an error, a panic, a
-/// cancelled future) drops the transaction unfinished, which closes its
-/// connection and rolls the step back, so no connection returns to the pool
-/// with `secure_delete` off.
-struct SecureDeleteOff {
-    tx: Option<crate::chat_history::ImmediateTx>,
-    previous: i64,
-}
-
-impl SecureDeleteOff {
-    async fn begin(mut tx: crate::chat_history::ImmediateTx) -> ChatHistoryResult<Self> {
-        let previous: i64 = sqlx::query_scalar("PRAGMA secure_delete")
-            .fetch_one(&mut *tx.conn())
-            .await?;
-        let mut off = Self {
-            tx: Some(tx),
-            previous,
+/// [`SEGMENTS_INDEX`] for the `history_segments` a rebuild creates: under
+/// its usual name unless a retired table's index holds it, then under the
+/// first free `idx_history_segments_org_rebuilt[_<n>]`.
+async fn segments_index_for_new_table(conn: &mut AnyConnection) -> ChatHistoryResult<String> {
+    let mut n = 0u32;
+    loop {
+        let name = match n {
+            0 => "idx_history_segments_org".to_string(),
+            1 => "idx_history_segments_org_rebuilt".to_string(),
+            n => format!("idx_history_segments_org_rebuilt_{n}"),
         };
-        sqlx::query("PRAGMA secure_delete = OFF").execute(off.conn()).await?;
-        Ok(off)
-    }
-
-    fn conn(&mut self) -> &mut AnyConnection {
-        self.tx.as_mut().expect("held until restored").conn()
-    }
-
-    /// The transaction back, with `secure_delete` as it was.
-    async fn restore(mut self) -> ChatHistoryResult<crate::chat_history::ImmediateTx> {
-        let statement = format!("PRAGMA secure_delete = {}", self.previous);
-        sqlx::query(&statement).execute(self.conn()).await?;
-        Ok(self.tx.take().expect("held until restored"))
+        let taken = sqlx::query(
+            "SELECT 1 AS one FROM sqlite_master WHERE name = ? AND tbl_name <> 'history_segments'",
+        )
+        .bind(&name)
+        .fetch_optional(&mut *conn)
+        .await?
+        .is_some();
+        if !taken {
+            return Ok(SEGMENTS_INDEX.replacen("idx_history_segments_org", &name, 1));
+        }
+        n += 1;
     }
 }
 
-impl Drop for SecureDeleteOff {
-    fn drop(&mut self) {
-        // Not restored: closed with its transaction (`ImmediateTx`'s drop).
-        drop(self.tx.take());
+/// The name `table` is retired under: `<table>_retired`, or with a number
+/// when an earlier rebuild retired one under that name. An FTS5 table's
+/// shadow tables take the new name as their prefix, so it must be free too.
+async fn retired_name(conn: &mut AnyConnection, table: &str) -> ChatHistoryResult<String> {
+    let mut n = 1u32;
+    loop {
+        let name = if n == 1 {
+            format!("{table}_retired")
+        } else {
+            format!("{table}_retired_{n}")
+        };
+        let taken = sqlx::query(
+            "SELECT 1 AS one FROM sqlite_master WHERE name = ? OR name LIKE ? ESCAPE '\\'",
+        )
+        .bind(&name)
+        .bind(format!("{}\\_%", name.replace('_', "\\_")))
+        .fetch_optional(&mut *conn)
+        .await?
+        .is_some();
+        if !taken {
+            return Ok(name);
+        }
+        n += 1;
     }
 }
 
@@ -1353,20 +1389,20 @@ async fn reindex_record_batch(
 /// must never be decoded).
 static REINDEX_DECODES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Tables a rebuild dropped in this process (tests: an open drops none).
+/// Tables a rebuild retired in this process (tests: an open retires none).
 static REBUILD_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Tests only: the next rebuild DROP fails (process-wide, once).
+/// Tests only: the next rebuild rename fails (process-wide, once).
 static FAIL_NEXT_DROP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Tests only: make the next DROP of a rebuild's table phase fail, as an
-/// error inside the step would.
+/// Tests only: make the next rebuild step fail at its SECOND table rename
+/// (after the first succeeded), as an error inside the step would.
 #[doc(hidden)]
 pub fn fail_next_rebuild_drop_for_tests() {
     FAIL_NEXT_DROP.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Tests only: how many tables a rebuild dropped (process-wide).
+/// Tests only: how many tables a rebuild retired (process-wide).
 #[doc(hidden)]
 pub fn rebuild_drops_for_tests() -> u64 {
     REBUILD_DROPS.load(std::sync::atomic::Ordering::Relaxed)

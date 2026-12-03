@@ -2384,16 +2384,31 @@ list`, `search`, `show` and `status` (its record counts, storage totals
           background, never in a store's open; so is a rebuild a store's
           open would start on a store that holds data (a segment index of
           another format, or none recorded): the open records it and
-          serves, reading no table beyond the schema and one row, and the server drops the old tables one
-          per transaction (each drop walks and frees every page of its
-          table), then creates the new ones and reindexes in bounded
-          batches. Each DROP runs with `secure_delete` OFF on its connection,
-          restored right after on every path (an exception, agent-upgrades
-          2026-12-03): SQLCipher turns it on for every connection, so a drop
-          would zero every freed page, writing the whole table to the WAL and
-          again into the file. The freed pages keep their old content, which
-          stays SQLCipher ciphertext under the same key, and they belong to
-          derived indexes whose source rows stay in the same file. Deferred records are counted
+          serves, reading no table beyond the schema and one row, and the
+          server retires the old tables in one short transaction: each is
+          RENAMED to `<name>_retired` (a free numbered name if that is
+          taken; FTS5 renames its shadow tables) and listed in the
+          `segment-index-retired` meta, and the new tables are created in
+          the same transaction, so writes never meet a missing table. The
+          old tables are never dropped by the server: a DROP reads every page
+          of its table to free it, and hff7's first one held the writer for
+          over an hour on production (agent-upgrades, 2026-12-03). Their
+          pages stay in the file, dead, until a maintenance window, with the
+          hub stopped, drops the listed tables or VACUUMs the file; they hold
+          SQLCipher ciphertext under the same key, of derived indexes whose
+          source rows stay in the same file. A retired `history_segments`
+          keeps its index's name, so the new table's index is
+          `idx_history_segments_org_rebuilt` (a numbered name if taken).
+          The maintenance window that drops the retired tables also drops
+          their indexes, which frees `idx_history_segments_org`; every open
+          runs `CREATE INDEX IF NOT EXISTS idx_history_segments_org`, so the
+          next open would build a second, redundant index on the new table,
+          inline. The window therefore either drops
+          `idx_history_segments_org_rebuilt` and creates
+          `idx_history_segments_org` itself, with the hub stopped, or
+          leaves the `_rebuilt` index and accepts that open-time build.
+          Dropping the first is the recommended choice.
+          Then the server reindexes in bounded batches. Deferred records are counted
           (`ah_hub_history_segment_upgrade_records` /
           `ah_hub_history_segment_reindex_records` and
           `ah_hub_history_segment_reindex_bytes`, state `deferred`) and each
