@@ -2428,7 +2428,11 @@ list`, `search`, `show` and `status` (its record counts, storage totals
           connection under its guard before `BEGIN IMMEDIATE` runs, so a
           caller cancelled while the `BEGIN` waits for the write lock
           closes that connection instead of returning it to the pool with
-          the transaction the `BEGIN` then opens (0.6.18 HF-tx-leak). Deferred records are counted
+          the transaction the `BEGIN` then opens (0.6.18 HF-tx-leak). The
+          background reindex does not take the server's shared rebuild
+          turn: its pacing bounds its CPU and SQLite serializes its writes,
+          so a long rebuild of one giant session does not hold it back
+          (0.6.18 HF-reindex-own-turn). Deferred records are counted
           (`ah_hub_history_segment_upgrade_records` /
           `ah_hub_history_segment_reindex_records` and
           `ah_hub_history_segment_reindex_bytes`, state `deferred`) and each

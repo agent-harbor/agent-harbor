@@ -842,7 +842,9 @@ fn start_segment_upgrade(state: &AppState, store: ah_local_db::history::Fts5Hist
 /// whole records, a giant among them) never committed before the hub
 /// restarted: no history open returned, and nothing was indexed.
 async fn run_segment_reindex(
-    service: &SessionIndexService,
+    // Unused since HF-reindex-own-turn (the reindex takes no rebuild turn);
+    // kept so the segment upgrade's call reads as before.
+    _service: &SessionIndexService,
     store: &ah_local_db::history::Fts5HistoryStore,
 ) {
     match store.reindex_pending().await {
@@ -869,7 +871,13 @@ async fn run_segment_reindex(
         let left = left_at_start.saturating_sub(total.records + total.deferred);
         gauge.with(&["left"]).set(left as f64);
     };
-    let turn = move || async move { (service.rebuild_turn().await, service.index_work.enter()) };
+    // The reindex does NOT take the shared rebuild turn (0.6.18
+    // HF-reindex-own-turn): its own pacing ([`ah_local_db::history::ReindexPacing`],
+    // duty 3 by default) bounds its CPU, and SQLite serializes its writes
+    // through the write lock. On production (2026-12-03, hff9) it ran one
+    // batch after the open and then waited ~20 min and more for the turn
+    // behind a long rebuild of a giant session, with 10,381 records left.
+    let turn = || std::future::ready(());
     // A transient failure (a pool timeout, busy, locked) is retried with a
     // capped backoff instead of ending the reindex for the process's life
     // (0.6.18 HF-reindex-retry): INFO per retry, WARN past the tenth.
@@ -2416,6 +2424,80 @@ pub fn parse_time(raw: &str) -> DateTime<Utc> {
 mod tests {
     use super::*;
     use ah_rest_api_contract::SessionToolStatus;
+
+    /// 0.6.18 HF-reindex-own-turn: the background reindex goes on while
+    /// another holder keeps the server's rebuild turn (a long rebuild of a
+    /// giant session, on production). Revert check: the reindex takes the
+    /// turn again, and never finishes here.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_reindex_progresses_while_another_holds_the_rebuild_turn() {
+        const RECORDS: usize = 8;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let daemon = ah_local_db::Database::open_sqlite_path(
+            &dir.path().join("daemon.sqlite"),
+            &ah_local_db::PoolConfig::default(),
+        )
+        .await
+        .expect("daemon.sqlite");
+        let path = dir.path().join("history.sqlite");
+        let key = || ah_local_db::SymmetricKey::from_bytes([0x5B; 32]);
+        let store = ah_local_db::history::Fts5HistoryStore::open(&path, key())
+            .await
+            .expect("history.sqlite");
+        let mut conn = daemon.pool().acquire().await.expect("conn");
+        let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+        for n in 0..RECORDS {
+            let doc = ah_local_db::SessionIndexDocument {
+                org_id: org.clone(),
+                session_id: format!("00000000-0000-4000-8000-{n:012}"),
+                metadata: ah_local_db::SessionIndexMetadata {
+                    title: format!("Reindexed {n}"),
+                    agent: "codex".to_string(),
+                    created_at: "2026-11-01T10:00:00Z".to_string(),
+                    updated_at: "2026-11-02T11:00:00Z".to_string(),
+                    ..ah_local_db::SessionIndexMetadata::default()
+                },
+                entries: vec![ah_local_db::SessionIndexEntry {
+                    event_idx: Some(1),
+                    kind: ah_local_db::IndexedTurnKind::UserMessage,
+                    text: format!("the curlew called over the marsh {n}"),
+                    created_at: None,
+                }],
+                urls: Vec::new(),
+                source_seq: 1,
+            };
+            store.replace_session_index(&mut conn, &doc).await.expect("a record");
+        }
+        drop(conn);
+        // A segment index of another format: the next open leaves a rebuild
+        // and its reindex to the background.
+        let recorded: String =
+            sqlx::query_scalar("SELECT value FROM history_meta WHERE key = 'segment-index'")
+                .fetch_one(store.pool())
+                .await
+                .expect("segment-index meta");
+        sqlx::query("UPDATE history_meta SET value = ? WHERE key = 'segment-index'")
+            .bind(recorded.replace("format=3", "format=1"))
+            .execute(store.pool())
+            .await
+            .expect("an older format");
+        drop(store);
+        let store = ah_local_db::history::Fts5HistoryStore::open(&path, key())
+            .await
+            .expect("reopen history.sqlite");
+        assert!(store.reindex_pending().await.expect("pending"));
+
+        // Another holder keeps the rebuild turn for the whole run.
+        let service = SessionIndexService::default();
+        let _held = service.rebuild_turn().await;
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            run_segment_reindex(&service, &store),
+        )
+        .await
+        .expect("the reindex progresses while another holder keeps the rebuild turn");
+        assert!(!store.reindex_pending().await.expect("pending"));
+    }
 
     #[test]
     fn the_pacing_environment_parses_and_refuses_nonsense() {
