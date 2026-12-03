@@ -9215,6 +9215,34 @@ impl SessionEvent {
         ]
     }
 
+    /// The events that put a supervised session whose execution exited with
+    /// status 0 without a completion proof in the wait for the manager or the
+    /// operator, in order (Agent Session Supervision SS-15, operator decision
+    /// 2026-11-23): the reason as the session's error, which the session shows
+    /// as its failure reason, then the awaiting-input pair under the request
+    /// [`ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST`] with the kind `turn_ended`.
+    ///
+    /// Every writer that settles such an execution's end publishes these
+    /// before the session's `interrupted` status, never `completed`, so the
+    /// event stream and the session row agree whichever writer it was.
+    ///
+    /// [`ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST`]: ah_domain_types::session_supervision::ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST
+    pub fn zero_exit_without_proof_wait(timestamp: u64) -> Vec<Self> {
+        use ah_domain_types::session_supervision::{
+            ZERO_EXIT_WITHOUT_PROOF_REASON, ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST,
+        };
+        let mut events = vec![Self::error(
+            ZERO_EXIT_WITHOUT_PROOF_REASON.to_string(),
+            timestamp,
+        )];
+        events.extend(Self::awaiting_input_pair(
+            ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST,
+            AwaitingInputKind::TurnEnded,
+            timestamp,
+        ));
+        events
+    }
+
     /// An activity observation (LU-M5): `name` is the spec's event name and
     /// `payload` the JSON document the event carries.
     pub fn session_activity_observation(
