@@ -1647,11 +1647,22 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
         "Limit observations waiting for the server's ingest.",
         ingest,
     );
+    // AL17 sink (c), "Bound and drops" (LSM8-D14): both reasons at 0 once
+    // the reporter exists; the sum over `reason` is every dropped
+    // observation, as the unlabelled counter was before.
     text.family(
         "ingest_dropped_total",
         MetricKind::Counter,
-        "Limit observations dropped because the ingest buffer was full.",
-        status.ingest.iter().map(|ingest| (Vec::new(), ingest.dropped as f64)),
+        "Limit observations dropped because the ingest buffer was full, by reason: full_plain (a \
+         reading a newer one would have replaced) or full_transition (a first, newest-before-reset \
+         or limited reading). The sum over reason is every dropped observation.",
+        status.ingest.iter().flat_map(|ingest| {
+            [
+                ("full_plain", ingest.dropped_plain),
+                ("full_transition", ingest.dropped_transition),
+            ]
+            .map(|(reason, count)| (vec![("reason", reason.to_string())], count as f64))
+        }),
     );
     text.family(
         "ingest_rejected_total",
@@ -1872,8 +1883,10 @@ mod tests {
             ingest: Some(IngestSnapshot {
                 buffered: 4,
                 capacity: 10,
-                dropped: 1,
+                dropped: 3,
                 rejected: 2,
+                dropped_plain: 1,
+                dropped_transition: 2,
             }),
             usage_feed: Some(super::super::usage_feed::FeedDrops {
                 queue_full: 1,
@@ -1925,7 +1938,8 @@ mod tests {
             "ah_llm_proxy_live_tokens_active 1",
             "ah_llm_proxy_attached_shims 0",
             "ah_llm_proxy_ingest_buffer_entries 4",
-            "ah_llm_proxy_ingest_dropped_total 1",
+            "ah_llm_proxy_ingest_dropped_total{reason=\"full_plain\"} 1",
+            "ah_llm_proxy_ingest_dropped_total{reason=\"full_transition\"} 2",
             "ah_llm_proxy_ingest_rejected_total 2",
             "ah_llm_proxy_usage_feed_dropped_total{reason=\"queue_full\"} 1",
             "ah_llm_proxy_usage_feed_dropped_total{reason=\"backlog_full\"} 2",

@@ -4,8 +4,8 @@
   :PROPERTIES:
   :manager: @voice-mgr
   :next_steps: PHN-S1 applied 2026-11-27. Next PHN-M1 (manifest, service worker, microphone=(self), mobile-emulation Playwright) and PHN-M4 (rough-note capture) in parallel; PHN-M2 after Notification-Routing's Push sink; PHN-M3 after VCP-1. PHN-O1: origin B approved, its host name awaited from the operator; A (the private-root home.arpa name) is the development stopgap on the operator's own phone.
-  :last_updated: 2026-12-01
-  :current_milestone: PHN-M2
+  :last_updated: 2026-12-03
+  :current_milestone: PHN-M4
   :executive_summary: The phone experience in two phases. P1 is the hub WebUI as an installable PWA, with Web Push, the call surfaces on a phone and rough-note capture. P2 is a Capacitor shell for a locked-phone ring and an Action Button or Quick Settings note.
   :END:
 
@@ -118,7 +118,7 @@
 
 ** PHN-M2: Web Push on the phone
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: PHN-M1
    :complexity: medium
    :END:

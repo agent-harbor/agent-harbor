@@ -233,8 +233,11 @@ enum Fingerprint {
 }
 
 /// The PostgreSQL fingerprint: an MD5 digest of every row's `xmin` in the
-/// windows, credential facts and collector tables, and in the hub's device
-/// rosters and statuses (milestone AL39), each in primary-key order.
+/// windows, credential facts and collector tables, in the hub's device
+/// rosters and statuses (milestone AL39), and in the latest account bindings
+/// (milestone EWS10), each in primary-key order. A table left out is a table
+/// whose writes by another process, such as a second hub replica, nobody
+/// announces until some other table changes.
 ///
 /// `xmin` is the id of the transaction that wrote a row version
 /// (<https://www.postgresql.org/docs/current/ddl-system-columns.html>). Every
@@ -248,7 +251,7 @@ enum Fingerprint {
 /// than the current maximum (two writes within one millisecond, a clock that
 /// stepped back, another device's clock behind this one) keeps both values
 /// unchanged and would never be announced. The tables hold one row per
-/// account and window, device or collector (history is in
+/// account and window, account binding, device or collector (history is in
 /// `account_limit_observations`, which is not read), so digesting every
 /// `xmin` once a second is cheap.
 const POSTGRES_FINGERPRINT: &str = "SELECT md5( \
@@ -264,4 +267,6 @@ const POSTGRES_FINGERPRINT: &str = "SELECT md5( \
        COALESCE((SELECT string_agg(xmin::text, ',' ORDER BY org_id, device_id) \
                  FROM account_limit_device_rosters), '') || '|' || \
        COALESCE((SELECT string_agg(xmin::text, ',' ORDER BY org_id, device_id) \
-                 FROM account_limit_device_status), '')) AS fingerprint";
+                 FROM account_limit_device_status), '') || '|' || \
+       COALESCE((SELECT string_agg(xmin::text, ',' ORDER BY org_id, account_id) \
+                 FROM account_limit_latest_bindings), '')) AS fingerprint";

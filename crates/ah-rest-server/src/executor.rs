@@ -1647,12 +1647,16 @@ fn session_extension_mcp_config(
     Ok(Some(path))
 }
 
-/// Hand the task's credentialed connectors (their Extension directories) to
-/// the launcher this server spawns, in
-/// [`ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV`] (Department SaaS
-/// Connectors M7d): the launcher starts the session's egress broker for them,
+/// Hand the task's connectors that declare a credential or `shield_patterns`
+/// (their Extension directories,
+/// [`crate::extensions_consume::ConsumedExtensions::handed_off_connectors`]) to the
+/// launcher this server spawns, in
+/// [`ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV`]. For the
+/// credentialed ones the launcher starts the session's egress broker,
 /// materializes their credentials as broker placeholders and gives their
-/// servers its proxy and CA. Nothing is added when there are none.
+/// servers its proxy and CA (Department SaaS Connectors M7d); the patterns of
+/// the pattern-declaring ones it hands to the session's LLM proxy, or it
+/// refuses the launch (M7f). Nothing is added when there are none.
 ///
 /// Only this server's own resolution of the task's set may name connectors
 /// there: the launcher brokers whatever the variable lists and gives the
@@ -1660,7 +1664,7 @@ fn session_extension_mcp_config(
 /// operator's `agent_env_overrides` is dropped here, and the spawn removes the
 /// variable from the environment the launcher would inherit from this process
 /// (`HANDED_OFF_CONNECTORS_ENV` in its `env_remove`).
-fn push_brokered_connectors_env(
+fn push_handed_off_connectors_env(
     env_vars: &mut Vec<(String, String)>,
     connectors: &[PathBuf],
 ) -> Result<()> {
@@ -2597,6 +2601,13 @@ pub struct TaskExecutor {
     /// `ah_session_supervision::runner_settings`). Defaults when the host gave
     /// none.
     runner_supervision: ah_session_supervision::runner_settings::RunnerSupervisionSettings,
+    /// Whether the managed launch starts each runner as a transient systemd
+    /// user service of its own where a user manager answers
+    /// (`specs/Live-Upgrades.md` § Who starts the runner, rule 1), rather than
+    /// as this process's child. Set by the per-user daemon
+    /// ([`Self::with_runner_units`]); an executor built for anything else
+    /// (a test, the standalone REST server) keeps its runners its children.
+    runner_units: bool,
     session_socket_paths: Arc<Mutex<HashMap<String, PathBuf>>>,
     /// What [`Self::attach_recorder_control`] registered per session, so a
     /// live registration is only replaced by its own owner and
@@ -3259,6 +3270,7 @@ impl TaskExecutor {
             task_manager_socket_path,
             socket_dir: None,
             runner_supervision: Default::default(),
+            runner_units: false,
             session_socket_paths: Arc::new(Mutex::new(HashMap::new())),
             recorder_control_attachments: Arc::new(Mutex::new(HashMap::new())),
             undelivered_recorder_stops: Arc::new(Mutex::new(HashMap::new())),
@@ -3325,6 +3337,18 @@ impl TaskExecutor {
         settings: ah_session_supervision::runner_settings::RunnerSupervisionSettings,
     ) -> Self {
         self.runner_supervision = settings;
+        self
+    }
+
+    /// Start each runner as a transient systemd user service of its own,
+    /// `ah-runner-<session id>-<generation>`, where a systemd user manager
+    /// answers (`specs/Live-Upgrades.md` § Who starts the runner, rules 1 and
+    /// 2; Agent Session Supervision §3.2 rule 3), so it outlives this process
+    /// and a stop of this process's unit. Without a user manager the runner
+    /// stays this process's child, and the launch logs why. The per-user
+    /// daemon sets it.
+    pub fn with_runner_units(mut self, enabled: bool) -> Self {
+        self.runner_units = enabled;
         self
     }
 
@@ -3703,6 +3727,7 @@ impl TaskExecutor {
             task_manager_socket_path: self.task_manager_socket_path.clone(),
             socket_dir: self.socket_dir.clone(),
             runner_supervision: self.runner_supervision.clone(),
+            runner_units: self.runner_units,
             session_socket_paths: Arc::clone(&self.session_socket_paths),
             recorder_control_attachments: Arc::clone(&self.recorder_control_attachments),
             undelivered_recorder_stops: Arc::clone(&self.undelivered_recorder_stops),
@@ -4920,7 +4945,7 @@ impl TaskExecutor {
         envelope.env_remove.extend(telemetry.remove);
         // M7d: as on the first launch, the launcher brokers only the
         // connectors this server names below, never ones this process
-        // inherited (`push_brokered_connectors_env`).
+        // inherited (`push_handed_off_connectors_env`).
         envelope
             .env_remove
             .push(ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
@@ -4956,9 +4981,9 @@ impl TaskExecutor {
         // launch wrote does not survive a park (`cleanup_session_socket`) or a
         // server restart. A request that cannot be read, or Extensions that can
         // no longer be resolved or materialized, refuse the relaunch.
-        let mut brokered_connectors = Vec::new();
+        let mut handed_off_connectors = Vec::new();
         if let Some(extensions_request) = stored_task_extensions_request(&session, session_id)? {
-            let (mcp_config, brokered) = self
+            let (mcp_config, handed_off) = self
                 .consume_task_extras(session_id, &session, None, &extensions_request)
                 .await
                 .with_context(|| format!("refusing to relaunch session {session_id}"))?;
@@ -4966,11 +4991,11 @@ impl TaskExecutor {
                 extra_cli_args.push("--mcp-config".to_string());
                 extra_cli_args.push(mcp_config.to_string_lossy().into_owned());
             }
-            brokered_connectors = brokered;
+            handed_off_connectors = handed_off;
         }
-        // M7d: the relaunch brokers the task's connectors as the first launch
-        // did, and only those.
-        push_brokered_connectors_env(&mut env_vars, &brokered_connectors)
+        // M7d and M7f: the relaunch hands the launcher the task's connectors
+        // as the first launch did, and only those.
+        push_handed_off_connectors_env(&mut env_vars, &handed_off_connectors)
             .with_context(|| format!("refusing to relaunch session {session_id}"))?;
         // The task's LLM provider, as on the first launch. Read back after a
         // server restart, the record holds its endpoint only: the configured
@@ -5804,24 +5829,30 @@ impl TaskExecutor {
     }
 
     /// Department SaaS Connectors M7f (operator decision E) and decision F3:
-    /// refuse a session whose task's Extension set has a connector declaring
-    /// `shield_patterns`, or, under a third-party grant, a connector declaring
-    /// a credential, before its workspace is provisioned and before its launch
-    /// is routed (local, a remote REST executor or a delegated VM). No route
-    /// from this server hands the patterns to the session's LLM proxy
-    /// ([`crate::extensions_consume::SERVER_LAUNCH_UNSHIELDED_WHY`]), and no broker
-    /// may hold a third-party session's connector credential until M8. A
-    /// session whose task named no Extensions is not consumed and so not
-    /// checked.
+    /// refuse, before its workspace is provisioned and before its launch is
+    /// routed, a session whose task's Extension set has a connector declaring
+    /// an unknown shield pattern; a connector declaring `shield_patterns` in a
+    /// role's set, or in the task's set when the task may be handed off
+    /// ([`Self::connector_check_route`]); or, under a third-party grant, a
+    /// connector declaring a credential
+    /// ([`crate::extensions_consume::refuse_unlaunchable_connector_set`]). A task
+    /// this server launches itself hands its pattern-declaring connectors to
+    /// the launcher, which runs their patterns in the session's LLM proxy; a
+    /// hand-off does not deliver the selection yet
+    /// ([`crate::extensions_consume::HANDOFF_UNSHIELDED_WHY`]); and no broker may
+    /// hold a third-party session's connector credential until M8. A session
+    /// whose task named no Extensions is not consumed and so not checked.
     async fn refuse_unlaunchable_connector_set(
         &self,
         session_id: &str,
         internal_session: &crate::models::InternalSession,
+        from_named_view: bool,
     ) -> Result<()> {
         let Ok(Some(request)) = stored_task_extensions_request(internal_session, session_id) else {
             // No request, or an unreadable one (consumption refuses that).
             return Ok(());
         };
+        let route = self.connector_check_route(&internal_session.session, from_named_view).await;
         let scope = self.extras_config_scope(session_id, internal_session).await;
         crate::extensions_consume::refuse_unlaunchable_connector_set(
             &self.db,
@@ -5832,9 +5863,52 @@ impl TaskExecutor {
             // The grant marker of this process, as the gateway this path
             // wraps connector servers in is told (`translate_and_materialize`).
             ah_config_types::session_trust::third_party_grant_presence_from_env(),
+            route,
         )
         .await
         .with_context(|| format!("refusing to launch session {session_id}"))
+    }
+
+    /// Where `session`'s agent runs, for the connector checks that run before
+    /// its workspace is provisioned (Department SaaS Connectors M7f).
+    ///
+    /// Only an image starting point can route a session off this server
+    /// (`provision_workspace`: an image launch may return a remote REST access
+    /// point or a delegated VM session), so a session that resolves to a
+    /// repository branch or a filesystem snapshot, or that works in the view
+    /// its contract prepared (`from_named_view`, which `provision_workspace`
+    /// launches as a repository branch), runs here. The resolution is
+    /// `provision_workspace`'s own; it is repeated here because the image
+    /// launch it leads to runs inside provisioning, and a delegated VM runs
+    /// the agent there. An image starting point counts as a possible hand-off
+    /// even when its launcher would return a local workspace, which cannot be
+    /// known before the launch; and a resolution that fails counts as one too,
+    /// failing closed (provisioning reports the failure itself when the
+    /// connectors declare no pattern).
+    async fn connector_check_route(
+        &self,
+        session: &Session,
+        from_named_view: bool,
+    ) -> crate::extensions_consume::ServerLaunchRoute {
+        use crate::extensions_consume::ServerLaunchRoute;
+        if from_named_view {
+            return ServerLaunchRoute::ThisServer;
+        }
+        match self.resolve_session_starting_point_launch(session).await {
+            Ok(
+                ResolvedStartingPointLaunch::RepositoryBranch { .. }
+                | ResolvedStartingPointLaunch::FilesystemSnapshot { .. }
+                | ResolvedStartingPointLaunch::UnsupportedDirtySourceOnlyDelta { .. }
+                | ResolvedStartingPointLaunch::UnsupportedCrossEnvironmentDirtySourceOnlyDelta {
+                    ..
+                },
+            ) => ServerLaunchRoute::ThisServer,
+            Ok(
+                ResolvedStartingPointLaunch::ImageArtifact { .. }
+                | ResolvedStartingPointLaunch::DirtySourceOnlyDelta { .. },
+            )
+            | Err(_) => ServerLaunchRoute::MayHandOff,
+        }
     }
 
     /// EX13/EX14: consume a session's structured `ExtensionsRequest` into the
@@ -5852,8 +5926,9 @@ impl TaskExecutor {
     /// MCP servers reach the agent through its launch (Claude Code), for the
     /// caller to pass as `--mcp-config`
     /// ([`session_extension_mcp_config`]), and the directories of the set's
-    /// credentialed connectors, which the launcher brokers
-    /// ([`crate::extensions_consume::ConsumedExtensions::brokered_connectors`]).
+    /// connectors the launcher is handed (it brokers their credentials and
+    /// runs their shield patterns in the session's LLM proxy,
+    /// [`crate::extensions_consume::ConsumedExtensions::handed_off_connectors`]).
     async fn consume_task_extras(
         &self,
         session_id: &str,
@@ -5911,7 +5986,7 @@ impl TaskExecutor {
                 let mcp_config =
                     session_extension_mcp_config(session_id, &consumed.launch_mcp_servers)
                         .with_context(|| format!("refusing to launch session {session_id}"))?;
-                Ok((mcp_config, consumed.brokered_connectors))
+                Ok((mcp_config, consumed.handed_off_connectors))
             }
             Ok(None) => session_extension_mcp_config(session_id, &[])
                 .with_context(|| format!("refusing to launch session {session_id}"))
@@ -6650,12 +6725,17 @@ impl TaskExecutor {
         };
 
         // Department SaaS Connectors M7f (decision E) and decision F3: a task
-        // whose connectors declare `shield_patterns`, or a third-party task
-        // whose connectors declare credentials, cannot run from this server,
-        // whichever way it would be routed below; it is refused before its
-        // workspace is provisioned, and its own record says why.
-        if let Err(error) =
-            self.refuse_unlaunchable_connector_set(session_id, &internal_session).await
+        // whose connectors declare `shield_patterns` it cannot run shielded
+        // on the route below (a role's set, or a hand-off that does not
+        // deliver the selection), or a third-party task whose connectors
+        // declare credentials, is refused before its workspace is provisioned,
+        // and its own record says why. A task this server launches itself
+        // hands its pattern-declaring connectors to the launcher.
+        let from_named_view =
+            launch_context.contract.as_ref().is_some_and(prepares_from_named_starting_point);
+        if let Err(error) = self
+            .refuse_unlaunchable_connector_set(session_id, &internal_session, from_named_view)
+            .await
         {
             error!(session_id = %session_id, error = %format!("{error:#}"), "refusing to launch");
             let _ = self
@@ -6881,12 +6961,12 @@ impl TaskExecutor {
             (Ok(_), None) => None,
         };
         let mut extension_mcp_config: Option<PathBuf> = None;
-        let mut brokered_connectors: Vec<PathBuf> = Vec::new();
+        let mut handed_off_connectors: Vec<PathBuf> = Vec::new();
         if let Some(consumed) = consumed {
             match consumed {
-                Ok((mcp_config, brokered)) => {
+                Ok((mcp_config, handed_off)) => {
                     extension_mcp_config = mcp_config;
-                    brokered_connectors = brokered;
+                    handed_off_connectors = handed_off;
                 }
                 Err(error) => {
                     // The task's Extensions were refused, or could not be resolved or
@@ -7105,7 +7185,10 @@ impl TaskExecutor {
         // handed to the launcher, which starts the session's egress broker for
         // them and gives their servers (in the `--mcp-config` above) its proxy
         // and CA; their credentials reach the session only as placeholders.
-        push_brokered_connectors_env(&mut env_vars, &brokered_connectors)
+        // M7f: and the task's pattern-declaring connectors, whose
+        // `shield_patterns` the launcher hands to the session's LLM proxy, or
+        // refuses the launch.
+        push_handed_off_connectors_env(&mut env_vars, &handed_off_connectors)
             .with_context(|| format!("refusing to launch session {session_id}"))?;
         // The task's launch envelope, rendered from the copy stored on the task
         // row (`crate::sub_session_workspace`): its launcher flags, its
@@ -7544,7 +7627,7 @@ impl TaskExecutor {
         let mut env_remove = envelope.env_remove;
         env_remove.extend(telemetry_remove);
         // M7d: the launcher brokers only the connectors this server named
-        // (`push_brokered_connectors_env`), never ones this process inherited.
+        // (`push_handed_off_connectors_env`), never ones this process inherited.
         env_remove.push(ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
 
         // The last check, held across the spawn and the registration: a stop

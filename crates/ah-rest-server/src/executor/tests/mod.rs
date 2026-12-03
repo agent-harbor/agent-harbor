@@ -17559,3 +17559,72 @@ async fn automatic_selection_never_picks_a_cloud_vm_image() -> anyhow::Result<()
     std::fs::write(&log_path, log)?;
     Ok(())
 }
+
+/// Department SaaS Connectors M7f S1: the route the pre-provisioning connector
+/// check assumes (`TaskExecutor::connector_check_route`). A session whose
+/// starting point resolves to an image artifact may be handed off by the image
+/// launch (a remote REST access point or a delegated VM), which does not
+/// deliver the Extension selection yet, so it counts as `MayHandOff`; a session
+/// of the same repository with no image (a repository branch) and one working
+/// in its contract-prepared view run on this server (`ThisServer`), where the
+/// launcher is handed the task's connectors and runs their patterns.
+/// Falsifying mutation: returning `ThisServer` for an image artifact turns the
+/// first assertion red.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn connector_check_route_counts_an_image_starting_point_as_a_hand_off() -> anyhow::Result<()>
+{
+    use crate::extensions_consume::ServerLaunchRoute;
+    let log_path =
+        m64_log_path("connector_check_route_counts_an_image_starting_point_as_a_hand_off")?;
+    let mut log = String::new();
+    let repo_url = "https://example.test/m7f-s1-route.git";
+    let commit = "abc123m7fs1route";
+    let db = Arc::new(Database::open_in_memory().await?);
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let image = store
+        .record_layer4_branch_starting_point_artifact(&cloud_vm_image_params(
+            repo_url,
+            commit,
+            "clean",
+            "ami-0m7fs1route",
+            chrono::Utc::now(),
+        ))
+        .await?;
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+    let route = |selector: Option<String>, from_named_view: bool| {
+        let session_store = Arc::clone(&session_store);
+        let executor = &executor;
+        async move {
+            let ids = session_store
+                .create_session(&m64_request(repo_url, "main", commit, selector))
+                .await?;
+            let internal = session_store.get_session(&ids[0]).await?.expect("session exists");
+            anyhow::Ok(executor.connector_check_route(&internal.session, from_named_view).await)
+        }
+    };
+
+    let image_route = route(Some(image.id.clone()), false).await?;
+    log.push_str(&format!("image starting point: {image_route:?}\n"));
+    assert_eq!(
+        image_route,
+        ServerLaunchRoute::MayHandOff,
+        "an image starting point may be handed off"
+    );
+    // No automatic selector picks a cloud image (CVA-AREQ1), so the session
+    // resolves to its repository branch.
+    let branch_route = route(None, false).await?;
+    log.push_str(&format!("repository branch: {branch_route:?}\n"));
+    assert_eq!(branch_route, ServerLaunchRoute::ThisServer);
+    let prepared_route = route(Some(image.id.clone()), true).await?;
+    log.push_str(&format!("contract-prepared view: {prepared_route:?}\n"));
+    assert_eq!(
+        prepared_route,
+        ServerLaunchRoute::ThisServer,
+        "a contract-prepared view is launched as a repository branch"
+    );
+    std::fs::write(&log_path, log)?;
+    Ok(())
+}

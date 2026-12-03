@@ -423,6 +423,9 @@ impl SessionEventStream {
             }
         }
 
+        if let Some(refusal) = crate::test_isolation::off_host_refusal(url.as_str()) {
+            return Err(RestClientError::RefusedUnderTest(refusal));
+        }
         let builder = ClientBuilder::for_url(url.as_str())
             .map_err(|e| RestClientError::Sse(e.to_string()))?;
 
@@ -455,6 +458,11 @@ fn authenticated_source(
     auth: &AuthConfig,
     last_event_id: Option<String>,
 ) -> RestClientResult<impl Client> {
+    // The event stream connects outside `RestClient`'s send path, so it asks
+    // the same test-run check (Self-Hosted-Fleet.md §"Under a test run").
+    if let Some(refusal) = crate::test_isolation::off_host_refusal(url.as_str()) {
+        return Err(RestClientError::RefusedUnderTest(refusal));
+    }
     let mut builder =
         ClientBuilder::for_url(url.as_str()).map_err(|e| RestClientError::Sse(e.to_string()))?;
     if let Some(id) = last_event_id {
