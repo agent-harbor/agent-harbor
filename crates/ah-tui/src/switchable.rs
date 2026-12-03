@@ -783,7 +783,7 @@ impl SwitchableSession {
         // The native views' gutter is measured or configured
         // (`tui.status-bar.gutter`, SVSB-AREQ5).
         native.set_status_row_gutter_setting(settings.status_bar_gutter());
-        // The configured templates and drop order (SVSB-AREQ8).
+        // The configured templates, with their priorities (SVSB-AREQ8, SVSB-AREQ15).
         native.set_status_bar_layout(settings.status_bar_layout.clone());
         activity.set_status_bar_layout(settings.status_bar_layout.clone());
         let mut session = Self {
@@ -1059,6 +1059,19 @@ impl SwitchableSession {
     /// countdown's minute changed).
     pub fn tick_account(&mut self) -> bool {
         self.activity.session_usage_mut().tick_account()
+    }
+
+    /// The signal the account answers set; the live loop awaits it instead of
+    /// ticking every second (RA-M4b).
+    pub fn account_answers(&self) -> std::sync::Arc<crate::view_model::account_popup::Changed> {
+        self.activity.session_usage().account_answers()
+    }
+
+    /// How long until [`Self::tick_account`] next has something to do on its
+    /// own: the poll's deadline or the countdown's next minute; `None` when
+    /// nothing is timed.
+    pub fn account_next_look(&self) -> Option<std::time::Duration> {
+        self.activity.session_usage().account_next_look()
     }
 
     /// Close the open status-row popup; the version popup's requests still

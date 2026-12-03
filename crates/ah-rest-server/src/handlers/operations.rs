@@ -2093,6 +2093,7 @@ impl<'a> OperationContext<'a> {
         }
         self.probe(DispatchPoint::Claimed, &stored.record.id, attempt).await?;
         let request = ah_rest_api_contract::CreateFeedbackRequest {
+            questions: None,
             feedback_type: if options.is_empty() {
                 ah_rest_api_contract::FeedbackType::Question
             } else {

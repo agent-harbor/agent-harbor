@@ -341,7 +341,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
       >
         <div
           ref={bar}
-          class="absolute inset-x-0 top-1/2 h-0.5 -translate-y-1/2 cursor-pointer overflow-hidden rounded-full bg-bdr-interactive/45 transition-[height] duration-base group-hover/strip:h-1 group-focus-within/strip:h-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/40"
+          class="absolute inset-x-0 top-1/2 h-0.5 -translate-y-1/2 cursor-pointer overflow-hidden rounded-full bg-bdr-interactive/45 transition-[height] duration-base group-hover/strip:h-1 group-focus-within/strip:h-1 focus-ring"
           role="group"
           tabIndex={0}
           aria-label="Session activity: when the task was active and idle. Left and right arrows step between events."
@@ -490,7 +490,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
                             <li>
                               <button
                                 type="button"
-                                class="text-brand hover:underline focus-visible:underline focus-visible:outline-none"
+                                class="text-brand hover:underline focus-visible:underline focus-ring"
                                 data-testid={`activity-strip-link-${link.kind}`}
                                 onClick={() => follow(link, current())}
                               >

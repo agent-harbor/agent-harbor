@@ -3098,6 +3098,7 @@ version = "0.6.18"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
+ "chrono",
  "clap",
  "fs2",
  "futures",
@@ -3441,6 +3442,7 @@ dependencies = [
  "ah-running-agent",
  "ah-spend-gate",
  "async-trait",
+ "chrono",
  "org-query",
  "reqwest 0.12.28",
  "serde",

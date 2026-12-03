@@ -1505,6 +1505,7 @@ impl ViewModel {
                         activity: vec![],
                         delivery_status: vec![],
                         working_dir: None, // Will be set when workspace is prepared
+                        handle: None,
                     };
 
                     // Create and add a task card for this agent instance

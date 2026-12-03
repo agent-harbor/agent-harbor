@@ -16,6 +16,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
 
 import { createCallVM } from '~/lib/voice/calls/call';
+import { createCallActivation } from '~/lib/voice/calls/activation';
 import { STORY_ANSWERED_AT, createStandInCall, type StandInCallOptions } from '~/stand-ins/calls';
 import { CallBar, CallPanel, type CallMicrophoneState } from '../CallPanel';
 
@@ -138,5 +139,61 @@ describe('CallBar', { timeout: 20_000 }, () => {
     expect(screen.getByTestId('call-bar-elapsed').textContent).toBe('4:07');
     fireEvent.click(screen.getByTestId('call-bar-open'));
     expect(onOpen).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('CallPanel, the activation mode (WCALL-AREQ4)', { timeout: 20_000 }, () => {
+  function mountWithActivation() {
+    const call = createStandInCall();
+    const vm = createCallVM(call.services, {
+      callId: 'call-1',
+      title: 'A call',
+      answeredAt: STORY_ANSWERED_AT,
+    });
+    const muted: boolean[] = [];
+    const activation = createCallActivation(
+      { mute: () => muted.push(true), unmute: () => muted.push(false) },
+      undefined,
+    );
+    render(() => <CallPanel vm={vm} activation={activation} />);
+    return { muted, activation };
+  }
+
+  it('offers the three modes, an open microphone first, with no Talk control', () => {
+    mountWithActivation();
+    const select = screen.getByTestId('call-activation-mode') as HTMLSelectElement;
+    expect([...select.options].map(o => o.textContent)).toEqual([
+      'Open microphone',
+      'Click to talk',
+      'Hold to talk',
+    ]);
+    expect(select.value).toBe('open');
+    expect(screen.queryByTestId('call-talk')).toBeNull();
+  });
+
+  it('click to talk: the Talk control starts and stops the speech', () => {
+    const { muted } = mountWithActivation();
+    const select = screen.getByTestId('call-activation-mode') as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: 'click' } });
+    const talk = screen.getByTestId('call-talk');
+    expect(talk.getAttribute('aria-pressed')).toBe('false');
+    expect(muted.at(-1)).toBe(true);
+    fireEvent.click(talk);
+    expect(talk.getAttribute('aria-pressed')).toBe('true');
+    expect(muted.at(-1)).toBe(false);
+  });
+
+  it('hold to talk: by the pointer, or the space key on the focused control', () => {
+    const { muted } = mountWithActivation();
+    fireEvent.change(screen.getByTestId('call-activation-mode'), { target: { value: 'hold' } });
+    const talk = screen.getByTestId('call-talk');
+    fireEvent.pointerDown(talk);
+    expect(muted.at(-1)).toBe(false);
+    fireEvent.pointerUp(talk);
+    expect(muted.at(-1)).toBe(true);
+    fireEvent.keyDown(talk, { key: ' ' });
+    expect(muted.at(-1)).toBe(false);
+    fireEvent.keyUp(talk, { key: ' ' });
+    expect(muted.at(-1)).toBe(true);
   });
 });

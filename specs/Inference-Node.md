@@ -1,6 +1,6 @@
 # Agent Harbor Inference Node
 
-<!-- cspell:words Speaches Kokoro MiniCPM llama GGUF CUDA cuBLAS cudnn nvtrust Piper faster-whisper ctranslate2 onnxruntime ubatch unquantized -->
+<!-- cspell:words Speaches Kokoro MiniCPM llama GGUF CUDA cuBLAS cudnn nvtrust Piper faster-whisper ctranslate2 onnxruntime ubatch unquantized Qwen SGLang vLLM CustomVoice GPTQ -->
 
 **Status:** _Approved 2026-11-27 by ZK (inference-node q2, §5.1; amended the same day for the image design agreed with BPP, in that question's addendum; generalised 2026-11-30, approved by ZK (inference-node q18, q19))._
 **Plan:** [2026-11-27-Inference-Node.milestones.org](../milestones/2026-11-27-Inference-Node.milestones.org).
@@ -17,9 +17,9 @@ The inference node serves models on a GPU host for Agent Harbor:
 
 It composes upstream engines behind one control and health API, and it manages the model files those engines load:
 
-- llama.cpp;
+- llama.cpp, vLLM, and SGLang;
 - faster-whisper through Speaches;
-- Kokoro;
+- Kokoro, vLLM-Omni (Qwen3-TTS), and SGLang-Omni (Fish Audio Drama 3);
 - MiniCPM-o, in Agent Harbor's talker server.
 
 It does **not** implement an inference engine. The engines stay replaceable.
@@ -84,9 +84,9 @@ Namespace `IN`. IN-AREQ1 to IN-AREQ11 record the operator's direction of 2026-11
 
 **Outcome.** Each capability is served by an upstream engine that the node starts, supervises and reports on:
 
-- llama.cpp for the LLM and embeddings;
+- llama.cpp, vLLM, and SGLang for the LLM and embeddings;
 - Speaches (faster-whisper) for speech-to-text;
-- Kokoro for text-to-speech, plus optional Piper in its own process;
+- Kokoro, vLLM-Omni (Qwen3-TTS 1.7B CustomVoice), and SGLang-Omni (Fish Audio Drama 3, defaulting to `tp-size = 1` because TP > 1 corrupts GPTQ weights on Gated DeltaNet layers in sglang 0.5.23) for text-to-speech, all behind the same `openai-audio-speech` protocol (`/v1/audio/speech`), plus optional Piper in its own process;
 - the talker server for speech-to-speech.
 
 Replacing an engine changes the node's configuration and catalog, not its API.
@@ -267,6 +267,26 @@ _Approved 2026-11-29 by ZK (inference-node q10, Q25)._
 - vLLM's and SGLang's CUDA kernels pass a licence check before any image with them is pushed publicly, as the voice engines' wheels did.
 - Hybrid models need more than a KV prefix. In such a model (for example Qwen3.6-35B-A3B, where 10 of 40 layers use full attention and 30 use linear attention), the linear layers carry a fixed recurrent state that can't be cut back, so a cached prefix also needs a snapshot of that state at its end.
 
+### IN-AREQ13: Fail-closed commercial license gate for public / multi-tenant hosting `[status:proposed]`
+
+**Outcome.**
+
+- Catalog entries (`catalog.toml`) carry optional hosting-license metadata alongside `license`:
+  - `public_hosting_requires_license = true` (default `false` for permissive SPDX licenses such as `Apache-2.0` and `MIT`);
+  - `attribution = "<notice>"` (optional, e.g. `"Built with Fish Audio"` for Fish Audio Drama 3).
+- Node configuration declares `exposure = "internal" | "public"` (default `"internal"`).
+- When `exposure = "public"` (production multi-tenant hosting), any enabled model whose catalog entry sets `public_hosting_requires_license = true` **must** have a matching, non-expired commercial license attestation configured (`[[inference-node.commercial_licenses]]` with `model_id`, `agreement_ref`, `licensee`, `expires_at` RFC-3339 date or timestamp, and `license_file` pointing to a readable, non-empty vaulted license artifact). Otherwise the node **refuses to start that engine**, reporting capability state `license-required` in `GET /v1/node` and `GET /health` (and failing strict license validation).
+- `GET /v1/node` exposes `public_hosting_allowed: bool`, `license: String`, and `attribution: Option<String>` on every advertised model so Hub and platform routers refuse to route public customer traffic to any model with `public_hosting_allowed == false`, and downstream consumers (such as video production studios) automatically inject required attribution.
+
+**Why.** Community-licensed weights (such as Fish Audio Drama 3 under Fish Audio Community License v1.0) may be permitted for internal use while requiring a separate commercial license before being exposed as a multi-tenant hosted service to third parties. Enforcing the gate fail-closed in the node and advertising `public_hosting_allowed` in `/v1/node` ensures misconfiguration can never expose an unlicensed model to public traffic, while permissive models (such as Qwen3-TTS 1.7B CustomVoice and Kokoro-82M under Apache-2.0) serve public multi-tenant deployments without friction.
+
+**Observed by.** Unit and integration tests proving that:
+
+- `exposure = "public"` blocks a model with `public_hosting_requires_license = true` when no license record is configured, when the record is expired, or when `license_file` is missing/empty (engine never starts; `GET /v1/node` reports `state = "license-required"` and `public_hosting_allowed = false`);
+- `exposure = "public"` allows the same model once a valid, non-expired commercial license record with a readable non-empty `license_file` is provided (`public_hosting_allowed = true`);
+- `exposure = "internal"` allows the model without a commercial license while still reporting `public_hosting_allowed = false` and its `attribution` in `GET /v1/node`;
+- permissive models (`public_hosting_requires_license = false`) are allowed in both `internal` and `public` modes with `public_hosting_allowed = true`.
+
 ## External inference stacks
 
 Agent Harbor pairs with an inference stack it does not ship by URL, per capability. No stack-wide backend trait exists. The extension points are the per-capability registries Agent Harbor already has:
@@ -284,13 +304,13 @@ A stack-wide trait was considered and rejected (operator, 2026-11-27, Q1). It wo
 
 ## Components
 
-| Component       | Engine or code                                                      | Exposed as                                                                       | Default port |
-| --------------- | ------------------------------------------------------------------- | -------------------------------------------------------------------------------- | ------------ |
-| LLM, embeddings | llama.cpp `llama-server`                                            | OpenAI `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models` | 8080         |
-| Speech-to-text  | Speaches (faster-whisper)                                           | OpenAI `/v1/audio/transcriptions`                                                | 8771         |
-| Text-to-speech  | Kokoro-FastAPI; Piper as a separate process (its engine is GPL-3.0) | OpenAI `/v1/audio/speech`                                                        | 8772         |
-| Talker          | Agent Harbor's talker server (MiniCPM-o 4.5)                        | `/v1/realtime` WebSocket                                                         | 8770         |
-| Control         | `ah inference-node`                                                 | `/v1/node`, `/v1/node/models`, `/v1/node/load`, `/health`                        | 8769         |
+| Component       | Engine or code                                                                                                               | Exposed as                                                                       | Default port |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- | ------------ |
+| LLM, embeddings | llama.cpp `llama-server`                                                                                                     | OpenAI `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models` | 8080         |
+| Speech-to-text  | Speaches (faster-whisper)                                                                                                    | OpenAI `/v1/audio/transcriptions`                                                | 8771         |
+| Text-to-speech  | Kokoro-FastAPI, vLLM-Omni (Qwen3-TTS), SGLang-Omni (Fish Audio Drama 3); Piper as a separate process (its engine is GPL-3.0) | OpenAI `/v1/audio/speech`                                                        | 8772         |
+| Talker          | Agent Harbor's talker server (MiniCPM-o 4.5)                                                                                 | `/v1/realtime` WebSocket                                                         | 8770         |
+| Control         | `ah inference-node`                                                                                                          | `/v1/node`, `/v1/node/models`, `/v1/node/load`, `/health`                        | 8769         |
 
 The ports are today's, so that consumers need no change during the migration. A single front port with path routing is future work.
 

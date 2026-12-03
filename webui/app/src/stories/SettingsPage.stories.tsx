@@ -25,6 +25,7 @@ import {
 } from '../stand-ins/settings';
 import { AppPageFrame } from './app-page-frame';
 import { StorybookProviders } from './MockProviders';
+import { phoneStory } from './phone-frame';
 
 /** The page over the stand-ins, in the app frame, as routes/(app).tsx renders it. */
 function page(initialTab?: TabId, options: StandInSettingsOptions = {}) {
@@ -188,3 +189,12 @@ export const PublicBadgeCopyFailed: Story = {
     await canvas.findByTestId('telemetry-badge-copy-error');
   },
 };
+
+/** The Notifications tab on an iPhone 13, its safe areas shown (WUI-PHONE-AREQ1). */
+export const NotificationsIPhone: Story = {
+  render: () => page('notifications'),
+  ...phoneStory('iphone13'),
+};
+
+/** The General tab on a Pixel 7. */
+export const GeneralPixel: Story = { render: () => page(), ...phoneStory('pixel7') };

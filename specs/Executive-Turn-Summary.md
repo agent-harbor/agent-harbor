@@ -850,8 +850,8 @@ that cycles the verbosity levels of AFP-AREQ4.
   the WebUI's box (the theme's selection background,
   [TUI-Color-Theme.md](TUI-Color-Theme.md)) and the style's name, padded to
   the width of the longest name so that changing the style moves nothing
-  either. Compact form: `[E]`. It is a tier-2 shortcut widget (SVSB-AREQ14),
-  shortened to `[E]` before any widget is dropped.
+  either. Compact form: `[E]`. Its default priority is 40, All shortcuts'
+  (SVSB-AREQ15), and it is shortened to `[E]` before any widget is dropped.
 - **As the WebUI's control.** The same names, initials, order and one-line
   descriptions, from one table; the same rule marker: when a rule chose the
   style the widget reads `[E•] Executive` (`•` in the brand color), and

@@ -1,0 +1,37 @@
+#+TITLE: Four public ZfsProvider functions have no non-unix stub: the stub-parity test fails on agents and the default Windows build breaks if ah-cli calls them
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: agents 0230319b20 (clean checkout) on nixos-ci-bare-002, `just test-rust-package-focused ah-fs-snapshots zfs_stub_mirrors_every_cross_platform_provider_function`
+  :area: crates/ah-fs-snapshots/src/zfs.rs, crates/ah-fs-snapshots/src/zfs_stub.rs, tests/zfs_stub_surface_parity.rs
+  :END:
+
+* Observed
+
+  ~zfs_stub_surface_parity::zfs_stub_mirrors_every_cross_platform_provider_function~
+  fails on a clean ~agents~ checkout:
+
+  #+begin_example
+  public `ZfsProvider` functions with no non-unix stub: ["allocate_retained_snapshot_plan",
+  "check_retained_snapshot_ref", "cleanup_retained_snapshot_exact",
+  "confirm_retained_snapshot_absent_exact"].
+  `ah-cli` gates ZFS code on the `zfs` feature (a default feature), not on `unix`, so any of these
+  called from it breaks the default Windows build. Add a fail-closed stub to src/zfs_stub.rs, or —
+  only if every caller i...
+  #+end_example
+
+* Expected
+
+  The test's own rule: every public ~ZfsProvider~ function reachable from
+  ~ah-cli~ (where ZFS code is gated on the default ~zfs~ feature) has a
+  fail-closed stub in ~src/zfs_stub.rs~, so the default Windows build keeps
+  compiling. The package suite is the selection AGENTS.md asks for every
+  change to the crate, so it must pass on ~agents~.
+
+* Fix
+
+  Add fail-closed stubs for the four functions to ~zfs_stub.rs~ (or gate
+  every caller on ~unix~ as the test message allows), and confirm with a
+  Windows ~cargo check -p ah-cli~.

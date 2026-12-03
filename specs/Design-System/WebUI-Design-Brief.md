@@ -405,7 +405,8 @@ the actual surface the element sits on (the chrome surface
   share one state set, defined once (`barIconButtonClass`):
   rest `--text-secondary` on transparent; hover `--surface-hover` fill and
   `--text-heading`; pressed/on (a shown panel, an open popup) `--brand-primary`
-  glyph; focus-visible a 2 px `--brand` ring at ≥ 3:1; disabled
+  glyph; focus-visible the focus ring (`focus-ring`: 3 px `--focus-ring-width`,
+  6 px in large-screen mode, `--border-active`, ≥ 3:1); disabled
   `--text-muted`, no hover fill, `cursor-not-allowed`. No icon button of the
   same group differs at rest (the operator's "share icon using a different
   color"), no ad-hoc `ring-cyan-400`, no `opacity-40` disabled variant beside
@@ -517,6 +518,17 @@ The `shell` group itself (owned by this brief): `pages-home--new-conversation`,
 and light. It checks WUI-SH-1 to WUI-SH-8 and that the four pages read as one
 product; the same stories at 1280 dark with `--window-controls` `macos`,
 `windows`, `linux-right` and `linux-left` check WUI-SH-9.
+
+The `phone` group (also owned by this brief) is the installed app on a phone
+(WebUI-PRD.md WUI-PHONE-AREQ1): `pages-home--new-conversation-i-phone`,
+`pages-taskdetails--default-i-phone`, `pages-notes--new-note-i-phone` and
+`pages-settings--notifications-i-phone` at `mobile` (390 × 844), and
+`pages-home--new-conversation-pixel`, `pages-taskdetails--default-pixel`,
+`pages-notes--new-note-pixel` and `pages-settings--general-pixel` at `pixel`
+(412 × 915), dark and light. Each story sets the shell's
+`--safe-area-inset-*` tokens to its phone's insets, because Storybook cannot
+create real ones. It checks WUI-PHONE-AREQ1: 44 px targets that do not
+overlap, the bands padded once by the insets, and no sideways scroll.
 
 Exit (per group): rating ≥ 8/10, only minor or subjective notes left, every
 state intentional, both themes; at most 4 rounds before escalating to the

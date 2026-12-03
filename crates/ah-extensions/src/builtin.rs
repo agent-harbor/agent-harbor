@@ -2747,7 +2747,8 @@ mod legal_connector_tests {
     /// The write tools that waited on operator decision O (the catalog's
     /// conditional or two-category wording) and whose slice of M6's write
     /// tools is not built yet, per connector. The Notion writes left this list
-    /// with M6 S1 ([`WRITE_TIERS`]).
+    /// with M6 S1 and the PandaDoc writes with M6 S2 ([`WRITE_TIERS`]); the
+    /// DocuSign writes wait on S3.
     const UNCLASSIFIED: [(&str, &[&str]); 2] = [
         (
             "google-workspace-docs",
@@ -2755,12 +2756,7 @@ mod legal_connector_tests {
         ),
         (
             "docusign-pandadoc-legal",
-            &[
-                "pandadoc.documents.create_from_template",
-                "docusign.envelopes.create_draft",
-                "pandadoc.documents.send",
-                "docusign.envelopes.send",
-            ],
+            &["docusign.envelopes.create_draft", "docusign.envelopes.send"],
         ),
     ];
 
@@ -2781,8 +2777,9 @@ mod legal_connector_tests {
     /// A connector whose write tier is built: its `ah-mcp-connector`
     /// handler, its rules, its session credentials (unchanged by the write
     /// tier) and its executor credentials, each exactly as the subsection's
-    /// tables give them. M6 S1 builds Notion; the Google Workspace and
-    /// PandaDoc/DocuSign slices add their rows here.
+    /// tables give them. M6 S1 builds Notion and M6 S2 the PandaDoc tools of
+    /// `docusign-pandadoc-legal`; the Google Workspace and DocuSign slices add
+    /// their rows (or, for DocuSign, its rules and executor credential) here.
     struct WriteTier {
         connector: &'static str,
         handler: &'static str,
@@ -2791,38 +2788,81 @@ mod legal_connector_tests {
         executor_credentials: &'static [DeclaredCredential],
     }
 
-    const WRITE_TIERS: &[WriteTier] = &[WriteTier {
-        connector: "notion-knowledge",
-        handler: "notion",
-        rules: &[
-            (
-                "notion.pages.update",
-                "knowledge.write",
-                "departments/ops/outbox/notion-page-updates",
-                true,
-            ),
-            (
-                "notion.databases.create_row",
-                "knowledge.write",
-                "departments/ops/outbox/notion-rows",
-                false,
-            ),
-        ],
-        session_credentials: &[(
-            "notion-integration-token",
-            "notion",
-            CredentialKind::BearerToken,
-            &["read_content"],
-            "NOTION_ACCESS_TOKEN",
-        )],
-        executor_credentials: &[(
-            "notion-write-token",
-            "notion",
-            CredentialKind::BearerToken,
-            &["update_content", "insert_content"],
-            "NOTION_ACCESS_TOKEN",
-        )],
-    }];
+    const WRITE_TIERS: &[WriteTier] = &[
+        WriteTier {
+            connector: "notion-knowledge",
+            handler: "notion",
+            rules: &[
+                (
+                    "notion.pages.update",
+                    "knowledge.write",
+                    "departments/ops/outbox/notion-page-updates",
+                    true,
+                ),
+                (
+                    "notion.databases.create_row",
+                    "knowledge.write",
+                    "departments/ops/outbox/notion-rows",
+                    false,
+                ),
+            ],
+            session_credentials: &[(
+                "notion-integration-token",
+                "notion",
+                CredentialKind::BearerToken,
+                &["read_content"],
+                "NOTION_ACCESS_TOKEN",
+            )],
+            executor_credentials: &[(
+                "notion-write-token",
+                "notion",
+                CredentialKind::BearerToken,
+                &["update_content", "insert_content"],
+                "NOTION_ACCESS_TOKEN",
+            )],
+        },
+        WriteTier {
+            connector: "docusign-pandadoc-legal",
+            handler: "docusign-pandadoc",
+            rules: &[
+                (
+                    "pandadoc.documents.create_from_template",
+                    "contracts.draft",
+                    "departments/legal/outbox/contract-drafts",
+                    false,
+                ),
+                (
+                    "pandadoc.documents.send",
+                    "contracts.send",
+                    "departments/legal/outbox/signature-requests",
+                    false,
+                ),
+            ],
+            session_credentials: &[
+                (
+                    "docusign-oauth",
+                    "docusign",
+                    CredentialKind::OauthSubscription,
+                    &["signature"],
+                    "DOCUSIGN_ACCESS_TOKEN",
+                ),
+                (
+                    "pandadoc-oauth",
+                    "pandadoc",
+                    CredentialKind::BearerToken,
+                    &["read"],
+                    "PANDADOC_ACCESS_TOKEN",
+                ),
+            ],
+            executor_credentials: &[(
+                "pandadoc-write-oauth",
+                "pandadoc",
+                CredentialKind::BearerToken,
+                &["read", "write"],
+                "PANDADOC_ACCESS_TOKEN",
+            )],
+        },
+    ];
 
     fn catalog() -> (BuiltinCatalog, tempfile::TempDir) {
         let cache = tempfile::tempdir().unwrap();
@@ -2916,10 +2956,10 @@ mod legal_connector_tests {
     /// The read and forbidden tiers as M6 packages them, and none of the
     /// three forbids `"*"`: the catch-all would classify the tools still
     /// waiting on their slice as forbidden rather than leave them undecided.
-    /// A connector without a write tier yet (Google Workspace and
-    /// PandaDoc/DocuSign until their slices) fixes its mode at `read-only`
-    /// with no `access_mode` option; one with a write tier (Notion, M6 S1)
-    /// is checked by `legal_connector_tiers_capabilities_and_modes`.
+    /// A connector without a write tier yet (Google Workspace until its
+    /// slice) fixes its mode at `read-only` with no `access_mode` option; one
+    /// with a write tier (Notion, M6 S1; PandaDoc/DocuSign, M6 S2) is checked
+    /// by `legal_connector_tiers_capabilities_and_modes`.
     #[test]
     fn test_legal_connector_tiers_and_fixed_read_only_modes() {
         let (catalog, _cache) = catalog();
@@ -3013,7 +3053,8 @@ mod legal_connector_tests {
     /// tier names any of them, so the gateway refuses each as unclassified
     /// (fail closed, `Unlisted`, not `CatchAll`); the clause diff, which
     /// sends nothing, is a read tool. The Notion writes have their rules
-    /// since M6 S1 (`legal_connector_tiers_capabilities_and_modes`).
+    /// since M6 S1 and the PandaDoc writes since M6 S2
+    /// (`legal_connector_tiers_capabilities_and_modes`).
     #[test]
     fn test_legal_decision_o_tools_are_unclassified() {
         let (catalog, _cache) = catalog();
@@ -3146,35 +3187,18 @@ mod legal_connector_tests {
 
     /// Operator decision C, on a launch path that cannot broker (M7d brokers
     /// the local and REST launches), refuses a credentialed connector with a
-    /// write tier. The two legal connectors without one yet (Google Workspace
-    /// and PandaDoc/DocuSign, until their slices) launch, alone and together.
-    /// Notion has a write tier since M6 S1, so it and `legal-suite` are
+    /// write tier. The legal connector without one yet (Google Workspace,
+    /// until its slice) launches. Notion has a write tier since M6 S1 and
+    /// PandaDoc/DocuSign since M6 S2, so each of them and `legal-suite` are
     /// refused on such a path (`legal_connector_tiers_capabilities_and_modes`).
     #[test]
     fn test_decision_c_lets_the_read_only_legal_connectors_launch() {
         let (catalog, _cache) = catalog();
-        let legal = manifest(&catalog, "docusign-pandadoc-legal");
         let docs = manifest(&catalog, "google-workspace-docs");
-        for (name, manifest) in [
-            ("docusign-pandadoc-legal", legal),
-            ("google-workspace-docs", docs),
-        ] {
-            assert!(!manifest.credentials.is_empty(), "{name} is credentialed");
-            assert_eq!(
-                refuse_cleartext_write_gated_credentials(
-                    [(name, manifest)],
-                    ConnectorCredentialDelivery::Cleartext
-                ),
-                Ok(()),
-                "{name}"
-            );
-        }
+        assert!(!docs.credentials.is_empty(), "it is credentialed");
         assert_eq!(
             refuse_cleartext_write_gated_credentials(
-                [
-                    ("google-workspace-docs", docs),
-                    ("docusign-pandadoc-legal", legal),
-                ],
+                [("google-workspace-docs", docs)],
                 ConnectorCredentialDelivery::Cleartext
             ),
             Ok(())
@@ -3183,13 +3207,15 @@ mod legal_connector_tests {
 
     /// § Legal and knowledge connector handlers, "The write-gated mode" and
     /// "Write tools", for each connector whose write tier is built
-    /// ([`WRITE_TIERS`]; M6 S1 is Notion):
+    /// ([`WRITE_TIERS`]; M6 S1 is Notion, M6 S2 the PandaDoc tools):
     ///
     /// - its `write_gated_tools` are exactly the subsection's rules, in
     ///   order: capability, `artifact_dir`, `idempotent`, no `amount_field`
     ///   (none moves money) and no `escalate`; the gateway puts each in the
-    ///   write tier under that capability, whose class is `record` and bundle
-    ///   `publication.approve` for `knowledge.write`;
+    ///   write tier under that capability, whose class and bundle are the
+    ///   capability section's: `record` and `publication.approve` for
+    ///   `knowledge.write`, `draft` and `legal.approve` for `contracts.draft`,
+    ///   `binding` and `legal.approve` for `contracts.send`;
     /// - it declares `access_mode` exactly as `stripe-finance` does (an enum
     ///   of `read-only` and `write-gated`, default `write-gated`, label
     ///   "Connector access policy mode") and starts its server with
@@ -3267,11 +3293,15 @@ mod legal_connector_tests {
                 );
                 let entry = decision.capability().unwrap_or_else(|| panic!("{tool}"));
                 assert_eq!(entry.name, *capability, "{name}: {tool}");
-                if *capability == "knowledge.write" {
-                    assert_eq!(entry.class, CapabilityClass::Record, "{tool}");
-                    assert_eq!(entry.bundle.as_str(), "publication.approve", "{tool}");
-                    assert!(entry.limit_fields.is_empty(), "{tool}");
-                }
+                let (class, bundle) = match *capability {
+                    "knowledge.write" => (CapabilityClass::Record, "publication.approve"),
+                    "contracts.draft" => (CapabilityClass::Draft, "legal.approve"),
+                    "contracts.send" => (CapabilityClass::Binding, "legal.approve"),
+                    other => panic!("{name}: {tool}: no expectation for {other}"),
+                };
+                assert_eq!(entry.class, class, "{tool}");
+                assert_eq!(entry.bundle.as_str(), bundle, "{tool}");
+                assert!(entry.limit_fields.is_empty(), "{tool}");
             }
 
             // The mode option and the server's arguments.
@@ -3494,9 +3524,9 @@ mod connector_capability_registry_tests {
         ("salesforce-crm", "salesforce.notes.create", "crm.record.update", W),
         ("google-workspace-docs", "gdocs.suggestions.create", "docs.suggest", None),
         ("google-workspace-docs", "gdocs.comments.reply", "docs.suggest", None),
-        ("docusign-pandadoc-legal", "pandadoc.documents.create_from_template", "contracts.draft", None),
+        ("docusign-pandadoc-legal", "pandadoc.documents.create_from_template", "contracts.draft", W),
         ("docusign-pandadoc-legal", "docusign.envelopes.create_draft", "contracts.draft", None),
-        ("docusign-pandadoc-legal", "pandadoc.documents.send", "contracts.send", None),
+        ("docusign-pandadoc-legal", "pandadoc.documents.send", "contracts.send", W),
         ("docusign-pandadoc-legal", "docusign.envelopes.send", "contracts.send", None),
         ("notion-knowledge", "notion.pages.update", "knowledge.write", W),
         ("notion-knowledge", "notion.databases.create_row", "knowledge.write", W),
@@ -3518,9 +3548,14 @@ mod connector_capability_registry_tests {
     /// replaced `approval_category`, with the bundle their rules route to
     /// (M6's write tools: § Legal and knowledge connector handlers, "Write
     /// tools"). They had no category before, so their routing is the
-    /// capability's bundle as the section's write table gives it. The Google
-    /// Workspace and PandaDoc/DocuSign slices add theirs.
-    const CATEGORY_SINCE: &[(&str, &str)] = &[("notion-knowledge", "publication.approve")];
+    /// capability's bundle as the section's write table gives it: Notion's
+    /// (M6 S1) and the PandaDoc writes of `docusign-pandadoc-legal` (M6 S2;
+    /// `contracts.draft` and `contracts.send` are both `legal.approve`). The
+    /// Google Workspace slice adds its own.
+    const CATEGORY_SINCE: &[(&str, &str)] = &[
+        ("notion-knowledge", "publication.approve"),
+        ("docusign-pandadoc-legal", "legal.approve"),
+    ];
 
     const CONNECTORS: [&str; 11] = [
         "stripe-finance",
