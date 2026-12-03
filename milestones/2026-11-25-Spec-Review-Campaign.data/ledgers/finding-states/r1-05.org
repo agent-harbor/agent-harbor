@@ -1,0 +1,1079 @@
+# Generated and edited by the spec-review pipeline; the property drawers are the data.
+* usage-limits-and-telemetry: metric definitions and ownership permit double counting
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/metric definitions and ownership permit double counting
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: metric definitions and ownership permit double counting
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: monotonic tightening covers amounts but not enforcement modes
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/monotonic tightening covers amounts but not enforcement modes
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: monotonic tightening covers amounts but not enforcement modes
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: network delay is incorrectly treated as clock offset
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/network delay is incorrectly treated as clock offset
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: network delay is incorrectly treated as clock offset
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: observing a commit range does not prove its commits were created by agent harbor
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/observing a commit range does not prove its commits were created by agent harbor
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: observing a commit range does not prove its commits were created by agent harbor
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: organization labels do not establish tenant safe export routing
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/organization labels do not establish tenant safe export routing
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: organization labels do not establish tenant safe export routing
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: privacy changes invalidate origin materialization but not already public cached responses
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/privacy changes invalidate origin materialization but not already public cached responses
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: privacy changes invalidate origin materialization but not already public cached responses
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: public aggregation loses the organization boundary
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/public aggregation loses the organization boundary
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: public aggregation loses the organization boundary
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: queue item counts do not bound telemetry memory
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/queue item counts do not bound telemetry memory
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: queue item counts do not bound telemetry memory
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: repository configuration can select an exfiltration destination and credentials
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/repository configuration can select an exfiltration destination and credentials
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: repository configuration can select an exfiltration destination and credentials
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: request admission does not enforce a shared hard ceiling
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/request admission does not enforce a shared hard ceiling
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: request admission does not enforce a shared hard ceiling
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: rolling windows and override expiry are undefined
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/rolling windows and override expiry are undefined
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: rolling windows and override expiry are undefined
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: snapshot storage is neither a monotonic counter nor generally additive
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/snapshot storage is neither a monotonic counter nor generally additive
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: snapshot storage is neither a monotonic counter nor generally additive
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: summing request durations does not produce session wall clock wait
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/summing request durations does not produce session wall clock wait
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: summing request durations does not produce session wall clock wait
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: the 60 second cursor overlap can permanently miss committed updates
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/the 60 second cursor overlap can permanently miss committed updates
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: the 60 second cursor overlap can permanently miss committed updates
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: the server cannot compute the required patch identity from the specified payload
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/the server cannot compute the required patch identity from the specified payload
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: the server cannot compute the required patch identity from the specified payload
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: token approvals cannot be checked against the specified authority envelope
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/token approvals cannot be checked against the specified authority envelope
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: token approvals cannot be checked against the specified authority envelope
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: verification is order dependent and weakens the required head matching
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/verification is order dependent and weakens the required head matching
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: verification is order dependent and weakens the required head matching
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* usage-limits-and-telemetry: window identity is lossy and inconsistently normalized
+:PROPERTIES:
+:ID: r1/usage-limits-and-telemetry/window identity is lossy and inconsistently normalized
+:ROUND: r1
+:CLUSTER: usage-limits-and-telemetry
+:KEY: window identity is lossy and inconsistently normalized
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* vm-harness-and-multi-os-automation: a claimed integration guarantee remains a soft warning
+:PROPERTIES:
+:ID: r1/vm-harness-and-multi-os-automation/a claimed integration guarantee remains a soft warning
+:ROUND: r1
+:CLUSTER: vm-harness-and-multi-os-automation
+:KEY: a claimed integration guarantee remains a soft warning
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild agents ac688bd5e (README); gap: reprobuild-pm f8c00d86 milestones/Linux-Distro-Recipe-Validation.milestones.org M10
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* vm-harness-and-multi-os-automation: a disposable distro does not establish host filesystem containment
+:PROPERTIES:
+:ID: r1/vm-harness-and-multi-os-automation/a disposable distro does not establish host filesystem containment
+:ROUND: r1
+:CLUSTER: vm-harness-and-multi-os-automation
+:KEY: a disposable distro does not establish host filesystem containment
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-908 (d022 n11 holds in part, below the bar; current design written in reprobuild agents 2599b15f6 tools/multi-distro-harness/README.md 'Isolation scope'; whether to enforce read-only host mounts is the open operator question)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* vm-harness-and-multi-os-automation: a pinned rootfs is mistaken for a pinned test environment
+:PROPERTIES:
+:ID: r1/vm-harness-and-multi-os-automation/a pinned rootfs is mistaken for a pinned test environment
+:ROUND: r1
+:CLUSTER: vm-harness-and-multi-os-automation
+:KEY: a pinned rootfs is mistaken for a pinned test environment
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: does not hold: the README never presents the rootfs pin as pinning the environment (checks.json n=7)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* vm-harness-and-multi-os-automation: cleanup deletes instances belonging to another included harness
+:PROPERTIES:
+:ID: r1/vm-harness-and-multi-os-automation/cleanup deletes instances belonging to another included harness
+:ROUND: r1
+:CLUSTER: vm-harness-and-multi-os-automation
+:KEY: cleanup deletes instances belonging to another included harness
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: nmx-b1 #2: holds in part, below the bar, not filed; substance folded into provisional record reprobuild-pm issues/2026-11-29-destructive-gate-harnesses-reuse-fixed-instance-names-with-no-exclusive-lease-so-a-second-run-resets-the-first.md (04a6a113)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* vm-harness-and-multi-os-automation: destructive reconciliation depends on an unspecified ownership transaction
+:PROPERTIES:
+:ID: r1/vm-harness-and-multi-os-automation/destructive reconciliation depends on an unspecified ownership transaction
+:ROUND: r1
+:CLUSTER: vm-harness-and-multi-os-automation
+:KEY: destructive reconciliation depends on an unspecified ownership transaction
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: verdict: does not hold
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* vm-harness-and-multi-os-automation: destructive routing contradicts the disposable environment requirement
+:PROPERTIES:
+:ID: r1/vm-harness-and-multi-os-automation/destructive routing contradicts the disposable environment requirement
+:ROUND: r1
+:CLUSTER: vm-harness-and-multi-os-automation
+:KEY: destructive routing contradicts the disposable environment requirement
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: Q-663 (group F: host or disposable macOS guest; open, no answer). Record reprobuild-pm issues/2026-11-29-destructive-gate-routing-sends-existing-service-configuration-to-the-developer-host-that-the-document-forbids.md (80874f54), status confirmed, "owner decision needed for the group F half"; no spec commit
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* vm-harness-and-multi-os-automation: directory existence is insufficient cache publication evidence
+:PROPERTIES:
+:ID: r1/vm-harness-and-multi-os-automation/directory existence is insufficient cache publication evidence
+:ROUND: r1
+:CLUSTER: vm-harness-and-multi-os-automation
+:KEY: directory existence is insufficient cache publication evidence
+:SEVERITY: HIGH
+:STATE: provisional
+:REF: issues/2026-11-30-sandbox-mvp-orchestrators-count-a-prefix-as-cached-once-its-data-directory-exists-so-an-interrupted-unpack-is-a-cache-hit.md (reprobuild-pm, 82aad4c8; README 'Publication rule' in reprobuild agents 039ad45f3)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* vm-harness-and-multi-os-automation: finally is treated as crash safe cleanup
+:PROPERTIES:
+:ID: r1/vm-harness-and-multi-os-automation/finally is treated as crash safe cleanup
+:ROUND: r1
+:CLUSTER: vm-harness-and-multi-os-automation
+:KEY: finally is treated as crash safe cleanup
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: nmx-b1 #4: holds in part, below the bar, not filed (proposed Research §3-4 wording correction only)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* vm-harness-and-multi-os-automation: healthy overload triggers destructive restarts
+:PROPERTIES:
+:ID: r1/vm-harness-and-multi-os-automation/healthy overload triggers destructive restarts
+:ROUND: r1
+:CLUSTER: vm-harness-and-multi-os-automation
+:KEY: healthy overload triggers destructive restarts
+:SEVERITY: HIGH
+:STATE: awaiting-decision
+:REF: new:1. Record metacraft-pm issues/2026-11-29-the-gosti-serve-watchdog-counts-a-saturated-handler-pool-as-a-failure-so-a-busy-daemon-is-restarted.md (467aa13) is now open, confirmed by expected-failure test devops-modules agents 6fc5901; report: liveness probe outside the handler pool is "a design choice for the owner"; no Q covers it
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* vm-harness-and-multi-os-automation: incompatible builds are required to share action cache keys
+:PROPERTIES:
+:ID: r1/vm-harness-and-multi-os-automation/incompatible builds are required to share action cache keys
+:ROUND: r1
+:CLUSTER: vm-harness-and-multi-os-automation
+:KEY: incompatible builds are required to share action cache keys
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: verdict: does not hold
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* vm-harness-and-multi-os-automation: m6 s claimed isolated store is not configured
+:PROPERTIES:
+:ID: r1/vm-harness-and-multi-os-automation/m6 s claimed isolated store is not configured
+:ROUND: r1
+:CLUSTER: vm-harness-and-multi-os-automation
+:KEY: m6 s claimed isolated store is not configured
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild agents 4856db8f2 (README); gap: reprobuild-pm f8c00d86 milestones/Linux-Distro-Recipe-Validation.milestones.org M10
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* vm-harness-and-multi-os-automation: os release identity is contradictory
+:PROPERTIES:
+:ID: r1/vm-harness-and-multi-os-automation/os release identity is contradictory
+:ROUND: r1
+:CLUSTER: vm-harness-and-multi-os-automation
+:KEY: os release identity is contradictory
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: devops-modules agents 1db7b2b (release table; strict xfail check vm-images-macos-release-mapping); gap: metacraft-pm issues/2026-11-30-the-installassistant-fetcher-maps-macos-tahoe-to-major-version-16-so-no-tahoe-installer-can-be-fetched.md (c3f0bb2, open)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* vm-harness-and-multi-os-automation: reboot capability is specified but reboot orchestration is not
+:PROPERTIES:
+:ID: r1/vm-harness-and-multi-os-automation/reboot capability is specified but reboot orchestration is not
+:ROUND: r1
+:CLUSTER: vm-harness-and-multi-os-automation
+:KEY: reboot capability is specified but reboot orchestration is not
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: verdict: does not hold
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* vm-harness-and-multi-os-automation: root correctness
+:PROPERTIES:
+:ID: r1/vm-harness-and-multi-os-automation/root correctness
+:ROUND: r1
+:CLUSTER: vm-harness-and-multi-os-automation
+:KEY: root correctness
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild agents 590af5b6e (README wording; no gap: the M9 script already asserts what the text now claims)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* vm-harness-and-multi-os-automation: service capability is inferred from distro identity rather than the execution environment
+:PROPERTIES:
+:ID: r1/vm-harness-and-multi-os-automation/service capability is inferred from distro identity rather than the execution environment
+:ROUND: r1
+:CLUSTER: vm-harness-and-multi-os-automation
+:KEY: service capability is inferred from distro identity rather than the execution environment
+:SEVERITY: MEDIUM
+:STATE: provisional
+:REF: reprobuild-pm issues/2026-11-30-systemd-system-resources-are-planned-on-any-host-and-refused-only-at-apply-by-os-release-id.md (9b71ba9e); spec edit landed reprobuild-pm 0b46d7e4
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* vm-harness-and-multi-os-automation: shared mutable test instances have no concurrency contract
+:PROPERTIES:
+:ID: r1/vm-harness-and-multi-os-automation/shared mutable test instances have no concurrency contract
+:ROUND: r1
+:CLUSTER: vm-harness-and-multi-os-automation
+:KEY: shared mutable test instances have no concurrency contract
+:SEVERITY: HIGH
+:STATE: provisional
+:REF: metacraft-labs/reprobuild-pm issues/2026-11-29-destructive-gate-harnesses-reuse-fixed-instance-names-with-no-exclusive-lease-so-a-second-run-resets-the-first.md (04a6a113; still provisional at latest)
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* vm-harness-and-multi-os-automation: ssh success is not bound to the vm being installed
+:PROPERTIES:
+:ID: r1/vm-harness-and-multi-os-automation/ssh success is not bound to the vm being installed
+:ROUND: r1
+:CLUSTER: vm-harness-and-multi-os-automation
+:KEY: ssh success is not bound to the vm being installed
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: no spec edit owed (report: "the documents already describe the right behaviour and the code diverges"); code gap record metacraft-pm issues/2026-11-29-the-vm-automation-ssh-health-check-ignores-its-configured-host-port-and-credentials-source-and-the-darwin-builder-never-runs-it.md (0df5041), open, with expected-failure test
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* vm-harness-and-multi-os-automation: the advertised fallback cannot be expressed by the specified control flow
+:PROPERTIES:
+:ID: r1/vm-harness-and-multi-os-automation/the advertised fallback cannot be expressed by the specified control flow
+:ROUND: r1
+:CLUSTER: vm-harness-and-multi-os-automation
+:KEY: the advertised fallback cannot be expressed by the specified control flow
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: devops-modules agents 85e6fea (Execution section); gap: metacraft-pm issues/2026-11-30-the-vm-automation-runner-never-reads-max-install-time-so-nothing-bounds-a-run.md (748d5ea, open)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* vm-harness-and-multi-os-automation: the documented automation language is internally inconsistent
+:PROPERTIES:
+:ID: r1/vm-harness-and-multi-os-automation/the documented automation language is internally inconsistent
+:ROUND: r1
+:CLUSTER: vm-harness-and-multi-os-automation
+:KEY: the documented automation language is internally inconsistent
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: devops-modules agents f34d0f2 (schema owns the language; strict xfail check vm-automation-config-validation); gap: metacraft-pm issues/2026-11-30-the-vm-automation-runner-ignores-command-fields-and-modifier-names-its-schema-does-not-define.md (4b26d79, open)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* vm-harness-and-multi-os-automation: the golden image to isolated instance boundary is missing
+:PROPERTIES:
+:ID: r1/vm-harness-and-multi-os-automation/the golden image to isolated instance boundary is missing
+:ROUND: r1
+:CLUSTER: vm-harness-and-multi-os-automation
+:KEY: the golden image to isolated instance boundary is missing
+:SEVERITY: HIGH
+:STATE: checked
+:REF: holds in part; only in nmx-b1 ledger-waiting.json (not a bound wait: held back for placement). Q-598 row 46 dropped placement per decisions.md S8 (file in reprobuild-pm against the Tart research doc), but no record exists in reprobuild-pm or metacraft-pm issues/ at latest; a record is owed, outcome not established
+:UPDATED: 2026-12-01T14:22:45
+:END:
+* vm-harness-and-multi-os-automation: the milestone can become passed while required platform gates remain unexecuted
+:PROPERTIES:
+:ID: r1/vm-harness-and-multi-os-automation/the milestone can become passed while required platform gates remain unexecuted
+:ROUND: r1
+:CLUSTER: vm-harness-and-multi-os-automation
+:KEY: the milestone can become passed while required platform gates remain unexecuted
+:SEVERITY: MEDIUM
+:STATE: awaiting-decision
+:REF: d092/questions-d092.md Q1
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* vm-harness-and-multi-os-automation: the package check does not exercise the virtualization capability being claimed
+:PROPERTIES:
+:ID: r1/vm-harness-and-multi-os-automation/the package check does not exercise the virtualization capability being claimed
+:ROUND: r1
+:CLUSTER: vm-harness-and-multi-os-automation
+:KEY: the package check does not exercise the virtualization capability being claimed
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: already specified: reviewer miss (reprobuild-pm milestones/Multi-OS-VM-Automation-Campaign.milestones.org M2 e2e_gosti_tart_macos_smoke)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* vm-harness-and-multi-os-automation: the recommended all commands necessarily fail
+:PROPERTIES:
+:ID: r1/vm-harness-and-multi-os-automation/the recommended all commands necessarily fail
+:ROUND: r1
+:CLUSTER: vm-harness-and-multi-os-automation
+:KEY: the recommended all commands necessarily fail
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: reprobuild agents 05094f173 (README; no gap: scripts/run_multi_distro_tests.sh already takes a distro list)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* vm-harness-and-multi-os-automation: the windows bootstrap remains incomplete after syntax repair
+:PROPERTIES:
+:ID: r1/vm-harness-and-multi-os-automation/the windows bootstrap remains incomplete after syntax repair
+:ROUND: r1
+:CLUSTER: vm-harness-and-multi-os-automation
+:KEY: the windows bootstrap remains incomplete after syntax repair
+:SEVERITY: MEDIUM
+:STATE: resolved
+:REF: devops-modules agents 81bb34d (doc example; no gap: shipped configs/windows-11.yml already answers the security questions and elevates PowerShell)
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* vm-harness-and-multi-os-automation: warm gates can validate an old executable
+:PROPERTIES:
+:ID: r1/vm-harness-and-multi-os-automation/warm gates can validate an old executable
+:ROUND: r1
+:CLUSTER: vm-harness-and-multi-os-automation
+:KEY: warm gates can validate an old executable
+:SEVERITY: HIGH
+:STATE: resolved
+:REF: does not hold (d022 n12: bootstrap-*.sh rebuild repro on every run); stale README line corrected in metacraft-labs/reprobuild agents dbc2c1801
+:UPDATED: 2026-12-01T14:22:44
+:END:
+* workflow-graphs-and-triggers: agent capability model md agent restriction metadata playback semantics
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/agent capability model md agent restriction metadata playback semantics
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: agent capability model md agent restriction metadata playback semantics
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: agent capability model md shape ah session feature commands
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/agent capability model md shape ah session feature commands
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: agent capability model md shape ah session feature commands
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: cross spec implementation status contracts
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/cross spec implementation status contracts
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: cross spec implementation status contracts
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: graph workflows md builder example and graph validation semantic phase
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/graph workflows md builder example and graph validation semantic phase
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: graph workflows md builder example and graph validation semantic phase
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: graph workflows md graph definition and builder graph validation
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/graph workflows md graph definition and builder graph validation
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: graph workflows md graph definition and builder graph validation
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: graph workflows md graph definition and builder lowering and durable execution
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/graph workflows md graph definition and builder lowering and durable execution
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: graph workflows md graph definition and builder lowering and durable execution
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: graph workflows md operation executions on an organization s executor lease and report
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/graph workflows md operation executions on an organization s executor lease and report
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: graph workflows md operation executions on an organization s executor lease and report
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: graph workflows md registered workflow commands and workflowpins
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/graph workflows md registered workflow commands and workflowpins
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: graph workflows md registered workflow commands and workflowpins
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: graph workflows md shared operation api integration registration single tenant path
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/graph workflows md shared operation api integration registration single tenant path
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: graph workflows md shared operation api integration registration single tenant path
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: graph workflows md shared operation api wait event buffer
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/graph workflows md shared operation api wait event buffer
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: graph workflows md shared operation api wait event buffer
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: prompt engineering md injection mechanics
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/prompt engineering md injection mechanics
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: prompt engineering md injection mechanics
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: reconciliation
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/reconciliation
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: reconciliation
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: scheduled tasks md concurrency policy run history failure surfaces
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/scheduled tasks md concurrency policy run history failure surfaces
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: scheduled tasks md concurrency policy run history failure surfaces
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: scheduled tasks md jitter scheduler runtime
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/scheduled tasks md jitter scheduler runtime
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: scheduled tasks md jitter scheduler runtime
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: scheduled tasks md misfire policy
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/scheduled tasks md misfire policy
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: scheduled tasks md misfire policy
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: scheduled tasks md multi host coordination task spec
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/scheduled tasks md multi host coordination task spec
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: scheduled tasks md multi host coordination task spec
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: scheduled tasks md rest api surface manager agent tool surface
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/scheduled tasks md rest api surface manager agent tool surface
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: scheduled tasks md rest api surface manager agent tool surface
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: scheduled tasks md scheduled tasks crud database schema
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/scheduled tasks md scheduled tasks crud database schema
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: scheduled tasks md scheduled tasks crud database schema
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: scheduled tasks md scheduler runtime lifecycle controls
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/scheduled tasks md scheduler runtime lifecycle controls
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: scheduled tasks md scheduler runtime lifecycle controls
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: scheduled tasks md schedulespec rrule syntax returned scheduling fields
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/scheduled tasks md schedulespec rrule syntax returned scheduling fields
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: scheduled tasks md schedulespec rrule syntax returned scheduling fields
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: server initiated workflows md agents to dev promotion
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/server initiated workflows md agents to dev promotion
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: server initiated workflows md agents to dev promotion
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: server initiated workflows md deferred generic level triggered controllers
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/server initiated workflows md deferred generic level triggered controllers
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: server initiated workflows md deferred generic level triggered controllers
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: server initiated workflows md promotion steps 3 5 and forge write prerequisite
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/server initiated workflows md promotion steps 3 5 and forge write prerequisite
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: server initiated workflows md promotion steps 3 5 and forge write prerequisite
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: trigger bindings md event envelope and mapping
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/trigger bindings md event envelope and mapping
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: trigger bindings md event envelope and mapping
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: trigger bindings md event envelope and mapping dispatch semantics authority revisions and replay
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/trigger bindings md event envelope and mapping dispatch semantics authority revisions and replay
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: trigger bindings md event envelope and mapping dispatch semantics authority revisions and replay
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: workflows md environment variable merging error propagation
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/workflows md environment variable merging error propagation
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: workflows md environment variable merging error propagation
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workflow-graphs-and-triggers: workflows md multi turn playbooks
+:PROPERTIES:
+:ID: r1/workflow-graphs-and-triggers/workflows md multi turn playbooks
+:ROUND: r1
+:CLUSTER: workflow-graphs-and-triggers
+:KEY: workflows md multi turn playbooks
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: a new private hosted workspace has no specified bootstrap path
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/a new private hosted workspace has no specified bootstrap path
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: a new private hosted workspace has no specified bootstrap path
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: built in templates are not valid against the included practice definitions
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/built in templates are not valid against the included practice definitions
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: built in templates are not valid against the included practice definitions
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: bumping an epoch does not establish the specified sink fence
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/bumping an epoch does not establish the specified sink fence
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: bumping an epoch does not establish the specified sink fence
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: canonical cli contracts disagree
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/canonical cli contracts disagree
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: canonical cli contracts disagree
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: configuration source revision and project membership revision are conflated
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/configuration source revision and project membership revision are conflated
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: configuration source revision and project membership revision are conflated
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: deleted workspace identities can be resurrected without a permanent ownership guard
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/deleted workspace identities can be resurrected without a permanent ownership guard
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: deleted workspace identities can be resurrected without a permanent ownership guard
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: enrollment derived trust can outlive both cache expiry and authorization refusal
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/enrollment derived trust can outlive both cache expiry and authorization refusal
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: enrollment derived trust can outlive both cache expiry and authorization refusal
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: focus mode narrowing removes policy restrictions without removing access to the code
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/focus mode narrowing removes policy restrictions without removing access to the code
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: focus mode narrowing removes policy restrictions without removing access to the code
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: git submodules is granted without a representable authorization contract
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/git submodules is granted without a representable authorization contract
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: git submodules is granted without a representable authorization contract
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: hard autonomous spend limits have no matching supplied enforcement mechanism
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/hard autonomous spend limits have no matching supplied enforcement mechanism
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: hard autonomous spend limits have no matching supplied enforcement mechanism
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: hosted resource cleanup has no autonomous convergence mechanism
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/hosted resource cleanup has no autonomous convergence mechanism
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: hosted resource cleanup has no autonomous convergence mechanism
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: materialization does not preserve workspace identity or membership
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/materialization does not preserve workspace identity or membership
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: materialization does not preserve workspace identity or membership
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: multi repository output publication lacks a change set model
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/multi repository output publication lacks a change set model
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: multi repository output publication lacks a change set model
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: one logical workspace has no specified authoritative memory state across its copies
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/one logical workspace has no specified authoritative memory state across its copies
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: one logical workspace has no specified authoritative memory state across its copies
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: organization wide caches are not isolated from repositories outside the current workspace
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/organization wide caches are not isolated from repositories outside the current workspace
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: organization wide caches are not isolated from repositories outside the current workspace
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: path migration validates organization membership but not the reference s owning team
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/path migration validates organization membership but not the reference s owning team
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: path migration validates organization membership but not the reference s owning team
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: promised membership policy metadata is rejected by the documented adapter grammar
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/promised membership policy metadata is rejected by the documented adapter grammar
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: promised membership policy metadata is rejected by the documented adapter grammar
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: repeated partial inventories cannot prove resource deletion
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/repeated partial inventories cannot prove resource deletion
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: repeated partial inventories cannot prove resource deletion
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: repository grants are not explicitly enforced for non project launch selectors
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/repository grants are not explicitly enforced for non project launch selectors
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: repository grants are not explicitly enforced for non project launch selectors
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: repository identity is not reconciled across catalogs membership and checkouts
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/repository identity is not reconciled across catalogs membership and checkouts
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: repository identity is not reconciled across catalogs membership and checkouts
+:SEVERITY: HIGH
+:STATE: checked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: retry state does not establish exclusive ownership of an invocation
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/retry state does not establish exclusive ownership of an invocation
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: retry state does not establish exclusive ownership of an invocation
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: server side policy resolution is optional on an authorization critical path
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/server side policy resolution is optional on an authorization critical path
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: server side policy resolution is optional on an authorization critical path
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: snapshots do not pin the materializer implementation or configuration
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/snapshots do not pin the materializer implementation or configuration
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: snapshots do not pin the materializer implementation or configuration
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: template application bypasses the selected source and accepted revision lifecycle
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/template application bypasses the selected source and accepted revision lifecycle
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: template application bypasses the selected source and accepted revision lifecycle
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: tenant controlled repository urls receive unrestricted host network reachability
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/tenant controlled repository urls receive unrestricted host network reachability
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: tenant controlled repository urls receive unrestricted host network reachability
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: the explicit repository restriction is documented but ignored
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/the explicit repository restriction is documented but ignored
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: the explicit repository restriction is documented but ignored
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: the generic abandonment rule can delete branches that are promised to persist
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/the generic abandonment rule can delete branches that are promised to persist
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: the generic abandonment rule can delete branches that are promised to persist
+:SEVERITY: HIGH
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:
+* workspaces-and-execution-profiles: tree evidence does not verify the working files that will execute
+:PROPERTIES:
+:ID: r1/workspaces-and-execution-profiles/tree evidence does not verify the working files that will execute
+:ROUND: r1
+:CLUSTER: workspaces-and-execution-profiles
+:KEY: tree evidence does not verify the working files that will execute
+:SEVERITY: MEDIUM
+:STATE: unchecked
+:REF: 
+:UPDATED: 2026-11-30T16:35:37
+:END:

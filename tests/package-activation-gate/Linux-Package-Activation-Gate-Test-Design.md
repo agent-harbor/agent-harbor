@@ -31,9 +31,12 @@ The completed Linux coverage items are:
 - Incus prepared guest lifecycle proof;
 - Incus prepared snapshot recipe and validation proof.
 
-This gate deliberately does not mark full M6 or M7 complete. Incus
-package-manager workloads, VM restore workloads, macOS, Windows, and full
-cross-platform release-gate orchestration remain outstanding.
+This gate deliberately does not mark full M6 or M7 complete. The portable
+tarball's rollback and post-takeover rollback proofs, VM restore workloads,
+macOS, Windows, and full cross-platform release-gate orchestration remain
+outstanding; until the portable rollback proofs exist, the top-level release
+gate fails the portable family
+([Package-Activation-Release-Gate-Test-Design.md](../package-release-gate/Package-Activation-Release-Gate-Test-Design.md)).
 
 Until 2026-11-18 the portable item also required three Linux AppImage proofs
 (`appimage_upgrade`, `appimage_rollback` and
@@ -156,7 +159,11 @@ The gate validates real JSON summaries rather than matching strings in logs:
 - portable: `portable-linux-evidence-gate-summary.json` with schema
   `agent-harbor.portable-linux-evidence-gate.v1`, the one expected proof name
   `portable_tarball_upgrade`, all statuses passed (the self-test case
-  `release-missing-portable-tarball` proves a summary without it fails);
+  `release-missing-portable-tarball` proves a summary without it fails). Its
+  age is the age of the nested proof the summary records, not of the wrapping
+  run, and release mode refuses a summary that wrapped pre-existing evidence
+  (the portable gate's diagnostic mode), so wrapping an old proof today cannot
+  make it fresh;
 - prepared capabilities: `prepared-guest-capabilities-summary.json`, passing
   contract assertions, unavailable backends carrying explicit reasons, and
   passing negative fixtures;

@@ -720,7 +720,23 @@ impl CloudVmSessionLauncher {
         // image — NEVER `vm_name` (a resource name), which makes GCP/OCI/
         // Hetzner/Azure/DO/OpenStack fail with image-not-found.
         let base_image = spec.base_image.clone().unwrap_or_else(|| "default".to_string());
+        let launch_lease = lease_id.clone();
+        let session_id = spec.session_id.clone();
         let vm_id = tokio::task::spawn_blocking(move || {
+            // A shared AWS adapter mints this launch its own session, named
+            // after its session and narrowed to its run (AWC-AREQ2).
+            let aws_launch = match orchestrator.as_aws_ec2() {
+                Some(aws) => crate::agent::operations_worker::aws_adapter_for_launch(
+                    aws,
+                    &launch_lease,
+                    session_id.as_deref(),
+                )?,
+                None => None,
+            };
+            let orchestrator: &dyn CloudOrchestrator = match &aws_launch {
+                Some(aws) => aws,
+                None => orchestrator.as_ref(),
+            };
             let opts = VmCreateOptions {
                 name: Some(vm_name.as_str()),
                 image: base_image.as_str(),
@@ -1408,11 +1424,112 @@ pub fn aws_ec2_config_from(
 ) -> anyhow::Result<ah_cloud_vm::aws::AwsEc2Config> {
     let launch = ah_cloud_vm::aws::AwsLaunchOptions::from_config_table(table)
         .map_err(|e| anyhow::anyhow!("invalid AWS launch configuration: {e}"))?;
+    // `[cloud.aws.credential]`: which credential source mints the launch's
+    // session (AWC-AREQ2). Absent, the vault decides
+    // (`CredentialSelection::ContractDefault`, see `aws_ec2_orchestrator`).
+    let credential = ah_cloud_vm::aws_session::AwsCredentialConfig::from_config_table(
+        table.get("credential").unwrap_or(&serde_json::Value::Null),
+    )
+    .map_err(|e| anyhow::anyhow!("invalid AWS credential configuration: {e}"))?;
     Ok(ah_cloud_vm::aws::AwsEc2Config {
         endpoint_override: endpoint.filter(|ep| !ep.trim().is_empty()),
         launch,
+        credential,
         ..ah_cloud_vm::aws::AwsEc2Config::default()
     })
+}
+
+/// Build the AWS adapter for `config`: the configured credential source
+/// mints the launch's session. The two vault sources (`vault-static-key`,
+/// `roles-anywhere`) read the `aws-provisioner` credential from this
+/// device's vault, which must unlock without a prompt (the passphrase
+/// environment variable, the systemd credential or the OS keystore): a launch
+/// has no terminal to ask.
+///
+/// With no `[cloud.aws.credential]` table the compatibility rule of
+/// `credential.source` applies (the manager's decision of 2026-11-27,
+/// `specs/Cloud-VM-AWS-Account-Contract.md` "Configuration"): when the vault
+/// holds the credential `credential.vault-name` names (by default
+/// `aws-provisioner`), the contract's default `vault-static-key` is used and
+/// the vault must unlock as above; only when it holds none (or this device
+/// has no vault) does the legacy chain run, logged as
+/// `legacy-ambient (not contract-conformant)`.
+pub fn aws_ec2_orchestrator(
+    config: ah_cloud_vm::aws::AwsEc2Config,
+) -> anyhow::Result<ah_cloud_vm::aws::AwsEc2Orchestrator> {
+    use ah_cloud_vm::aws::{AwsEc2Orchestrator, AwsEnvironment};
+    use ah_cloud_vm::aws_session::{AwsCredentialSource, CredentialSelection};
+
+    let selection = config.credential.selection;
+    let needs_vault = matches!(
+        selection,
+        CredentialSelection::Session(
+            AwsCredentialSource::VaultStaticKey | AwsCredentialSource::RolesAnywhere
+        )
+    );
+    let contract_default = selection == CredentialSelection::ContractDefault;
+    let without_vault = |config| {
+        AwsEc2Orchestrator::from_credential_config(AwsEnvironment::from_process(), config, None)
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    };
+    if !needs_vault && !contract_default {
+        return without_vault(config);
+    }
+    let dir = match crate::config::load_host_config().and_then(|host| {
+        let credentials = crate::credentials::commands::credentials_config_for(&host)?;
+        credentials
+            .storage_dir()
+            .map_err(|e| anyhow::anyhow!("resolve credentials storage dir: {e}"))
+    }) {
+        Ok(dir) => dir,
+        Err(err) if contract_default => {
+            // No table and no vault this process can locate: nothing can
+            // hold the credential, so the labelled legacy chain runs.
+            tracing::warn!(error = %err, "no vault located for the AWS credential source");
+            return without_vault(config);
+        }
+        Err(err) => return Err(err),
+    };
+    let mut vault = ah_vault::Vault::open(&dir);
+    if contract_default {
+        // Read from the object ids, so a locked vault answers too: a vault
+        // that holds the credential must then unlock, never be bypassed.
+        let holds = vault.is_initialized()
+            && ah_cloud_vm::aws_provisioner::vault_holds_credential(
+                &vault,
+                &config.credential.vault_name,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if !holds {
+            return without_vault(config);
+        }
+    } else if !vault.is_initialized() {
+        anyhow::bail!(
+            "credential.source `{}` reads the aws-provisioner credential from the vault, and \
+             this device has none (run `ah login`, then `ah credentials aws add`)",
+            match selection {
+                CredentialSelection::Session(s) => s.as_str(),
+                CredentialSelection::Legacy(_) | CredentialSelection::ContractDefault => "legacy",
+            }
+        );
+    }
+    let unlocked = crate::credentials::vault_unlock::try_unlock_vault(
+        &mut vault,
+        None,
+        crate::credentials::vault_unlock::PromptPolicy::Never,
+    )?;
+    if unlocked.is_none() {
+        anyhow::bail!(
+            "the vault holds the `{}` AWS credential and is locked, and a launch cannot prompt: \
+             provide AH_VAULT_PASSPHRASE, the systemd credential or an OS keystore unlock method",
+            config.credential.vault_name
+        );
+    }
+    let store = std::sync::Arc::new(ah_cloud_vm::aws_provisioner::VaultProvisionerStore::new(
+        vault,
+    ));
+    AwsEc2Orchestrator::from_credential_config(AwsEnvironment::from_process(), config, Some(store))
+        .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// Construct the [`CloudOrchestrator`] for a cloud orchestrator id from
@@ -1427,8 +1544,7 @@ pub fn resolve_cloud_orchestrator(id: &str) -> anyhow::Result<Arc<dyn CloudOrche
     use std::env::var;
     let orch: Arc<dyn CloudOrchestrator> = match id {
         "aws-ec2" => {
-            use ah_cloud_vm::aws::AwsEc2Orchestrator;
-            let o = AwsEc2Orchestrator::from_default_chain_with_config(aws_ec2_config_from_host()?)
+            let o = aws_ec2_orchestrator(aws_ec2_config_from_host()?)
                 .map_err(|e| anyhow::anyhow!("AWS EC2 orchestrator failed to initialize: {e}"))?;
             async_safe_cloud_orchestrator(o)
         }

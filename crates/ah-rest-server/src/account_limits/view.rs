@@ -24,15 +24,28 @@
 //!   named ([`read_stored_accounts`]'s `reuse`). Reads that arrive during it
 //!   share it.
 //! - **The watcher's notice** (another process's commit, seen through the
-//!   database's fingerprint; PostgreSQL only, where other processes of a hub
+//!   database's fingerprint; PostgreSQL, where other processes of a hub
 //!   write the tables) is only a safety net. It rebuilds an organization in
 //!   the background, at most once per [`EXTERNAL_REBUILD_INTERVAL`], and
-//!   reads do not wait for it. A SQLite database has no watcher (RA-M1b
-//!   S4b): while a daemon runs it is the file's only writer and announces
-//!   what it writes, so there is nothing for a safety net to catch. A
-//!   lagged notice channel is handled the same way, though reads do wait for
-//!   that one, since notices of this process's writes may be among those it
-//!   lost.
+//!   reads do not wait for it. A lagged notice channel is handled the same
+//!   way, though reads do wait for that one, since notices of this process's
+//!   writes may be among those it lost.
+//! - **The freshness probe** (SQLite, which has no watcher): while a daemon
+//!   runs it should be the file's only writer (RA-M1b S4b), but a writer
+//!   that does not announce itself must still be seen within a bound
+//!   (production hotfix 191b9fa4d5's guarantee, kept when the view replaced
+//!   its read cache; agent-upgrades, 2026-11-30). At most every
+//!   [`SQLITE_FRESHNESS_INTERVAL`], a read starts one probe (single-flight)
+//!   in the background: `PRAGMA data_version` on the view's own read-only
+//!   connection, which takes no pool connection and logs no statement. When
+//!   it moved, every organization is marked as for a watcher's notice, and
+//!   rebuilt in the background at most once per
+//!   [`SQLITE_FRESHNESS_INTERVAL`]: another process's write is seen within
+//!   about twice that interval. `data_version` moves with every commit to
+//!   the file, this process's too, so an organization being read costs at
+//!   most one background rebuild per interval while the hub writes, and
+//!   none while it is quiet. A read never waits for the probe, so a warm
+//!   read still issues no statement.
 //! - **The credential registry** (`accounts.toml`, not in the database) is
 //!   checked with one `stat` per read: a changed file is read again before
 //!   the read answers. The parts of an account the registry's file does not
@@ -62,6 +75,11 @@ use crate::state::AppState;
 /// that does not grow with the hub's write traffic (hub-perf-lead's decision,
 /// 2026-11-26). A write by another process shows within this interval.
 pub const EXTERNAL_REBUILD_INTERVAL: Duration = Duration::from_secs(10);
+
+/// On SQLite, how often the freshness probe runs, and the most often a change
+/// it saw rebuilds an organization (module docs): another process's write is
+/// seen within about twice this.
+pub const SQLITE_FRESHNESS_INTERVAL: Duration = Duration::from_secs(5);
 
 /// The oldest the parts of the registry's accounts that `accounts.toml` does
 /// not hold (a sealed payload's provider, the presence of a legacy key file)
@@ -99,6 +117,18 @@ struct Inner {
     changes: Option<broadcast::Receiver<ah_local_db::AccountLimitChange>>,
     orgs: HashMap<String, Arc<Org>>,
     registry: Option<Registry>,
+    /// The SQLite freshness probe's state (module docs).
+    probe: Probe,
+}
+
+/// The SQLite freshness probe: its own read-only connection, the
+/// `data_version` it last read, when it last started, and whether one runs.
+#[derive(Default)]
+struct Probe {
+    connection: Option<sqlx::AnyPool>,
+    data_version: Option<i64>,
+    started_at: Option<Instant>,
+    running: bool,
 }
 
 /// The registry's accounts as last read.
@@ -287,15 +317,87 @@ impl AccountLimitsView {
         if org_state.full_now || !org_state.written.is_empty() {
             return Due::Rebuild;
         }
-        let interval_passed = org_state
-            .full_at
-            .is_none_or(|full_at| full_at.elapsed() >= EXTERNAL_REBUILD_INTERVAL);
+        let sqlite = state.db.backend() == ah_local_db::DatabaseBackend::Sqlite;
+        let external_interval = if sqlite {
+            SQLITE_FRESHNESS_INTERVAL
+        } else {
+            EXTERNAL_REBUILD_INTERVAL
+        };
+        let interval_passed =
+            org_state.full_at.is_none_or(|full_at| full_at.elapsed() >= external_interval);
         if org_state.external && interval_passed && !org_state.background {
             org_state.background = true;
             drop(org_state);
             self.rebuild_in_background(state, org);
+        } else {
+            drop(org_state);
+        }
+        if sqlite {
+            self.probe_freshness(state);
         }
         Due::Serve(stored)
+    }
+
+    /// Start the SQLite freshness probe when it is due and none runs (module
+    /// docs). It marks every organization external when `data_version`
+    /// moved since the last probe; the next reads rebuild them in the
+    /// background.
+    fn probe_freshness(self: &Arc<Self>, state: &AppState) {
+        {
+            let mut inner = lock(&self.inner);
+            let due = inner
+                .probe
+                .started_at
+                .is_none_or(|started| started.elapsed() >= SQLITE_FRESHNESS_INTERVAL);
+            if !due || inner.probe.running {
+                return;
+            }
+            inner.probe.running = true;
+            inner.probe.started_at = Some(Instant::now());
+        }
+        let view = Arc::clone(self);
+        let db = Arc::clone(&state.db);
+        tokio::spawn(async move {
+            let version = view.read_data_version(&db).await;
+            let mut inner = lock(&view.inner);
+            inner.probe.running = false;
+            let Some(version) = version else {
+                return;
+            };
+            if inner.probe.data_version.is_some_and(|last| last != version) {
+                for org in inner.orgs.values() {
+                    lock(&org.state).external = true;
+                }
+            }
+            inner.probe.data_version = Some(version);
+        });
+    }
+
+    /// `PRAGMA data_version` on the probe's own read-only connection
+    /// ([`ah_local_db::Database::side_read_connection`]: keyed like the
+    /// database's pools, statement logging off), opened on first use; `None`
+    /// when it cannot be read (logged; the next probe tries again).
+    ///
+    /// Production 0.6.18 HF9: the connection used to be built from the
+    /// database URL alone, so on an encrypted `daemon.sqlite` (SDS3) it opened
+    /// unkeyed and every probe failed with "file is not a database".
+    pub(crate) async fn read_data_version(&self, db: &ah_local_db::Database) -> Option<i64> {
+        let existing = lock(&self.inner).probe.connection.clone();
+        let connection = match existing {
+            Some(connection) => connection,
+            None => {
+                let connection = db.side_read_connection()?;
+                lock(&self.inner).probe.connection = Some(connection.clone());
+                connection
+            }
+        };
+        match sqlx::query_scalar::<_, i64>("PRAGMA data_version").fetch_one(&connection).await {
+            Ok(version) => Some(version),
+            Err(error) => {
+                tracing::warn!("account limits view: the freshness probe failed: {error:#}");
+                None
+            }
+        }
     }
 
     /// [`Self::due`] without starting anything: for a read that holds the
@@ -451,4 +553,46 @@ fn registry_file_identity(state: &AppState) -> Option<FileIdentity> {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Production 0.6.18 HF9: the freshness probe over an encrypted database.
+#[cfg(test)]
+mod hf9_tests {
+    use super::AccountLimitsView;
+
+    /// Over an encrypted file database (SDS3) the probe reads
+    /// `data_version` on its keyed side connection, and sees another
+    /// connection's commit move it. Built from the URL alone (the revert
+    /// check: `side_read_connection` without its `PRAGMA key`) it read
+    /// nothing, "file is not a database", so no rebuild was ever confirmed.
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[tokio::test]
+    async fn the_freshness_probe_reads_an_encrypted_database() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let path = tmp.path().join("daemon.sqlite");
+        let db = ah_local_db::Database::open_sqlite_path_keyed(
+            &path,
+            &Default::default(),
+            ah_local_db::SymmetricKey::from_bytes([0x39; 32]),
+        )
+        .await
+        .expect("an encrypted file database");
+        assert!(
+            !ah_local_db::sqlite_file_is_plaintext(&path).expect("the header"),
+            "the fixture is encrypted"
+        );
+        let view = AccountLimitsView::default();
+        let before = view
+            .read_data_version(&db)
+            .await
+            .expect("the probe reads data_version over the encrypted database");
+        sqlx::query("CREATE TABLE hf9_fixture (id INTEGER PRIMARY KEY)")
+            .execute(db.pool())
+            .await
+            .expect("another connection's commit");
+        let after = view.read_data_version(&db).await.expect("the probe reads again");
+        assert_ne!(before, after, "the probe sees the commit");
+    }
 }

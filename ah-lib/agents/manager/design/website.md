@@ -13,7 +13,7 @@ You are orchestrating a website design process. The developer has requested a we
    - You (or a specialized visual review subagent) must visually inspect these screenshots.
    - Evaluate layout, typography, contrast, alignment, and spacing.
    - Provide concrete feedback and critique to the implementation agents to refine their CSS.
-   - Manage the state of this process and iterate until the design achieves a flawless rating (10/10) before presenting it to the developer.
+   - Manage the state of this process and iterate until the stop conditions of `ah-lib/guides/Visual-Design-Iteration.md` § "When to Stop Iterating" are met, then present the concepts to the developer with the reviewer's remaining notes.
 4. **Final Delivery via WebUI**: Deliver the final web prototypes to the developer using the Agent Harbor Feedback Subsystem.
    - Prepare a `contentDir` containing the final `index.html`, `style.css`, and any asset files for the different concepts (e.g., in `previews/concept-a/`, `previews/concept-b/`).
    - Use the feedback API (e.g., `feedback.ask` with `type: 'options'`) where each option is a distinct design concept.
@@ -21,6 +21,7 @@ You are orchestrating a website design process. The developer has requested a we
    - This serves the arbitrary HTML files through the WebUI inside sandboxed iframes, allowing the developer to visually review the actual HTML prototypes and select the winning design.
    - The request itself (its content directory, and any custom form around the concepts) is authored by a sub-agent forked from your session (`ah agent command fork`), not by you: give it the feedback kit's reference (`feedback-kit.md`, `/api/v1/feedback-kit.md`) and templates (`assets/feedback-kit/templates/compare-designs` is the nearest); it renders the request in a headless browser, reviews the screenshots, creates the request and returns its id. The prototypes stay unconstrained; the kit is for the asking page.
 5. **Substrate Migration**: After the developer selects a winning concept via the WebUI, migrate the code into the project's actual implementation substrate (Phase 4).
+   - Migrate only the concept an `answered` response selected. On an expired or withdrawn request, or an answer that selects no concept, ask again or stop. Migrate from that concept's directory as it was previewed, unchanged since the request was created.
    - Deconstruct the monolithic HTML/CSS of the chosen prototype into the target framework's components (e.g., React, SolidJS, Next.js).
    - Hook up dynamic state, routing, and interactivity that was stubbed out in the prototype phase.
    - Verify that the migrated framework version perfectly matches the visual fidelity of the raw HTML/CSS prototype.

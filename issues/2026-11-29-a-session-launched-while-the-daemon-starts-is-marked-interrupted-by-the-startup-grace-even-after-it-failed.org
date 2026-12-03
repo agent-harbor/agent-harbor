@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed on branch fes-startup-race (2026-11-30); the spec amendment is proposed
   :recorded: 2026-11-29
   :observed_in: =ah server start= 0.6.17-dev (and a 0.6.16-dev build) on xps-nixos, isolated home, loopback REST with an API key; measured by ctf-live, relayed by the ctf-proto manager (Note 638)
   :area: crates/ah-cli/src/daemon/runtime.rs (startup order: the REST listener before the recording aggregator), the recording aggregator's startup grace sweep, crates/ah-rest-server task creation
@@ -68,3 +68,23 @@
     events.
   - Related: =issues/2026-11-29-a-failed-session-writes-its-terminal-status-event-three-times-so-its-history-grows-after-it-reads-failed.org=
     (the same kind of probe session's repeated terminal status).
+
+* Fix
+
+  - The daemon takes stock of the recordings directory right after it
+    reads its configuration, before its REST API or its sockets serve
+    anything (=capture_startup_reconciliation_candidates= in
+    =crates/ah-cli/src/daemon/runtime.rs=). It hands that stock to its
+    recording aggregator
+    (=RecordingAggregator::with_startup_reconciliation_candidates=). The
+    startup grace judges only those sessions. Until now the aggregator
+    took the stock when it was built, after the REST API answered, so a
+    session launched in between counted as left over by a previous run.
+  - Test:
+    =recorder::tests::startup_reconciliation_leaves_a_session_launched_during_the_start=
+    (=crates/ah-server/src/recorder.rs=).
+  - Spec: =specs/Auto-Daemonization.md=, step 2 of the start's recovery,
+    has a proposed amendment that says which sessions the grace judges.
+  - Not changed: =/healthz= still answers before the start is complete,
+    and a task posted then is accepted. The 503 alternative the issue
+    lists is not needed for this defect.

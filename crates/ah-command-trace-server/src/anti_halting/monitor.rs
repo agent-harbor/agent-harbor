@@ -1461,13 +1461,19 @@ impl AntiHaltingMonitor {
     ///
     /// `files_written` is every file the session has written so far,
     /// `output_bytes` every byte of command output it has produced, and
-    /// `last_command` the last command it ran. The detector resets its
-    /// baseline when any of the three changes
-    /// (`WorkspaceState::has_meaningful_change_from`), which is the whole
-    /// definition of "meaningful progress" here: something was written,
-    /// something was printed, or a new command was run. Deliberation on its
-    /// own — model turns and file reads — changes none of them, which is
-    /// what lets the timeout run out.
+    /// `new_commands` every command it has run that was not a repeat of the
+    /// one it ran just before. The detector resets its baseline when any of
+    /// the three grows (`WorkspaceState::has_meaningful_change_from`), which
+    /// is the whole definition of "meaningful progress" here: something was
+    /// written, something was printed, or a new command was run. Deliberation
+    /// on its own — model turns and file reads — changes none of them, which
+    /// is what lets the timeout run out.
+    ///
+    /// Commands are a **count**, not the last command's text, because a
+    /// session sees its commands from more than one source (the
+    /// command-trace shim's reports and the agent's own command tool calls),
+    /// each spelling one run differently: the caller decides per source what
+    /// a repeat is, and a run either source saw as new is progress.
     ///
     /// The counters are passed rather than a [`WorkspaceState`] so that the
     /// *policy* stays here: `[anti_halting.thinking_stall]
@@ -1480,19 +1486,36 @@ impl AntiHaltingMonitor {
         &mut self,
         files_written: usize,
         output_bytes: u64,
-        last_command: Option<&str>,
+        new_commands: u64,
     ) {
         if !self.config.stall_detection {
             return;
         }
-        let mut state = WorkspaceState::new().with_output_bytes(output_bytes);
+        let mut state = WorkspaceState::new()
+            .with_output_bytes(output_bytes)
+            .with_commands_run(new_commands);
         if self.config.behaviour.track_file_edits {
             state = state.with_files_modified(files_written);
         }
-        if let Some(command) = last_command {
-            state = state.with_last_action(command);
-        }
         self.stall_detector.update(state);
+    }
+
+    /// Whether the behavioural checks have anything left to decide that only
+    /// the passing of time can change. A session whose agent has been quiet
+    /// for longer than `stall_warning_timeout`, with no conclusion standing,
+    /// is decided: the loop detector reads its history (changed only by the
+    /// inputs), and the stall detector publishes only for an agent that is
+    /// still working. A caller that ticks the checks can stop ticking until
+    /// its next input.
+    #[must_use]
+    pub fn checks_need_time(&self) -> bool {
+        if self.standing_loop.is_some() || self.standing_thinking_stall.is_some() {
+            return true;
+        }
+        self.config.stall_detection
+            && self
+                .last_activity
+                .is_some_and(|at| at.elapsed() < self.config.behaviour.stall_warning_timeout)
     }
 
     /// How long the thinking-stall detector has seen no meaningful change.

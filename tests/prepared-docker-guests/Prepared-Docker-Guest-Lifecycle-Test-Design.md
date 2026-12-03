@@ -30,6 +30,8 @@ guessing image names. Each image record supplies:
 
 - package family: `deb`, `rpm`, `apk`, or `pacman`;
 - run-specific Docker image tag;
+- prepared image ID (the content-addressed `sha256:` ID Docker reports for the
+  built image);
 - recipe fingerprint;
 - source image and source image ID;
 - Docker inspect evidence and prerequisite package list.
@@ -37,7 +39,12 @@ guessing image names. Each image record supplies:
 The pool records use the run-specific image tag as the Docker runtime resource
 and include a base artifact id derived from the tag and recipe fingerprint. The
 labels carry the selector fields used by the lease helper plus Docker-specific
-metadata needed by the lifecycle worker.
+metadata needed by the lifecycle worker, including the prepared image ID.
+
+The tag is how the image is found; the image ID is what is run. The worker
+creates its container from the prepared image ID, not from the tag, so a tag
+moved to another image between preparation and launch cannot change what the
+worker runs.
 
 ## Lease Pool
 
@@ -85,8 +92,12 @@ For each leased package family, the worker:
 7. Writes host-side evidence that the container no longer exists before the
    wrapped command exits and the lease helper archives the lease.
 
-Because the lease helper releases after the wrapped worker exits, cleanup is
-completed before the lease can be reused.
+The worker exits non-zero when the container still exists after step 6, as
+well as when a check fails, so the lease helper archives a failed cleanup as
+`failed`, never as `released`. The leased guest is an immutable image and every
+container is disposable and uniquely named, so a failed cleanup leaves a stray
+container but no dirty guest; the lease therefore does not use
+`--quarantine-on-failure` (see the lease design's "Release and Quarantine").
 
 ## Assertions And Evidence
 
@@ -103,7 +114,8 @@ and `assertions.json`.
 The final assertions verify:
 
 - each package family acquired and released a Docker prepared guest lease;
-- each container was created from the expected prepared image tag;
+- each container was created from the prepared image ID recorded at
+  preparation (`docker container inspect` `.Image` equals it);
 - the image labels contain the expected package family and fingerprint;
 - package-manager and common prerequisite checks passed;
 - each disposable container was removed before lease release completed;

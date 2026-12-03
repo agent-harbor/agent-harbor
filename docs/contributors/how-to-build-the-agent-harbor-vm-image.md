@@ -1,6 +1,6 @@
 # How to Build the Agent Harbor VM Image
 
-This guide explains how to produce the `ah-macos-agent-harbor` Layer-3
+This guide explains how to produce the `ah-macos-tahoe-agent-harbor` Layer-3
 project image using agent-harbor's own dogfooded recipe at
 `.ah/vm-recipe.toml`.
 
@@ -15,7 +15,7 @@ Agent Harbor ships a four-layer VM model
    binary, SPIFFE enrollment stack, agentic toolchain, and the FSKit
    extension entitlement on macOS. Built by
    `scripts/dev-vm/build-tart-image.sh`.
-3. **Layer 3** — the project image (`ah-macos-agent-harbor`,
+3. **Layer 3** — the project image (`ah-macos-tahoe-agent-harbor`,
    `ah-linux-blocksense`, …). Carries the project-specific Nix
    devshell warm cache, pre-built test binaries, deployed plugins.
    Built by `ah vm build` from a project's `.ah/vm-recipe.toml`.
@@ -62,10 +62,10 @@ direnv exec . "${CARGO_TARGET_DIR:-target}"/debug/ah vm build --recipe .ah/vm-re
 
 The driver will:
 
-1. Compute the recipe's cache key (sha256 over the resolved base image
-   digest, the recipe TOML bytes, every stage script's content, the
-   sorted `cache_key_inputs` glob expansions, the `ah` binary's own
-   self-digest, the host arch, and the target backend).
+1. Compute the recipe's cache key
+   ([Project-VM-Recipes.md § Cache key composition](../../specs/Project-VM-Recipes.md#cache-key-composition)).
+   Optional host files and secrets are part of it, so supplying the
+   codesign material after a build without it misses the cache.
 2. Look up the cache key in `~/.cache/agent-harbor/vm-images/index.json`.
    On a hit, re-tag the existing image and exit. On a miss, continue.
 3. Clone `ah-test-runner-macos-v2` into a working VM named
@@ -75,7 +75,8 @@ The driver will:
 5. Run each stage script against the booted VM (the host invokes the
    script over SSH as the recipe-declared `user`; today that's
    `admin`).
-6. On success, stop the VM, `tart clone <working> ah-macos-agent-harbor`,
+6. On success, stop the VM, `tart clone <working> ah-macos-tahoe-agent-harbor`
+   (the recipe's `output_image_pattern`, `ah-{family}-{project}`),
    delete the working VM, record the cache key, and apply the
    recipe's tags (`latest`, `dirty`).
 
@@ -85,19 +86,19 @@ on the cheap stages.
 
 ## Using the image
 
-(This section will be filled in once SC6 lands the
-`ah codex --sandbox vm --project-image ah-macos-agent-harbor` flow.
-For now the image is reachable directly:)
+To run an agent in it, see
+[how-to-run-codex-in-the-agent-harbor-vm.md](how-to-run-codex-in-the-agent-harbor-vm.md).
+The image is also reachable directly:
 
 ```sh
-tart run --no-graphics ah-macos-agent-harbor &
+tart run --no-graphics ah-macos-tahoe-agent-harbor &
 sleep 30
-TART_IP=$(tart ip ah-macos-agent-harbor)
+TART_IP=$(tart ip ah-macos-tahoe-agent-harbor)
 sshpass -p admin ssh \
   -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
   admin@${TART_IP} \
   "cd ~/agent-harbor && nix develop --command which cargo"
-tart stop ah-macos-agent-harbor
+tart stop ah-macos-tahoe-agent-harbor
 ```
 
 ## Troubleshooting
@@ -116,11 +117,10 @@ across rebuilds, use a release-mode `ah` binary built with a fixed
 The recipe's `[[stage.secret]]` and `[[stage.host_file]]` entries for
 the Apple codesign material are all marked `optional = true`. If
 `CODESIGN_IDENTITY` is unset (or `AH_CODESIGN_P12` points at nothing),
-the driver silently omits them from the stage env and `stage2-project.sh`
-falls through its `if [[ ! -x "$HOME/codesign-shim/codesign" || ! -f
-"$HOME/.ah-codesign-p12-password" ]]` guard, exiting that sub-step
-without running. The image still builds and is useful for everything
-except FSKit extension activation.
+the driver omits them from the stage env, and the stage skips signing
+the FSKit extension. The image still builds and is useful for everything
+except FSKit extension activation. Supplying the material later changes
+the cache key, so the next build signs.
 
 ### `tart clone` fails with "image not found"
 
@@ -130,37 +130,12 @@ base image is not in your local Tart store you'll see
 Build the base first with
 `scripts/dev-vm/build-tart-image.sh --ah-binary $PWD/"${CARGO_TARGET_DIR:-target}"/debug/ah`.
 
-### Stage script errors
-
-Some failure modes are inherent to today's SC4 driver. See
-[Known limitations](#known-limitations) below.
-
 ## Known limitations
 
-The recipe-driven build pipeline (SC4) is new in AH 1.6, and a handful
-of seams are still being shaken out:
-
-- **`stage2-project.sh` is host-side.** The current script is the
-  hand-rolled host-orchestrator (`vm_ssh "$IP" …`, `vm_scp "$IP" …`).
-  The recipe driver, however, scp's the stage script into the VM and
-  runs it INSIDE the VM. The two models don't compose cleanly: an
-  in-VM copy of `stage2-project.sh` would try to SSH into its own
-  IP, which fails. Until the script is refactored to be in-VM-native
-  (drop the `vm_*` wrappers, just run the commands directly) the
-  recipe-driven build of agent-harbor itself cannot complete. Run the
-  legacy `scripts/dev-vm/prepare.sh` pipeline instead while the
-  refactor is in flight; the recipe is in tree so the cache-key
-  machinery, parser, and Tart backend mount/finalize paths can be
-  validated end-to-end as their own seams.
-- **`ah vm shell` and `ah vm import`** are stubs (SC4 ships a clear
-  "not yet implemented" message).
-- **Per-stage cache index.** `--from-stage <NAME>` is parsed but the
-  driver does not yet have per-stage cache entries — only the
-  top-level recipe key.
-- **`[output].retention.older-than`** is parsed but not enforced
-  (creation timestamps aren't surfaced by every backend yet).
-
-These are tracked under SC4 / SC5 in
+`ah vm shell` and `ah vm import`, per-stage cache entries
+(`--from-stage`), `[output].retention.older-than`, and the image
+contents beyond the bootstrap stage (Nix devshell warm cache, FSKit
+extension, pre-built test binaries) are tracked under SC4 / SC5 in
 [AH-Server-Consolidation.plan.org](../../milestones/AH-Server-Consolidation.plan.org).
 
 ## See also
@@ -171,5 +146,4 @@ These are tracked under SC4 / SC5 in
   — the Layer-2 base image pipeline `ah vm push` delegates to.
 - `scripts/dev-vm/build-tart-image.sh` — the Layer-2 base image
   builder this recipe layers on top of.
-- `scripts/dev-vm/prepare.sh` — the legacy host-side orchestrator that
-  the recipe will replace once the stage-script refactor lands.
+- `scripts/dev-vm/stages/` — the in-VM stage scripts the recipe runs.

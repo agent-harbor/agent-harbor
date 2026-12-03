@@ -158,9 +158,11 @@ pub(crate) async fn list_notifications(
         next += 1;
         format!("${current}")
     };
-    let mut sql = String::from(
+    let (recipient_op, recipient_id) = crate::store::recipient_id_match(recipient, filters);
+    let mut sql = format!(
         "SELECT * FROM notifications \
-         WHERE org_id = $1 AND recipient_kind = $2 AND recipient_id = $3",
+         WHERE org_id = $1 AND recipient_kind = $2 AND recipient_id {}",
+        recipient_op.replace("{}", "$3")
     );
     if filters.since.is_some() {
         sql.push_str(&format!(" AND created_at >= {}", placeholder()));
@@ -216,7 +218,7 @@ pub(crate) async fn list_notifications(
     let mut query = sqlx::query(&sql)
         .bind(org_id)
         .bind(recipient.kind_str().to_string())
-        .bind(recipient.id_str());
+        .bind(recipient_id);
     if let Some(since) = filters.since {
         query = query.bind(since.to_rfc3339());
     }

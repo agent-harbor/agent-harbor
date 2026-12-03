@@ -256,6 +256,22 @@ pub fn manifest_server_args(extension: &str) -> Vec<String> {
         .collect()
 }
 
+/// The tools of the packaged Extension's `write_gated_tools` rules that
+/// declare `idempotent = true`, in the manifest's order.
+pub fn manifest_idempotent_tools(extension: &str) -> Vec<String> {
+    packaged_manifest(extension)["connector_policy"]
+        .get("write_gated_tools")
+        .and_then(toml::Value::as_array)
+        .map(|rules| {
+            rules
+                .iter()
+                .filter(|rule| rule.get("idempotent").and_then(toml::Value::as_bool) == Some(true))
+                .map(|rule| rule["tool"].as_str().expect("a rule names its tool").to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The `[connector_policy]` tiers of the packaged Extension
 /// `ah-lib/extensions/<extension>/extension.toml`: read-only tools,
 /// write-gated tool names, forbidden tools.

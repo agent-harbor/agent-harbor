@@ -48,7 +48,7 @@ Every new starting point also records a provider-neutral backing artifact. Artif
 | Artifact kind         | Backing storage example                                      |
 | --------------------- | ------------------------------------------------------------ |
 | `filesystem-snapshot` | ZFS, Btrfs, AgentHarborFS, or Git snapshot                   |
-| `oci-image`           | OCI image tag or digest                                      |
+| `oci-image`           | OCI image manifest digest                                    |
 | `local-vm-image`      | QCOW2/raw/VHDX or another local VM image reference           |
 | `cloud-vm-image`      | AMI, GCE image, Azure gallery image version, or Glance image |
 
@@ -61,6 +61,8 @@ Artifact lifecycle metadata is mutable and does not affect identity: size, build
 created timestamp, last-used timestamp, use count, and retention class may be updated as
 the cache is used or reconciled. Reusing an existing artifact ID for different content or a
 different provider-native reference is invalid; create a new artifact record instead.
+The provider-native reference is immutable: an OCI tag is resolved to its manifest
+digest when the artifact is created ([Session-Starting-Points.md](../specs/Session-Starting-Points.md#artifact-identity-and-immutability)).
 
 The auto-selection algorithm (mode `auto`) picks the best available starting point using a
 cost function that balances launch time, disk usage, and predictability. See
@@ -327,8 +329,9 @@ the implementation.
 #### GC Settings (CLI flags for `ah gc starting-points`)
 
 These settings control the garbage collection pipeline and can be passed as CLI flags.
-They have different defaults from the config-file cache settings because GC operates at
-a system level (all tenants, all repos):
+They have different defaults from the config-file cache settings because GC operates
+over a whole tenant's store (all of its repositories); it never reads another tenant's
+records:
 
 | Flag                    | Default  | Description                                                                              |
 | ----------------------- | -------- | ---------------------------------------------------------------------------------------- |
@@ -715,7 +718,11 @@ When the starting point mode is `auto`, the system selects the optimal starting 
 using a cost function (see
 [`crates/ah-starting-point/src/auto_select.rs`](../crates/ah-starting-point/src/auto_select.rs)):
 
-1. List all active starting points for the target repository and commit.
+1. List the tenant's active starting points for the target repository and commit whose
+   execution environment and architecture are the session's. Across environments a dirty
+   starting point is not a candidate
+   ([Session-Starting-Points.md](../specs/Session-Starting-Points.md), Cross-Environment
+   Handling). Only these candidates are ranked.
 2. For each candidate, compute a scalar cost:
    ```
    cost = w_time * time_score + w_space * space_score + w_pred * predictability_score
@@ -753,22 +760,29 @@ The garbage collection pipeline (implemented in
    exceeds the retention period.
 
 3. **Orphan removal**: If `--known-repos` is provided, removes starting points
-   whose `repo_url` is not in the known set. Skipped if the flag is absent.
+   whose `repo_url` is not in the known set. Skipped if the flag is absent. In-use
+   entries are skipped.
 
 4. **Stale removal**: Removes active starting points whose `created_at` timestamp
    exceeds `--max-age` days. In-use entries are skipped.
 
-5. **Corruption detection**: Identifies entries with malformed `storage_json`,
-   zero-byte `disk_usage_bytes`, or other integrity violations. Corrupted entries
-   are deleted.
+5. **Corruption detection**: Identifies entries with a negative
+   `disk_usage_bytes` or an unknown kind, and deletes them unless in use. A zero
+   size is not corruption. Malformed `storage_json` is reported by health
+   diagnostics; reconciliation keeps such rows rather than deleting them.
 
 6. **LRU eviction**: If the total cache size exceeds `--eviction-threshold`, evicts
-   the least-recently-used entries (by `created_at`) until the cache is within budget.
+   the least-recently-used entries (by `last_used_at`, or `created_at` for an entry
+   never used) until the cache is within budget.
    In-use entries are skipped.
 
 7. **Per-repo quota eviction**: For each repository, if the total size exceeds
    `--per-repo-quota`, evicts the oldest entries until within budget. In-use entries
    are skipped.
+
+Every deletion, in every phase, first takes an atomic claim on the record that holds
+only while the record is not in use, so a session that acquires a starting point after
+the phase listed it keeps it. A failed provider deletion restores the claim.
 
 Each phase operates independently and reports its actions. The `--dry-run` flag causes
 all phases to report planned actions without making changes.

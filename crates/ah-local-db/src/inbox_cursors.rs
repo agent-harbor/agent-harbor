@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The inbox cursors' rows (`specs/REST-Service/API.md` § "Inbox cursors";
-//! FES-AREQ11, milestone FES-M13; migration `20261127004100_inbox_cursors`).
+//! FES-AREQ11, milestone FES-M13; migration `20261202000200_inbox_cursors`).
 //!
 //! A cursor is one user's walk through the inbox: the item it is on, the
 //! items it visited and where the walk's current lap begins. This module only

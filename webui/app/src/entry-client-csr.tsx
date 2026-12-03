@@ -19,7 +19,8 @@ import 'solid-devtools';
 import { render } from 'solid-js/web';
 import { StartClient } from '@solidjs/start/client';
 
-import { createIndexedDbNoteStore, uploadPendingNotes } from './lib/notes/note-queue';
+import { uploadNowOrLater } from './lib/notes/background-upload';
+import { createIndexedDbNoteStore } from './lib/notes/note-queue';
 import { appInstallOffer } from './lib/pwa/install-offer';
 import { registerServiceWorker } from './lib/pwa/register-service-worker';
 import { applyWindowControls } from './lib/window-controls';
@@ -60,7 +61,7 @@ const hostConfig = (globalThis as { agentHarborConfig?: { isElectron?: boolean }
   .agentHarborConfig;
 if (!hostConfig?.isElectron && globalThis.indexedDB) {
   const notes = createIndexedDbNoteStore();
-  const uploadNotes = () => void uploadPendingNotes(notes).catch(() => undefined);
+  const uploadNotes = () => void uploadNowOrLater(notes).catch(() => undefined);
   uploadNotes();
   window.addEventListener('online', uploadNotes);
 }

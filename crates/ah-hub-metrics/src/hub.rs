@@ -101,6 +101,14 @@ pub struct HubMetrics {
     pub wait_facts_dropped_total: Family<Counter>,
     pub wait_facts_watched: Family<Gauge>,
     pub wait_facts_watch_tick_seconds: Family<Histogram>,
+    // The ended-card cache (HHP-M3, `ended_cards`).
+    pub ended_cards_lookups_total: Family<Counter>,
+    pub ended_cards_dropped_total: Family<Counter>,
+    pub ended_cards_unchanged_writes_total: Family<Counter>,
+    pub ended_cards_entries: Family<Gauge>,
+    // The session store's in-memory event cache (HF-mem, 0.6.18).
+    pub session_event_cache_sessions: Family<Gauge>,
+    pub session_event_cache_events: Family<Gauge>,
     /// Sampling callbacks run before each render.
     pub collectors: Collectors,
 }
@@ -319,6 +327,47 @@ impl HubMetrics {
                 &[],
                 || Histogram::new(WALK_BOUNDS),
             ),
+            ended_cards_lookups_total: Family::new(
+                "ah_hub_ended_cards_lookups_total",
+                "Card-row reads asked of the ended-card cache, by result (hit: answered with no \
+                 read; miss: read from the database).",
+                &["result"],
+                Counter::default,
+            ),
+            ended_cards_dropped_total: Family::new(
+                "ah_hub_ended_cards_dropped_total",
+                "Ended cards dropped from the cache, by reason (the in-process writer that \
+                 changed the card: write_wait_row, write_summary, write_session_row, delete; \
+                 other_connection: the watcher saw the row change; evicted: the size bound; \
+                 watcher_failed: the watcher stopped).",
+                &["reason"],
+                Counter::default,
+            ),
+            ended_cards_unchanged_writes_total: Family::new(
+                "ah_hub_ended_cards_unchanged_writes_total",
+                "In-process writes of a cached ended card's session that left the card as it \
+                 was (so it was kept), by writer (wait_row, summary, session_row).",
+                &["writer"],
+                Counter::default,
+            ),
+            ended_cards_entries: Family::new(
+                "ah_hub_ended_cards_entries",
+                "Ended cards the cache holds, over every database.",
+                &[],
+                Gauge::default,
+            ),
+            session_event_cache_sessions: Family::new(
+                "ah_hub_session_event_cache_sessions",
+                "Sessions whose event history the session store keeps in memory.",
+                &[],
+                Gauge::default,
+            ),
+            session_event_cache_events: Family::new(
+                "ah_hub_session_event_cache_events",
+                "Events the session store keeps in memory, over every session.",
+                &[],
+                Gauge::default,
+            ),
             history_load_events_total: Family::new(
                 "ah_hub_history_load_events_total",
                 "Events decoded by whole-history reads.",
@@ -422,6 +471,12 @@ impl HubMetrics {
             &self.wait_facts_dropped_total,
             &self.wait_facts_watched,
             &self.wait_facts_watch_tick_seconds,
+            &self.ended_cards_lookups_total,
+            &self.ended_cards_dropped_total,
+            &self.ended_cards_unchanged_writes_total,
+            &self.ended_cards_entries,
+            &self.session_event_cache_sessions,
+            &self.session_event_cache_events,
             &BuildInfo,
         ]
     }
@@ -451,6 +506,17 @@ impl Render for BuildInfo {
         ));
     }
 }
+
+/// The `reason` label values of `ah_hub_ended_cards_dropped_total`.
+const ENDED_CARD_DROP_REASONS: [&str; 7] = [
+    "write_wait_row",
+    "write_summary",
+    "write_session_row",
+    "delete",
+    "other_connection",
+    "evicted",
+    "watcher_failed",
+];
 
 static HUB: std::sync::LazyLock<HubMetrics> = std::sync::LazyLock::new(|| {
     let metrics = HubMetrics::new();
@@ -482,6 +548,19 @@ impl HubMetrics {
             self.wait_facts_dropped_total.with(&[reason]);
         }
         self.wait_facts_watched.with(&[]);
+        // HHP-M3: the ended-card cache.
+        for result in ["hit", "miss"] {
+            self.ended_cards_lookups_total.with(&[result]);
+        }
+        for reason in ENDED_CARD_DROP_REASONS {
+            self.ended_cards_dropped_total.with(&[reason]);
+        }
+        for writer in ["wait_row", "summary", "session_row"] {
+            self.ended_cards_unchanged_writes_total.with(&[writer]);
+        }
+        self.ended_cards_entries.with(&[]);
+        self.session_event_cache_sessions.with(&[]);
+        self.session_event_cache_events.with(&[]);
     }
 }
 
@@ -588,6 +667,35 @@ mod tests {
                 "{series} in:\n{text}"
             );
         }
+        for (name, label, values) in [
+            (
+                "ah_hub_ended_cards_lookups_total",
+                "result",
+                &["hit", "miss"][..],
+            ),
+            (
+                "ah_hub_ended_cards_dropped_total",
+                "reason",
+                &ENDED_CARD_DROP_REASONS[..],
+            ),
+            (
+                "ah_hub_ended_cards_unchanged_writes_total",
+                "writer",
+                &["wait_row", "summary", "session_row"][..],
+            ),
+        ] {
+            for value in values {
+                let series = format!("{name}{{{label}=\"{value}\"}} 0");
+                assert!(
+                    text.lines().any(|line| line == series),
+                    "{series} in:\n{text}"
+                );
+            }
+        }
+        assert!(
+            text.lines().any(|line| line == "ah_hub_ended_cards_entries 0"),
+            "the entries gauge at 0 in:\n{text}"
+        );
         assert!(
             text.lines().any(|line| line == "ah_hub_wait_facts_watched 0"),
             "the watched gauge at 0 in:\n{text}"

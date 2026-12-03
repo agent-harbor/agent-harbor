@@ -1,0 +1,220 @@
+#+TITLE: A spec-change approval outlives later commits that change the spec it approved
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 8b3c12e154 (=agents=); measured with ah 0.6.17-dev (channel release)
+  :area: ah-lib/specs/Milestones-Files.md, ah-lib/workflows/milestone-execution/implementation.md, ah-lib/workflows/milestone-execution/review.md, crates/ah-cli/src/milestone.rs
+  :kind: gap
+  :severity: medium
+  :source: spec-review campaign, cluster cov-agent-harbor-ah-lib-workflows-part-2, external deep-think review, checked 2026-11-29 (batch z3ap33)
+  :END:
+
+* Observed
+
+  An approval records who approved and through which feedback response.
+  It does not record what was approved. =ah-lib/specs/Milestones-Files.md=
+  § "=*** Spec Changes=" gives the value as "=approved <date> by <who>
+  (feedback <id>)=", and the gate accepts any well-formed one: "An
+  =approved= or =editorial= entry passes."
+
+  The workflow asks for approval once.
+  =ah-lib/workflows/milestone-execution/implementation.md=: "A change that
+  alters behaviour starts as =approval: pending=; ask the operator for
+  approval with a feedback request naming the entry." The reviewer checks
+  only that "an entry marked =approved= cites a feedback response"
+  (=review.md= § "The review record"). Supervision blocks only "a spec
+  change still =approval: pending=" (=supervision.md=).
+
+  The spec may still change after the approval. The implementer works
+  over several loop rounds, and reviewers are told to fix and commit
+  ("verify, then fix, then commit, then report", =review.md= § "What
+  blocking means for a milestone"). No document says what a later change
+  does to an approval that was already given. Searching
+  =Milestones-Files.md=, =ah-lib/workflows/milestone-execution/=,
+  =ah-lib/guides/Spec-Driven-Development.md=, =specs/CLI/milestone.md= and
+  =specs/Agent-Feedback.md= for =invalidat=, =re-approv=, =reapprov= and
+  "back to / returns to pending" finds none.
+
+  The proposed =--diff-base= rules (=Milestones-Files.md= § "What the
+  gates enforce") would not catch it either. Rule 1 asks for an entry
+  per changed spec file, and rule 2 asks that the commits an entry lists
+  touch its spec. A commit made after the approval, and not listed,
+  breaks neither rule.
+
+  Measured below: the gate closes a milestone after the spec was
+  reversed by a commit made after the approval.
+
+* Expected
+
+  Not specified. Proposed: an approval covers the content the operator
+  saw. A commit that changes an approved entry's spec after the approval
+  returns the entry to =approval: pending=, and the completion gate (with
+  =--diff-base=) refuses an =approved= entry whose spec changed in a
+  commit its =commits= field does not list. =Milestones-Files.md= already
+  states the principle the rule serves: "A spec change the operator has
+  not approved is not done." =supervision.md= states it too: "the operator
+  has not seen what they would be approving."
+
+* Evidence
+
+  Measured on Linux (x86_64) with the installed =ah 0.6.17-dev=, whose
+  per-entry approval gate is the one specified. The probe script makes a
+  scratch git repository with a lint-clean milestones file. It commits
+  =specs/Probe.md= reading "The probe retries twice." Then it records a
+  =Spec Changes= entry listing that commit, with =approval: approved
+  2026-11-29 by operator (feedback fb-probe)=. Then it commits the spec
+  changed to "The probe never retries."
+
+  #+begin_example
+  84d6a11 spec: the probe never retries
+  55030b9 record the operator's approval of a5d832f
+  a5d832f spec: the probe retries twice
+  --- spec diff since the approved commit a5d832f:
+  -The probe retries twice.
+  +The probe never retries.
+  --- ah milestone complete M1:
+    [1/4] Structural lint... PASS
+    [2/4] Deliverable completeness... PASS
+    [3/4] Verification criteria... PASS
+    [4/4] Per-entry specification approval... PASS
+
+  All gates passed. Milestone M1 status set to `completed`.
+  exit 0
+  #+end_example
+
+  (Commit hashes differ on each run. Lint output is shortened to its
+  verdict.)
+
+  This shows that nothing in the gate notices the later change, which
+  the specification does not ask it to notice. The defect is the missing
+  rule, and the run demonstrates that the gap reaches the closure gate.
+
+  The probe script, run with =bash=:
+
+  #+begin_src sh
+  #!/usr/bin/env bash
+  # An approved Spec Changes entry outlives a later change to the spec it approved.
+  set -euo pipefail
+  d=$(mktemp -d); cd "$d"; git init -q; export GIT_AUTHOR_NAME=p GIT_AUTHOR_EMAIL=p@p GIT_COMMITTER_NAME=p GIT_COMMITTER_EMAIL=p@p
+  mkdir -p milestones specs
+  cat > milestones/Probe.milestones.org <<'EOF'
+  #+TITLE: Probe Milestones
+
+  * Document
+    :PROPERTIES:
+    :next_steps: Close M1.
+    :last_updated: 2026-11-29
+    :current_milestone: M1
+    :status: in_progress
+    :END:
+
+    Probe plan.
+
+  * Introduction
+    :PROPERTIES:
+    :initiative_goals: Probe the closure gate.
+    :related_specs: none
+    :END:
+
+    Probe.
+
+  * Milestones
+
+  ** M1: Probe milestone
+     :PROPERTIES:
+     :status: in_progress
+     :END:
+
+     Probe.
+
+  *** Deliverables
+      - [X] Probe deliverable
+
+  *** Verification
+      - test_name: the_probe_retries_as_specified
+        description: Passes
+        file: tests/probe.rs
+        status: passed
+  EOF
+  mkdir -p tests; printf '#[test]\nfn the_probe_retries_as_specified() {}\n' > tests/probe.rs
+  printf '# Probe spec\n\nThe probe retries twice.\n' > specs/Probe.md
+  git add -A; git commit -qm "spec: the probe retries twice"; A=$(git rev-parse --short HEAD)
+  cat >> milestones/Probe.milestones.org <<EOF
+
+  *** Spec Changes
+      - spec: specs/Probe.md
+        summary: The probe retries twice.
+        commits: $A
+        approval: approved 2026-11-29 by operator (feedback fb-probe)
+  EOF
+  git commit -qam "record the operator's approval of $A"
+  printf '# Probe spec\n\nThe probe never retries.\n' > specs/Probe.md
+  git commit -qam "spec: the probe never retries"
+  git log --oneline
+  echo "--- spec diff since the approved commit $A:"; git diff "$A" HEAD -- specs/Probe.md | grep '^[-+]The'
+  echo "--- ah milestone complete M1:"
+  set +e; ah milestone complete M1 milestones/Probe.milestones.org; echo "exit $?"
+  #+end_src
+
+  An independent checker (a fresh sub-agent given only the claim and its
+  documents) found all three quotes word for word. It upheld the claim:
+  the =summary= and =commits= fields bind an entry partly, but both can
+  be edited after approval and nothing resets it. It rated the claim a
+  medium gap. The review's list of fields to record (content hash,
+  approver identity, timestamp) is a proposal, not part of the defect.
+
+  Searched =issues/= at =8b3c12e154= and every version of every file
+  ever under =issues/= on =agents= (2902 blobs), and =agent-harbor-pm=
+  =issues/= on =latest=, for =approval: pending=, =approved entry=,
+  =feedback response= and =milestone-execution=. Hits are unrelated: a
+  chat-store record that uses the words and the REST-launched sessions
+  feedback record. Related, not duplicate: =2026-11-12-ah-milestone-check-fails-on-completed-milestones-whose-spec-change-records-predate-the-approval-grammar.org=.
+  No milestone plans re-approval (grep of =milestones/= for =per-entry
+  approval=, =spec-approval= and =approval gate=).
+
+  2026-11-30 (batch d004): a deep-think review of the Fleet plan
+  (=cov-agent-harbor-crates-ah-cli=, which read the plan's frozen copy
+  =crates/ah-cli/tests/fixtures/milestone-lint-parity/fleet-plan-snapshot.parity.org=)
+  found the same defect, and an independent checker upheld it against
+  the live plan at =7a089ee96=. It adds two facts. First, the entries in
+  use pair =approved= with =commits: pending=: FM22 and later records of
+  =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org= carry
+  =commits: pending= beside =approval: approved 2026-11-24 by operator
+  (relayed by fm-mgr)=, and the gate's own approved-control tests in
+  =crates/ah-cli/src/milestone.rs= use =commits: pending=, so =commits=
+  does not record what was approved either. Second, nothing says who may
+  mark an entry =editorial= or set =[milestones] spec-approval =
+  "advisory"= (=specs/Configuration.md= =[milestones]=, settable in any
+  configuration layer, the repository's included), so a change under
+  review can lower its own gate; that question is put to the operator in
+  the batch's report.
+
+  The spec now carries the binding (commit =f0d525a0b=,
+  =ah-lib/specs/Milestones-Files.md= § "=*** Spec Changes=", Approval):
+  "An approval covers the change the operator was shown: the commits the
+  entry lists when the approval is given. A later commit that changes the
+  entry's spec is added to =commits=, and the entry returns to
+  =approval: pending= until the operator approves it again", and rule 2
+  of "What the gates enforce" now also requires "every commit in
+  =<REV>..HEAD= that touches an entry's =spec=" to be listed. The gate
+  (=crates/ah-cli/src/milestone.rs=) does not implement either yet, and
+  =--diff-base= is still not built; this record remains the gap.
+
+* Suggested direction
+
+  Smallest change: the rule in =Milestones-Files.md= § "=*** Spec
+  Changes=", the matching line in =implementation.md= ("a later change to
+  an approved spec returns its entry to pending"), and a third
+  =--diff-base= rule. A content hash in the approval value binds more
+  tightly, and does not depend on =--diff-base=, which is still planned.
+  The cost is that every editorial touch-up re-asks the operator unless
+  the rule exempts =editorial= changes. Which binding to use is the
+  owner's choice.
+
+* Related
+
+  - =ah-lib/specs/Milestones-Files.md= § "=*** Spec Changes=", § "What the gates enforce".
+  - =ah-lib/workflows/milestone-execution/implementation.md=, =review.md=, =supervision.md=.
+  - =issues/2026-11-12-ah-milestone-check-fails-on-completed-milestones-whose-spec-change-records-predate-the-approval-grammar.org=.

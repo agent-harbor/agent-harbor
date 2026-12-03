@@ -282,7 +282,7 @@ export function StatusBarInbox(): JSX.Element {
                 <span class="inline-flex 2xl:hidden" data-testid="inbox-position-compact">
                   <Tooltip content={place().reason} position="top" maxWidth="360px">
                     <span
-                      class={`${STATUS_BAR_CHIP_CLASS} font-sans tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60`}
+                      class={`${STATUS_BAR_CHIP_CLASS} font-sans tabular-nums focus-ring `}
                       tabindex="0"
                       role="note"
                       aria-label={`Inbox item ${place().index} of ${place().total}: ${place().explanation}`}

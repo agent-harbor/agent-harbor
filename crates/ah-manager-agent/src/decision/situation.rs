@@ -31,6 +31,11 @@ pub enum ManagerSituation {
     /// A recommendation is due for an outstanding question →
     /// `Feedback-Recommendation.md`.
     FeedbackRecommendation,
+    /// A waiting item reached its draft step (`time-to-prepare-draft`) with no
+    /// answer → `Draft-Answer.md`. Runs in the Manager's event fork, records a
+    /// proposal on the item and delivers nothing; with it the fork reframes the
+    /// question or passes it on (`specs/Manager-Agent.md` FM-AREQ55).
+    DraftAnswer,
 }
 
 impl ManagerSituation {
@@ -45,17 +50,19 @@ impl ManagerSituation {
             ManagerSituation::ChannelMessage => "Channel-Message",
             ManagerSituation::PersonalAssistantMessage => "Personal-Assistant-Message",
             ManagerSituation::FeedbackRecommendation => "Feedback-Recommendation",
+            ManagerSituation::DraftAnswer => "Draft-Answer",
         }
     }
 
     /// Every situation, in a stable order (used by tests that iterate the set).
-    pub const ALL: [ManagerSituation; 6] = [
+    pub const ALL: [ManagerSituation; 7] = [
         ManagerSituation::NewTaskTriage,
         ManagerSituation::HeartbeatDecision,
         ManagerSituation::AnswerImplementerQuestion,
         ManagerSituation::ChannelMessage,
         ManagerSituation::PersonalAssistantMessage,
         ManagerSituation::FeedbackRecommendation,
+        ManagerSituation::DraftAnswer,
     ];
 }
 

@@ -688,6 +688,13 @@
       question; the local human answers the agent's TUI directly (keystrokes → PTY) and the pipe
       records =SessionResumed{Human}= when the question advances off-screen, or an out-of-band
       human answer arrives via =RecorderQuestionPipe::deliver_answer= (the M6/M7 sink).
+    - [ ] Bind =DeliverQuestionAnswer= and =DeliverManagerQuestionAnswer= to the request the
+      question is parked under: the frame names it, =RecorderQuestionPipe::deliver_answer= drives
+      an answer only while that question is parked and refuses any other with
+      =question_answer_refused=, and the acknowledgement names the request
+      (=specs/Agent-Question-Automation.md= § Delivering to a held question, AQA-AREQ1). Today
+      the frame carries only the answer bytes, and the pipe applies them to whatever question is
+      parked when they arrive.
     - [X] Inject + confirm: =drive()=/=keystrokes_to_bytes()= are written into the recorder's
       PTY writer, then the next settle re-reads the screen and =QuestionDriver::confirm_landed=
       verifies the selection landed (or the question advanced off-screen) — no blind sequence;

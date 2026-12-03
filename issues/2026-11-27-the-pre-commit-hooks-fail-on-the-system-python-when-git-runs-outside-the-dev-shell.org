@@ -1,0 +1,37 @@
+#+TITLE: The pre-commit hooks fail on the system Python when git runs outside the dev shell
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor @ 95cba1f11b (=sds3-macos=, macOS arm64, system Python older than 3.10)
+  :area: scripts/hooks/check-added-large-files.py, scripts/hooks/check-migrations-append-only.py, scripts/hooks/run-node-tool.py, scripts/land_queue.py; the hook entry in .pre-commit-config.yaml
+  :END:
+
+* Expected
+
+  A commit made in a checkout runs the same hooks whichever shell git
+  was started from, or it says plainly that it needs the dev shell.
+
+* Observed
+
+  =git commit= from a plain shell ran the hooks under the system Python and
+  four of them died with Python errors, not a refusal that names the cause:
+
+  - =check-added-large-files.py=, =run-node-tool.py=: =TypeError:
+    unsupported operand type(s) for |: 'type' and 'NoneType'= (annotations
+    such as =str | None= need Python 3.10).
+  - =check-migrations-append-only.py=, =land_queue.py=: =ModuleNotFoundError:
+    No module named 'tomllib'= (Python 3.11).
+  - The clippy hook said =cargo-clippy is not on PATH= (that one names the
+    cause).
+
+  The commit was refused and nothing was lost, but the message reads as a
+  defect in the scripts. =direnv exec . git commit= passes.
+
+* Decision needed
+
+  Either make the hooks resolve the dev shell's interpreter themselves, or
+  make each script check =sys.version_info= first and refuse with "run this
+  from the dev shell (=direnv exec .=)". AGENTS.md "Landing on =agents=" says
+  the same for a new clone.

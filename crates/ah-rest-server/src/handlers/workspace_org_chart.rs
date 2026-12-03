@@ -148,7 +148,7 @@ pub(crate) async fn template_info_for(config: &serde_json::Value) -> Option<Temp
     // Discovering the built-ins reads the ah-lib chain: blocking work.
     let found = tokio::task::spawn_blocking(move || {
         let store = InstalledWithBuiltins::with_default_ah_lib(
-            crate::ah_extras::store::extras_store_roots(),
+            ah_extensions::store::extensions_store_roots(),
         );
         store
             .layered()

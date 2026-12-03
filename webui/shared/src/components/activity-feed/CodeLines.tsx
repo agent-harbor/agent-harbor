@@ -31,7 +31,7 @@ export interface CodeLinesProps {
   signs?: readonly ('+' | '-' | ' ')[];
   /** Shown at the right end of the last line (e.g. "… +7 lines"), over a fade. */
   tail?: JSX.Element;
-  /** Extra class on the root (layout from the caller). */
+  /** Extension class on the root (layout from the caller). */
   class?: string;
   /**
    * Soft-wrap long lines (added for PIPE's stage / pipe panels): each line

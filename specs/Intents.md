@@ -499,12 +499,28 @@ gains a fourth kind: `{ "kind": "intent", "url": "agent-harbor://..." }`.
   [Capabilities](#capabilities), "Whose grant"); a `hello` manifest never
   grants an intent.
 - **Dispatch.** A decided intent is handed to the surface that shows its
-  target, through the delivery paths Handling-AH-URL-Scheme.md specifies.
-  A session popup or an account switch goes to the session viewer that shows
-  the session, through the viewer registry proposed in
-  [Handling-AH-URL-Scheme.md § Intent delivery to session viewers](Handling-AH-URL-Scheme.md#intent-delivery-to-session-viewers-proposed)
-  (☐ proposed design, M9e); until it exists those intents are `unavailable`
-  when no Agent Harbor surface shows the session in process.
+  target. A session popup or an account switch from an Extension goes by the
+  scope its grant was decided for (authoritative, operator decision of
+  2026-11-29):
+  - `viewed`, an intent from a viewer's own widget about the session that
+    viewer shows: the server sends the decided intent back to that viewer over
+    the per-viewer plugin-frame stream it already reads (the viewer routing of
+    M9b part 1, Plugin-Framework.md § Per-viewer slot content). No new
+    connection is opened.
+  - `any`, an intent about another session of the tenant: the server sends the
+    decided intent down the reverse stream of the device that runs that session,
+    the session's origin, as it routes a prompt or a Manager decision (the daemon-channel
+    kind `viewerIntent`, [REST-Service/API.md](REST-Service/API.md), Auto-Daemonization.md
+    § "Daemon as local proxy", item 6). The origin's daemon delivers it to the live
+    viewers of that session through its viewer registry
+    ([Handling-AH-URL-Scheme.md § Intent delivery to session viewers](Handling-AH-URL-Scheme.md#intent-delivery-to-session-viewers-proposed))
+    and answers `delivered` or `no-viewer`. The server answers the Extension
+    `ok` for `delivered`, and `unavailable` with the reason for `no-viewer`, for no
+    reverse stream from that origin, and for a session this server runs itself, which
+    has no origin daemon to route it through (not built). Amendment 2026-12-01 (M9h):
+    an Extension's intent opens no page itself, so the task-page fallback above applies
+    to the intent links the app opens, not to Extension intents, whose `no-viewer` is
+    `unavailable`.
 
 ## Testing strategy
 

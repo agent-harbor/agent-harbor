@@ -1,0 +1,23 @@
+#+TITLE: Leaderless background loops run on every replica
+
+* Issue
+  :PROPERTIES:
+  :status: planned
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor @ b085e3cb023
+  :area: crates/ah-cli/src/daemon/runtime.rs, crates/ah-rest-server/src/history_sync.rs, executor.rs
+  :planned_in: milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org (FHA-M8)
+  :END:
+
+* Observed
+
+  The reconciler, crash recovery, pre-warm, the presence checkpoint, history sync, campaign telemetry and the account-limits import and scheduler run unconditionally in each server process (=runtime.rs:3090-3323, 4486=, =history_sync.rs:127=, =executor.rs:3040=). The scheduled-tasks runner is already safe.
+
+* Expected
+
+  Each singleton runs under a database lease with a fencing term, through Durable-HA M14's explicit mode and M11's =DbClaimedShardExecutor= (FHA-AREQ8).
+
+* Plan
+
+  [[file:../milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org][Hub-HA-On-PostgreSQL]], FHA-M8; requirements in
+  =specs/Durable-Execution-State-and-HA.md= § 10.

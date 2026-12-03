@@ -7,22 +7,31 @@
 //! anything else in the daemon opens it (`specs/Encrypted-Chat-History-Database.md`
 //! § "Encrypting `daemon.sqlite` (SDS3)").
 //!
-//! - A plaintext database another process holds open stays plaintext, and the
-//!   daemon still starts and serves; the next start, with the holder gone,
-//!   encrypts it (decision 3b).
+//! - No start converts an existing plaintext database (SDS-AREQ14): the
+//!   daemon, and the fleet hub's start with `--db-path`, leave it plaintext,
+//!   say so, and still start and serve.
+//! - `ah server encrypt-database`, the gated step, converts it with the
+//!   server stopped: it refuses without `--server-is-stopped` and with a key
+//!   escrow inside the database's directory, and with an escrow outside
+//!   (SDS-AREQ15) writes a verified plaintext backup and encrypts the file.
 //! - The daemon's own openers (the REST server's pool, the notification
 //!   store, the reconcilers) then run on the keyed file: the daemon starts,
 //!   publishes its REST port (an opener refused at start would stop it).
 //! - The encrypted file holds no plaintext, and reads back under the daemon
 //!   key the test helper's keyed `ATTACH` uses.
+//! - The commands that read a daemon's database they do not own open it
+//!   keyed and read-only: `ah server backup-database`, and FSA8's `ah server
+//!   import-census` (`specs/Fleet-Session-Archive.md` §3 "The server's
+//!   census of imports"), whose fixture rows are invented.
 //!
 //! # Keys and mocks
 //!
 //! The daemon key lives in the namespace's injected keys directory
 //! (`AH_TEST_INJECTED_KEYS_DIR`, set by [`PrivateDaemon::configure`]); no
 //! process reaches the OS keychain. No mocks: the real `ah` binary, its real
-//! start sequence and real SQLCipher. The "other process" holding the file is
-//! this test process's own SQLite connection.
+//! start sequence and real SQLCipher. The daemon key is seeded into the
+//! injected keys directory before the conversion, so the test can write its
+//! escrow outside the namespace.
 
 #![cfg(unix)]
 
@@ -87,6 +96,85 @@ fn plaintext_database(path: &Path) {
         db.close().await;
     });
     assert!(ah_local_db::sqlite_file_is_plaintext(path).expect("header"));
+}
+
+/// The fixed daemon key the conversion tests seed into the namespace.
+const SEEDED_DAEMON_KEY: [u8; 32] = [0x7e; 32];
+/// What the daemon says when it leaves an existing plaintext file as it is.
+const GATED_STEP: &str = "ah server encrypt-database";
+
+/// Put [`SEEDED_DAEMON_KEY`] in `daemon`'s injected keys directory, where the
+/// daemon and every `ah` of the namespace load the daemon key from.
+fn seed_daemon_key(daemon: &PrivateDaemon) {
+    let keys = daemon.injected_keys_dir();
+    std::fs::create_dir_all(&keys).expect("create the injected keys directory");
+    ah_local_db::secret_file::create_secret_file(
+        &keys.join(ah_local_db::chat_history_keys::injected_key_file_name(
+            ah_local_db::history::migration::DAEMON_DB_KEYCHAIN_SERVICE,
+            ah_local_db::history::migration::DAEMON_DB_KEYCHAIN_ACCOUNT,
+        )),
+        &SEEDED_DAEMON_KEY,
+    )
+    .expect("seed the daemon key");
+}
+
+/// An escrow of `key` in a directory of its own, outside every namespace.
+fn escrow_of(key: [u8; 32]) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().expect("escrow directory");
+    let escrow = dir.path().join("daemon-db.key.escrow");
+    std::fs::write(&escrow, key).expect("write the escrow");
+    (dir, escrow)
+}
+
+/// `ah server encrypt-database` in `daemon`'s namespace with `extra`
+/// arguments after `--db-path <path>`; whether it succeeded, and its stdout
+/// and stderr.
+fn encrypt_database(
+    daemon: &PrivateDaemon,
+    path: &Path,
+    extra: &[&std::ffi::OsStr],
+) -> (bool, String) {
+    let result = ah_in(daemon)
+        .args(["server", "encrypt-database", "--db-path"])
+        .arg(path)
+        .args(extra)
+        .stdin(Stdio::null())
+        .reliable_output()
+        .expect("run ah server encrypt-database");
+    (
+        result.status.success(),
+        format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        ),
+    )
+}
+
+/// Convert `path` with the gated step, as an operator does: the seeded key,
+/// its escrow outside the namespace, a new backup path, the server stopped.
+/// Returns the backup's path (in the escrow's directory, kept alive by the
+/// returned guard) and the command's output.
+fn convert_with_gated_step(
+    daemon: &PrivateDaemon,
+    path: &Path,
+) -> (tempfile::TempDir, std::path::PathBuf, String) {
+    seed_daemon_key(daemon);
+    let (dir, escrow) = escrow_of(SEEDED_DAEMON_KEY);
+    let backup = dir.path().join("daemon.sqlite.pre-encrypt");
+    let (ok, report) = encrypt_database(
+        daemon,
+        path,
+        &[
+            "--backup".as_ref(),
+            backup.as_os_str(),
+            "--key-escrow".as_ref(),
+            escrow.as_os_str(),
+            "--server-is-stopped".as_ref(),
+        ],
+    );
+    assert!(ok, "the gated conversion succeeds\n{report}");
+    (dir, backup, report)
 }
 
 /// The arguments of the per-user daemon's start.
@@ -246,87 +334,122 @@ fn on_disk(path: &Path, needle: &str) -> bool {
     })
 }
 
-/// Decision 3b at a real daemon start: a held plaintext file is left as it
-/// is and served; the next start, with the holder gone, encrypts it, and the
-/// daemon's openers all run on the keyed file.
+/// SDS-AREQ14 at a real daemon start: an existing plaintext file is left as
+/// it is and served, at every start; `ah server encrypt-database` refuses
+/// without `--server-is-stopped` and with an escrow inside the database's
+/// directory, and with every gate met writes a verified backup and encrypts
+/// the file, which the next start then serves keyed with no opener refused.
 #[test]
-fn the_daemon_keys_its_database_only_at_a_start_that_finds_it_unused() {
+fn the_daemon_start_leaves_a_plaintext_database_and_encrypt_database_converts_it() {
     let root = namespace_root();
     let daemon = PrivateDaemon::new(root.path());
     let path = database(&daemon);
     plaintext_database(&path);
 
-    // Another process holds the file: a WAL connection that has read it.
-    let holder = rusqlite::Connection::open(&path).expect("hold the file");
-    let held: String = holder
-        .query_row("SELECT body FROM fixture_notes WHERE id = 1", [], |row| {
-            row.get(0)
-        })
-        .expect("the holder reads");
-    assert_eq!(held, SENTINEL);
+    for start in ["first", "second"] {
+        let log = run_until_ready_then_stop(&daemon, &root.path().join(format!("{start}.stderr")));
+        assert!(
+            ah_local_db::sqlite_file_is_plaintext(&path).expect("header"),
+            "the {start} start does not convert the file\n{log}"
+        );
+        assert!(log.contains(LEFT_PLAINTEXT), "the daemon says so\n{log}");
+        assert!(log.contains(GATED_STEP), "and names the gated step\n{log}");
+        assert!(!log.contains(REFUSAL), "no opener was refused\n{log}");
+    }
+    let before = std::fs::read(&path).expect("read the plaintext file");
 
-    let first = run_until_ready_then_stop(&daemon, &root.path().join("first.stderr"));
-    assert!(
-        ah_local_db::sqlite_file_is_plaintext(&path).expect("header"),
-        "a held file is not converted\n{first}"
+    // The gates: the server stopped, an escrow outside the directory.
+    seed_daemon_key(&daemon);
+    let (outside, escrow) = escrow_of(SEEDED_DAEMON_KEY);
+    let backup = outside.path().join("daemon.sqlite.pre-encrypt");
+    let (ok, report) = encrypt_database(
+        &daemon,
+        &path,
+        &[
+            "--backup".as_ref(),
+            backup.as_os_str(),
+            "--key-escrow".as_ref(),
+            escrow.as_os_str(),
+        ],
     );
-    // Decision 3b: the daemon logs why it left the file plaintext. It
-    // published its REST port, so every opener of its start (the REST
-    // server's pools among them) opened the file.
-    assert!(
-        first.contains(LEFT_PLAINTEXT),
-        "the daemon says why\n{first}"
+    assert!(!ok, "refused without --server-is-stopped\n{report}");
+    assert!(report.contains("--server-is-stopped"), "{report}");
+    let inside = daemon.home().join("escrow-inside");
+    std::fs::write(&inside, SEEDED_DAEMON_KEY).expect("write an escrow inside");
+    let (ok, report) = encrypt_database(
+        &daemon,
+        &path,
+        &[
+            "--backup".as_ref(),
+            backup.as_os_str(),
+            "--key-escrow".as_ref(),
+            inside.as_os_str(),
+            "--server-is-stopped".as_ref(),
+        ],
     );
-    assert!(!first.contains(REFUSAL), "no opener was refused\n{first}");
-    drop(holder);
+    assert!(!ok, "refused with an escrow inside the directory\n{report}");
+    assert!(report.contains("SDS-AREQ15"), "{report}");
+    assert_eq!(
+        std::fs::read(&path).expect("read again"),
+        before,
+        "unchanged"
+    );
+    assert!(!backup.exists(), "no backup was written");
 
-    let second = run_until_ready_then_stop(&daemon, &root.path().join("second.stderr"));
+    let (ok, report) = encrypt_database(
+        &daemon,
+        &path,
+        &[
+            "--backup".as_ref(),
+            backup.as_os_str(),
+            "--key-escrow".as_ref(),
+            escrow.as_os_str(),
+            "--server-is-stopped".as_ref(),
+        ],
+    );
+    assert!(ok, "the gated conversion\n{report}");
+    for phase in [
+        "lock",
+        "backup",
+        "verify-backup",
+        "export",
+        "verify-export",
+        "replace",
+    ] {
+        assert!(
+            report.contains(&format!("encrypt-database: {phase}: done")),
+            "it reports the {phase} phase\n{report}"
+        );
+    }
+    assert!(ah_local_db::sqlite_file_is_plaintext(&backup).expect("header"));
+    assert_eq!(
+        read_sentinel(&backup, None).expect("the backup reads"),
+        SENTINEL
+    );
     assert!(
         !ah_local_db::sqlite_file_is_plaintext(&path).expect("header"),
-        "the next start encrypts it\n{second}"
-    );
-    // And it served the keyed file: an opener refused at start stops the
-    // daemon before it publishes its REST port.
-    assert!(
-        second.contains(ENCRYPTED),
-        "the daemon reports the conversion\n{second}"
-    );
-    assert!(!second.contains(LEFT_PLAINTEXT), "{second}");
-    assert!(
-        !second.contains(REFUSAL),
-        "every opener in the daemon is keyed\n{second}"
+        "encrypted\n{report}"
     );
     assert!(
         !on_disk(&path, SENTINEL),
         "no plaintext row is left on disk"
     );
-
-    // The file reads back under the daemon key, through the test helper's
-    // keyed open, and not without it.
-    let hex = history_db::daemon_key_hex_from(&path, Some(&daemon.injected_keys_dir()))
-        .expect("the daemon key is in the namespace's injected keys");
-    let keyed = rusqlite::Connection::open(&path).expect("open");
-    let _: String = keyed
-        .query_row(&format!("PRAGMA key = \"x'{hex}'\""), [], |row| row.get(0))
-        .expect("key the connection");
-    let body: String = keyed
-        .query_row("SELECT body FROM fixture_notes WHERE id = 1", [], |row| {
-            row.get(0)
-        })
-        .expect("read under the daemon key");
-    assert_eq!(body, SENTINEL);
-    let unkeyed = rusqlite::Connection::open(&path).expect("open");
-    assert!(
-        unkeyed
-            .query_row("SELECT count(*) FROM sqlite_master", [], |row| row
-                .get::<_, i64>(0))
-            .is_err(),
-        "an unkeyed reader cannot read it"
+    let hex = hex::encode(SEEDED_DAEMON_KEY);
+    assert_eq!(
+        read_sentinel(&path, Some(&hex)).expect("reads under the daemon key"),
+        SENTINEL
     );
+    assert!(read_sentinel(&path, None).is_err(), "and not without it");
 
-    // A later start finds it keyed and serves.
-    let third = run_until_ready_then_stop(&daemon, &root.path().join("third.stderr"));
-    assert!(!third.contains(REFUSAL), "{third}");
+    // The next start serves the keyed file, and every opener is keyed: an
+    // opener refused at start stops the daemon before it publishes its port.
+    let keyed = run_until_ready_then_stop(&daemon, &root.path().join("keyed.stderr"));
+    assert!(keyed.contains(ENCRYPTED), "{keyed}");
+    assert!(!keyed.contains(LEFT_PLAINTEXT), "{keyed}");
+    assert!(
+        !keyed.contains(REFUSAL),
+        "every opener in the daemon is keyed\n{keyed}"
+    );
 }
 
 /// Reads the fixture row of `path` under `hex` (the daemon key), or the
@@ -381,11 +504,11 @@ fn the_backup_command_copies_the_database_encrypted_under_the_same_key() {
     assert!(ah_local_db::sqlite_file_is_plaintext(&plain_copy).expect("header"));
     assert_eq!(read_sentinel(&plain_copy, None).expect("read"), SENTINEL);
 
-    // A daemon start encrypts the file.
-    let started = run_until_ready_then_stop(&daemon, &root.path().join("start.stderr"));
+    // The gated step encrypts the file (no start does, SDS-AREQ14).
+    let (_escrow_dir, _backup, converted) = convert_with_gated_step(&daemon, &path);
     assert!(
         !ah_local_db::sqlite_file_is_plaintext(&path).expect("header"),
-        "{started}"
+        "{converted}"
     );
 
     let copy = root.path().join("after.sqlite");
@@ -413,36 +536,237 @@ fn the_backup_command_copies_the_database_encrypted_under_the_same_key() {
     assert!(!ok, "{report}");
 }
 
-/// Item 11 of "Who loads the daemon key": the fleet hub starts with
-/// `--fleet-listen` and `--db-path`, and its access point opens that file for
-/// the fleet service. That open now waits for the daemon's start-time keying,
-/// so a plaintext file is converted at the hub's start; before, the access
-/// point's own pool held it and the conversion left it plaintext.
+/// SDS-AREQ14 at the fleet hub's start (`--fleet-listen --db-path`, item 11
+/// of "Who loads the daemon key"): the plaintext file its access point opens
+/// is left plaintext and served, with no opener refused, as at pin 25.3's
+/// 42 GB start it should have been. Control: a hub start with no file creates
+/// it encrypted.
 #[test]
-fn the_hub_start_keys_a_plaintext_database_named_by_db_path() {
+fn the_hub_start_leaves_a_plaintext_database_named_by_db_path_plaintext() {
     let root = namespace_root();
     let daemon = PrivateDaemon::new(root.path());
     let path = database(&daemon);
     plaintext_database(&path);
+    let before = std::fs::read(&path).expect("read the plaintext file");
     let db_path = path.to_string_lossy().to_string();
-    let log = run_until_ready_then_stop_as(
-        &daemon,
-        &root.path().join("hub.stderr"),
-        &[
-            "server",
-            "start",
-            "--no-access-point-loop",
-            "--fleet-listen",
-            "127.0.0.1:0",
-            "--db-path",
-            &db_path,
-        ],
-    );
+    let hub_start = [
+        "server",
+        "start",
+        "--no-access-point-loop",
+        "--fleet-listen",
+        "127.0.0.1:0",
+        "--db-path",
+        &db_path,
+    ];
+    let log = run_until_ready_then_stop_as(&daemon, &root.path().join("hub.stderr"), &hub_start);
     assert!(
-        !ah_local_db::sqlite_file_is_plaintext(&path).expect("header"),
-        "the hub's start encrypts the file its access point opens\n{log}"
+        ah_local_db::sqlite_file_is_plaintext(&path).expect("header"),
+        "the hub's start does not convert the file its access point opens\n{log}"
+    );
+    assert!(log.contains(LEFT_PLAINTEXT), "{log}");
+    assert!(!log.contains(ENCRYPTED), "{log}");
+    assert!(!log.contains(REFUSAL), "no opener was refused\n{log}");
+    // The hub served and wrote to it; it is still a plaintext database with
+    // the fixture row (its size may have changed).
+    assert!(!before.is_empty());
+    assert_eq!(
+        read_sentinel(&path, None).expect("still readable"),
+        SENTINEL
+    );
+
+    std::fs::remove_file(&path).expect("remove the plaintext file");
+    for suffix in ["-wal", "-shm"] {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        let _ = std::fs::remove_file(name);
+    }
+    let log =
+        run_until_ready_then_stop_as(&daemon, &root.path().join("hub-new.stderr"), &hub_start);
+    assert!(
+        !ah_local_db::sqlite_file_is_plaintext(&path).expect("header")
+            && std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() > 0),
+        "a new file is created encrypted\n{log}"
     );
     assert!(log.contains(ENCRYPTED), "{log}");
-    assert!(!log.contains(LEFT_PLAINTEXT), "{log}");
     assert!(!log.contains(REFUSAL), "every opener is keyed\n{log}");
+}
+
+/// One fixture `imported_sessions` row: `(org_id, origin_node, origin_host,
+/// agent, native_session_id, native_len)`.
+type CensusFixtureRow = (
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+    &'static str,
+    &'static str,
+    i64,
+);
+
+/// Invented `imported_sessions` rows for the census. No real session, host
+/// or transcript is named.
+const CENSUS_FIXTURE: &[CensusFixtureRow] = &[
+    ("org-a", "node-1", Some("host-one"), "claude", "s1", 100),
+    ("org-a", "node-1", Some("host-one"), "claude", "s2", 50),
+    ("org-a", "node-1", Some("host-one"), "codex", "s3", 7),
+    ("org-a", "node-2", None, "claude", "s4", 0),
+    ("org-b", "node-1", Some("host-one"), "claude", "s5", 3),
+];
+
+/// Writes [`CENSUS_FIXTURE`] into the migrated database at `path`. The rows
+/// name no `sessions` row: the census reads `imported_sessions` alone, so
+/// the fixture connection switches foreign keys off (this SQLite build
+/// enables them by default).
+fn insert_census_fixture(path: &Path) {
+    let connection = rusqlite::Connection::open(path).expect("open the fixture database");
+    connection
+        .execute_batch("PRAGMA foreign_keys = OFF")
+        .expect("switch foreign keys off for the fixture");
+    for (index, (org, node, host, agent, native, len)) in CENSUS_FIXTURE.iter().enumerate() {
+        connection
+            .execute(
+                "INSERT INTO imported_sessions (session_id, org_id, origin_node, agent, \
+                 native_session_id, origin_host, converter_version, native_len, \
+                 native_sha256, imported_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?9)",
+                rusqlite::params![
+                    format!("census-session-{index}"),
+                    org,
+                    node,
+                    agent,
+                    native,
+                    host,
+                    len,
+                    "0".repeat(64),
+                    "2026-12-01T00:00:00Z",
+                ],
+            )
+            .expect("insert a fixture row");
+    }
+}
+
+/// `ah server import-census --db-path <path> [--json]` in `daemon`'s
+/// namespace: whether it succeeded, its stdout, and stdout with stderr.
+fn census(daemon: &PrivateDaemon, path: &Path, json: bool) -> (bool, String, String) {
+    let mut command = ah_in(daemon);
+    command.args(["server", "import-census", "--db-path"]).arg(path);
+    if json {
+        command.arg("--json");
+    }
+    let result = command
+        .stdin(Stdio::null())
+        .reliable_output()
+        .expect("run ah server import-census");
+    let stdout = String::from_utf8_lossy(&result.stdout).to_string();
+    let report = format!("{stdout}\n{}", String::from_utf8_lossy(&result.stderr));
+    (result.status.success(), stdout, report)
+}
+
+/// The bytes of the database file and its WAL, to show the census changed
+/// neither.
+fn database_bytes(path: &Path) -> (Vec<u8>, Vec<u8>) {
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    (
+        std::fs::read(path).expect("read the database"),
+        std::fs::read(&wal).unwrap_or_default(),
+    )
+}
+
+/// The census [`CENSUS_FIXTURE`] gives, as `ah.server-import-census.v1`.
+fn expected_census() -> serde_json::Value {
+    serde_json::json!({
+        "schema": "ah.server-import-census.v1",
+        "rows": [
+            {"org_id": "org-a", "origin_node": "node-1", "origin_host": "host-one",
+             "agent": "claude", "sessions": 2, "native_bytes": 150},
+            {"org_id": "org-a", "origin_node": "node-1", "origin_host": "host-one",
+             "agent": "codex", "sessions": 1, "native_bytes": 7},
+            {"org_id": "org-a", "origin_node": "node-2", "origin_host": "",
+             "agent": "claude", "sessions": 1, "native_bytes": 0},
+            {"org_id": "org-b", "origin_node": "node-1", "origin_host": "host-one",
+             "agent": "claude", "sessions": 1, "native_bytes": 3},
+        ],
+        "total": {"sessions": 5, "native_bytes": 160},
+    })
+}
+
+/// FSA8's server census (`specs/Fleet-Session-Archive.md` §3 "The server's
+/// census of imports"): `ah server import-census` counts the imported
+/// sessions per origin, from a plaintext database and, after the gated step
+/// encrypted it, from the keyed one, opening it as `backup-database` does
+/// (key loaded from the host's storage, read-only) and changing neither.
+#[test]
+fn the_import_census_counts_imported_sessions_per_origin_without_changing_the_database() {
+    let root = namespace_root();
+    let daemon = PrivateDaemon::new(root.path());
+    let path = database(&daemon);
+    plaintext_database(&path);
+    insert_census_fixture(&path);
+
+    let check = |when: &str| {
+        let before = database_bytes(&path);
+        let (ok, stdout, report) = census(&daemon, &path, true);
+        assert!(ok, "{when}: the census succeeds\n{report}");
+        let parsed: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|error| panic!("{when}: the census is JSON ({error})\n{report}"));
+        assert_eq!(parsed, expected_census(), "{when}");
+        assert!(
+            before == database_bytes(&path),
+            "{when}: the census changed the database"
+        );
+
+        let (ok, _, report) = census(&daemon, &path, false);
+        assert!(ok, "{when}: the table succeeds\n{report}");
+        for needle in ["org-a", "node-2", "host-one", "codex", "150", "160"] {
+            assert!(
+                report.contains(needle),
+                "{when}: the table names {needle}\n{report}"
+            );
+        }
+        assert!(
+            before == database_bytes(&path),
+            "{when}: the table changed the database"
+        );
+    };
+
+    check("plaintext");
+    // The gated step encrypts the file (no start does, SDS-AREQ14).
+    let (_escrow_dir, _backup, converted) = convert_with_gated_step(&daemon, &path);
+    assert!(
+        !ah_local_db::sqlite_file_is_plaintext(&path).expect("header"),
+        "{converted}"
+    );
+    check("encrypted");
+}
+
+/// A database without `imported_sessions` (one no import ever reached, or
+/// an older schema) gives no rows and a zero total; a missing file fails.
+#[test]
+fn the_import_census_of_a_database_without_imports_is_empty() {
+    let root = namespace_root();
+    let daemon = PrivateDaemon::new(root.path());
+    let path = root.path().join("bare.sqlite");
+    rusqlite::Connection::open(&path)
+        .and_then(|connection| connection.execute_batch("CREATE TABLE unrelated (id INTEGER)"))
+        .expect("create a database without imports");
+
+    let (ok, stdout, report) = census(&daemon, &path, true);
+    assert!(ok, "{report}");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+    assert_eq!(
+        parsed,
+        serde_json::json!({
+            "schema": "ah.server-import-census.v1",
+            "rows": [],
+            "total": {"sessions": 0, "native_bytes": 0},
+        }),
+        "{report}"
+    );
+
+    let (ok, _, report) = census(&daemon, &root.path().join("missing.sqlite"), true);
+    assert!(!ok, "a missing database fails\n{report}");
+    assert!(
+        !root.path().join("missing.sqlite").exists(),
+        "and is not created"
+    );
 }

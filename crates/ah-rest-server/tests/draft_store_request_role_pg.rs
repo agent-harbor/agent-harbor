@@ -2299,7 +2299,7 @@ fn timeline_task_request(org_id: &str, workspace: &std::path::Path) -> CreateTas
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: std::collections::HashMap::new(),
         webhooks: Vec::new(),
@@ -3220,6 +3220,7 @@ async fn feedback_delivery_store_uses_signed_request_role_transactions() {
     let store_a = FeedbackRequestStore::for_database(request_db, &org_a);
     let store_b = FeedbackRequestStore::for_database(request_db, &org_b);
     let params = |question: &str| CreateFeedbackRequestParams {
+        questions: None,
         task_id: "feedback-task-a".to_string(),
         feedback_type: FeedbackType::Question,
         question: question.to_string(),

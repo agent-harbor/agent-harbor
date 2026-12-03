@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3 launch flags and M4 REST and hub in parallel, then M5 CLI resolution, display and rename; tell tmux-ah-buttons the commit that ships --name.
-  :last_updated: 2026-11-06
+  :next_steps: M5 CLI handle resolution (session_id_resolve) and CreateTaskRequest name/replace; M7 configured scopes.
+  :last_updated: 2026-12-01
   :current_milestone: M5
   :END:
 
@@ -280,14 +280,14 @@
 
 ** M5: CLI resolution, display and rename (SH-AREQ6, SH-AREQ7, SH-AREQ8)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M3, M4
    :END:
 
 *** Deliverables
     - [ ] session_id_resolve: handles resolved through the resolve route, before id prefixes
-    - [ ] ah session list NAME column and --name filter; ah session show Name and handle history
-    - [ ] ah session rename and PATCH /sessions/{id} name
+    - [ ] ah session list NAME column and --name filter; ah session show Name and handle history (NAME column, Name and the Names: history done; the --name filter is not)
+    - [x] ah session rename and PATCH /sessions/{id} name; a daemon's re-registration carries a rename to the hub, which follows when the name is free there (operator, 2026-11-30: names match the fleet's tmux windows; ~/dotfiles bin/tmux-ah-rename renames on after-rename-window)
     - [ ] CreateTaskRequest carries name and replace (the `ah task` and daemon-routed `ah session new` path); M4 put them on CreateSessionRequest only, because CreateTaskRequest has about 150 exhaustive struct literals across eight crates
 
 *** Verification
@@ -305,26 +305,34 @@
       file: crates/ah-cli/src/session_cmd.rs
     - test_name: sh_areq6_show_prints_the_handle_history
       description: show prints the handle history from the hub
-      status: pending
+      status: passing
       file: crates/ah-cli/src/session_cmd.rs
     - test_name: sh_areq8_rename_moves_the_handle
       description: rename changes the name, keeps the old one in history, and refuses a held name
-      status: pending
+      status: passing
       file: crates/ah-rest-server/tests/session_handles.rs
+    - test_name: sh_areq8_reregistration_carries_a_rename_to_the_hub
+      description: A daemon's re-registration with a new name renames the session on the hub; a held name or a superseded session keeps its name
+      status: passing
+      file: crates/ah-rest-server/tests/session_handles.rs
+    - test_name: sh_areq8_rename_parses_and_refuses_an_invalid_name
+      description: ah session rename takes a session or handle and a name, and refuses an invalid name before any request
+      status: passing
+      file: crates/ah-cli/src/session_cmd.rs
 
 ** M6: TUI display (SH-AREQ6)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M4
    :END:
 
 *** Deliverables
-    - [ ] The TUI dashboard names each session by its handle
+    - [x] The TUI dashboard names each session by its handle
 
 *** Verification
     - test_name: sh_areq6_tui_dashboard_shows_the_handle
       description: A dashboard render of a named session shows host:name
-      status: pending
+      status: passing
       file: crates/ah-tui
 
 ** M7: Configured scopes (SH-AREQ4)

@@ -123,6 +123,10 @@ struct SchedulerState {
     observing: BTreeMap<RemoteRef, Option<String>>,
     /// Connectivity failures awaiting the offline verdict.
     pending: Vec<PendingFailure>,
+    /// Rounds that have left `observing` and whose result is being written
+    /// to the store: still running, as far as [`FetcherService::settle`] is
+    /// concerned, so a caller that settles reads the recorded model.
+    recording: usize,
     nudged: BTreeMap<RemoteRef, Instant>,
     /// Remotes whose round could not even start (an internal error), kept
     /// out until their interval passes rather than retried every pass.
@@ -189,7 +193,7 @@ impl FetcherService {
         source: Arc<dyn RepositorySetSource>,
         config: FetcherConfig,
     ) -> anyhow::Result<Arc<Self>> {
-        let home = fetcher.base_runner().base_var("HOME").map(std::path::PathBuf::from);
+        let home = fetcher.environment_var("HOME").map(std::path::PathBuf::from);
         let exclusions = Exclusions::new(&config.exclude, home.as_deref())?;
         Ok(Arc::new(Self {
             fetcher,
@@ -251,7 +255,7 @@ impl FetcherService {
     /// Whether no round is running or awaiting its verdict.
     pub fn is_idle(&self) -> bool {
         let state = self.lock();
-        state.observing.is_empty() && state.pending.is_empty()
+        state.observing.is_empty() && state.pending.is_empty() && state.recording == 0
     }
 
     /// Wait until no round is running or awaiting its verdict, at most
@@ -400,6 +404,9 @@ impl FetcherService {
         }
         let then = {
             let mut state = self.lock();
+            // Counted before `observing` lets the round go, so the round is
+            // never idle between the two; released after the match below.
+            state.recording += 1;
             let host = state.observing.remove(&key).flatten();
             let network = state.set.get(&key).is_some_and(|member| member.network);
             if network && observation.is_connectivity_failure() {
@@ -478,6 +485,8 @@ impl FetcherService {
                 }
             }
         }
+        let mut state = self.lock();
+        state.recording = state.recording.saturating_sub(1);
     }
 
     /// Record, as ordinary failures, connectivity failures that waited a

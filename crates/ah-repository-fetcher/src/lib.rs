@@ -40,18 +40,24 @@
 //!   subscriptions, and [`MirrorReader`] for read-only Git in a mirror, with a
 //!   checkout as a transient alternate; [`keeps`] retains commits a consumer
 //!   needs (copying one from a checkout) and records consumers' interest.
+//! * [`credentials`] is how a multi-tenant fetcher fetches a tenant's
+//!   private remote with that tenant's own credential reference
+//!   ([`RemoteCredentials`], served by the server's credential store), and
+//!   with no other.
 //! * [`config`] is the typed `[repository-fetcher]` section
 //!   ([`FetcherConfig`]) with the approved defaults, including which mirror
 //!   location to use ([`MirrorLocationChoice`]).
 //!
-//! RSF-M1 is delivered in stages: this crate has the first three (Git,
-//! mirrors, rounds, the model; the repository set, scheduler, interests,
-//! retained commits and the consumer API; the Reprobuild clone-cache
-//! location). Reading the configuration keys follows.
+//! RSF-M1 built the fetcher and its daemon wiring; RSF-M2 adds the
+//! multi-tenant mode's per-tenant credentials and the reader relations
+//! ([`MirrorReader::ahead_behind`], [`MirrorReader::contains`]) and makes
+//! every Git process of a multi-tenant fetcher anonymous, its local reads
+//! and writes included.
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 pub mod config;
+pub mod credentials;
 pub mod egress;
 mod fetcher;
 pub mod git;
@@ -65,6 +71,7 @@ pub mod scheduler;
 pub mod set;
 
 pub use config::{FetcherConfig, MirrorLocationChoice};
+pub use credentials::{CredentialUnavailable, RemoteCredentials, ServedCredential};
 pub use egress::{Egress, FETCH_ALLOW_KEY, MIN_PINNING_GIT, RemoteTarget};
 pub use fetcher::{
     BranchChange, Change, FetcherSettings, RemoteChanged, RemoteSpec, RemoteStatusChanged,

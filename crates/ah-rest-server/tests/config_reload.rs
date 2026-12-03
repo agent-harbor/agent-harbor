@@ -21,9 +21,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ah_extensions as ah_extras;
-use ah_extras::fragment::{self, ExtrasFragment};
-use ah_extras::{PublisherIdentity, Registry, load_extra};
+use ah_extensions::fragment::{self, ExtensionsFragment};
+use ah_extensions::{PublisherIdentity, Registry, load_extension};
 use ah_local_db::{
     AuditEventFilter, AuditEventStore, ConfigFragmentsStore, FragmentScope, NewConfigFragment,
     TenantContext,
@@ -128,7 +127,7 @@ fn publish_extra(market: &Path, publisher: &PublisherIdentity, name: &str, versi
     let registry = Registry::new(market);
     let src = market.parent().unwrap().join(format!("{name}-{version}-src"));
     write_plain_extra(&src, name, version);
-    registry.publish(&load_extra(&src).unwrap(), &src, publisher).unwrap();
+    registry.publish(&load_extension(&src).unwrap(), &src, publisher).unwrap();
 }
 
 /// Spawn the mock REST server, returning its base URL, the join handle, and a
@@ -489,7 +488,7 @@ async fn verify_config_reload_marketplace_subsystem_rescans_and_diffs() {
     // An org has figma-wireframing enabled in its `extensions` fragment (EX11).
     let org_id = TenantContext::default().org_id().as_str().to_string();
     let store = ConfigFragmentsStore::new(state.db.pool());
-    let mut frag = ExtrasFragment::new();
+    let mut frag = ExtensionsFragment::new();
     frag.set_enabled("figma-wireframing", true);
     let (document, enforced) = frag.into_parts();
     store
