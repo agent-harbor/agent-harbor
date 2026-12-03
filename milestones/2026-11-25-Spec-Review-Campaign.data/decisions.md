@@ -1,4 +1,4 @@
-<!-- cspell:ignore thier CPATH -->
+<!-- cspell:ignore thier CPATH uninjectable -->
 
 <!-- cspell:words Qubes decentralised dockable -->
 
@@ -366,3 +366,8 @@ turns the new files into review bundles afterwards.
 - 2026-12-03 — Q-1013: once a production release ships, every released build's local SQLite stores move only by forward migrations.
 - 2026-12-03 — Q-1014: platform's issues move to their own pm repository, not agent-harbor-pm (not the recommendation).
 - 2026-12-03 — Q-1015: the recorder issues no internal calls at hook depth after bootstrap, so the recorder-internal band goes; stub-page placement stays open.
+<!-- cspell:ignore thier -->
+- 2026-11-30 — Q-615: an io-mon-monitored process that dies by a signal grades the capture incomplete (event loss); accepted cost: lost cache hits for tools that kill their helpers, and battery D run A's expectation changes. (superseded 2026-12-03 by Q-1016)
+- 2026-12-03 — Q-1016 (supersedes Q-615): the io-mon shim sets a per-thread in-flight word in shared memory around each hooked call; a death with the word set is event loss, and a death by signal alone is not.
+- 2026-12-03 — Q-1134: a trace embeds each active filter file as `filters/<sha256>` (how filters apply to memory recorders is being researched).
+- 2026-12-03 — Q-1135: `ct shell` uses instruction-0 injection to see every build child; uninjectable macOS binaries (hardened runtime without get-task-allow) are reported as uninstrumented.

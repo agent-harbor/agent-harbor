@@ -1,4 +1,4 @@
-<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage IIRC cachable implemened Decentralised ROSHM ROSMCAT ROSMOB chaind decentralised shuold thier superadmin superadmin's CPATH CPLUS Solana configurably getentropy getrlimit -->
+<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage IIRC cachable implemened Decentralised ROSHM ROSMCAT ROSMOB chaind decentralised shuold thier superadmin superadmin's CPATH CPLUS Solana configurably getentropy getrlimit neccessary recrator -->
 
 <!-- cspell:words omnibox -->
 
@@ -240,6 +240,8 @@ See each Q file for the owner and the evidence.
   > A generation update is a transaction: B is prepared and read back, sealed alongside A for B's predicted PCR values, published as pending-boot and confirmed after a healthy boot. A candidate boots a bounded number of times before the last confirmed generation is selected again. A one-way migration marks its generation as the rollback floor; rollback below it needs a snapshot taken before the migration.
 
 ### Q-615 — a monitored process killed by a signal is event loss (2026-11-30)
+
+**Superseded 2026-12-03 by Q-1016** (the in-flight word); do not apply this entry.
 
 - Decision: not the recommendation. Any monitored process that dies by a signal grades the capture incomplete; this
   closes the window between the real call returning and the record reaching shared memory, at no hot-path cost.
@@ -2446,3 +2448,60 @@ overrides; a change re-prompts). Define it in Workspace-Settings-Files.md beside
   > After bootstrap the recorder issues no system call at hook depth whose result replay would have to serve: what it
   > needs is obtained before the bootstrap capture and lives in the reserved region. There is no recorder-internal
   > band.
+
+### Q-1016 — the in-flight word replaces "death by signal is loss" (2026-12-03; supersedes Q-615)
+
+- Decision: the shim sets a per-thread in-flight word in shared memory (consumer-owned, so it survives the producer)
+  before each hooked call and clears it after the event is published. A producer that died with its word set means
+  event loss for the capture, graded by the loss-class contract (a lost write is Level 2). A death by signal alone
+  is not loss: a tool that kills its own helpers keeps its cache hits when no word was left set. Cost: two stores
+  per hooked call.
+- Supersedes the Q-615 entry above (2026-11-30, "any death by signal is loss"); its drafted residual wording is not to
+  be applied. io-mon's strict expected-failure test `e727c97`
+  (`tests/linux/test_io_mon_kill_after_mutation_before_publish.nim`) stays the fix's test; io-mon's real-build
+  oracle (battery D run A) keeps its current expectation.
+- Applies to: io-mon `spec/io-mon-Lossless-Event-Capture.md` § the residual (lines 91-111), `spec/Monitor-Loss-Path-
+Invalidation.md` (a loss-class row for a set in-flight word), the shim, the final merge, the reprobuild LF-7 record,
+  inbox `ed028/N1`.
+- Drafted wording (replaces the residual paragraph, "The residual is a producer killed after the real call returns
+  ... The detection mechanism is not yet chosen"):
+
+  > Each hooked thread holds an in-flight word in consumer-owned shared memory, set before the real call and cleared
+  > after the event is published. The final merge treats a word left set by a dead producer as event loss of the
+  > class named in §"Contract For Future Loss Classes" (a lost write is Level 2). A producer that dies by a signal
+  > with no word set has lost nothing, and its capture is graded on what it published.
+
+### Q-1134 — a trace embeds its active filter files (2026-12-03)
+
+- Decision: option A. The recorder stores each active filter file's bytes, unchanged, as `filters/<sha256>`, and
+  tooling checks each against its hash.
+- **Open:** the operator asked "Are trace filters relevant only for materialized traces? I don't see how they could
+  work for a memory recrator such as RR or MCR"; a fork is researching it. The session waits for that answer before
+  extending the rule to memory recorders.
+- Applies to: trace-format-spec § 7 (the filter provenance fields) and § 2 (out of scope), `internal-files.md`
+  (the `filters/<sha256>` member); gap plan: a trace-format-spec issue and a codetracer-pm milestone item per Tier-2
+  recorder (Python first, TF-M6).
+- Drafted wording (§ 7, after the field list, from `Q-1134.md`):
+
+  > The recorder also stores each active filter file's bytes, unchanged, in the member `filters/<sha256>`
+  > (`internal-files.md`). Tooling audits a trace from those members, and checks each against its `sha256`.
+
+### Q-1135 — `ct shell` uses instruction-0 injection (2026-12-03)
+
+- Decision (operator: "Use the i0 approach. I guess it would be problematic on a mac where most executable lack the debugging entitlement neccessary for i0"): `ct shell` reaches every build child through the instruction-0 injection already built for
+  the recorder (`MCR-Linux-Instruction0.md`, nim-stackable-hooks `platform-primitives.md`): it works for statically
+  linked launchers and raw `execve` as well, with no dynamic loader needed. What is missing is applying it to every
+  child of the shell's command.
+- **macOS limit (for the session to verify):** a binary signed with the hardened runtime and without the
+  `get-task-allow` entitlement cannot be injected at its first instruction, which covers most system and many
+  third-party binaries. The session states the exact scope (SIP-protected binaries, hardened-runtime binaries) and the
+  fallback: a child that cannot be injected is reported by name as not instrumented, never silently skipped.
+- Applies to: codetracer-pm's `ct shell` spec (§ 1, § 2.2, § 3: the feature is unbuilt), `MCR-Linux-Instruction0.md`,
+  the macOS `--attach=instruction0` path; gap plan: a codetracer-pm milestone with per-platform acceptance tests.
+- Drafted wording (§ 1 and § 2.2):
+
+  > `ct shell` instruments every process its command starts by injecting the recorder at the process's first
+  > instruction (instruction-0 injection), whether the launcher is dynamically or statically linked and whether it
+  > starts the child through `execve`, `posix_spawn` or a raw system call. On macOS a binary that refuses injection
+  > (hardened runtime without `get-task-allow`) is not instrumented; at the end of each command the shell lists every
+  > such process by path.
