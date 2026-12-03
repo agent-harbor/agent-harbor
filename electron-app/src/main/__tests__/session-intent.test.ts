@@ -17,6 +17,7 @@ import type { Intent } from '../intent-resolver';
 import type { AhRun, AhRunner } from '../tui-delivery';
 import {
   deliverSessionIntent,
+  fallbackRoute,
   readSessionIntentDelivery,
   readSessionPopupPolicy,
   sessionIntentArgs,
@@ -83,6 +84,32 @@ test.describe('the task page a session intent falls back to', () => {
   test('an account switch opens the account panel', () => {
     expect(taskPageRoute({ form: 'account.switch', session: SESSION })).toBe(
       `/tasks/${SESSION}?panel=account`,
+    );
+  });
+});
+
+test.describe('the fallback of a session intent', () => {
+  // Intents.md (Does) and Handling-AH-URL-Scheme.md (No viewer): with no live viewer
+  // the app opens the session's task page at its panel; a delivered intent opens nothing.
+  test('no viewer opens the task page at the panel the popup names', () => {
+    expect(fallbackRoute(popup('cost'), { kind: 'no-viewer' })).toBe(
+      `/tasks/${SESSION}?panel=cost`,
+    );
+    expect(fallbackRoute(popup('context'), { kind: 'no-viewer' })).toBe(
+      `/tasks/${SESSION}?panel=context`,
+    );
+    expect(fallbackRoute({ form: 'account.switch', session: SESSION }, { kind: 'no-viewer' })).toBe(
+      `/tasks/${SESSION}?panel=account`,
+    );
+  });
+
+  test('a delivered intent opens no page', () => {
+    expect(fallbackRoute(popup('cost'), { kind: 'delivered' })).toBeNull();
+  });
+
+  test('a failed delivery falls back to the task page as well', () => {
+    expect(fallbackRoute(popup('cost'), { kind: 'failed', reason: 'ah is missing' })).toBe(
+      `/tasks/${SESSION}?panel=cost`,
     );
   });
 });

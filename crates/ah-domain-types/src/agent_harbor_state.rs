@@ -354,6 +354,20 @@ pub const AGENT_SANDBOX_ENV: &str = "AH_AGENT_SANDBOX";
 /// The value of [`AGENT_SANDBOX_ENV`] in a sandboxed workload.
 pub const AGENT_SANDBOX_ENV_VALUE: &str = "1";
 
+/// Mark the environment `env` of a sandboxed workload with
+/// [`AGENT_SANDBOX_ENV`]` = `[`AGENT_SANDBOX_ENV_VALUE`]: every earlier
+/// spelling of the variable (an inherited `0`, a value pushed by an earlier
+/// step; compared case-insensitively, as Windows does) is removed and the
+/// marker is appended last, so a launcher that applies `env` in order ends
+/// with the marker set. A launcher calls this after its last change to `env`.
+pub fn mark_agent_sandbox_env(env: &mut Vec<(String, String)>) {
+    env.retain(|(name, _)| !name.eq_ignore_ascii_case(AGENT_SANDBOX_ENV));
+    env.push((
+        AGENT_SANDBOX_ENV.to_string(),
+        AGENT_SANDBOX_ENV_VALUE.to_string(),
+    ));
+}
+
 /// The directory, beside the daemon database, holding the approver credential
 /// of the Department SaaS connector proposals
 /// (`ah_extensions::proposal::ApproverCredentialDir`).
@@ -1006,6 +1020,40 @@ pub fn agent_harbor_protected_config(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    /// The marker replaces every earlier spelling (an inherited `0`, a
+    /// lower-case duplicate) and ends the list, so a launcher that applies
+    /// the list in order leaves `AH_AGENT_SANDBOX=1`.
+    #[test]
+    fn the_sandbox_marker_replaces_earlier_values_and_comes_last() {
+        let mut env = vec![
+            ("PATH".to_string(), "/bin".to_string()),
+            (AGENT_SANDBOX_ENV.to_string(), "0".to_string()),
+            ("ah_agent_sandbox".to_string(), String::new()),
+            ("HOME".to_string(), "/h".to_string()),
+        ];
+        mark_agent_sandbox_env(&mut env);
+        assert_eq!(
+            env,
+            vec![
+                ("PATH".to_string(), "/bin".to_string()),
+                ("HOME".to_string(), "/h".to_string()),
+                (
+                    AGENT_SANDBOX_ENV.to_string(),
+                    AGENT_SANDBOX_ENV_VALUE.to_string()
+                ),
+            ]
+        );
+        let mut empty = Vec::new();
+        mark_agent_sandbox_env(&mut empty);
+        assert_eq!(
+            empty,
+            vec![(
+                AGENT_SANDBOX_ENV.to_string(),
+                AGENT_SANDBOX_ENV_VALUE.to_string()
+            )]
+        );
+    }
 
     fn env_of(pairs: &[(&str, &str)]) -> HashMap<String, OsString> {
         pairs.iter().map(|(k, v)| ((*k).to_string(), OsString::from(v))).collect()

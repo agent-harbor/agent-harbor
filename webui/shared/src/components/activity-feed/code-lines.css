@@ -90,7 +90,7 @@
 }
 
 .af-code-scroll:focus-visible {
-  outline: 2px solid var(--border-focus, var(--brand-primary));
+  outline: var(--focus-ring-width) solid var(--border-active);
   outline-offset: 1px;
   border-radius: 2px;
 }

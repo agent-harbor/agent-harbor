@@ -1988,13 +1988,20 @@ pub async fn account_limit_history(
         return Ok(Json(history.into_inner()));
     }
     let now = now_ms();
-    let mut history = read_account_limit_history(
-        state.db.pool(),
-        state.config.credential_registry.as_ref(),
+    // Production 0.6.18 HF8: the accounts from the in-memory view (as the list
+    // answers) and the page on the read pool. Read from the store, the
+    // accounts took six main-pool connections one after another and the page
+    // a seventh; behind a busy main pool they outlasted the client, which
+    // gave up after 60 s, so the read never completed.
+    let accounts = read_accounts(&state, tenant.org_id().as_str()).await?;
+    let mut history = history_from(
+        state.db.read_pool(),
+        &accounts,
         tenant.org_id().as_str(),
         &account_id,
         &query,
         now,
+        None,
     )
     .await?;
     history.view = Some(answering.own_store_view(now));
@@ -2094,6 +2101,27 @@ async fn read_history_of(
     now_ms: i64,
     own_device: Option<&str>,
 ) -> ServerResult<ah_rest_api_contract::AccountLimitHistory> {
+    // Validated before the store is read, as before.
+    validated_history_query(query)?;
+    let accounts = read_accounts_from(pool, registry, org_id, None).await?;
+    history_from(
+        pool, &accounts, org_id, account_id, query, now_ms, own_device,
+    )
+    .await
+}
+
+/// [`read_history_of`] once `accounts` (the caller's, from the store or the
+/// in-memory view) are known: the page of `account_id`'s window, read on
+/// `pool`.
+async fn history_from(
+    pool: &AnyPool,
+    accounts: &BTreeMap<String, AccountRows>,
+    org_id: &str,
+    account_id: &str,
+    query: &ah_rest_api_contract::AccountLimitHistoryQuery,
+    now_ms: i64,
+    own_device: Option<&str>,
+) -> ServerResult<ah_rest_api_contract::AccountLimitHistory> {
     use ah_rest_api_contract::{AccountLimitHistory, AccountLimitHistoryRow};
     let HistoryRequest {
         window_kind,
@@ -2101,7 +2129,6 @@ async fn read_history_of(
         until,
     } = validated_history_query(query)?;
     let scope = query.scope.clone().unwrap_or_default();
-    let accounts = read_accounts_from(pool, registry, org_id, None).await?;
     if !accounts.contains_key(account_id) {
         return Err(ServerError::NotFound(
             ACCOUNT_LIMITS_NO_SUCH_ACCOUNT.to_string(),
@@ -2772,6 +2799,269 @@ mod tests {
             targeted + 1,
             "one targeted rebuild, theirs"
         );
+    }
+
+    /// Production 0.6.18 HF8: `GET /account-limits/{account}/history` takes no
+    /// main-pool connection. Its account check reads the in-memory view and its
+    /// page the read pool. Read from the store, the check took six main-pool
+    /// connections and the page a seventh; behind a busy main pool, on
+    /// production, the read outlasted its client's 60 s and never completed.
+    ///
+    /// With every main-pool connection held, a history read (limit 5000, as
+    /// the proxy asks) answers within 2 s.
+    ///
+    /// Revert check: read the accounts from the store and the page on the main
+    /// pool (as before), and the read waits for a connection past the bound.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn a_history_read_takes_no_main_pool_connection() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = crate::ServerConfig {
+            database_path: temp.path().join("daemon.sqlite").to_string_lossy().to_string(),
+            ..crate::ServerConfig::default()
+        };
+        let deps = Box::pin(crate::dependencies::DefaultServerDependencies::new_read_only(config))
+            .await
+            .expect("dependencies");
+        let (state, _aborts) = deps.into_state_with_abort_handles();
+        let at = now_ms() - 60_000;
+        let observation = ah_account_limits::WindowObservation {
+            values: WindowValues {
+                account_id: "claude:work-a".to_string(),
+                agent: "claude".to_string(),
+                limit_provider: LimitProvider::Anthropic,
+                window_kind: WindowKind::Rolling5h,
+                scope: String::new(),
+                label: None,
+                used_percent: Some(20.0),
+                used: None,
+                limit_value: None,
+                unit: None,
+                status: WindowStatus::Ok,
+                reset_at_ms: Some(at + 3_600_000),
+                window_seconds: Some(18_000),
+                observed_at_ms: at,
+                source: ah_account_limits::LimitSource::ProxyHeader,
+                source_detail: None,
+                device_id: "dev-hf8".to_string(),
+                observation_id: ah_account_limits::ObservationId::generate(at),
+            },
+            observed_at_raw_ms: at,
+            reset_basis: ah_account_limits::ResetBasis::Absolute,
+        };
+        AccountLimitStore::for_database(&state.db)
+            .record_observation(ah_local_db::DEFAULT_TENANT_ID, &observation, None, at)
+            .await
+            .expect("record a reading");
+        // The view warm, as on a running hub (its first build reads the store).
+        read_accounts(&state, ah_local_db::DEFAULT_TENANT_ID).await.expect("the view");
+        assert!(
+            !std::ptr::eq(state.db.pool(), state.db.read_pool()),
+            "a file database has a read pool of its own"
+        );
+
+        let pool = state.db.pool();
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.expect("a main-pool connection"));
+        }
+        let query = ah_rest_api_contract::AccountLimitHistoryQuery {
+            window_kind: Some("rolling_5h".to_string()),
+            limit: Some(5000),
+            ..Default::default()
+        };
+        let history = tokio::time::timeout(
+            Duration::from_secs(2),
+            account_limit_history(
+                Extension(TenantContext::default()),
+                State(state.clone()),
+                Path("claude:work-a".to_string()),
+                Query(query),
+                Query(AccountLimitsViewQuery::default()),
+            ),
+        )
+        .await
+        .expect("the history answers with the main pool held")
+        .expect("the history");
+        drop(held);
+        assert_eq!(history.0.rows.len(), 1, "the one reading");
+        assert_eq!(history.0.rows[0].used_percent, Some(20.0));
+    }
+
+    /// One reading of `claude:work-a`'s 5 h window, observed at `at`, at
+    /// `used_percent` (equal readings are deduplicated out of history).
+    fn wal_reading(at: i64, used_percent: f64) -> ah_account_limits::WindowObservation {
+        ah_account_limits::WindowObservation {
+            values: WindowValues {
+                account_id: "claude:work-a".to_string(),
+                agent: "claude".to_string(),
+                limit_provider: LimitProvider::Anthropic,
+                window_kind: WindowKind::Rolling5h,
+                scope: String::new(),
+                label: None,
+                used_percent: Some(used_percent),
+                used: None,
+                limit_value: None,
+                unit: None,
+                status: WindowStatus::Ok,
+                reset_at_ms: Some(at + 3_600_000),
+                window_seconds: Some(18_000),
+                observed_at_ms: at,
+                source: ah_account_limits::LimitSource::ProxyHeader,
+                source_detail: None,
+                device_id: "dev-wal".to_string(),
+                observation_id: ah_account_limits::ObservationId::generate(at),
+            },
+            observed_at_raw_ms: at,
+            reset_basis: ah_account_limits::ResetBasis::Absolute,
+        }
+    }
+
+    /// `PRAGMA wal_checkpoint(PASSIVE)` on a main-pool connection: (busy,
+    /// WAL frames, frames checkpointed).
+    async fn passive_checkpoint(state: &AppState) -> (i64, i64, i64) {
+        let row = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+            .fetch_one(state.db.pool())
+            .await
+            .expect("a checkpoint");
+        use sqlx::Row as _;
+        (row.get(0), row.get(1), row.get(2))
+    }
+
+    /// Production 0.6.18 (lane2's WAL lead: a WAL growing ~6 MB/min that
+    /// checkpoints never reset, the mark of a read held open): history reads
+    /// abandoned mid-flight, and the freshness probe's side connection
+    /// (HF9), leave no reader on the WAL. After them and a write, a passive
+    /// checkpoint on another connection checkpoints every frame (busy 0).
+    ///
+    /// The history page is a `fetch_all` on the read pool. Its rows outnumber
+    /// the row channel (50), so an abandoned read stops with its statement
+    /// mid-step; sqlx resets the statement when the worker's next send finds
+    /// the reader gone (`ExecuteIter`'s drop), which ends the read.
+    ///
+    /// Control (the check can see a pinned WAL): a read stream held open after
+    /// its first row, then a write: the checkpoint stops short of the log, and
+    /// once the stream is dropped it checkpoints everything.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn abandoned_history_reads_leave_no_reader_on_the_wal() {
+        use futures::StreamExt as _;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = crate::ServerConfig {
+            database_path: temp.path().join("daemon.sqlite").to_string_lossy().to_string(),
+            ..crate::ServerConfig::default()
+        };
+        let deps = Box::pin(crate::dependencies::DefaultServerDependencies::new_read_only(config))
+            .await
+            .expect("dependencies");
+        let (state, _aborts) = deps.into_state_with_abort_handles();
+        let store = AccountLimitStore::for_database(&state.db);
+        let start = now_ms() - 3_600_000;
+        for n in 0..600 {
+            store
+                .record_observation(
+                    ah_local_db::DEFAULT_TENANT_ID,
+                    &wal_reading(start + n, n as f64 / 10.0),
+                    None,
+                    start + n,
+                )
+                .await
+                .expect("record a reading");
+        }
+        read_accounts(&state, ah_local_db::DEFAULT_TENANT_ID).await.expect("the view");
+        let query = || ah_rest_api_contract::AccountLimitHistoryQuery {
+            window_kind: Some("rolling_5h".to_string()),
+            limit: Some(5000),
+            ..Default::default()
+        };
+        let read = |state: AppState| {
+            account_limit_history(
+                Extension(TenantContext::default()),
+                State(state),
+                Path("claude:work-a".to_string()),
+                Query(query()),
+                Query(AccountLimitsViewQuery::default()),
+            )
+        };
+        // The premise: a whole read returns every row.
+        let whole = read(state.clone()).await.expect("the history");
+        assert_eq!(whole.0.rows.len(), 600);
+
+        // Abandoned at spread-out points: some before, some inside the page.
+        let mut abandoned = 0;
+        for step in 1..=40u64 {
+            let cut = Duration::from_micros(step * 250);
+            if tokio::time::timeout(cut, read(state.clone())).await.is_err() {
+                abandoned += 1;
+            }
+        }
+        assert!(
+            abandoned >= 10,
+            "the premise: reads were abandoned ({abandoned})"
+        );
+        // The probe's side connection, as its every tick reads.
+        let view = crate::account_limits::view::AccountLimitsView::default();
+        view.read_data_version(&state.db).await.expect("the probe reads");
+
+        // A write after them: no reader may hold a snapshot from before it.
+        let at = start + 10_000;
+        store
+            .record_observation(
+                ah_local_db::DEFAULT_TENANT_ID,
+                &wal_reading(at, 99.0),
+                None,
+                at,
+            )
+            .await
+            .expect("a write");
+        // An abandoned read ends at its worker's next send: within a moment.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let (busy, log, done) = loop {
+            let (busy, log, done) = passive_checkpoint(&state).await;
+            if (busy == 0 && log == done) || std::time::Instant::now() > deadline {
+                break (busy, log, done);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(log > 0, "the database is in WAL mode ({log})");
+        assert_eq!(
+            (busy, done),
+            (0, log),
+            "every frame checkpointed: no reader pins the WAL"
+        );
+
+        // The control: a reader held open pins the frames written after it.
+        let mut held = sqlx::query("SELECT observation_id FROM account_limit_observations")
+            .fetch(state.db.read_pool());
+        held.next().await.expect("a row").expect("the row");
+        let at = start + 20_000;
+        store
+            .record_observation(
+                ah_local_db::DEFAULT_TENANT_ID,
+                &wal_reading(at, 98.0),
+                None,
+                at,
+            )
+            .await
+            .expect("a write under the held reader");
+        let (_, log, done) = passive_checkpoint(&state).await;
+        assert!(
+            done < log,
+            "the control: a held reader stops the checkpoint ({done} of {log})"
+        );
+        drop(held);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (busy, log, done) = passive_checkpoint(&state).await;
+            if busy == 0 && log == done {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "released: {done} of {log}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 

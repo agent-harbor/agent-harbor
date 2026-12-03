@@ -1,0 +1,170 @@
+#+TITLE: The remote proxy's limit-observation buffer stays full against a slow hub and drops the oldest observations, logged only at debug level
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: the fleet's remote proxy on macbook-2012 at pin 25.3 and the 25.3 hub (slow since 2026-12-01 01:47:58Z), hour 12:00-13:00Z; source read at agent-harbor 09350453ef20
+  :area: crates/llm-api-proxy/src/account_limits.rs (IngestBufferSink: INGEST_BUFFER_CAPACITY, push, flush, record), crates/llm-api-proxy/src/main.rs (serve-remote's sink (c)), crates/llm-api-proxy/src/remote/usage_feed.rs (compared: the usage feed did not drop)
+  :spec: specs/Account-Limits-Dashboard.md AL17 (sink (c): serve-remote reports every proxied response's windows to the hub); specs/Loss-Metrics.md LOSS-AREQ1 (the loss counters read that history); specs/LLM-Request-Capture.md LRC-AREQ1 (usage records, for comparison)
+  :owner: selection-and-accounts (proxy side); the hub side goes to agent-upgrades and hub-perf-lead through the selection-and-accounts manager
+  :END:
+
+* Observed
+
+  In the hour 2026-12-01 12:00-13:00Z, measured with
+  =scripts/proxy_usage_coverage.py= (milestone LSM8, D11) against the fleet's
+  Prometheus:
+
+  - =max_over_time(sum(ah_llm_proxy_ingest_buffer_entries)[1h:1m])= = 2,000
+    for the whole hour: the buffer at its bound;
+  - =sum(increase(ah_llm_proxy_ingest_dropped_total[1h]))= = 63;
+  - =sum(increase(ah_llm_proxy_ingest_rejected_total[1h]))= = 0.
+
+  The proxy's journal for the hour (181 lines) holds no line about the drops.
+
+  This was first reported to the manager as a backlog of the *usage* feed. It
+  is not: the three =ingest_*= families describe the account-limit
+  observations (=observability.rs=: "Limit observations waiting for the
+  server's ingest", "... dropped because the ingest buffer was full", "...
+  the server's ingest refused for good"). The usage feed exports no metric of
+  its own queue or backlog.
+
+* Expected
+
+  AL17 sink (c): =serve-remote= reports the limit windows of every response it
+  serves to the hub with its service token, and the hub's stored history is
+  what the selection's fleet view and the loss counters (LOSS-AREQ1) read. A
+  slow hub may delay observations; dropping them is allowed only past the
+  stated bound, and a drop must be visible to an operator where it happens.
+  The spec does not say how long the bound must cover, or at which level a
+  drop is logged: _Not specified. Proposed:_ the bound covers at least the
+  hub outage the usage feed covers (its backlog: 32,768 items or 32 MiB,
+  re-posted with back-off), and the first drop of an episode is logged at
+  warn level, as the usage feed logs a full queue.
+
+* Cause (read from the code, not reproduced)
+
+  Which counter dropped: =IngestBufferSink=, the limit-observation sink
+  =serve-remote= builds in =main.rs= (around line 2494) with
+  =INGEST_BUFFER_CAPACITY= = 2,000 (=account_limits.rs:281=). It is neither of
+  the usage feed's bounds: the usage queue is =USAGE_QUEUE_CAPACITY= = 4,096
+  (=usage_feed.rs:79=) and its backlog 32,768 items / 32 MiB.
+
+  How it drops:
+
+  - =IngestBufferSink::push= appends a response's observations and, past
+    2,000, drops the oldest and counts them in =dropped=, which is
+    =ah_llm_proxy_ingest_dropped_total=. That line is logged at *debug* level
+    (=account_limits.rs= ~676, "the ingest buffer is full; dropped the oldest
+    observations"), so a production journal never shows it. This is drop
+    reason 2 of the three the manager listed (oldest past the bound), applied
+    to the limit buffer.
+  - Reason 3 (a final answer) did not happen: =ingest_rejected_total= did not
+    move, and a permanent refusal (=is_permanent_refusal=: a 4xx other than
+    408 and 429) is what increments it.
+  - Reason 1 (a full queue) does not exist for this sink: =record= pushes into
+    the bounded buffer directly.
+
+  Why it stays full: every proxied response calls =record=, which pushes and
+  then =flush=es. =flush= holds a tokio lock for one flush at a time and posts
+  batches of at most 500 until the buffer is empty. The post goes through the
+  proxy's =ServerClient=, whose timeout is =DEFAULT_SERVER_TIMEOUT= = 10 s
+  (=server_verifier.rs:64=). A post that fails or times out returns the error
+  (=self.poster.post(&body).await?=), keeps the batch, and waits for the next
+  response's =record= to try again. There is no back-off and no timer: retries
+  run at the rate of the traffic, each waiting its turn on the lock. Against a
+  hub that answers in more than 10 s, every flush fails and the buffer holds
+  its bound. The hypothesis that the slow 25.3 hub is the cause is
+  *unproven*. hub-perf-lead measured the hub's =POST /api/v1/llm-proxy/usage=
+  healthy from 11:57 to 14:08Z (30-140 accepted a minute, all 2xx, mean
+  0.1-0.3 s), but that is the usage route. This sink posts to =POST
+  /api/v1/account-limits/observations:batch=, whose timings for the hour are
+  not measured yet. Asked of hub-perf-lead: that route's latency and answers
+  for the hour. If it is healthy too, the cause is on the proxy side, for
+  example flushes that queue behind the lock on macbook-2012's loaded CPU, and
+  the next step is the proxy's per-flush timing.
+
+  The manager's three questions, for the proxy side:
+
+  - Does the sender back off and retry? The limit sink retries on the next
+    response and never backs off. The usage feed backs off from 1 s, doubling
+    to 30 s (=RetryPolicy=).
+  - How is the buffer bounded? By count only, 2,000 observations, kept in
+    memory. A restart loses it. The usage feed's backlog is also kept in
+    =usage-backlog.json=.
+  - Is a drop counted by a metric? Yes for the limit sink
+    (=ingest_dropped_total=, =ingest_rejected_total=), but logged only at
+    debug level. For the usage feed it is *not* counted by any exported
+    metric: =queue_dropped= and =backlog_dropped= are kept in
+    =UsageForwarder='s counters and appear only in logs (a full queue logs at
+    warn, at powers of two).
+
+  Can the usage feed's task stall while a post is in flight? No.
+  =UsageForwarder::post= (=usage_feed.rs:818-832=) selects on the post, the
+  queue's receiver and the spill timer, so it keeps taking items while a post
+  waits. The limit sink has no queue: each response's recording task waits on
+  the flush lock while another flush posts.
+
+  The usage feed did *not* drop in the hour: the journal holds 7 "posting
+  usage records to the server failed" lines (4 timed out, 3 connection
+  refused) and 4 "the Agent Harbor server answers usage posts again". There is
+  no "usage record queue full" line and no backlog drop.
+
+* Effect on the loss detector (crates/ah-credentials/src/unspent_loss.rs)
+
+  The detector groups a window's readings by reset time (=instances=,
+  ~:380-405) and reads three things from them. A dropped observation can
+  remove each one:
+
+  - the *first* reading that announces a new reset: a window ends early when
+    the next reset was first seen before its own reset (=advanced=, ~:428-432).
+    Without that reading the end moves to the reset time;
+  - the *last* reading before the end, which is =u_end=, and only if it is at
+    most =READING_FRESHNESS_MS= = 6 h old (:64, ~:476-481). Without it the
+    window's outcome becomes =unknown= (LOSS-INV1), or =u_end= comes from an
+    older reading and the loss is overstated;
+  - any reading with =limited= set (~:402, ~:488). Without them a limited
+    window becomes a =loss= or =spent=.
+
+  The buffer drops the oldest observation first, whatever it is, so under
+  sustained pressure it drops exactly the old instance's last readings and
+  the new instance's first ones around a reset.
+
+  Rates measured by the selection-and-accounts manager (Prometheus,
+  2026-12-01, local time): =increase(ah_llm_proxy_ingest_dropped_total[1h])=
+  was 0 from 09:16 to 13:16, then 48 (hour to 14:16), 901 (15:16) and 7,757
+  (16:16), 8,577 in all. =rejected= stayed 0 and the buffer stayed at 2,000.
+  Over the same hours the proxy's exchanges rose from 4.1k to 7.3k an hour.
+  hub-perf-lead measured =POST /api/v1/account-limits/observations:batch= for
+  12:00-13:00Z: 1,549 requests (~27 a minute), mean latency 1.83 s, 37% under
+  1 s, 9 over the proxy's 10 s timeout, no 5xx, 115 4xx. The route is shared
+  with the device daemons' sync push, and this sink's =rejected= is 0, so the
+  4xx are probably the daemons'. One flush at a time bounds this sink at
+  roughly 33 posts a minute at that latency, whatever the batch size. The
+  sink is therefore throughput-bound, not refused: LSM8 D14 sizes the fix.
+
+* What this changes in D11's reading
+
+  The hub's 12 exchange records for the hour against the proxy's ~5,650 are
+  not explained by the usage feed. hub-perf-lead's account: the hub's
+  =ProxyUsageBus= is in memory and emptied by each hub restart (about 6 on
+  2026-12-01). A record becomes durable only when a session's device recorder
+  reads it as an =llm_usage= event over =GET /sessions/{id}/events=. That is a
+  separate question for the LRC owner:
+  issues/2026-12-01-proxy-usage-records-are-lost-on-a-hub-restart-or-when-no-recorder-reads-them.org.
+
+* Possible direction (not decided)
+
+  - Give the limit sink the usage feed's behaviour: a back-off timer, a bound
+    that covers the same outage, the backlog kept across a restart, and a
+    warn line on the first drop of an episode.
+  - Export the usage feed's =queue_dropped= and =backlog_dropped= (and the
+    backlog size) as counters, so a usage drop is visible without the
+    journal.
+
+* Related
+
+  - issues/2026-11-17-the-remote-proxy-loses-usage-records-because-the-hubs-usage-post-outlasts-its-10-second-timeout.org (the usage feed; M2c)
+  - issues/2026-11-23-the-remote-proxy-drops-usage-records-when-the-hub-is-down-for-longer-than-its-fifteen-second-re-post-window.org (resolved by M2e: the usage backlog)
+  - milestones/2026-11-15-Loss-Metrics.milestones.org LSM8 (D9: the loss refresh against the same slow hub; D11: the comparison; D13: the session counts)

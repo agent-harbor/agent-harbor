@@ -270,7 +270,7 @@ fn push_actions(actions: &Value) -> Option<Value> {
             Some(json!({ "action": name, "title": title }))
         })
         .collect();
-    (!mapped.is_empty()).then(|| Value::Array(mapped))
+    (!mapped.is_empty()).then_some(Value::Array(mapped))
 }
 
 /// Build a notification's payload (`kind` `call` or `notification`),

@@ -240,8 +240,11 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
               <Show when={isLast() && !isEllipsis()}>
                 {/* The title takes up to 40rem (the operator, 2026-11-19: "increase the
                     maximum length of title in the breadcrumb significantly") and
-                    shrinks, truncating, only when the bar has no room for it. */}
-                <div class="relative flex min-w-0 flex-1 items-center gap-0.5 sm:flex-initial">
+                    shrinks, truncating, only when the bar has no room for it. On a
+                    touch screen it shrinks no further than its 44 px target, so the
+                    grown button does not spill over the next control
+                    (WebUI-PRD.md WUI-PHONE-AREQ1). */}
+                <div class="relative flex min-w-0 flex-1 items-center gap-0.5 sm:flex-initial pointer-coarse:min-w-[var(--touch-target)]">
                   {props.leading}
                   <button
                     ref={trigger}
@@ -485,7 +488,7 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
       <Show when={hiddenLeaves().length > 0 || showAll()}>
         <button
           type="button"
-          class={`${MORE_AGENTS_CLASS} max-lg:hidden hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand`}
+          class={`${MORE_AGENTS_CLASS} max-lg:hidden hover:text-heading focus-ring `}
           aria-expanded={showAll()}
           title={
             showAll()
@@ -529,7 +532,7 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
                   e.stopPropagation();
                   props.onToggleManagerPopup?.();
                 }}
-                class="flex h-4 w-4 cursor-pointer items-center justify-center rounded-full text-[var(--lane-7)] hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--lane-7)]"
+                class="flex h-4 w-4 cursor-pointer items-center justify-center rounded-full text-[var(--lane-7)] hover:text-primary focus-ring"
                 aria-label="Message Manager"
                 aria-expanded={props.isManagerPopupOpen ? 'true' : 'false'}
                 aria-haspopup="dialog"

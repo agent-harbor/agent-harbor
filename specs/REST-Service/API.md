@@ -3906,6 +3906,30 @@ Notes:
 - This endpoint is transport-parity with ACP `session/prompt`; IDE/TUI clients can use REST when ACP is unavailable.
 - Binary payloads are not supported; attach files via existing workspace/upload APIs and reference them from the text prompt.
 
+_Proposed amendment 2026-12-02 (Notes 743, 757, 764; finding (2) of a
+client's session-driving findings): a follow-up prompt to a session whose
+turn has ended._ A session created through `POST /api/v1/tasks` runs its
+agent for one turn (the one-turn launcher), so a later prompt resumes it.
+That failed in two ways. Its outcome was `accepted: false` with
+`stopReason: delivery_uncertain`, though nothing was uncertain:
+
+- **A finished launch still listed as running.** After the launcher exits,
+  the executor keeps the launch listed until a sweep that runs once a
+  second removes it, and the session already reads its end. A prompt in
+  that window was refused as "already running". From now on a resume waits
+  for a finished launch to be removed, for at most 10 s, and only a launch
+  that still runs refuses it.
+- **A generic ACP agent cannot be resumed.** The resume rebuilds the
+  agent's own session file from the recording, which only the agents with
+  a known session format have (`Unsupported agent type: Unknown("acp")`).
+  From now on, a session whose agent is a generic ACP agent is resumed with
+  ACP `session/load` of the agent's own session id, when the agent
+  advertised `loadSession` when the session started. The session records
+  both facts then. Otherwise the prompt is refused with
+  `stopReason: resume_unsupported`, and a `stopDetail` naming the agent and
+  the reason. It is never `delivery_uncertain`, which is kept for outcomes
+  that really are unknown.
+
 #### Read One Delivery
 
 - `GET /api/v1/sessions/{id}/delivery-operations/{operation_id}`
@@ -4260,7 +4284,7 @@ Query parameters for events endpoint:
 
 #### Session Lifecycle Feed (Federated-Remote-Daemon M2)
 
-- `GET /api/v1/session-lifecycle/events[?after=<cursor>]` (SSE) → every lifecycle change of the sessions the caller may list (same authentication and tenant/team scoping as `GET /api/v1/sessions`). A local daemon follows it per connected server to keep its index of remote sessions (`specs/Remote-Mode.md` §3.2).
+- `GET /api/v1/session-lifecycle/events[?after=<cursor>]` (SSE) → every lifecycle change of the sessions the caller may list (same authentication and tenant/team scoping as `GET /api/v1/sessions`). A local daemon follows it per connected server to keep its index of remote sessions (`specs/Remote-Mode.md` §3.2). The WebUI sidebar follows it too, instead of polling `GET /api/v1/sessions`: it reads the list once on show and on `resync` and applies each frame to its rows, and polls slowly only while the feed is unavailable; one browser tab holds the stream and relays it to the others (OBS-M16; [WebUI-PRD.md → WHOME-AREQ2](../WebUI-PRD.md#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-active-branches)).
 
 Frames:
 
@@ -5417,6 +5441,18 @@ gate stayed held. From now on:
   `question_not_held` or `no_recorder` when nothing took the answer.
 - Manager consent is unchanged: the act is deciding a permission, which
   needs `permissions`.
+
+_Proposed amendment 2026-12-02 (Note 743; finding (3) of a client's
+session-driving findings): one answer payload._ This route answered a
+feedback request (a numeric `{requestId}`) with the task route's keys,
+`selectedOptions` and `confirmed`, and a parked question with `optionIds`
+and `confirm`. A client had to know which kind of request it held. From
+now on:
+
+- `response` is one of `{ "text": "…" }`, `{ "optionIds": ["…", …] }` or
+  `{ "confirm": true | false }`, whatever the request is.
+- The feedback route's spellings, `selectedOptions` and `confirmed`, are
+  still accepted on either kind of request, as aliases.
 
 ##### UI actions on a session's files
 

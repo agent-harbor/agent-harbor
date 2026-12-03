@@ -133,7 +133,12 @@ describe('the ring in the app shell (WCALL-AREQ1)', { timeout: 20_000 }, () => {
     fireEvent.click(screen.getByRole('button', { name: /^Answer/ }));
     fireEvent.click(await screen.findByTestId('call-collapse'));
     expect(screen.queryByTestId('active-call-panel')).toBeNull();
-    expect(screen.getByTestId('call-bar')).toBeTruthy();
+    // A row of the shell's bottom band, above the status bar (WCALL-AREQ4).
+    const bar = screen.getByTestId('call-bar');
+    const band = screen.getByTestId('app-shell-band');
+    expect(band.contains(bar)).toBe(true);
+    const footer = screen.getByRole('contentinfo');
+    expect(band.compareDocumentPosition(footer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     fireEvent.click(screen.getByTestId('call-bar-open'));
     expect(screen.getByTestId('active-call-panel')).toBeTruthy();
   });

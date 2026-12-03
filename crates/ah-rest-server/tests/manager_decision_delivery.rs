@@ -238,6 +238,7 @@ async fn create_pending_feedback(
     let store = FeedbackRequestStore::new(db.pool(), &tenant);
     let record = store
         .create(&CreateFeedbackRequestParams {
+            questions: None,
             task_id: task_id.to_string(),
             feedback_type: FeedbackType::Question,
             question: question.to_string(),
