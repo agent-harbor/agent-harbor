@@ -24,7 +24,12 @@
  * - with safe-area insets set (`--safe-area-inset-*`, the tokens the shell
  *   reads `env(safe-area-inset-*)` into), the top band (`data-shell-band="top"`)
  *   pads its top and the bottom band its bottom by them, once: the page
- *   between them does not.
+ *   between them does not;
+ * - with the on-screen keyboard up (360 × 640), the bottom band hides but a
+ *   live call's bar stays in its compact form (the microphone toggle shown,
+ *   the title, indicator and time hidden), its controls 44 px, lifted by the
+ *   keyboard's height where the layout does not shrink (Safari); an ended
+ *   call's bar hides with the band.
  *
  * Nothing is stubbed but the agent: a real workstation daemon serving the CSR
  * build, a real emulated phone. The coding agent is a stand-in script that
@@ -62,6 +67,11 @@ async function open(page: Page, url: string) {
   await expect(page.locator('body')).toHaveAttribute('data-hydrated', 'true', {
     timeout: 120_000,
   });
+  // Hydration can finish before the signed-in shell replaces the loading
+  // screen; on a loaded host the bands were measured before they existed
+  // (2026-12-03). Every check here is of the shell, so wait for it.
+  await expect(page.locator('[data-shell-band="top"]')).toBeAttached({ timeout: 120_000 });
+  await expect(page.locator('#main')).toBeAttached({ timeout: 120_000 });
 }
 
 /** Whether the page scrolls sideways. */
@@ -315,6 +325,82 @@ test('phn_m1_phone_shell', async ({ page }, testInfo) => {
     expect(pad.footer).toBeGreaterThanOrEqual(34);
     expect(pad.mainTop).toBe(0);
     expect(pad.mainBottom).toBe(0);
+
+    // The on-screen keyboard: the bottom band steps aside, but a live call's
+    // bar stays on the keyboard's top edge (WUI-PHONE-AREQ1, WCALL-AREQ4).
+    // No headless browser raises a keyboard, so the test sets what
+    // lib/keyboard.ts sets (`data-keyboard-open`, `--keyboard-inset`), and
+    // puts a stand-in call bar into the band's real call row: starting a call
+    // needs the calls' stand-in, which only the stories have.
+    await page.setViewportSize({ width: 360, height: 640 });
+    const callRow = page.locator('[data-testid="app-shell-band"]');
+    await expect(callRow).toHaveCount(1);
+    await callRow.evaluate(row => {
+      const bar = document.createElement('div');
+      bar.setAttribute('data-testid', 'call-bar');
+      bar.setAttribute('data-call-live', '');
+      bar.style.height = '36px';
+      bar.style.display = 'flex';
+      // The parts CallBar marks (WCALL-AREQ4's compact form): the full-size
+      // ones, and the microphone toggle drawn hidden until the keyboard is up.
+      bar.innerHTML =
+        '<span data-call-bar-full>The fes-m13 landing failed twice</span>' +
+        '<span>Listening</span>' +
+        '<span data-call-bar-full>Mic on</span>' +
+        '<button type="button" class="hidden" data-call-bar-compact' +
+        ' data-testid="call-bar-mute" aria-pressed="false">Mic on</button>' +
+        '<span data-call-bar-full>0:42</span>' +
+        '<button type="button">Open call</button>' +
+        '<button type="button">Hang up</button>';
+      row.append(bar);
+    });
+    const statusBar = page.locator('[data-shell-band="bottom"] [data-testid="app-footer"]');
+    const callBar = page.locator('[data-testid="call-bar"]');
+    await expect(statusBar).toBeVisible();
+    const mute = page.getByTestId('call-bar-mute');
+    const fullParts = callBar.locator('[data-call-bar-full]');
+    await expect(mute).toBeHidden();
+    await expect(fullParts.first()).toBeVisible();
+    const barTop = async () => (await callBar.boundingBox())?.y ?? NaN;
+    await page.evaluate(() => document.documentElement.setAttribute('data-keyboard-open', ''));
+    await expect(statusBar).toBeHidden();
+    await expect(callBar).toBeVisible();
+    await expect(callBar.getByRole('button', { name: 'Hang up' })).toBeVisible();
+    // The compact form: the microphone toggle shows, the full-size parts hide.
+    await expect(mute).toBeVisible();
+    for (const part of await fullParts.all()) await expect(part).toBeHidden();
+    // Its controls are touch targets, and it fits a 360 px phone.
+    expectTouchTargets((await controlBoxes(page, '[data-testid="call-bar"]'))!, 'call bar');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
+      360,
+    );
+    // Over the keyboard the home indicator is hidden: no inset padding.
+    expect(
+      await page.evaluate(() =>
+        parseFloat(
+          getComputedStyle(document.querySelector('[data-shell-band="bottom"]')!).paddingBottom,
+        ),
+      ),
+    ).toBe(0);
+    // Safari's layout viewport does not shrink: the bar is lifted by the keyboard.
+    // Its place with the keyboard up and no lift (the layout shrank, Chrome).
+    const openY = await barTop();
+    await page.evaluate(() =>
+      document.documentElement.style.setProperty('--keyboard-inset', '300px'),
+    );
+    // The lift animates at the motion tokens' pace: wait for it to settle.
+    await expect
+      .poll(async () => openY - (await barTop()), { timeout: 5_000 })
+      .toBeGreaterThanOrEqual(299);
+    log.record(`call bar y: keyboard up ${openY}, lifted ${await barTop()}`);
+    // An ended call's bar hides with the band.
+    await callBar.evaluate(bar => bar.removeAttribute('data-call-live'));
+    await expect(callBar).toBeHidden();
+    await page.evaluate(() => {
+      document.documentElement.removeAttribute('data-keyboard-open');
+      document.documentElement.style.removeProperty('--keyboard-inset');
+    });
+    await expect(statusBar).toBeVisible();
   } finally {
     await workstation?.proc.stop();
     removeRoot(root);

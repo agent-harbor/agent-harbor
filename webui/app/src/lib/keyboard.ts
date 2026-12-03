@@ -8,7 +8,10 @@
  * Safari does not, so the page watches `visualViewport` too. While the
  * keyboard is up over a focused text field, the document element carries
  * `data-keyboard-open`, and the bottom band steps aside (app.css) so the
- * focused field and its form's submit row stay visible.
+ * focused field and its form's submit row stay visible. A live call's bar
+ * stays (WCALL-AREQ4): `--keyboard-inset` on the document element is how
+ * much of the layout viewport the keyboard covers, which Safari leaves full
+ * height, and the bar is lifted by it onto the keyboard's top edge.
  *
  * Reference: https://developer.mozilla.org/en-US/docs/Web/API/VisualViewport
  */
@@ -23,6 +26,19 @@ export function keyboardOpen(state: {
   tallest: number;
 }): boolean {
   return state.textFocused && state.viewportHeight <= state.tallest * (1 - KEYBOARD_SHARE);
+}
+
+/**
+ * How far the keyboard covers the bottom of the layout viewport: the layout
+ * height below the visual viewport's bottom edge. Zero where the layout
+ * shrinks with the keyboard (`interactive-widget=resizes-content`).
+ */
+export function keyboardInset(state: {
+  layoutHeight: number;
+  viewportHeight: number;
+  viewportTop: number;
+}): number {
+  return Math.max(0, Math.round(state.layoutHeight - state.viewportHeight - state.viewportTop));
 }
 
 /** A focused element, as far as the watch reads it. */
@@ -50,11 +66,18 @@ export interface KeyboardHost {
     | {
         readonly height: number;
         readonly width: number;
-        addEventListener(type: 'resize', fn: () => void): void;
+        readonly offsetTop: number;
+        addEventListener(type: 'resize' | 'scroll', fn: () => void): void;
       }
     | undefined;
+  /** The layout viewport's height (the document element's client height). */
+  layoutHeight(): number;
   activeElement(): Focused | null;
-  root: { setAttribute(name: string, value: string): void; removeAttribute(name: string): void };
+  root: {
+    setAttribute(name: string, value: string): void;
+    removeAttribute(name: string): void;
+    style: { setProperty(name: string, value: string): void; removeProperty(name: string): string };
+  };
   /** Call `fn` when the focus moves (focusin and focusout). */
   onFocusChange(fn: () => void): void;
 }
@@ -78,16 +101,30 @@ export function watchOnScreenKeyboard(host: KeyboardHost = browserHost()): void 
       viewportHeight: viewport.height,
       tallest,
     });
-    if (open) host.root.setAttribute('data-keyboard-open', '');
-    else host.root.removeAttribute('data-keyboard-open');
+    if (open) {
+      host.root.setAttribute('data-keyboard-open', '');
+      const inset = keyboardInset({
+        layoutHeight: host.layoutHeight(),
+        viewportHeight: viewport.height,
+        viewportTop: viewport.offsetTop,
+      });
+      host.root.style.setProperty('--keyboard-inset', `${inset}px`);
+    } else {
+      host.root.removeAttribute('data-keyboard-open');
+      host.root.style.removeProperty('--keyboard-inset');
+    }
   };
   viewport.addEventListener('resize', update);
+  // Safari scrolls the visual viewport inside the layout one as the field
+  // moves into view; the lift follows it.
+  viewport.addEventListener('scroll', update);
   host.onFocusChange(update);
 }
 
 function browserHost(): KeyboardHost {
   return {
     visualViewport: globalThis.visualViewport ?? undefined,
+    layoutHeight: () => document.documentElement.clientHeight,
     activeElement: () => document.activeElement as Focused | null,
     root: document.documentElement,
     onFocusChange: fn => {

@@ -161,7 +161,10 @@ details page.
 
 _Approved 2026-12-02 by ZK (Phone-PWA PHN-M1, "a narrow-screen layout of the
 shell's navigation"; revised after ux-home's review, together with the
-Design Brief's `phone` review group; relayed by voice-mgr)._
+Design Brief's `phone` review group; relayed by voice-mgr). The on-screen
+keyboard bullet and its observation: approved 2026-12-03 by ZK (call-surfaces
+q7: a live call's compact bar stays above the keyboard, its microphone state a
+mute toggle)._
 
 The shell's narrow widths are already specified: the sidebars show one at a
 time below 808 px and open as full-screen overlays below 584 px
@@ -192,11 +195,15 @@ areas).
   the lowest-priority ones move into the bar's overflow menu in TOP-40's
   narrowing order, rather than shrinking. On a touch screen the status bar and
   the running-items line are 44 px tall. With a mouse, nothing changes.
-- **The on-screen keyboard.** The viewport meta also sets
-  `interactive-widget=resizes-content`, so the layout viewport shrinks above
-  the keyboard: the focused field and its form's submit row stay visible, and
-  the bottom band hides while the keyboard is up. Where a browser ignores it
-  (Safari), the page reads `visualViewport` and does the same.
+- **The on-screen keyboard.** The viewport resizes for it
+  (`interactive-widget=resizes-content` in the viewport meta), and the shell
+  follows the visual viewport (`window.visualViewport`): while the keyboard is
+  up, the bottom band (the status bar and its rows) hides, so the field being
+  typed into keeps the room. A live call's bar is the exception: it stays on
+  the keyboard's top edge in its compact form
+  ([WCALL-AREQ4](#wcall-areq4-the-call-panel-and-the-call-bar-that-follows-the-user-statusproposed)),
+  its controls 44 px tall like the other touch targets, and fits at 320 px
+  wide.
 - **No sideways scrolling.** At 320 px wide (WCAG 2.2 1.4.10 Reflow; also a
   360 px phone with larger text) the page never scrolls sideways; only content
   that is wide by nature (a diff, a terminal) scrolls inside its own panel.
@@ -213,7 +220,11 @@ areas).
   - a sidebar toggle opens its overlay and Escape closes it;
   - the viewport meta has `viewport-fit=cover` and
     `interactive-widget=resizes-content`;
-  - with simulated insets, the bands are padded once.
+  - with simulated insets, the bands are padded once;
+  - with a simulated keyboard (a reduced visual viewport, 360 × 640) the
+    bottom band is hidden, and during a live call the compact call bar shows
+    above the keyboard with the microphone toggle muting and unmuting and Hang
+    up last.
     Storybook stories at 390 × 844 and 412 × 915 of the home, task-details, notes
     and settings pages, over stand-ins with no network, show the safe-area
     padding by setting `--safe-area-inset-*` in the story; their ids are listed

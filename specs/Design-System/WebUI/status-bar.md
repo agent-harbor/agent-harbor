@@ -230,7 +230,8 @@ open • ⌘Enter Send and stay • Shift+Enter Insert newline` (WHOME-AREQ10);
   band (TDP-AREQ21: call bar, running-items line, status bar) pads its last
   row by `env(safe-area-inset-bottom)`, once for the band, and its sides by
   the left and right insets. The band hides while the on-screen keyboard is
-  up.
+  up, except a live call's bar, which stays on the keyboard's top edge
+  (WebUI-PRD WUI-PHONE-AREQ1, WCALL-AREQ4).
 
 ## 4. Typography
 
