@@ -310,6 +310,8 @@ fn fast_config() -> DirectUpstreamConfig {
     DirectUpstreamConfig {
         poll_interval: Duration::from_millis(50),
         max_backoff: Duration::from_millis(200),
+        reregistration_backoff: Duration::from_millis(50),
+        max_reregistration_backoff: Duration::from_millis(400),
         ..DirectUpstreamConfig::default()
     }
 }
@@ -2536,6 +2538,8 @@ struct LosingHub {
     losses_left: AtomicUsize,
     /// Finalizes answered `404`.
     lost_finalizes: AtomicUsize,
+    /// When each finalize was answered `404`.
+    lost_at: Mutex<Vec<std::time::Instant>>,
     /// Finalizes accepted, and what the hub held when it accepted the last.
     finalizes: AtomicUsize,
     sealed_holding: AtomicU64,
@@ -2615,6 +2619,7 @@ async fn start_losing_hub(hub: Arc<LosingHub>) -> String {
                         .is_ok();
                     if lost {
                         hub.lost_finalizes.fetch_add(1, Ordering::SeqCst);
+                        hub.lost_at.lock().unwrap().push(std::time::Instant::now());
                         hub.held.store(0, Ordering::SeqCst);
                         return StatusCode::NOT_FOUND.into_response();
                     }
@@ -2807,6 +2812,163 @@ async fn a_session_the_server_loses_often_inside_the_cutover_window_is_still_fin
     );
     upstream.shutdown();
     pool.shutdown();
+}
+
+/// Each re-registration resends the whole recording, so the re-registrations
+/// of a session the server keeps losing are spaced by their own backoff,
+/// which doubles and then caps, apart from the ordinary retry backoff (here
+/// much shorter); each is logged with the bytes it resends (observability-mgr,
+/// FHA-M5).
+#[tokio::test(flavor = "current_thread")]
+async fn a_lost_sessions_reregistrations_back_off_doubling_up_to_a_cap() {
+    let log = TestLog::new("reregistration-backoff");
+    let tmp = tempfile::tempdir().unwrap();
+    let session_id = "s-lost-backoff";
+    write_ended_session(tmp.path(), session_id);
+    let hub = LosingHub::losing(usize::MAX);
+    let url = start_losing_hub(hub.clone()).await;
+    let (start, cap) = (Duration::from_millis(300), Duration::from_millis(1200));
+    let config = DirectUpstreamConfig {
+        max_backoff: Duration::from_millis(50),
+        reregistration_backoff: start,
+        max_reregistration_backoff: cap,
+        ..fast_config()
+    };
+    let (upstream, pool) = upstream_with(tmp.path(), &url, config).await;
+    // Losses at t0, then about +300, +600, +1200, +1200, +1200 ms.
+    assert!(
+        wait_until(Duration::from_secs(30), || hub
+            .lost_at
+            .lock()
+            .unwrap()
+            .len()
+            >= 6)
+        .await,
+        "the session is lost and registered again"
+    );
+    upstream.shutdown();
+    pool.shutdown();
+    let lost_at = hub.lost_at.lock().unwrap().clone();
+    let gaps: Vec<Duration> = lost_at.windows(2).map(|w| w[1] - w[0]).take(5).collect();
+    let expected = [start, start * 2, cap, cap, cap];
+    for (gap, want) in gaps.iter().zip(expected) {
+        assert!(
+            *gap >= want && *gap < want + Duration::from_millis(700),
+            "gaps between re-registrations {gaps:?}, expected about {expected:?}"
+        );
+    }
+    let lines = log.lines_with(&["upstream_session_reregistering", session_id]);
+    assert!(
+        lines
+            .iter()
+            .all(|line| line.contains("bytes_resent=") && !line.contains("bytes_resent=0")),
+        "each re-registration logs the bytes it resends: {lines:?}"
+    );
+}
+
+/// The re-registration hold-off belongs to one outage: a session the server
+/// loses again more than a cutover window after its last loss (a later
+/// cutover, days later) starts again from the first wait, not from where the
+/// earlier outage left it (hub-ha, FHA-M5).
+#[tokio::test(flavor = "current_thread")]
+async fn a_loss_more_than_a_window_after_the_last_starts_the_reregistration_backoff_again() {
+    let log = TestLog::new("reregistration-backoff-reset");
+    let tmp = tempfile::tempdir().unwrap();
+    let session_id = "s-lost-twice";
+    let registry = ah_rest_server::ahr_events::AhrEventWriterRegistry::new(
+        tmp.path().to_path_buf(),
+        ah_core::EventStoragePolicy::AhrOnly,
+    );
+    let write = |records: std::ops::Range<u32>| {
+        for i in records {
+            let event = SessionEvent::log(
+                ah_rest_api_contract::SessionLogLevel::Info,
+                format!("line {i}"),
+                None,
+                1_700_000_000_000 + u64::from(i),
+            );
+            registry.write_event(session_id, &event, i).expect("write an event");
+        }
+        registry.flush_session(session_id);
+    };
+    write(0..3);
+    let hub = CutoverHub::refusing(StatusCode::NOT_FOUND);
+    let url = start_cutover_hub(hub.clone()).await;
+    let window = Duration::from_secs(1);
+    let start = Duration::from_millis(300);
+    let pool = pool_for(Some(&url));
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        DirectUpstreamConfig {
+            cutover_buffer: window,
+            reregistration_backoff: start,
+            max_reregistration_backoff: Duration::from_millis(2400),
+            ..fast_config()
+        },
+    );
+    assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
+    upstream.session_started(session_id);
+
+    // The first outage: one loss, then the hub keeps the session.
+    assert!(
+        wait_until(Duration::from_secs(20), || hub
+            .refused
+            .load(Ordering::SeqCst)
+            >= 1)
+        .await
+    );
+    hub.refusing.store(0, Ordering::SeqCst);
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            read_outbox(tmp.path(), session_id, "hub").is_some_and(|o| o.acked == 3)
+        })
+        .await
+    );
+    // Longer than the window with no loss; then another outage.
+    tokio::time::sleep(window + Duration::from_millis(500)).await;
+    let refused = hub.refused.load(Ordering::SeqCst);
+    hub.refusing.store(StatusCode::NOT_FOUND.as_u16(), Ordering::SeqCst);
+    write(3..5);
+    upstream.events_written(session_id);
+    assert!(
+        wait_until(Duration::from_secs(20), || hub
+            .refused
+            .load(Ordering::SeqCst)
+            > refused)
+        .await
+    );
+    hub.refusing.store(0, Ordering::SeqCst);
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            read_outbox(tmp.path(), session_id, "hub").is_some_and(|o| o.acked == 5)
+        })
+        .await,
+        "the session is sent again after the second loss: log {}",
+        log.path.display()
+    );
+    upstream.shutdown();
+    pool.shutdown();
+
+    let waits: Vec<String> = log
+        .lines_with(&["upstream_session_reregistering", session_id])
+        .iter()
+        .filter_map(|line| {
+            line.split_whitespace()
+                .find_map(|field| field.strip_prefix("next_in_ms=").map(str::to_string))
+        })
+        .collect();
+    assert!(
+        waits.len() >= 2,
+        "two losses, each re-registered: {waits:?}"
+    );
+    assert_eq!(
+        waits.last().map(String::as_str),
+        Some("300"),
+        "the second outage starts from the first wait, not doubled: {waits:?}"
+    );
 }
 
 /// A real hub: the REST server in this process, as `ah server start` builds
@@ -4516,11 +4678,11 @@ struct CutoverHub {
     refusing: std::sync::atomic::AtomicU16,
     /// Appends answered with a refusal.
     refused: AtomicUsize,
-    /// The highest record the hub holds.
-    held: AtomicU64,
-    /// Every record the hub stored, in the order it stored them: a record it
-    /// already held is not stored again.
-    stored: Mutex<Vec<u64>>,
+    /// Per session, the highest record the hub holds.
+    held: Mutex<std::collections::HashMap<String, u64>>,
+    /// Per session, every record the hub stored, in the order it stored them:
+    /// a record it already held is not stored again.
+    stored: Mutex<BTreeMap<String, Vec<u64>>>,
     /// The first record of each accepted append.
     accepted_from: Mutex<Vec<u64>>,
 }
@@ -4532,8 +4694,16 @@ impl CutoverHub {
         Arc::new(hub)
     }
 
+    /// What the hub stored of the one session a test sends it.
     fn stored(&self) -> Vec<u64> {
-        self.stored.lock().unwrap().clone()
+        let stored = self.stored.lock().unwrap();
+        assert!(stored.len() <= 1, "more than one session: {stored:?}");
+        stored.values().next().cloned().unwrap_or_default()
+    }
+
+    /// What the hub stored of `session_id`.
+    fn stored_of(&self, session_id: &str) -> Vec<u64> {
+        self.stored.lock().unwrap().get(session_id).cloned().unwrap_or_default()
     }
 }
 
@@ -4556,33 +4726,43 @@ async fn start_cutover_hub(hub: Arc<CutoverHub>) -> String {
         )
         .route(
             "/api/v1/sessions/:id/recording/append",
-            post(move |headers: axum::http::HeaderMap| {
-                let hub = hub.clone();
-                async move {
-                    let refusing = hub.refusing.load(Ordering::SeqCst);
-                    if refusing != 0 {
-                        hub.refused.fetch_add(1, Ordering::SeqCst);
-                        return StatusCode::from_u16(refusing).unwrap().into_response();
+            post(
+                move |axum::extract::Path(id): axum::extract::Path<String>,
+                      headers: axum::http::HeaderMap| {
+                    let hub = hub.clone();
+                    async move {
+                        let refusing = hub.refusing.load(Ordering::SeqCst);
+                        if refusing != 0 {
+                            hub.refused.fetch_add(1, Ordering::SeqCst);
+                            return StatusCode::from_u16(refusing).unwrap().into_response();
+                        }
+                        let number = |name: &str| {
+                            headers
+                                .get(name)
+                                .and_then(|value| value.to_str().ok())
+                                .and_then(|value| value.parse::<u64>().ok())
+                                .unwrap_or_default()
+                        };
+                        let last = number("x-ah-last-event-seq");
+                        let first = last + 1 - number("x-ah-frame-count").min(last);
+                        hub.accepted_from.lock().unwrap().push(first);
+                        let mut held = hub.held.lock().unwrap();
+                        let held = held.entry(id.clone()).or_default();
+                        let before = *held;
+                        hub.stored
+                            .lock()
+                            .unwrap()
+                            .entry(id)
+                            .or_default()
+                            .extend((first..=last).filter(|seq| *seq > before));
+                        *held = (*held).max(last);
+                        axum::Json(ah_rest_api_contract::RecordingAppendResponse {
+                            acknowledged_seq: *held,
+                        })
+                        .into_response()
                     }
-                    let number = |name: &str| {
-                        headers
-                            .get(name)
-                            .and_then(|value| value.to_str().ok())
-                            .and_then(|value| value.parse::<u64>().ok())
-                            .unwrap_or_default()
-                    };
-                    let last = number("x-ah-last-event-seq");
-                    let first = last + 1 - number("x-ah-frame-count").min(last);
-                    hub.accepted_from.lock().unwrap().push(first);
-                    let held = hub.held.load(Ordering::SeqCst);
-                    hub.stored.lock().unwrap().extend((first..=last).filter(|seq| *seq > held));
-                    let held = hub.held.fetch_max(last, Ordering::SeqCst).max(last);
-                    axum::Json(ah_rest_api_contract::RecordingAppendResponse {
-                        acknowledged_seq: held,
-                    })
-                    .into_response()
-                }
-            }),
+                },
+            ),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -4659,9 +4839,21 @@ async fn a_403_shorter_than_the_cutover_window_loses_nothing() {
     let outbox = read_outbox(tmp.path(), session_id, "hub").unwrap();
     assert!(outbox.abandoned.is_none());
     assert!(upload_stopped(tmp.path(), session_id).is_none());
+    // One WARN for the run of refusals, its retries at DEBUG.
+    assert_eq!(
+        log.lines_with(&[
+            "WARN",
+            "upstream_session_refused_for_now",
+            session_id,
+            "403"
+        ])
+        .len(),
+        1,
+        "the run of refusals is logged at WARN once"
+    );
     assert!(
-        !log.lines_with(&["upstream_session_refused_for_now", session_id, "403"])
-            .is_empty()
+        log.lines_with(&["DEBUG", "upstream_session_refused_for_now", session_id]).len() >= 2,
+        "its retries are logged at DEBUG"
     );
     upstream.shutdown();
     pool.shutdown();
@@ -4697,6 +4889,11 @@ async fn a_403_past_the_cutover_window_stops_with_the_marker_and_a_restart_resum
         "the refusal was retried within the window before the upload stopped"
     );
     let marker = upload_stopped(tmp.path(), session_id).expect("the stop is marked");
+    assert_eq!(
+        pool.status_of("hub").map(|status| status.stopped_uploads),
+        Some(1),
+        "ah servers status counts the stopped upload"
+    );
     assert_eq!(marker.status, Some(403));
     assert_eq!(marker.server.as_deref(), Some("hub"));
     assert_eq!(marker.acknowledged_seq, 0);
@@ -4762,11 +4959,14 @@ async fn a_401_longer_than_the_cutover_window_is_retried_and_loses_nothing() {
     let log = TestLog::new("unauthorized-past-the-window");
     let tmp = tempfile::tempdir().unwrap();
     let session_id = "s-unauthorized";
+    let other = "s-unauthorized-too";
     write_events(tmp.path(), session_id, 5);
+    write_events(tmp.path(), other, 3);
     let hub = CutoverHub::refusing(StatusCode::UNAUTHORIZED);
     let url = start_cutover_hub(hub.clone()).await;
     let window = Duration::from_millis(500);
     let (upstream, pool) = cutover_upstream(tmp.path(), &url, session_id, 2, window).await;
+    upstream.session_started(other);
 
     // Refused for well past the window.
     let refused_since = std::time::Instant::now();
@@ -4790,17 +4990,28 @@ async fn a_401_longer_than_the_cutover_window_is_retried_and_loses_nothing() {
         read_outbox(tmp.path(), session_id, "hub"),
         log.path.display(),
     );
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            read_outbox(tmp.path(), other, "hub").is_some_and(|o| o.acked == 3)
+        })
+        .await
+    );
     assert_eq!(
-        hub.stored(),
+        hub.stored_of(session_id),
         vec![1, 2, 3, 4, 5],
         "each record once, in order"
     );
+    assert_eq!(hub.stored_of(other), vec![1, 2, 3]);
     assert!(upload_stopped(tmp.path(), session_id).is_none());
     assert!(log.lines_with(&["upstream_session_upload_stopped"]).is_empty());
-    assert_eq!(
-        log.lines_with(&["WARN", "upstream_session_unauthorized", session_id]).len(),
-        1,
-        "the 401 is logged at WARN once in its first ten minutes"
+    // A 401 is the device's credential: one WARN for the server, however many
+    // of its sessions are refused, in the first ten minutes.
+    let warned = log.lines_with(&["WARN", "upstream_session_unauthorized"]);
+    assert_eq!(warned.len(), 1, "one WARN per server: {warned:?}");
+    assert!(
+        !log.lines_with(&["DEBUG", "upstream_session_unauthorized", "sessions=2"])
+            .is_empty(),
+        "the repeats count the sessions refused"
     );
     upstream.shutdown();
     pool.shutdown();

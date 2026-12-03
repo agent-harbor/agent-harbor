@@ -1157,6 +1157,7 @@ mod tests {
                 connects: 0,
                 last_failure: None,
                 last_error: error.map(str::to_string),
+                stopped_uploads: 0,
             }
         };
         let table = format_server_connections_table(&[
@@ -1218,11 +1219,14 @@ mod tests {
             connects: 1,
             last_failure: None,
             last_error: None,
+            stopped_uploads: 0,
         };
         let running = server_connections_json(Some(std::slice::from_ref(&row)));
         assert_eq!(running["daemon"], "running");
         assert_eq!(running["servers"][0]["name"], "hub");
         assert_eq!(running["servers"][0]["state"], "online");
+        // FHA-M5: the count of stopped uploads is always present, 0 when none.
+        assert_eq!(running["servers"][0]["stopped_uploads"], 0);
         assert_eq!(
             running["servers"][0],
             serde_json::to_value(&row).unwrap(),

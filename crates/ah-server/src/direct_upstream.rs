@@ -367,6 +367,16 @@ pub struct DirectUpstreamConfig {
     /// [`crate::upload_refusal::DEFAULT_CUTOVER_BUFFER`]). A `404` re-registers
     /// the session as often as this window lets it.
     pub cutover_buffer: Duration,
+    /// The first wait before a session the server lost (an append's or a
+    /// finalize's `404`) is registered and resent again; each further loss
+    /// doubles it, up to [`Self::max_reregistration_backoff`]. Each
+    /// re-registration resends the whole recording, so it is spaced apart
+    /// from the ordinary retry backoff: a cutover's many daemons resending
+    /// every recording every few seconds would load the new hub
+    /// (observability-mgr, FHA-M5).
+    pub reregistration_backoff: Duration,
+    /// The longest wait between re-registrations of one session.
+    pub max_reregistration_backoff: Duration,
     /// The longest one request to a server may take.
     pub request_timeout: Duration,
     /// The longest the reverse stream may stay silent (the server sends a
@@ -397,6 +407,8 @@ impl Default for DirectUpstreamConfig {
             poll_interval: Duration::from_millis(500),
             batch_records: 256,
             cutover_buffer: crate::upload_refusal::DEFAULT_CUTOVER_BUFFER,
+            reregistration_backoff: Duration::from_secs(1),
+            max_reregistration_backoff: Duration::from_secs(5 * 60),
             request_timeout: Duration::from_secs(30),
             channel_idle_timeout: Duration::from_secs(45),
             max_backoff: Duration::from_secs(30),
@@ -629,6 +641,8 @@ struct Inner {
     /// Which catalog entry holds the reverse stream to each hub ([`HubsHeld`]).
     hubs_held: HubsHeld,
     supervisor: Mutex<Option<JoinHandle<()>>>,
+    /// Per server name, its current run of `401` answers.
+    unauthorized: Mutex<BTreeMap<String, UnauthorizedRun>>,
 }
 
 impl Inner {
@@ -749,6 +763,7 @@ impl DirectUpstream {
                 channels: Mutex::new(BTreeMap::new()),
                 hubs_held: HubsHeld::default(),
                 supervisor: Mutex::new(None),
+                unauthorized: Mutex::new(BTreeMap::new()),
             }),
         };
         // What a previous daemon left owed, read off the startup path.
@@ -1012,15 +1027,36 @@ struct Sent {
     /// the hub is right again the upload resumes from the outbox's
     /// acknowledged record, and the marker is removed.
     stopped: bool,
-    /// When a `401` about this session was last logged at WARN: a `401` is
-    /// retried without a limit, and logged at WARN at most once per
-    /// [`UNAUTHORIZED_WARN_INTERVAL`].
-    unauthorized_warned_at: Option<Instant>,
+    /// The wait before the next re-registration of this session after the
+    /// server lost it ([`DirectUpstreamConfig::reregistration_backoff`]):
+    /// zero until it is first lost, then doubled by each further loss. It is
+    /// not reset by the appends accepted between two losses (a hub that loses
+    /// the session at every finalize accepts every resend first), so a
+    /// session a server keeps losing is resent ever less often; but a loss
+    /// more than the cutover window after the last one starts again from
+    /// [`DirectUpstreamConfig::reregistration_backoff`], so a later cutover
+    /// does not inherit an earlier one's hold-off.
+    reregistration_backoff: Duration,
+    /// When the server last lost this session.
+    last_loss_at: Option<Instant>,
+    /// A wait the next retry of this session must at least last: set by a
+    /// re-registration, taken by the worker's retry.
+    hold_off: Duration,
 }
 
-/// How often a session whose requests the server keeps answering `401` is
-/// logged at WARN; the repeats in between are DEBUG.
+/// How often a server whose answers to this device are `401` is logged at
+/// WARN; the repeats in between are DEBUG. A `401` is the device's
+/// credential, so it is counted per server, not per session.
 const UNAUTHORIZED_WARN_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+/// A run of `401` answers from one server ([`Inner::unauthorized`]).
+#[derive(Default)]
+struct UnauthorizedRun {
+    /// When the run was last logged at WARN.
+    warned_at: Option<Instant>,
+    /// The sessions the server is answering `401` now.
+    sessions: BTreeSet<String>,
+}
 
 /// Forget what was sent on a connection that ended or was replaced, so
 /// every session is registered again on the next one; but keep each
@@ -1411,9 +1447,11 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
                     entry.retry_backoff = (entry.retry_backoff * 2)
                         .max(Duration::from_millis(500))
                         .min(inner.config.max_backoff);
-                    // The session waits out its own window; the others, and
+                    // The session waits out its own window (at least the
+                    // re-registration's, when one is due); the others, and
                     // the server's next pass, do not wait for it.
-                    entry.retry_at = Some(Instant::now() + entry.retry_backoff);
+                    let wait = entry.retry_backoff.max(std::mem::take(&mut entry.hold_off));
+                    entry.retry_at = Some(Instant::now() + wait);
                 }
             }
         }
@@ -1684,6 +1722,7 @@ fn stop_refused(
         warn!(session_id = %session_id, server = %server, error = %err, "cannot write the upload-stopped marker");
     }
     sent.stopped = true;
+    inner.pool.note_upload_stopped(server, session_id);
 }
 
 /// The server accepted a request about the session: end its refusal streak,
@@ -1691,7 +1730,18 @@ fn stop_refused(
 /// server, since the upload has resumed.
 fn accepted(inner: &Inner, server: &str, session_id: &str, acked: u64, sent: &mut Sent) {
     sent.refusal.accepted();
-    sent.unauthorized_warned_at = None;
+    {
+        let mut runs = lock(&inner.unauthorized);
+        if let Some(run) = runs.get_mut(server) {
+            run.sessions.remove(session_id);
+            // The credential works again for every session: a later run of
+            // `401` is reported at once.
+            if run.sessions.is_empty() {
+                runs.remove(server);
+            }
+        }
+    }
+    inner.pool.note_upload_resumed(server, session_id);
     let Some(marker) = crate::upload_refusal::upload_stopped(&inner.recordings_dir, session_id)
     else {
         return;
@@ -1763,15 +1813,24 @@ fn refused_or_failed(
         // rate. (The `--remote-server` uploader keeps its own rule.)
         Failure::RefusedForNow(401) => {
             let now = Instant::now();
-            let due = sent
-                .unauthorized_warned_at
-                .is_none_or(|at| now.duration_since(at) >= UNAUTHORIZED_WARN_INTERVAL);
+            let (due, sessions) = {
+                let mut runs = lock(&inner.unauthorized);
+                let run = runs.entry(server.to_string()).or_default();
+                run.sessions.insert(session_id.to_string());
+                let due = run
+                    .warned_at
+                    .is_none_or(|at| now.duration_since(at) >= UNAUTHORIZED_WARN_INTERVAL);
+                if due {
+                    run.warned_at = Some(now);
+                }
+                (due, run.sessions.len())
+            };
             if due {
-                sent.unauthorized_warned_at = Some(now);
                 warn!(
                     event = "upstream_session_unauthorized",
                     session_id = %session_id,
                     server = %server,
+                    sessions,
                     request = what,
                     acked = outbox.acked,
                     error = %scrubbed_error(err),
@@ -1782,6 +1841,7 @@ fn refused_or_failed(
                     event = "upstream_session_unauthorized",
                     session_id = %session_id,
                     server = %server,
+                    sessions,
                     request = what,
                     "the server still does not accept this device's credential"
                 );
@@ -1790,6 +1850,7 @@ fn refused_or_failed(
         }
         Failure::RefusedForNow(status) => {
             let window = inner.config.cutover_buffer;
+            let first = !sent.refusal.is_running();
             match sent.refusal.refused(window) {
                 Refused::Stop { for_how_long } => {
                     let reason = format!(
@@ -1809,17 +1870,33 @@ fn refused_or_failed(
                     Pass::Done
                 }
                 Refused::Retry { for_how_long } => {
-                    warn!(
-                        event = "upstream_session_refused_for_now",
-                        session_id = %session_id,
-                        server = %server,
-                        status,
-                        request = what,
-                        refused_for_secs = for_how_long.as_secs(),
-                        window_secs = window.as_secs(),
-                        error = %scrubbed_error(err),
-                        "the server refuses the session; retrying for the cutover window"
-                    );
+                    // WARN once per run of refusals, DEBUG for its retries: a
+                    // cutover refuses every live session of every daemon at
+                    // once. `upstream_session_accepted_again` or
+                    // `upstream_session_upload_stopped` closes the run.
+                    if first {
+                        warn!(
+                            event = "upstream_session_refused_for_now",
+                            session_id = %session_id,
+                            server = %server,
+                            status,
+                            request = what,
+                            window_secs = window.as_secs(),
+                            error = %scrubbed_error(err),
+                            "the server refuses the session; retrying for the cutover window"
+                        );
+                    } else {
+                        debug!(
+                            event = "upstream_session_refused_for_now",
+                            session_id = %session_id,
+                            server = %server,
+                            status,
+                            request = what,
+                            refused_for_secs = for_how_long.as_secs(),
+                            window_secs = window.as_secs(),
+                            "the server still refuses the session"
+                        );
+                    }
                     if registration {
                         sent.registration_failing = true;
                     } else {
@@ -1851,12 +1928,34 @@ fn server_lost_session(
     sent: &mut Sent,
 ) {
     outbox.reregistrations += 1;
+    // Each loss doubles the wait before the session is registered and resent
+    // again, apart from the retry backoff; a loss more than a cutover window
+    // after the last one belongs to another outage and starts over.
+    let now = Instant::now();
+    if sent
+        .last_loss_at
+        .is_some_and(|at| now.duration_since(at) > inner.config.cutover_buffer)
+    {
+        sent.reregistration_backoff = Duration::ZERO;
+    }
+    sent.last_loss_at = Some(now);
+    sent.reregistration_backoff = if sent.reregistration_backoff.is_zero() {
+        inner.config.reregistration_backoff
+    } else {
+        sent.reregistration_backoff * 2
+    }
+    .min(inner.config.max_reregistration_backoff);
+    sent.hold_off = sent.reregistration_backoff;
+    let events = ah_rest_server::ahr_events::events_ahr_path(&inner.recordings_dir, session_id);
+    let bytes_resent = std::fs::metadata(&events).map_or(0, |meta| meta.len());
     info!(
         event = "upstream_session_reregistering",
         session_id = %session_id,
         server = %server,
         reregistrations = outbox.reregistrations,
-        "the server does not know the session; registering it again"
+        bytes_resent,
+        next_in_ms = sent.reregistration_backoff.as_millis() as u64,
+        "the server does not know the session; registering it again and resending its recording"
     );
     // With `acked` back at 0 the next pass sends the recording again from its
     // first record, batch by batch (`RecordingTail::read` starts over at the

@@ -2171,23 +2171,33 @@ AD-AREQ5):
    uploads. A server's `403` and `404`, which a hub answers for a while
    after a cutover that has not yet brought over the session (FHA-M5), are
    retried with the session's backoff for `[hub] cutover-buffer`
-   ([Configuration.md](Configuration.md) § `[hub]` Section), each retry
-   logged at `warn`; a `404` to an append or a finalize also registers the
-   session again and resends its records, as often as that window lets it.
+   ([Configuration.md](Configuration.md) § `[hub]` Section), the first of a
+   run logged at `warn` and its retries at `debug`; a `404` to an append or
+   a finalize also registers the session again and resends its whole
+   recording, as often as that window lets it but spaced by a backoff of
+   its own, doubling from 1 s up to 5 minutes (and from 1 s again for a
+   loss more than the window after the last one), because a cutover would
+   otherwise have every daemon resend every recording to the new hub every
+   few seconds.
    A run of these answers longer than the window, and any other `4xx`
    (except a `409` to an append, which means the server already holds the
    finished recording, and a deleted session's `410`), stop the session's
    upload to that server visibly: an `error` log and the
    `<events.ahr>.upload-stopped` marker naming the status, the reason, the
    server and the last acknowledged record. The records stay in
-   `events.ahr`, and the upload state keeps what the server acknowledged:
-   the stop lasts until the daemon starts again, which tries the session
-   again from there and removes the marker once the server accepts it. So
-   once the hub is right again, restarting the device's daemon sends what
-   the stopped upload owed. A `401` is this device's own credential for the
+   `events.ahr`, and the upload state keeps what the server acknowledged.
+   The stop lasts until the daemon starts again; the marker survives the
+   restart, and the restarted daemon tries the session again from the
+   acknowledged record, removing the marker only once the server accepts
+   it (refused again, the session stops again past a fresh window). So once
+   the hub is right again, restarting the device's daemon sends what the
+   stopped upload owed. How many sessions' uploads to a server are stopped
+   now is in that server's entry of `ah servers status --json`
+   (`stopped_uploads`, [Remote-Mode.md](Remote-Mode.md) §3.1). A `401` is this device's own credential for the
    server (expired or rotated), not a cutover's symptom, and fixing it may
    take an operator longer than the window: it is retried without a limit,
-   logged at `warn` at most every ten minutes per session, as are network
+   logged at `warn` at most every ten minutes per server (with how many
+   sessions it refuses), and at `debug` otherwise, as are network
    errors, `5xx` and a credential that cannot be had. (The uploader of a
    daemon started with `--remote-server` stops on a `401` past the window,
    as on `403` and `404`: its credential is a recording-upload token the hub

@@ -63,7 +63,7 @@
 //! credential: errors are rendered without URLs or headers, and reported URLs
 //! drop any userinfo.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -477,6 +477,12 @@ pub struct ServerConnectionStatus {
     /// A description of the last failure. Never contains a credential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// How many sessions' uploads to this server are stopped now, after a
+    /// refusal (`specs/Auto-Daemonization.md` § AHR streaming upstream, step
+    /// 2; FHA-M5): `0` when none are. Each such session has an
+    /// `<events.ahr>.upload-stopped` marker; a daemon start retries them.
+    #[serde(default)]
+    pub stopped_uploads: u64,
 }
 
 impl ServerConnectionStatus {
@@ -496,6 +502,7 @@ impl ServerConnectionStatus {
             connects: 0,
             last_failure: None,
             last_error: None,
+            stopped_uploads: 0,
         }
     }
 }
@@ -539,6 +546,10 @@ struct PoolInner {
     events: broadcast::Sender<PoolEvent>,
     next_generation: AtomicU64,
     background: Mutex<Vec<JoinHandle<()>>>,
+    /// Per server name, the sessions whose upload to it is stopped now
+    /// ([`ServerConnectionPool::note_upload_stopped`]). Kept apart from the
+    /// slots, so an edited catalog entry keeps its count.
+    stopped_uploads: Mutex<BTreeMap<String, BTreeSet<String>>>,
 }
 
 struct Slot {
@@ -581,6 +592,7 @@ impl ServerConnectionPool {
                 events,
                 next_generation: AtomicU64::new(1),
                 background: Mutex::new(Vec::new()),
+                stopped_uploads: Mutex::new(BTreeMap::new()),
             }),
         }
     }
@@ -716,13 +728,42 @@ impl ServerConnectionPool {
     /// Every server's connection status, by name.
     pub fn status(&self) -> Vec<ServerConnectionStatus> {
         let servers = self.inner.servers.lock().expect("server pool lock");
-        servers.values().map(|slot| slot.status.clone()).collect()
+        servers.values().map(|slot| self.with_stopped_uploads(&slot.status)).collect()
     }
 
     /// One server's connection status.
     pub fn status_of(&self, name: &str) -> Option<ServerConnectionStatus> {
         let servers = self.inner.servers.lock().expect("server pool lock");
-        servers.get(name).map(|slot| slot.status.clone())
+        servers.get(name).map(|slot| self.with_stopped_uploads(&slot.status))
+    }
+
+    /// `status` with its server's count of stopped uploads.
+    fn with_stopped_uploads(&self, status: &ServerConnectionStatus) -> ServerConnectionStatus {
+        let stopped = self.inner.stopped_uploads.lock().expect("server pool lock");
+        ServerConnectionStatus {
+            stopped_uploads: stopped.get(&status.name).map_or(0, |s| s.len() as u64),
+            ..status.clone()
+        }
+    }
+
+    /// `session_id`'s upload to `server` has stopped after a refusal
+    /// (`crate::direct_upstream`): counted in the server's
+    /// [`ServerConnectionStatus::stopped_uploads`] until
+    /// [`Self::note_upload_resumed`].
+    pub fn note_upload_stopped(&self, server: &str, session_id: &str) {
+        let mut stopped = self.inner.stopped_uploads.lock().expect("server pool lock");
+        stopped.entry(server.to_string()).or_default().insert(session_id.to_string());
+    }
+
+    /// `session_id`'s upload to `server` is accepted again.
+    pub fn note_upload_resumed(&self, server: &str, session_id: &str) {
+        let mut stopped = self.inner.stopped_uploads.lock().expect("server pool lock");
+        if let Some(sessions) = stopped.get_mut(server) {
+            sessions.remove(session_id);
+            if sessions.is_empty() {
+                stopped.remove(server);
+            }
+        }
     }
 
     /// A handle that does not keep the pool alive: the background work layered

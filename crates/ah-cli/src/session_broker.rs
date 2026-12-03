@@ -536,6 +536,7 @@ mod tests {
                     connects: 1,
                     last_failure: None,
                     last_error: Some("connection failed".to_string()),
+                    stopped_uploads: 0,
                 }),
             },
         )

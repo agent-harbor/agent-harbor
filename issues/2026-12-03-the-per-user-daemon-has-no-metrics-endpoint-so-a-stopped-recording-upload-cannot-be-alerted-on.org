@@ -1,0 +1,64 @@
+#+TITLE: The per-user daemon has no metrics endpoint, so a stopped recording upload cannot be alerted on
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-03
+  :observed_in: agent-harbor, hub-ha-replay-wip (FHA-M5 follow-up to 6f09322440d)
+  :area: =crates/ah-cli/src/daemon/serve.rs= (=metrics_listen: None=), =crates/ah-cli/src/daemon/runtime.rs=, =crates/ah-server/src/direct_upstream.rs=, =crates/ah-server/src/server_pool.rs= (=ServerConnectionStatus::stopped_uploads=)
+  :kind: gap
+  :severity: medium
+  :owner: observability-mgr (Fleet-Observability)
+  :milestone: FHA-M5 (found by), not FHA work
+  :source: observability-mgr's review of =specs/Fleet-Observability.md= § 3, 2026-12-02; scope ruled by hub-ha, 2026-12-03
+  :related: [[file:../specs/Fleet-Observability.md][Fleet-Observability.md]] § 3; [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]] § AHR streaming upstream, step 2; [[file:../specs/Remote-Mode.md][Remote-Mode.md]] §3.1
+  :END:
+
+* Observed
+
+  A device daemon's upload of a session to a connected server
+  (=[servers.<name>]=) stops after a refusal: another =4xx=, or a run of
+  =403=/=404= longer than =[hub] cutover-buffer=. FHA-M5 makes that stop
+  visible as an =error= log (=upstream_session_upload_stopped=), an
+  =<events.ahr>.upload-stopped= marker, and a count in each server's entry
+  of =GetServerConnections= / =ah servers status --json=
+  (=stopped_uploads=, 0 when none).
+
+  None of these is a metric. The per-user daemon serves no =/metrics=:
+  =ah daemon serve= and =ah server start --no-access-point-loop= run with
+  =metrics_listen: None= (=crates/ah-cli/src/daemon/serve.rs=: "The per-user
+  daemon serves no metrics; a hub does (=ah server start --metrics-listen=)").
+  So the fleet cannot alert on "uploads stopped" without polling each
+  device's =ah servers status --json= or reading its journal. The hub cannot
+  report it either: the hub is the one refusing, and it never learns that a
+  device gave up.
+
+* Expected
+
+  The daemon serves metrics on a local listener the fleet's scraper can read
+  (loopback, or a Unix socket the node exporter reads), and exposes:
+
+  - =ah_daemon_upload_stopped_sessions= (gauge), labels =server= (the
+    =[servers.<name>]= key): how many sessions' uploads to that server are
+    stopped now. The same number as =stopped_uploads=, read from the same
+    place (=ServerConnectionPool::note_upload_stopped= /
+    =note_upload_resumed=).
+  - =ah_daemon_upload_stops_total= (counter), labels =server= and =status=
+    (the refusal's HTTP status, or =none= when no status was answered):
+    every stop since the daemon started, so a stop that a restart later
+    cleared still shows.
+
+  Neither label carries a session id, a URL or a credential.
+
+* Until then
+
+  observability-mgr's interim (2026-12-03): the fleet turns
+  =stopped_uploads= from =ah servers status --json= into a node-exporter
+  textfile metric.
+
+* Why not fixed in FHA-M5
+
+  A metrics listener in the per-user daemon is new surface (where it
+  listens, who may read it, what it costs a laptop) that no FHA spec covers;
+  hub-ha ruled it out of FHA-M5's scope on 2026-12-03 and asked for this
+  issue so it can be taken as observability work.
