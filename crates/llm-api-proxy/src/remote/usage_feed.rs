@@ -94,7 +94,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use super::capture::CaptureSessionRecord;
-use super::state::{OwnerOnlyReadError, read_owner_only_bounded, write_atomic};
+pub use super::outbox_common::{FeedClock, RetryPolicy, SPILL_INTERVAL, TokioClock};
+use super::outbox_common::{sleep_for, write_owner_only};
+use super::state::{OwnerOnlyReadError, read_owner_only_bounded};
 
 /// How many items wait for the forwarder's task at most; more are dropped
 /// and counted. A record is a few hundred bytes. The task empties the queue
@@ -114,14 +116,6 @@ pub const USAGE_BACKLOG_FILE: &str = "usage-backlog.json";
 
 /// The backlog file's `format`.
 pub const USAGE_BACKLOG_FORMAT: &str = "ah-usage-backlog/v1";
-
-/// The backlog file's mode.
-const USAGE_BACKLOG_FILE_MODE: u32 = 0o600;
-
-/// The shortest time between two writes of the backlog file: what a crash
-/// during an outage can lose at most, against rewriting a file of up to
-/// [`BacklogBounds::max_bytes`] on every record.
-pub const SPILL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// The most session ids a drop log line names.
 const DROPPED_SESSIONS_LOGGED: usize = 8;
@@ -189,81 +183,6 @@ impl BacklogBounds {
     /// wrote, so it is not read past it.
     fn max_file_bytes(&self) -> u64 {
         u64::try_from(self.max_bytes.saturating_mul(2)).unwrap_or(u64::MAX)
-    }
-}
-
-/// How a [`UsageForwarder`] waits between posts that got no answer or a
-/// transient one (see the module documentation, "The backlog").
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RetryPolicy {
-    /// The wait after the first failed post; each later one waits twice the
-    /// one before, up to [`Self::max_backoff`].
-    pub first_backoff: Duration,
-    /// The longest wait between two posts: how long a hub that answers again
-    /// waits at most for the proxy's next post.
-    pub max_backoff: Duration,
-}
-
-impl Default for RetryPolicy {
-    /// 1 second, doubling to 30 seconds: a hub restart of a few seconds is
-    /// caught within a few seconds, and an outage of hours costs one refused
-    /// connection every 30 seconds.
-    fn default() -> Self {
-        Self {
-            first_backoff: Duration::from_secs(1),
-            max_backoff: Duration::from_secs(30),
-        }
-    }
-}
-
-impl RetryPolicy {
-    /// The wait after failed post number `failures` in a row (1 for the
-    /// first).
-    fn backoff(&self, failures: u32) -> Duration {
-        let factor = 1u32.checked_shl(failures.saturating_sub(1)).unwrap_or(u32::MAX);
-        self.first_backoff.saturating_mul(factor).min(self.max_backoff)
-    }
-}
-
-/// The time a [`UsageForwarder`] waits on: tokio's clock in the proxy
-/// ([`TokioClock`]), or a test's, so a test can run an outage of minutes
-/// against a real server without pausing tokio's clock under real network
-/// I/O.
-pub trait FeedClock: Send + Sync + fmt::Debug {
-    /// The time since an origin of the clock's choosing; never decreases.
-    fn now(&self) -> Duration;
-    /// Complete once `wait` has passed on this clock.
-    fn sleep(&self, wait: Duration) -> BoxFuture<'static, ()>;
-}
-
-/// [`FeedClock`] on tokio's clock (`tokio::time`).
-#[derive(Debug, Clone, Copy)]
-pub struct TokioClock {
-    origin: tokio::time::Instant,
-}
-
-impl TokioClock {
-    /// A clock whose origin is now.
-    pub fn new() -> Self {
-        Self {
-            origin: tokio::time::Instant::now(),
-        }
-    }
-}
-
-impl Default for TokioClock {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl FeedClock for TokioClock {
-    fn now(&self) -> Duration {
-        self.origin.elapsed()
-    }
-
-    fn sleep(&self, wait: Duration) -> BoxFuture<'static, ()> {
-        Box::pin(tokio::time::sleep(wait))
     }
 }
 
@@ -1209,14 +1128,6 @@ fn without_seq(batch: &LlmProxyUsageBatch) -> LlmProxyUsageBatch {
     }
 }
 
-/// Complete after `wait` on `clock`; never without one.
-async fn sleep_for(clock: &dyn FeedClock, wait: Option<Duration>) {
-    match wait {
-        Some(wait) => clock.sleep(wait).await,
-        None => futures::future::pending().await,
-    }
-}
-
 impl Feed {
     async fn run(mut self) {
         self.load_spill().await;
@@ -1596,12 +1507,7 @@ impl Feed {
                 return;
             }
         };
-        let path = spill.path.clone();
-        let written = tokio::task::spawn_blocking(move || {
-            write_atomic(&path, &bytes, USAGE_BACKLOG_FILE_MODE).map_err(|error| error.to_string())
-        })
-        .await
-        .unwrap_or_else(|error| Err(format!("writer failed: {error}")));
+        let written = write_owner_only(&spill.path, bytes).await;
         spill.written_at = Some(now);
         match written {
             Ok(()) => {
@@ -1644,15 +1550,7 @@ impl Feed {
         };
         file.written_at = Some(now);
         let written = match encoded {
-            Ok(bytes) => {
-                let path = file.path.clone();
-                tokio::task::spawn_blocking(move || {
-                    write_atomic(&path, &bytes, USAGE_BACKLOG_FILE_MODE)
-                        .map_err(|error| error.to_string())
-                })
-                .await
-                .unwrap_or_else(|error| Err(format!("writer failed: {error}")))
-            }
+            Ok(bytes) => write_owner_only(&file.path, bytes).await,
             Err(error) => Err(format!("cannot encode it: {error}")),
         };
         match written {
@@ -1740,6 +1638,7 @@ mod tests {
     //! connections for two minutes and a relay that withholds an answer.
 
     use super::*;
+    use crate::remote::state::write_atomic;
     use std::sync::Mutex;
 
     /// The most posts a test poster takes. No test here needs more than a

@@ -1977,18 +1977,28 @@ session's task. `POST /api/v1/sessions/{id}/input` with `keystrokes` or an
   turn. The session stays. The agent returns to its prompt, as after
   "Esc to interrupt", and the session waits for its next prompt (an
   `awaiting_input` of kind `turn_ended`).
-  - **How.** The server sends the session's recorder `InterruptTurn` over
-    the recorder's control link (`specs/Auto-Daemonization.md`). The
-    recorder interrupts the agent the way the agent's own front-end does:
-    - for an agent it drives over ACP, the ACP `session/cancel`
-      notification for the agent's session;
-    - for an agent in a terminal, the agent's interrupt keys from its
-      registry entry (`Escape` for Claude Code and Codex). An agent with
-      no interrupt keys in the registry is not interrupted, and the route
-      says so.
-  - **A direct session** is interrupted by its origin, as a prompt to it
-    is delivered: down the origin's reverse stream, request kind
-    `interrupt`.
+  - **How.** The server sends the session `InterruptTurn`, and the session
+    interrupts the agent the way the agent's own front-end does:
+    - An agent driven over ACP: the session's ACP client opens a
+      turn-control link on the task manager's socket
+      (`RegisterTurnControl`, in every launch mode, the one-turn REST
+      launcher included). On `InterruptTurn` it sends the agent the ACP
+      `session/cancel` notification for its session. The agent's answer,
+      `stopReason: cancelled`, ends that turn like any other: the session
+      reads `paused` (idle, repromptable), not `cancelled`.
+    - An agent in a terminal: the session's recorder takes `InterruptTurn`
+      over its control link and types the agent's interrupt keys
+      (`AgentSoftware::interrupt_keys`: `Escape` for Claude Code and
+      Codex) as a person's input. The server sends it only when the agent
+      has interrupt keys; otherwise the answer is `not_interruptible`.
+    - The turn-control link is preferred when the session has one.
+  - **Not yet:** a direct session is to be interrupted by its origin,
+    down the origin's reverse stream (request kind `interrupt`), as a
+    prompt to it is delivered; until that relay is built it is answered
+    `no_recorder`. A passthrough session (`ah <agent>` through the
+    passthrough control bridge) does not type the keys yet: the bridge
+    does not know its agent, and logs the interrupt instead. Its answer
+    still reads `accepted: true`, because the bridge took it.
   - **Answer.** `200` with
     `{"sessionId", "accepted", "reason"?, "message"?}`. `accepted: true`
     means the recorder took the interrupt, not that the agent stopped. The
@@ -1999,8 +2009,10 @@ session's task. `POST /api/v1/sessions/{id}/input` with `keystrokes` or an
     - `not_interruptible`: the agent has no known way to be interrupted.
   - **Permissions and consent.** The same as `POST
 /api/v1/sessions/{id}/prompt`: the caller must be able to prompt the
-    session. A Manager's credential needs the session's consent to
-    `continue`.
+    session, and the handler checks a Manager's consent as for a prompt
+    (`continue`). The route is not in the Manager token allowlist, which
+    the operator decides, so a Manager's credential is refused (`403`)
+    until it is added there.
   - The route is in the published contract's session-driving routes
     (§ Health and Version).
 

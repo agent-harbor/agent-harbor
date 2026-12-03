@@ -466,7 +466,15 @@ impl RestClient {
     ) -> RestClientResult<(Response, AuthMethod)> {
         let auth = self.effective_auth();
         let headers = auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
-        let response = request.headers(headers).send().await?;
+        let (http_client, request) = request.headers(headers).build_split();
+        let request = request?;
+        // Every request this client sends passes here, so a test run cannot
+        // reach (or present a credential to) a server off this host, whatever
+        // its configuration resolved (Self-Hosted-Fleet.md §"Under a test run").
+        if let Some(refusal) = crate::test_isolation::off_host_refusal(request.url().as_str()) {
+            return Err(RestClientError::RefusedUnderTest(refusal));
+        }
+        let response = http_client.execute(request).await?;
         Ok((response, auth.method))
     }
 

@@ -2618,6 +2618,12 @@ impl Server {
                 "/sessions/:id/permissions/:req_id",
                 post(crate::manager_consent::guarded::post_respond_permission),
             )
+            // A turn's interrupt ("Esc to interrupt"): specs/REST-Service/API.md
+            // § Interrupt the Current Turn.
+            .route(
+                "/sessions/:id/interrupt",
+                post(crate::manager_consent::guarded::post_interrupt),
+            )
             // AQA-AREQ1: a person's answer to a question the session is held
             // on, a feedback request or a question its recorder parked.
             .route(

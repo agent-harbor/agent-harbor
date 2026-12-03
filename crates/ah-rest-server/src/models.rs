@@ -1190,8 +1190,29 @@ pub(crate) fn agent_choice_from_config(config: Option<&str>) -> ah_domain_types:
     })
 }
 
+/// What a session store holds in memory for one session id, without a
+/// database read ([`SessionStore::cached_session_facts`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CachedSessionFacts {
+    /// The store holds the session in memory (a session can be held before
+    /// its row is written).
+    pub held: bool,
+    /// The store holds events of the id in memory.
+    pub has_events: bool,
+}
+
 #[async_trait::async_trait]
 pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
+    /// What the store holds in memory for `session_id`, read without touching
+    /// the database, so a first lookup that found no row can tell "no session
+    /// anywhere" from "one this store holds before its row" without another
+    /// read (M2f: a refused event stream costs one pooled connection).
+    /// `None` (the default): the store cannot tell, and the caller asks
+    /// [`Self::session_team_scope_for_tenant`] as before.
+    async fn cached_session_facts(&self, _session_id: &str) -> Option<CachedSessionFacts> {
+        None
+    }
+
     /// Bind the repository state fetcher's finalization nudge
     /// (`specs/Repository-State-Fetcher.md` § "Nudges"): from now on a
     /// session's end on this store nudges the remotes of its repositories.
@@ -5601,6 +5622,18 @@ impl DatabaseSessionStore {
 
 #[async_trait::async_trait]
 impl SessionStore for DatabaseSessionStore {
+    async fn cached_session_facts(&self, session_id: &str) -> Option<CachedSessionFacts> {
+        Some(CachedSessionFacts {
+            held: self.sessions.read().await.contains_key(session_id),
+            has_events: self
+                .events
+                .read()
+                .await
+                .get(session_id)
+                .is_some_and(|events| !events.is_empty()),
+        })
+    }
+
     fn bind_repository_nudge(
         &self,
         nudge: Arc<dyn crate::repository_fetcher::SessionRepositoryNudge>,
