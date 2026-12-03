@@ -5060,6 +5060,34 @@ impl DefaultServerDependencies {
         // X3); `wal_autocheckpoint` only bounds it should this fall behind.
         // Nothing on PostgreSQL or in-memory SQLite.
         let _wal_checkpointer = db.spawn_wal_checkpointer(HUB_WAL_CHECKPOINT_INTERVAL);
+        // The one-time fill of the capability policies' `admitted` lists
+        // (Department-SaaS-Connectors.md § "Capability sets", "Entries
+        // written before `admitted` existed"), before any write is served.
+        // A failure does not stop the server: an entry left unfilled only
+        // makes its members stricter, and the next start tries again.
+        match crate::handlers::capability_policy::upgrade_admitted_at_start(
+            db.as_ref(),
+            &capability_registry.current(),
+        )
+        .await
+        {
+            Ok(report) if report.failed > 0 => tracing::warn!(
+                filled = report.filled,
+                failed = report.failed,
+                "some capability policies written before `admitted` existed could not be \
+                 filled; a later start tries them again"
+            ),
+            Ok(report) if report.filled > 0 => tracing::info!(
+                policies = report.filled,
+                "capability policies written before `admitted` existed were filled"
+            ),
+            Ok(_) => {}
+            Err(error) => tracing::warn!(
+                error = %error,
+                "the capability policies written before `admitted` existed could not be filled; \
+                 their set entries only tighten until a later start fills them"
+            ),
+        }
         // HHP-M5: the appends' group commits, totals since start, read at
         // each scrape: how many appends a commit carries, and where its time
         // goes (the write lock against the fsync). Weak: the collector never
