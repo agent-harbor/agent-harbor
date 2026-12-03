@@ -3834,18 +3834,19 @@ impl<'a> RecordingsIndexStore<'a> {
         Self { pool }
     }
 
-    /// Look up a session's recording index row, if any.
-    pub async fn get(&self, session_id: &str) -> crate::Result<Option<RecordingsIndexRecord>> {
-        let sql = portable(
-            self.pool,
-            r#"
+    /// The statement [`Self::get`] runs, before its placeholder is translated
+    /// to the pool's dialect: one lookup by the primary key. Public so the
+    /// query-plan tests of the import's held lookup check what it runs.
+    pub const GET_SQL: &'static str = r#"
             SELECT session_id, events_ahr_path, acknowledged_seq,
                    finalized, final_event_seq, finalized_at
             FROM recordings_index
             WHERE session_id = ?
-            "#,
-        )
-        .await?;
+            "#;
+
+    /// Look up a session's recording index row, if any.
+    pub async fn get(&self, session_id: &str) -> crate::Result<Option<RecordingsIndexRecord>> {
+        let sql = portable(self.pool, Self::GET_SQL).await?;
         let row = sqlx::query(&sql).bind(session_id).fetch_optional(self.pool).await?;
 
         match row {

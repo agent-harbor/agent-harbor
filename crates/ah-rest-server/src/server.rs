@@ -2746,6 +2746,12 @@ impl Server {
                 "/sessions/import",
                 post(handlers::session_import::import_session),
             )
+            // Fleet-Session-Archive §3 "Which of a host's sessions the server
+            // holds" (HSS1) — read-only, bounded per request.
+            .route(
+                "/sessions/import/held",
+                post(handlers::session_import::held_sessions),
+            )
             // Fleet-Session-Archive FSA7 — register the continuation of a
             // session resumed from its archived recording; the recording
             // uploads through the two routes below.
