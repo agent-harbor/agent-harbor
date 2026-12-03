@@ -39,8 +39,12 @@
   capture session's usage records. A record lost on a hub restart therefore
   shows as a missing sequence number, and the reader marks the session's
   total partial (M2f of milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org
-  tracks that gap). It does *not* recover the lost records, so the question
-  below stays open.
+  tracks that gap). It does *not* recover the lost records; the decision
+  below does. The =seq= contract itself (stamped when a record is produced,
+  kept across a proxy restart in =usage-seq.json=, kept by a re-post, every
+  drop counted by reason; the reader's rules for a hole, a re-post and a
+  backward number) is LRC-AREQ1's "Record numbers", landed in =8d737c8c4b1f=
+  (2026-12-02).
 
 * Expected
 
@@ -48,16 +52,19 @@
   and it reaches the live viewer, the =.ahr= and the local daemon whichever
   proxy serves the session. The spec does not say what happens to a record the
   hub accepted but no recorder has read when the hub restarts, or to the
-  records of a session with no recorder reading. _Not specified. Proposed:_
-  one of
+  records of a session with no recorder reading.
 
-  1. the hub persists the proxy's usage rows when it accepts them, so a
-     restart loses none and a session with no recorder still has them;
-  2. the proxy keeps each record until the hub reports it forwarded (read by
-     a recorder or persisted), and re-sends the rest after a hub restart;
-  3. accept the loss and document it: proxy usage records are best effort
-     between the hub's acceptance and a recorder's read, and the proxy's own
-     counters (=ah_llm_proxy_usage_*=) are the complete count.
+  The operator decided on 2026-12-02: "persistence should be optional and
+  disabled by default", a variant of the first option this issue proposed.
+  LLM-Request-Capture.md LRC-AREQ7 specifies it, landed in =0a25fa788d6d=:
+  with the hub setting =llm-proxy.persist-usage= on (off by default), the hub
+  commits each post's usage records as database rows (unique on organization,
+  session and =requestId=, keeping =seq=) before it answers, so a hub restart,
+  or a session no recorder reads, loses none; readers resume from the rows in
+  =seq= order. With the setting off, today's behaviour stands: a restart loses
+  the records no reader has taken, and the =seq= gap marks the figures
+  partial. A highly available hub turns it on (FHA-AREQ3). M2g of
+  milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org builds it.
 
 * Separate bugs on the read path
 
@@ -70,9 +77,45 @@
      hub loads the session's whole history before it serves the live tail
      (compare issues/2026-11-26-the-cache-warmth-tracker-reads-a-sessions-whole-history-on-its-first-live-event.org,
      the same pattern on another reader).
+     Fixed in =b73ec7153d1b= (2026-12-02, M2f): the route answers at once and
+     reads the history inside the stream, on the topic path and the legacy
+     path, so the remote proxy's usage records and the cache-warmth updates
+     reach the reader while the history loads. The cause: a topic numbered by
+     its producer has no ranged read, so its first catch-up page read the whole
+     history, and the handler awaited that page (and the legacy stream its
+     whole load) before it answered. Test:
+     =session_events_lazy_tests::usage_records_flow_before_the_history_load_finishes=
+     (the history read held on a gate; written first and seen failing).
   2. Recorders loop on =404= answers from the same route, so they read
      nothing for those sessions, and the hub's in-memory records for them are
      lost at the next restart.
+     Evidence (main-manager, the fleet hub's journal on macbook-2012,
+     2026-12-02 06:33-07:33Z, the slow-request lines only, so a lower bound):
+     about 1,270 slow =404=s an hour on =GET /api/v1/sessions/{id}/events= from
+     every host; each spent 2-4 s, 89-94 % of its time, waiting for a database
+     connection, with 4 pool acquisitions.
+     - Two sessions polled about every 32 s with no back-off
+       (=2b727550-6f68-42d6-b340-bd809ab478f4=, =de4afd72-386d-4d74-9280-ed0ef82185d4=).
+       They are the outer =ah claude= recorders of two long-lived sessions on
+       m1 (=home-net-mgr@main-manager=, started 2026-11-20, and
+       =fix-pxor-wave4@repro-issues=, started 2026-11-15), running a build of
+       =ah 0.6.17-dev= from before 2026-11-18. That build's usage feed retried
+       after at most 2 s and built a TLS connector per attempt, which on macOS
+       loads the native roots through =trustd= for seconds. Today's feed does
+       neither: one connector per process since M2d (=42c31ef364=) and the
+       spec's back-off since RA-M11 (=65dbe72a00=), tested by
+       =the_attempt_rate_against_a_refusing_hub_is_bounded=. The remedy is
+       restarting those sessions on a current =ah=; no client change is needed.
+     - Every other session repeated 17-18 times an hour: the recorder's
+       bounded back-off, which by LRC-AREQ1 never gives up.
+     - So the cost is the hub's refusal itself. A first lookup of an unknown
+       session takes 4 pooled connections (the card row, the team scope and
+       the single-user legacy-material probe), measured by
+       =session_events_refusal_cost= (a real server and the hub's own
+       acquisition count). HF4 (=5363748247=) answers a repeat from memory, but
+       only within 30 s of the last lookup, and the recorders' retries come
+       minutes apart; making the refusal cheap is M2f's remaining read-path
+       deliverable.
 
 * Related
 

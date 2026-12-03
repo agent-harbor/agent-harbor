@@ -255,6 +255,15 @@ fn main() -> Result<()> {
 
     #[cfg(all(feature = "fuse", any(target_os = "linux", target_os = "macos")))]
     {
+        // An unprivileged mount runs the setuid `fusermount3` by name from
+        // PATH, and the snapshots daemon that spawns this host may give it a
+        // PATH without one (NixOS keeps it in /run/wrappers/bin). Done here,
+        // before the filesystem starts any thread, because it may change the
+        // process environment (FS-Snapshots-Overview.md § "How the daemon
+        // resolves its helper binaries", `fusermount3`).
+        #[cfg(target_os = "linux")]
+        agentharborfs_fuse_host::fusermount::ensure_fusermount_on_path();
+
         let filesystem = AgentHarborFsFuse::new(config.clone())
             .map_err(|e| anyhow!("failed to initialize AgentHarborFS filesystem: {e}"))?;
         let notifier_reg = filesystem.notifier_registration();
