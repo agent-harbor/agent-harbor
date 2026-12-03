@@ -324,53 +324,6 @@ progress)").
   pointer); a parity test that the home page and the task-details page render
   the same sidebar DOM for the same services.
 
-**How the tree stays current** (_amendment from OBS-M16, the operator's
-request-volume review, 2026-12-01; proposed_). The review found the sidebar
-re-reading `GET /api/v1/manager/conversations`, `GET /api/v1/initiatives` and
-`GET /api/v1/sessions` every 5 s while visible (`HOME_POLL_MS`): 363 reads in
-ten minutes. The sidebar now follows the
-[session lifecycle feed](REST-Service/API.md#session-lifecycle-feed-federated-remote-daemon-m2):
-
-- The session list is read once when the sidebar is shown, and again on
-  `resync`. Each `lifecycle` frame is applied to the session rows in place,
-  through the tree that is reconciled by id, so scroll, focus and expansion
-  stay. A frame that names a session the tree does not hold is followed,
-  300 ms later and together with the others named meanwhile, by a read of that
-  one session (`GET /api/v1/sessions/{id}`) and one read of conversations and
-  initiatives, since the session may belong to a plan or a conversation's fork.
-  More than 20 such sessions at once re-read the list instead.
-- Conversations and initiatives have no feed. They are read on the shared
-  backed-off poll at its slow rates: every 15 s while shown (`POLL_IDLE_MS`),
-  and a tick every 30 s while hidden (`POLL_HIDDEN_MS`) that reads nothing.
-- When the feed is unavailable (501 from a server that keeps no journal, a
-  refusal, a network error, a stream that drops and cannot be reopened), the
-  sessions join that slow poll. The feed is retried meanwhile, with a doubling
-  delay with 20 % jitter: from 2 s to 60 s, or from 60 s to 10 min after a
-  501 answer. A stream that had been up for 30 s and drops is reopened after
-  1 s, from its cursor, and the sessions are not polled meanwhile.
-- A hidden tab reads nothing, as before. Its stream stays open and its frames
-  are applied; a stream dropped while hidden is reopened from its cursor when
-  a tab is shown again, and the reads that waited (a `resync`, a session to
-  look up) run then.
-- Browsers allow about six HTTP/1.1 connections per origin across all tabs,
-  and a hub reached over plain HTTP (a local daemon, a load balancer without
-  TLS) speaks HTTP/1.1. So one tab of the browser holds the stream and relays
-  its frames to the others on a `BroadcastChannel`. The owner is elected with
-  a Web Lock; when it closes, the next tab takes the lock and reconnects from
-  the last relayed cursor. A browser without Web Locks or `BroadcastChannel`
-  opens one stream per tab.
-
-In ten minutes, shown, the sidebar now sends 41 reads of conversations, 41 of
-initiatives and 1 of the session list with the feed up (plus one session read
-per new session), and 41 of each with the feed down.
-
-- _Observed by:_ `components/sidebar/__tests__/sidebar-request-budget.test.ts`
-  (the requests over ten minutes on a fake clock, with the feed up, down and
-  absent, and while hidden); `lib/__tests__/session-lifecycle-feed.test.ts` (the
-  retry, the resume cursor, and the cross-tab owner and relay); the
-  `LiveLifecycle` story and a View test where a session appears, changes
-  status and ends from the stand-in feed's frames.
-
 <a id="whome-areq3-a-full-screen-button-expands-the-sidebar-into-the-current-dashboard-page"></a>
 
 ### WHOME-AREQ3: Widening a sidebar reflows it; a double click on its toggle maximizes it
@@ -2964,36 +2917,64 @@ scope always a host.
   handle and no placeholder, and never its raw id as a "handle". A superseded
   handle is shown struck through with a title that says the session no longer
   holds it.
+- _Amended 2026-11-30 (operator, relayed by agent-upgrades):_ the session
+  names on every surface match the fleet's tmux window names. A session
+  holding a handle is titled by it. The narrow sidebar row shows only the
+  handle's `name`, which is the window name (for example
+  `session-handles@agent-upgrades`). It never truncates that name and wraps it
+  instead. The host and the session's old title are in the row's tooltip. The
+  dashboard's session cards, the task page header and the inbox item title
+  show the full `display`. A session with no handle keeps today's title: the
+  description, else the derived title. A superseded handle is not the
+  session's name, so it titles nothing. It is shown struck through as before.
+  This replaces the 2026-11-19 rules below that kept the description as the
+  title and put the handle only in a tooltip or the meta line.
 - _Full or short:_ SH-AREQ6 has the full form shown when the viewer can see
   sessions of more than one scope, and a short form otherwise. The page shows
-  the full `display` always until the hub names the short form on the wire
-  (not built).
-- _Task details page:_ the handle is a monospace chip beside the branch name in
-  the top row of the progress popup the pie opens (since 2026-11-18, when the
-  header's info row went; Header model and TDP-AREQ19, a default the operator
-  may revise), with a copy button (`aria-label` "Copy handle <handle>") and the
-  full handle as its text, never truncated in the middle. The page title and
-  the breadcrumb's title stay as they are. The chip follows the focused
-  session.
-- _Session list and cards:_ the sidebar's session rows carry the handle in
-  their title's tooltip (the operator, 2026-11-19: a sidebar row shows only its
-  pie, its title and its sub-session count); the dashboard's session cards
-  show it first in the meta line. A long handle truncates at its end with the
-  whole handle in the `title` attribute. The description stays the title.
+  the full `display` on the wide surfaces above and the name part in the
+  sidebar, by the operator's rule of 2026-11-30.
+- _Task details page:_ the breadcrumb's title is the focused session's full
+  handle, with the prompt's title in its tooltip (2026-11-30). The handle is
+  also a monospace chip in the status bar, with a copy button (`aria-label`
+  "Copy handle <handle>") and the full handle as its text, never truncated in
+  the middle. The chip follows the focused session.
+- _Session list and cards:_ a sidebar session row shows only its pie, its
+  title and its sub-session count (the operator, 2026-11-19). Its title is the
+  handle's name, wrapped and never truncated, with the full handle and the old
+  title in its tooltip (2026-11-30). A dashboard session card is titled by the
+  full handle, with the prompt or description in the title's tooltip. Its meta
+  line shows the handle only when it is superseded.
+- _Inbox:_ an inbox item is titled by its session's full handle, with the
+  server's `label` in its tooltip (2026-11-30).
 - _Sidebar rows and the server:_ a row shows its handle when its record carries
   one. `GET /tasks/{id}/sessions` does not carry `handle` yet, so on a task
   route only the focused session's row shows it; on a standalone session route,
   whose graph is built from `GET /sessions`, every row does.
+- _Renames while the sidebar is open (2026-12-03):_ the sidebar reads the
+  sessions once and then follows the lifecycle feed (OBS-M16). The server
+  publishes a rename as a `session_status_changed` frame with the status
+  unchanged and the new `handle` (`specs/REST-Service/API.md` § Session
+  Lifecycle Feed; `PATCH /api/v1/sessions/{id}` and the hub following a
+  daemon's rename, SH-AREQ8), and the row takes the frame's handle, in place
+  and without reading the session again. A frame without a handle keeps the
+  row's (agent-upgrades and ux-home, 2026-12-03). Test:
+  `sh_areq8_renames_a_row_from_the_frame_without_a_read` in
+  `workspace-sidebar.test.tsx`.
 - _Search (not built):_ the sidebar search matching a handle (a substring of the
   display, or a `handle:` filter of the history query) needs the history query
   to know the field; it is open.
-- _Test:_ `wsid_areq1_*` in `webui/shared/src/lib/session-handle.test.ts`
-  (display as sent, child, superseded, none), `SessionCard.test.tsx` (card),
+- _Test:_ `wsid_areq1_*` and `sh_areq6_*` in
+  `webui/shared/src/lib/session-handle.test.ts` (display as sent, child,
+  superseded, none, name part, title choice), `sh_areq6_*` in
+  `webui/shared/src/viewmodel/inbox-vm.test.ts` (inbox title),
+  `SessionCard.test.tsx` (card title),
   `SessionHandleChip.test.tsx` (chip and copy), `TaskListItem.test.tsx` (row),
   `task-details-session-resolution-vm.test.ts` (standalone graph) and
-  `stand-ins/__tests__/task-details.test.tsx` (the page: chip and focused row, none
-  without a handle). End to end against a real hub: open a session whose
-  `GET /sessions/{id}` carries `handle` and read the chip.
+  `stand-ins/__tests__/task-details.test.tsx` (the page: header title, chip and
+  the sidebar row's name, none without a handle). Storybook: the
+  `NamedSession` and `SupersededHandle` stories of `Pages/TaskDetails`. End
+  to end against a real hub: open a session whose `GET /sessions/{id}`
+  carries `handle` and read the header and the chip.
 - _Depends on:_ SH-AREQ6 (landed on `agents` in 179b4ed2d).
 
 ### Health Page (Electron only) `(proposed)`
@@ -3446,10 +3427,11 @@ open: the labs page's "open in N tabs" notice is not carried over.
 ### WCALL-AREQ4: The call panel, and the call bar that follows the user `[status:proposed]`
 
 Answering opens the **call panel**. It takes the right sidebar's place on
-pages that have one (the sidebar's contents return when the panel closes or
-collapses into the call bar), and is an overlay of the same width on pages that
-don't; below the narrow breakpoint it is `/calls/{id}`'s full-size layout
-(WCALL-AREQ7). It shows:
+pages that show one (the sidebar's contents stay loaded, and return when the
+panel closes or collapses into the call bar), and is an overlay at the right on
+pages that don't, including a page whose right sidebar the user hid: opening
+the panel does not change the user's sidebar choice. Below the narrow
+breakpoint it is `/calls/{id}`'s full-size layout (WCALL-AREQ7). It shows:
 
 - the call state, in Voice-Channel.md's states (connecting, listening, you're
   speaking, thinking, speaking, interrupted, reconnecting, ended, error), and
@@ -3477,6 +3459,9 @@ since the answer, **Hang up** and a control that reopens the panel. The status
 bar stays one row. Toasts placed bottom-right (POP-27) sit above the band's top
 row. A reload or a closed tab ends the call (`client_closed`); its
 record and its verdict are still written.
+
+_WCALL-AREQ4's placement on a page with a hidden right sidebar or none: approved 2026-12-02 by ZK
+(call-surfaces q6)._
 
 ### WCALL-AREQ5: After the call, the verdict is reviewed `[status:proposed]`
 

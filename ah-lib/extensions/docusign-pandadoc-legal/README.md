@@ -5,8 +5,8 @@ The built-in DocuSign & PandaDoc legal connector
 "Legal, Ops & Knowledge Connectors"). It gives a legal agent the contract
 intake queue (MSAs, DPAs, NDAs) with each document's signers and template
 variables, diffs a contract clause by clause against the commercial-terms
-playbook, and proposes PandaDoc documents from templates and sends for
-signature that a person approves.
+playbook, and proposes PandaDoc documents and DocuSign draft envelopes from
+templates, and sends for signature, that a person approves.
 
 ## Contents
 
@@ -20,11 +20,11 @@ signature that a person approves.
 
 ## Tool tiers
 
-| Tier        | Tools                                                                                                                        |
-| ----------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| Read-only   | PandaDoc documents and details, DocuSign envelopes, clause diff against a playbook                                           |
-| Write-gated | `pandadoc.documents.create_from_template` (`contracts.draft`), `pandadoc.documents.send` (`contracts.send`), `legal.approve` |
-| Forbidden   | `pandadoc.documents.delete`, `docusign.envelopes.delete`                                                                     |
+| Tier        | Tools                                                                                                                                                                                                              |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Read-only   | PandaDoc documents and details, DocuSign envelopes, clause diff against a playbook                                                                                                                                 |
+| Write-gated | `pandadoc.documents.create_from_template` and `docusign.envelopes.create_draft` (`contracts.draft`), `pandadoc.documents.send` and `docusign.envelopes.send` (`contracts.send`), all decided under `legal.approve` |
+| Forbidden   | `pandadoc.documents.delete`, `docusign.envelopes.delete`                                                                                                                                                           |
 
 A write is held as a proposal under `departments/legal/outbox/` and runs
 only once a `legal.approve` approver approves it. `:access_mode=read-only`
@@ -53,8 +53,13 @@ an approved proposal receives `pandadoc-write-oauth`, never the session.
 - DocuSign is not reached yet: an account's API lives on its own base URI
   host, and the per-tenant host template that would name it is pending
   approval. The DocuSign tools check their arguments and send nothing.
-- Drafting and sending a DocuSign envelope are not offered yet: the tools
-  are in no tier and are refused.
+- A DocuSign draft or send is held and decided like a PandaDoc one, but an
+  approved one fails without sending anything until DocuSign is reachable.
+  Its executor credential is not declared yet either.
+- The session still holds `docusign-oauth`, whose `signature` scope can
+  write. The operator decided that the session holds no DocuSign credential
+  and that the envelope listing runs, like the writes, only as an approved
+  call; that change is pending.
 - `ah credentials` has no PandaDoc sign-in: both PandaDoc tokens are sealed
   by hand.
 - Downloading the signed PDF and the signature webhooks are not offered
