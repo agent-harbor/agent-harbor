@@ -330,6 +330,25 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
     ],
   },
 
+  // The installed app on a phone (WebUI-PRD.md WUI-PHONE-AREQ1): each page at
+  // its phone's own size, its safe areas shown (src/stories/phone-frame.tsx).
+  phone: {
+    description:
+      'home, task details, notes and settings on an iPhone 13 and a Pixel 7, and a live call under the keyboard on a 360 px phone: touch targets, safe areas, no sideways scroll',
+    entries: [
+      { id: 'pages-home--new-conversation-i-phone', sizes: ['mobile'] },
+      { id: 'pages-home--new-conversation-pixel', sizes: ['pixel'] },
+      { id: 'pages-taskdetails--default-i-phone', sizes: ['mobile'] },
+      { id: 'pages-taskdetails--default-pixel', sizes: ['pixel'] },
+      { id: 'pages-notes--new-note-i-phone', sizes: ['mobile'] },
+      { id: 'pages-notes--new-note-pixel', sizes: ['pixel'] },
+      { id: 'pages-settings--notifications-i-phone', sizes: ['mobile'] },
+      { id: 'pages-settings--general-pixel', sizes: ['pixel'] },
+      // A live call with the on-screen keyboard up (WCALL-AREQ4).
+      { id: 'pages-taskdetails--phone-keyboard-live-call', sizes: ['phone360'] },
+    ],
+  },
+
   // M3: one representative story per surface, all at 1600.
   'cross-screen': {
     description: 'all surfaces at 1600 px, dark and light (one representative story each)',

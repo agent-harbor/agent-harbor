@@ -20,6 +20,7 @@ import { render } from 'solid-js/web';
 import { StartClient } from '@solidjs/start/client';
 
 import { uploadNowOrLater } from './lib/notes/background-upload';
+import { watchOnScreenKeyboard } from './lib/keyboard';
 import { createIndexedDbNoteStore } from './lib/notes/note-queue';
 import { appInstallOffer } from './lib/pwa/install-offer';
 import { registerServiceWorker } from './lib/pwa/register-service-worker';
@@ -33,6 +34,10 @@ applyWindowControls();
 // Listen for Chrome's install prompt from the start: it can fire before the
 // shell that shows the install banner mounts (specs/Phone-PWA.md § Installing).
 appInstallOffer();
+
+// On a phone, the bottom band steps aside while the on-screen keyboard is up
+// (WUI-PHONE-AREQ1); a desktop has no visualViewport resize from a keyboard.
+watchOnScreenKeyboard();
 
 // Initialize _$HY to prevent hydration errors
 // This tells SolidJS that we're in CSR mode with no hydration data

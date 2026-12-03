@@ -6659,6 +6659,7 @@ async fn direct_noninteractive_feedback_answer_is_consumed_by_pending_request() 
         .await?;
     let feedback = ah_local_db::FeedbackRequestStore::new(db.pool(), &tenant)
         .create(&ah_local_db::CreateFeedbackRequestParams {
+            questions: None,
             task_id: session_id.clone(),
             feedback_type: ah_local_db::FeedbackType::Question,
             question: "Which database?".to_string(),

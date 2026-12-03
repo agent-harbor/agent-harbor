@@ -333,6 +333,16 @@ pub struct DecisionContext {
     /// While it is set the assembled prompt ends with the structured spend
     /// notice ([`crate::spend::with_spend_warning`]).
     pub spend_warning: Option<ah_spend_gate::BudgetWarning>,
+    /// The asking session's `ah session status` (`{{SESSION_STATUS}}`), read
+    /// from its record by [`session_status_of`](crate::decision::session_status_of).
+    /// `None` when the session was not read.
+    pub session_status: Option<String>,
+    /// The operator's recent answers to the asking session, newest first
+    /// (`{{OPERATOR_ANSWERS}}`), read from the feedback store by
+    /// [`read_operator_answers`](crate::decision::read_operator_answers).
+    /// `None` when the store holding them was not read; an empty list when
+    /// it was and holds none.
+    pub operator_answers: Option<Vec<crate::decision::OperatorAnswer>>,
 }
 
 impl DecisionContext {
@@ -406,6 +416,14 @@ impl DecisionContext {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// Render `operator_answers` for the `{{OPERATOR_ANSWERS}}` variable.
+    pub(crate) fn render_operator_answers(&self) -> String {
+        match &self.operator_answers {
+            None => "(not read)".to_string(),
+            Some(answers) => crate::decision::draft_inputs::render_operator_answers(answers),
+        }
     }
 
     /// Render `available_cli_tools` deterministically.

@@ -5071,6 +5071,78 @@ mod tests {
         (agg, db, recordings)
     }
 
+    /// The live threads of SQLite connections of this process
+    /// (`sqlx-sqlite-worker-N`, one per open connection), counted from
+    /// `/proc/self/task`.
+    #[cfg(target_os = "linux")]
+    fn sqlite_connection_threads() -> usize {
+        std::fs::read_dir("/proc/self/task")
+            .map(|tasks| {
+                tasks
+                    .flatten()
+                    .filter(|task| {
+                        std::fs::read_to_string(task.path().join("comm"))
+                            .is_ok_and(|name| name.starts_with("sqlx-sqlite-wor"))
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// The daemon's connection storm on macOS (issue
+    /// 2026-12-01-the-daemon-on-macos-spins...): one task per recorded event
+    /// each waited on the pool, and the daemon held thousands of SQLite
+    /// connections. A burst of marks from many sessions must open no more
+    /// connections than the pool's bound, however many marks arrive.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_burst_of_marks_opens_no_more_connections_than_the_pool_bound() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_agg, db, _recordings) = indexed_aggregator(&tmp).await;
+        let updater = RecordingIndexUpdater::new(db.clone(), tmp.path().join("recordings"));
+        let before = sqlite_connection_threads();
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sampler = {
+            let peak = Arc::clone(&peak);
+            tokio::spawn(async move {
+                loop {
+                    peak.fetch_max(
+                        sqlite_connection_threads(),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+        };
+        // 40 sessions, 250 marks each, all at once.
+        let mut senders = Vec::new();
+        for session in 0..40 {
+            let updater = updater.clone();
+            senders.push(tokio::spawn(async move {
+                for seq in 1..=250u64 {
+                    updater.mark(&format!("burst-{session}"), seq);
+                    if seq % 25 == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }));
+        }
+        for sender in senders {
+            sender.await.unwrap();
+        }
+        updater.settled_for_tests().await;
+        sampler.abort();
+        // The runtime pool (at most 10 with the default config) and the read
+        // pool (4), plus the migration and probe connections of the open,
+        // already counted in `before`.
+        let opened = peak.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(before);
+        assert!(
+            opened <= 14,
+            "{opened} SQLite connection threads were opened for a burst of marks (before: {before})"
+        );
+        db.close().await;
+    }
+
     /// Accept recorder connections on `sock_path` for as long as the test
     /// runs, each served by `agg` as the daemon serves them.
     fn serve_recorders(agg: &RecordingAggregator, sock_path: &Path) -> tokio::task::JoinHandle<()> {
