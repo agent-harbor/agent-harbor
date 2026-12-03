@@ -117,6 +117,104 @@ fn test_generated_openapi_output_validates_current_contract_types() {
     );
 }
 
+/// The routes a client drives a session with, as the published contract
+/// declares them (`specs/REST-Service/API.md` § Health and Version, the
+/// proposed amendment of 2026-11-30).
+const SESSION_DRIVING_ROUTES: &[(&str, &str)] = &[
+    ("/api/v1/tasks", "post"),
+    ("/api/v1/sessions", "get"),
+    ("/api/v1/sessions/{id}", "get"),
+    ("/api/v1/sessions/{id}/events", "get"),
+    ("/api/v1/sessions/{id}/events/history", "get"),
+    ("/api/v1/sessions/{id}/prompt", "post"),
+    ("/api/v1/sessions/{id}/feedback/{request}/respond", "post"),
+    ("/api/v1/sessions/{id}/stop", "post"),
+    ("/api/v1/session-lifecycle/events", "get"),
+    ("/api/v1/inbox", "get"),
+];
+
+/// Every `"$ref"` string anywhere in `value`.
+fn refs(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                if key == "$ref" {
+                    if let Some(target) = child.as_str() {
+                        out.push(target.to_string());
+                    }
+                } else {
+                    refs(child, out);
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| refs(item, out)),
+        _ => {}
+    }
+}
+
+/// A client's session-driving gap analysis (Note 727, gap (c)): the
+/// published contract had 934 schemas and `"paths": {}`, so a client
+/// generated from it found no route. The contract now declares the routes a
+/// client drives a session with, each with a success response, and every
+/// `$ref` in it names a schema it defines. The published file is the
+/// generated one (`test_generated_openapi_output_validates_current_contract_types`).
+///
+/// Vacuity guard: the document has at least the driving routes' count of
+/// paths, and at least one `$ref` is checked.
+///
+/// @tag ah-rest-api-contract openapi
+/// @spec specs/REST-Service/API.md#health-and-version
+#[test]
+fn test_published_contract_declares_the_session_driving_routes() {
+    let generated = serde_json::to_value(ah_rest_api_contract::openapi_schema())
+        .expect("serialize generated OpenAPI schema");
+    let paths = generated.pointer("/paths").and_then(Value::as_object).expect("paths");
+    assert!(
+        paths.len() >= SESSION_DRIVING_ROUTES.len(),
+        "the contract declares {} paths",
+        paths.len()
+    );
+    let missing: Vec<String> = SESSION_DRIVING_ROUTES
+        .iter()
+        .filter(|(path, method)| {
+            paths
+                .get(*path)
+                .and_then(|item| item.get(*method))
+                .and_then(|operation| operation.pointer("/responses"))
+                .and_then(Value::as_object)
+                .is_none_or(|responses| !responses.keys().any(|code| code.starts_with('2')))
+        })
+        .map(|(path, method)| format!("{} {path}", method.to_uppercase()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "the contract does not declare these routes with a success response: {missing:#?}"
+    );
+
+    let schemas = generated
+        .pointer("/components/schemas")
+        .and_then(Value::as_object)
+        .expect("components.schemas");
+    let mut all = Vec::new();
+    refs(&generated, &mut all);
+    assert!(
+        !all.is_empty(),
+        "vacuity guard: the document has references"
+    );
+    let dangling: Vec<&String> = all
+        .iter()
+        .filter(|target| {
+            target
+                .strip_prefix("#/components/schemas/")
+                .is_none_or(|name| !schemas.contains_key(name))
+        })
+        .collect();
+    assert!(
+        dangling.is_empty(),
+        "these references name no schema of the document: {dangling:#?}"
+    );
+}
+
 #[test]
 fn test_openapi_agent_software_schema_includes_grok() {
     let generated = serde_json::to_value(ah_rest_api_contract::openapi_schema())

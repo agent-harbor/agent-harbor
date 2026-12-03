@@ -1158,6 +1158,10 @@ proposals show` prints the target, and an approval approves that target.
   > all hidden or idle for longer than the idle budget is suspended, keeping its state; opening or touching its tab
   > resumes it.
 
+- **Narrowed by Q-1344 (2026-12-03):** compute idleness alone drives suspension (the substrate's rule); an open tab
+  does not hold compute. The UI heartbeat and the idle budget decide when a suspended session is offered for resume,
+  not whether compute stays. The drafted "Keep-alive" wording above is replaced accordingly.
+
 ### Q-969 — ReproOS names harness requirements; Agent Harbor implements them (2026-12-01)
 
 - Decision (operator, verbatim in `Q-969.md`; its last sentence: "Agent harbor is the default agentic harness for
@@ -2559,3 +2563,53 @@ Invalidation.md` (a loss-class row for a set in-flight word), the shim, the fina
   (`hk mod 2^(d+1)`), and an in-turn split of such a bucket only advances `p` (follow-up of Q-976).
 - Applies to: codetracer-trace-format-spec `ctfs-keyed-families.md` § 5.8.4 (Address; Insert step 1) and the issue
   record on H1's unkeyed hash and chain cap. Public repository: cite only public documents.
+
+### Q-1022 — a changed plan id: interactive on a TTY, else hand over to `infra apply` (2026-12-03)
+
+- Decision (operator: "Interactive if an interactive mode is detected (e.g. a real tty present) and not explicitly
+  disabled by the user. Hand over to infra apply otherwise"): `repro anywhere --mode addon` asks on a real TTY unless
+  interaction is disabled, and otherwise keeps the profile text and prints `repro infra apply --plan <id>`, exiting
+  with its own code (follow-up of Q-968).
+- Applies to: reprobuild-pm `spec/ReproOS-Add-On-Mode.md` §6.5.3 step 4 and `spec/CLI/anywhere.md` § "Exit Codes".
+  The flag name `--no-interactive` and exit code 4 are the drafter's proposal. Drafted wording: in `Q-1022.md`.
+
+### Q-1341 — a launch with its own endpoint is captured and forwarded (2026-12-03)
+
+- Decision: the proxy captures the traffic and forwards it to the endpoint the launch named; it is no longer an
+  exception (follow-up of Q-965).
+- Applies to: agent-harbor `specs/LLM-Request-Capture.md` § "When capture runs" (the paragraph "A launch with its own
+  endpoint is not wrapped by default") and `specs/LLM-Traffic-Sources.md` (the chosen-exception entry is removed).
+
+### Q-1342 — an organization may cap each member (2026-12-03)
+
+- Decision: the organization layer may set a per-member cap alongside the user's own cap; the lower applies
+  (follow-up of Q-987).
+- Applies to: agent-harbor `specs/Configuration.md` § `[captcha-solver]` (a per-member key such as
+  `monthly-cap-per-user-minor`) and Browser-Command.md § "Solving a captcha", step 5. Milestone AQ12 is unaffected.
+
+### Q-1343 — the captcha overcharge proposal is approved (2026-12-03)
+
+- Decision: the operator approved the drafter's Proposed text: an over-limit cost is counted, audited as
+  `captcha_overcharged`, and the provider is suspended for the organization until an administrator re-enables it.
+- Applies to: agent-harbor Browser-Command.md § "Solving a captcha" (the paragraph after "the cost it reports replaces
+  the reservation"): the "Proposed" marker becomes "Approved — Zahary Karadjov, 2026-12-03" (Q-1011's rule); AQ12's
+  last deliverable.
+
+### Q-1344 — compute idleness alone suspends a hosted session (2026-12-03)
+
+- Decision: keep the substrate rule (not the recommendation): an open tab does not hold compute; the tab shows the
+  suspended state and resumes on the next operation that needs compute. Narrows Q-1203.
+- Applies to: the CodeTracer hosted-session spec that carries Q-1203's "Keep-alive" text (rewrite it as a resume
+  offer, not a keep-alive) and the web UI's heartbeat. The shared substrate specs are unchanged.
+- Drafted wording (replacing Q-1203's "Keep-alive" paragraph):
+
+  > A hosted session's compute is suspended by the interactive-session substrate when it has been compute-idle for
+  > its flavour's idle period; an open tab does not hold compute. While a tab is visible it sends a heartbeat, so a
+  > suspended session is shown as suspended there and resumes on the next operation that needs compute.
+
+### Q-1310 — `--verify` reports replay fidelity (2026-12-03)
+
+- Decision: `replay complete` requires the replayed exit (kind and value) to equal the recorded one; the process still
+  exits with the child's code.
+- Applies to: codetracer `MCR-Emulator-Replay-Contract-Windows.md` § "The `--verify` replay verdict" and
+  `ct_cli/src/ct_cli/replay_verdict.nim`, with a test for a recorded nonzero exit replayed faithfully.

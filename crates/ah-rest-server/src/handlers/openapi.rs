@@ -649,7 +649,45 @@ pub struct ForbiddenError {
     )
 )]
 pub async fn openapi_spec() -> ServerResult<Json<utoipa::openapi::OpenApi>> {
-    Ok(Json(ApiDoc::openapi()))
+    Ok(Json(served_openapi()))
+}
+
+/// The server's own document with the published contract's routes and
+/// schemas merged in (`specs/REST-Service/API.md` § Health and Version, the
+/// proposed amendment of 2026-11-30), so the served document lists every
+/// route the published one does.
+///
+/// The document is built once, on a thread of its own with
+/// [`OPENAPI_BUILD_STACK`] bytes of stack, and then cloned: utoipa's generated
+/// builders for some 900 schemas nest deeply enough, in a debug build, to
+/// overflow the 2 MiB stack of the thread serving a request (a test's
+/// `#[tokio::test]` thread serves its own server's requests).
+pub fn served_openapi() -> utoipa::openapi::OpenApi {
+    static SERVED: std::sync::OnceLock<utoipa::openapi::OpenApi> = std::sync::OnceLock::new();
+    SERVED.get_or_init(build_served_openapi_on_a_large_stack).clone()
+}
+
+/// The stack of the thread [`served_openapi`] builds the document on.
+pub const OPENAPI_BUILD_STACK: usize = 32 * 1024 * 1024;
+
+fn build_served_openapi_on_a_large_stack() -> utoipa::openapi::OpenApi {
+    let build = || {
+        let mut document = ApiDoc::openapi();
+        document.merge(ah_rest_api_contract::openapi_schema());
+        document
+    };
+    match std::thread::Builder::new()
+        .name("openapi-build".to_string())
+        .stack_size(OPENAPI_BUILD_STACK)
+        .spawn(build)
+    {
+        Ok(builder) => match builder.join() {
+            Ok(document) => document,
+            Err(panic) => std::panic::resume_unwind(panic),
+        },
+        // No thread to build on: build on this one, as before.
+        Err(_) => build(),
+    }
 }
 
 /// Swagger UI endpoint
