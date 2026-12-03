@@ -246,12 +246,13 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// (`20261126001300_vcs_activity_metrics`), author registry
 /// (`20261127000100_vcs_activity_authors`) and forge import lookups
 /// (`20261127000200_vcs_activity_forge_import`), which only a single-tenant daemon
-/// or server keeps (a multi-tenant server refuses to run the consumer). The
-/// feed log itself has hosted
+/// or server keeps (a multi-tenant server refuses to run the consumer), and
+/// the inbox cursors (`20261202000200_inbox_cursors`), whose routes answer 404
+/// on a multi-tenant server. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 54] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 55] = [
     "agents",
     "runtimes",
     "operations",
@@ -306,6 +307,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 54] = [
     "vcs_author_features",
     "vcs_forge_lookups",
     "extension_owner_grants",
+    "inbox_cursors",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -4764,6 +4766,11 @@ struct BuildOptions {
     /// tests already at the 2 MiB stack limit into overflowing
     /// (`issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org`).
     per_host_database_path: Option<String>,
+    /// The `[supervision]` settings of the runners the task executor starts
+    /// (Agent Session Supervision §3.3): the daemon resolves them from the
+    /// host's own layers. A build option, not a [`ServerConfig`] field, for
+    /// the stack-size reason given on `per_host_database_path`.
+    runner_supervision: ah_session_supervision::runner_settings::RunnerSupervisionSettings,
 }
 
 impl BuildOptions {
@@ -4776,6 +4783,7 @@ impl BuildOptions {
             insert_probe: None,
             cloud_vm_image_backend: Default::default(),
             per_host_database_path: None,
+            runner_supervision: Default::default(),
         }
     }
 
@@ -4829,6 +4837,24 @@ impl DefaultServerDependencies {
         let mut options = BuildOptions::serving();
         options.cloud_vm_image_backend = backend;
         options.per_host_database_path = Some(per_host_database_path);
+        Self::build_boxed(config, options)
+    }
+
+    /// The per-user daemon's server: [`Self::new_with_cloud_vm_image_backend`],
+    /// or [`Self::new_single_owner_postgres`] when `per_host_database_path`
+    /// is given, whose task executor starts its runners with the
+    /// `[supervision]` settings `runner_supervision` (Agent Session
+    /// Supervision §3.3; the daemon reads them from the host's own layers).
+    pub fn new_daemon(
+        config: ServerConfig,
+        backend: crate::cloud_vm_image_launcher::CloudVmImageBackendSlot,
+        per_host_database_path: Option<String>,
+        runner_supervision: ah_session_supervision::runner_settings::RunnerSupervisionSettings,
+    ) -> BuildFuture {
+        let mut options = BuildOptions::serving();
+        options.cloud_vm_image_backend = backend;
+        options.per_host_database_path = per_host_database_path;
+        options.runner_supervision = runner_supervision;
         Self::build_boxed(config, options)
     }
 
@@ -5036,6 +5062,34 @@ impl DefaultServerDependencies {
         // X3); `wal_autocheckpoint` only bounds it should this fall behind.
         // Nothing on PostgreSQL or in-memory SQLite.
         let _wal_checkpointer = db.spawn_wal_checkpointer(HUB_WAL_CHECKPOINT_INTERVAL);
+        // The one-time fill of the capability policies' `admitted` lists
+        // (Department-SaaS-Connectors.md § "Capability sets", "Entries
+        // written before `admitted` existed"), before any write is served.
+        // A failure does not stop the server: an entry left unfilled only
+        // makes its members stricter, and the next start tries again.
+        match crate::handlers::capability_policy::upgrade_admitted_at_start(
+            db.as_ref(),
+            &capability_registry.current(),
+        )
+        .await
+        {
+            Ok(report) if report.failed > 0 => tracing::warn!(
+                filled = report.filled,
+                failed = report.failed,
+                "some capability policies written before `admitted` existed could not be \
+                 filled; a later start tries them again"
+            ),
+            Ok(report) if report.filled > 0 => tracing::info!(
+                policies = report.filled,
+                "capability policies written before `admitted` existed were filled"
+            ),
+            Ok(_) => {}
+            Err(error) => tracing::warn!(
+                error = %error,
+                "the capability policies written before `admitted` existed could not be filled; \
+                 their set entries only tighten until a later start fills them"
+            ),
+        }
         // HHP-M5: the appends' group commits, totals since start, read at
         // each scrape: how many appends a commit carries, and where its time
         // goes (the write lock against the fsync). Weak: the collector never
@@ -5596,6 +5650,7 @@ impl DefaultServerDependencies {
                 Arc::clone(&branch_maintenance_service),
                 options.cloud_vm_image_backend.clone(),
             )
+            .with_runner_supervision(options.runner_supervision.clone())
             // Admission reads (the session's contract, and the grants it is
             // re-authorized against at dispatch) run in the session's org's
             // signed REQUEST transaction: on a real hosted cell

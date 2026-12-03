@@ -79,6 +79,7 @@ fn make_active_task_cards(count: usize) -> Vec<Arc<Mutex<TaskExecutionViewModel>
                 activity: vec![],
                 delivery_status: vec![],
                 working_dir: None,
+                handle: None,
             };
 
             let metadata = TaskMetadataViewModel {
@@ -165,6 +166,7 @@ fn make_arena_task_card(task_id: &str) -> Arc<Mutex<TaskExecutionViewModel>> {
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
 
     let mut arena = ArenaTaskViewModel::maybe_from_agents(&task.agents, task.state).expect("arena");

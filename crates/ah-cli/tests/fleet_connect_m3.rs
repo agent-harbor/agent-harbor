@@ -1854,6 +1854,166 @@ async fn test_policy_denied_mint_fails_closed_naming_the_policy() -> Result<()> 
     Ok(())
 }
 
+/// The executor the hub says holds this device's enrollment.
+const HOLDING_EXECUTOR: &str = "exec-held-elsewhere";
+
+/// A [`RevocationRecovery`] whose mint the hub refuses because another
+/// identity of this device holds the enrollment, as `POST
+/// /api/v1/executors/self-enroll` answers with `409 enrollment_already_active`
+/// naming that executor.
+struct EnrollmentHeldRemint {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl RevocationRecovery for EnrollmentHeldRemint {
+    async fn remint(
+        &self,
+        _entry: &EnrollmentEntry,
+    ) -> std::result::Result<EnrollmentEntry, RemintRefusal> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(RemintRefusal::EnrollmentHeld {
+            executor_id: HOLDING_EXECUTOR.to_string(),
+        })
+    }
+}
+
+/// Executor-Enrollment.md §2.4.2, "A device whose enrollment is held
+/// elsewhere": a re-mint refused with `409 enrollment_already_active` ends the
+/// episode, asks once, stops dialling, and records the executor that holds the
+/// device with the remedy. Before, it was transient and retried at the 60 s cap
+/// forever (OBS-M16: 1,358 such requests in 3 h; one daemon at attempt 5,677).
+#[tokio::test(flavor = "multi_thread")]
+async fn test_enrollment_already_active_mint_is_terminal_with_remedy() -> Result<()> {
+    ah_connectivity::install_default_crypto_provider();
+    let log = TestLog::create("test_enrollment_already_active_mint_is_terminal_with_remedy");
+
+    const NAME: &str = "enrollment-held";
+
+    let ca = Arc::new(generate_test_ca());
+    let server = MockAccessPoint::spawn(&ca).await?;
+    let connector = Arc::new(TestConnector::new(ca.cert.der().to_vec()));
+    let (cert_der, key_der) = issue_leaf(
+        &ca,
+        &format!("spiffe://example.org/ah/executor/{NAME}"),
+        &[],
+        true,
+    )?;
+    connector
+        .insert(
+            NAME,
+            TestSvidBlob {
+                cert_der,
+                key_der,
+                target: server.addr(),
+            },
+        )
+        .await;
+    server.revoke_svid_for(NAME).await;
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let recovery = Arc::new(EnrollmentHeldRemint {
+        calls: calls.clone(),
+    });
+    // A deliberately TIGHT re-mint schedule: if the refusal were treated as
+    // transient, this test would see a second mint within ~10 ms, so the
+    // "asked exactly once" assertion below cannot pass by being slow.
+    let config = pool_config(connector.clone())
+        .with_revocation_recovery(recovery.clone())
+        .with_remint_backoff(BackoffPolicy {
+            schedule: vec![Duration::from_millis(10)],
+            cap: Duration::from_millis(10),
+        });
+    let pool = EnrollmentPool::new(config);
+    let remote = format!("https://{}", server.addr());
+    pool.start(&registry_with(vec![entry(NAME, &remote)])).await;
+
+    let handles = pool.handles();
+    let named_the_holder =
+        wait_until(Duration::from_secs(20), || {
+            let handles = handles.clone();
+            async move {
+                let map = handles.read().await;
+                match map.get(NAME) {
+                    Some(h) => h.current_status().await.last_error.is_some_and(|err| {
+                        err.contains(HOLDING_EXECUTOR) && err.contains("revoke")
+                    }),
+                    None => false,
+                }
+            }
+        })
+        .await;
+    let status = {
+        let map = handles.read().await;
+        map.get(NAME).context("enrollment-held handle")?.current_status().await
+    };
+    log.record(format!("status after the held refusal = {status:?}"));
+    assert!(
+        named_the_holder,
+        "§2.4.2 requires the diagnostic to name the executor holding this device \
+         and the remedy; `ah login status` would have shown {:?}; {}",
+        status.last_error,
+        log.context()
+    );
+
+    // Asked once, and never again: the hub answers the same 409 for as long as
+    // the other identity is valid.
+    let refusals_at_terminal = server.observations(NAME).await.refusals;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let calls_now = calls.load(std::sync::atomic::Ordering::SeqCst);
+    log.record(format!(
+        "mints={calls_now} refusals={} (were {refusals_at_terminal})",
+        server.observations(NAME).await.refusals
+    ));
+    assert_eq!(
+        calls_now,
+        1,
+        "a held enrollment must be asked for exactly once — retrying cannot change \
+         the hub's answer, and this endpoint is per-user rate limited; {}",
+        log.context()
+    );
+    assert_eq!(
+        server.observations(NAME).await.refusals,
+        refusals_at_terminal,
+        "the enrollment must stop its reconnect loop too, rather than dialling an \
+         identity nothing will replace; {}",
+        log.context()
+    );
+    assert!(
+        status.svid_revoked,
+        "the refusal that started the episode is still what the status reports; {}",
+        log.context()
+    );
+
+    // The diagnostic reaches the surface a user reads. `ah login status` prints
+    // this exact line.
+    let rendered = ah_cli::enroll::format_enrollment_status_line(
+        &ah_cli::enroll::control_protocol::EnrollmentStatus {
+            name: NAME.to_string(),
+            remote_server: remote.clone(),
+            state: ah_cli::enroll::control_protocol::EnrollmentStatusState::Active,
+            spawned_secs: 5,
+            is_default: true,
+            last_error: status.last_error.clone(),
+            source: EnrollmentSource::Auto,
+            remint_attempts: status.remint_attempts,
+            remints_succeeded: status.remints_succeeded,
+            ..Default::default()
+        },
+    );
+    log.record(format!("ah login status line: {rendered}"));
+    assert!(
+        rendered.contains(HOLDING_EXECUTOR),
+        "the holding executor must reach the line `ah login status` prints: \
+         {rendered}; {}",
+        log.context()
+    );
+
+    pool.shutdown().await;
+    server.shutdown().await;
+    Ok(())
+}
+
 // =============================================================================
 // test_enroll_status_reports_remint_activity
 // =============================================================================

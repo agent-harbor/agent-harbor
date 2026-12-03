@@ -564,14 +564,29 @@ does.
 
 ### Stopping when the operator returns
 
-On `cleared` with `operator_returned`:
+**Away work** is every run started because the condition held: a trigger
+binding's campaign or run on `fleet.away_spare`, a scheduled task or a
+`schedule`-source binding that checked the away state, and the work the fleet
+manager's behavior file started for the window. A schedule that runs whatever
+the presence ([§ Scheduled tasks and the away condition](#scheduled-tasks-and-the-away-condition))
+is not away work. Each away-work run records the window it started in, and
+checks before it starts each further item (a session, an issue, a campaign
+step) that the window is still open (`GET /api/v1/fleet/away` returns
+`active` with the same `away_window_id`, or no `cleared` for it has arrived on the
+event stream). On `cleared`, whatever the `clear_reason`, away work starts no
+further item; running sessions then stop as follows (☐ Proposed 2026-12-02).
 
-- a level-triggered binding's campaign stops starting work; each running
+On `cleared` with `operator_returned` or `disabled`:
+
+- away work stops starting work (above); each running
   session finishes the item it is on and stops at its next checkpoint, within
   `fleet.balance.away.drain` (default `30m`), after which it is paused with its
   state kept. The binding's `on-clear` (`drain`, the default; `pause` at once;
   or `continue` for work the operator wants to finish whatever the hour)
   chooses;
+- every other away-work run (a per-event binding's run, a scheduled task)
+  does the same, with the `on-clear` of its binding, or `drain` for a
+  scheduled task;
 - the fleet manager does the same for the work its behavior file started;
 - nothing the away work produced waits on the operator ahead of the work they
   left: its review items enter the inbox at their own priority, after the
@@ -600,6 +615,9 @@ fires on presence and capacity. They combine:
   misfire `skip`), and a schedule is easier to read and predict. The task's
   first step checks `GET /api/v1/fleet/away` and ends at once when the state
   is `inactive`, so an evening the operator works late costs one short run.
+  A run that went on is away work, and stops as
+  [§ Stopping when the operator returns](#stopping-when-the-operator-returns)
+  says.
 - A schedule is the right tool for work that must happen at a time whatever
   the presence: a nightly full test matrix, a weekly dreaming session
   ([Operator-Remedies.md → Dream](Operator-Remedies.md#3-dream)).
@@ -708,6 +726,8 @@ turn it on for a user who turned it off, as with the other balance keys.
   no more than `max-starts-per-window` times; no person's route receives it.
 - **Stopping.** A level-triggered binding's sessions finish their item and
   pause within `drain` after `operator_returned`; with `on-clear = "continue"`
-  they run on.
+  they run on. A scheduled task that passed its first-step check at window
+  start and a per-event binding's run start no further item after
+  `cleared`, and a schedule that runs whatever the presence is not stopped.
 - **Report.** A window with away work produces exactly one `away-report`
   conversation; a window without produces none.

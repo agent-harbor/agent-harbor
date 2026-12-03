@@ -161,7 +161,7 @@ export function ConfigureCredentialsWizard(props: ConfigureCredentialsWizardProp
           {close => (
             <button
               type="button"
-              class="text-[11px] text-secondary hover:text-heading focus-visible:ring-2 focus-visible:ring-brand-primary"
+              class="text-[11px] text-secondary hover:text-heading focus-ring"
               onClick={() => close()()}
             >
               Close

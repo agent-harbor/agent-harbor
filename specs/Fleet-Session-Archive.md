@@ -916,7 +916,11 @@ for each session file:
   - **`--dry-run`** contacts no server and writes nothing: it reports each
     session in scope as `would-upload` (`new` or `changed`) or `unchanged`
     by the per-file state, after the same exclusions. After a complete run
-    it therefore reports nothing left to import.
+    it therefore reports nothing left to import. "Writes nothing" covers
+    the native stores too, as §6 "Read-only on native stores" requires of
+    every reader, the import's included. Its diagnostics go where every
+    `ah` command's do: to stderr, or to a log file only when one is
+    configured (`AH_LOG_FILE`, the logging configuration).
   - **Limits.** `[import]` (Configuration.md) sets the sessions converted
     and uploaded at once (`concurrency`, default 2), the upload rate shared
     by all of them (`max-upload-bytes-per-second`, default 4 MiB/s, as a
@@ -974,6 +978,32 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
     `AH_SESSION_IMPORT_FAULT=stall-conversion:<text>` makes the conversion
     of every session whose path contains `<text>` wait forever, so a test
     reaches the conversion time limit. Inert unless set.
+- **The server's census of imports** (`ah server import-census`, FSA8).
+  The server side of a backfill's reconciliation: how many sessions each
+  origin imported, to compare with each host's own report (a host's
+  `unchanged` count is its own per-file state, which a dry run reads
+  without asking the server).
+  - **Command.** `ah server import-census --db-path <daemon.sqlite>`, with
+    `--json` optional, reads the `imported_sessions` table of the named
+    database and prints one row per tenant, origin node, origin host and
+    agent: `org_id`, `origin_node`, `origin_host` (empty when the import
+    named none), `agent`, `sessions` (the row count) and `native_bytes`
+    (the sum of `native_len`, the native size the server last stored for
+    each session). The rows are ordered by those four keys, and a total
+    line (`sessions`, `native_bytes`) follows. With `--json` it prints the
+    same as one object of schema `ah.server-import-census.v1`, with the
+    members `schema`, `rows` (each row's six fields above) and `total`
+    (`sessions`, `native_bytes`).
+  - **Read-only, keyed as the file is.** It opens the database as
+    `ah server backup-database` does: the path is declared a daemon
+    database, an encrypted file's daemon key is loaded read-only from the
+    host's key storage (Encrypted-Chat-History-Database.md, "Who loads the
+    daemon key"), and the connection is read-only, so it runs beside the
+    live server (WAL readers do not block its writers) and changes
+    nothing. There is no REST route for it (operator decision,
+    2026-12-01): it runs on the server's host, by whoever may read that
+    host's key storage. A database without the table (no import yet)
+    prints no rows and a zero total.
 
 ## 4. Index
 
@@ -1035,7 +1065,15 @@ stores, searches and excerpts entries).
   records keep 2 KiB; the text left out is counted in the turn. An entry
   holds at most 16 MiB of turn text (`SESSION_INDEX_MAX_TEXT_BYTES`); events
   past it count as indexed, keep their URLs and metadata, and mark the entry
-  truncated. The blind index holds every distinct character 3-gram of the
+  truncated. An entry lists at most 4,096 URLs (`SESSION_INDEX_MAX_URLS`). A
+  rebuild holds no more of a recording than the entry keeps, however long the
+  recording is: the turns within the text bound, at most that many URLs, and
+  of the events past the bound only the newest one's position
+  (`IndexAccumulator` in `crates/ah-rest-server/src/session_index.rs`). It
+  used to hold an empty turn per event past the bound and every distinct URL,
+  which grew a daemon past 5 GB on an 11.6 GB recording; killed before it
+  wrote the entry, every later daemon started the same rebuild
+  (`issues/2026-12-03-a-session-index-rebuild-of-a-very-long-recording-grows-without-bound.org`). The blind index holds every distinct character 3-gram of the
   entry's words (at most 262,144) and every distinct word (at most 65,536), so
   any word of any turn is a candidate; the chat history's own builder stops
   after the first 4,096 words.

@@ -31,10 +31,9 @@ use sqlx::Row;
 use sqlx::any::AnyRow;
 
 use super::{
-    BLIND_TOKEN_HMAC_LEN, BlindTokenKind, ChatHistoryResult, ChatSearchHit, ChatSessionSummary,
-    DecryptedChatSession, EncryptedChatHistoryStore, SessionKind, build_session_aad,
-    compute_blind_token, decrypt_and_decompress_bytes, format_chat_timestamp, hmac_sha256,
-    rank_decrypted_candidates, sort_sessions_newest_first,
+    ChatHistoryResult, ChatSearchHit, ChatSessionSummary, DecryptedChatSession,
+    EncryptedChatHistoryStore, SessionKind, build_session_aad, decrypt_and_decompress_bytes,
+    format_chat_timestamp, hmac_sha256, rank_decrypted_candidates, sort_sessions_newest_first,
 };
 
 /// Columns read for a full session decryption (see `decrypt_session_row`).
@@ -44,7 +43,7 @@ const SESSION_ROW_COLUMNS: &str = "session_id, session_kind, provider, profile_n
      aead_alg, schema_version, created_at, updated_at, account_key, encrypted_summary_blob, \
      encrypted_payload_blob";
 
-/// Session ids bound per `IN (...)` probe when narrowing blind-index
+/// Session ids bound per `IN (...)` probe when reading a search's
 /// candidates. Stays far below SQLite's host-parameter limit (999 on builds
 /// older than 3.32) once the filter's own parameters are added.
 const CANDIDATE_CHUNK: usize = 400;
@@ -658,9 +657,11 @@ impl EncryptedChatHistoryStore {
 
     /// [`Self::search_sessions_structured`] with an explicit decryptor.
     ///
-    /// The blind index yields candidate session ids; the routing-column
-    /// filters are applied to them in SQL; only the survivors are decrypted,
-    /// checked against the content filters and ranked by BM25 (§4).
+    /// The candidates are the most recently updated sessions
+    /// ([`EncryptedChatHistoryStore::search_unified`]'s rule: this store keeps
+    /// no search index, SDS30); the routing-column filters are applied to
+    /// them in SQL; only the survivors are decrypted, checked against the
+    /// content filters, verified and ranked by BM25 (§4).
     pub async fn search_sessions_structured_with(
         &self,
         text: &str,
@@ -671,7 +672,11 @@ impl EncryptedChatHistoryStore {
         let Some(probes) = super::SearchProbes::of(text) else {
             return Ok(Vec::new());
         };
-        let candidate_ids = self.blind_index_candidates(&probes).await?;
+        if !probes.has_terms() {
+            return Ok(Vec::new());
+        }
+        let candidate_ids: BTreeSet<String> =
+            self.newest_session_ids().await?.into_iter().collect();
         let decode = |row: &AnyRow| decryptor.decrypt_row(EncryptedSessionRow { row });
         search_structured_in(
             &self.record_table(&decode),
@@ -681,36 +686,6 @@ impl EncryptedChatHistoryStore {
             limit,
         )
         .await
-    }
-
-    /// Session ids whose blind-index tokens contain every word of the query
-    /// (or, failing that, its trigrams). Same probe as `search_unified`.
-    pub(crate) async fn blind_index_candidates(
-        &self,
-        probes: &super::SearchProbes,
-    ) -> ChatHistoryResult<BTreeSet<String>> {
-        let key = self.keys.blind_index_key();
-        let word_hmacs: Vec<[u8; BLIND_TOKEN_HMAC_LEN]> = probes
-            .word_tokens
-            .iter()
-            .map(|word| compute_blind_token(key, BlindTokenKind::Word, word))
-            .collect();
-        let trigram_hmacs: Vec<[u8; BLIND_TOKEN_HMAC_LEN]> = probes
-            .trigram_tokens
-            .iter()
-            .map(|tri| compute_blind_token(key, BlindTokenKind::Trigram, tri))
-            .collect();
-        let mut candidates = BTreeSet::new();
-        if !word_hmacs.is_empty() {
-            candidates
-                .extend(self.intersect_blind_tokens(&word_hmacs, BlindTokenKind::Word).await?);
-        }
-        if !trigram_hmacs.is_empty() {
-            candidates.extend(
-                self.intersect_blind_tokens(&trigram_hmacs, BlindTokenKind::Trigram).await?,
-            );
-        }
-        Ok(candidates)
     }
 
     /// Distinct providers, accounts, profiles and models with session counts.

@@ -37,6 +37,7 @@ import type {
   TerminalSocket,
 } from '../../components/task-details/TerminalPanel';
 import type { LlmTrafficServices } from '../../components/llm-traffic/llm-traffic-services';
+import type { SessionSearchServices } from '@agent-harbor/webui-shared/lib/session-search-results';
 
 /** The REST client; a fake implements the methods the page calls. */
 export type TaskDetailsApi = typeof apiClient;
@@ -110,6 +111,13 @@ export interface TaskDetailsServices {
   autocomplete?: ComposerAutocompleteService;
   /** The workspace switcher, the breadcrumb's first crumb; absent: the task's workspace alone. */
   workspaceSwitcher?: WorkspaceSwitcherServices;
+  /**
+   * The top bar search box's session search and the values it completes
+   * (specs/Hub-Synced-Session-Search.md, HSS4). Production: the REST routes;
+   * Storybook: the stand-in. Absent: the box searches the workspace's
+   * documents only.
+   */
+  search?: SessionSearchServices;
   /**
    * The right sidebar's reads and writes (the changes sidebar in the branch
    * scope, RS-AREQ9..14): the AREQ ledger, the branch's changes and the

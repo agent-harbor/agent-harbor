@@ -11,6 +11,8 @@ pub mod client;
 #[cfg(unix)]
 pub mod fuse_manager;
 #[cfg(unix)]
+mod helper_bin;
+#[cfg(unix)]
 pub mod interpose_manager;
 #[cfg(unix)]
 pub mod operations;
