@@ -1,10 +1,13 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Protocol 1.7: the `repositories.read` capability's one-shot query
+//! Protocol 1.7: the `repositories.read` capability's query and interest
+//! registration, and protocol 1.8 (RSF-M4): the query's branch prefix, the
+//! comparison of a base with many heads and the change notice
 //! (`specs/Plugin-Framework.md` § Host Capabilities, "Repositories read";
 //! `specs/Repository-State-Fetcher.md` § "Promotion monitor (plugin capability
-//! `repositories.read`, RSF-M3)").
+//! `repositories.read`, RSF-M3)" and § "Promotion monitor, part two:
+//! prefixes, comparisons and change notices (RSF-M4)").
 //!
 //! A plugin granted `repositories.read` names a repository by forge URL; the
 //! host sends a `repositories/query` line tagged with the tenant of the worker
@@ -23,6 +26,13 @@
 //! ([`crate::plugin_options::repository_url_values`]); the repository then
 //! joins the fetcher's set, at most [`REPOSITORY_INTERESTS_MAX`] per plugin
 //! per tenant.
+//!
+//! Protocol 1.8 adds an optional `branchPrefix` to the query (only the
+//! branches whose names start with it), `repositories/compare` answered by
+//! one `repositories/compare-result` (per remote and head: how many commits
+//! the head has that a base lacks, the reverse, and the head tip's committer
+//! date), and the `repositories/changed` notification the core sends a
+//! plugin's worker when a repository it holds interest in changes.
 //!
 //! Every params struct keeps unknown fields (`extra`), as every protocol
 //! message does, so a newer minor's fields survive an older peer.
@@ -72,6 +82,11 @@ pub const REPOSITORY_REVISION_MAX_BYTES: usize = 255;
 /// The most branches one remote of a [`RepositoriesResultParams`] carries: the
 /// first ones by name, with `branchesTruncated` set when it has more.
 pub const REPOSITORY_BRANCHES_MAX: usize = 1000;
+/// The longest `branchPrefix` a query or a comparison may name, in bytes
+/// (protocol 1.8).
+pub const REPOSITORY_BRANCH_PREFIX_MAX_BYTES: usize = 255;
+/// The most heads one `repositories/compare` may list (protocol 1.8).
+pub const REPOSITORY_COMPARE_HEADS_MAX: usize = 64;
 
 /// [`RelationQuery::kind`]: how far two revisions have diverged (`a`, `b`).
 pub const RELATION_AHEAD_BEHIND: &str = "ahead-behind";
@@ -179,6 +194,13 @@ pub struct RepositoriesQueryParams {
     /// [`REPOSITORY_RELATIONS_MAX`]; absent asks for none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relations: Vec<RelationQuery>,
+    /// Protocol 1.8: list only the branches whose names start with this
+    /// prefix (at most [`REPOSITORY_BRANCH_PREFIX_MAX_BYTES`]); absent lists
+    /// every branch, as in 1.7. Either way at most
+    /// [`REPOSITORY_BRANCHES_MAX`] by name, with `branchesTruncated` when
+    /// more match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_prefix: Option<String>,
     /// Unknown, forward-compatible fields, preserved verbatim.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -479,4 +501,293 @@ impl RepositoriesRegisterResultParams {
             extra: Map::new(),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Protocol 1.8 (RSF-M4): comparisons and change notices.
+// ---------------------------------------------------------------------------
+
+/// The Host→Core comparison request (protocol 1.8).
+pub const REPOSITORIES_COMPARE_METHOD: &str = "repositories/compare";
+/// The Core→Host reply to a [`REPOSITORIES_COMPARE_METHOD`] request (protocol
+/// 1.8).
+pub const REPOSITORIES_COMPARE_RESULT_METHOD: &str = "repositories/compare-result";
+/// The Core→Host notification that a repository a plugin holds interest in
+/// changed (protocol 1.8).
+pub const REPOSITORIES_CHANGED_METHOD: &str = "repositories/changed";
+
+/// Why a branch prefix is malformed: longer than
+/// [`REPOSITORY_BRANCH_PREFIX_MAX_BYTES`].
+pub fn check_branch_prefix(prefix: &str) -> Result<(), String> {
+    if prefix.len() > REPOSITORY_BRANCH_PREFIX_MAX_BYTES {
+        return Err(format!(
+            "a branch prefix is at most {REPOSITORY_BRANCH_PREFIX_MAX_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
+/// Why a revision a comparison names is malformed: empty or longer than
+/// [`REPOSITORY_REVISION_MAX_BYTES`]. (A well-formed revision that is
+/// neither a branch of the model nor a full commit id is not malformed: it
+/// answers unknown.)
+fn check_revision(what: &str, revision: &str) -> Result<(), String> {
+    if revision.is_empty() {
+        return Err(format!("{what} is empty"));
+    }
+    if revision.len() > REPOSITORY_REVISION_MAX_BYTES {
+        return Err(format!(
+            "{what} is longer than {REPOSITORY_REVISION_MAX_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
+/// `repositories/compare` — Host→Core (protocol 1.8): a plugin granted
+/// `repositories.read` compares one revision of a repository of its tenant,
+/// the `base`, with each of the `heads` it lists, or with each branch whose
+/// name starts with `branchPrefix` (exactly one of the two). Revisions
+/// resolve as a relation's do: a branch of the remote as the model names it,
+/// or a full commit id; anything else answers unknown and never reaches Git.
+/// Tagged with the tenant like every routed line; answered by one
+/// [`RepositoriesCompareResultParams`] echoing `requestId`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RepositoriesCompareParams {
+    /// Chosen by the host, unique among its pending requests; echoed back.
+    pub request_id: String,
+    /// The plugin asking (its manifest `id`).
+    pub plugin: String,
+    /// The repository's forge URL, at most [`REPOSITORY_URL_MAX_BYTES`].
+    pub url: String,
+    /// The revision each head is compared with.
+    pub base: String,
+    /// The heads, at most [`REPOSITORY_COMPARE_HEADS_MAX`]; answered in this
+    /// order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heads: Option<Vec<String>>,
+    /// The heads are the branches whose names start with this (at most
+    /// [`REPOSITORY_BRANCH_PREFIX_MAX_BYTES`]), the first
+    /// [`REPOSITORY_BRANCHES_MAX`] by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_prefix: Option<String>,
+    /// Unknown, forward-compatible fields, preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl RepositoriesCompareParams {
+    /// Why the comparison is malformed: both or neither of `heads` and
+    /// `branchPrefix`, more than [`REPOSITORY_COMPARE_HEADS_MAX`] heads, a
+    /// prefix over [`REPOSITORY_BRANCH_PREFIX_MAX_BYTES`], or an empty or
+    /// over-long revision. (The URL is checked where it is canonicalized.)
+    pub fn check(&self) -> Result<(), String> {
+        check_revision("the base", &self.base)?;
+        match (&self.heads, &self.branch_prefix) {
+            (Some(_), Some(_)) => {
+                Err("a comparison names heads or a branch prefix, not both".into())
+            }
+            (None, None) => Err("a comparison names its heads or a branch prefix".into()),
+            (Some(heads), None) => {
+                if heads.len() > REPOSITORY_COMPARE_HEADS_MAX {
+                    return Err(format!(
+                        "a comparison lists at most {REPOSITORY_COMPARE_HEADS_MAX} heads, not {}",
+                        heads.len()
+                    ));
+                }
+                heads.iter().try_for_each(|head| check_revision("a head", head))
+            }
+            (None, Some(prefix)) => check_branch_prefix(prefix),
+        }
+    }
+}
+
+/// One head compared with the base, echoing the head as asked (a branch
+/// name or a commit id). `known` is false when the model or the mirror does
+/// not hold the head or the base: unknown, which is neither an error nor
+/// "equal".
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CompareHead {
+    /// The head, as asked (or the matching branch's name).
+    pub head: String,
+    /// Whether the comparison could be answered.
+    pub known: bool,
+    /// When known: the commits the head has and the base lacks (`git
+    /// rev-list --left-right --count head...base`, the left count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ahead: Option<u64>,
+    /// When known: the commits the base has and the head lacks (the right
+    /// count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind: Option<u64>,
+    /// When known: the head tip's committer date (`git log -1 --format=%cI`,
+    /// strict ISO 8601). Nothing else of the commit is returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_at: Option<String>,
+    /// Unknown, forward-compatible fields, preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl CompareHead {
+    /// `head`, unanswered.
+    pub fn unknown(head: impl Into<String>) -> Self {
+        Self {
+            head: head.into(),
+            known: false,
+            ahead: None,
+            behind: None,
+            committed_at: None,
+            extra: Map::new(),
+        }
+    }
+
+    /// `head`, answered.
+    pub fn known(head: impl Into<String>, ahead: u64, behind: u64, committed_at: String) -> Self {
+        Self {
+            known: true,
+            ahead: Some(ahead),
+            behind: Some(behind),
+            committed_at: Some(committed_at),
+            ..Self::unknown(head)
+        }
+    }
+}
+
+/// One remote of the compared repository: the base's resolved tip and each
+/// head compared with it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CompareRemote {
+    /// The commit the base resolved to in this remote; absent when the model
+    /// does not name it (an unknown branch, an expression), so every head is
+    /// unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_tip: Option<String>,
+    /// The heads, in the order asked (or by name, for a prefix).
+    #[serde(default)]
+    pub heads: Vec<CompareHead>,
+    /// A prefix matched more than [`REPOSITORY_BRANCHES_MAX`] branches, and
+    /// `heads` holds the first ones by name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// Unknown, forward-compatible fields, preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `repositories/compare-result` — Core→Host (protocol 1.8): the answer to
+/// one [`RepositoriesCompareParams`]. Exactly one of `remotes` and `error`
+/// is set; an answer also carries `canonical` and `fetched`, as a query's
+/// does.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RepositoriesCompareResultParams {
+    /// The request's `requestId`.
+    pub request_id: String,
+    /// The request's `plugin`.
+    pub plugin: String,
+    /// The canonical form of the asked URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical: Option<String>,
+    /// Whether a round of any remote of that form has succeeded (`false`:
+    /// not fetched yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched: Option<bool>,
+    /// The tenant's remotes of that canonical form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remotes: Option<Vec<CompareRemote>>,
+    /// Why the comparison was refused or failed (the codes of a query).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<RepositoriesQueryError>,
+    /// Unknown, forward-compatible fields, preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl RepositoriesCompareResultParams {
+    /// A successful answer for the repository of form `canonical`.
+    pub fn answered(
+        request: &RepositoriesCompareParams,
+        canonical: impl Into<String>,
+        fetched: bool,
+        remotes: Vec<CompareRemote>,
+    ) -> Self {
+        Self {
+            request_id: request.request_id.clone(),
+            plugin: request.plugin.clone(),
+            canonical: Some(canonical.into()),
+            fetched: Some(fetched),
+            remotes: Some(remotes),
+            error: None,
+            extra: Map::new(),
+        }
+    }
+
+    /// A refusal or failure with `code` and a message for a person.
+    pub fn refused(request_id: &str, plugin: &str, code: &str, message: impl Into<String>) -> Self {
+        Self {
+            request_id: request_id.to_string(),
+            plugin: plugin.to_string(),
+            canonical: None,
+            fetched: None,
+            remotes: None,
+            error: Some(RepositoriesQueryError {
+                code: code.to_string(),
+                message: message.into(),
+                extra: Map::new(),
+            }),
+            extra: Map::new(),
+        }
+    }
+}
+
+/// One branch a round created, moved or deleted.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangedBranch {
+    /// The branch's name (without `refs/heads/`).
+    pub name: String,
+    /// Its tip before; absent for a branch the round created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old: Option<String>,
+    /// Its tip after; absent for a branch the round deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new: Option<String>,
+    /// Unknown, forward-compatible fields, preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `repositories/changed` — Core→Host notification (protocol 1.8): a remote
+/// of the canonical form `canonical`, which `plugin` holds a live interest
+/// in for the tenant the routing tag names, changed. Sent once per change of
+/// the model (or of the remote's state alone) and only to that tenant's
+/// worker of that plugin. Not durable: a hint to read again, never the state
+/// itself; a plugin reads again when it starts and whenever it suspects it
+/// missed one.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RepositoriesChangedParams {
+    /// The plugin the notice is for (its manifest `id`).
+    pub plugin: String,
+    /// The repository's canonical form, as the interest names it.
+    pub canonical: String,
+    /// The remote's model generation after the change.
+    pub generation: i64,
+    /// The branches the round created, moved or deleted, by name; empty when
+    /// only the state changed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branches: Vec<ChangedBranch>,
+    /// Whether the default branch, or its tip, changed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default_changed: bool,
+    /// The remote's new state, when only its state changed (`ok` →
+    /// `offline`, a first failure, a recovery that found nothing new).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Unknown, forward-compatible fields, preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }

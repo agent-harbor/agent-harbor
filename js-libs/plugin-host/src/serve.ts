@@ -50,7 +50,14 @@
  *     a `repositories/query` line tagged with the worker's tenant, answered by
  *     one inbound `repositories/result` line; no answer within the same
  *     timeout (a core of 1.6 or older drops the query) answers the plugin
- *     `unavailable`, and
+ *     `unavailable`; and its comparisons (protocol 1.8) the same way, a
+ *     `repositories/compare` line answered by one `repositories/compare-result`
+ *     (a core of 1.7 or older drops it),
+ *   - hands each inbound `repositories/changed` notice (protocol 1.8) to the
+ *     worker of the tenant (the line's routing tag) and plugin it names, only
+ *     when that tenant has the plugin enabled and the broker grants it
+ *     `repositories.read`, with only the notice's defined fields; a notice
+ *     for no running worker is dropped, and
  *   - calls a **core provider** on behalf of a consumer (protocol 1.6): the
  *     supervisor names the core providers in `AH_PLUGIN_HOST_CORE_PROVIDERS`
  *     (`core:github`, the server's own `forge.provider@1.1` for GitHub, which
@@ -102,6 +109,8 @@ import {
   type IntentRequest,
   type RepositoriesAnswer,
   type RepositoriesRequest,
+  type RepositoryCompareAnswer,
+  type RepositoryCompareRequest,
   type RepositoryInterestAnswer,
   type RepositoryInterestRequest,
   type SessionsAnswer,
@@ -111,6 +120,10 @@ import type {
   ContributionEvent,
   PluginRepositoryRemote,
   PluginSession,
+  RepositoryChangeNotice,
+  RepositoryChangedBranch,
+  RepositoryCompareHead,
+  RepositoryCompareRemote,
   RepositoryRelationAnswer,
   RepositoryState,
 } from './plugin-api.js';
@@ -366,6 +379,8 @@ const REPOSITORIES_ROUND_TRIP: RoundTripSpec<RepositoriesRequest, RepositoriesAn
   params: request => ({
     url: request.url,
     ...(request.relations.length > 0 ? { relations: request.relations } : {}),
+    // Protocol 1.8: a core of 1.7 ignores it as an unknown field.
+    ...(request.branchPrefix !== undefined ? { branchPrefix: request.branchPrefix } : {}),
   }),
   answerOf: p => {
     const error = asObject(p['error']);
@@ -392,6 +407,116 @@ const REPOSITORIES_ROUND_TRIP: RoundTripSpec<RepositoriesRequest, RepositoriesAn
     error: `the server did not answer the repositories query within ${ms} ms`,
   }),
 };
+
+/** A count the core sent: a non-negative integer, else nothing. */
+function countOf(n: unknown): number | undefined {
+  return typeof n === 'number' && Number.isInteger(n) && n >= 0 ? n : undefined;
+}
+
+/** One head of a `repositories/compare-result` remote, reduced to the capability's fields. */
+function compareHeadOf(value: unknown): RepositoryCompareHead | undefined {
+  const v = asObject(value);
+  if (!v || typeof v['head'] !== 'string' || typeof v['known'] !== 'boolean') return undefined;
+  const ahead = countOf(v['ahead']);
+  const behind = countOf(v['behind']);
+  return {
+    head: v['head'],
+    known: v['known'],
+    ...(ahead !== undefined ? { ahead } : {}),
+    ...(behind !== undefined ? { behind } : {}),
+    ...optionalString('committedAt', v['committedAt']),
+  };
+}
+
+/** One remote of a `repositories/compare-result`, reduced to the capability's fields. */
+function compareRemoteOf(value: unknown): RepositoryCompareRemote | undefined {
+  const v = asObject(value);
+  if (!v || !Array.isArray(v['heads'])) return undefined;
+  return {
+    ...optionalString('baseTip', v['baseTip']),
+    heads: (v['heads'] as unknown[])
+      .map(compareHeadOf)
+      .filter((h): h is RepositoryCompareHead => h !== undefined),
+    ...(v['truncated'] === true ? { truncated: true } : {}),
+  };
+}
+
+/**
+ * The `repositories/compare` → `repositories/compare-result` round-trip
+ * (protocol 1.8): a plugin's `ctx.repositories.compare`, like a query.
+ */
+const REPOSITORY_COMPARE_ROUND_TRIP: RoundTripSpec<
+  RepositoryCompareRequest,
+  RepositoryCompareAnswer
+> = {
+  requestMethod: 'repositories/compare',
+  resultMethod: 'repositories/compare-result',
+  params: request => ({
+    url: request.url,
+    base: request.base,
+    ...(request.heads !== undefined ? { heads: request.heads } : {}),
+    ...(request.branchPrefix !== undefined ? { branchPrefix: request.branchPrefix } : {}),
+  }),
+  answerOf: p => {
+    const error = asObject(p['error']);
+    if (error || !Array.isArray(p['remotes']) || typeof p['canonical'] !== 'string') {
+      return {
+        ok: false,
+        code: typeof error?.['code'] === 'string' ? error['code'] : 'failed',
+        error:
+          typeof error?.['message'] === 'string'
+            ? error['message']
+            : 'repositories comparison refused',
+      };
+    }
+    return {
+      ok: true,
+      comparison: {
+        canonical: p['canonical'],
+        fetched: p['fetched'] === true,
+        remotes: (p['remotes'] as unknown[])
+          .map(compareRemoteOf)
+          .filter((r): r is RepositoryCompareRemote => r !== undefined),
+      },
+    };
+  },
+  timeoutAnswer: ms => ({
+    ok: false,
+    code: 'unavailable',
+    error: `the server did not answer the repositories comparison within ${ms} ms`,
+  }),
+};
+
+/**
+ * A `repositories/changed` notice's params reduced to what the worker is
+ * told (protocol 1.8), or `undefined` when they are not a notice. The
+ * addressee (`plugin`) is not passed on: the worker knows who it is.
+ */
+function changeNoticeOf(value: unknown): RepositoryChangeNotice | undefined {
+  const v = asObject(value);
+  const generation = countOf(v?.['generation']);
+  if (!v || typeof v['canonical'] !== 'string' || generation === undefined) return undefined;
+  const branches = Array.isArray(v['branches'])
+    ? (v['branches'] as unknown[])
+        .map((b): RepositoryChangedBranch | undefined => {
+          const o = asObject(b);
+          if (!o || typeof o['name'] !== 'string') return undefined;
+          return {
+            name: o['name'],
+            ...optionalString('old', o['old']),
+            ...optionalString('new', o['new']),
+          };
+        })
+        .filter((b): b is RepositoryChangedBranch => b !== undefined)
+    : undefined;
+  return {
+    canonical: v['canonical'],
+    generation,
+    ...(branches !== undefined && branches.length > 0 ? { branches } : {}),
+    ...(v['defaultChanged'] === true ? { defaultChanged: true } : {}),
+    ...optionalString('state', v['state']),
+  };
+}
 
 /**
  * The `repositories/register` → `repositories/register-result` round-trip
@@ -656,6 +781,11 @@ async function main(): Promise<void> {
   const sessions = new CoreRoundTrip(SESSIONS_ROUND_TRIP, roundTripIo, sessionsTimeoutMs());
   const intents = new CoreRoundTrip(INTENT_ROUND_TRIP, roundTripIo, sessionsTimeoutMs());
   const repositories = new CoreRoundTrip(REPOSITORIES_ROUND_TRIP, roundTripIo, sessionsTimeoutMs());
+  const compares = new CoreRoundTrip(
+    REPOSITORY_COMPARE_ROUND_TRIP,
+    roundTripIo,
+    sessionsTimeoutMs(),
+  );
   const interests = new CoreRoundTrip(
     REPOSITORY_INTEREST_ROUND_TRIP,
     roundTripIo,
@@ -672,6 +802,8 @@ async function main(): Promise<void> {
     // Protocol 1.7: a granted plugin's `ctx.repositories.query`, asked of the core.
     repositoriesSource: request => repositories.ask(request),
     repositoryInterestSource: request => interests.ask(request),
+    // Protocol 1.8: a granted plugin's `ctx.repositories.compare`.
+    repositoryCompareSource: request => compares.ask(request),
     coreProviders: recordedCore?.providers ?? coreProvidersFromEnv(),
     coreServiceSource: recordedCore?.source ?? (request => coreCalls.ask(request)),
     // Protocol 1.5: a plugin's `ctx.intents.run`, decided by the core.
@@ -963,6 +1095,9 @@ async function main(): Promise<void> {
       repositories.answer(msg);
     } else if (msg.method === 'repositories/register-result') {
       interests.answer(msg);
+    } else if (msg.method === 'repositories/compare-result') {
+      // Applied as it arrives, like a query's result.
+      compares.answer(msg);
     } else if (msg.method === 'service/result') {
       // Applied as it arrives: a consumer may call a core provider during activation.
       coreCalls.answer(msg);
@@ -1070,6 +1205,22 @@ async function main(): Promise<void> {
       } catch (err) {
         logErr(`options update for ${plugin} (tenant ${tenant}) failed: ${String(err)}`);
       }
+      return;
+    }
+    // Protocol 1.8: a change notice for a repository a plugin holds interest
+    // in. Only the worker of the routed tenant and the named plugin is told,
+    // and only when that tenant enabled the plugin and the broker grants it
+    // `repositories.read`; a line without a routing tag names no tenant and
+    // is dropped.
+    if (msg.method === 'repositories/changed' && msg.params) {
+      const plugin = typeof msg.params['plugin'] === 'string' ? msg.params['plugin'] : undefined;
+      const tenant = typeof msg.tenant === 'string' ? msg.tenant : undefined;
+      const notice = changeNoticeOf(msg.params);
+      if (!plugin || !tenant || !notice || !enablement.get(tenant)?.has(plugin)) {
+        logErr(`repositories/changed for ${String(plugin)} (tenant ${String(tenant)}): dropped`);
+        return;
+      }
+      host.deliverRepositoriesChanged(tenant, plugin, notice);
       return;
     }
     // F3: a verified inbound forge webhook the server forwarded, tenant-resolved.
