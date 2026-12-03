@@ -61,6 +61,7 @@ import {
   type CapabilityNotice,
 } from '../types.js';
 import { planGeminiThinking } from './thinking.js';
+import { readGeminiDeepResearch, type GeminiDeepResearchSnapshot } from './deep-research-dom.js';
 import { describeComposerState } from '../composer-state.js';
 import { adapterTrace } from '../trace.js';
 import {
@@ -1014,6 +1015,8 @@ export class GeminiAdapter
         .evaluate(() => document.querySelectorAll('user-query, .user-query').length)
         .catch(() => 0);
     const baselineUserTurns = await countUserTurns();
+
+    await this.clearComposer(frame);
 
     // Step 1: Put the prompt into the composer. A very large prompt won't fit in
     // the composer (and would blow the model context), so upload it as a real
@@ -2223,6 +2226,26 @@ export class GeminiAdapter
     // button opens a menu whose "More tools" row opens a submenu of
     // `menuitemcheckbox` rows: Canvas, "Deep research", Guided learning.
     toggled = await this.enableDeepResearchViaMoreTools(frame);
+    // On the current UI ("Upload & tools" present) the legacy strategies
+    // below would match "Upload & tools" as a "Tools" button and could click
+    // an unrelated "Deep research" text, so only this path is retried there.
+    const currentUi = await frame
+      .$('button[aria-label="Upload & tools"]')
+      .then(el => el !== null)
+      .catch(() => false);
+    if (!toggled && currentUi) {
+      await page.waitForTimeout(1500);
+      toggled = await this.enableDeepResearchViaMoreTools(frame);
+      if (!toggled) {
+        throw ChatError.capabilityUnavailable({
+          capability: 'deep-research',
+          requested: 'Deep research',
+          reason: 'not_offered',
+          message:
+            'Gemini offers no Deep research under "Upload & tools" › "More tools" on this account right now',
+        });
+      }
+    }
 
     // Strategy 1: Click "Tools" button then "Deep Research" menu item
     const toolsSelectors = [
@@ -2333,34 +2356,182 @@ export class GeminiAdapter
       });
     }
 
-    // Take a screenshot to verify deep research mode is active
+    // Gemini says a run "might take up to 60 minutes"; observed runs took
+    // about ten. The caller's timeout bounds it; the default is generous.
+    const timeout = options?.maxDurationMs ?? 60 * 60 * 1000;
+    yield* this.runDeepResearch(frame, query, timeout);
+  }
+
+  /** How often a Deep research run is polled. */
+  private static readonly DEEP_RESEARCH_POLL_MS = 5000;
+
+  /** A Deep research page unchanged for this long is reloaded. */
+  private static readonly DEEP_RESEARCH_STALL_MS = 5 * 60 * 1000;
+
+  /**
+   * Submit a Deep research query (Deep research already selected) and wait
+   * through the plan, the research phase, and the report: press "Start
+   * research" on the proposed plan, follow the status line, and return the
+   * report from `deep-research-immersive-panel` once the run is done, never
+   * the plan or the progress text (see `deep-research-dom.ts`).
+   */
+  private async *runDeepResearch(
+    frame: Frame,
+    query: string,
+    timeout: number,
+  ): AsyncGenerator<ChatStreamEvent, void, unknown> {
+    const startTime = Date.now();
+    const page = frame.page();
+    const read = (): Promise<GeminiDeepResearchSnapshot> =>
+      frame.evaluate(readGeminiDeepResearch).catch(() => ({
+        phase: 'none' as const,
+        startButton: false,
+        stopButton: false,
+        status: null,
+        panelOpen: false,
+        entryChip: false,
+        title: null,
+        report: '',
+      }));
+
+    await this.clearComposer(frame);
+    await this.typeIntoInput(frame, query);
     try {
-      await frame
-        .page()
-        .screenshot({ path: '/tmp/gemini-deep-research-toggle.png', fullPage: false });
+      await this.clickSubmit(frame);
     } catch {
-      /* ignore screenshot errors */
+      await page.keyboard.press('Enter');
     }
+    yield { event: 'started', timestamp: new Date() } as ChatStreamEvent;
+    adapterTrace('gemini', 'deep research submitted');
 
-    const timeout = options?.maxDurationMs ?? 300000; // Default 5 minutes for research
+    let started = false;
+    let lastStatus: string | null = null;
+    let lastReport = '';
+    let reportStableSince = 0;
+    let lastProgressAt = Date.now();
+    let lastSignature = '';
+    let lastSnapTrace = 0;
+    while (Date.now() - startTime < timeout) {
+      const snap = await read();
+      if (Date.now() - lastSnapTrace > 30000) {
+        lastSnapTrace = Date.now();
+        adapterTrace(
+          'gemini',
+          `deep research poll: phase=${snap.phase} start=${snap.startButton} stop=${snap.stopButton} panel=${snap.panelOpen} chip=${snap.entryChip} reportChars=${snap.report.length}`,
+        );
+      }
 
-    // Yield a research plan event
-    const researchPlanEvent: ChatStreamEvent = {
-      event: 'research_plan_created',
-      steps: [
-        { index: 0, description: 'Initial search', query },
-        { index: 1, description: 'Analyzing sources' },
-        { index: 2, description: 'Deep analysis' },
-        { index: 3, description: 'Synthesizing findings' },
-      ],
-      estimatedDurationMs: timeout,
-    };
-    yield researchPlanEvent;
+      // The run continues on Google's side once started; a page that shows no
+      // change for a long time (the status stuck on "Starting research…",
+      // observed 2026-12-03) is refreshed from the conversation URL.
+      const signature = `${snap.phase}|${snap.status}|${snap.report.length}|${snap.stopButton}`;
+      if (signature !== lastSignature) {
+        lastSignature = signature;
+        lastProgressAt = Date.now();
+      } else if (
+        started &&
+        snap.phase !== 'done' &&
+        Date.now() - lastProgressAt > GeminiAdapter.DEEP_RESEARCH_STALL_MS
+      ) {
+        adapterTrace(
+          'gemini',
+          `deep research: no change for ${GeminiAdapter.DEEP_RESEARCH_STALL_MS / 60000} min; reloading`,
+        );
+        await page.reload({ waitUntil: 'load', timeout: 60000 }).catch(() => undefined);
+        await new Promise(r => setTimeout(r, 5000));
+        lastProgressAt = Date.now();
+        continue;
+      }
 
-    // Delegate to standard submitPrompt for streaming
-    for await (const event of this.submitPrompt(frame, query, { timeout, deepResearch: true })) {
-      yield event;
+      if (snap.phase === 'plan' && snap.startButton && !started) {
+        const clicked = await frame
+          .locator('button', { hasText: /^\s*Start research\s*$/i })
+          .last()
+          .click({ timeout: 10000 })
+          .then(() => true)
+          .catch(() => false);
+        if (clicked) {
+          started = true;
+          adapterTrace('gemini', 'pressed "Start research"');
+          yield {
+            event: 'research_plan_created',
+            steps: [{ index: 0, description: 'Gemini Deep research', query }],
+            estimatedDurationMs: timeout,
+          } as ChatStreamEvent;
+        }
+      }
+      if (snap.phase === 'running') started = true;
+
+      if (snap.status && snap.status !== lastStatus) {
+        lastStatus = snap.status;
+        adapterTrace('gemini', `deep research: ${snap.status}`);
+        yield {
+          event: 'research_step_update',
+          stepIndex: 0,
+          status: 'in_progress',
+          detail: snap.status,
+        } as ChatStreamEvent;
+      }
+
+      if (snap.phase === 'done') {
+        if (!snap.panelOpen && snap.entryChip) {
+          await frame
+            .locator('model-response immersive-entry-chip')
+            .last()
+            .click({ timeout: 10000 })
+            .catch(() => undefined);
+        } else if (snap.report) {
+          // The report renders in pieces; return it once it holds still.
+          if (snap.report !== lastReport) {
+            lastReport = snap.report;
+            reportStableSince = Date.now();
+          } else if (Date.now() - reportStableSince > 5000) {
+            const title = snap.title?.trim();
+            const content =
+              title && !snap.report.startsWith(title)
+                ? `# ${title}\n\n${snap.report}`
+                : snap.report;
+            adapterTrace('gemini', `deep research done: ${content.length} chars`);
+            yield { event: 'text_delta', content } as ChatStreamEvent;
+            yield {
+              event: 'completed',
+              durationMs: Date.now() - startTime,
+              content,
+            } as ChatStreamEvent;
+            return;
+          }
+        }
+      }
+
+      // No plan, run or report three minutes after the submit: the query did
+      // not start a Deep research run.
+      if (snap.phase === 'none' && !started && Date.now() - startTime > 180000) {
+        throw ChatError.streamingError(
+          `Gemini started no Deep research run within 180s of the submit. Page state: ${await describeComposerState(frame)}`,
+          true,
+        );
+      }
+
+      await new Promise(r => setTimeout(r, GeminiAdapter.DEEP_RESEARCH_POLL_MS));
     }
+    throw ChatError.timeout(`Gemini Deep research (last status: ${lastStatus ?? 'none'})`, timeout);
+  }
+
+  /**
+   * Empty the composer. Gemini keeps an unsent draft across sessions, and
+   * typing appends to it (observed 2026-12-02: a draft holding the previous
+   * runs' prompt three times over).
+   */
+  private async clearComposer(frame: Frame): Promise<void> {
+    await frame
+      .evaluate(sel => {
+        const editor = document.querySelector(sel) as HTMLElement | null;
+        if (!editor || !(editor.innerText || '').trim()) return;
+        editor.focus();
+        document.execCommand('selectAll');
+        document.execCommand('delete');
+      }, geminiSelectors.input.primary)
+      .catch(() => undefined);
   }
 
   /**
@@ -2372,28 +2543,55 @@ export class GeminiAdapter
    */
   private async enableDeepResearchViaMoreTools(frame: Frame): Promise<boolean> {
     const page = frame.page();
-    try {
-      const tools = frame.locator('button[aria-label="Upload & tools"]').first();
-      await tools.waitFor({ state: 'visible', timeout: 15000 });
-      await tools.click();
-      const more = frame.locator('[role="menuitem"]', { hasText: /^\s*More tools/ }).first();
-      await more.waitFor({ state: 'visible', timeout: 5000 });
-      await more.click();
-      const research = frame
-        .locator('[role="menuitemcheckbox"]', { hasText: /^\s*Deep research/i })
-        .first();
-      await research.waitFor({ state: 'visible', timeout: 5000 });
-      if ((await research.getAttribute('aria-checked')) !== 'true') {
-        await research.click();
-      }
-      await page.waitForTimeout(500);
-      await page.keyboard.press('Escape').catch(() => undefined);
+    // Already on: the composer shows a "Deselect Deep research" chip.
+    const isOn = () =>
+      frame
+        .evaluate(() =>
+          Array.from(document.querySelectorAll('button')).some(
+            b =>
+              b.getClientRects().length > 0 &&
+              /^deselect deep research$/i.test(b.getAttribute('aria-label') || ''),
+          ),
+        )
+        .catch(() => false);
+    if (await isOn()) {
+      adapterTrace('gemini', 'deep research already selected');
       return true;
-    } catch {
-      await page.keyboard.press('Escape').catch(() => undefined);
+    }
+    // DOM clicks, as a person's would land: Playwright's actionability checks
+    // stall on these Angular CDK menus (observed 2026-12-03), while the
+    // elements' own click handlers open them at once.
+    const step = (script: string) => frame.evaluate(script).catch(() => 'error') as Promise<string>;
+    await frame
+      .waitForSelector('button[aria-label="Upload & tools"]', { state: 'visible', timeout: 20000 })
+      .catch(() => undefined);
+    const opened = await step(
+      `(() => { const b = document.querySelector('button[aria-label="Upload & tools"]'); if (!b) return 'missing'; b.click(); return 'ok'; })()`,
+    );
+    if (opened !== 'ok') return false;
+    await page.waitForTimeout(1200);
+    const more = await step(
+      `(() => { const m = Array.from(document.querySelectorAll('[role="menuitem"]')).find(e => /^\\s*More tools/.test(e.textContent || '')); if (!m) return 'missing'; m.click(); return 'ok'; })()`,
+    );
+    if (more !== 'ok') {
       await page.keyboard.press('Escape').catch(() => undefined);
       return false;
     }
+    await page.waitForTimeout(1200);
+    const toggled = await step(
+      `(() => { const m = Array.from(document.querySelectorAll('[role="menuitemcheckbox"]')).find(e => /deep research/i.test(e.textContent || '')); if (!m) return 'missing'; if (m.getAttribute('aria-checked') !== 'true') m.click(); return 'ok'; })()`,
+    );
+    await page.waitForTimeout(1500);
+    const on = toggled === 'ok' && (await isOn());
+    adapterTrace(
+      'gemini',
+      `deep research selection: menu=${opened} more=${more} toggle=${toggled} on=${on}`,
+    );
+    if (!on) {
+      await page.keyboard.press('Escape').catch(() => undefined);
+      await page.keyboard.press('Escape').catch(() => undefined);
+    }
+    return on;
   }
 
   /**

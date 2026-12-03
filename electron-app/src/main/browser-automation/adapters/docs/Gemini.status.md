@@ -41,8 +41,8 @@ Deeper analysis is absent) and reports a `superseded` notice. A picker that stil
 
 **Deep research.** The "Tools" button the adapter looked for is gone; it is now reached
 through "Upload & tools" › "More tools". After the submit Gemini proposes a research plan and
-waits for "Start research", which the adapter now presses (the plan-then-start flow is
-Gemini's documented behaviour; it was not exercised live on 2026-12-02).
+waits for "Start research", which the adapter now presses (observed live on 2026-12-03; see
+"Deep research" below).
 
 **Live checks (2026-12-02, development build, `ah ask --incognito` from the checkout).**
 `--instant` (no picker interaction): "PONG" in 9.3 s. **Open:** after the picker is used
@@ -56,6 +56,29 @@ same profile at the same time also broke Gemini (it was signed out), so concurre
 profile must be avoided while investigating. The adapter now fails such a request after
 120 s ("accepted the prompt but opened no reply turn") instead of waiting out the timeout, and
 never returns an empty answer silently. Deep research was not run live.
+
+**Deep research (observed 2026-12-02/03, a run of about ten minutes).** Selecting it adds a
+"Deselect Deep research" chip to the composer. After the submit: (1) a `<model-response>` with
+"I've put together a research plan …" and a `deep-research-confirmation-widget` holding the
+plan and a "Start research" button, which must be pressed; (2) a second turn, "While I'm
+researching … It might take up to 60 minutes …", whose status card moves through "Starting
+research…", "Researching", "Creating your report", "Creating visual…", "Writing your report",
+with a "Stop response" button; (3) "I've completed your research …", the stop button gone, and
+the report in `deep-research-immersive-panel` (title `h2.title-text`, body
+`message-content#extended-response-message-content`; `deep-research-source-lists` and
+`thinking-panel` beside it are not the report). The plan's "Start research" button stays on the
+page after the run. Gemini also keeps an unsent composer draft across sessions; the adapter now
+empties the composer before typing. Reader: `gemini/deep-research-dom.ts`.
+
+**Live checks (2026-12-03).** Driven by hand on a probe page (`ah browser run-script`), the
+flow above produced a 7,678-character report in about ten minutes. Through `ah ask
+--deep-research` from the checkout, selection, the plan and "Start research" work, but the run
+then showed "Starting research…" with the stop button for 25+ minutes, unchanged across
+page reloads (the adapter reloads a page that shows no change for 5 minutes); the outcome of
+that run is recorded in the follow-up. An earlier attempt failed at selection when Playwright
+clicks stalled on the CDK menus; the adapter now uses the elements' own click handlers and, on
+the current UI, never falls back to the legacy "Tools" strategies (which matched "Upload &
+tools" and could click an unrelated "Deep research" text).
 
 ## Supported Features
 

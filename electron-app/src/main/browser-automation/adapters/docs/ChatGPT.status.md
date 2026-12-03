@@ -70,6 +70,26 @@ fallback notice, i.e. on the Pro step (the same request failed before the fix). 
 was not run live: under `--incognito` it is now the typed "not offered in a temporary chat"
 outcome by design, and a non-temporary run was not attempted.
 
+**Deep research (observed 2026-12-03).** Deep research is now an _app_: "Add files and more"
+› "Deep research — Get a detailed report" inserts an inline mention into the composer,
+`span[app-mention-name="deep-research"]` (`data-prompt-link-label="$deep-research"`), and the
+prompt is typed after it. Playwright's `fill` replaced the whole composer and deleted the
+mention, so the prompt went out as a plain chat message; the adapter now appends behind the
+mention. After the send, the transcript shows only an acknowledgement ("Deep Research has
+started working on your request …"); the run and the report live in a cross-origin iframe
+titled "Deep research" (`*.web-sandbox.oaiusercontent.com`, with a nested `about:blank` frame),
+which reads "Research completed in <1m · 9 citations · 72 searches" above the report card
+when done (the probe's run finished within a minute). The adapter returns the report only
+once a frame shows that completion line, never the acknowledgement or progress, and fails
+after 180 s if no Deep research app frame appears. Temporary chats do not offer Deep research
+(see `specs/CLI/ai-workflow.md`, "Deep research and `--incognito`").
+
+**Live check (2026-12-03, development build, `ah ask --service chatgpt --deep-research
+--incognito=no`):** a report of 3,546 characters (489 words, "ISO 8601: History, Design, and
+Impact", with numbered citations) in 106 s end to end. Before the fixes the same command failed
+in 10 s ("Element is not attached to the DOM"), then, with the mention deleted by `fill`, ran as
+a plain chat; then waited on a completion line split by digit tickers.
+
 ## Supported Features
 
 | Feature            | Supported | Tier Required | Notes                       |

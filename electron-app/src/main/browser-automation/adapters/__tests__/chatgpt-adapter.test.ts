@@ -3536,8 +3536,10 @@ test.describe('ChatGptAdapter - Deep Research Mode (M-ChatGPT-9)', () => {
       { maxDurationMs: 30000 },
     )) {
       events.push(event);
-      // Stop after getting the first few events to keep test fast
-      if (events.length >= 3) break;
+      // Stop at the plan event: the deep research poll emits nothing more
+      // until the app frame says the research completed, which this mock
+      // page never does.
+      if (event.event === 'research_plan_created' || events.length >= 3) break;
     }
 
     // Should have received a research_plan_created event

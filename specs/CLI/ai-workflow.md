@@ -118,6 +118,19 @@ DESCRIPTION
   chat, which does not offer it) the provider fails with a message naming the
   profile, and the other providers of an `--all` fan-out still answer.
 
+  Deep research and `--incognito` (decided 2026-12-03): ChatGPT offers Deep
+  research only in a normal chat (its temporary chat lists no Deep research),
+  so `--deep-research` with `--incognito` fails for ChatGPT with
+  `CapabilityUnavailable` ("run without --incognito") rather than silently
+  saving the research to the account's history. Inside an agent shell, where
+  `--incognito` is the default, a ChatGPT Deep research run therefore needs an
+  explicit `--incognito=no`. Gemini has no temporary chat in the automation, so
+  `--incognito` does not change it; Claude's incognito chat offers Research.
+  The answer of a Deep research run is the finished report: the plan, the
+  progress lines and the "started working on your request" acknowledgement are
+  never returned as the answer, and the run is awaited for up to `--timeout`
+  (both services quote up to an hour; observed runs took 1 to 15 minutes).
+
   Answer format: the answer (stdout, `-o`, and `content` in `--json`) is the
   service's reply as GitHub-flavoured Markdown, keeping headings, lists,
   tables, code fences and formulas (as TeX, once). For ChatGPT it is what
