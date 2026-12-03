@@ -94,6 +94,10 @@ pub fn set_catch_up_bytes_per_sec_for_tests(rate: u64) {
     CATCH_UP_RATE.store(rate.max(1), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Retries of the background reindex logged at INFO before they are logged
+/// at WARN (0.6.18 HF-reindex-retry).
+const REINDEX_RETRIES_BEFORE_WARN: u32 = 10;
+
 /// The environment variable that sets the background catch-up's rate,
 /// bytes of recording per second (0.6.18 HF-pacing; default
 /// [`CATCH_UP_BYTES_PER_SEC`]). Read once, when the store opens, so a change
@@ -866,7 +870,27 @@ async fn run_segment_reindex(
         gauge.with(&["left"]).set(left as f64);
     };
     let turn = move || async move { (service.rebuild_turn().await, service.index_work.enter()) };
-    match store.finish_reindex_in_turns(turn, progress).await {
+    // A transient failure (a pool timeout, busy, locked) is retried with a
+    // capped backoff instead of ending the reindex for the process's life
+    // (0.6.18 HF-reindex-retry): INFO per retry, WARN past the tenth.
+    let on_retry = |attempt: u32, delay: Duration, error: &ah_local_db::ChatHistoryError| {
+        count_history_write_failure("rebuild", error);
+        let delay_s = delay.as_secs();
+        if attempt > REINDEX_RETRIES_BEFORE_WARN {
+            warn!(attempt, delay_s, error = %error, "session index: the rebuild of the index failed again; retrying");
+        } else {
+            info!(attempt, delay_s, error = %error, "session index: the rebuild of the index failed for now; retrying");
+        }
+    };
+    match store
+        .finish_reindex_retrying(
+            turn,
+            progress,
+            ah_local_db::history::DEFAULT_REINDEX_RETRY,
+            on_retry,
+        )
+        .await
+    {
         Ok(done) => {
             gauge.with(&["left"]).set(0.0);
             info!(

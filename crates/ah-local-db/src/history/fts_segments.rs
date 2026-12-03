@@ -58,7 +58,7 @@ use super::segments::{
     vocabulary_words, word_rowid,
 };
 use crate::chat_history::session_index::IndexedTurnKind;
-use crate::chat_history::{ChatHistoryResult, ChatTurn};
+use crate::chat_history::{ChatHistoryError, ChatHistoryResult, ChatTurn};
 
 /// The source of a coding session's segments.
 pub(crate) const CODING_SOURCE: &str = ah_domain_types::conversation::SESSION_HISTORY_SOURCE;
@@ -641,6 +641,103 @@ fn word_tables(previous: bool) -> Vec<(&'static str, &'static str, u32)> {
     tables
 }
 
+impl SegmentIndexReport {
+    /// The totals of `self` and `other`.
+    fn plus(&self, other: &Self) -> Self {
+        Self {
+            rebuilt: self.rebuilt || other.rebuilt,
+            records: self.records + other.records,
+            segments: self.segments + other.segments,
+            deferred: self.deferred + other.deferred,
+            deferred_bytes: self.deferred_bytes + other.deferred_bytes,
+            resuming: self.resuming || other.resuming,
+            upgrading: self.upgrading || other.upgrading,
+        }
+    }
+}
+
+/// The backoff between the retries of a background reindex
+/// ([`super::Fts5HistoryStore::finish_reindex_retrying`]): `first`, doubling,
+/// at most `max`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReindexRetry {
+    /// The first retry's delay.
+    pub first: std::time::Duration,
+    /// The longest delay.
+    pub max: std::time::Duration,
+}
+
+/// 5 s, doubling, at most 5 min.
+pub const DEFAULT_REINDEX_RETRY: ReindexRetry = ReindexRetry {
+    first: std::time::Duration::from_secs(5),
+    max: std::time::Duration::from_secs(300),
+};
+
+impl ReindexRetry {
+    /// The delay before retry number `attempt` (1-based).
+    #[must_use]
+    pub fn delay(&self, attempt: u32) -> std::time::Duration {
+        let doublings = attempt.saturating_sub(1).min(20);
+        self.first.saturating_mul(1u32 << doublings).min(self.max)
+    }
+}
+
+/// Whether `error` is one a later attempt can get past: a pool acquire
+/// timeout, or SQLite busy or locked (primary codes 5 and 6, extended codes
+/// included).
+#[must_use]
+pub fn is_transient_reindex_error(error: &ChatHistoryError) -> bool {
+    match error {
+        ChatHistoryError::Database(sqlx::Error::PoolTimedOut) => true,
+        ChatHistoryError::Database(sqlx::Error::Database(db)) => db
+            .code()
+            .and_then(|code| code.parse::<i32>().ok())
+            .is_some_and(|code| matches!(code & 0xff, 5 | 6)),
+        _ => false,
+    }
+}
+
+/// Tests only: injected failures of the reindex's next batches.
+static INJECTED_REINDEX_FAILURES: std::sync::Mutex<Vec<bool>> = std::sync::Mutex::new(Vec::new());
+
+/// Tests only: make the reindex's next batches fail, in order: `true` with a
+/// pool timeout (transient), `false` with an error that is not.
+#[doc(hidden)]
+pub fn fail_next_reindex_batches_for_tests(transient: &[bool]) {
+    let mut queue = INJECTED_REINDEX_FAILURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    queue.extend_from_slice(transient);
+}
+
+fn take_injected_reindex_failure() -> Option<ChatHistoryError> {
+    let mut queue = INJECTED_REINDEX_FAILURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if queue.is_empty() {
+        return None;
+    }
+    Some(if queue.remove(0) {
+        ChatHistoryError::Database(sqlx::Error::PoolTimedOut)
+    } else {
+        ChatHistoryError::InvalidArgument("an injected reindex failure".to_string())
+    })
+}
+
+/// Tests only: begin a write transaction on `pool` and roll it back
+/// (0.6.18 HF-tx-leak: a cancelled begin must leave no pooled connection
+/// inside a transaction).
+///
+/// # Errors
+///
+/// As the transaction's begin.
+#[doc(hidden)]
+pub async fn begin_write_transaction_for_tests(pool: &sqlx::AnyPool) -> ChatHistoryResult<()> {
+    let tx = crate::chat_history::ImmediateTx::begin(pool).await?;
+    tx.rollback().await;
+    Ok(())
+}
+
 /// How the background reindex and the segment upgrade pace themselves
 /// between their bounded transactions (0.6.18 HF-pacing). Each batch is
 /// followed by a pause of the LONGEST of: the writer yield
@@ -707,6 +804,25 @@ pub fn reindex_pacing() -> ReindexPacing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reindex_retry_doubles_to_its_cap_and_retries_only_transient_errors() {
+        use std::time::Duration;
+        let retry = DEFAULT_REINDEX_RETRY;
+        assert_eq!(retry.delay(1), Duration::from_secs(5));
+        assert_eq!(retry.delay(2), Duration::from_secs(10));
+        assert_eq!(retry.delay(7), Duration::from_secs(300));
+        assert_eq!(retry.delay(1000), Duration::from_secs(300));
+        assert!(is_transient_reindex_error(&ChatHistoryError::Database(
+            sqlx::Error::PoolTimedOut
+        )));
+        assert!(!is_transient_reindex_error(
+            &ChatHistoryError::InvalidArgument("x".into())
+        ));
+        assert!(!is_transient_reindex_error(&ChatHistoryError::Database(
+            sqlx::Error::RowNotFound
+        )));
+    }
 
     #[test]
     fn the_pacing_pauses_three_times_a_batch_and_honours_a_record_rate() {
@@ -1225,6 +1341,10 @@ impl super::Fts5HistoryStore {
                 ..SegmentIndexReport::default()
             }));
         }
+        // Tests only: a failure where a batch would run (0.6.18 HF-reindex-retry).
+        if let Some(error) = take_injected_reindex_failure() {
+            return Err(error);
+        }
         let features = self.index_features();
         let mut tx = crate::chat_history::ImmediateTx::begin(&self.pool).await?;
         let result = Box::pin(async {
@@ -1299,6 +1419,59 @@ impl super::Fts5HistoryStore {
                 // Paced (0.6.18 HF-pacing): a duty cycle and a record rate.
                 let pause = reindex_pacing().pause_after(elapsed, batch.records + batch.deferred);
                 tokio::time::sleep(pause).await;
+            }
+        }
+    }
+
+    /// [`Self::finish_reindex_in_turns`], retried after a TRANSIENT failure
+    /// ([`is_transient_reindex_error`]: a pool acquire timeout, SQLite busy or
+    /// locked) with a capped exponential backoff ([`ReindexRetry`]), until it
+    /// finishes or fails otherwise (0.6.18 HF-reindex-retry). `on_retry` gets
+    /// each retry's number, its delay and the error before the wait;
+    /// `progress` gets totals that carry across the attempts. Each step
+    /// commits or rolls back its own transaction, so a retry starts on a
+    /// clean connection; what was indexed stays indexed, and the retry goes
+    /// on from the cursor.
+    ///
+    /// On production (2026-12-03) one pool timeout ended the background
+    /// reindex for the process's life (done 0 of 10,291 for hours).
+    ///
+    /// # Errors
+    ///
+    /// The first error that is not transient.
+    pub async fn finish_reindex_retrying<Turn, Held>(
+        &self,
+        mut turn: impl FnMut() -> Turn,
+        mut progress: impl FnMut(&SegmentIndexReport),
+        retry: ReindexRetry,
+        mut on_retry: impl FnMut(u32, std::time::Duration, &ChatHistoryError),
+    ) -> ChatHistoryResult<SegmentIndexReport>
+    where
+        Turn: std::future::Future<Output = Held>,
+    {
+        let mut base = SegmentIndexReport {
+            rebuilt: true,
+            ..SegmentIndexReport::default()
+        };
+        let mut attempt = 0u32;
+        loop {
+            let mut last = SegmentIndexReport::default();
+            let result = self
+                .finish_reindex_in_turns(&mut turn, |report: &SegmentIndexReport| {
+                    last = *report;
+                    progress(&base.plus(report));
+                })
+                .await;
+            match result {
+                Ok(report) => return Ok(base.plus(&report)),
+                Err(error) if is_transient_reindex_error(&error) => {
+                    base = base.plus(&last);
+                    attempt += 1;
+                    let delay = retry.delay(attempt);
+                    on_retry(attempt, delay, &error);
+                    tokio::time::sleep(delay).await;
+                }
+                Err(error) => return Err(error),
             }
         }
     }

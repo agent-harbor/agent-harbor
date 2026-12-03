@@ -505,3 +505,136 @@ async fn the_reindex_honours_the_pacing_a_server_sets() {
     );
     assert_eq!(hits(&store, &mut conn, "kingfisher").await, RECORDS);
 }
+
+const QUICK_RETRY: ah_local_db::history::ReindexRetry = ah_local_db::history::ReindexRetry {
+    first: std::time::Duration::from_millis(10),
+    max: std::time::Duration::from_millis(40),
+};
+
+/// @tag hub-perf
+#[tokio::test]
+async fn a_reindex_retries_pool_timeouts_and_finishes() {
+    let _counters = COUNTERS.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon =
+        Database::open_sqlite_path(&dir.path().join("daemon.sqlite"), &PoolConfig::default())
+            .await
+            .expect("daemon.sqlite");
+    let mut conn = daemon.pool().acquire().await.expect("conn");
+    let store = pending_store(dir.path(), &mut conn, "kingfisher", 100).await;
+    // The table phase, then two pool timeouts where the first batch runs.
+    store.reindex_step().await.expect("a step").expect("the table phase ran");
+    ah_local_db::history::fail_next_reindex_batches_for_tests(&[true, true]);
+    let mut retries = Vec::new();
+    let mut done_seen = Vec::new();
+    let report = store
+        .finish_reindex_retrying(
+            || std::future::ready(()),
+            |total| done_seen.push(total.records),
+            QUICK_RETRY,
+            |attempt, delay, error| retries.push((attempt, delay, error.to_string())),
+        )
+        .await
+        .expect("the reindex retried past two pool timeouts");
+    assert_eq!(retries.len(), 2, "{retries:?}");
+    assert_eq!(retries[0].0, 1);
+    assert_eq!(
+        retries[1].1,
+        std::time::Duration::from_millis(20),
+        "the delay doubles"
+    );
+    assert_eq!(report.records, RECORDS as u64);
+    assert_eq!(
+        done_seen.last().copied(),
+        Some(RECORDS as u64),
+        "the gauges keep moving"
+    );
+    assert!(!store.reindex_pending().await.expect("pending"));
+    assert_eq!(hits(&store, &mut conn, "kingfisher").await, RECORDS);
+}
+
+/// @tag hub-perf
+#[tokio::test]
+async fn a_reindex_stops_on_an_error_that_is_not_transient() {
+    let _counters = COUNTERS.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon =
+        Database::open_sqlite_path(&dir.path().join("daemon.sqlite"), &PoolConfig::default())
+            .await
+            .expect("daemon.sqlite");
+    let mut conn = daemon.pool().acquire().await.expect("conn");
+    let store = pending_store(dir.path(), &mut conn, "kingfisher", 100).await;
+    store.reindex_step().await.expect("a step").expect("the table phase ran");
+    ah_local_db::history::fail_next_reindex_batches_for_tests(&[false]);
+    let mut retries = 0;
+    let result = store
+        .finish_reindex_retrying(
+            || std::future::ready(()),
+            |_| {},
+            QUICK_RETRY,
+            |_, _, _| retries += 1,
+        )
+        .await;
+    assert!(
+        result.is_err(),
+        "an error that is not transient stops the reindex"
+    );
+    assert_eq!(retries, 0);
+    assert!(
+        store.reindex_pending().await.expect("pending"),
+        "the cursor stays for the next open"
+    );
+}
+
+/// @tag hub-perf
+#[tokio::test]
+async fn a_cancelled_begin_leaves_no_pooled_connection_in_a_transaction() {
+    let _counters = COUNTERS.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("history.sqlite");
+    let store = Fts5HistoryStore::open(&path, SymmetricKey::from_bytes(KEY))
+        .await
+        .expect("open");
+    // Another writer holds the write lock.
+    let mut holder = store.pool().acquire().await.expect("holder").detach();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut holder)
+        .await
+        .expect("hold the lock");
+    // A write transaction's begin waits for it, and its caller gives up.
+    let waited = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        ah_local_db::history::begin_write_transaction_for_tests(store.pool()),
+    )
+    .await;
+    assert!(
+        waited.is_err(),
+        "the begin waited for the lock and was cancelled"
+    );
+    // The lock is released: a begin still running on a pooled connection
+    // would now take it.
+    sqlx::query("COMMIT").execute(&mut holder).await.expect("release");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let max = store.pool().options().get_max_connections() as usize;
+    let mut pooled = Vec::new();
+    for _ in 0..max {
+        pooled.push(store.pool().acquire().await.expect("a pooled connection"));
+    }
+    for conn in &mut pooled {
+        let began = sqlx::query("BEGIN").execute(&mut **conn).await;
+        assert!(
+            began.is_ok(),
+            "no pooled connection holds a transaction after a cancelled BEGIN: {began:?}"
+        );
+        sqlx::query("ROLLBACK").execute(&mut **conn).await.expect("rollback");
+    }
+    drop(pooled);
+    // And nothing holds the write lock.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        ah_local_db::history::begin_write_transaction_for_tests(store.pool()),
+    )
+    .await
+    .expect("the write lock is free")
+    .expect("a write transaction");
+}

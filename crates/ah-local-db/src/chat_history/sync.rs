@@ -666,9 +666,22 @@ pub(crate) struct ImmediateTx {
 
 impl ImmediateTx {
     pub(crate) async fn begin(pool: &AnyPool) -> ChatHistoryResult<Self> {
-        let mut conn = pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
-        Ok(Self { conn: Some(conn) })
+        // The guard holds the connection BEFORE `BEGIN` runs (0.6.18
+        // HF-tx-leak): a caller cancelled while `BEGIN IMMEDIATE` waits for
+        // the write lock (up to the busy timeout) drops the guard, which
+        // closes the connection, so the `BEGIN` that SQLite's worker still
+        // completes is rolled back with it. Before, the plain pooled
+        // connection went back to the pool and the `BEGIN` succeeded on it
+        // there: on production (2026-12-03) a pooled `history.sqlite`
+        // connection held an open write transaction, every later user of it
+        // failed 'cannot start a transaction within a transaction', and the
+        // rest waited on the lock it held. A `BEGIN` that fails closes the
+        // connection too.
+        let mut tx = Self {
+            conn: Some(pool.acquire().await?),
+        };
+        sqlx::query("BEGIN IMMEDIATE").execute(tx.conn()).await?;
+        Ok(tx)
     }
 
     pub(crate) fn conn(&mut self) -> &mut AnyConnection {

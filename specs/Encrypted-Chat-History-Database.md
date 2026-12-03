@@ -2419,7 +2419,16 @@ list`, `search`, `show` and `status` (its record counts, storage totals
           from `AH_HUB_INDEX_CATCHUP` (bytes of recording per second,
           default 8 MiB/s), so changing either takes a restart, not a
           build; a value that does not parse is logged and the default
-          kept, and the pacing in force is logged at INFO. Deferred records are counted
+          kept, and the pacing in force is logged at INFO. A transient
+          failure of the background reindex (a pool acquire timeout,
+          SQLite busy or locked) is retried after a backoff of 5 s,
+          doubling to at most 5 min, logged at INFO per retry and at WARN
+          past the tenth; any other error stops it until the next open
+          (0.6.18 HF-reindex-retry). A write transaction takes its
+          connection under its guard before `BEGIN IMMEDIATE` runs, so a
+          caller cancelled while the `BEGIN` waits for the write lock
+          closes that connection instead of returning it to the pool with
+          the transaction the `BEGIN` then opens (0.6.18 HF-tx-leak). Deferred records are counted
           (`ah_hub_history_segment_upgrade_records` /
           `ah_hub_history_segment_reindex_records` and
           `ah_hub_history_segment_reindex_bytes`, state `deferred`) and each
