@@ -4099,7 +4099,7 @@ pub async fn feed_session_view_events(
     session_id: String,
     events: crossbeam_channel::Sender<ah_core::SessionEvent>,
 ) {
-    let stream = match client.stream_session_events_after(&session_id, Some(0)).await {
+    let stream = match client.follow_session_events(&session_id, Some(0)).await {
         Ok(stream) => stream,
         Err(error) => {
             tracing::warn!(%error, "session view: cannot stream the session's events");
