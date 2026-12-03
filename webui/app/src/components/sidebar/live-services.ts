@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The left sidebar's live services (WTA-AREQ4), the same for the home page and
- * the task page: the tree over the REST API (never fixture data: a route the
+ * the task page: the tree over the REST API with the sessions followed on the
+ * session-lifecycle feed (OBS-M16) (never fixture data: a route the
  * server lacks is an error the sidebar shows), the app-wide history list, the
  * milestones of `GET /api/v1/tasks/{id}/milestones`, the session cards' reads
  * and actions (the dashboard's, `pages/dashboard/live-services.ts`), and the
@@ -23,7 +24,12 @@ import {
   normalizeHistoryFacets,
   type HistoryFacets,
 } from '@agent-harbor/webui-shared/lib/history-completion';
-import { HOME_POLL_MS } from '../../pages/home/config';
+import { POLL_HIDDEN_MS, POLL_IDLE_MS } from '../../lib/backed-off-poll';
+import { browserCrossTab } from '../../lib/cross-tab-owner';
+import {
+  createSessionLifecycleFeed,
+  type SessionLifecycleFeed,
+} from '../../lib/session-lifecycle-feed';
 import { sessionToTreeSession } from '../../pages/home/home-tree';
 import { createRestHomeApi, type RestHomeApi } from '../../pages/home/rest-api';
 import {
@@ -62,6 +68,24 @@ export function sharedHomeApi(): RestHomeApi {
   // On the server every request would share it; build one per render there.
   if (typeof window !== 'undefined') sharedApi = api;
   return api;
+}
+
+/**
+ * The session-lifecycle feed, one per browser tab and shared by the tabs
+ * (OBS-M16): `GET /api/v1/session-lifecycle/events` through the REST client's
+ * subscription. A hub reached over plain HTTP speaks HTTP/1.1, where a browser
+ * keeps about six connections per origin across all its tabs, so one tab owns
+ * the stream and relays it to the others (`lib/session-lifecycle-feed.ts`).
+ */
+let sharedLifecycle: SessionLifecycleFeed | undefined;
+
+export function sharedLifecycleFeed(): SessionLifecycleFeed | undefined {
+  if (typeof window === 'undefined' || typeof EventSource === 'undefined') return undefined;
+  sharedLifecycle ??= createSessionLifecycleFeed({
+    connect: (handlers, options) => apiClient.subscribeSessionLifecycle(handlers, options),
+    crossTab: browserCrossTab(),
+  });
+  return sharedLifecycle;
 }
 
 /**
@@ -181,11 +205,18 @@ export function createLiveWorkspaceSidebarServices(
   executors?: ExecutorSummaryService,
 ): WorkspaceSidebarServices {
   const api = sharedHomeApi();
+  const lifecycle = sharedLifecycleFeed();
   // The inbox's order (GET /api/v1/inbox) orders the Active branches. Read in
   // the route component, where the app's InboxContext is.
   const inbox = useInbox();
   return {
-    tree: api,
+    tree: {
+      listConversations: () => api.listConversations(),
+      listInitiatives: () => api.listInitiatives(),
+      listSessions: () => api.listSessions(),
+      getSession: async id => sessionToTreeSession(await apiClient.getSession(id)),
+    },
+    ...(lifecycle ? { lifecycle } : {}),
     history: { list: historyList, facets: fetchChatHistoryFacets },
     milestones: liveMilestones,
     cards: {
@@ -199,7 +230,9 @@ export function createLiveWorkspaceSidebarServices(
     },
     navigate,
     fleet: createLiveFleetPulseServices(navigate, executors),
-    pollMs: HOME_POLL_MS,
+    // Conversations and initiatives have no feed: the slow backed-off poll.
+    pollMs: POLL_IDLE_MS,
+    pollHiddenMs: POLL_HIDDEN_MS,
     ...(inbox
       ? { inboxPriority: (id: string) => inbox.itemFor(id)?.effectivePriority ?? undefined }
       : {}),

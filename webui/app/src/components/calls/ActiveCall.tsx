@@ -15,10 +15,12 @@
  */
 
 import { createEffect, createSignal, onCleanup, Show, type JSX } from 'solid-js';
+import { Portal } from 'solid-js/web';
 
 import { createCallVM } from '../../lib/voice/calls/call';
 import type { AnsweredCallServices } from '../../lib/voice/calls/answered';
 import type { CallMedia } from '../../lib/voice/calls/media';
+import { createCallActivation } from '../../lib/voice/calls/activation';
 import type { AnsweredCall } from '../../lib/voice/calls/rings';
 import { CallBar, CallPanel, type CallMicrophoneState } from './CallPanel';
 
@@ -29,6 +31,11 @@ export interface ActiveCallProps {
   onDismiss: () => void;
   /** Settings → Calls → Show call timings. */
   showTimings?: boolean | undefined;
+  /**
+   * The shell's bottom band, above the status bar, where the collapsed call
+   * bar is a row (WCALL-AREQ4). Absent: the bar sits at the window's bottom.
+   */
+  barMount?: (() => HTMLElement | undefined) | undefined;
 }
 
 export function ActiveCall(props: ActiveCallProps): JSX.Element {
@@ -57,6 +64,14 @@ export function ActiveCall(props: ActiveCallProps): JSX.Element {
   });
   held.media = media;
   if (!media) releaseAnswerMicrophone();
+  // The activation mode drives which frames go up; it is remembered per browser.
+  let storage: Storage | undefined;
+  try {
+    storage = typeof window === 'undefined' ? undefined : window.localStorage;
+  } catch {
+    storage = undefined;
+  }
+  const activation = media ? createCallActivation(media, storage) : undefined;
   createEffect(() => {
     const state = media?.microphone();
     if (state && state !== 'starting') releaseAnswerMicrophone();
@@ -79,9 +94,22 @@ export function ActiveCall(props: ActiveCallProps): JSX.Element {
     <Show
       when={!collapsed() || ended()}
       fallback={
-        <div class="fixed inset-x-0 bottom-0 z-40" data-testid="active-call-bar">
-          <CallBar vm={vm} microphone={microphone()} onOpen={() => setCollapsed(false)} />
-        </div>
+        <Show
+          when={props.barMount?.()}
+          fallback={
+            <div class="fixed inset-x-0 bottom-0 z-40" data-testid="active-call-bar">
+              <CallBar vm={vm} microphone={microphone()} onOpen={() => setCollapsed(false)} />
+            </div>
+          }
+        >
+          {mount => (
+            <Portal mount={mount()}>
+              <div data-testid="active-call-bar">
+                <CallBar vm={vm} microphone={microphone()} onOpen={() => setCollapsed(false)} />
+              </div>
+            </Portal>
+          )}
+        </Show>
       }
     >
       <aside
@@ -95,6 +123,7 @@ export function ActiveCall(props: ActiveCallProps): JSX.Element {
             brief={answered.ring.situation}
             microphone={microphone()}
             showTimings={props.showTimings}
+            activation={ended() ? undefined : activation}
             onCollapse={ended() ? undefined : () => setCollapsed(true)}
           />
         </div>

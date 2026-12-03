@@ -4284,7 +4284,7 @@ Query parameters for events endpoint:
 
 #### Session Lifecycle Feed (Federated-Remote-Daemon M2)
 
-- `GET /api/v1/session-lifecycle/events[?after=<cursor>]` (SSE) → every lifecycle change of the sessions the caller may list (same authentication and tenant/team scoping as `GET /api/v1/sessions`). A local daemon follows it per connected server to keep its index of remote sessions (`specs/Remote-Mode.md` §3.2).
+- `GET /api/v1/session-lifecycle/events[?after=<cursor>]` (SSE) → every lifecycle change of the sessions the caller may list (same authentication and tenant/team scoping as `GET /api/v1/sessions`). A local daemon follows it per connected server to keep its index of remote sessions (`specs/Remote-Mode.md` §3.2). The WebUI sidebar follows it too, instead of polling `GET /api/v1/sessions`: it reads the list once on show and on `resync` and applies each frame to its rows, and polls slowly only while the feed is unavailable; one browser tab holds the stream and relays it to the others (OBS-M16; [WebUI-PRD.md → WHOME-AREQ2](../WebUI-PRD.md#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-active-branches)).
 
 Frames:
 

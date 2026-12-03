@@ -483,6 +483,45 @@ export interface StreamCompletedEvent {
    * ignore the accumulated deltas.
    */
   content?: string;
+  /**
+   * Capabilities that were requested but not available on this account, and
+   * what the adapter used instead (e.g. ChatGPT "Pro" unavailable, answered at
+   * "Extra High"). Empty or absent when everything requested was used.
+   */
+  notices?: CapabilityNotice[];
+}
+
+/**
+ * Why a requested capability was not available on the signed-in account.
+ *
+ * - `not_offered`: the account's UI does not offer it at all (plan or region).
+ * - `quota_exhausted`: the UI shows it as limited / locked until a reset, or it
+ *   disappeared from a menu that normally lists it (OpenAI documents that Pro
+ *   models become "temporarily unavailable until the allowance resets").
+ * - `usage_limit`: the account cannot answer at all right now.
+ * - `superseded`: the service retired the feature; a successor was used.
+ */
+export type CapabilityUnavailableReason =
+  | 'not_offered'
+  | 'quota_exhausted'
+  | 'usage_limit'
+  | 'superseded';
+
+/**
+ * A typed, reportable outcome: a capability the request asked for was not
+ * available, so the adapter fell back (or failed). Recorded per profile by
+ * the capability cache so profile selection can route around it.
+ */
+export interface CapabilityNotice {
+  /** The capability as `ah ask` names it: `deep-think`, `deep-research`, … */
+  capability: string;
+  /** The service-side option that was wanted (e.g. "Pro", "Deep Think"). */
+  requested: string;
+  /** The option actually used instead, when the adapter fell back. */
+  used?: string;
+  reason: CapabilityUnavailableReason;
+  /** One-line, human-readable explanation. */
+  message: string;
 }
 
 /**
