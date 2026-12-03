@@ -1,19 +1,22 @@
 ---
 title: Stackable Hooks Coordination ABI
-status: Proposed
-last_updated: 2026-12-01
+status: Approved
+last_updated: 2026-12-02
 ---
 
 <!-- cspell:words dlsym dladdr linkonce interposer interposers replacee NODELETE NOLOAD Bsymbolic vDSO pclose ptid ctid getspecific setspecific LINKMAP -->
 
 # Stackable Hooks Coordination ABI (version 1)
 
-> **Status:** Proposed, 2026-12-01. Not approved.
+> **Status:** Approved, 2026-12-02, by the operator, Zahary Karadjov
+> (proposed 2026-12-01; § 3a revised to per-participant busy depths before
+> approval).
 >
 > This document pins the registry layouts that the `stackable-hooks` crate has
 > shipped since v0.6.16, the "today" behaviour. Changes that version 1
 > requires and that no build ships yet are marked **new**. Each **new** item
-> changes `crates/stackable-hooks`, and is implemented only after approval.
+> changes `crates/stackable-hooks`; until it is implemented, today's crate does
+> not conform to version 1 in that respect.
 
 ## Summary
 
