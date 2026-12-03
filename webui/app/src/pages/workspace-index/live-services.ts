@@ -15,6 +15,7 @@ import {
   routerUrlQuery,
 } from '../../components/sidebar/live-services';
 import { apiClient } from '../../lib/api';
+import { createRestSessionSearchServices } from '@agent-harbor/webui-shared/lib/session-search-results';
 import { getAppMenuSections } from '../../lib/nav-registry';
 import { createLiveWorkspaceSwitcherServices } from '../../lib/workspace-switcher-live';
 import type { WorkspaceIndexServices } from './services';
@@ -36,6 +37,8 @@ export function createLiveWorkspaceIndexServices(
     menuSections: () =>
       getAppMenuSections(capabilities(), { signedInToHub: webSession() !== null }),
     workspaceSwitcher: createLiveWorkspaceSwitcherServices(),
+    // The top bar search box's session search and values (HSS4), as the shell bar's.
+    search: createRestSessionSearchServices(apiClient),
     sidebar: createLiveWorkspaceSidebarServices(
       path => navigate(path),
       routerUrlQuery(

@@ -1358,7 +1358,12 @@ So the daemon binds itself to its test run
   normally drops its temporary home, and its daemon goes with it while the
   suite runs on. A directory is watched only from the first poll that finds
   it, so a daemon that creates its home is not taken for one whose home went
-  away.
+  away. A directory found again with another identity (device and inode, on
+  Unix) was removed and created again between two polls, and counts as
+  removed: a daemon that keeps writing into its home re-creates it within the
+  poll interval, and on 2026-12-03 ten test daemons outlived their tests by
+  17 hours that way
+  (`issues/2026-12-03-test-daemons-signed-in-to-the-production-hub-through-the-hosts-managed-config-security.org`).
 
 The shutdown is the graceful one above, entered as if a signal had arrived
 (its reason is logged as `test-run owner gone` or `test home removed`). The
@@ -1642,6 +1647,61 @@ records the daemon wrote itself. (Implementation: extend
 the recorder's existing socket-write code with a connect-retry loop
 and an idempotent `RegisterSession` opening message.)
 
+**Delivery acknowledgements.** The claim is only as good as what the
+recorder knows was written. A recorder that counted an event as
+delivered once it was flushed into the socket lost every event the
+daemon had read but not yet written when it died; on 2026-12-03 that
+was tens of millions of events per long session on five hosts (issue
+`2026-12-03-live-sessions-lose-structured-events-while-the-daemon-rebuilds-their-index-data-loss`).
+So the daemon acknowledges what it wrote:
+
+1. Right after registering, the recorder's event producer
+   (`DaemonSessionClient`) sends a request: a `SessionEventSeq` frame
+   numbered 0 whose body is a marker no `SessionEvent` decodes as. A
+   daemon that predates acknowledgements drops it, as it drops every
+   frame numbered 0, and never answers.
+2. A daemon that serves acknowledgements answers on that connection
+   only, with `EventsAcknowledged { last_written_seq }`: at once with its
+   cursor for the session, and then whenever the highest number it has
+   written rises. "Written" means appended to the session's `events.ahr`
+   and flushed to the file (`AhrEventWriterRegistry::append_event`
+   returned). An acknowledgement covers every number at or below it, so
+   when a write fails the daemon closes that producer's connection and
+   moves the session's cursor back to the last number written, and the
+   producer sends the rest again.
+3. The producer keeps every frame it wrote until an acknowledgement
+   covers it, and after a reconnect sends the kept frames again, first,
+   with a registration that claims the last acknowledged number. It
+   keeps at most 64 MiB of encoded frames; past that it gives the oldest
+   up, says so, and claims past them.
+4. A producer that hears no acknowledgement within 2 s of registering
+   is talking to an older daemon: for that connection, a frame flushed
+   into the socket counts as delivered, the behaviour before
+   acknowledgements. A producer that predates acknowledgements never
+   sends the request and receives nothing.
+
+**At least once.** With acknowledgements, an event reaches
+`events.ahr` at least once. An event written and not yet acknowledged
+when the daemon died is written again by the daemon that takes over, so
+the recording can hold such an event twice, never more than that per
+death, and the repeat stays within the frames written after the last
+acknowledgement (in practice the few written in the last milliseconds).
+Readers of `events.ahr` take a repeated event as they take any other.
+The upload to a hub is numbered by the producer's sequence, and a number
+the hub already acknowledged is not uploaded again. Exactly once would
+need the producer's number in the AHR record itself, which is a format
+change left for later. Durability is the file's: an event in
+`events.ahr` survives the daemon's death, and a host crash is out of
+scope, as it was before.
+
+**Registration does not stall the daemon.** The first registration of a
+session in a daemon's life counts the agent events of its `events.ahr`
+to seed the recordings index. That reads the whole file (about a minute
+for a recording of a few GB), so it runs on the blocking pool, without
+the cursor lock every session's frames take; so does every event write,
+which takes the session's `events.ahr.lock` and may wait on a rebuild or
+an upload route that holds it.
+
 **Adoption.** A starting daemon cannot tell a session whose recorder
 died with its predecessor from one whose recorder is alive and about to
 reconnect, so it decides in this order:
@@ -1906,6 +1966,13 @@ is worse than a late first one. The three fields:
 Both renderings are built from one list of follow-ups, so a follow-up added to
 the block and forgotten in the payload — a person and an agent told different
 things about how to reach the same run — is not expressible.
+
+A launching command may add fields of its own to the payload, beside the three
+above and never replacing them, so that its `--json` caller still reads one
+document. A seeded `ah session new --seed-from` adds `seededFrom` (the import
+record) and `coverage` (the import's coverage)
+([Persistent Agents → Seeding a session](Persistent-Agents.md#seeding-a-session)).
+_Approved 2026-12-01 by ZK (where --json reports a seed's coverage)._
 
 The diagnostic line is deliberately **absent** from the payload. It is not part
 of the advertised interface, as above, and the detached log it names is listed as

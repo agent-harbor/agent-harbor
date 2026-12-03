@@ -26,11 +26,10 @@ import type {
   WorkspaceIssueDetail,
   WorkspaceIssueList,
 } from '@agent-harbor/rest-client';
-import type { SearchCompletion } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import type { FilterCompletionLanguage } from '@agent-harbor/webui-shared/lib/history-completion';
 
 import { createWorkspaceSidebarVM } from '../../components/sidebar/workspace-sidebar-vm';
-import { treeSearchCompletions } from '../../components/sidebar/tree-search';
+import { treeSearchBoxSources } from '../../components/sidebar/tree-search';
 import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
 import {
   DEFAULT_AREQ_FILTER,
@@ -272,10 +271,14 @@ export function createWorkspaceIndexPageVM(
     fullWidth,
     setFullWidth,
 
-    /** The top bar's global search: the conversations and sessions, as on the home page. */
-    searchCompletions: (query: string): Promise<SearchCompletion[]> =>
-      treeSearchCompletions(services.sidebar.tree, query),
-    openSearchCompletion: (completion: SearchCompletion) => services.navigate(completion.id),
+    /**
+     * The top bar's search box (specs/Hub-Synced-Session-Search.md, HSS4), as
+     * on the home page: the hub's sessions and the tree's conversations, its
+     * values, and opening a hit (its page).
+     */
+    searchSources: treeSearchBoxSources(services.sidebar.tree, services.search),
+    searchValues: services.search?.values,
+    openSearchHit: (href: string) => services.navigate(href),
 
     onKey,
     hrefFor,

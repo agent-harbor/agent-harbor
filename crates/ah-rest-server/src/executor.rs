@@ -9349,14 +9349,43 @@ impl TaskExecutor {
 
             if let Some(mut internal_session) = self.session_store.get_session(&session_id).await? {
                 let already_terminal = internal_session.session.status.is_terminal();
+                // A supervised session's launcher that exits 0 without a
+                // completion proof leaves the session waiting for the manager,
+                // `interrupted`, never `completed` (Agent Session Supervision
+                // SS-15). Read only when that is what is being settled.
+                let waits_for_manager = !already_terminal
+                    && outcome.success
+                    && self.settles_as_supervised(&internal_session.session).await;
                 let final_status = if already_terminal {
                     internal_session.session.status.clone()
+                } else if waits_for_manager {
+                    SessionStatus::Interrupted
                 } else if outcome.success {
                     SessionStatus::Completed
                 } else {
                     SessionStatus::Failed
                 };
                 if !already_terminal {
+                    if waits_for_manager {
+                        // SS-15: the wait, with the reason as the session's
+                        // error, is published before the session becomes
+                        // `interrupted` (the row update below publishes that
+                        // status), so the wait is open when the execution ends
+                        // and stays open under it, as the recorder and the ACP
+                        // bridge publish it.
+                        let now = chrono::Utc::now().timestamp_millis() as u64;
+                        for event in SessionEvent::zero_exit_without_proof_wait(now) {
+                            if let Err(error) =
+                                self.session_store.add_session_event(&session_id, event).await
+                            {
+                                warn!(
+                                    %session_id,
+                                    %error,
+                                    "Failed to record the wait of an exit 0 without a completion proof"
+                                );
+                            }
+                        }
+                    }
                     internal_session.session.status = final_status.clone();
                     internal_session.session.ended_at = Some(chrono::Utc::now());
                     let _ = self.session_store.update_session(&session_id, &internal_session).await;
@@ -9428,6 +9457,36 @@ impl TaskExecutor {
 
     async fn reconcile_parent_task_after_session_terminal(&self, session_id: &str) -> Result<()> {
         reconcile_parent_task_after_session_terminal(&self.db, session_id).await
+    }
+
+    /// Whether `session` is supervised (Agent Session Supervision §1): it has
+    /// an open managed obligation in its organization's ledger
+    /// (`SessionObligationStore::supervises`). A session with none, or with a
+    /// `legacy_unmanaged` or terminal one, is not.
+    ///
+    /// A ledger that cannot be read leaves the answer unknown. The
+    /// specification does not say what a settlement then publishes (milestone
+    /// M3, Outstanding Tasks, M3 P5); until it does, the session is settled as
+    /// it was before SS-15, as the daemon's recorder treats an unreadable
+    /// obligation, and the failure is logged.
+    async fn settles_as_supervised(&self, session: &Session) -> bool {
+        let answer = match tenant_context_for_launch(session) {
+            Ok(tenant) => {
+                ah_local_db::SessionObligationStore::for_database(self.db.as_ref(), &tenant)
+                    .supervises(&session.id)
+                    .await
+                    .map_err(anyhow::Error::from)
+            }
+            Err(error) => Err(error),
+        };
+        answer.unwrap_or_else(|error| {
+            warn!(
+                session_id = %session.id,
+                error = %format!("{error:#}"),
+                "could not read the session's supervision obligation; settling it as unsupervised"
+            );
+            false
+        })
     }
 
     /// Hold `cleanup` for `session_id` until a stop or cancel releases the
@@ -10927,6 +10986,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::RegisterNativeWatchSubscriber(_) => "RegisterNativeWatchSubscriber",
         TaskManagerMessage::NativeWatchVerdict(_) => "NativeWatchVerdict",
         TaskManagerMessage::NativeFilesChanged(_) => "NativeFilesChanged",
+        TaskManagerMessage::EventsAcknowledged(_) => "EventsAcknowledged",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
         TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
     }
@@ -11903,7 +11963,8 @@ async fn handle_recorder_connection(
                 | TaskManagerMessage::SessionControlAck(_)
                 | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
                 | TaskManagerMessage::NativeWatchVerdict(_)
-                | TaskManagerMessage::NativeFilesChanged(_),
+                | TaskManagerMessage::NativeFilesChanged(_)
+                | TaskManagerMessage::EventsAcknowledged(_),
             ) => {
                 // Acknowledgements of session-socket commands travel between a
                 // recorder and its followers only.

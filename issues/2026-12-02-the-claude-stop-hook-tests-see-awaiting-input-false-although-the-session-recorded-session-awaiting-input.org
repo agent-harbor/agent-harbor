@@ -1,0 +1,43 @@
+#+TITLE: The Claude stop-hook tests see =awaiting_input= false although the session recorded =session_awaiting_input=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: agent-harbor =fm2= at 317f03286c (origin/agents 937c88d07f merged) plus the uncommitted FM2-R18 change, which touches only the =--detach --json= payload of a seeded launch; Linux x86_64 (NixOS), nixos-ci-bare-002 under load (load average about 32), 2026-12-02 00:18 EET
+  :area: crates/ah-cli/tests/direct_session_activity.rs (=claude_stop_hook_projects_awaiting_input=, line 326); the projection of =session_awaiting_input= into the session view's =awaiting_input=
+  :related: [[file:2026-11-08-the-passthrough-claude-recorder-does-not-exit-within-15-s-of-its-agent.org][the passthrough recorder exit wait (resolved)]], [[file:2026-11-18-an-acp-model-error-now-finishes-the-direct-session-as-interrupted-not-failed.org][the ACP model-error outcome (open)]]
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-cli --test direct_session_activity=: 4 of
+  7 pass. =acp_model_error_finishes_session_and_publishes_report_and_monitor_event=
+  fails as the 2026-11-18 issue records. Both
+  =claude_stop_hook_projects_awaiting_input_into_session_show= and
+  =passthrough_claude_stop_hook_projects_awaiting_input_into_session_show= fail
+  at =direct_session_activity.rs:326= in the first ("stopped") stage:
+  =awaiting_input= is still =false= when the 10 s deadline passes, expected
+  =true=.
+
+  The same =ah session show --json= document already lists the hook's events
+  among =recent_events=: =session_awaiting_input= (request
+  =claude-stop-hook=) and =session_awaiting_input_kind= with
+  =kind: turn_ended=, about 5 s after the activity observation that ended the
+  turn. So the hook reached the server, and the view's =awaiting_input= did
+  not follow it.
+
+* Expected
+
+  The test's contract (FM1 session activity; the 2026-10-12 session activity
+  and metadata plan, =claude_stop_hook_projects_awaiting_input_into_session_show=):
+  a Claude Code Stop hook makes =ah session show --json= report
+  =awaiting_input: true= until the session is resumed.
+
+* Not the cause
+
+  The FM2-R18 change on the tree does not reach this path: without
+  =--seed-from= the detach payload's added fields are an empty map, and these
+  tests neither seed nor print a detach payload. Whether the failure
+  reproduces on a clean =origin/agents=, or only under load, has not been
+  checked yet.

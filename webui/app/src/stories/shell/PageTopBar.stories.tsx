@@ -22,6 +22,10 @@ import { storyBudgetPauseItem, storyInboxItems } from '../../stand-ins/inbox';
 import { agentsTaskDetailsFixture, defaultTaskDetailsFixture } from '../../stand-ins/task-details';
 import { page as homePage } from '../pages/home-page';
 import { page as taskPage } from '../pages/task-details-page';
+import {
+  createStandInSessionSearch,
+  type StandInSessionSearchOptions,
+} from '../../stand-ins/session-search';
 
 const meta = {
   title: 'Shell/Top bar',
@@ -64,19 +68,6 @@ function stripTick(commit: boolean) {
   };
 }
 
-/** Types `query` into the bar's search box; the completions drop down under it. */
-function searchFor(query: string) {
-  return async ({ canvasElement }: { canvasElement: HTMLElement }) => {
-    const input = await within(canvasElement).findByTestId('semantic-search-toggle-input');
-    await userEvent.type(input, query);
-    await waitFor(() =>
-      expect(
-        within(canvasElement.ownerDocument.body).getByTestId('semantic-search-toggle-results'),
-      ).toBeVisible(),
-    );
-  };
-}
-
 /** The task details page's bar: the activity strip flush with the top edge. */
 export const TaskPage: Story = { render: taskPageBars };
 
@@ -84,52 +75,89 @@ export const TaskPage: Story = { render: taskPageBars };
 export const TaskPageSixAgents: Story = { render: () => taskPage(agentsTaskDetailsFixture(6)) };
 
 /**
- * The search with "auth" typed in: its completions drop down under the box
- * (the stand-in index over the fixture's files). Arrows move, Enter opens,
- * Escape closes.
+ * Types `query` into the bar's search box (HSS4) and waits for what it opens:
+ * the completion menu (`?`, `key:`) or the hits under the box.
  */
-export const SearchCompletions: Story = { render: taskPageBars, play: searchFor('auth') };
+function searchFor(query: string, shows: 'completion' | 'results' | 'focus') {
+  return async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const input = await within(canvasElement).findByTestId('session-search-input');
+    if (shows === 'focus') {
+      await userEvent.click(input);
+      await waitFor(() => expect(input).toHaveFocus());
+      return;
+    }
+    await userEvent.type(input, query);
+    const body = within(canvasElement.ownerDocument.body);
+    await waitFor(() =>
+      expect(
+        body.getByTestId(
+          shows === 'completion' ? 'history-completion-popup' : 'session-search-results',
+        ),
+      ).toBeVisible(),
+    );
+  };
+}
 
-/** The search service failing: the dropdown says why. */
+/** The task page with its search box's session search replaced (a failing or a pending one). */
+const taskPageSearching = (options: StandInSessionSearchOptions) => () =>
+  taskPage(
+    defaultTaskDetailsFixture(),
+    {},
+    { services: services => ({ ...services, search: createStandInSessionSearch(options) }) },
+  );
+
+/** The search box focused and empty: its placeholder ends with "Type ? for help". */
+export const SearchEmpty: Story = { render: taskPageBars, play: searchFor('', 'focus') };
+
+/** `?` typed: the menu of keys from the HSS2 catalogue, the scope keys first (HSS-AREQ8). */
+export const SearchKeyMenu: Story = { render: taskPageBars, play: searchFor('?', 'completion') };
+
+/** `agent:` typed: the menu completes the agents the hub knows. */
+export const SearchValueCompletion: Story = {
+  render: taskPageBars,
+  play: searchFor('agent:', 'completion'),
+};
+
+/**
+ * The search with "flaky" typed in: the hits drop down under the box, grouped
+ * by kind, each with its excerpt, its source, host and agent badges and its
+ * links (the session and its recording). Arrows move, Enter opens, Escape
+ * closes.
+ */
+export const SearchCompletions: Story = {
+  render: taskPageBars,
+  play: searchFor('flaky', 'results'),
+};
+
+/** The session search failing: the dropdown says why. */
 export const SearchFails: Story = {
-  render: () =>
-    taskPage(
-      defaultTaskDetailsFixture(),
-      {},
-      {
-        services: services => {
-          // The stand-in API with its search refusing, every other read unchanged.
-          const api = Object.create(services.api) as typeof services.api;
-          api.semanticSearch = async () => {
-            throw new Error('the index is rebuilding');
-          };
-          return { ...services, api };
-        },
-      },
-    ),
-  play: searchFor('auth'),
+  render: taskPageSearching({ failing: 'the index is rebuilding' }),
+  play: searchFor('flaky', 'results'),
 };
 
-/** The search while the index has not answered: "Searching…". */
+/** The search while the hub has not answered: "Searching…". */
 export const SearchLoading: Story = {
-  render: () =>
-    taskPage(
-      defaultTaskDetailsFixture(),
-      {},
-      {
-        services: services => {
-          // The stand-in API with its search never answering.
-          const api = Object.create(services.api) as typeof services.api;
-          api.semanticSearch = () => new Promise(() => undefined);
-          return { ...services, api };
-        },
-      },
-    ),
-  play: searchFor('auth'),
+  render: taskPageSearching({ pending: true }),
+  play: searchFor('flaky', 'results'),
 };
 
-/** A query no file matches: "No matches". */
-export const SearchNoMatches: Story = { render: taskPageBars, play: searchFor('zqxjvw') };
+/** A query nothing matches: "No matches". */
+export const SearchNoMatches: Story = {
+  render: taskPageBars,
+  play: searchFor('zqxjvw', 'results'),
+};
+
+/** The same states in the light theme. */
+export const SearchEmptyLight: Story = { ...SearchEmpty, globals: { theme: 'light' } };
+export const SearchKeyMenuLight: Story = { ...SearchKeyMenu, globals: { theme: 'light' } };
+export const SearchValueCompletionLight: Story = {
+  ...SearchValueCompletion,
+  globals: { theme: 'light' },
+};
+export const SearchCompletionsLight: Story = { ...SearchCompletions, globals: { theme: 'light' } };
+export const SearchFailsLight: Story = { ...SearchFails, globals: { theme: 'light' } };
+export const SearchLoadingLight: Story = { ...SearchLoading, globals: { theme: 'light' } };
+export const SearchNoMatchesLight: Story = { ...SearchNoMatches, globals: { theme: 'light' } };
 
 /** The home page's Manager conversation: the minimal configuration. */
 export const Conversation: Story = {

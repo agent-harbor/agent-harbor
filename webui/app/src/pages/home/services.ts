@@ -13,6 +13,7 @@ import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
 import type { WorkspaceSidebarServices } from '../../components/sidebar/workspace-sidebar-services';
 import type { NavSection } from '../../lib/nav-registry';
 import type { ComposerAutocompleteService } from '@agent-harbor/webui-shared/viewmodel/autocomplete-vm';
+import type { SessionSearchServices } from '@agent-harbor/webui-shared/lib/session-search-results';
 import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
 
 import type { CreateTaskRequest, FeedbackResponseItem } from '@agent-harbor/rest-client';
@@ -115,6 +116,13 @@ export interface HomeServices {
   menuSections?: () => NavSection[];
   /** The workspace switcher, the top bar's first crumb; absent: the default workspace alone. */
   workspaceSwitcher?: WorkspaceSwitcherServices;
+  /**
+   * The top bar search box's session search and the values it completes
+   * (specs/Hub-Synced-Session-Search.md, HSS4): production, the REST routes;
+   * stories, the stand-in. Absent: the box searches the tree's conversations
+   * only.
+   */
+  search?: SessionSearchServices;
   /** A coding task's launch from the input (WHOME-AREQ4, POP-29); absent: not offered. */
   launch?: HomeLaunchServices;
 }

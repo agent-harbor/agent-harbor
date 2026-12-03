@@ -7,6 +7,7 @@
   :observed_in: agent-harbor agents (e981bc0990 and later), reading; found while designing Hub Hot-Path Performance R4 item 1 (the in-memory view of GET /api/v1/account-limits)
   :area: crates/ah-local-db/src/account_limit_changes.rs (=FingerprintProbe=, =POSTGRES_FINGERPRINT=), crates/ah-rest-server/src/account_limits/view.rs
   :spec: specs/Account-Limits-Dashboard.md § REST API, "Change detection for SSE"
+  :planned_in: milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org (FHA-M10, the PostgreSQL half; prerequisite of the second replica)
   :END:
 
 * Observed

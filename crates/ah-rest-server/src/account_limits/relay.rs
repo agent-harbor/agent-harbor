@@ -113,25 +113,144 @@ impl HubRelaySetup {
 
     /// The relay of the server `state`.
     pub(crate) fn relay(&self, state: &AppState) -> Arc<HubRelay> {
+        self.relay_over(|| {
+            DaemonLocalCopy::new(
+                Arc::clone(&state.db),
+                state.config.credential_registry.clone(),
+                state.config.account_limits_device_id.clone(),
+                state.config.account_limits_manual_refresh.clone(),
+                state.config.account_limits_sync.clone(),
+            )
+        })
+    }
+
+    /// The relay, built over `local()` by whoever asks first: a request of the
+    /// REST server or [`Self::wake_source`], which share the one relay (and so
+    /// its one upstream stream per query).
+    fn relay_over(&self, local: impl FnOnce() -> DaemonLocalCopy) -> Arc<HubRelay> {
         self.built
             .get_or_init(|| {
-                let local = DaemonLocalCopy::new(
-                    Arc::clone(&state.db),
-                    state.config.credential_registry.clone(),
-                    state.config.account_limits_device_id.clone(),
-                    state.config.account_limits_manual_refresh.clone(),
-                    state.config.account_limits_sync.clone(),
-                );
                 Arc::new(HubRelay {
                     reader: HubViewReader::new(
                         Arc::clone(&self.resolver),
-                        Arc::new(local),
+                        Arc::new(local()),
                         Arc::clone(&self.clock),
                     ),
                     streams: Mutex::new(HashMap::new()),
                 })
             })
             .clone()
+    }
+
+    /// The sync worker's wake source: the relay's own shared stream of the
+    /// unfiltered query, joined like any other subscriber, so the daemon holds
+    /// ONE connection to the hub for the worker, the WebUI and the CLI alike
+    /// (a reader with another query opens its own, as before). The relay is
+    /// built over `local` if no request has built it yet.
+    ///
+    /// A `window_updated` frame becomes a `Changed` wake, a hub view `Live`
+    /// (the first one, and again after an outage), anything else `Lost`
+    /// ([`super::sync::HubWakeItem`]). The task ends when the worker's handle
+    /// is dropped.
+    pub fn wake_source(&self, local: DaemonLocalCopy) -> super::sync::HubWake {
+        let relay = self.relay_over(|| local);
+        let (sender, receiver) = tokio::sync::mpsc::channel(WAKE_QUEUE);
+        tokio::spawn(wake_bridge(relay, sender));
+        super::sync::HubWake::new(Box::pin(tokio_stream::wrappers::ReceiverStream::new(
+            receiver,
+        )))
+    }
+}
+
+/// How many wake items may wait for the worker: a burst of events is one pull
+/// anyway, and a full queue drops the wake that would add nothing.
+const WAKE_QUEUE: usize = 16;
+
+/// How long the bridge waits before it joins the relay again after it failed
+/// or its stream closed.
+const WAKE_REJOIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What a frame of the relay's stream tells the sync worker, if anything.
+pub(crate) fn wake_item(frame: &StreamFrame) -> Option<super::sync::HubWakeItem> {
+    use super::sync::HubWakeItem;
+    match frame {
+        StreamFrame::WindowUpdated(_) => Some(HubWakeItem::Changed),
+        StreamFrame::View(view) => Some(if view.is_hub() {
+            HubWakeItem::Live
+        } else {
+            HubWakeItem::Lost
+        }),
+        StreamFrame::Snapshot(snapshot) => Some(if snapshot.view().is_hub() {
+            HubWakeItem::Live
+        } else {
+            HubWakeItem::Lost
+        }),
+        _ => None,
+    }
+}
+
+/// Join the relay's unfiltered stream and pass the worker what it says, until
+/// the worker is gone. A change of liveness is sent once, not per frame.
+async fn wake_bridge(
+    relay: Arc<HubRelay>,
+    sender: tokio::sync::mpsc::Sender<super::sync::HubWakeItem>,
+) {
+    use super::sync::HubWakeItem;
+    let query = AccountLimitsQuery::default();
+    loop {
+        if sender.is_closed() {
+            return;
+        }
+        let joined = relay.subscribe(&query).await;
+        let Ok((shared, mut frames, snapshot)) = joined else {
+            // No hub configured, or too many streams: look again later.
+            tokio::time::sleep(WAKE_REJOIN).await;
+            continue;
+        };
+        let mut live = false;
+        let first = if snapshot.view().is_hub() {
+            HubWakeItem::Live
+        } else {
+            HubWakeItem::Lost
+        };
+        if first == HubWakeItem::Live {
+            live = true;
+            if sender.send(HubWakeItem::Live).await.is_err() {
+                return;
+            }
+        }
+        loop {
+            let item = match frames.recv().await {
+                Ok(frame) => wake_item(&frame),
+                // A lagging bridge missed frames: one pull covers them.
+                Err(broadcast::error::RecvError::Lagged(_)) => Some(HubWakeItem::Changed),
+                Err(broadcast::error::RecvError::Closed) => break,
+            };
+            let Some(item) = item else { continue };
+            match item {
+                HubWakeItem::Live if live => continue,
+                HubWakeItem::Lost if !live => continue,
+                HubWakeItem::Live => live = true,
+                HubWakeItem::Lost => live = false,
+                HubWakeItem::Changed => {}
+            }
+            // A full queue holds wakes that already say "pull"; a closed one
+            // is the worker gone.
+            match sender.try_send(item) {
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    if item != HubWakeItem::Changed && sender.send(item).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(()) => {}
+            }
+        }
+        drop(shared);
+        if live && sender.send(HubWakeItem::Lost).await.is_err() {
+            return;
+        }
+        tokio::time::sleep(WAKE_REJOIN).await;
     }
 }
 
@@ -572,6 +691,7 @@ mod tests {
 
     use super::*;
     use ah_account_limits_hub::{HubChoice, HubResolution, ReaderSettings};
+    use ah_rest_api_contract::AccountLimitsView;
 
     /// The daemon's store, empty; it counts its list reads, each taking
     /// `read_takes` (so concurrent subscribers overlap in one).
@@ -805,6 +925,63 @@ mod tests {
             reads.load(std::sync::atomic::Ordering::SeqCst),
             2,
             "a frame since: read again"
+        );
+    }
+
+    /// OBS-M16 (g), AD-AREQ9: the sync worker's wake bridge joins the relay's
+    /// shared stream of the unfiltered query, so a reader of the same query
+    /// (the WebUI's, the CLI's) and the worker are one upstream connection, not
+    /// two. A reader with a filter is a second stream, as before.
+    #[tokio::test]
+    async fn the_sync_workers_bridge_and_a_reader_share_one_hub_stream() {
+        let relay = Arc::new(relay());
+        let (sender, _receiver) = tokio::sync::mpsc::channel(16);
+        let bridge = tokio::spawn(wake_bridge(Arc::clone(&relay), sender));
+        // The bridge has joined (its first item is the view of its snapshot:
+        // this reader has no hub, so the worker is told `Lost`... which is
+        // not sent as a change; wait for the stream to be registered).
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let live_streams = |relay: &HubRelay| {
+            relay
+                .streams
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .values()
+                .filter(|stream| stream.strong_count() > 0)
+                .count()
+        };
+        while live_streams(&relay) == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(live_streams(&relay), 1, "the bridge holds the one stream");
+        let (reader, _frames, _snapshot) = relay
+            .subscribe(&AccountLimitsQuery::default())
+            .await
+            .expect("a reader of the unfiltered query");
+        assert_eq!(live_streams(&relay), 1, "the reader joins it: still one");
+        let (filtered, ..) = relay.subscribe(&query(1)).await.expect("a filtered reader");
+        assert_eq!(
+            live_streams(&relay),
+            2,
+            "a filtered query is its own stream"
+        );
+        drop((reader, filtered));
+        bridge.abort();
+    }
+
+    /// A frame of the relay's stream is a wake of the sync worker: a window
+    /// event wakes a pull, a hub view means live, any other view lost; the
+    /// other events say nothing the worker needs.
+    #[test]
+    fn frames_become_wakes_of_the_sync_worker() {
+        use super::super::sync::HubWakeItem;
+        let hub = AccountLimitsView::hub(5);
+        let mut local = AccountLimitsView::hub(5);
+        local.origin = ah_rest_api_contract::view_origin::LOCAL_FALLBACK.to_string();
+        assert_eq!(wake_item(&StreamFrame::View(hub)), Some(HubWakeItem::Live));
+        assert_eq!(
+            wake_item(&StreamFrame::View(local)),
+            Some(HubWakeItem::Lost)
         );
     }
 }

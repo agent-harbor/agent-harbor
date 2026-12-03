@@ -26,6 +26,11 @@ import {
   type CallAssistantRow,
   type CallVM,
 } from '../../lib/voice/calls/call';
+import {
+  CALL_ACTIVATION_MODES,
+  type CallActivation,
+  type CallActivationMode,
+} from '../../lib/voice/calls/activation';
 
 /** The microphone as the call panel shows it: always visible (WCALL-AREQ4). */
 export type CallMicrophoneState = 'live' | 'muted' | 'unavailable';
@@ -96,6 +101,50 @@ export interface CallPanelProps {
   showTimings?: boolean | undefined;
   /** Collapses the panel into the call bar; absent: no Collapse control. */
   onCollapse?: (() => void) | undefined;
+  /** The activation mode and its Talk control; absent: no choice (no media here). */
+  activation?: CallActivation | undefined;
+}
+
+/** The activation mode's choice, and in click- or hold-to-talk the Talk control (WCALL-AREQ4). */
+function ActivationControls(props: { activation: CallActivation }): JSX.Element {
+  const a = () => props.activation;
+  return (
+    <div class="flex flex-wrap items-center gap-2" data-testid="call-activation">
+      <label class="text-xs text-secondary">
+        Microphone:{' '}
+        <select
+          class="rounded-md border border-default bg-surface-page px-1 text-xs text-primary"
+          value={a().mode()}
+          onChange={event => a().setMode(event.currentTarget.value as CallActivationMode)}
+          data-testid="call-activation-mode"
+        >
+          <For each={CALL_ACTIVATION_MODES}>
+            {choice => <option value={choice.mode}>{choice.label}</option>}
+          </For>
+        </select>
+      </label>
+      <Show when={a().mode() !== 'open'}>
+        <button
+          type="button"
+          class={`${button} border ${a().talking() ? 'border-status-success text-status-success' : 'border-default text-primary'}`}
+          aria-pressed={a().talking()}
+          onClick={() => a().press()}
+          onPointerDown={() => a().holdStart()}
+          onPointerUp={() => a().holdEnd()}
+          onPointerLeave={() => a().holdEnd()}
+          onKeyDown={event => {
+            if (event.key === ' ' && !event.repeat) a().holdStart();
+          }}
+          onKeyUp={event => {
+            if (event.key === ' ') a().holdEnd();
+          }}
+          data-testid="call-talk"
+        >
+          {a().mode() === 'hold' ? 'Hold to talk' : a().talking() ? 'Stop talking' : 'Talk'}
+        </button>
+      </Show>
+    </div>
+  );
 }
 
 /** The call panel (WCALL-AREQ4). */
@@ -129,6 +178,10 @@ export function CallPanel(props: CallPanelProps): JSX.Element {
         </Show>
         <HangUpButton vm={props.vm} />
       </header>
+
+      <Show when={props.activation}>
+        {activation => <ActivationControls activation={activation()} />}
+      </Show>
 
       <Show when={props.vm.hangUpError()}>
         {message => (
@@ -277,6 +330,10 @@ export function CallBar(props: CallBarProps): JSX.Element {
       role="region"
       aria-label={`Call: ${props.vm.title}`}
       data-testid="call-bar"
+      // A live call's bar stays above the on-screen keyboard while the rest
+      // of the bottom band steps aside (app.css, WUI-PHONE-AREQ1); an ended
+      // call's bar hides with the band.
+      data-call-live={props.vm.endedReason() === undefined ? '' : undefined}
     >
       <span class="min-w-0 flex-1 truncate font-medium text-primary">{props.vm.title}</span>
       <span class="text-xs text-secondary" data-testid="call-bar-state">

@@ -79,7 +79,7 @@ use crate::aws_images::{
     plain_base_name_prefix, select_plain_base_image_at,
 };
 use crate::aws_plain_base::{PlainBaseAccess, plain_base_user_data};
-use crate::aws_provisioner::ProvisionerStore;
+use crate::aws_provisioner::{ProvisionerStore, find_provisioner_credential};
 use crate::aws_session::{
     AwsCredentialConfig, AwsSessionContext, CredentialSelection, ResolvedCredentialSource,
     SessionMinter,
@@ -476,23 +476,39 @@ impl AwsEc2Orchestrator {
     /// ([`AwsCredentialConfig::resolve_source`], the manager's decision of
     /// 2026-11-27): a configured source is used as configured; with no
     /// `[cloud.aws.credential]` table, the vault credential
-    /// (`vault-static-key`) wins whenever `store` holds the credential
-    /// `credential.vault-name` names, and only otherwise does the legacy chain
-    /// run, under the [`crate::aws_session::LEGACY_AMBIENT_LABEL`] label.
+    /// (`vault-static-key`) wins whenever `store` holds a credential of kind
+    /// `aws-provisioner`, whatever its name, and only otherwise does the
+    /// legacy chain run, under the [`crate::aws_session::LEGACY_AMBIENT_LABEL`]
+    /// label. Which vault credential is chosen is
+    /// [`crate::aws_provisioner::find_provisioner_credential`]'s rule: the
+    /// only one of the kind, else the one `credential.vault-name` pins; with
+    /// several and no pin the adapter is not built, and the error names them.
     ///
     /// The resolved source is logged (a warning for a source that mints no
     /// session) and kept for [`Self::credential_source`]. Construction
-    /// performs no network I/O and opens no secret: whether the vault holds
-    /// the credential is read from its object ids.
+    /// performs no network I/O. To learn the kinds it opens the vault's AWS
+    /// service credentials and parses only their name, service and kind; no
+    /// secret is kept.
     pub fn from_credential_config(
         env: AwsEnvironment,
         mut config: AwsEc2Config,
         store: Option<Arc<dyn ProvisionerStore>>,
     ) -> Result<Self, VmError> {
         let vault_holds_credential = match (&config.credential.selection, &store) {
-            (CredentialSelection::ContractDefault, Some(store)) => store
-                .contains(&config.credential.vault_name)
-                .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))?,
+            (CredentialSelection::ContractDefault, Some(store)) => {
+                let chosen = find_provisioner_credential(
+                    store.as_ref(),
+                    config.credential.vault_name.as_deref(),
+                )
+                .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))?;
+                // Pin the choice, so the minter loads the credential that
+                // decided the source.
+                let holds = chosen.is_some();
+                if holds {
+                    config.credential.vault_name = chosen;
+                }
+                holds
+            }
             _ => false,
         };
         let resolved = config.credential.resolve_source(vault_holds_credential);

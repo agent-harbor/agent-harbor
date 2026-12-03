@@ -25,14 +25,19 @@ import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
 } from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
+import {
+  createRightSidebarTakeover,
+  RightSidebarHostContext,
+} from '@agent-harbor/webui-shared/components/task-details/RightSidebarSlot';
 import { readSidebarSetting, saveSidebarSetting } from '@agent-harbor/webui-shared/lib/ui-settings';
 import { sidebarsStartHidden } from '@agent-harbor/webui-shared/lib/shell-layout';
 import { createShownSidebars } from '@agent-harbor/webui-shared/lib/sidebar-preference';
 import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
+import { createRestSessionSearchServices } from '@agent-harbor/webui-shared/lib/session-search-results';
 
 import { AppFrame } from './AppFrame';
 import { InstallAppBanner } from './InstallAppBanner';
-import { Navbar, type NavbarProps } from './Navbar';
+import { Navbar, type NavbarProps, type NavbarSearch } from './Navbar';
 import { ShellSidePanelContext, type ShellSidePanelRegistration } from './ShellSidePanel';
 import { WorkspaceSidebar } from '../sidebar/WorkspaceSidebar';
 import { createWorkspaceSidebarVM } from '../sidebar/workspace-sidebar-vm';
@@ -40,7 +45,8 @@ import type { WorkspaceSidebarServices } from '../sidebar/workspace-sidebar-serv
 import { InboxProvider } from '../../contexts/InboxContext';
 import { createLiveWorkspaceSwitcherServices } from '../../lib/workspace-switcher-live';
 import { createLiveWorkspaceSidebarServices, sharedHomeApi } from '../sidebar/live-services';
-import { treeSearchCompletions } from '../sidebar/tree-search';
+import { treeSearchBoxSources } from '../sidebar/tree-search';
+import { apiClient } from '../../lib/api';
 import { readExecutorSummary, type ExecutorSummaryService } from '../../services/executor-summary';
 import { RingToast } from '../calls/RingToast';
 import { ActiveCall } from '../calls/ActiveCall';
@@ -92,6 +98,11 @@ export interface AppShellViewProps {
 function ShellRings(props: {
   services: CallsServices;
   answeredCalls?: AnsweredCallServices | undefined;
+  /** The shell's bottom band, where the collapsed call bar goes. */
+  band?: () => HTMLElement | undefined;
+  /** The right sidebar's place, lent to the open call panel (WCALL-AREQ4). */
+  panelPlace?: () => HTMLElement | undefined;
+  onPanelOpen?: (open: boolean) => void;
   onCallAnswered?: ((call: AnsweredCall) => void) | undefined;
 }): JSX.Element {
   const [active, setActive] = createSignal<AnsweredCall | undefined>();
@@ -111,6 +122,9 @@ function ShellRings(props: {
           <ActiveCall
             answered={call}
             services={props.answeredCalls!}
+            barMount={props.band}
+            panelPlace={props.panelPlace}
+            onPanelOpen={props.onPanelOpen}
             onDismiss={() => setActive(undefined)}
           />
         )}
@@ -149,6 +163,13 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
   // The calls' services, likewise once: one ring stream per tab.
   const calls = untrack(() => props.calls);
   const answeredCalls = untrack(() => props.answeredCalls);
+  // The bottom band's element: the collapsed call bar is portalled into it,
+  // so it is a row above the status bar on every page (WCALL-AREQ4).
+  const [band, setBand] = createSignal<HTMLElement | undefined>();
+  // The open call panel takes the place of the right sidebar a page shows,
+  // the shell's or the page's own shell's (WCALL-AREQ4; RightSidebarSlot).
+  const [callPanelOpen, setCallPanelOpen] = createSignal(false);
+  const callPlace = createRightSidebarTakeover(callPanelOpen);
   // The user's choice per sidebar, the same on every page (TOP-66): read again
   // whenever a page of the shell's bar opens, since a page with its own bar
   // (task, home, conversation) may have changed it meanwhile.
@@ -237,62 +258,68 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
   };
   return (
     <ShellSidePanelContext.Provider value={host}>
-      <AppFrame
-        navbar={
-          <Show when={shellBar()}>
-            <Navbar
-              executors={props.executors}
-              workspaceSwitcher={props.workspaceSwitcher}
-              search={props.search}
-              title={props.title}
-              leftToggle={toggleButton('left')}
-              rightToggle={toggleButton('right')}
+      <RightSidebarHostContext.Provider value={callPlace.host}>
+        <AppFrame
+          band={<div ref={setBand} class="shrink-0" data-testid="app-shell-band" />}
+          navbar={
+            <Show when={shellBar()}>
+              <Navbar
+                executors={props.executors}
+                workspaceSwitcher={props.workspaceSwitcher}
+                search={props.search}
+                title={props.title}
+                leftToggle={toggleButton('left')}
+                rightToggle={toggleButton('right')}
+              />
+            </Show>
+          }
+        >
+          <Show when={shellBar()} fallback={props.children}>
+            <TaskDetailsShell
+              class="h-full"
+              testId="app-shell-layout"
+              layout={layout()}
+              resizable
+              expanded={expanded()}
+              onExpandedChange={setExpanded}
+              // The width hid a sidebar: hidden for now, the user's saved
+              // choice kept; it shows again once the window is wide enough.
+              onSidebarHide={sidebars.onSidebarHide}
+              onSidebarsFit={sidebars.onSidebarsFit}
+              sidebarLabels={{ right: overlayName(panel()?.label) }}
+              taskList={
+                <Show when={sidebar}>
+                  {services => (
+                    <ShellTree services={services()} fullWidth={() => expanded() === 'left'} />
+                  )}
+                </Show>
+              }
+              center={
+                <div
+                  class="min-h-0 flex-1 overflow-hidden bg-surface-page"
+                  data-testid="app-shell-page"
+                >
+                  {props.children}
+                </div>
+              }
+              files={panel()?.content()}
             />
           </Show>
-        }
-      >
-        <Show when={shellBar()} fallback={props.children}>
-          <TaskDetailsShell
-            class="h-full"
-            testId="app-shell-layout"
-            layout={layout()}
-            resizable
-            expanded={expanded()}
-            onExpandedChange={setExpanded}
-            // The width hid a sidebar: hidden for now, the user's saved
-            // choice kept; it shows again once the window is wide enough.
-            onSidebarHide={sidebars.onSidebarHide}
-            onSidebarsFit={sidebars.onSidebarsFit}
-            sidebarLabels={{ right: overlayName(panel()?.label) }}
-            taskList={
-              <Show when={sidebar}>
-                {services => (
-                  <ShellTree services={services()} fullWidth={() => expanded() === 'left'} />
-                )}
-              </Show>
-            }
-            center={
-              <div
-                class="min-h-0 flex-1 overflow-hidden bg-surface-page"
-                data-testid="app-shell-page"
-              >
-                {props.children}
-              </div>
-            }
-            files={panel()?.content()}
-          />
+        </AppFrame>
+        {/* Outside the frame's bar switch, so a page with its own bar rings too. */}
+        <Show when={calls}>
+          {services => (
+            <ShellRings
+              services={services()}
+              answeredCalls={answeredCalls}
+              band={band}
+              panelPlace={callPlace.place}
+              onPanelOpen={setCallPanelOpen}
+              onCallAnswered={props.onCallAnswered}
+            />
+          )}
         </Show>
-      </AppFrame>
-      {/* Outside the frame's bar switch, so a page with its own bar rings too. */}
-      <Show when={calls}>
-        {services => (
-          <ShellRings
-            services={services()}
-            answeredCalls={answeredCalls}
-            onCallAnswered={props.onCallAnswered}
-          />
-        )}
-      </Show>
+      </RightSidebarHostContext.Provider>
     </ShellSidePanelContext.Provider>
   );
 }
@@ -307,10 +334,13 @@ export function AppShell(props: AppShellProps): JSX.Element {
   const navigate = useNavigate();
   const workspaceSwitcher = createLiveWorkspaceSwitcherServices();
   const executors: ExecutorSummaryService = team => readExecutorSummary(team);
-  // The shell bar's search, as on the home page: conversations and sessions.
-  const search = {
-    complete: (query: string) => treeSearchCompletions(sharedHomeApi(), query),
-    onSelect: (completion: { id: string }) => navigate(completion.id),
+  // The shell bar's search box (HSS4): the hub's sessions, and the tree's
+  // Manager conversations for free text.
+  const sessionSearch = createRestSessionSearchServices(apiClient);
+  const search: NavbarSearch = {
+    sources: treeSearchBoxSources(sharedHomeApi(), sessionSearch),
+    values: sessionSearch.values,
+    navigate: path => navigate(path),
   };
   return (
     <InboxProvider>

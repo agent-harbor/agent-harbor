@@ -717,6 +717,17 @@ export abstract class ChatServiceAdapter
   }
 
   /**
+   * Identify the account the page is signed in to: its e-mail and the
+   * service's own subscription-plan name, read from the service's session
+   * endpoint (never from the profile's name, which can drift from the account
+   * actually signed in). Recorded per profile by the capability cache.
+   * Default: unknown (null). Must not throw.
+   */
+  async detectAccount(_frame: Frame): Promise<{ email?: string; plan?: string } | null> {
+    return null;
+  }
+
+  /**
    * Enable or disable web search for the next prompt.
    * Default implementation throws NotImplemented.
    * Override in subclasses that support web search.

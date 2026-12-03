@@ -177,6 +177,38 @@ session already has records nothing. An unknown level is refused before any
 request is sent. A fork or a child session took its parent's level when it was
 created and is not affected by later changes to the parent.
 
+### ah session rename
+
+```text
+ah session rename <SESSION_ID> <NAME> [OPTIONS]
+
+DESCRIPTION: Rename a live session
+
+OPTIONS:
+  --remote-server <URL>       REST server to address (default: the local daemon)
+  --api-key <KEY>             API key for the REST server
+  --bearer-token <TOKEN>      Bearer token for the REST server
+  --team <TEAM>               Active team for the request
+
+ARGUMENTS:
+  SESSION_ID                  The session: an id, a handle (host:name, @name) or an id prefix
+  NAME                        Its new name (Session-Handles.md SH-AREQ2)
+```
+
+Sends `PATCH /api/v1/sessions/{id}` with `{ "name": "<NAME>" }` and prints the
+session's id and its new handle in full (the updated session with the global
+`--json`). The name is taken in the scope of the session's handle
+([Session-Handles.md](../Session-Handles.md) SH-AREQ8). A name that breaks
+SH-AREQ2's grammar is refused before any request is sent, naming the rule. A
+name a live session of the scope holds is refused, naming that session
+(SH-AREQ5). An ended session cannot be renamed. The old name stays in the
+session's handle history, which `ah session show` prints under `Names:`.
+
+A session renamed on its machine's daemon carries the new name to every server
+it is registered with in its next registration, and each server moves its
+handle when the name is free there. The fleet's tmux launcher renames a session
+whenever its window is renamed (`~/dotfiles/bin/tmux-ah-rename`).
+
 ### ah session list
 
 ```text
@@ -1417,6 +1449,8 @@ true`). The reason is the server's `snapshotsDisabled`
 ah session import <SESSION_FILE> [--agent <AGENT>] [--output <AHR>] [--json]
 ah session import --upload [<SESSION_FILE>] [--agent <AGENT>] [--server <NAME|URL>]
                   [--all | --since <DATE>] [--agents <AGENT,...>] [--dry-run] [--json]
+ah session import --count [--server <NAME|URL>] [--agents <AGENT,...>]
+                  [--batch-size <N>] [--missing-sample <N>] [--format <text|json>]
 ```
 
 DESCRIPTION
@@ -1459,6 +1493,92 @@ The report counts sessions per action (`created`, `appended`, `reimported`,
 status is non-zero when a session failed to upload; a session the converter
 refuses does not fail the run. Bandwidth, concurrency and IO priority are
 the `[import]` section's (Configuration.md).
+
+With `--count`, counts this host's sessions that the import would upload
+against what the server holds of each (Fleet-Session-Archive.md §3, "Which of
+a host's sessions the server holds"). It enumerates the sessions with the
+import's own dry run over every session (`--upload --all --dry-run`). It asks
+the server about the sessions the import would upload or holds as unchanged,
+through `POST /api/v1/sessions/import/held`, in batches under this host's own
+origin node. Each session falls into one category:
+
+- `held_current`: held, with its recording finalized, from the session as it
+  is now (converter version, length and SHA-256 of the covered native bytes);
+- `held_older`: held and finalized, from an older state of the session, so
+  the next import run uploads it again;
+- `upload_unfinished`: registered, but its recording is not finalized (a run
+  killed mid-upload, or a growth registered and not yet uploaded);
+- `missing`: not held.
+
+A session that the dry run reports `unchanged` is compared using the values
+the import state recorded. A session that it would upload and the server
+holds is converted once more to compute its values. The report also gives the
+import's local markers: sessions whose upload failed in an earlier run (the
+retry marker), sessions the converter refused, and sessions the import
+excludes. The last two are not counted as local sessions. It lists a bounded
+sample of the missing sessions.
+
+The count writes nothing: the route is read-only, the import state is read
+without its lock, and the native stores are read as the dry run reads them.
+A server that cannot be reached, or that refuses a lookup, makes the command
+exit non-zero with the reason on stderr and nothing on stdout, so a partial
+count never reads as a complete one. The exit status is zero whatever the
+counts are.
+
+```text
+COUNT OPTIONS
+  --count                Count this host's sessions against the server
+  --server <NAME|URL>    As for --upload; the credential is the import's
+  --agents <AGENT,...>   Only these formats (default: all)
+  --batch-size <N>       Keys per lookup request, 1 to 500 (default 500)
+  --missing-sample <N>   How many missing sessions to list (default 20)
+  --format <text|json>   A table (default) or JSON (schema
+                         ah.session-import-count.v1); the global --json
+                         also selects JSON
+```
+
+The JSON report (`ah.session-import-count.v1`):
+
+```json
+{
+  "schema": "ah.session-import-count.v1",
+  "server": "http://hub.example:39030",
+  "host": "m4",
+  "origin_node": "byo-…",
+  "totals": {
+    "local": 5,
+    "held_current": 1,
+    "held_older": 1,
+    "upload_unfinished": 1,
+    "missing": 2
+  },
+  "agents": {
+    "claude-code": {
+      "local": 5,
+      "held_current": 1,
+      "held_older": 1,
+      "upload_unfinished": 1,
+      "missing": 2
+    }
+  },
+  "markers": { "retry": 1, "unconvertible": 0, "excluded": 3 },
+  "missing_sample": [
+    {
+      "agent": "claude-code",
+      "native_session_id": "dddddddd-…",
+      "path": "/home/u/.claude/projects/p/dddddddd-….jsonl",
+      "retry": true
+    }
+  ],
+  "missing_sample_limit": 20,
+  "requests": 1
+}
+```
+
+`local` is the sum of the four categories. `agents` is keyed by the import's
+format names. A missing session from a SQLite store also names its
+`store_session_id`. `requests` is the number of lookups sent; a host with no
+sessions sends one empty lookup.
 
 ### ah session-file
 
@@ -2426,8 +2546,9 @@ options) accepts:
 
 ✓ `--description` is implemented (2026-10-31) for `ah session new` and every
 direct launcher, with `list` and `show` printing it; see
-[Which description](#ah-session-new). `--name`, `--replace`, `ah session
-rename` and handle resolution are specified in
+[Which description](#ah-session-new). `--name`, `--replace`, the `name:`
+column of `list`, the `Name:` line of `show` and [`ah session
+rename`](#ah-session-rename) are implemented; handle resolution is specified in
 [Session-Handles.md](../Session-Handles.md) and tracked by its milestone.
 The rest of this item is planned.
 
@@ -2458,7 +2579,11 @@ task (`PROMPT` or `--prompt-file`), are refused; a lossy import prints a
 `note: seeded from …` line to stderr and `--json` reports the import's coverage;
 the new session's record names the parent as `forkedFrom`. Approved 2026-11-29 by
 the operator (relayed by fm-mgr; FM2 Spec Changes record 10); built in FM2 slice
-S3 (2026-11-29). See
+S3 (2026-11-29). The coverage is reported in the launch's single `--json` object,
+never on a line of its own, with or without `--detach`: the object gains
+`seededFrom` (the import record) and `coverage` (the import's coverage), and a
+foreground launch, whose stdout is the agent's, prints no object and no seed line.
+_Approved 2026-12-01 by ZK (where --json reports a seed's coverage)._ See
 [Persistent Agents → Seeding a session](../Persistent-Agents.md#seeding-a-session).
 
 ☐ **Questions and forking.** `ah session prompt` gains:
