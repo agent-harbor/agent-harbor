@@ -8,8 +8,9 @@
 //! The server admits 120 registrations and 12 held lookups a minute per
 //! credential and answers a request past that `429 Too Many Requests` with
 //! `Retry-After`. [`paced`] sends a request, and on a `429` waits the
-//! `Retry-After` (at most [`MAX_RATE_LIMIT_WAIT`] a wait,
-//! [`DEFAULT_RATE_LIMIT_WAIT`] when the answer carries none it can read) and
+//! `Retry-After` (at least [`MIN_RATE_LIMIT_WAIT`] and at most
+//! [`MAX_RATE_LIMIT_WAIT`] a wait, [`DEFAULT_RATE_LIMIT_WAIT`] when the
+//! answer carries none it can read) and
 //! sends it again, at most [`MAX_RATE_LIMITED_RETRIES`] times. So a backfill
 //! of more sessions than the limit is paced to it, not failed; a server that
 //! keeps refusing ends the request with its `429` after a bounded time
@@ -30,6 +31,13 @@ use reqwest::StatusCode;
 /// The longest wait for one `429`: the server's window is a minute, so a
 /// slot is always free within it; a longer `Retry-After` is read as this.
 pub const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(60);
+
+/// The shortest wait for one `429`. A `Retry-After` of `0`, or an HTTP-date
+/// already past (which `retry_after_header` reads as zero), would otherwise
+/// send the request straight back and spend every retry within milliseconds,
+/// failing the request instead of pacing it. The server this paces never
+/// answers less than a second.
+pub const MIN_RATE_LIMIT_WAIT: Duration = Duration::from_secs(1);
 
 /// The wait for a `429` whose `Retry-After` is missing or unreadable.
 pub const DEFAULT_RATE_LIMIT_WAIT: Duration = Duration::from_secs(5);
@@ -53,10 +61,12 @@ pub fn max_rate_limited_retries() -> u32 {
 }
 
 /// The wait before sending a request the server answered `429` again:
-/// its `Retry-After`, bounded by [`MAX_RATE_LIMIT_WAIT`], else
-/// [`DEFAULT_RATE_LIMIT_WAIT`].
+/// its `Retry-After`, within [`MIN_RATE_LIMIT_WAIT`] and
+/// [`MAX_RATE_LIMIT_WAIT`], else [`DEFAULT_RATE_LIMIT_WAIT`].
 pub fn rate_limit_wait(retry_after: Option<Duration>) -> Duration {
-    retry_after.unwrap_or(DEFAULT_RATE_LIMIT_WAIT).min(MAX_RATE_LIMIT_WAIT)
+    retry_after
+        .unwrap_or(DEFAULT_RATE_LIMIT_WAIT)
+        .clamp(MIN_RATE_LIMIT_WAIT, MAX_RATE_LIMIT_WAIT)
 }
 
 /// Whether the server refused a request for its rate limit.
@@ -127,6 +137,23 @@ mod tests {
         assert_eq!(
             rate_limit_wait(Some(Duration::from_secs(3600))),
             MAX_RATE_LIMIT_WAIT
+        );
+    }
+
+    /// A `Retry-After` of zero, or an HTTP-date already past, waits the
+    /// minimum rather than retrying at once.
+    #[test]
+    fn a_zero_or_past_retry_after_waits_the_minimum() {
+        assert_eq!(rate_limit_wait(Some(Duration::ZERO)), MIN_RATE_LIMIT_WAIT);
+        let past = ah_rest_client::herd::parse_retry_after(
+            "Wed, 21 Oct 2015 07:28:00 GMT",
+            std::time::SystemTime::now(),
+        );
+        assert_eq!(past, Some(Duration::ZERO), "a past date reads as no wait");
+        assert_eq!(rate_limit_wait(past), MIN_RATE_LIMIT_WAIT);
+        assert_eq!(
+            rate_limit_wait(Some(Duration::from_millis(1500))),
+            Duration::from_millis(1500)
         );
     }
 }

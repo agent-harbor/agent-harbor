@@ -1135,8 +1135,10 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
     configuration file does not set them.
   - **The client's pacing** (`ah session import --upload`, `--count`). On a
     `429` from either route, the client reads `Retry-After` (seconds or an
-    HTTP-date), waits that long, at most 60 s a wait (5 s when the answer
-    carries none it can read), and sends the same request again. It does so
+    HTTP-date), waits that long, at least 1 s and at most 60 s a wait (5 s
+    when the answer carries none it can read; a `0` or a date already past
+    waits the 1 s, so the retries are never spent at once), and sends the
+    same request again. It does so
     at most 20 times per request; each wait is logged at `info` with its
     length, the route and the attempt, and giving up is logged at `warn`.
     A registration's waits are not registrations: they do not count toward
