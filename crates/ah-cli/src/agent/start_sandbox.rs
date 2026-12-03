@@ -135,6 +135,7 @@ impl AgentStartArgs {
                 overrides: &self.sandbox_overrides,
                 extra,
                 extra_overrides: &[],
+                default_profile: crate::sandbox_selection::DEFAULT_PROFILE,
             },
             &config,
             &crate::sandbox_selection::process_env,

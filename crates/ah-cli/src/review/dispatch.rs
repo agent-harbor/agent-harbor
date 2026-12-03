@@ -571,9 +571,8 @@ fn launch_display(
         launcher.subcommand.to_string(),
         "--non-interactive".to_string(),
     ];
-    if common.no_sandbox {
-        args.push("--no-sandbox".to_string());
-    }
+    // The envelope renders the sandbox selection (`--no-sandbox` when the
+    // review resolved to no sandbox), so it is not repeated here.
     if let Some(model) = &common.model {
         args.extend(["--model".to_string(), model.clone()]);
     }
@@ -1216,7 +1215,7 @@ mod tests {
         let unsandboxed = envelope_for(&["--agent=claude", "--no-sandbox"], &["security"], &[None]);
         assert_eq!(
             rendered(&unsandboxed, "security"),
-            strings(&["--home-isolation", "isolated"])
+            strings(&["--home-isolation", "isolated", "--no-sandbox"])
         );
     }
 

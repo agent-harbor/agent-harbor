@@ -1443,3 +1443,37 @@ fn an_unrepresentable_sensitive_path_fails_resolution() {
     assert!(errors[0].message.contains("cannot be hidden"), "{errors:?}");
     assert_eq!(errors[0].profile.as_deref(), Some("local"), "{errors:?}");
 }
+
+/// Sandbox Profiles SBP-M3, decision A (2026-12-01): a command's own default
+/// profile applies only when nothing selects one. `ah ssh` / `ah winrm`
+/// default to `disabled`; a flag and a configured `sandbox.profile` still
+/// select over it, and every other command keeps `local`.
+#[test]
+fn a_commands_default_profile_applies_only_when_nothing_selects() {
+    let remote = SandboxRequest {
+        default_profile: REMOTE_SESSION_DEFAULT_PROFILE.to_string(),
+        ..SandboxRequest::default()
+    };
+    let unselected = resolve(&remote, Vec::new()).expect("the remote default resolves");
+    assert_eq!(unselected.origin.profile.as_str(), "disabled");
+    // Negative control: the same request with the shared default is `local`,
+    // so the `disabled` above is the field, not the resolver's constant.
+    let shared = resolve(&SandboxRequest::default(), Vec::new()).expect("local");
+    assert_eq!(shared.origin.profile.as_str(), DEFAULT_PROFILE);
+    // A flag selects over the command's default.
+    let flagged = SandboxRequest {
+        default_profile: REMOTE_SESSION_DEFAULT_PROFILE.to_string(),
+        ..select("local")
+    };
+    assert_eq!(
+        resolve(&flagged, Vec::new()).expect("flag").origin.profile.as_str(),
+        "local"
+    );
+    // So does a configured `sandbox.profile`.
+    let configured = resolve(
+        &remote,
+        vec![user(json!({ "sandbox": { "profile": "default-tight" } }))],
+    )
+    .expect("configured");
+    assert_eq!(configured.origin.profile.as_str(), "default-tight");
+}

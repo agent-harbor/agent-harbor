@@ -144,22 +144,28 @@ OVERRIDES (every launching command; applied over the profile under its
   `io-max` throttle is refused with `sandbox_field_not_enforced` naming the
   field. `ah sandbox` runs only the `local` kind and `ah task create` only `local`
   and `disabled`; another kind is refused the same way, naming `backend`.
-- With no selection, every command uses the built-in `local` profile. Running
-  unsandboxed always takes an explicit `--no-sandbox` (or `disabled`), on
+- With no selection (no selection flag, no `AH_SANDBOX_PROFILE`, no configured
+  `sandbox.profile`), every command uses the built-in `local` profile, except
+  `ah ssh` / `ah winrm`, which use `disabled` (below). Running unsandboxed
+  otherwise always takes an explicit `--no-sandbox` (or `disabled`), on
   `ah agent start` and `ah task create` too. A launch with a server target
   (`--server`, `--api-base-url`) runs under the executor's own isolation: only
   an explicit selection or override is a request about it, and is refused while
   it cannot be forwarded.
-- The default above is the commands'. A launch the execution core (`ah-core`,
-  `TaskLaunchParams`) builds for another surface carries that surface's
-  request: a resolved spec (`ah task create` always passes one), a profile
-  name (the TUI always passes one, `disabled` included), or nothing. With
-  nothing the agent's command says `--no-sandbox`, for `ah agent start` as for
-  the direct launchers and `ah acp client`, so a caller that asks for nothing
-  keeps the unsandboxed launch it had before SBP-M3. `approval: pending`: which
-  profile such a surface selects by default (stay unsandboxed until SBP-M8 and
-  SBP-M9 specify REST and the TUI's picker, or resolve `local` like the commands)
-  is not yet decided.
+- A launch the execution core (`ah-core`, `TaskLaunchParams`) builds for
+  another surface, and a REST task, carries that surface's request: a resolved
+  spec (`ah task create` always passes one), a profile name (the TUI always
+  passes one, `disabled` included; a REST task's `sandbox.profile`), or
+  nothing. With nothing the agent's command selects no profile, so the agent
+  command (`ah agent start`, a direct launcher, `ah acp client`) resolves its
+  own default through the resolver, `local`, as the commands do. A surface
+  whose launch needs the host passes `disabled` explicitly, and the agent's
+  command then says `--no-sandbox`: the REST server's Manager ACP host launch,
+  a task launch envelope whose sandbox is off (`ah review --no-sandbox`), and a
+  REST task with `sandbox.profile = "disabled"`
+  ([REST-Service/API.md](../REST-Service/API.md), `sandbox`), which is how
+  `ah implement --no-sandbox` reaches its sessions.
+  _Approved 2026-12-01 by ZK (which profile a REST or ah-core launch that names no sandbox selects by default: stay unsandboxed until SBP-M8/SBP-M9, or resolve local like the commands?)._
 - `--print-sandbox-spec` prints the resolved `SandboxSpec` as its RFC 8785
   canonical JSON form on one line of stdout (so the SHA-256 of the line is the
   spec's digest) and exits `0` without launching or creating anything, or exits
@@ -182,18 +188,21 @@ OVERRIDES (every launching command; applied over the profile under its
   that the spec's `VmOrchestrator` does not have. Left at `auto`, they take the
   `vm` profile's `vm-orchestrator` / `vm-guest-os`.
 - `ah ssh` / `ah winrm`: the flags select the spec the session's agent runs
-  under, exactly as for `ah task create`, which they launch through. An
-  explicit selection (`--sandbox[=<NAME>]`, `--sandbox-profile <NAME>`) also
-  selects the remote daemon's sandboxed backend (the AgentHarborFS overlay
-  plus the named profile, [task.md § ah ssh](task.md#ah-ssh--ah-winrm-ssh-remote-sessions));
-  with no selection the remote backend stays in place.
-  `approval: pending`: SSH-Remote-Sessions §1.3 makes a remote session in-place
-  with no sandbox by default, while this section makes `local` the default
-  profile of every launching command. Until a human decides, the agent of an
-  `ah ssh` session runs under the resolved spec (by default `local`) on the
-  launching host, the remote backend is chosen only by an explicit selection,
-  and the spec's host-relative resources are resolved against the launching
-  host, not the remote one.
+  under, exactly as for `ah task create`, which they launch through, with one
+  exception to the default: with no selection the session's agent runs under
+  `disabled`, not `local`, as a remote session is in place with no sandbox by
+  default ([SSH-Remote-Sessions.md §1.3](../SSH-Remote-Sessions.md#13-v1-scope-decided)).
+  An explicit selection (`--sandbox[=<NAME>]`, `--sandbox-profile <NAME>`)
+  keeps its meaning: it gives the session's agent its spec (a bare `--sandbox`
+  selects `local`), and it also selects the remote daemon's sandboxed backend
+  (the AgentHarborFS overlay plus the named profile,
+  [task.md § ah ssh](task.md#ah-ssh--ah-winrm-ssh-remote-sessions)); with no
+  selection the remote backend stays in place. A configured `sandbox.profile`
+  or `AH_SANDBOX_PROFILE` still selects the agent's profile, as for every
+  command, but only an explicit flag selects the remote backend. The agent
+  runs on the launching host, so the spec's host-relative resources are
+  resolved against it, not the remote one.
+  _Approved 2026-12-01 by ZK (which profile an ah ssh / ah winrm session selects by default: disabled, as SSH-Remote-Sessions §1.3 says, or local like the other commands?)._
 
 ### Execution Mode & Security
 

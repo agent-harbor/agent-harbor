@@ -4618,7 +4618,6 @@ fn parse_codex_launch(
         "ah".to_string(),
         "codex".to_string(),
         "--no-record".to_string(),
-        "--no-sandbox".to_string(),
         "--working-copy".to_string(),
         "in-place".to_string(),
     ];
@@ -5825,6 +5824,46 @@ async fn grok_max_turns_setting_is_passed_in_the_agent_environment() -> anyhow::
         None
     );
     assert!(env_vars.is_empty(), "{env_vars:?}");
+    Ok(())
+}
+
+/// Sandbox Profiles SBP-M3, decision B (2026-12-01): a task with no
+/// `sandbox` selects nothing, so its launcher resolves its default (`local`);
+/// a task that needs the host names `sandbox.profile = "disabled"` and its
+/// launcher gets `--no-sandbox`, alone (nothing else applies unsandboxed).
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn task_executor_launch_args_select_nothing_by_default_and_disabled_explicitly()
+-> anyhow::Result<()> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let session_of = |request: ah_rest_api_contract::CreateTaskRequest| {
+        let session_store = Arc::clone(&session_store);
+        async move {
+            let session_id = session_store.create_session(&request).await?.pop().unwrap();
+            anyhow::Ok(session_store.get_session(&session_id).await?.expect("session"))
+        }
+    };
+
+    let unrequested = session_of(make_request()).await?;
+    assert!(
+        sandbox_extra_cli_args_for_session(&unrequested.session).is_empty(),
+        "no sandbox request selects nothing"
+    );
+    assert_ne!(session_sandbox_type(&unrequested.session), "unrestricted");
+
+    let mut request = make_request();
+    request.sandbox = Some(SandboxConfig {
+        profile: Some("disabled".to_string()),
+        allow_network: Some(true),
+        ..SandboxConfig::default()
+    });
+    let host = session_of(request).await?;
+    assert_eq!(
+        sandbox_extra_cli_args_for_session(&host.session),
+        vec!["--no-sandbox".to_string()]
+    );
+    assert_eq!(session_sandbox_type(&host.session), "unrestricted");
     Ok(())
 }
 

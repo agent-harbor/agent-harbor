@@ -277,7 +277,10 @@
       re-deriving flags; the child does not re-resolve; the session record stores
       the spec and its digest.
     - [x] With no selection every command uses the built-in =local= profile;
-      =ah agent start= and =ah task= stop defaulting to unsandboxed.
+      =ah agent start= and =ah task= stop defaulting to unsandboxed. The one
+      exception is =ah ssh= / =ah winrm=, whose default is =disabled= (decision A,
+      2026-12-01); a launch through =ah-core= or REST that names no profile
+      resolves =local= through the launcher's resolver (decision B, 2026-12-01).
     - [x] The CLI specs' main bodies (=CLI/sandbox.md=, =CLI/task.md=,
       =CLI/direct-launchers.md=) describe the shipped flags; the Planned Changes
       section is removed.
@@ -299,9 +302,10 @@
       legacy list's key (fixes issue
       =2026-10-13-ah-sandbox-profile-env-collides-with-the-legacy-sandbox-profile-list.org=,
       deleted on closure; regression test
-      =test_ah_sandbox_profile_env_leaves_the_legacy_profile_list_intact=); =ah-core= writes =--no-sandbox= for an =ah agent start= launch with no
-      sandbox request (a surface that asks for nothing keeps its unsandboxed launch;
-      the TUI always names a profile);
+      =test_ah_sandbox_profile_env_leaves_the_legacy_profile_list_intact=); =ah-core= writes no sandbox selection for a launch with no
+      sandbox request, so the agent command resolves =local= (decision B; until
+      2026-12-02 it wrote =--no-sandbox=), and =--no-sandbox= for a request naming
+      =disabled=;
       =ah-tui='s =sandbox_requested_on_command_line= reads =--sandbox-profile= and
       =--resolved-sandbox-spec=. 21 =ah-cli= integration tests that launched
       =ah agent start= relying on the old unsandboxed default now say =--no-sandbox=.
@@ -312,18 +316,17 @@
       routed to a server does not carry the spec; under a third-party grant a
       launch now resolves =third_party_native_minimal_v1= and is refused at lowering
       (=network= brokered / =confinement=) until the launchers route grants
-      (SBP-M4 and the grant-router work). =approval: pending= in CLI/sandbox.md: the
-      default of =ah ssh= / =ah winrm= sessions. Spec gap recorded in CLI/sandbox.md
-      (review): which profile a surface launching through =ah-core= with no request
-      of its own selects by default; until it is decided such a launch keeps its
-      pre-SBP-M3 =--no-sandbox=, as the direct launchers' already did there.
+      (SBP-M4 and the grant-router work). The two open questions this milestone
+      recorded in CLI/sandbox.md are decided (2026-12-01, see the 2026-12-02 note).
     - Review (2026-11-29): =crates/ah-cli/tests/sandbox_path_classes.rs= pins
       =AH_FS_SNAPSHOTS_DAEMON_SOCKET= to this checkout's test daemon on Linux (its
       =ah sandbox= children run in temporary repositories, which in dev mode named a
       daemon that never exists); =specs/Sandbox-Profiles.md='s status row for the
-      shared selection flags was still =☐=. Every spec change of this milestone is
-      =approval: pending= (*** Spec Changes): they were written during
-      implementation, and no human has approved them yet. The package runs found
+      shared selection flags was still =☐=. The spec changes of this milestone were
+      written during implementation; the five in *** Spec Changes were approved on
+      2026-12-01 together with decisions A and B (see the 2026-12-02 note), and
+      the two amendments those decisions added (REST-Service/API.md,
+      OpenTelemetry-Observability-Export.md) await approval. The package runs found
       more callers that relied on =ah agent start='s old unsandboxed default and now
       say =--no-sandbox=: the REST server's Manager ACP host launch
       (=manager_acp_launch.rs=, whose design note says "no sandbox"), and the tests
@@ -337,37 +340,73 @@
       stays unit-tested in =agent::extras_launch=. =sandbox_selection_tests= gained
       =a_third_party_confinement_spec_is_never_lowered=.
 
+    - Decisions (2026-12-02): the operator decided both open questions on
+      2026-12-01. *A*: =ah ssh= / =ah winrm= default to =disabled= when nothing
+      selects a profile (SSH-Remote-Sessions §1.3); an explicit selection keeps
+      its meaning, a bare =--sandbox= gives =local=, and a configured
+      =sandbox.profile= or =AH_SANDBOX_PROFILE= still selects. Implemented as a
+      per-command default in the resolver (=SandboxRequest::default_profile=,
+      =REMOTE_SESSION_DEFAULT_PROFILE=, =TaskCreateArgs::default_sandbox_profile=,
+      set by =SshArgs::to_task_create_args=). *B*: a launch through =ah-core= or
+      REST that names no sandbox request resolves =local= through the launcher's
+      resolver: =get_agent_command= no longer writes =--no-sandbox=; a
+      =TaskLaunchParams= profile of =disabled= is =--no-sandbox=; a REST task says
+      =disabled= as =sandbox.profile= (=sandbox_extra_cli_args_for_session=, and
+      =create_task_request_for_launch= for a TUI on a server); a task launch
+      envelope with the sandbox off renders =--no-sandbox=
+      (=SubSessionLaunchEnvelope::launcher_args=), so =ah review --no-sandbox=
+      stays unsandboxed; =ah implement --no-sandbox= reaches REST as
+      =sandbox: { profile: 'disabled' }= (=packages/loop-driver=,
+      =buildExecutionModeFields=). The Manager ACP host launch already said
+      =--no-sandbox= on its own =ah agent start= line. Spec amendments made with
+      the code: REST-Service/API.md (=sandbox= omitted and =sandbox.profile=),
+      OpenTelemetry-Observability-Export.md (=ah.sandbox_type= is =unrestricted=
+      only for a =disabled= request), Sandbox-Profiles.md (per-command default).
+      The milestone stays =partially_completed=: it closes only when the
+      =sandbox_path_classes= regression guard passes on a rerun with this
+      checkout's snapshots daemon started (which needs sudo; see *** Verification).
+
 *** Spec Changes
     - spec: specs/CLI/sandbox.md
       sections: Sandbox Profile Selection and Shared Flags; Execution Mode & Security; Daemon Sandbox Jobs; Environment Variables; Exit Codes; Examples
-      summary: The Planned Changes section becomes the shipped one shared selection and override flag set of every launching command (ah ssh / ah winrm among them), with local as the default and exit 2 for every refused selection; amendments made during implementation: until SBP-M4 a launch refuses with sandbox_field_not_enforced every spec field no launch path enforces (egress allowlist, brokered egress, host-view other than full, confinement, io-max), ah sandbox runs only the local kind and ah task create only local and disabled, --seccomp has no effect, AH_SANDBOX_* are read by the commands and are not a configuration layer, an ah ssh session's agent runs under the resolved spec on the launching host while the remote backend is chosen only by an explicit selection (an open conflict with SSH-Remote-Sessions §1.3), and an ah-core launch with no request from its surface stays unsandboxed (which profile such a surface selects is an open spec gap).
+      summary: The Planned Changes section becomes the shipped one shared selection and override flag set of every launching command (ah ssh / ah winrm among them), with local as the default and exit 2 for every refused selection; amendments made during implementation: until SBP-M4 a launch refuses with sandbox_field_not_enforced every spec field no launch path enforces (egress allowlist, brokered egress, host-view other than full, confinement, io-max), ah sandbox runs only the local kind and ah task create only local and disabled, --seccomp has no effect, AH_SANDBOX_* are read by the commands and are not a configuration layer, an ah ssh / ah winrm session's agent runs on the launching host under the resolved spec, which with no selection is disabled (SSH-Remote-Sessions §1.3; decided 2026-12-01), while the remote backend is chosen only by an explicit selection, and a launch through ah-core or REST that names no sandbox request resolves local through the launcher's resolver, a caller that needs the host passing disabled explicitly (decided 2026-12-01).
       commits: the commit that lands SBP-M3 (feat(sandbox): reduce every command through the profile resolver (SBP-M3))
-      approval: pending
+      approval: _Approved 2026-12-01 by ZK (SBP-M3 spec changes: specs/CLI/sandbox.md)._
     - spec: specs/CLI/task.md
       sections: ah ssh / ah winrm (SSH Remote Sessions); ah task create options; Behavior overview
-      summary: ah task create and ah ssh / ah winrm take the shared selection and override flags instead of --sandbox <TYPE> and their own allow flags, default to the local profile instead of no sandbox, and ah task create hands its resolved spec to each agent process as a file; a task routed to a server does not carry the spec yet.
+      summary: ah task create and ah ssh / ah winrm take the shared selection and override flags instead of --sandbox <TYPE> and their own allow flags; ah task create defaults to the local profile instead of no sandbox, while an ah ssh / ah winrm session's agent defaults to disabled like the in-place session and a bare --sandbox gives it local (decided 2026-12-01); ah task create hands its resolved spec to each agent process as a file; a task routed to a server does not carry the spec yet.
       commits: the commit that lands SBP-M3 (feat(sandbox): reduce every command through the profile resolver (SBP-M3))
-      approval: pending
+      approval: _Approved 2026-12-01 by ZK (SBP-M3 spec changes: specs/CLI/task.md)._
     - spec: specs/CLI/direct-launchers.md
       sections: Sandbox setup with native bypass mirroring; COMMON OPTIONS
       summary: The direct launchers take the shared selection and override flags (--sandbox-type deprecated), resolve the spec before anything else, and ah agent start now defaults to the local profile like them; the recorder's agent and a detached run re-resolve the same argv.
       commits: the commit that lands SBP-M3 (feat(sandbox): reduce every command through the profile resolver (SBP-M3))
-      approval: pending
+      approval: _Approved 2026-12-01 by ZK (SBP-M3 spec changes: specs/CLI/direct-launchers.md)._
     - spec: specs/Sandboxing/Sandbox-Spec.md
       sections: Crossing process boundaries; Implementation; Key Integration Tests
       summary: Names where the parent writes the spec (sandbox-spec.json in the session directory, owner-only), that the child re-validates it and ignores its own flags, environment and configuration, and that the session row records sandboxSpec and sandboxSpecDigest; narrows the section by recording two open gaps: ah session show does not display the spec, and a command re-executing its own argv hands over the argv rather than the spec.
       commits: the commit that lands SBP-M3 (feat(sandbox): reduce every command through the profile resolver (SBP-M3))
-      approval: pending
+      approval: _Approved 2026-12-01 by ZK (SBP-M3 spec changes: specs/Sandboxing/Sandbox-Spec.md)._
     - spec: specs/Sandboxing/Sandbox-Profile-Catalog.md
       sections: Configuration representation; Implementation
       summary: config-core's environment layer drops the sandbox-profile key AH_SANDBOX_PROFILE would otherwise become, so the variable no longer replaces a file's legacy [[sandbox-profile]] list; every launching CLI command resolves through the catalog.
       commits: the commit that lands SBP-M3 (feat(sandbox): reduce every command through the profile resolver (SBP-M3))
-      approval: pending
+      approval: _Approved 2026-12-01 by ZK (SBP-M3 spec changes: specs/Sandboxing/Sandbox-Profile-Catalog.md)._
     - spec: specs/Sandbox-Profiles.md
       sections: Status; Selection per command; Planned Changes
       summary: Status only: kind selection, the shared flags and the resolver callers are marked delivered by SBP-M3, and the per-command selection table is replaced by the one shared rule CLI/sandbox.md specifies.
       commits: the commit that lands SBP-M3 (feat(sandbox): reduce every command through the profile resolver (SBP-M3))
       approval: editorial
+    - spec: specs/REST-Service/API.md
+      sections: Create Task (sandbox)
+      summary: A task with no sandbox runs its agents under the launcher's default profile, local, instead of unsandboxed; sandbox.profile = "disabled" is the explicit request for no sandbox (the launcher gets --no-sandbox alone); another profile name is not forwarded yet. Follows decision B (2026-12-01).
+      commits: the commit that implements decisions A and B of SBP-M3
+      approval: pending
+    - spec: specs/OpenTelemetry-Observability-Export.md
+      sections: the REST executor's session context (AH_TELEMETRY_SESSION)
+      summary: ah.sandbox_type is the host's local sandbox unless the task asked for none (sandbox.profile = "disabled"), which is unrestricted; it was unrestricted for every task with no sandbox. Follows decision B (2026-12-01).
+      commits: the commit that implements decisions A and B of SBP-M3
+      approval: pending
 
 *** Verification
     - test_name: agent_start_takes_its_configured_limits

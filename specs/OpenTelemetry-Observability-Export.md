@@ -899,8 +899,9 @@ exists between them.
     session's organization, team (its configuration scope), campaign (the root of
     the spawn DAG, which is also the campaign key of the trace), parent session,
     role (the `sdk.role` / `role` task label) and sandbox type (the host's local
-    sandbox — `linux-sandbox`, `macos-seatbelt`, `windows-sandbox` — when the
-    session asked for one, else `unrestricted`). No milestone: the executor does
+    sandbox — `linux-sandbox`, `macos-seatbelt`, `windows-sandbox` — unless the
+    session's task asked for none, `sandbox.profile = "disabled"`, which is
+    `unrestricted`). No milestone: the executor does
     not know one;
   - `AH_TELEMETRY_OTEL`, when the session's own configuration — its organization's
     and team's database layers over the file layers of its workspace

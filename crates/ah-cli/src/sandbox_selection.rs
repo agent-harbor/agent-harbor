@@ -44,6 +44,10 @@ use crate::sandbox::{MmapExecPolicyArg, SandboxModeArg};
 /// The built-in profile `--no-sandbox` selects.
 pub const DISABLED_PROFILE: &str = "disabled";
 
+/// The profile a command runs under when nothing selects one, and the
+/// remote-session commands' exception to it.
+pub use ah_config_types::sandbox_profiles::{DEFAULT_PROFILE, REMOTE_SESSION_DEFAULT_PROFILE};
+
 /// The environment variable that selects a profile, after the flags
 /// (`Sandbox-Spec.md` § Reduction at the edge, step 1).
 pub const PROFILE_ENV: &str = "AH_SANDBOX_PROFILE";
@@ -573,6 +577,11 @@ pub struct SandboxInvocation<'a> {
     /// The command's own flags that set a profile field outside the shared
     /// group (`ah agent start --vm-orchestrator`), applied after it.
     pub extra_overrides: &'a [FlagOverride],
+    /// The profile the command runs under when neither a flag,
+    /// `AH_SANDBOX_PROFILE` nor a configured `sandbox.profile` selects one:
+    /// [`DEFAULT_PROFILE`] (`local`) everywhere but `ah ssh` / `ah winrm`
+    /// ([`REMOTE_SESSION_DEFAULT_PROFILE`], `specs/CLI/sandbox.md`).
+    pub default_profile: &'a str,
 }
 
 /// Reduce one invocation to a spec: read a handed-over spec, or select,
@@ -613,6 +622,7 @@ pub fn resolve_invocation_on(
         overrides,
         extra,
         extra_overrides,
+        default_profile,
     } = invocation;
     if let Some(path) = &selection.resolved_sandbox_spec {
         // The child of a launch that already resolved: no second description.
@@ -647,6 +657,7 @@ pub fn resolve_invocation_on(
     flag_overrides.extend(extra_overrides.iter().cloned());
     let request = SandboxRequest {
         profile,
+        default_profile: default_profile.to_string(),
         overrides: flag_overrides,
         session: SessionPolicy::from_env(),
         host,

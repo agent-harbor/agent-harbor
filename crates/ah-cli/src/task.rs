@@ -571,6 +571,15 @@ pub struct TaskCreateArgs {
     #[arg(skip)]
     pub resolved_sandbox: Option<crate::sandbox_selection::ResolvedSandbox>,
 
+    /// The profile the task's agents run under when nothing selects one (no
+    /// selection flag, no `AH_SANDBOX_PROFILE`, no configured
+    /// `sandbox.profile`): `local`, except for an `ah ssh` / `ah winrm`
+    /// session, which runs unsandboxed by default
+    /// ([`crate::sandbox_selection::REMOTE_SESSION_DEFAULT_PROFILE`],
+    /// `specs/CLI/sandbox.md` § Sandbox Profile Selection and Shared Flags).
+    #[arg(skip = crate::sandbox_selection::DEFAULT_PROFILE)]
+    pub default_sandbox_profile: &'static str,
+
     /// Working-copy mode for the launched task.
     ///
     /// `auto` preserves the normal isolated task workspace behavior. `in-place`
@@ -848,6 +857,7 @@ impl Default for TaskCreateArgs {
             sandbox_selection: Default::default(),
             sandbox_overrides: Default::default(),
             resolved_sandbox: None,
+            default_sandbox_profile: crate::sandbox_selection::DEFAULT_PROFILE,
             working_copy: TaskWorkingCopyMode::Auto,
             seccomp: "no".to_string(),
             seccomp_debug: "no".to_string(),
@@ -1559,12 +1569,21 @@ impl TaskCreateArgs {
         // The sandbox spec, reduced once before anything is created (the
         // shared flags, `AH_SANDBOX_*`, the configuration;
         // `crate::sandbox_selection`). `--print-sandbox-spec` answers here.
+        // A command's own default applies only to a launch that selects
+        // nothing: a bare `--sandbox` asks for a sandbox, so it takes the
+        // shared default (`local`) even in an `ah ssh` session.
+        let default_profile = if self.sandbox_selection.has_selection() {
+            crate::sandbox_selection::DEFAULT_PROFILE
+        } else {
+            self.default_sandbox_profile
+        };
         let resolved = crate::sandbox_selection::resolve_invocation(
             crate::sandbox_selection::SandboxInvocation {
                 selection: &self.sandbox_selection,
                 overrides: &self.sandbox_overrides,
                 extra: &[],
                 extra_overrides: &[],
+                default_profile,
             },
             &priority_config.effective,
             &crate::sandbox_selection::process_env,
@@ -4904,6 +4923,7 @@ fi
             sandbox_selection: Default::default(),
             sandbox_overrides: Default::default(),
             resolved_sandbox: None,
+            default_sandbox_profile: crate::sandbox_selection::DEFAULT_PROFILE,
             working_copy: TaskWorkingCopyMode::Auto,
             seccomp: "no".to_string(),
             seccomp_debug: "no".to_string(),
@@ -6790,6 +6810,7 @@ Ensure MFA is enforced
             sandbox_selection: Default::default(),
             sandbox_overrides: Default::default(),
             resolved_sandbox: None,
+            default_sandbox_profile: crate::sandbox_selection::DEFAULT_PROFILE,
             working_copy: TaskWorkingCopyMode::Auto,
             seccomp: "no".to_string(),
             seccomp_debug: "no".to_string(),
@@ -6947,6 +6968,7 @@ Ensure MFA is enforced
             sandbox_selection: Default::default(),
             sandbox_overrides: Default::default(),
             resolved_sandbox: None,
+            default_sandbox_profile: crate::sandbox_selection::DEFAULT_PROFILE,
             working_copy: TaskWorkingCopyMode::Auto,
             seccomp: "no".to_string(),
             seccomp_debug: "no".to_string(),

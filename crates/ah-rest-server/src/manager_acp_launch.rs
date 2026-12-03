@@ -96,7 +96,10 @@ impl AhAgentStartStarter {
             "--non-interactive",
             // The host runs unsandboxed (notes/manager-acp-host-launch.md: "no
             // sandbox"); `ah agent start` defaults to the `local` sandbox
-            // profile since Sandbox Profiles SBP-M3, so it is said explicitly.
+            // profile since Sandbox Profiles SBP-M3, and a launch that needs
+            // the host names `disabled` explicitly (decided 2026-12-01,
+            // `specs/CLI/sandbox.md` § Sandbox Profile Selection and Shared
+            // Flags), so it is said here.
             "--no-sandbox",
             "--working-copy",
             "in-place",

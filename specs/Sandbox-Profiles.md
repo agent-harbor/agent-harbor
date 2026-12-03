@@ -156,8 +156,9 @@ launchers (`ah claude`, `ah codex`, …), `ah task create` and the remote-sessio
 commands `ah ssh` / `ah winrm` — accepts the same selection flags
 (`--sandbox-profile`, `--sandbox[=NAME]`, `--no-sandbox`, the deprecated
 `--sandbox-type`) and the same override group, reads `AH_SANDBOX_PROFILE` and the
-documented `AH_SANDBOX_*` variables, defaults to the built-in `local` profile,
-and reduces them through `resolve_sandbox_spec` to one `SandboxSpec`
+documented `AH_SANDBOX_*` variables, defaults to the built-in `local` profile
+(`ah ssh` / `ah winrm` to `disabled`, as a remote session is in place with no
+sandbox by default), and reduces them through `resolve_sandbox_spec` to one `SandboxSpec`
 ([CLI/sandbox.md § Sandbox Profile Selection and Shared Flags](CLI/sandbox.md#sandbox-profile-selection-and-shared-flags)).
 Before SBP-M3 each command had its own flag, value set and default (`ah agent
 start` and `ah task` ran unsandboxed by default), which is the inconsistency
@@ -369,7 +370,8 @@ the negative-test coverage (per `test_suite_digest`) as acceptable.
   SBP-M2), database fragment and editing projections (☐):
   [Sandbox Profile Catalog](Sandboxing/Sandbox-Profile-Catalog.md).
 - ✓ One selection flag set across commands, with `local` as the default
-  everywhere (SBP-M3):
+  everywhere but `ah ssh` / `ah winrm` (`disabled`), and for a launch through
+  `ah-core` or REST that names no profile (SBP-M3):
   [CLI/sandbox.md § Sandbox Profile Selection and Shared Flags](CLI/sandbox.md#sandbox-profile-selection-and-shared-flags).
 - ☐ `ah sandbox` runs on every sandbox kind, with starting-point provisioning:
   [CLI/sandbox.md § Planned Changes](CLI/sandbox.md#planned-changes-ah-sandbox-on-every-sandbox-kind).

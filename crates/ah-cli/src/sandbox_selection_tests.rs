@@ -43,6 +43,7 @@ fn resolve_with(
             overrides: &cli.overrides,
             extra: &[],
             extra_overrides: &[],
+            default_profile: crate::sandbox_selection::DEFAULT_PROFILE,
         },
         config,
         &env,

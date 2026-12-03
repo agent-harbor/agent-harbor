@@ -165,9 +165,14 @@ impl SshArgs {
             from_snapshot: self.from_snapshot.clone(),
             remote: self.to_remote_task_args(transport),
             // The session's agent runs under the spec these flags select, as
-            // an `ah task --remote` launch's does.
+            // an `ah task --remote` launch's does, except that with nothing
+            // selected it runs unsandboxed, as the remote session itself runs
+            // in place with no sandbox (SSH-Remote-Sessions §1.3;
+            // `specs/CLI/sandbox.md` § Sandbox Profile Selection and Shared
+            // Flags, decided 2026-12-01).
             sandbox_selection: self.mode.sandbox_selection.clone(),
             sandbox_overrides: self.mode.sandbox_overrides.clone(),
+            default_sandbox_profile: crate::sandbox_selection::REMOTE_SESSION_DEFAULT_PROFILE,
             ..TaskCreateArgs::default()
         }
     }

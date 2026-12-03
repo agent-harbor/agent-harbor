@@ -3618,6 +3618,7 @@ impl AgentLaunch {
                     overrides: &self.common.sandbox_overrides,
                     extra: &implied,
                     extra_overrides: &[],
+                    default_profile: crate::sandbox_selection::DEFAULT_PROFILE,
                 },
                 &config,
                 &crate::sandbox_selection::process_env,

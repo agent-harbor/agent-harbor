@@ -15321,8 +15321,10 @@ pub struct CreateAgentHarborFsBranchTarget {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SubSessionLaunchEnvelope {
     /// Whether the launcher sandbox is on. `false` launches with
-    /// `--no-sandbox`, which is also what a sub-session without an envelope
-    /// gets.
+    /// `--no-sandbox`: the creator resolved its own selection to `disabled`.
+    /// A sub-session without an envelope selects nothing, so its launcher
+    /// runs under its default profile, `local` (`specs/CLI/sandbox.md`
+    /// § Sandbox Profile Selection and Shared Flags, decided 2026-12-01).
     #[serde(default)]
     pub sandbox: bool,
     /// `--sandbox-type`, when not the launcher's `local` default.
@@ -15500,9 +15502,10 @@ impl SubSessionLaunchEnvelope {
     /// executor appends exactly this, and `ah review --dry-run` prints exactly
     /// this, so a dry run cannot describe a launch the daemon would not make.
     ///
-    /// `__enable_sandbox` is the executor's sentinel for "remove the
-    /// `--no-sandbox` its baseline command carries" (launchers have no
-    /// `--sandbox` flag; their sandbox is on unless disabled).
+    /// `__enable_sandbox` is the executor's marker for "a sandbox was asked
+    /// for" (it is dropped from the launch, whose default profile is `local`);
+    /// an envelope with the sandbox off says `--no-sandbox` explicitly, since
+    /// a launch that selects nothing is sandboxed.
     pub fn launcher_args(&self, slot: Option<&str>) -> Result<Vec<String>, String> {
         let assignment =
             match slot {
@@ -15528,6 +15531,8 @@ impl SubSessionLaunchEnvelope {
             if let Some(kind) = &self.sandbox_type {
                 args.extend(["--sandbox-type".to_string(), kind.clone()]);
             }
+        } else {
+            args.push("--no-sandbox".to_string());
         }
         let flags = [
             ("--allow-network", self.allow_network),
@@ -18870,10 +18875,13 @@ mod tests {
         let idioms = envelope.launcher_args(Some("idioms")).expect("a declared slot");
         assert!(idioms.windows(2).any(|pair| pair == ["--account", "everyone"]));
         assert!(envelope.launcher_args(Some("undeclared")).is_err());
-        // Sandbox off: no sentinel, so the executor's baseline `--no-sandbox`
-        // stands.
+        // Sandbox off: said explicitly, since a launch that selects nothing
+        // runs under the launcher's default profile, `local`.
         let off = SubSessionLaunchEnvelope::default();
-        assert!(off.launcher_args(None).expect("no slot").is_empty());
+        assert_eq!(
+            off.launcher_args(None).expect("no slot"),
+            vec!["--no-sandbox".to_string()]
+        );
     }
 
     /// A container or VM sandbox, or the agent's cloud variant, runs the agent

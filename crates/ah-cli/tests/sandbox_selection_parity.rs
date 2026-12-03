@@ -6,7 +6,12 @@
 //! layered configuration through the same resolver
 //! (`specs/CLI/sandbox.md` § Sandbox Profile Selection and Shared Flags), and
 //! a child process runs under the spec its parent resolved
-//! (`specs/Sandboxing/Sandbox-Spec.md` § Crossing process boundaries).
+//! (`specs/Sandboxing/Sandbox-Spec.md` § Crossing process boundaries). The
+//! one difference the spec makes between them is the default: with nothing
+//! selected, `ah ssh` / `ah winrm` run unsandboxed and every other command
+//! under `local` (decided 2026-12-01), and a launch `ah-core` builds with no
+//! sandbox request leaves the choice to the launcher's resolver, so it runs
+//! under `local` too.
 //!
 //! Nothing is mocked. Every command is the real `ah` binary, run in a
 //! temporary `HOME`/`AH_HOME` with a real user configuration file and a real
@@ -169,6 +174,20 @@ impl Scratch {
 
 /// The launching commands, each as the argv that prints the spec for `flags`.
 const COMMANDS: &[&str] = &["sandbox", "agent start", "claude", "task create", "ssh"];
+
+/// The remote-session command, whose default profile is `disabled`
+/// (`specs/CLI/sandbox.md`; SSH-Remote-Sessions §1.3).
+const REMOTE_SESSION: &str = "ssh";
+
+/// The selection flags. A row with none of them selects nothing by flag.
+const SELECTION_FLAGS: &[&str] = &["--sandbox-profile", "--sandbox", "--no-sandbox"];
+
+/// Whether `flags` hold a selection flag (`--sandbox=NAME` included).
+fn selects(flags: &[&str]) -> bool {
+    flags
+        .iter()
+        .any(|flag| SELECTION_FLAGS.contains(flag) || flag.starts_with("--sandbox="))
+}
 
 fn argv(command: &str, flags: &[&str]) -> Vec<String> {
     let mut args: Vec<String> = match command {
@@ -412,10 +431,19 @@ const ROWS: &[Row] = &[
     },
 ];
 
+/// One row's answers: every command's outcome, in `COMMANDS` order, and, for
+/// a row that selects nothing by flag, what `ah sandbox` answers for the same
+/// inputs with `--no-sandbox` added (the outcome the remote-session command's
+/// `disabled` default must give).
+struct Answers {
+    commands: Vec<Outcome>,
+    unselected_remote: Option<Outcome>,
+}
+
 /// Every command's outcome for every row, in `ROWS` order. One scratch tree
 /// serves every row (its files rewritten per row), so the Agent Harbor state
 /// paths every spec hides are the same in every row and rows can be compared.
-fn outcomes(log: &mut Log) -> Vec<Vec<Outcome>> {
+fn outcomes(log: &mut Log) -> Vec<Answers> {
     let scratch = Scratch::new();
     ROWS.iter()
         .map(|row| {
@@ -424,10 +452,19 @@ fn outcomes(log: &mut Log) -> Vec<Vec<Outcome>> {
             let env: BTreeMap<String, String> =
                 row.env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
             log.note(format!("== row: {}", row.name));
-            COMMANDS
+            let commands = COMMANDS
                 .iter()
                 .map(|command| run(&scratch, log, &argv(command, row.flags), &env).outcome)
-                .collect()
+                .collect();
+            let unselected_remote = (!selects(row.flags)).then(|| {
+                let mut flags = vec!["--no-sandbox"];
+                flags.extend_from_slice(row.flags);
+                run(&scratch, log, &argv("sandbox", &flags), &env).outcome
+            });
+            Answers {
+                commands,
+                unselected_remote,
+            }
         })
         .collect()
 }
@@ -435,21 +472,27 @@ fn outcomes(log: &mut Log) -> Vec<Vec<Outcome>> {
 /// For each row of inputs, `ah sandbox`, `ah agent start`, `ah claude`,
 /// `ah task create` and `ah ssh` (the remote-session command) with
 /// `--print-sandbox-spec` print the same spec digest, or all exit 2 with the
-/// same error id.
+/// same error id. The one exception is the default: when no flag selects a
+/// profile, `ah ssh` answers what the others answer for the same inputs plus
+/// `--no-sandbox` (decided 2026-12-01: an `ah ssh` / `ah winrm` session is
+/// unsandboxed by default, SSH-Remote-Sessions §1.3), while a configured
+/// `sandbox.profile` or `AH_SANDBOX_PROFILE` still selects for it.
 #[test]
 fn e2e_sandbox_selection_parity_across_commands() {
     let mut log = Log::new("e2e_sandbox_selection_parity_across_commands");
     // Vacuity guard: enough rows, and every command answered every row.
     assert!(ROWS.len() >= 12, "at least 12 input rows");
     let table = outcomes(&mut log);
+    let remote_at = COMMANDS.iter().position(|c| *c == REMOTE_SESSION).expect("ssh is a command");
     for (row, answers) in ROWS.iter().zip(&table) {
+        let answers_of = &answers.commands;
         assert_eq!(
-            answers.len(),
+            answers_of.len(),
             COMMANDS.len(),
             "{}: every command ran",
             row.name
         );
-        for (command, answer) in COMMANDS.iter().zip(answers) {
+        for (command, answer) in COMMANDS.iter().zip(answers_of) {
             match (row.refused, answer) {
                 (None, Outcome::Spec(_)) => {}
                 (Some(id), Outcome::Refused(got)) if got == id => {}
@@ -460,16 +503,49 @@ fn e2e_sandbox_selection_parity_across_commands() {
                 ),
             }
         }
+        // The commands whose default is `local` agree with each other.
+        let local_default: Vec<(&&str, &Outcome)> = COMMANDS
+            .iter()
+            .zip(answers_of)
+            .filter(|(command, _)| **command != REMOTE_SESSION)
+            .collect();
         assert!(
-            answers.windows(2).all(|pair| pair[0] == pair[1]),
-            "row {:?}: the commands disagree: {:?}",
+            local_default.windows(2).all(|pair| pair[0].1 == pair[1].1),
+            "row {:?}: the commands disagree: {local_default:?}",
             row.name,
-            COMMANDS.iter().zip(answers).collect::<Vec<_>>()
+        );
+        // `ah ssh` agrees with them whenever a flag selects, or the
+        // configuration or environment does, or the row is refused; with
+        // nothing selected it answers as `--no-sandbox` does.
+        let remote = &answers_of[remote_at];
+        let configured = row.user_config.contains("profile =")
+            || row.repo_config.contains("profile =")
+            || row.env.iter().any(|(name, _)| *name == "AH_SANDBOX_PROFILE");
+        let expected = match &answers.unselected_remote {
+            Some(disabled) if row.refused.is_none() && !configured => disabled,
+            _ => &answers_of[0],
+        };
+        assert_eq!(
+            remote, expected,
+            "row {:?}: ah ssh answered {remote:?}, expected {expected:?} (the others: \
+             {local_default:?})",
+            row.name
         );
     }
     // Negative control: rows that differ only in the profile differ in
     // digest, so equal digests above are not equal by construction.
-    let digest = |row: usize| table[row][0].clone();
+    let digest = |row: usize| table[row].commands[0].clone();
+    // The remote-session default is `disabled`, not `local`: its unselected
+    // spec is the `--no-sandbox` row's, and differs from the others'.
+    let remote_digest = |row: usize| table[row].commands[remote_at].clone();
+    assert_eq!(
+        remote_digest(0),
+        digest(2),
+        "ah ssh selects disabled by default"
+    );
+    assert_ne!(remote_digest(0), digest(0), "ah ssh's default is not local");
+    // An explicit bare `--sandbox` gives `ah ssh` the shared default, `local`.
+    assert_eq!(remote_digest(4), digest(4), "ah ssh --sandbox is local");
     assert_ne!(digest(0), digest(1), "local and vm specs differ");
     assert_ne!(digest(0), digest(2), "local and disabled specs differ");
     assert_ne!(digest(0), digest(3), "local and default-tight specs differ");
@@ -579,6 +655,154 @@ fn e2e_deprecated_sandbox_type_alias_selects_the_builtin() {
             new.stderr
         );
     }
+}
+
+/// The agent process `ah-core` would start for a Claude launch with these
+/// parameters (`params` sets everything but the agent and the task): the
+/// launcher's argv after the recorder's `--`, without the executable.
+fn ah_core_agent_args(
+    scratch: &Scratch,
+    session_id: &str,
+    sandbox: impl FnOnce(
+        ah_core::task_manager::TaskLaunchParamsBuilder,
+    ) -> ah_core::task_manager::TaskLaunchParamsBuilder,
+) -> Vec<String> {
+    let builder = ah_core::TaskLaunchParams::builder()
+        .repository(scratch.repo.to_string_lossy().into_owned())
+        .branch("main".to_string())
+        .working_copy_mode(ah_domain_types::WorkingCopyMode::InPlace)
+        .description("hi".to_string())
+        .agents(vec![ah_domain_types::AgentChoice {
+            agent: ah_domain_types::AgentSoftwareBuild {
+                software: ah_domain_types::AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: String::new(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+            tier: None,
+        }])
+        .agent_type(ah_domain_types::AgentSoftware::Claude)
+        .task_id(session_id.to_string())
+        .record(true);
+    let params = sandbox(builder).build().expect("launch params");
+    let executor = ah_core::AgentExecutor::new(ah_core::AgentExecutionConfig {
+        config_file: None,
+        mcp_config_path: None,
+        recording_disabled: false,
+    });
+    let full = executor
+        .get_agent_command_with_options(
+            &params,
+            &params.models()[0].clone(),
+            ah_core::agent_executor::AgentCommandContext {
+                session_id,
+                cwd: Some(&scratch.repo),
+                snapshot_id: None,
+                task_manager_socket_path: None,
+                session_socket_path: None,
+            },
+        )
+        .expect("agent command");
+    let inner: Vec<String> = full
+        .iter()
+        .position(|arg| arg == "--")
+        .map(|at| full[at + 1..].to_vec())
+        .expect("a recorded launch wraps the launcher");
+    assert!(inner[0].ends_with("/ah") || inner[0] == AH, "{inner:?}");
+    inner[1..].to_vec()
+}
+
+/// Sandbox Profiles SBP-M3, decision B (2026-12-01): a launch the execution
+/// core builds with no sandbox request (no spec, no profile, as REST and the
+/// TUI's instruction launch build it) runs under `local` through the
+/// launcher's own resolver, not unsandboxed; a caller that needs the host
+/// passes `disabled` and its agent gets `--no-sandbox`.
+#[test]
+fn e2e_an_ah_core_launch_with_no_request_resolves_local() {
+    let mut log = Log::new("e2e_an_ah_core_launch_with_no_request_resolves_local");
+    let scratch = Scratch::new();
+    let none = BTreeMap::new();
+    // SAFETY: set before any thread of this test starts; nextest runs each
+    // test in a process of its own.
+    unsafe {
+        std::env::set_var("AH_HOME", &scratch.ah_home);
+        std::env::set_var("AH_BIN", AH);
+    }
+    let selection = [
+        "--no-sandbox",
+        "--sandbox",
+        "--sandbox-profile",
+        "--sandbox-type",
+    ];
+    let print = |log: &mut Log, args: &[String]| {
+        let mut args = args.to_vec();
+        args.push("--print-sandbox-spec".into());
+        run(&scratch, log, &args, &none).outcome
+    };
+    let local = run(&scratch, &mut log, &argv("sandbox", &[]), &none).outcome;
+    let disabled = run(
+        &scratch,
+        &mut log,
+        &argv("sandbox", &["--no-sandbox"]),
+        &none,
+    )
+    .outcome;
+    assert!(matches!(local, Outcome::Spec(_)), "{local:?}");
+    // Negative control: the two expected answers differ.
+    assert_ne!(local, disabled, "local and disabled specs differ");
+
+    // No request: the agent's command selects nothing, and its resolver
+    // picks the default profile.
+    let unrequested = ah_core_agent_args(&scratch, "sbp-m3-none", |builder| builder);
+    log.note(format!("no request: {unrequested:?}"));
+    for flag in selection {
+        assert!(
+            !unrequested.iter().any(|arg| arg == flag),
+            "a launch with no request selects nothing ({flag}): {unrequested:?}"
+        );
+    }
+    assert_eq!(
+        print(&mut log, &unrequested),
+        local,
+        "no request runs under local"
+    );
+
+    // `disabled`, explicitly: the agent gets `--no-sandbox`.
+    let host = ah_core_agent_args(&scratch, "sbp-m3-host", |builder| {
+        builder.sandbox_profile("disabled".to_string())
+    });
+    log.note(format!("disabled: {host:?}"));
+    assert_eq!(
+        host.iter().filter(|arg| *arg == "--no-sandbox").count(),
+        1,
+        "an explicit disabled request says --no-sandbox once: {host:?}"
+    );
+    assert_eq!(
+        print(&mut log, &host),
+        disabled,
+        "disabled runs unsandboxed"
+    );
+
+    // A named profile reaches the launcher as a selection.
+    let tight = ah_core_agent_args(&scratch, "sbp-m3-tight", |builder| {
+        builder.sandbox_profile("default-tight".to_string())
+    });
+    let named = run(
+        &scratch,
+        &mut log,
+        &argv("sandbox", &["--sandbox-profile", "default-tight"]),
+        &none,
+    )
+    .outcome;
+    assert!(!tight.iter().any(|arg| arg == "--no-sandbox"), "{tight:?}");
+    assert_eq!(
+        print(&mut log, &tight),
+        named,
+        "a named profile is selected"
+    );
 }
 
 /// The stand-in agent: the limits of the cgroup it runs in, into the

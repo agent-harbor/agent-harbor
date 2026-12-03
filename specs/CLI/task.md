@@ -176,14 +176,17 @@ AgentHarborFS overlay; an explicit sandbox selection (`--sandbox[=<profile>]`,
 `--sandbox-profile <profile>`) selects the sandboxed backend. The two are
 mutually exclusive. The selection and override flags also give the session's
 agent its spec, as they do for `ah task create`; with no selection it is the
-built-in `local` profile (`approval: pending`, see
-[sandbox.md](sandbox.md#sandbox-profile-selection-and-shared-flags)). An explicit
+built-in `disabled` profile, so the agent runs unsandboxed like the in-place
+session (the one exception to the commands' `local` default,
+[sandbox.md](sandbox.md#sandbox-profile-selection-and-shared-flags)), and a bare
+`--sandbox` gives it `local`. An explicit
 selection runs the remote agent in the overlay backend, confined by the named
 platform sandbox profile. An explicit sandbox request fails closed: when the
 remote cannot apply the profile (an unknown profile, a platform without that
 sandbox, a daemon that does not support it), the launch is refused before the
 agent starts, with an error naming the profile and the reason, and the session's
 recorded mode is `sandbox` only when the profile is in force.
+_Approved 2026-12-01 by ZK (which profile an ah ssh / ah winrm session selects by default: disabled, as SSH-Remote-Sessions §1.3 says, or local like the other commands?)._
 
 **Starting-point boundaries.** Remote project sessions are not generic SSH/WinRM
 administration commands, and default in-place mode is not a managed dirty
