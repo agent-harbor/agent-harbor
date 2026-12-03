@@ -1431,8 +1431,11 @@ is specified and proven separately.
   - **Class** `ci`, claimed through the class socket that the endpoint names,
     as for sandbox jobs.
   - **Session group** `ci/<org>/<seed>/maintenance`, where `<org>/<seed>` are
-    the last two path components of `repo-url`. All builds of one seed share
-    one group, whose priority an operator can change with
+    the last two path components of `repo-url`, with a trailing `.git`
+    removed from `<seed>`. A name longer than RunQuota's 128-byte limit for
+    session names is cut and ends in `-` and the CRC-32 of the full name in
+    eight hex digits, so it stays within the limit and distinct. All builds
+    of one seed share one group, whose priority an operator can change with
     `runquota session set`.
   - **Width** a range, `1:<host CPUs>` by default, so RunQuota can grant a
     narrower lease under load and a wider one when the host is idle. The
@@ -1448,11 +1451,13 @@ is specified and proven separately.
 - ☐ `[status:proposed]` **The lease reaches the build.** The sandboxed build
   gets the job-owned `/run/runquota` that sandbox jobs get
   ([Local Sandboxing on Linux §5.4.2](Sandboxing/Local-Sandboxing-on-Linux.md)),
-  and its environment carries `RUNQUOTA_PARENT_LEASE` naming the build's
-  lease. A `repro`, `nix`, `make` or `cargo` inside the build therefore takes
-  a sub-lease of the build's lease instead of queueing at the host behind it.
-  The build command runs under `runquota jobserver`, which holds the lease and
-  serves `make` and `cargo` a jobserver with one token per granted CPU slot;
+  and runs under `runquota jobserver`, which holds the build's lease. The
+  jobserver exports its own lease variables to the build, among them
+  `RUNQUOTA_PARENT_LEASE`. Agent Harbor sets none of them itself, so the build
+  sees exactly the lease that the jobserver holds. A `repro`, `nix`, `make` or
+  `cargo` inside the build therefore takes a sub-lease of the build's lease
+  instead of queueing at the host behind it. The jobserver also serves `make`
+  and `cargo` one token per granted CPU slot;
   its FIFO is reachable inside the sandbox at the path `MAKEFLAGS` and
   `CARGO_MAKEFLAGS` name. The tree is placed in the sandbox's RunQuota
   placement root, so it runs at the granted width
@@ -1493,10 +1498,15 @@ is specified and proven separately.
   snapshot. Agent Harbor keeps no separate warm-cache store and does not set a
   job's environment from it; the pool's launch request does.
 - ☐ `[status:proposed]` **Nix roots.** The Nix store paths that a warm build
-  realizes lie outside the snapshot. Agent Harbor registers one
-  garbage-collection root per publication, under the daemon state directory,
-  for the store paths the build realized, and drops it when that publication is
-  retired. A published warm build keeps its store paths through any host
+  realizes lie outside the snapshot. The build names the store paths to keep
+  by leaving symbolic links to them, such as `nix build --out-link` results,
+  in `.agents/gc-roots/` inside the candidate. At publication Agent Harbor
+  reads that directory and registers each link that resolves into the Nix
+  store as a garbage-collection root under the daemon state directory, one
+  set per publication; Nix keeps each root's closure. It drops the set when
+  that publication is retired. A store path that no link names is not
+  protected. A link that does not resolve into the Nix store fails the build,
+  and nothing is published. A published warm build keeps its store paths through any host
   collection, and a retired one releases them. Roots that the build writes into
   the checkout are not relied on, because they would point from clones that
   disappear, and the host's collection policy alone could remove the store
@@ -1638,8 +1648,10 @@ that the AH5 job tests use
     its control `..._run_one_at_a_time_without_an_endpoint`.
   - `e2e_local_sandbox_build_has_no_container_runtime_or_kvm` by default.
   - `e2e_local_sandbox_publication_holds_nix_roots_until_retirement`: a store
-    path the build realized survives `nix-store --gc` while its publication is
-    current and is collected after retirement.
+    path that the build links from `.agents/gc-roots/` survives a collection
+    while its publication is current and is collected after retirement.
+    Negative control: a store path the build realized but did not link is
+    collected while the publication is current.
 - ☐ Integration, AgentHarborFS on Linux hosts without ZFS:
   `agentharborfs_ref_move_publishes_clean_build_and_jobs_resolve_it` and
   `agentharborfs_failed_build_keeps_previous_starting_point`.
