@@ -24,6 +24,7 @@ import {
   createStandInComposerAutocomplete,
   type StandInComposerAutocompleteOptions,
 } from './composer-autocomplete';
+import { createStandInSessionSearch } from './session-search';
 import {
   keyframesFromFrames,
   type FetchKeyframes,
@@ -1342,6 +1343,8 @@ export function createMockTaskDetailsServices(
     voice: createStandInVoiceRecorder(),
     // The composer's completion: the stand-in session workspace (WAC-AREQ2).
     autocomplete: createStandInComposerAutocomplete(fixture.autocomplete),
+    // The top bar search box: the stand-in session index (HSS4).
+    search: createStandInSessionSearch(),
     // The main session's model: a catalog of three agent programs, switches
     // that succeed (or fail, `models.switchFails`) after a short wait, and the
     // spend per model (several, with sub-agents, `models.multiModelSpend`).

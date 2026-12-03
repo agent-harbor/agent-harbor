@@ -1032,6 +1032,15 @@ export type {
   SessionOrigin,
 } from './types.js';
 
+// Session search (`GET /api/v1/search/sessions`, FSA5; the HSS4 search box)
+export type {
+  AgentHarborSessionSearchHit,
+  AgentNativeSessionSearchHit,
+  SessionSearchHit,
+  SessionSearchParams,
+  SessionSearchResponse,
+} from './types.js';
+
 // Re-export type guards for session events
 export {
   isStatusEvent,

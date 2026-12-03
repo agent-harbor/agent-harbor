@@ -186,31 +186,128 @@ grammar for CLI and WebUI; this milestone extends it, it does not fork it.
 
 ** HSS4: WebUI search box with the ? completion practice
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: HSS2
 :complexity: large
 :END:
 Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
 *** Deliverables
-- [ ] Search box on the dashboard and on task details at the position drawn
+- [X] Search box on the dashboard and on task details at the position drawn
   in the storybook (the sidebar filter box).
-- [ ] The box is the upper-right search box and searches everything
+- [X] The box is the upper-right search box and searches everything
   (HSS-AREQ7); typing =?= proposes the scope keys first (HSS-AREQ8).
-- [ ] Global shortcuts (HSS-AREQ9): Ctrl/Cmd+K focuses the box with no
+- [X] Global shortcuts (HSS-AREQ9): Ctrl/Cmd+K focuses the box with no
   scope, Ctrl/Cmd+Shift+K with =title:= entered; the other scopes only
   through the =?= completion. Listed in the Keyboard Shortcuts settings table.
-- [ ] Typing =?= opens the completion menu of keys (=agent:=, =host:=, ...)
+- [X] Typing =?= opens the completion menu of keys (=agent:=, =host:=, ...)
   from the HSS2 catalogue; choosing one inserts =key:= without the question
   mark; =?key:= typed by hand is accepted as an alias and collapses to =key:=.
 - [ ] After =key:=, the menu completes values (hosts, agents, repos, sources
   known to the hub).
-- [ ] Placeholder ends with "Type ? for help"; the box shares the one
+- [X] Placeholder ends with "Type ? for help"; the box shares the one
   background token of the other filter boxes and has the same vertical
   position as the right sidebar's (RS-AREQ19).
-- [ ] Results: hit list with excerpts, source and host badges, a link to the
+- [X] Results: hit list with excerpts, source and host badges, a link to the
   session and its recording.
-- [ ] Storybook stories: empty, ? menu open, value completion, loading,
+- [X] Storybook stories: empty, ? menu open, value completion, loading,
   results, error, no hits; light and dark.
+*** Implementation Notes
+- 2026-12-03 (WebUI only; no Rust or backend change). Spec amended first:
+  [[file:../specs/Hub-Synced-Session-Search.md][Hub-Synced-Session-Search.md]]
+  new section "The search box (HSS4)", marked Proposed: where the box is (the
+  top bar's search box, upper right, on every page that has one; the
+  RS-AREQ19 alignment is between the two sidebars' filter boxes, which only
+  task details has), the kinds-of-item model (a source per catalogue =items=
+  value; a page's own kind answers free text alone), what the box sends, the
+  hits, the keys and the value sources.
+- Code: =webui/shared/src/components/task-details/SessionSearchBox.tsx= (the
+  box: =HistorySearch= at the bar's 28 px with =density="bar"=, the hits
+  dropdown, the shortcuts), =webui/shared/src/lib/session-search-results.ts=
+  (results model, =planSearch=, =sourcesForQuery=, =runSearch=, session hit
+  mapping, value loading), =webui/shared/src/lib/search-shortcuts.ts= (the one
+  registry of the two keys, printed by the settings table and the status
+  bar's All shortcuts list), =js-libs/rest-client= (=searchSessions=,
+  =listRegisteredExecutors=, the hit types). The box uses the HSS2 parser and
+  catalogue (=session-search-query.ts=) unchanged. It sends =GET
+  /api/v1/search/sessions?q=<valid terms, canonical>&limit=20=; a newer query
+  aborts the older request and drops its late answer, and a query whose
+  canonical form was the last one sent is not sent again.
+- The shortcuts are global (HSS-AREQ9), so the box replaced the old
+  =TopBarSearch= on every page with the upper-right search: the shell bar
+  (=Navbar=/=AppShell=: the dashboard and every shell page), the home and
+  Manager conversation pages, the workspace index, and task details. On the
+  first three the box searches the hub's sessions and the tree's Manager
+  conversations (=treeSearchBoxSources=, =components/sidebar/tree-search.ts=);
+  on task details the sessions and the workspace's documents (the semantic
+  search the bar served before). Each page's =search= service is the REST
+  client in production and =stand-ins/session-search.ts= in stories and tests.
+- Values after =key:= use only existing endpoints: =agent:= from
+  =GET /api/v1/agents=, =host:= from =GET /api/v1/executors=, =repo:= from
+  =GET /api/v1/repos=, =source:= from the catalogue. Left unticked: no
+  endpoint lists the hosts, agents and repositories of the /indexed/ sessions
+  (a facets route like =GET /api/v1/chat-history/facets=), so a host that only
+  imported sessions and is not a registered executor is not offered. The spec
+  ("Keys and values") states this gap and the interim source. That route is
+  backend work and waits for SDS30.
+- Tests (2026-12-03, real exit codes, run in the dev shell of this checkout):
+  - vitest, =webui/shared= (whole package): exit 0, 61 files, 726 passed (1
+    todo, =terminal-local-echo.test.ts=, not in this change).
+  - vitest, =js-libs/rest-client= (whole package): exit 1, 297 passed, 1
+    failed: =tests/approval-requests.test.ts= (=ApprovalRequest= fields against
+    the OpenAPI schema), which fails the same way on a clean =origin/agents=
+    (33a2ca55d2); this change does not touch it.
+  - vitest, =webui/app=: the touched files (=SessionSearchBox=, home page,
+    workspace index, task-details top bar, the shell and Navbar tests,
+    =task-details-terminal-switch=, =shell-top-bar-stories=, which runs every
+    =Shell/Top bar= story and its play function) pass. The whole package
+    (recordings made by =scripts/record-webui-fixtures.sh= under heavy-slot):
+    exit 1, 6810 passed, 23 failed; every failure but one also fails on
+    =origin/agents= (=page-architecture= =wta_areq6_allowlist_only_shrinks=,
+    =task-details-parity=, the task-details model-name test,
+    =activity-presentation= =claude_code_all_events=, =portal-admin-stories=
+    ApiKeys, =CapabilityPolicy=, =app-layout-task-header=,
+    =hosted-auth-boundary=, =local-mode-shell=) or passes alone
+    (=task-details-fork=, a timeout under load). The one that was this change's,
+    the task-details search test, waited 1 s for hits that take up to ~1.5 s
+    on that heavy page; it now waits 3 s, as for the list.
+  - =tsc -b= (=webui/app=), =tsc --noEmit= (=webui/shared=,
+    =js-libs/rest-client=): exit 0. eslint on every changed file: exit 0.
+  - =just webui-storybook-build-check=: exit 0, "the preview builds".
+  - The stories in a real browser (=just webui-test-storybook= on
+    =Shell/Top bar=, =Pages/Dashboard=, =Pages/Home=, =Pages/Workspace index=):
+    85 of 89 pass, among them every search story, dark (the default theme) and
+    light: =SearchEmpty=, =SearchKeyMenu=, =SearchValueCompletion=,
+    =SearchLoading=, =SearchCompletions= (the results), =SearchFails=,
+    =SearchNoMatches= and each =...Light=; =Pages/Dashboard=
+    =SearchResults= and =SearchResultsLight=. The 4 failures are the
+    =HamburgerOpen*= stories (the Theme submenu is not found), which fail the
+    same way on =origin/agents= (24 of 28 there).
+  - Playwright through =webui/e2e-tests/start-servers.sh= (this checkout's
+    =mock_server=, =ah-admin-api= and =ah-breakage-ingest=, =--retries 0=):
+    =tests/session-search-box.spec.ts=: exit 0, 27 of 27 on the first attempt
+    (dashboard, task details, home and workspace index: placeholder, =?= menu
+    with the scope keys first and an =agent:= value filtering the hits,
+    =?host:x= sending what =host:x= sends, Ctrl+K, Ctrl+Shift+K, neither in
+    another field; on task details neither in the terminal and the two filter
+    boxes' top edges equal; on the dashboard no right filter box).
+    =tests/layout-navigation.spec.ts=: its first test ("Simplified
+    task-centric layout") fails, as on =origin/agents=, and the serial file
+    skips the rest; the test this change edits ("Task details header keeps
+    long VM session controls from overlapping") passes run alone.
+    =tests/history-sidebar-filters.spec.ts=, 5 repeats with no retries: 52 of
+    55 here, 50 of 55 on =origin/agents=; =history_search_completion_keyboard=
+    and =history_advanced_panel_two_way_sync= are flaky there too, so the
+    flake predates this change and it does not worsen it.
+- The e2e run stubs the backend: =GET /api/v1/search/sessions= and the value
+  reads are answered by =page.route= in the spec (justified in its header),
+  because the hub's reading of the query operators is HSS2/HSS3 backend work
+  that waits for SDS30. The stub stands in for the hub; every test asserts the
+  exact =q= and =limit= the box sent. So the Verification below stays
+  =pending=: it names seeded hits, which need the backend.
+- Remaining: value completion from the hub's indexed sessions (a facets
+  endpoint, after SDS30); the hub reading the operators (HSS2/HSS3 backend,
+  after SDS30), after which the Verification runs against a seeded backend
+  instead of the stub.
 *** Verification
 - test_name: WebUI session search e2e (Playwright)
   description: On both pages, typing ? opens the key menu; picking agent: then a value filters the seeded hits; ?host:x equals host:x; placeholder ends with "Type ? for help"; the two filter boxes' top edges are equal.

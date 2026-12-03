@@ -23,10 +23,8 @@ import { ChangesSidebar as ReviewSidebar } from '../../components/changes-sideba
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
 import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
-import {
-  PageTopBar,
-  TopBarSearch,
-} from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import { SessionSearchBox } from '@agent-harbor/webui-shared/components/task-details/SessionSearchBox';
 import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
@@ -442,13 +440,15 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                 </button>
               </Show>
             </Show>
-            {/* The task page's search box with its completions (WHOME-AREQ7):
-                the conversations and sessions, opened on Enter. */}
-            <TopBarSearch
-              complete={vm.searchCompletions}
-              onSelect={vm.openSearchCompletion}
-              bindShortcut
-              testId="home-search"
+            {/* The task page's search box (WHOME-AREQ7; specs/Hub-Synced-Session-Search.md,
+                HSS4): the hub's sessions and the tree's conversations, the `?`
+                filter language, Ctrl/⌘+K and Ctrl/⌘+Shift+K. */}
+            <SessionSearchBox
+              sources={vm.searchSources}
+              {...(vm.searchValues ? { values: vm.searchValues } : {})}
+              navigate={vm.openSearchHit}
+              bindShortcuts
+              testId="session-search"
             />
           </>
         }

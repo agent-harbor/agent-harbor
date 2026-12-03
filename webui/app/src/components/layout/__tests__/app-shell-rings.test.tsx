@@ -54,7 +54,7 @@ function renderShell(options: {
         navbar={options.navbar ?? true}
         title="Settings"
         workspaceSwitcher={createFakeWorkspaceSwitcher()}
-        search={{ complete: async () => [], onSelect: () => {} }}
+        search={{ sources: [], navigate: () => {} }}
         executors={createStandInExecutorSummary()}
         sidebar={createStandInWorkspaceSidebarServices({ fleet: false })}
         {...(options.calls ? { calls: options.calls } : {})}

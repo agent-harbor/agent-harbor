@@ -29,10 +29,11 @@ import { readSidebarSetting, saveSidebarSetting } from '@agent-harbor/webui-shar
 import { sidebarsStartHidden } from '@agent-harbor/webui-shared/lib/shell-layout';
 import { createShownSidebars } from '@agent-harbor/webui-shared/lib/sidebar-preference';
 import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
+import { createRestSessionSearchServices } from '@agent-harbor/webui-shared/lib/session-search-results';
 
 import { AppFrame } from './AppFrame';
 import { InstallAppBanner } from './InstallAppBanner';
-import { Navbar, type NavbarProps } from './Navbar';
+import { Navbar, type NavbarProps, type NavbarSearch } from './Navbar';
 import { ShellSidePanelContext, type ShellSidePanelRegistration } from './ShellSidePanel';
 import { WorkspaceSidebar } from '../sidebar/WorkspaceSidebar';
 import { createWorkspaceSidebarVM } from '../sidebar/workspace-sidebar-vm';
@@ -40,7 +41,8 @@ import type { WorkspaceSidebarServices } from '../sidebar/workspace-sidebar-serv
 import { InboxProvider } from '../../contexts/InboxContext';
 import { createLiveWorkspaceSwitcherServices } from '../../lib/workspace-switcher-live';
 import { createLiveWorkspaceSidebarServices, sharedHomeApi } from '../sidebar/live-services';
-import { treeSearchCompletions } from '../sidebar/tree-search';
+import { treeSearchBoxSources } from '../sidebar/tree-search';
+import { apiClient } from '../../lib/api';
 import { readExecutorSummary, type ExecutorSummaryService } from '../../services/executor-summary';
 import { RingToast } from '../calls/RingToast';
 import { ActiveCall } from '../calls/ActiveCall';
@@ -307,10 +309,13 @@ export function AppShell(props: AppShellProps): JSX.Element {
   const navigate = useNavigate();
   const workspaceSwitcher = createLiveWorkspaceSwitcherServices();
   const executors: ExecutorSummaryService = team => readExecutorSummary(team);
-  // The shell bar's search, as on the home page: conversations and sessions.
-  const search = {
-    complete: (query: string) => treeSearchCompletions(sharedHomeApi(), query),
-    onSelect: (completion: { id: string }) => navigate(completion.id),
+  // The shell bar's search box (HSS4): the hub's sessions, and the tree's
+  // Manager conversations for free text.
+  const sessionSearch = createRestSessionSearchServices(apiClient);
+  const search: NavbarSearch = {
+    sources: treeSearchBoxSources(sharedHomeApi(), sessionSearch),
+    values: sessionSearch.values,
+    navigate: path => navigate(path),
   };
   return (
     <InboxProvider>

@@ -124,6 +124,112 @@ searching only session titles.
 - _Observed by:_ the HSS4 Playwright test: each combination focuses the box
   with the stated scope; neither fires while typing in another field.
 
+## The search box (HSS4)
+
+☐ Proposed by the HSS4 implementation (2026-12-03), for the operator's
+review: what HSS-AREQ5 to HSS-AREQ9 leave to the implementation. Implemented
+in `webui/shared/src/components/task-details/SessionSearchBox.tsx` and
+`webui/shared/src/lib/session-search-results.ts`.
+
+### Where the box is
+
+- The box is the top bar's search box, in the upper right (HSS-AREQ7), on
+  every page that has one: the dashboard (the shell's bar, as on every page in
+  the app shell), task details, where the storybook draws it
+  (`shell-top-bar--search-completions`), the home and Manager conversation
+  pages and the workspace index. It is one component, so the HSS-AREQ9
+  shortcuts work on each of these pages. It is the filter box of
+  [WHOME-AREQ9](WebUI-PRD.md#whome-areq9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help)
+  in the sense of HSS-AREQ5: the same box component as the sidebars' filter
+  boxes, at the bar's 28 px height, with the `?` menu, the `?key:` alias, the
+  placeholder ending "Type ? for help" and the one background token
+  (`--surface-input`).
+- The equal-top-edges check of RS-AREQ19 is between the two sidebars' filter
+  boxes. It applies where both exist (task details). The dashboard has no
+  right sidebar panel, so it has one sidebar filter box.
+- The box replaced the earlier top bar search (`TopBarSearch`) on each of
+  these pages. What that search found and the box's sources do not cover is
+  kept as a page's own kind (below): the tree's Manager conversations, and the
+  workspace's documents on task details.
+
+### Kinds of item
+
+_Decision:_ each kind of item is served by a source that names the catalogue
+`items` value it serves (`sessions` today; `issues` and `milestones` with
+HSS8). Which sources a query reaches follows from the catalogue alone:
+
+- with a scope key, only the kinds its scope keys name (several scope keys
+  are alternatives);
+- a filter whose key applies to one kind (`agent:`, sessions) keeps only that
+  kind; a key of `all` items keeps every kind of the catalogue;
+- a page's own kind that the catalogue does not name answers free text alone,
+  with no scope and no filter. These are the Manager conversations of the left
+  sidebar's tree (on the shell's bar, the home and conversation pages and the
+  workspace index) and, on task details, the workspace's documents (its
+  semantic index), which the bar's search served before HSS4. The tree's
+  sessions, which the earlier search on those pages also listed, come from the
+  hub's session search instead.
+
+Adding a kind adds a source and, for a new scope, a catalogue entry; the box
+does not change.
+
+### What the box sends
+
+- `GET /api/v1/search/sessions?q=<query>&limit=20`. `q` is the query's valid
+  terms in canonical form, in the order typed and one space apart: a sigil or
+  `?key:` term written out as `key:value`, a pending `?` dropped, a term with
+  an error left out (the "Errors" rule below). `?host:x` and `host:x` send the
+  same request.
+- Nothing is sent while the query has no valid term (a lone `?`), and a query
+  whose canonical form equals the last one sent is not sent again. A newer
+  query cancels the request of an older one.
+- The hub's parse is authoritative. Until the backend work after SDS30 lands,
+  the hub reads `q` as free text.
+
+### The hits
+
+- The hits drop down under the box (no modal, the operator 2026-11-19), in a
+  group per kind with the kind's name as its heading, in the sources' order.
+  Each hit has its kind as a tag.
+- A session hit shows its title (a link to `/tasks/<session id>`), its excerpt
+  (the hub's `matched_snippet`), and badges for its source, host and agent,
+  and a **Recording** link to `GET /api/v1/sessions/<id>/recording` for a
+  session the hub holds. A native session found in place has no recording
+  link.
+- The source badge uses the `source:` key's values: `imported` for a hit that
+  carries native provenance (a native session id or file) or is a native
+  session found in place, else `native`. The host badge is the hit's host
+  name, or else the executor it ran on (`local` for the hub itself). Once the
+  hub reports the `chat` and `browser` sources, the badge shows them.
+- A kind whose search fails shows its error line. The other kinds still show
+  their hits. "No matches" is shown when no kind has a hit and not every kind
+  failed. "Searching…" shows while the hub has not answered.
+- While the completion menu is open it owns ↑, ↓, Enter, Tab and Esc. Else ↑
+  and ↓ move through the hits, Enter opens the active one, Esc closes the
+  hits, and a second Esc leaves the box.
+
+### Keys and values
+
+- Ctrl+K / ⌘K focuses the box and selects its text, so what is typed next
+  replaces it and has no scope. Ctrl+Shift+K / ⌘+Shift+K replaces the text with
+  `title:` and puts the caret after it. Nothing is searched until more is
+  typed. Both keys also work with the focus in the box itself. "Another field"
+  (HSS-AREQ9) is an `input`, `textarea`, `select`, an editable element, or the
+  terminal. The keys are listed in the settings page's Keyboard Shortcuts
+  table and in the status bar's All shortcuts list, from one registry
+  (`webui/shared/src/lib/search-shortcuts.ts`).
+- After `key:` the menu completes values from the hub's existing endpoints:
+  `agent:` the agent types (`GET /api/v1/agents`), `host:` the registered
+  executors (`GET /api/v1/executors`), `repo:` the indexed repositories
+  (`GET /api/v1/repos`). `source:` and the other enumerations come from the
+  catalogue. A failed read leaves its key without values.
+- Not served yet: no endpoint lists the hosts, agents and repositories of the
+  _indexed_ sessions (as `GET /api/v1/chat-history/facets` does for the
+  history). A host that only imported sessions and is not a registered
+  executor is not offered. Such an endpoint is backend work after SDS30.
+- The placeholder names the kinds the box searches and ends with "Type ? for
+  help" ("Search sessions, docs… Type ? for help" on task details).
+
 ## The session-search query language (HSS2)
 
 ☐ Proposed by the HSS2 implementation (2026-12-02), for the operator's
