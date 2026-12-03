@@ -670,6 +670,17 @@ install, the desktop app's data directory, a TUI's state directory), and
 `client_id` one per running client (a tab, a window, a TUI process). Neither
 is derived from hardware identifiers or account names.
 
+On a single-user daemon, which authenticates nobody, the operator's user id is
+`local-user`. Reports that name no user count for it
+([UI-Introspection-and-Steering-Broker.md](UI-Introspection-and-Steering-Broker.md)
+§ Client Attention Reports, "Whose report"). Operator-facing publishers
+address the user they act for, resolved at publish time rather than written
+as a constant: an urgent call addresses `User(<the owning session's user
+id>)`, which on a single-user daemon is `local-user`. Presence, push and the
+reach order then find the operator's devices, and a multi-user daemon rings
+the session's own user.
+_Approved 2026-12-02 by ZK (notif-routing q5)._
+
 The tracker derives, per device:
 
 - **at the screen:** some client on the device is visible, the session is not

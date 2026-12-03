@@ -405,17 +405,12 @@ fn settings(side: Side) -> Settings {
     };
     Settings {
         status_bar_layout: StatusBarLayout {
-            template_native_live: Some(template("{leader}")),
-            template_activity: Some(template("{switch}")),
-            template_post_record: Some(template("{halts}")),
-            // The row's other widgets give up their space last, so a narrow
-            // row drops the popups' segments while it still has room for a
-            // popup's title.
-            drop_order: Some(vec![
-                "leader".to_string(),
-                "switch".to_string(),
-                "halts".to_string(),
-            ]),
+            // The row's other widget gives up its space last (the highest
+            // priority, SVSB-AREQ15), so a narrow row drops the popups'
+            // segments while it still has room for a popup's title.
+            template_native_live: Some(template("{leader:97}")),
+            template_activity: Some(template("{switch:98}")),
+            template_post_record: Some(template("{halts:99}")),
             ..StatusBarLayout::default()
         },
         status_bar_gutter: Some(GutterSetting::Fixed(Gutter::both(1))),

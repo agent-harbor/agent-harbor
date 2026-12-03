@@ -660,6 +660,24 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
     diffSessionFile: async (_id: string, path: string) => ({
       diff: fixture.fileDiffs[path] ?? '',
     }),
+    // Smart links' `resolve-path` (TLINK-AREQ2): a token names the fixture's
+    // files whose path ends with it, so a path the fixture does not hold
+    // resolves to nothing and stays plain text.
+    resolveSessionPath: async (_id: string, request: { token: string }) => {
+      const token = request.token.replace(/^\.\//, '');
+      const paths = [
+        ...new Set([...Object.keys(fixture.fileDiffs), ...Object.keys(fixture.fileContents ?? {})]),
+      ].filter(path => path === token || path.endsWith(`/${token}`));
+      return {
+        candidates: paths.map(path => ({
+          path,
+          exists: true,
+          is_dir: false,
+          modified_in_session: path in fixture.fileDiffs,
+        })),
+        resolution: paths.length === 0 ? 'none' : paths.length === 1 ? 'unique' : 'ambiguous',
+      };
+    },
     // The Files view's Load Full File: the head's metadata, then its first bytes.
     getSessionFileMetadata: async (_id: string, path: string) => fileMetadata(fixture, path),
     readSessionFile: async (_id: string, path: string, options?: { range?: string }) =>
