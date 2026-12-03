@@ -1,0 +1,109 @@
+#+TITLE: Daemon CPU: the queue watch scans the whole queue, and every account-limits stream re-reads the store
+
+* Issue
+  :PROPERTIES:
+  :status: part fixed (the queue scan, branch queue-scan-rowid-range); the stream fan-out open
+  :recorded: 2026-12-03
+  :observed_in: nixos-ci-bare-003 user daemon 0.6.19 (about 12:00 EET); re-measured 23:00 EET on arch and xps-nixos (0.6.20) and bare-001, -003, -004 (0.6.17); code read on agents 412adb4dcd
+  :area: crates/ah-notification-routing/src/queue_signal.rs (=ForeignQueueWrites=), crates/ah-rest-server/src/handlers/account_limits.rs (=account_limits_events=, =Feed::refresh=)
+  :related: [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]] § "Work that runs once per host" (R9, RA-M7a), Hub Hot-Path Performance R4 (the account-limits view)
+  :END:
+
+* Observed
+
+  At about 12:00 the bare-003 daemon (0.6.19) used about 2.4 cores (=ah-blocking=
+  1.3, =ah-worker= 1.1) and read about 290 MB/s, and logged, among others:
+
+  #+begin_example
+  WARN sqlx::query: slow statement ... summary="SELECT org_id, session_id, MAX(rowid) …"
+       db.statement="SELECT org_id, session_id, MAX(rowid) FROM agent_session_events
+       WHERE rowid > ? GROUP BY org_id, session_id" elapsed=1.031052034s
+  WARN ah_hub_perf: blocked worker: one poll held an async worker
+       unit="GET /api/v1/account-limits/events" phase="body" held_ms=141.6
+  #+end_example
+
+  Re-measured at 23:00:
+
+  | host     | daemon | read rate (SQLite threads) | CPU         | slow look (log) | blocked stream polls |
+  |----------+--------+----------------------------+-------------+-----------------+----------------------|
+  | arch     | 0.6.20 | 48 MB/s                    | 0.2 cores   | 2               | 858 in 6 h           |
+  | xps      | 0.6.20 | 40 MB/s                    | (start-up)  | 0               | -                    |
+  | bare-003 | 0.6.17 | 226 MB/s                   | 0.5 cores   | 262 (earlier)   | 18,509 (earlier)     |
+  | bare-001 | 0.6.17 | 198 MB/s                   | 0.3 cores   | 75              | -                    |
+  | bare-004 | 0.6.17 | 296 MB/s                   | 0.35 cores  | 0               | -                    |
+
+  Most of the 12:00 =ah-blocking= core was the unbounded session-index
+  rebuild of bare-003's 03db187b
+  ([[file:2026-12-03-a-session-index-rebuild-of-a-very-long-recording-grows-without-bound.org][that issue]]),
+  fixed in 0.6.20. Two costs remain on 0.6.20 and are this issue's.
+
+* Cause 1: the queue watch walks the whole queue every second (fixed here)
+
+  =ForeignQueueWrites::watch= (RA-M7a) looks, once a second whenever
+  =PRAGMA data_version= changed (nearly always: the daemon's own commits
+  change it), for the queue rows other connections added:
+  =SELECT org_id, session_id, MAX(rowid) FROM agent_session_events WHERE
+  rowid > ? GROUP BY org_id, session_id=. SQLite answers the =GROUP BY= from
+  the covering index on =(org_id, session_id, id)= and tests =rowid > ?= on
+  every row of it:
+
+  #+begin_example
+  SCAN agent_session_events USING COVERING INDEX agent_session_events_reader
+  #+end_example
+
+  So each look costs the whole queue, which no code prunes (87,288 rows on
+  bare-003, 57,607 on bare-001): 10 to 30 ms on an idle bare-003 at 23:00, up
+  to 1 s at 12:00 under load, and growing with the table. With =NOT INDEXED=
+  the plan is the intended range, followed by a grouping of the few new rows:
+
+  #+begin_example
+  SEARCH agent_session_events USING INTEGER PRIMARY KEY (rowid>?)
+  USE TEMP B-TREE FOR GROUP BY
+  #+end_example
+
+  2 to 3 ms on the same database, independent of the table's size.
+  =NOT INDEXED= leaves the rowid lookup available
+  (<https://www.sqlite.org/lang_indexedby.html>).
+
+  *Fix (this branch):* the statement is =FOREIGN_ROWS_SQL= with =NOT INDEXED=;
+  =the_look_for_foreign_writes_reads_only_the_rows_past_the_last_seen=
+  (=crates/ah-notification-routing/tests/agent_session_queue.rs=) holds its
+  plan to the rowid range and fails on the statement as it was.
+
+* Cause 2: every account-limits stream re-reads the store on every change (open)
+
+  =GET /api/v1/account-limits/events= is the stream each session's wrapper
+  (and the TUI, the CLI) holds. On every account-limits change of its
+  organization, each stream's =Feed::refresh= calls =read_accounts_from_store=
+  (six statements: roster, latest windows, credential facts, collector states,
+  device statuses, bindings, plus the credential registry, whose entries are
+  checked on disk) and diffs the result against what it sent, inside its own
+  poll. One write therefore costs as many full reads and diffs as there are
+  open streams. On arch (0.6.20) that held a worker for 134 ms at the median
+  (p90 239 ms, max 563 ms), 858 times in six hours, in bursts of up to 131 a
+  minute; on bare-003 at 12:00 for 116 ms at the median, 18,509 times.
+
+  The stream reads the store rather than the in-memory view
+  (=AccountLimitsView=, R4) on purpose: it must see another process's writes,
+  which its change notices announce.
+
+  *Fix (proposed, medium: about a day with tests):* read once per change and
+  share it. A per-organization cache keyed by the change notice's sequence
+  holds the latest =read_accounts_from_store= result (an =Arc=); the first
+  stream woken by a notice reads and the others reuse it, so N streams cost
+  one read per change. The diff stays per stream (each has its own =sent=),
+  and the registry's on-disk checks move to the blocking pool. A test opens
+  several streams, makes one write, and counts the store reads (one).
+
+* Not attributed
+
+  The 0.6.17 daemons read 200 to 300 MB/s through their SQLite threads at
+  0.25 to 0.35 cores; the 0.6.20 daemons 40 to 50 MB/s. Neither the queue
+  look nor the stream re-reads (small tables) account for that much, and no
+  other statement shows in the slow-statement log; finding it needs a
+  statement trace, which these daemons do not keep.
+
+* Note
+
+  bare-001, -003 and -004 ran 0.6.17 daemons at 23:00 (bare-003's is
+  =agent-harbor-fleet-server=, 9.7 GB RSS), not the 0.6.19 of pin 25.4.
