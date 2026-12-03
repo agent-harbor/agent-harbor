@@ -1522,9 +1522,7 @@ impl RecordingAggregator {
                 return None;
             }
         };
-        if obligation.management_mode != ah_local_db::ObligationManagementMode::Managed
-            || obligation.desired_progress() == ah_domain_types::DesiredProgress::Terminal
-        {
+        if !obligation.is_supervised() {
             return None;
         }
         obligation.capability_revision
