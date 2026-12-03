@@ -64,13 +64,18 @@
 
 * Fix
 
-  1. *Finding 1:* the pin that carries =bc62c9d533= + MEM5 + MEM6 to the
-     system-pin hosts (high-mem-server's fleet-server, bare-001 to bare-004):
-     pin 25.3 and its infra PR. Pin 25.2's infra PR (#2510) reaches
-     bare-001's system-pin daemon with the earlier leak fixes; per
-     agent-upgrades, MEM8 (=d76f6f4a908=) is in 25.3 only. Until that pin is
-     deployed, high-mem-server's daemon regrows to the same size within a few
-     hours of any restart.
+  1. *Finding 1, causes now known (agent-upgrades, 2026-12-02/03):* the earlier
+     reading ("the pin with =bc62c9d533= + MEM5/6/8 is the fix") is superseded.
+     (a) The per-event =spawn_update= storm: fixed by RA-M1a =fe5e577700=
+     (in pin 25.4's base =6077dc1a1cbd=). (b) ah-redundancy-audit's find:
+     =session_index='s =IndexAccumulator= pushes an entry per event past its
+     16 MB text cap, so one giant finished recording (bare-004 =bafcad90=,
+     11.6 GB) loops every daemon that indexes it; the fix is on branch
+     =session-index-bounded-rebuild=, and the stopgap is giant finished
+     recordings parked under =~/.local/share/agent-harbor/recordings-parked/=.
+     =bc62c9d533= + MEM5/6/8 remain correct bounds (the guard and the
+     cache_warmth single-flight) but do not remove these two causes. Until (a)
+     is deployed and (b) lands, a restarted daemon regrows.
   2. *Finding 2:* measure the daemon's heap on home-pc (what the 4.4 GB is;
      start with the session-list resync of macbook-2012's 18,000 sessions),
      then either shrink the baseline or raise the soft limit to the measured
