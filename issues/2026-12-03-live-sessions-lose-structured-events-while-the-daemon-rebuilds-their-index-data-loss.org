@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fix in review (branch recorder-delivery-acks)
   :severity: data loss
   :recorded: 2026-12-03
   :observed_in: arch, xps-nixos (0.6.17 user daemons); nixos-ci-bare-001, -003, -004 before their move to 0.6.19 (pin 25.4); code read at v0.6.17, 6077dc1a1cbd (0.6.19) and agents 89bc04a394
@@ -129,119 +129,40 @@
 
 * Design: delivery acknowledgements (branch =recorder-delivery-acks=)
 
-  Decided 2026-12-03 (agent-upgrades): items 2 and 3 above, tests first.
-  The goal is that a daemon killed mid-stream loses nothing a recorder sent,
-  and that every pairing of old and new recorders and daemons keeps working.
+  Decided 2026-12-03 (agent-upgrades), simplified the same day and
+  re-approved: no migration. The design first proposed a durable
+  =recordings_index.producer_seq=; acknowledging only what is already in
+  =events.ahr= makes the producer's own claim that cursor, with a smaller
+  repeat window than a column committed in groups would give. The normative
+  text is =specs/Auto-Daemonization.md= § "Foreground reconnection (daemon
+  restart)", "Delivery acknowledgements" and "At least once".
 
-** The durable producer cursor
-
-   - =recordings_index= gains =producer_seq INTEGER NOT NULL DEFAULT 0=:
-     the highest producer sequence number whose event this daemon has
-     written to the session's =events.ahr=. One new migration for SQLite
-     and its Postgres twin (append-only; nothing in the freeze set changes).
-   - It is written by the daemon's existing per-session coalescing writer
-     (=recordings_index_writer=, RA-M1a) in the same group commit as
-     =acknowledged_seq=: a mark becomes the pair (event count, producer
-     sequence), and the coalescing keeps the highest of each. No commit is
-     added.
-   - When that commit returns, the writer publishes the committed
-     =producer_seq= on a per-session =watch= channel; that value, and only
-     that value, is what the daemon acknowledges.
-
-** The wire
-
-   - A new message, appended to the =TaskManagerMessage= union:
-     =EventsAcknowledged { last_written_seq: u64 }=, daemon to producer, on
-     the producer's own connection.
-   - A producer asks for acknowledgements with a carrier frame sent right
-     after its registration: =SessionEventSeq= numbered 0 (as the
-     usage-timing and runner-report carriers) holding a new
-     =SessionEvent::DeliveryAcknowledgementsRequested= event. Every daemon
-     that predates it drops a frame numbered 0 unread, so an old daemon
-     ignores the request and never sends the new message.
-   - The daemon sends =EventsAcknowledged= only to a connection that made
-     that request: an old producer, which never reads its event connection,
-     never receives a message it cannot decode or a buffer that fills.
-   - =RUNNER_PROTOCOL_VERSION_CURRENT= stays at 2: a version 3 registration
-     is refused by every daemon that supports only 1..=2, so the request is
-     the gate, not the version.
-
-** The producer (=DaemonSessionClient=)
-
-   - Starts each connection in /flush-is-delivery/ mode (today's
-     behaviour). It switches the connection to /acknowledged/ mode on the
-     first =EventsAcknowledged= it reads, so against an old daemon nothing
-     changes.
-   - In acknowledged mode a written frame moves from =pending= to
-     =unacked= instead of being dropped; an acknowledgement drops every
-     =unacked= frame at or below it and raises =confirmed_seq= to it.
-   - On reconnect the =unacked= frames go back to the head of =pending= and
-     are sent again after the new registration (which claims
-     =confirmed_seq=, the last acknowledged sequence).
-   - =unacked= is bounded (64 MiB of encoded frames). Past the bound the
-     oldest unacknowledged frames are given up and counted, with a warning
-     naming the session and the count: a daemon that stops writing for that
-     long costs a bounded, reported loss instead of the recorder's memory.
-   - =close= waits (within =CLOSE_FLUSH_TIMEOUT=) for the acknowledgement
-     of what it flushed, so a short-lived recorder still ends with its
-     events written.
-   - The acknowledgement is read on the same connection by a reader task,
-     so a daemon that acknowledges slowly never stalls the recorder's sends.
-
-** The daemon
-
-   - Registration seeds the de-dup cursor from the session's durable
-     =producer_seq= (read asynchronously from the recordings index) when the
-     row has one, and from the producer's claim otherwise (a session the
-     index has not seen, a daemon without an index). A producer in either
-     mode is then served correctly:
-     - acknowledged mode: it resends from its last acknowledged sequence;
-       the daemon drops what it already committed and writes the rest;
-     - flush-is-delivery mode: it never resends at or below its claim, so a
-       cursor below the claim accepts nothing old, and the existing
-       "claims more events than the recording holds" warning still reports
-       the frames that mode lost.
-   - The connection is split: frames are read and written as today; a
-     second task writes =EventsAcknowledged= whenever the session's
-     committed =producer_seq= advances (coalesced: one message per commit at
-     most, never one per event).
-   - Nothing blocking runs on an async worker: the event write
-     (=write_event=, which takes the session's =events.ahr.lock=) and the
-     count of the recording's events run on the blocking pool, in order per
-     connection; the count no longer runs while holding the =last_seen_seq=
-     mutex every session takes.
-
-** What remains
-
-   - Exactly once is not promised. A kill after an event is written and
-     before its group commit returns repeats that event when the producer
-     resends: at least once, with the repeat window bounded by one group
-     commit (milliseconds), against today's loss of everything in flight.
-     Carrying the producer sequence in the AHR record itself would close
-     the window; that is a format change left for later.
-   - A recorder of 0.6.19 or earlier against any daemon keeps today's
-     behaviour until it is upgraded; so does any recorder against a daemon
-     of 0.6.19 or earlier.
-
-** Tests (written first)
-
-   1. A daemon killed mid-stream, its producer in acknowledged mode,
-      loses no event: every sequence 1..N is in =events.ahr= after a new
-      daemon takes over, and repeats are bounded by the frames written
-      after the last commit.
-   2. An old producer (registration and frames only, never reads) against
-      this daemon: its events are written, and the daemon writes nothing to
-      its connection.
-   3. This producer against an old daemon (one that drops frames numbered 0
-      and never acknowledges): it stays in flush-is-delivery mode, its
-      =unacked= stays empty, and its events are written.
-   4. The =unacked= bound: a daemon that never acknowledges after the
-      request loses only the oldest frames past the bound, reported.
-   5. Registration does not hold other sessions up: while one session's
-      registration counts a recording held at a barrier, another session's
-      frames are written.
-   6. The migration: the column exists after migrating an existing database
-      (SQLite and Postgres), and the schema snapshots are updated.
+  - *Wire.* =EventsAcknowledged { last_written_seq }= is appended to the
+    =TaskManagerMessage= union (daemon to producer). The producer asks for
+    it with a =SessionEventSeq= numbered 0 whose body is a marker no
+    =SessionEvent= decodes as; every older daemon drops it. No protocol
+    version bump: every current daemon refuses a version 3 registration.
+  - *Daemon.* Acknowledges only a requesting connection, from its own task,
+    coalesced; a number is acknowledged once every event of its frame is
+    appended and flushed. A failed write closes an acknowledged connection
+    and rewinds the session's cursor to the last number written. The event
+    write and the registration's count of the recording run on the blocking
+    pool, the count no longer under the cursor lock.
+  - *Producer.* Keeps written frames until acknowledged (64 MiB bound,
+    oldest given up and reported), resends them after a reconnect, claims
+    the last acknowledged number; with no acknowledgement within 2 s it
+    falls back to flush-is-delivery for that connection.
+  - *Semantics.* At least once: an event written and not acknowledged when
+    the daemon died is written again, at most once per death. Exactly once
+    would need the producer's number in the AHR record (a format change,
+    deferred).
+  - *Tests* (=crates/ah-server/src/recorder.rs=): a daemon killed with
+    frames unwritten loses none; the repeat case (written, not
+    acknowledged, resent: twice at most, readers read it); an old producer
+    against this daemon; this producer against an old daemon; the
+    unacknowledged bound; a registration's count holds no other session
+    up. The wire test (=crates/ah-core/src/task_manager_wire.rs=) holds the
+    new message's selector and the request's undecodability.
 
 * Not done
 

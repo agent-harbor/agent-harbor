@@ -94,6 +94,7 @@ mod task_names {
     pub(super) const WORKSPACE_FEED_COMMIT_SWEEP: &str = "workspace feed commit sweep";
     pub(super) const REPOSITORY_FETCHER: &str = "repository state fetcher";
     pub(super) const PLUGIN_REPOSITORY_INTERESTS: &str = "plugin repository interest renewal";
+    pub(super) const PLUGIN_REPOSITORY_NOTICES: &str = "plugin repository change notices";
     pub(super) const BADGE_PERIODIC_MERGE_DETECTOR: &str = "badge periodic merge detector";
     pub(super) const VCS_ACTIVITY_CONSUMER: &str = "VCS activity metrics consumer";
     pub(super) const OPERATION_PROGRESS_DRIVER: &str = "operation progress driver";
@@ -652,6 +653,15 @@ impl Server {
             dependency_tasks.push(
                 task_names::PLUGIN_REPOSITORY_INTERESTS,
                 renewal.abort_handle(),
+            );
+            // RSF-M4: each change of the model reaches the plugins holding
+            // interest in that repository for that tenant, as a
+            // `repositories/changed` notice (protocol 1.8), through the
+            // running plugin host.
+            let notices = crate::plugin_repositories::spawn_change_notices(service.fetcher());
+            dependency_tasks.push(
+                task_names::PLUGIN_REPOSITORY_NOTICES,
+                notices.abort_handle(),
             );
             // Enabled-Practices EP17, RSF-M2: the workspace feed's commit
             // producer, a consumer of the fetcher. A startup pass, then one
@@ -2608,6 +2618,12 @@ impl Server {
                 "/sessions/:id/permissions/:req_id",
                 post(crate::manager_consent::guarded::post_respond_permission),
             )
+            // A turn's interrupt ("Esc to interrupt"): specs/REST-Service/API.md
+            // § Interrupt the Current Turn.
+            .route(
+                "/sessions/:id/interrupt",
+                post(crate::manager_consent::guarded::post_interrupt),
+            )
             // AQA-AREQ1: a person's answer to a question the session is held
             // on, a feedback request or a question its recorder parked.
             .route(
@@ -2745,6 +2761,12 @@ impl Server {
             .route(
                 "/sessions/import",
                 post(handlers::session_import::import_session),
+            )
+            // Fleet-Session-Archive §3 "Which of a host's sessions the server
+            // holds" (HSS1) — read-only, bounded per request.
+            .route(
+                "/sessions/import/held",
+                post(handlers::session_import::held_sessions),
             )
             // Fleet-Session-Archive FSA7 — register the continuation of a
             // session resumed from its archived recording; the recording
@@ -6329,6 +6351,7 @@ mod tests {
         expected.push(task_names::WORKSPACE_FEED_COMMIT_SWEEP);
         expected.push(task_names::REPOSITORY_FETCHER);
         expected.push(task_names::PLUGIN_REPOSITORY_INTERESTS);
+        expected.push(task_names::PLUGIN_REPOSITORY_NOTICES);
         expected.push(task_names::BADGE_PERIODIC_MERGE_DETECTOR);
         expected.sort_unstable();
         expected

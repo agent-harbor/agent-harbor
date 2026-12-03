@@ -212,19 +212,27 @@ impl ImportedSessions {
         row.as_ref().map(Self::map).transpose()
     }
 
+    /// The statement [`Self::by_key`] runs, before its placeholders are
+    /// translated to the connection's dialect: one lookup by the table's
+    /// unique key `(org_id, origin_node, agent, native_session_id)` and one
+    /// by the session row's primary key. Public so the query-plan tests of
+    /// the held lookup (Fleet-Session-Archive.md §3, "Which of a host's
+    /// sessions the server holds") check the statement the route runs.
+    #[must_use]
+    pub fn by_key_sql() -> String {
+        format!(
+            "SELECT {COLUMNS} FROM {FROM} WHERE i.org_id = ? AND i.origin_node = ? \
+             AND i.agent = ? AND i.native_session_id = ?"
+        )
+    }
+
     /// The imported session registered under `key` in `org_id`.
     pub async fn by_key(
         conn: &mut sqlx::AnyConnection,
         org_id: &str,
         key: ImportKey<'_>,
     ) -> crate::Result<Option<ImportedSessionRecord>> {
-        let sql = portable_conn(
-            conn,
-            &format!(
-                "SELECT {COLUMNS} FROM {FROM} WHERE i.org_id = ? AND i.origin_node = ? \
-                 AND i.agent = ? AND i.native_session_id = ?"
-            ),
-        );
+        let sql = portable_conn(conn, &Self::by_key_sql());
         let row = sqlx::query(&sql)
             .bind(org_id)
             .bind(key.origin_node)

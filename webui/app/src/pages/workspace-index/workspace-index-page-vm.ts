@@ -13,11 +13,6 @@
  */
 
 import { createMemo, createResource, createSignal, type Accessor } from 'solid-js';
-import {
-  createShownSidebars,
-  createSidebarPreference,
-} from '@agent-harbor/webui-shared/lib/sidebar-preference';
-import { sidebarsStartHidden } from '@agent-harbor/webui-shared/lib/shell-layout';
 import type {
   WorkspaceAreq,
   WorkspaceAreqDetail,
@@ -28,9 +23,8 @@ import type {
 } from '@agent-harbor/rest-client';
 import type { FilterCompletionLanguage } from '@agent-harbor/webui-shared/lib/history-completion';
 
-import { createWorkspaceSidebarVM } from '../../components/sidebar/workspace-sidebar-vm';
-import { treeSearchBoxSources } from '../../components/sidebar/tree-search';
-import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
+import { createBrowseShellVM } from '../../components/browse-page/browse-shell-vm';
+import { cardListKey, type KeyOutcome } from '../../components/browse-page/card-list-keys';
 import {
   DEFAULT_AREQ_FILTER,
   DEFAULT_ISSUE_FILTER,
@@ -46,8 +40,6 @@ import {
   type IssueSort,
   type WorkspaceIndexTab,
 } from '../../viewmodel/workspace-index-vm';
-import type { NavSection } from '../../lib/nav-registry';
-import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
 import type { WorkspaceIndexServices } from './services';
 
 export interface WorkspaceIndexPageOptions {
@@ -59,8 +51,7 @@ export interface WorkspaceIndexPageOptions {
   sidebars?: { left?: boolean; right?: boolean };
 }
 
-/** What a key press did: the View focuses the filter box for `focus-filter`. */
-export type KeyOutcome = 'handled' | 'focus-filter' | null;
+export type { KeyOutcome };
 
 /** The server does not host the workspace's checkout (`409`): retrying cannot help. */
 const notHosted = (error: unknown) =>
@@ -87,30 +78,8 @@ export function createWorkspaceIndexPageVM(
   const list = () => (opts.tab() === 'issues' ? issueList : areqList);
 
   // The task page's layout: the left sidebar is its task list, the right one
-  // its files column, here the selected item's contents.
-  // As the user keeps them on every page (TOP-66, `ui.sidebar.*`). A window
-  // too narrow for both sidebars beside the centre starts with both hidden
-  // (the cards alone), and the width hides them without changing the choice;
-  // widening shows them again (shell-layout.ts, WUI-SH-12).
-  const sidebars = createShownSidebars(
-    createSidebarPreference('left', opts.sidebars?.left),
-    createSidebarPreference('right', opts.sidebars?.right),
-    !opts.sidebars && sidebarsStartHidden(),
-  );
-  const treeVisible = sidebars.left.shown;
-  const setTreeVisible = sidebars.left.set;
-  const detailVisible = sidebars.right.shown;
-  const setDetailVisible = sidebars.right.set;
-  const [fullWidth, setFullWidth] = createSignal<'left' | 'right' | null>(null);
-  const layout = () =>
-    new TaskDetailsLayoutVM({
-      initialTaskListVisible: treeVisible(),
-      initialFilesVisible: detailVisible(),
-    });
-  const sidebar = createWorkspaceSidebarVM(services.sidebar, {
-    selection: () => null,
-    fullWidth: () => fullWidth() === 'left',
-  });
+  // its files column, here the selected item's contents (browse-shell-vm.ts).
+  const shell = createBrowseShellVM(services, opts.sidebars ? { sidebars: opts.sidebars } : {});
 
   // Each tab keeps its own filter and sort while the page is open.
   const [filters, setFilters] = createSignal<Record<WorkspaceIndexTab, string>>({
@@ -171,8 +140,7 @@ export function createWorkspaceIndexPageVM(
    */
   const open = (key: string) => {
     if (key !== opts.item()) select(key);
-    if (fullWidth() === 'left') setFullWidth(null);
-    setDetailVisible(true);
+    shell.showContents();
   };
 
   /**
@@ -180,35 +148,23 @@ export function createWorkspaceIndexPageVM(
    * cards a grid row holds (1 in the single-column list).
    */
   const onKey = (key: string, typing: boolean, columns = 1): KeyOutcome => {
-    if (typing) return null;
-    switch (key) {
-      case 'j':
-      case 'ArrowRight':
-        move(1);
-        return 'handled';
-      case 'k':
-      case 'ArrowLeft':
-        move(-1);
-        return 'handled';
-      case 'ArrowDown':
-        move(columns);
-        return 'handled';
-      case 'ArrowUp':
-        move(-columns);
-        return 'handled';
-      case '/':
-        return 'focus-filter';
-      case 'Enter': {
-        // The selected card's Enter (the View passes it only from the list).
+    const listed = cardListKey(key, typing, columns, {
+      move,
+      // The selected card's Enter (the View passes it only from the list).
+      open: () => {
         const item = opts.item();
-        if (!item) return null;
-        open(item);
-        return 'handled';
-      }
-      case 'Escape':
-        if (!opts.item()) return null;
+        if (item) open(item);
+        return !!item;
+      },
+      clear: () => {
+        if (!opts.item()) return false;
         select(undefined);
-        return 'handled';
+        return true;
+      },
+      filter: true,
+    });
+    if (listed !== undefined) return listed;
+    switch (key) {
       case '[':
         setTab('issues');
         return 'handled';
@@ -260,30 +216,10 @@ export function createWorkspaceIndexPageVM(
     detailError: () => (detail().error ? message(detail().error) : null),
     open,
 
-    layout,
-    sidebar,
-    toggleTree: () => setTreeVisible(v => !v),
-    toggleDetail: () => setDetailVisible(v => !v),
-    /** The shell hid a sidebar for the width; the user's choice stays. */
-    hideSidebar: sidebars.onSidebarHide,
-    /** The window is wide enough again: what the width hid shows again. */
-    sidebarsFit: sidebars.onSidebarsFit,
-    fullWidth,
-    setFullWidth,
-
-    /**
-     * The top bar's search box (specs/Hub-Synced-Session-Search.md, HSS4), as
-     * on the home page: the hub's sessions and the tree's conversations, its
-     * values, and opening a hit (its page).
-     */
-    searchSources: treeSearchBoxSources(services.sidebar.tree, services.search),
-    searchValues: services.search?.values,
-    openSearchHit: (href: string) => services.navigate(href),
+    ...shell,
 
     onKey,
     hrefFor,
-    menuSections: services.menuSections as Accessor<NavSection[]> | undefined,
-    workspaceSwitcher: services.workspaceSwitcher as WorkspaceSwitcherServices | undefined,
   };
   return vm;
 }
