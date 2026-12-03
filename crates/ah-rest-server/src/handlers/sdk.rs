@@ -1604,6 +1604,26 @@ async fn admit_sub_session(
         agent,
         runtime: template.map(|session| session.runtime.clone()).unwrap_or_else(default_runtime),
         workspace: WorkspaceInfo {
+            // The request's opt-in names a provider; a template's workspace opts in
+            // only where the template did.
+            continuous_snapshots: Some(
+                match (resolved_workspace.as_ref(), request.working_copy, template) {
+                    (Some(resolved), _, _) => crate::auto_snapshot::requested_continuous_snapshots(
+                        &resolved.snapshot_provider,
+                    ),
+                    (None, Some(mode), _) => crate::auto_snapshot::requested_continuous_snapshots(
+                        mode.snapshot_provider(),
+                    ),
+                    (None, None, Some(session)) => {
+                        crate::auto_snapshot::inherited_continuous_snapshots(
+                            &session.workspace,
+                            &session.workspace.snapshot_provider,
+                        )
+                    }
+                    (None, None, None) => ah_rest_api_contract::ContinuousSnapshots::Off,
+                },
+            ),
+            transport: None,
             snapshot_provider: match (resolved_workspace.as_ref(), request.working_copy) {
                 (Some(resolved), _) => resolved.snapshot_provider.clone(),
                 (None, Some(mode)) => mode.snapshot_provider().to_string(),
@@ -1690,6 +1710,7 @@ async fn admit_sub_session(
     };
 
     let mut internal = InternalSession {
+        created_from_request: true,
         extras_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
@@ -3746,6 +3767,15 @@ async fn record_ask_session(
         agent,
         runtime: template.map(|session| session.runtime.clone()).unwrap_or_else(default_runtime),
         workspace: WorkspaceInfo {
+            // A copy of the template's workspace opts in only where the template did.
+            continuous_snapshots: Some(match template {
+                Some(session) => crate::auto_snapshot::inherited_continuous_snapshots(
+                    &session.workspace,
+                    &session.workspace.snapshot_provider,
+                ),
+                None => ah_rest_api_contract::ContinuousSnapshots::Off,
+            }),
+            transport: None,
             snapshot_provider: template
                 .map(|session| session.workspace.snapshot_provider.clone())
                 .unwrap_or_else(|| "in_place".to_string()),
@@ -3816,6 +3846,7 @@ async fn record_ask_session(
     };
 
     let internal = InternalSession {
+        created_from_request: true,
         extras_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,

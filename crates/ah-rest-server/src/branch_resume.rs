@@ -198,6 +198,8 @@ mod tests {
                 resources: None,
             },
             workspace: WorkspaceInfo {
+                continuous_snapshots: None,
+                transport: None,
                 snapshot_provider: "in_place".to_string(),
                 snapshot_preference: Vec::new(),
                 mount_path: workspace.to_string_lossy().into_owned(),

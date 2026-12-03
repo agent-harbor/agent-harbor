@@ -122,6 +122,10 @@ pub struct LaunchWire {
     pub prompt: String,
     pub workspace_path: PathBuf,
     pub workspace_provider: Option<String>,
+    /// Absent from a launcher that predates it, which records no decision
+    /// (read as off).
+    #[serde(default)]
+    pub continuous_snapshots: Option<ah_rest_api_contract::ContinuousSnapshots>,
     pub agent: Option<AgentSoftware>,
     pub workers: Vec<String>,
     pub priority: SessionPriority,
@@ -192,20 +196,11 @@ pub enum SessionOp {
     RecordOwnerPid {
         pid: u32,
     },
-    RecordWorkspace {
-        provider: String,
-        mount_path: PathBuf,
-        bound_clone: Option<(PathBuf, String)>,
-        /// Absent from a launcher that predates it, which records none.
-        #[serde(default)]
-        working_copy: Option<String>,
-        /// The `ah branch` id of an AgentHarborFS workspace (its provider
-        /// metadata, `specs/CLI/README.md` § "Session Workspace
-        /// Recording"). Absent from a launcher that predates it, and for
-        /// every other provider.
-        #[serde(default)]
-        branch_id: Option<String>,
-    },
+    /// `RunSessions::record_workspace`. The record's fields sit beside `op`,
+    /// as they always have; those added after the first release
+    /// (`working_copy`, `branch_id`, `transport`, `continuous_snapshots`)
+    /// default when an older launcher omits them.
+    RecordWorkspace(crate::run_sessions::WorkspaceRecord),
     /// `RunSessions::refuse_a_held_name_for_launch`: the early name check of a
     /// launch (SH-AREQ5).
     RefuseAHeldName {
@@ -482,9 +477,10 @@ mod tests {
         );
     }
 
-    /// A launcher that predates `working_copy` and `branch_id` sends a
-    /// `RecordWorkspace` without them; the daemon still reads it, as a
-    /// record of neither.
+    /// A launcher that predates `working_copy`, `branch_id`, `transport` and
+    /// `continuous_snapshots` sends a `RecordWorkspace` without them; the
+    /// daemon still reads it, as a record of none of them (no opt-in, so
+    /// off).
     #[test]
     fn an_older_record_workspace_without_the_newer_fields_still_decodes() {
         let older = serde_json::json!({
@@ -494,18 +490,75 @@ mod tests {
             "bound_clone": null,
         });
         match serde_json::from_value::<SessionOp>(older).expect("decode an older op") {
-            SessionOp::RecordWorkspace {
-                provider,
-                working_copy,
-                branch_id,
-                ..
-            } => {
-                assert_eq!(provider, "zfs");
-                assert_eq!(working_copy, None);
-                assert_eq!(branch_id, None);
+            SessionOp::RecordWorkspace(record) => {
+                assert_eq!(
+                    record,
+                    crate::run_sessions::WorkspaceRecord::new("zfs", "/w/repo")
+                );
             }
             other => panic!("decoded as {other:?}"),
         }
+    }
+
+    /// The record's fields travel beside `op`, as the older op's did, so a
+    /// daemon that predates the newer fields still reads the ones it knows;
+    /// the opt-in is spelled `on`/`off`.
+    #[test]
+    fn a_record_workspace_carries_its_fields_beside_the_op() {
+        let record = crate::run_sessions::WorkspaceRecord {
+            bound_clone: Some(("/clones/x".into(), "pool/x".to_string())),
+            working_copy: Some("cow-overlay".to_string()),
+            branch_id: Some("br-1".to_string()),
+            transport: Some("fuse".to_string()),
+            continuous_snapshots: Some(ah_rest_api_contract::ContinuousSnapshots::Off),
+            ..crate::run_sessions::WorkspaceRecord::new("agentharborfs", "/w/branch")
+        };
+        let json =
+            serde_json::to_value(SessionOp::RecordWorkspace(record.clone())).expect("encode");
+        assert_eq!(json["op"], "record_workspace", "{json}");
+        assert_eq!(json["provider"], "agentharborfs", "{json}");
+        assert_eq!(json["mount_path"], "/w/branch", "{json}");
+        assert_eq!(
+            json["bound_clone"],
+            serde_json::json!(["/clones/x", "pool/x"]),
+            "{json}"
+        );
+        assert_eq!(json["working_copy"], "cow-overlay", "{json}");
+        assert_eq!(json["branch_id"], "br-1", "{json}");
+        assert_eq!(json["transport"], "fuse", "{json}");
+        assert_eq!(json["continuous_snapshots"], "off", "{json}");
+        match serde_json::from_value::<SessionOp>(json).expect("decode") {
+            SessionOp::RecordWorkspace(back) => assert_eq!(back, record),
+            other => panic!("decoded as {other:?}"),
+        }
+    }
+
+    /// A `LaunchWire` from a launcher that predates `continuous_snapshots`
+    /// decodes with no decision recorded.
+    #[test]
+    fn an_older_launch_wire_without_the_opt_in_still_decodes() {
+        let wire = LaunchWire {
+            unit: "claude".to_string(),
+            role: "launch".to_string(),
+            worker_noun: "workers".to_string(),
+            prompt: "p".to_string(),
+            workspace_path: "/w".into(),
+            workspace_provider: Some("zfs".to_string()),
+            continuous_snapshots: Some(ah_rest_api_contract::ContinuousSnapshots::On),
+            agent: None,
+            workers: Vec::new(),
+            priority: Default::default(),
+            origin_front_end: Default::default(),
+            description: None,
+            name: None,
+            manager: None,
+        };
+        let mut json = serde_json::to_value(&wire).expect("encode");
+        assert_eq!(json["continuous_snapshots"], "on", "{json}");
+        json.as_object_mut().expect("an object").remove("continuous_snapshots");
+        let older: LaunchWire = serde_json::from_value(json).expect("decode an older wire");
+        assert_eq!(older.continuous_snapshots, None);
+        assert_eq!(older.workspace_provider.as_deref(), Some("zfs"));
     }
 
     #[test]

@@ -812,15 +812,34 @@ fn snapshot_reference(snapshot: &SnapshotMetadata) -> SnapshotReference {
     }
 }
 
-/// Normalize a session's configured workspace provider into the storage
-/// provider that actually owns its timeline snapshots (Session-Analytics M2).
+/// Normalize a session's workspace record into the storage provider that
+/// actually owns its timeline snapshots (Session-Analytics M2).
 ///
 /// Session timeline snapshots are persisted through the AgentHarborFS
 /// content-addressed store, so unknown / `in_place` / `none` providers
 /// resolve to `agentharborfs`. Interpose is surfaced distinctly because its
 /// snapshots are metadata-only and therefore not byte-reportable.
-fn session_snapshot_provider_label(workspace_provider: &str) -> String {
-    let provider = workspace_provider.trim().to_ascii_lowercase();
+///
+/// An AgentHarborFS workspace's record names the transport its branch was
+/// made through in its provider metadata (`workspace.transport`;
+/// `specs/CLI/README.md` § "Session Workspace Recording"), and that decides.
+/// A record without it (one written before the key existed, or a REST
+/// session whose `snapshotProvider` holds a working-copy mode such as
+/// `overlay_interpose`) falls back to reading the provider string.
+fn session_snapshot_provider_label(workspace: &WorkspaceInfo) -> String {
+    if let Some(transport) = workspace
+        .transport
+        .as_deref()
+        .map(str::trim)
+        .filter(|transport| !transport.is_empty())
+    {
+        return if transport.eq_ignore_ascii_case("interpose") {
+            "agentharborfs-interpose".to_string()
+        } else {
+            "agentharborfs".to_string()
+        };
+    }
+    let provider = workspace.snapshot_provider.trim().to_ascii_lowercase();
     if provider.contains("interpose") {
         "agentharborfs-interpose".to_string()
     } else if provider.starts_with("zfs") {
@@ -3703,6 +3722,7 @@ fn legacy_internal_session_from_summary_and_recorders(
     };
 
     let mut internal = InternalSession {
+        created_from_request: false,
         extras_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
@@ -3727,6 +3747,8 @@ fn legacy_internal_session_from_summary_and_recorders(
                 resources: None,
             },
             workspace: WorkspaceInfo {
+                continuous_snapshots: None,
+                transport: None,
                 snapshot_provider: summary
                     .workspace_provider
                     .unwrap_or_else(|| "in_place".to_string()),
@@ -4472,8 +4494,7 @@ async fn build_timeline_data(
         }
     }
 
-    let provider_label =
-        session_snapshot_provider_label(&internal_session.session.workspace.snapshot_provider);
+    let provider_label = session_snapshot_provider_label(&internal_session.session.workspace);
     // The session's current/active snapshot is the most recent one on the
     // timeline; it is pinned so time-travel/branch flows are not broken.
     let active_snapshot_id = snapshots
@@ -5036,6 +5057,13 @@ pub async fn create_session(
         // The name the store claims for the session when its row is written
         // (Session-Handles.md SH-AREQ5); a held one is refused, as `409`.
         if let serde_json::Value::Object(map) = &mut config {
+            // This server creates the session from the request
+            // (`InternalSession::created_from_request`), read back after a
+            // restart as the other server-created sessions' marker is.
+            map.insert(
+                crate::models::PERSISTED_CREATED_FROM_REQUEST_KEY.to_string(),
+                json!(true),
+            );
             if let Some(name) = request.name.as_deref() {
                 map.insert(
                     ah_local_db::session_handles::RUNTIME_CONFIG_NAME_KEY.to_string(),
@@ -5200,6 +5228,7 @@ pub async fn create_session(
 
     let now = chrono::Utc::now();
     let internal_session = InternalSession {
+        created_from_request: true,
         extras_request: None,
         // The consent the evaluation scheduler enforces, as for a task.
         manager_request: request.manager.clone(),
@@ -5221,6 +5250,8 @@ pub async fn create_session(
                 resources: None,
             },
             workspace: WorkspaceInfo {
+                continuous_snapshots: Some(ah_rest_api_contract::ContinuousSnapshots::Off),
+                transport: None,
                 snapshot_provider: "in_place".to_string(),
                 snapshot_preference: Vec::new(),
                 mount_path: workspace_path.clone().unwrap_or_else(|| "/tmp/workspace".to_string()),
@@ -7050,6 +7081,11 @@ async fn create_hosted_session_branch(
         agent: child_agent,
         runtime: parent.session.runtime.clone(),
         workspace: WorkspaceInfo {
+            continuous_snapshots: Some(crate::auto_snapshot::inherited_continuous_snapshots(
+                &parent.session.workspace,
+                &parent.session.workspace.snapshot_provider,
+            )),
+            transport: None,
             snapshot_provider: parent.session.workspace.snapshot_provider.clone(),
             snapshot_preference: parent.session.workspace.snapshot_preference.clone(),
             mount_path: workspace_mount.clone(),
@@ -7105,6 +7141,7 @@ async fn create_hosted_session_branch(
     let mut child_events = vec![status_event];
     child_events.extend(context_reconstruction_events);
     let child_internal = InternalSession {
+        created_from_request: true,
         extras_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
@@ -7596,6 +7633,11 @@ async fn create_session_branch_from_request(
         agent: child_agent,
         runtime: parent.session.runtime.clone(),
         workspace: WorkspaceInfo {
+            continuous_snapshots: Some(crate::auto_snapshot::inherited_continuous_snapshots(
+                &parent.session.workspace,
+                &child_snapshot_provider,
+            )),
+            transport: None,
             snapshot_provider: child_snapshot_provider,
             snapshot_preference: parent.session.workspace.snapshot_preference.clone(),
             mount_path: workspace_mount.clone(),
@@ -7651,6 +7693,7 @@ async fn create_session_branch_from_request(
     let mut child_events = vec![status_event];
     child_events.extend(context_reconstruction_events);
     let child_internal = InternalSession {
+        created_from_request: true,
         extras_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
@@ -12914,6 +12957,75 @@ mod fs_snapshots_policy_tests {
             metadata(json!({"fs_snapshots": "zfs"})),
             metadata(json!({"fs_snapshots": "disable"})),
         ]));
+    }
+}
+
+#[cfg(test)]
+mod snapshot_provider_label_tests {
+    use super::*;
+
+    fn workspace(provider: &str, transport: Option<&str>) -> WorkspaceInfo {
+        let mut workspace: WorkspaceInfo =
+            serde_json::from_value(json!({ "snapshotProvider": provider, "mountPath": "/w" }))
+                .expect("a workspace record");
+        workspace.transport = transport.map(str::to_string);
+        workspace
+    }
+
+    /// An AgentHarborFS record's `transport` decides its timeline snapshots'
+    /// label and whether they capture content, whatever the provider says
+    /// (`specs/CLI/README.md` § "Session Workspace Recording"): an interpose
+    /// branch's are metadata-only, a kernel transport's are not.
+    #[test]
+    fn the_recorded_transport_labels_an_agentharborfs_sessions_snapshots() {
+        for (transport, label, reportable) in [
+            ("interpose", "agentharborfs-interpose", false),
+            ("fuse", "agentharborfs", true),
+            ("fskit", "agentharborfs", true),
+            ("winfsp", "agentharborfs", true),
+        ] {
+            let shown =
+                session_snapshot_provider_label(&workspace("agentharborfs", Some(transport)));
+            assert_eq!(shown, label, "{transport}");
+            assert_eq!(
+                session_snapshot_reportability(&shown, 10) != SnapshotReportability::NotReportable,
+                reportable,
+                "{transport}"
+            );
+        }
+        // The provider string does not override the recorded transport.
+        assert_eq!(
+            session_snapshot_provider_label(&workspace("agentharborfs-interpose", Some("fuse"))),
+            "agentharborfs"
+        );
+    }
+
+    /// A record without a transport (an older row, or a REST session whose
+    /// provider holds a working-copy mode) is labelled from the provider
+    /// string, as before.
+    #[test]
+    fn a_record_without_a_transport_falls_back_to_the_provider() {
+        for (provider, label) in [
+            ("overlay_interpose", "agentharborfs-interpose"),
+            ("agentharborfs-interpose", "agentharborfs-interpose"),
+            ("agentharborfs", "agentharborfs"),
+            ("zfs", "zfs"),
+            ("btrfs", "btrfs"),
+            ("git", "git"),
+            ("in_place", "agentharborfs"),
+            ("", "agentharborfs"),
+        ] {
+            assert_eq!(
+                session_snapshot_provider_label(&workspace(provider, None)),
+                label,
+                "{provider:?}"
+            );
+        }
+        assert_eq!(
+            session_snapshot_provider_label(&workspace("agentharborfs", Some("  "))),
+            "agentharborfs",
+            "a blank transport is none"
+        );
     }
 }
 
@@ -18261,6 +18373,7 @@ mod tests {
         ));
 
         let parent = InternalSession {
+            created_from_request: false,
             extras_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
@@ -18382,6 +18495,8 @@ mod tests {
                 resources: None,
             },
             workspace: WorkspaceInfo {
+                continuous_snapshots: None,
+                transport: None,
                 snapshot_provider: "vm".to_string(),
                 snapshot_preference: Vec::new(),
                 mount_path: "/home/agent/agent-harbor".to_string(),
@@ -20012,6 +20127,7 @@ mod tests {
         session.ended_at = Some(completed_at);
         session.updated_at = completed_at;
         let internal = InternalSession {
+            created_from_request: false,
             extras_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
@@ -20165,6 +20281,7 @@ mod tests {
         session.ended_at = Some(stopped_at);
         session.updated_at = stopped_at;
         let internal = InternalSession {
+            created_from_request: false,
             extras_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
@@ -21334,6 +21451,7 @@ mod tests {
         let event_timestamp = started_at.timestamp() as u64;
         let event = SessionEvent::status(SessionStatus::Running, event_timestamp);
         let internal_session = InternalSession {
+            created_from_request: false,
             extras_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,

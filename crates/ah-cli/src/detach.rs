@@ -1032,6 +1032,10 @@ pub struct DetachableWork {
     /// checkout
     /// (issue `2026-10-07-session-show-reports-the-live-checkout-for-a-branch-session`, fixed in `842444bfe7`).
     pub branch: Option<String>,
+    /// The launch's opt-in to continuous snapshots, recorded beside the
+    /// `--branch` provider on the session row ([`LaunchSession::continuous_snapshots`]).
+    /// `None` for a command that makes no such decision.
+    pub continuous_snapshots: Option<ah_rest_api_contract::ContinuousSnapshots>,
     /// Where the agent's own final message is in the detached log, for a
     /// direct agent launch whose output has a readable one; `None` for every
     /// other command. See [`FinalMessageFormat`].
@@ -1195,6 +1199,11 @@ pub struct LaunchSession {
     pub agent: Option<AgentSoftware>,
     /// The `--branch` the work runs in, when it names one.
     pub branch: Option<String>,
+    /// The launch's opt-in to continuous snapshots, recorded beside a
+    /// `--branch` launch's provider (`continuousSnapshots`;
+    /// `specs/CLI/README.md` § "Session Workspace Recording"). `None` for a
+    /// command that makes no such decision.
+    pub continuous_snapshots: Option<ah_rest_api_contract::ContinuousSnapshots>,
     /// The resolved priority the session starts at
     /// (`specs/Inbox-Prioritization.md`, Session Priority).
     pub priority: ah_domain_types::SessionPriority,
@@ -1219,6 +1228,7 @@ impl DetachableWork {
             repo_root: self.repo_root.clone(),
             agent: self.agent,
             branch: self.branch.clone(),
+            continuous_snapshots: self.continuous_snapshots,
             priority: self.priority.unwrap_or_default(),
             description: self.description.clone(),
             name: self.name.clone(),
@@ -1368,6 +1378,7 @@ async fn register_launch_session_with(
                 workspace_provider: branch_workspace
                     .as_ref()
                     .map(|branch| branch.provider.as_str()),
+                continuous_snapshots: launch.continuous_snapshots,
                 agent: launch.agent,
                 workers: &[],
                 priority: launch.priority,
@@ -3806,6 +3817,7 @@ mod tests {
                 prompt: "a launch told to stop".to_string(),
                 workspace_path: directory.path(),
                 workspace_provider: None,
+                continuous_snapshots: None,
                 agent: None,
                 workers: &[],
                 priority: ah_domain_types::SessionPriority::High,
@@ -4544,6 +4556,7 @@ mod tests {
                 agent: None,
                 json: false,
                 branch: None,
+                continuous_snapshots: None,
                 final_message: None,
                 priority: None,
                 description: None,

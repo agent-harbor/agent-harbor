@@ -152,10 +152,11 @@
     (=AgentStartArgs::record_agentharborfs_launch_workspace=, called from
     =settle_launch_workspace=; manager decision, ah-fleet-mgmt, 2026-11-29,
     option C). =mountPath= is the host-visible branch directory the agent works
-    in (the prepared =exec_path=), the provider names the transport
-    (=agentharborfs-fuse=, =agentharborfs-interpose=, which do not opt the
-    session into the REST per-event snapshots), with =workingCopy= and the
-    branch's =branchId=. =ah session show= prints the branch directory and
+    in (the prepared =exec_path=), the provider is =agentharborfs=, with
+    =workingCopy=, the branch's =branchId= and its =transport= (=fuse=,
+    =interpose=; decided 2026-11-30, spec text pending approval), and the
+    launch's opt-in as =continuousSnapshots=, which the REST per-event
+    snapshots read instead of the provider. =ah session show= prints the branch directory and
     provider, and =ah session run= runs a workspace tool there. The session's
     Git inspection reads the branch directory, which still exists at the
     session's end while the launch leaves its branch behind

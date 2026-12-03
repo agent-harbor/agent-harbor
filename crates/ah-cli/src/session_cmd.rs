@@ -7491,6 +7491,8 @@ pub(crate) mod tests {
                 resources: None,
             },
             workspace: WorkspaceInfo {
+                continuous_snapshots: None,
+                transport: None,
                 snapshot_provider: "agentharborfs".to_string(),
                 snapshot_preference: Vec::new(),
                 mount_path: "/var/ah/workspaces/demo".to_string(),

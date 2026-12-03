@@ -1,0 +1,58 @@
+#+TITLE: No end-to-end test covers a direct FSKit AgentHarborFS launch recording its workspace and its =fskit= transport
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ tui-session-run (TUI Workspace Tools M2, uncommitted), by reading the tests; the Linux hosts that run this suite cannot run FSKit.
+  :area: =crates/ah-cli/tests/session_run_snapshot.rs=; =crates/ah-cli/src/run_sessions.rs= (=agentharborfs_transport=); =crates/ah-cli/src/agent/start.rs= (=record_agentharborfs_launch_workspace=, =acp_workspace_record=)
+  :END:
+
+* Observed
+
+  A direct AgentHarborFS launch records its workspace on its session row with
+  the provider =agentharborfs= and, in the provider metadata, the transport its
+  branch was made through (=specs/CLI/README.md= § "Session Workspace
+  Recording", spec text pending the operator's approval at the time of
+  writing). Consumers that label the session's snapshots, or report whether
+  they capture content, read that transport; an interpose branch's snapshots
+  are metadata-only. (Whether the REST server snapshots the session does not
+  depend on it: since 2026-12-01 the server takes automatic per-event
+  snapshots only of a session it created from a request.)
+
+  On macOS the kernel transport is FSKit, or FUSE-T when FSKit is not usable.
+  An FSKit session's cleanup token is an opaque id with no
+  =agentharborfs:…= prefix, so =run_sessions::agentharborfs_transport= takes
+  =fskit= from that shape on macOS, and from the launch's own selector
+  (=agentharborfs-fskit=) or the platform default when no token is handed
+  back. Only the unit test
+  =run_sessions::tests::an_agentharborfs_cleanup_token_names_the_transport_recorded=
+  covers this. It runs the pure function with =os= set to ="macos"=.
+
+  The end-to-end cases in =crates/ah-cli/tests/session_run_snapshot.rs= cover
+  FUSE and interpose on Linux only. No test launches a real direct FSKit
+  session and checks that its row records =transport: fskit=, the branch
+  directory and the opt-in, or that =ah session run= runs there.
+
+* Expected
+
+  An end-to-end case, on a macOS host with FSKit available, launches
+  =ah claude --working-copy cow-overlay --fs-snapshots agentharborfs-fskit= (and
+  =agentharborfs= where FSKit is the default). It asserts the recorded
+  =snapshotProvider= =agentharborfs=, =transport= =fskit=,
+  =continuousSnapshots= =on= and the workspace path. A FUSE-T fallback case
+  asserts =transport= =fuse=. The cases fail, never skip, when FSKit is
+  missing on a host that claims it.
+
+* Suggested direction
+
+  Add the FSKit and FUSE-T cases to =session_run_snapshot.rs= behind
+  =cfg(target_os = "macos")=. Run them on the macOS runner that already
+  provisions the FSKit mount (=just create-test-filesystems=). Option A for
+  direct AgentHarborFS launches (operator, 2026-11-30: bind the branch
+  directory over the source path) changes what these cases assert about the
+  workspace path, so write them against the behaviour current at that time.
+
+* Cross-references
+  - =milestones/2026-11-17-TUI-Workspace-Tools.milestones.org= M2 (operator's
+    decisions of 2026-11-30)

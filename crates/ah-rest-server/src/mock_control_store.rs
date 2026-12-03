@@ -281,6 +281,10 @@ impl SessionStore for MockControlSessionStore {
                     agent: agent_config.clone(),
                     runtime: request.runtime.clone(),
                     workspace: ah_rest_api_contract::WorkspaceInfo {
+                        continuous_snapshots: Some(
+                            crate::auto_snapshot::requested_continuous_snapshots("git"),
+                        ),
+                        transport: None,
                         snapshot_provider: "git".to_string(),
                         snapshot_preference: request
                             .workspace
@@ -389,6 +393,7 @@ impl SessionStore for MockControlSessionStore {
                 }
             }
             return Ok(Some(InternalSession {
+                created_from_request: false,
                 extras_request: None,
                 manager_request: None,
                 provisioned_workspace_cleanup: None,
@@ -790,6 +795,7 @@ mod tests {
     fn make_internal_session(session_id: &str) -> InternalSession {
         let now = Utc::now();
         InternalSession {
+            created_from_request: false,
             extras_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
@@ -821,6 +827,8 @@ mod tests {
                     resources: None,
                 },
                 workspace: ah_rest_api_contract::WorkspaceInfo {
+                    continuous_snapshots: None,
+                    transport: None,
                     snapshot_provider: "git".to_string(),
                     snapshot_preference: Vec::new(),
                     mount_path: "/tmp/workspace".to_string(),

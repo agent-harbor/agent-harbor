@@ -1196,6 +1196,8 @@ async fn seed_event_backed_session(
             resources: None,
         },
         workspace: WorkspaceInfo {
+            continuous_snapshots: None,
+            transport: None,
             snapshot_provider: "in_place".to_string(),
             snapshot_preference: Vec::new(),
             mount_path: "/tmp/task-list-projection".to_string(),
@@ -1246,6 +1248,7 @@ async fn seed_event_backed_session(
         .session_store
         .insert_session(
             InternalSession {
+                created_from_request: false,
                 extras_request: None,
                 manager_request: None,
                 provisioned_workspace_cleanup: None,

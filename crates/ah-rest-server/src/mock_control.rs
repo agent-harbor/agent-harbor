@@ -1616,6 +1616,8 @@ mod tests {
                 resources: None,
             },
             workspace: ah_rest_api_contract::WorkspaceInfo {
+                continuous_snapshots: None,
+                transport: None,
                 snapshot_provider: "git".to_string(),
                 snapshot_preference: Vec::new(),
                 mount_path: "/tmp".to_string(),

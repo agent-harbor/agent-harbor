@@ -24,9 +24,16 @@
 //! transport, FUSE on Linux; and `--fs-snapshots agentharborfs-interpose`)
 //! runs its agent in a host-visible branch directory (the transport's mount,
 //! or the interpose daemon's branch view). It records that directory as the
-//! session's workspace path, with the transport as the provider, and
+//! session's workspace path, with the provider `agentharborfs` and the
+//! transport (`fuse`, `interpose`) in its provider metadata, and
 //! `ah session run` runs the command directly in it, in the caller's own
 //! namespaces.
+//!
+//! Every launch records its opt-in to continuous snapshots
+//! (`continuousSnapshots`): `on` for a launch whose `--fs-snapshots` names a
+//! provider, `off` for one that leaves it `auto`, even when `auto` resolves to
+//! a provider (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous
+//! snapshots are opt-in").
 //!
 //! Milestone M2 of `milestones/2026-11-17-TUI-Workspace-Tools.milestones.org`
 //! (operator's decisions of 2026-11-29; for AgentHarborFS the manager's
@@ -200,7 +207,8 @@ fn e2e_session_run_in_a_snapshot_session_runs_in_its_path_preserving_view() {
 /// state database before the agent starts: provider `zfs`, working copy
 /// `cow-overlay`, the source path as the workspace path, and the bound clone
 /// — the clone's own path, which holds the agent's file, and its dataset,
-/// the filesystem that path is on. `ah session show` reports it as an
+/// the filesystem that path is on — and `continuousSnapshots: on`, the
+/// opt-in its `--fs-snapshots zfs` made. `ah session show` reports it as an
 /// isolated run, not as `in_place`.
 ///
 /// @tag e2e
@@ -240,6 +248,12 @@ fn e2e_a_direct_snapshot_launch_records_its_workspace() {
         workspace["workingCopy"],
         "cow-overlay",
         "the resolved working-copy mode is recorded (see {}): {config}",
+        fixture.log_path.display()
+    );
+    assert_eq!(
+        workspace["continuousSnapshots"],
+        "on",
+        "a launch naming its provider records that it opted in (see {}): {config}",
         fixture.log_path.display()
     );
     assert_eq!(
@@ -299,6 +313,50 @@ fn e2e_a_direct_snapshot_launch_records_its_workspace() {
     fixture.release_and_wait_for_the_launch();
 }
 
+/// A direct `cow-overlay` launch that leaves `--fs-snapshots` at `auto`
+/// still records the provider `auto` resolved to (`zfs`, on the ZFS test
+/// dataset), but records `continuousSnapshots: off`: `auto` selects a provider
+/// for workspace preparation and does not opt in, so the REST server's
+/// per-event snapshots, which read this key and never the provider, stay off
+/// (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous snapshots are
+/// opt-in"; issues/2026-11-29-the-acp-launch-path-records-its-resolved-provider-which-opts-an-auto-launch-into-rest-per-event-snapshots.org).
+///
+/// @tag e2e
+/// @tag zfs
+/// @spec specs/CLI/README.md#session-workspace-recording
+/// @spec specs/FS-Snapshots/FS-Snapshots-Overview.md#continuous-snapshots-are-opt-in
+#[test]
+#[serial_test::file_serial(zfs_snapshot_lifecycle)]
+fn e2e_an_auto_snapshot_launch_records_continuous_snapshots_off() {
+    let mut fixture = Fixture::new(
+        "e2e_an_auto_snapshot_launch_records_continuous_snapshots_off",
+        Provider::Zfs,
+    );
+    fixture.fs_snapshots = "auto";
+    let session_id = fixture.launch_and_wait_for_the_agent();
+    let workspace = fixture.recorded_workspace(&session_id);
+    assert_eq!(
+        workspace["snapshotProvider"],
+        "zfs",
+        "vacuity: `auto` resolved to a provider, which the record names (see {}): {workspace}",
+        fixture.log_path.display()
+    );
+    assert_eq!(
+        workspace["continuousSnapshots"],
+        "off",
+        "an `auto` launch records that it did not opt in (see {}): {workspace}",
+        fixture.log_path.display()
+    );
+    let recorded: ah_rest_api_contract::WorkspaceInfo =
+        serde_json::from_value(workspace.clone()).expect("the REST projection reads the record");
+    assert!(
+        !recorded.continuous_snapshots_on(),
+        "the REST projection reads the record as off (see {}): {workspace}",
+        fixture.log_path.display()
+    );
+    fixture.release_and_wait_for_the_launch();
+}
+
 /// A direct Btrfs `cow-overlay` launch records its workspace like a ZFS one
 /// (provider `btrfs`, the source path as the workspace path, the snapshot
 /// subvolume as its bound clone), and `ah session run` runs the command in
@@ -336,6 +394,12 @@ fn e2e_session_run_in_a_btrfs_snapshot_session_runs_in_its_path_preserving_view(
         workspace["snapshotProvider"],
         "btrfs",
         "the resolved provider is recorded (see {}): {workspace}",
+        fixture.log_path.display()
+    );
+    assert_eq!(
+        workspace["continuousSnapshots"],
+        "on",
+        "a launch naming its provider records that it opted in (see {}): {workspace}",
         fixture.log_path.display()
     );
     assert_eq!(
@@ -394,8 +458,9 @@ fn e2e_session_run_in_a_btrfs_snapshot_session_runs_in_its_path_preserving_view(
 /// A direct AgentHarborFS kernel-transport launch (`--fs-snapshots
 /// agentharborfs`, FUSE on Linux) runs its agent in the host-visible branch
 /// directory of the transport's mount. It records that directory as the
-/// workspace path (`agentharborfs-fuse`, no bound clone, its branch id), and
-/// `ah session run` runs the command there, directly.
+/// workspace path (provider `agentharborfs`, transport `fuse`, no bound
+/// clone, its branch id, opted in), and `ah session run` runs the command
+/// there, directly.
 ///
 /// @tag tui-workspace-tools
 /// @tag e2e
@@ -409,14 +474,15 @@ fn e2e_session_run_in_an_agentharborfs_session_runs_in_its_branch_directory() {
     agentharborfs_session_runs_in_its_branch_directory(
         "e2e_session_run_in_an_agentharborfs_session_runs_in_its_branch_directory",
         Provider::AgentHarborFs,
-        "agentharborfs-fuse",
+        "fuse",
     );
 }
 
 /// A direct AgentHarborFS interpose launch (`--fs-snapshots
 /// agentharborfs-interpose`) runs its agent in the interpose daemon's
 /// host-visible branch view. It records that directory the same way
-/// (`agentharborfs-interpose`), and `ah session run` runs the command there.
+/// (provider `agentharborfs`, transport `interpose`), and `ah session run`
+/// runs the command there.
 ///
 /// @tag tui-workspace-tools
 /// @tag e2e
@@ -429,7 +495,7 @@ fn e2e_session_run_in_an_agentharborfs_interpose_session_runs_in_its_branch_dire
     agentharborfs_session_runs_in_its_branch_directory(
         "e2e_session_run_in_an_agentharborfs_interpose_session_runs_in_its_branch_dir",
         Provider::AgentHarborFsInterpose,
-        "agentharborfs-interpose",
+        "interpose",
     );
 }
 
@@ -439,7 +505,7 @@ fn e2e_session_run_in_an_agentharborfs_interpose_session_runs_in_its_branch_dire
 fn agentharborfs_session_runs_in_its_branch_directory(
     name: &str,
     provider: Provider,
-    recorded_provider: &str,
+    recorded_transport: &str,
 ) {
     let mut fixture = Fixture::new(name, provider);
     let session_id = fixture.launch_and_wait_for_the_agent();
@@ -470,8 +536,21 @@ fn agentharborfs_session_runs_in_its_branch_directory(
     );
     assert_eq!(
         workspace["snapshotProvider"],
-        recorded_provider,
-        "the transport the branch was made through is recorded (see {}): {workspace}",
+        "agentharborfs",
+        "the provider is recorded as `agentharborfs`, whichever transport (see {}): {workspace}",
+        fixture.log_path.display()
+    );
+    assert_eq!(
+        workspace["transport"],
+        recorded_transport,
+        "the transport the branch was made through is its provider metadata (see {}): \
+         {workspace}",
+        fixture.log_path.display()
+    );
+    assert_eq!(
+        workspace["continuousSnapshots"],
+        "on",
+        "a launch naming its provider records that it opted in (see {}): {workspace}",
         fixture.log_path.display()
     );
     assert_eq!(
@@ -542,7 +621,7 @@ fn agentharborfs_session_runs_in_its_branch_directory(
     assert!(
         shown.status.success()
             && text.contains(&format!(
-                "{} (provider: {recorded_provider})",
+                "{} (provider: agentharborfs)",
                 branch_dir.display()
             )),
         "`ah session show` names the branch directory and the provider (see {}):\n{}",
@@ -590,6 +669,9 @@ impl Provider {
 /// AgentHarborFS, under the root).
 struct Fixture {
     provider: Provider,
+    /// The launch's `--fs-snapshots`: the provider's own name
+    /// ([`Provider::fs_snapshots`]) unless a test sets another (`auto`).
+    fs_snapshots: &'static str,
     root: tempfile::TempDir,
     /// The repository's temporary directory (ZFS, AgentHarborFS), removed on
     /// drop.
@@ -682,6 +764,7 @@ impl Fixture {
         let log = std::fs::File::create(&log_path).expect("create the test log");
         let fixture = Self {
             provider,
+            fs_snapshots: provider.fs_snapshots(),
             root,
             repo_dir,
             btrfs_subvolume,
@@ -780,7 +863,7 @@ impl Fixture {
             "--working-copy",
             "cow-overlay",
             "--fs-snapshots",
-            self.provider.fs_snapshots(),
+            self.fs_snapshots,
             "--",
             "-p",
             PROMPT,
@@ -957,6 +1040,9 @@ impl Fixture {
             .env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &self.socket)
             .env("XDG_CONFIG_HOME", self.root.path().join("home/.config"))
             .env_remove("AH_PRIORITY")
+            // The launch's opt-in is its own `--fs-snapshots`; a caller's
+            // configured selector must not decide it.
+            .env_remove("AH_FS_SNAPSHOTS")
             .env_remove("AH_TASK_MANAGER_SOCKET")
             .env_remove("AH_SESSION_ID")
             .env_remove("AH_SUPERVISOR_SESSION_ID")

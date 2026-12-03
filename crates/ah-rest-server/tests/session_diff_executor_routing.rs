@@ -315,6 +315,8 @@ async fn insert_vm_session(
             resources: None,
         },
         workspace: WorkspaceInfo {
+            continuous_snapshots: None,
+            transport: None,
             snapshot_provider: workspace_provider.to_string(),
             snapshot_preference: Vec::new(),
             mount_path: "/home/agent/agent-harbor".to_string(),
@@ -361,6 +363,7 @@ async fn insert_vm_session(
         .session_store
         .insert_session(
             InternalSession {
+                created_from_request: false,
                 extras_request: None,
                 manager_request: None,
                 provisioned_workspace_cleanup: None,

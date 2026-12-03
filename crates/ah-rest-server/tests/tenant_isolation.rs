@@ -712,6 +712,8 @@ async fn insert_poisoned_task_session_with_branch(
             resources: None,
         },
         workspace: WorkspaceInfo {
+            continuous_snapshots: None,
+            transport: None,
             snapshot_provider: "in_place".to_string(),
             snapshot_preference: Vec::new(),
             mount_path: "/tmp/poisoned-cross-tenant-session".to_string(),
@@ -758,6 +760,7 @@ async fn insert_poisoned_task_session_with_branch(
         .session_store
         .insert_session(
             InternalSession {
+                created_from_request: false,
                 extras_request: None,
                 manager_request: None,
                 provisioned_workspace_cleanup: None,

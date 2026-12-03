@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3: open and focus the tools (new-window, split) on [workspace-tools] and `ah session run`, implementing the WorkspaceTools port M1 defined (replacing UnconfiguredWorkspaceTools in record.rs); then M4 the tools widget
-  :last_updated: 2026-11-29
-  :current_milestone: M3
-  :executive_summary: Task window runs only the session TUI; terminal, changes viewer and editor open from leader t/g/e. Spec approved; M0 done (one-pane task window pinned by an e2e test). M1 done: leader t/g/e call a WorkspaceTools port that reports every tool unconfigured until M3; the switch is leader Tab or F4. M2 done: [workspace-tools] is configured and validated (tui-user-shell its alias) and `ah session run` runs a command in a local session's workspace with the user's rights (a snapshot session's in a path-preserving view at the source path, and direct snapshot launches record their workspace: operator's decisions of 2026-11-29; a direct AgentHarborFS launch records the host-visible branch directory its agent works in, and `ah session run` runs there with no namespace: manager decision, ah-fleet-mgmt 2026-11-29, option C); remote, devcontainer and VM sessions are refused as not supported yet until M5 (manager decision, ah-fleet-mgmt 2026-11-28, applying the operator's gating of M5 on Executor-Enrollment).
+  :next_steps: M2 rework: option A (operator 2026-11-30), a direct AgentHarborFS launch binds its branch directory over the source path and `ah session run` uses the same path-preserving view (a separate task, with its spec text); then the operator's approval of M2's pending spec changes. M3 (open and focus the tools) is driven separately; M4 has landed
+  :last_updated: 2026-12-01
+  :current_milestone: M2
+  :executive_summary: Task window runs only the session TUI; terminal, changes viewer and editor open from leader t/g/e. M0, M1 done; M4 done (tools widget, 5e8ee72325); M3 in progress separately. M2 in progress again: [workspace-tools] and `ah session run` for local sessions work (snapshot sessions in a path-preserving view); the 2026-11-30 decisions are implemented with passing tests (workspace records carry the launch's continuousSnapshots opt-in, which alone drives the REST per-event snapshots, and AgentHarborFS records provider agentharborfs with its transport) pending operator approval of the spec text; option A for direct AgentHarborFS launches (bind the branch over the source path) replaces option C and is pending. Remote, devcontainer and VM sessions are refused until M5.
   :manager: @ah-fleet-mgmt
   :END:
 
@@ -262,7 +262,7 @@
 
 ** M2: `[workspace-tools]` and `ah session run` for local sessions
    :PROPERTIES:
-   :status: completed
+   :status: in_progress
    :depends_on:
    :complexity: medium
    :END:
@@ -273,7 +273,8 @@
     - [X] A remote session reports "not supported yet" naming M5, with a non-zero exit
     - [X] A snapshot session (its workspace a clone bound over the source path) runs the command in a path-preserving view of that workspace at the source path, as `ah branch exec` does: still the caller's rights, no agent sandbox policy, the exit status forwarded; `sudo` does not work there; other local sessions unchanged
     - [X] A direct launch whose workspace is a ZFS/Btrfs clone (`--working-copy cow-overlay`, `--fs-snapshots`) records its workspace on its session row before the agent starts: the resolved provider and working-copy mode, the source path, and the bound clone's path and dataset (specs/CLI/README.md § "Session Workspace Recording")
-    - [X] A direct AgentHarborFS launch (`--fs-snapshots agentharborfs`, the kernel transport, and `agentharborfs-interpose`; `agentharborfs-fuse` and an `auto` that picks AgentHarborFS take the same path) records its workspace on its session row before the agent starts: the host-visible branch directory its agent works in as the workspace path, the transport the branch was made through as the provider (`agentharborfs-fuse`, `agentharborfs-interpose`), the working-copy mode and the branch id
+    - [X] A direct AgentHarborFS launch (`--fs-snapshots agentharborfs`, the kernel transport, and `agentharborfs-interpose`; `agentharborfs-fuse` and an `auto` that picks AgentHarborFS take the same path) records its workspace on its session row before the agent starts: the host-visible branch directory its agent works in as the workspace path, the provider `agentharborfs`, the working-copy mode, and as provider metadata the branch id and the transport the branch was made through (`fuse`, `interpose`)
+    - [X] Every launcher's workspace record (direct ZFS/Btrfs and AgentHarborFS, ACP, a `--branch` registration) carries the launch's opt-in as `continuousSnapshots` (`on|off`); the REST server records it for a session it creates from a request (`on` when the request names a provider) and persists it; its automatic per-event snapshots run only for a session recorded `on`, never inferred from `snapshotProvider` (operator's decisions of 2026-11-30; spec text pending approval)
     - [X] `ah session run` on such a session runs the command directly in that branch directory: no namespace (`sudo` keeps working), the caller's rights, no sandbox, the exit status forwarded; a branch directory that no longer exists is refused, never replaced by the source checkout; where the agent runs is unchanged
 
 *** Spec Changes
@@ -295,27 +296,27 @@
     - spec: specs/TUI-PRD.md
       sections: Task Window and Workspace Tools ("Where the tool runs")
       summary: An AgentHarborFS session's tool runs in the host-visible branch directory its agent works in, with no namespace.
-      commits: this commit
+      commits: 7b0f684f2c
       approval: pending
     - spec: specs/CLI/session.md
       sections: ah session run (the `--` form)
       summary: For an AgentHarborFS session the command runs in the host-visible branch directory its agent works in, with no namespace.
-      commits: this commit
+      commits: 7b0f684f2c
       approval: pending
     - spec: specs/CLI/session.md
       sections: ah session run (DESCRIPTION, first sentence)
       summary: Editorial alignment with the `--` form: "Launch a process … inside the session namespace … safely" now reads "in the session's workspace and runtime context, as the `--` form below describes"; a local session runs directly in its workspace, a snapshot session in a path-preserving view.
-      commits: this commit
+      commits: 7b0f684f2c
       approval: editorial
     - spec: specs/CLI/README.md
       sections: Session Workspace Recording
       summary: The record gains `continuousSnapshots` (`on|off`), the launch's opt-in decision (the one exported as `AH_CONTINUOUS_SNAPSHOTS`), which the REST server's automatic per-event snapshots read instead of the provider; the AgentHarborFS provider metadata gains `transport` (`fuse`, `fskit`, `winfsp`, `interpose`) beside the branch id. The recorded provider stays `agentharborfs`: `agentharborfs-<transport>` is only an `--fs-snapshots` selector value (the transport-qualified provider names 7b0f684f2c proposed are dropped).
-      commits: this commit
+      commits: 30cc9f0bc1
       approval: pending
     - spec: specs/FS-Snapshots/FS-Snapshots-Overview.md
       sections: Continuous snapshots are opt-in; State Persistence Integration
       summary: The opt-in decision is recorded as `continuousSnapshots`: a launcher records its own launch's decision, the REST server records it for a session it creates from a request (`on` when the request names a provider in `snapshot_provider`), and a record without the key is off. The REST server's per-event snapshots run only for a session recorded `on` and never infer the decision from `snapshotProvider`. The State Persistence list names `continuousSnapshots` and the AgentHarborFS branch id and `transport` in the provider metadata.
-      commits: this commit
+      commits: 30cc9f0bc1
       approval: pending
 
 *** Verification
@@ -362,7 +363,7 @@
       allowed_mocks: A shell-script `claude` (AH_CLAUDE_BINARY) that writes one file into its workspace and waits to be released, with a placeholder key and a dead-end base URL; the launch, the clone, the daemon and `ah session run` are production code
     - test_name: e2e_a_direct_snapshot_launch_records_its_workspace
       file: crates/ah-cli/tests/session_run_snapshot.rs
-      description: The direct launch's session row in the local state database records `snapshotProvider` zfs, `workingCopy` cow-overlay, the source path as `mountPath`, and `boundClone` with the clone's path and dataset; `ah session show` prints `(provider: zfs)` and the `Isolated:` line naming the dataset
+      description: The direct launch's session row in the local state database records `snapshotProvider` zfs, `workingCopy` cow-overlay, `continuousSnapshots` on (its `--fs-snapshots zfs` opted in), the source path as `mountPath`, and `boundClone` with the clone's path and dataset; `ah session show` prints `(provider: zfs)` and the `Isolated:` line naming the dataset
       status: passing
       vacuity_guard: The recorded clone path holds the file the agent wrote, and the mount it is on has the recorded dataset as its source, a clone of the test dataset
       negative_control: `ah session show` never prints `provider: in_place` for the session
@@ -376,13 +377,14 @@
       file: crates/ah-cli/src/session_run.rs
       description: A snapshot session whose clone is gone is refused with a message saying so, not run in the source checkout
       status: passing
-    - test_name: a_clone_bound_over_its_source_takes_no_automatic_snapshots
+    - test_name: only_a_session_created_from_a_request_takes_automatic_snapshots
       file: crates/ah-rest-server/src/auto_snapshot.rs
-      description: The REST server's automatic per-event snapshots skip a session whose clone is bound over its source path (its `mountPath` is the source checkout); a clone recorded at the workspace path still opts in by its provider
-      status: passing
+      description: A session a launcher recorded `on` takes no automatic snapshots whatever its workspace (a direct ZFS clone bound over its source, a ZFS clone at its own path, a direct AgentHarborFS branch, an ACP launch in place, a `--branch` launch's branch); the same records created from a request take them when `on` and not when `off`. Replaces `a_clone_bound_over_its_source_takes_no_automatic_snapshots` (2026-12-01)
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+      falsifying_mutation: Making `session_snapshot_provider` ignore the creator (only `continuousSnapshots` decides) fails it and `a_session_recorded_off_or_absent_gets_no_per_event_snapshot` (2 of 9 focused ah-rest-server tests red), and `an_acp_launch_record_keeps_the_rest_opt_in_and_records_its_own_off` and `a_branch_launch_registers_its_opt_in_beside_the_provider` (2 of 2 focused ah-cli tests red); verified 2026-12-02 on nixos-ci-bare-002
     - test_name: e2e_session_run_in_an_agentharborfs_session_runs_in_its_branch_directory
       file: crates/ah-cli/tests/session_run_snapshot.rs
-      description: A live direct `ah claude --working-copy cow-overlay --fs-snapshots agentharborfs` session (FUSE, this checkout's snapshot daemon) records the directory its agent works in as `mountPath`, `snapshotProvider` agentharborfs-fuse, `workingCopy` cow-overlay, no `boundClone` and a `branchId`; `ah session run <id> -- 'pwd; cat <file>; …'` run from elsewhere prints that directory and the agent's file, in the caller's own user and mount namespaces; `ah session show` names the directory and the provider
+      description: A live direct `ah claude --working-copy cow-overlay --fs-snapshots agentharborfs` session (FUSE, this checkout's snapshot daemon) records the directory its agent works in as `mountPath`, `snapshotProvider` agentharborfs, `transport` fuse, `continuousSnapshots` on, `workingCopy` cow-overlay, no `boundClone` and a `branchId`; `ah session run <id> -- 'pwd; cat <file>; …'` run from elsewhere prints that directory and the agent's file, in the caller's own user and mount namespaces; `ah session show` names the directory and the provider
       status: passing
       vacuity_guard: The agent's directory is not the source checkout and holds the agent's file, which the source checkout lacks
       negative_control: A command that exits 7 makes `ah session run` exit 7
@@ -390,7 +392,7 @@
       allowed_mocks: A shell-script `claude` (AH_CLAUDE_BINARY) that writes one file into its workspace and waits to be released, with a placeholder key and a dead-end base URL; the launch, the AgentHarborFS mount, the daemon and `ah session run` are production code
     - test_name: e2e_session_run_in_an_agentharborfs_interpose_session_runs_in_its_branch_directory
       file: crates/ah-cli/tests/session_run_snapshot.rs
-      description: The same for `--fs-snapshots agentharborfs-interpose`, served by a test-owned `ah-fs-snapshots-daemon` (its supervisor and `agentharborfs-daemon`): the record holds the daemon's host-visible branch view the agent works in, `snapshotProvider` agentharborfs-interpose, and `ah session run` runs there
+      description: The same for `--fs-snapshots agentharborfs-interpose`, served by a test-owned `ah-fs-snapshots-daemon` (its supervisor and `agentharborfs-daemon`): the record holds the daemon's host-visible branch view the agent works in, `snapshotProvider` agentharborfs, `transport` interpose, `continuousSnapshots` on, and `ah session run` runs there
       status: passing
       vacuity_guard: As above
       negative_control: A command that exits 7 makes `ah session run` exit 7
@@ -405,7 +407,7 @@
       allowed_mocks: As above
     - test_name: an_agentharborfs_session_runs_in_its_branch_directory
       file: crates/ah-cli/src/session_run.rs
-      description: A record with `agentharborfs-fuse` or `agentharborfs-interpose` and a branch directory as `mountPath` classifies as a local session in that directory and is not refused
+      description: A record with provider `agentharborfs`, a `fuse` or `interpose` transport and a branch directory as `mountPath` classifies as a local session in that directory and is not refused
       status: passing
     - test_name: a_missing_branch_directory_is_refused_and_nothing_runs
       file: crates/ah-cli/src/session_run.rs
@@ -417,20 +419,82 @@
       status: passing
     - test_name: record_workspace_keeps_an_agentharborfs_branch_directory_and_id
       file: crates/ah-cli/src/run_sessions.rs
-      description: Recording an AgentHarborFS workspace keeps the branch directory as `mountPath`, the provider, no bound clone, `workingCopy` and `branchId`, read back through the contract's `WorkspaceInfo`
+      description: Recording an AgentHarborFS workspace keeps the branch directory as `mountPath`, the provider `agentharborfs`, no bound clone, `workingCopy`, `branchId`, `transport` and `continuousSnapshots`, read back through the contract's `WorkspaceInfo`
       status: passing
     - test_name: an_agentharborfs_cleanup_token_names_the_transport_recorded
       file: crates/ah-cli/src/run_sessions.rs
-      description: `agentharborfs:fuse:` tokens record `agentharborfs-fuse`, `agentharborfs:interpose…` tokens `agentharborfs-interpose`, other tokens nothing
+      description: Every AgentHarborFS workspace records a transport: what `ah branch create` took, as its cleanup token says (`agentharborfs:interpose…` → `interpose`; `agentharborfs:fuse:` → `fuse`, FUSE-T on macOS included, `winfsp` on Windows; an FSKit session's opaque id on macOS → `fskit`), else the launch's own selector (`agentharborfs-fskit`, `-interpose`, `-fuse`/`-winfsp`), else the platform's default (FSKit on macOS, WinFsp on Windows, FUSE elsewhere); every platform's rule is run with `os` injected
       status: passing
     - test_name: an_older_record_workspace_without_the_newer_fields_still_decodes
       file: crates/ah-cli/src/session_write.rs
-      description: A `RecordWorkspace` op from a launcher that predates `working_copy` and `branch_id` still decodes, as a record of neither
+      description: A `RecordWorkspace` op from a launcher that predates `working_copy`, `branch_id`, `transport` and `continuous_snapshots` still decodes, as a record of none of them
       status: passing
-    - test_name: a_direct_agentharborfs_launch_record_takes_no_automatic_snapshots
+    - test_name: automatic_snapshots_follow_the_recorded_opt_in_never_the_provider
       file: crates/ah-rest-server/src/auto_snapshot.rs
-      description: The REST server's automatic per-event snapshots skip a session recorded as `agentharborfs-fuse` or `agentharborfs-interpose`; the bare `agentharborfs` still opts in
-      status: passing
+      description: For every recorded provider (named ones, working-copy modes, nothing), `continuousSnapshots` absent or `off` takes no automatic snapshot; `on` takes one with the named provider, or detection when none is named; `disable` never
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+      falsifying_mutation: Making `session_snapshot_provider` decide from `snapshotProvider` again (a named provider instead of the `continuous_snapshots_on` check) fails it, `a_session_recorded_off_or_absent_gets_no_per_event_snapshot` and `only_a_session_created_from_a_request_takes_automatic_snapshots` (3 of 9 focused tests red; verified 2026-12-02 on nixos-ci-bare-002)
+    - test_name: a_record_without_the_opt_in_key_takes_no_automatic_snapshots
+      file: crates/ah-rest-server/src/auto_snapshot.rs
+      description: A persisted workspace record with no `continuousSnapshots`, or one that is neither `on` nor `off`, reads as not recorded (off) and stays readable
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+    - test_name: a_request_opts_in_by_naming_a_provider
+      file: crates/ah-rest-server/src/auto_snapshot.rs
+      description: A request's `snapshot_provider` naming `zfs|btrfs|agentharborfs|git` records `on`; working-copy modes, `auto`, `disable` and nothing record `off`; a derived session is `on` only when its parent is
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+    - test_name: a_session_recorded_off_or_absent_gets_no_per_event_snapshot
+      file: crates/ah-rest-server/src/auto_snapshot.rs
+      description: `create_snapshot` on a real Git repository takes no snapshot for a file-edit event on a server-created session recorded `off` or with no record of the opt-in, nor on a launch-recorded session recorded `on`, and takes one for a server-created session recorded `on`
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+      vacuity_guard: The event is one `should_snapshot` accepts, and the `on` case does take a snapshot in the same repository
+    - test_name: a_requested_provider_records_continuous_snapshots_that_survive_a_reload
+      file: crates/ah-rest-server/src/models.rs
+      description: A session the database store creates from a request with `working_copy_mode` zfs or git records `on`, in_place, overlay or none `off`, and is marked as created from a request; a fresh store whose cache never held it reads both back from the database, and `session_snapshot_provider` follows them
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+      falsifying_mutation: Not reading `created_from_request` back in `parse_persisted_runtime_config` fails it (1 of 1 red) and `an_acp_launch_record_keeps_the_rest_opt_in_and_records_its_own_off` (1 of 1 red); verified 2026-12-02 on nixos-ci-bare-002
+    - test_name: the_recorded_transport_labels_an_agentharborfs_sessions_snapshots
+      file: crates/ah-rest-server/src/handlers/sessions.rs
+      description: A record's `transport` decides the timeline snapshots' label and reportability: `interpose` → `agentharborfs-interpose`, not reportable; `fuse`, `fskit`, `winfsp` → `agentharborfs`; the provider string does not override it
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+    - test_name: a_record_without_a_transport_falls_back_to_the_provider
+      file: crates/ah-rest-server/src/handlers/sessions.rs
+      description: A record with no transport is labelled from its provider string as before (`overlay_interpose` → `agentharborfs-interpose`, `zfs`, `btrfs`, `git`, else `agentharborfs`)
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+    - test_name: record_workspace_keeps_the_opt_in_already_recorded
+      file: crates/ah-cli/src/run_sessions.rs
+      description: A launcher's record writes its decision only where the row's record has none; a later record with another decision, or none, keeps the recorded `on` and rewrites the rest
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+      falsifying_mutation: Not keeping the `continuousSnapshots` already on the row in `record_workspace_direct` fails `record_workspace_keeps_the_opt_in_already_recorded` and `an_acp_launch_record_keeps_the_rest_opt_in_and_records_its_own_off` (2 of 7 focused tests red; verified 2026-12-02 on nixos-ci-bare-002)
+    - test_name: an_acp_launch_record_keeps_the_rest_opt_in_and_records_its_own_off
+      file: crates/ah-cli/src/agent/start_tests.rs
+      description: A REST session the server's own `DatabaseSessionStore::create_session` creates from a request naming `agentharborfs` (recorded `on`, created from a request), whose agent the executor launches `--continuous-snapshots off --fs-snapshots agentharborfs`, keeps the server's per-event snapshots after the agent records its AgentHarborFS workspace (`AgentStartArgs::acp_workspace_record`: no opt-in of its own), in the server that created it and in a fresh store (a restarted server); a direct ACP launch in place that opted in (`--fs-snapshots zfs`, recorded `on`) and a direct `auto` ACP launch that resolved to ZFS (recorded `zfs`, `off`) get no server snapshots
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+      vacuity_guard: Before the agent records anything, the server's `session_snapshot_provider` is some for the REST session; the restarted server reads the agent's `mountPath`, so the record it judges is the one the agent wrote
+      falsifying_mutation: Not keeping the `continuousSnapshots` already on the row in `record_workspace_direct` fails `record_workspace_keeps_the_opt_in_already_recorded` and `an_acp_launch_record_keeps_the_rest_opt_in_and_records_its_own_off` (2 of 7 focused tests red; verified 2026-12-02 on nixos-ci-bare-002)
+      allowed_mocks: None: the REST server's own `DatabaseSessionStore` creates the session in a real SQLite database, real `RunSessions` writes the agent's record into it, and the server reads it back
+    - test_name: record_workspace_without_a_decision_writes_no_opt_in
+      file: crates/ah-cli/src/run_sessions.rs
+      description: A record with no decision writes no `continuousSnapshots`, which the contract reads as off
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+    - test_name: a_branch_launch_registers_its_opt_in_beside_the_provider
+      file: crates/ah-cli/src/run_sessions.rs
+      description: A `--branch` registration writes the branch's provider and `continuousSnapshots` `on`/`off` from the launch's decision, none without one, and the REST server reading the row (`DatabaseSessionStore`) takes no per-event snapshots of it, even recorded `on`
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+      falsifying_mutation: Dropping `continuousSnapshots` from `workspace_record_json` fails it, `record_workspace_merges_provider_without_dropping_other_keys`, `record_workspace_keeps_an_agentharborfs_branch_directory_and_id`, `record_workspace_keeps_the_opt_in_already_recorded` and `an_acp_launch_record_keeps_the_rest_opt_in_and_records_its_own_off` (5 of 8 focused tests red; verified 2026-12-02 on nixos-ci-bare-002)
+    - test_name: a_record_workspace_carries_its_fields_beside_the_op
+      file: crates/ah-cli/src/session_write.rs
+      description: The `RecordWorkspace` op serializes every record field beside `op` (`transport`, `continuous_snapshots` as `on`/`off` included) and round-trips
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+    - test_name: an_older_launch_wire_without_the_opt_in_still_decodes
+      file: crates/ah-cli/src/session_write.rs
+      description: A `LaunchWire` without `continuous_snapshots` decodes with no decision
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+    - test_name: e2e_an_auto_snapshot_launch_records_continuous_snapshots_off
+      file: crates/ah-cli/tests/session_run_snapshot.rs
+      description: A live direct `ah claude --working-copy cow-overlay --fs-snapshots auto` launch on the ZFS test dataset records `snapshotProvider` zfs (what `auto` resolved to) and `continuousSnapshots` off, which the REST projection reads as off
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+      vacuity_guard: The recorded provider is a named one that, read as the opt-in, would have turned the REST per-event snapshots on
+      allowed_mocks: As for the other cases of this file
 
 *** Implementation Details
     - `[workspace-tools]` is declared once, self-contained, in `crates/ah-config-types/src/workspace_tools.rs` (`WorkspaceToolsConfig`, `deny_unknown_fields`), and is included by path into `config-core`'s build script, so the checked-in `specs/config.schema.expected.json` is generated from the runtime type; `SchemaRoot` gains `workspace-tools`, and `UiRoot` (both copies) gains `tui-user-shell`. A misspelled key or placement is a fault of its layer naming the key, as for other sections.
@@ -444,7 +508,26 @@
     - Snapshot sessions run in a path-preserving view (operator's decisions of 2026-11-29, relayed by ah-fleet-mgmt; option B). `SessionRuntime::of` classifies a local record whose `workspace.boundClone.clonePath` is set and differs from `workspace.mountPath` as `LocalSnapshot`. `run_in_snapshot_view` plans the view with `branch_context::plan_branch_view` and enters it with `branch_context::run_in_bound_view` (now `pub(crate)`), the machinery `ah branch exec` uses: a user and mount namespace in which the clone, or its whole dataset, is bound over the source path, with Agent Harbor's live state carried. The command runs at the source path as `$SHELL -c <line>`, with the caller's environment and rights and no sandbox policy, and its exit status is forwarded. `sudo` does not work in the view's user namespace, which the operator accepted. Off Linux, where no bound view exists, the command runs at the clone's path. A clone that no longer exists (it is removed when the session ends) is reported as such, and the command does not run in the source checkout. Spec wording: specs/TUI-PRD.md "Where the tool runs" and specs/CLI/session.md "ah session run" (see Spec Changes).
     - Direct launches record their workspace (operator's decisions of 2026-11-29, relayed by ah-fleet-mgmt). `settle_launch_workspace` calls `record_bound_launch_workspace` once the clone's view is planned and before the re-run starts the agent. It writes through `RunSessions::record_workspace`, the same route the ACP path uses (through the daemon while one runs): `snapshotProvider` is the resolved provider, `workingCopy` the resolved mode (new; the `RecordWorkspace` wire op gains an optional `working_copy`), `mountPath` the source path, and `boundClone` the clone's path and the dataset from the cleanup token. `mountPath` stays the source path for three reasons. The row already named it, every reader of `mountPath` (session Git inspection at the session's end, editor support, snapshot listings) keeps working once the clone is removed, and `BoundClone` documents its path as the clone "before it is bound over the canonical workspace path". The session id is the row registered for this launch: an adopted row, `AH_DETACHED_SESSION_ID` or `AH_LAUNCH_SESSION_REGISTERED`, never an inherited `AH_SESSION_ID`, which can name an enclosing session. Consumer kept correct: a recorded `zfs` provider would have opted the session into the REST server's automatic per-event snapshots of `mountPath`, the source dataset. `auto_snapshot::session_snapshot_provider` now returns none for a clone bound over another path, so those snapshots stay off for such a session, as they were. Btrfs takes the same path. The review checked it by hand on 2026-11-29: a direct `--fs-snapshots btrfs` launch on a Btrfs subvolume recorded `snapshotProvider` btrfs, `workingCopy` cow-overlay, the source path and the bound subvolume snapshot. `ah session run` then printed the source path and read the agent's file there. Not covered: direct Git worktree launches still record nothing, so `ah session run` runs their tools in the source checkout (see issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org, Progress). The ACP path still records the workspace it was handed with `mountPath` set to the clone path. That record overwrites the one written for a recorded direct ACP launch of a bound clone, and it opts an `auto` launch into the REST per-event snapshots (issues/2026-11-29-the-acp-launch-path-records-its-resolved-provider-which-opts-an-auto-launch-into-rest-per-event-snapshots.org).
     - Direct AgentHarborFS launches: manager's decision (ah-fleet-mgmt, 2026-11-29) applying the operator's 2026-11-29 rule that tools see the same paths as the agent: option C, refined the same day to use the existing workspace path instead of a new contract field. Where the agent runs is unchanged: `settle_launch_workspace` returns the AgentHarborFS workspace as before, and now first calls `record_agentharborfs_launch_workspace`. It records the prepared `exec_path`, the host-visible branch directory the agent's working directory is set to (the kernel transport's mount `/run/user/<uid>/agentharborfs-<hash>/branches/<id>`, or the interpose daemon's branch view `<runtime>/backstore-*/branch-view/branches/<id>`), as `mountPath`, the "path where agent processes should run" of FS-Snapshots-Overview.md and the `workspace_path` of "Session Workspace Recording". The provider is the transport named by the branch's cleanup token (`run_sessions::agentharborfs_recorded_provider`: `agentharborfs:fuse:` → `agentharborfs-fuse`, `agentharborfs:interpose…` → `agentharborfs-interpose`), with `workingCopy` and the `ah branch` id as `branchId` (the `RecordWorkspace` wire op gains an optional `branch_id`; neither key is in the REST projection). The row is chosen as for a bound clone (`launch_registered_runs`, factored out of `record_bound_launch_workspace`). `ah session run` needed no new branch: with no bound clone the record classifies as `SessionRuntime::Local` and `run_local` runs the command in `mountPath` with no namespace, the caller's rights and no sandbox, forwarding the exit status; a missing directory is refused ("is not available on this machine"). Consumers checked: `ah session show` prints `<branch dir> (provider: agentharborfs-fuse)`; the session's Git inspection (`session_git::record_session`) reads the branch directory, which holds the agent's work and, while issues/2026-11-29-an-unsandboxed-direct-agentharborfs-launch-never-removes-its-branch-and-ah-branch-delete-cannot-reach-an-interpose-one.org stands, still exists at the session's end; editor support runs through `ah session run`. The REST server's automatic per-event snapshots stay off: `auto_snapshot::parse_named_snapshot_provider` accepts only the bare `agentharborfs` as an opt-in, so the transport-qualified names a launch records do not opt in (pinned by `a_direct_agentharborfs_launch_record_takes_no_automatic_snapshots`). A recorded ACP launch still overwrites this record with the bare `agentharborfs` and the branch directory (issues/2026-11-29-the-acp-launch-path-records-its-resolved-provider-which-opts-an-auto-launch-into-rest-per-event-snapshots.org). The e2e tests clean up the on-demand FUSE mount the daemon made for the launch (`UnmountAgentHarborFsFuse`) and the interpose daemon they started; the branch the launch leaves in the daemon is the filed never-removes-its-branch defect.
-    - Operator's decisions of 2026-11-30 (relayed by ah-fleet-mgmt): continuousSnapshots opt-in key; transport in AgentHarborFS provider metadata; code pending spec approval. The specs are amended (specs/CLI/README.md "Session Workspace Recording", specs/FS-Snapshots/FS-Snapshots-Overview.md § "Continuous snapshots are opt-in" and "State Persistence Integration"); the launch still records the transport-qualified provider names and the REST server still decides from them until the code follows.
+    - Option A supersedes option C (operator's decision of 2026-11-30, relayed by ah-fleet-mgmt): a direct AgentHarborFS launch will bind its FUSE branch directory over the source path, as ZFS/Btrfs do, and `ah session run` will use the same path-preserving view. That work, its spec text and the launch-side change are pending in a separate task; until it lands, the option C behaviour described in the entry above (the branch directory recorded as `mountPath`, `ah session run` running there) is what the code does, and it is not the final design.
+    - Operator's decisions of 2026-11-30 (relayed by ah-fleet-mgmt): continuousSnapshots opt-in key; transport in AgentHarborFS provider metadata. Implemented against the spec text of 30cc9f0bc1 (specs/CLI/README.md "Session Workspace Recording", specs/FS-Snapshots/FS-Snapshots-Overview.md § "Continuous snapshots are opt-in" and "State Persistence Integration"), whose approval is pending; M2 is `in_progress` until it is approved. This supersedes the transport-qualified provider names and the provider-name opt-in described in the two entries above.
+      - The record: `run_sessions::WorkspaceRecord` (provider, `mountPath`, bound clone, `workingCopy`, `branchId`, `transport`, `continuousSnapshots`) is what `RunSessions::record_workspace` writes into the row's `workspace` object (`workspace_record_json`) and is the `RecordWorkspace` wire op's body (`SessionOp::RecordWorkspace(WorkspaceRecord)`): its fields stay beside `op` as before, and every field after the first release defaults, so an older launcher's op decodes as no transport and no decision. `LaunchWire` gains an optional `continuous_snapshots` the same way.
+      - The decision: `AgentStartArgs::recorded_continuous_snapshots` is `on` exactly when `continuous_snapshot_provider` (`continuous_snapshots::launch_continuous_provider`, the decision exported as `AH_CONTINUOUS_SNAPSHOTS`) names a provider. Every record path writes it: `record_bound_launch_workspace` (ZFS/Btrfs), `record_agentharborfs_launch_workspace`, the ACP path in `run_acp_with_socket_forwarding`, and a `--branch` registration (`LaunchRunDescriptor::continuous_snapshots`, carried by `LaunchSession`/`DetachableWork`; `ah agent start` passes its own decision, a per-agent launcher the same `launch_continuous_provider` over its `--fs-snapshots`). Other `DetachableWork` commands (task, spec, plan, implement, research) make no decision and record none.
+      - AgentHarborFS: the provider is `agentharborfs`, and every AgentHarborFS workspace records a `transport` (manager's answer of 2026-11-30, from the specs: FSKit's comes from the launch's own transport choice). The transport is chosen inside `ah branch create`, which hands back no transport field, so `run_sessions::agentharborfs_transport(selector, cleanup_token, os)` reads the choice it made from the token's shape (`agentharborfs:interpose…` → `interpose`; `agentharborfs:fuse:` → `fuse`, FUSE-T on macOS included, `winfsp` on Windows; an FSKit session's opaque id on macOS → `fskit`), then the launch's own selector (`AgentStartArgs::transport_selector`: its `--fs-snapshots`, or the configured one when that is `auto`), then the platform's default. A direct FSKit launch is now recorded. No e2e test covers FSKit: issues/2026-11-30-no-end-to-end-test-covers-a-direct-fskit-agentharborfs-launch-recording-its-workspace-and-transport.org. Accepted limit for M2 (manager, 2026-12-01): on macOS every opaque token reads as `fskit`, so a branch made from a snapshot of an interpose session (whose token comes from `generate_unique_id` in `AgentHarborFsProvider::branch_from_snapshot`) is labelled `fskit`; the code comment on `agentharborfs_transport` says so, and the follow-up, `ah branch create` reporting the transport it used, is issues/2026-12-01-ah-branch-create-does-not-report-the-agentharborfs-transport-it-used-so-a-branch-of-an-interpose-snapshot-reads-as-fskit.org. The ACP path records `transport` as well.
+      - No overwrite (manager's answer of 2026-11-30, from FS-Snapshots-Overview.md § "Continuous snapshots are opt-in"): the REST server records the opt-in for a session it creates, and its executor launches every agent `--continuous-snapshots off` only to keep the agent's own hook quiet. So `RunSessions::record_workspace_direct` keeps a `continuousSnapshots` the row's record already has and writes the launcher's decision only where there is none, and `recorded_continuous_snapshots` is `None` when an orchestrator's `--continuous-snapshots` override decided the value. The ACP record is built by `AgentStartArgs::acp_workspace_record`, factored out of `run_acp_with_socket_forwarding`.
+      - The REST side: `WorkspaceInfo` gains `continuousSnapshots` (an `on|off` `ContinuousSnapshots`, read leniently: an unknown value reads as not recorded rather than making the record unreadable) and `transport`, so both reach the REST projection and the persisted `runtime_config` (`persisted_runtime_config_json` serializes `WorkspaceInfo`), and survive a reload. Sessions the server creates from a request record `auto_snapshot::requested_continuous_snapshots` of the requested `snapshot_provider` (`on` for `zfs|btrfs|agentharborfs|git`): the task/session creation paths in models.rs, handlers/tasks.rs and handlers/sdk.rs; a child, branch or template copy records `inherited_continuous_snapshots` (`on` only when the parent's record is `on` and its own provider names one); server-made in-place, continuation and VM sessions record `off`.
+      - The server's rule (the manager's reading of FS-Snapshots-Overview.md § "Continuous snapshots are opt-in", 2026-12-01; it replaces the bound-clone and transport skips of 2026-11-30): `auto_snapshot::session_snapshot_provider(session, creator)` returns a provider only for a session this server created itself from a request (`SessionCreator::Request`) whose record says `continuousSnapshots: on`, the provider taken from `snapshotProvider` (one that names none leaves it to detection; `disable` none). Every launch that recorded its own workspace (direct ZFS/Btrfs and AgentHarborFS, `--branch`, ACP in place or in a clone at its own path) snapshots through its own hook and takes none from the server. The two skips are gone as dead code, the transport-name check with them, and the function's doc comment states the rule with its spec references.
+      - Who created the session is a fact of the session, not of its workspace record, which the agent the executor launches rewrites: `InternalSession::created_from_request`, set by every path that creates a session from a request (the task store's `create_session`/`create_sessions_bound`, `hosted_task_session`, the executor start-up anchor, POST /sessions, session branches, SDK sub-sessions and asks, continuations, VM sessions) and persisted in the session's `runtime_config` under `created_from_request` (`persisted_runtime_config_json`; POST /sessions writes its own runtime configuration and adds the key there). No existing persisted field fits: `origin_front_end` names the client (`ah task` and the TUI create server sessions as `cli`/`tui` too). A row without the key (a launcher's, or one written before it existed) reads as not created from a request, which takes no automatic snapshots. A launcher's workspace record rewrites only `workspace`, so the key survives the executor's agent recording its own workspace; a cached session keeps it (`merge_cached_session_with_persisted` ORs the row's in). `create_snapshot` takes the creator; its three callers pass `InternalSession::creator()`. `agentharborfs_branch_id` is untouched.
+      - Verified 2026-12-02 on nixos-ci-bare-002, because bare-003 was too loaded to grant a heavy-build slot. The run used a sibling workspace `~/ah/fixes/tui-session-run-b2` checked out at the review snapshot 88b8eca02e, which equals this tree. Results:
+        - `cargo check` passed.
+        - ah-rest-server focused lib tests: 11 run, 11 passed.
+        - ah-cli focused lib tests: 59 run, 59 passed.
+        - `session_run_snapshot`: 6 run, 6 passed, against that host's ZFS test dataset, its Btrfs loop mount and its AgentHarborFS daemon `agent-harbor-e9b107ac` (the one serving `~/ah/dev`, the checkout nearest origin/agents). The two AgentHarborFS cases first failed because the fresh target lacked `ah-fs-snapshots-daemon`, `agentharborfs-daemon` and the interpose shim; they passed once those were built.
+        - clippy `-D warnings` was clean on the four changed crates.
+        - Negative controls (d), (e), (a), (b) and (c) each failed with their fix reverted, and each file was restored byte-identical (cmp).
+
+        No code change was needed.
+      - Labels: `handlers::sessions::session_snapshot_provider_label` reads `workspace.transport` (`interpose` → `agentharborfs-interpose`, metadata-only and not reportable; any other → `agentharborfs`), falling back to the provider-string heuristic for a record without one (older rows, REST working-copy modes such as `overlay_interpose`).
+      - Consumers checked: `ah session show` prints `<branch dir> (provider: agentharborfs)`; `SessionRuntime::of` does not read the provider for local records; `session_git::record_session` reads `mountPath`; `managed_launch`/`parse_working_copy_mode` read only REST-created sessions' working-copy names; `--branch` registration keeps `snapshotProvider`/`mountPath`.
 
 *** Key Source Files
     - crates/ah-config-types/src/workspace_tools.rs - `WorkspaceToolsConfig`, `WorkspaceToolsKeys::resolve`, `expand_template`, `login_shell_from_env`
@@ -476,6 +559,21 @@
     - crates/ah-rest-server/src/auto_snapshot.rs - transport-qualified AgentHarborFS records take no automatic snapshots
     - crates/ah-cli/tests/session_run_snapshot.rs - AgentHarborFS (FUSE, interpose) and Btrfs e2e cases
     - specs/CLI/README.md - Session Workspace Recording (AgentHarborFS provider)
+    - crates/ah-rest-api-contract/src/types.rs - `WorkspaceInfo::continuous_snapshots` / `transport`, `ContinuousSnapshots` (2026-11-30 decisions)
+    - crates/ah-cli/src/run_sessions.rs - `WorkspaceRecord`, `workspace_record_json`, `agentharborfs_transport`; `LaunchRunDescriptor::continuous_snapshots`
+    - crates/ah-cli/src/session_write.rs, crates/ah-cli/src/daemon/session_writer.rs - `SessionOp::RecordWorkspace(WorkspaceRecord)`, `LaunchWire::continuous_snapshots`
+    - crates/ah-cli/src/agent/start.rs - `recorded_continuous_snapshots`; the three record paths and the ACP path record it
+    - crates/ah-cli/src/detach.rs, crates/ah-cli/src/agent_launchers.rs - `LaunchSession`/`DetachableWork::continuous_snapshots` for a `--branch` registration
+    - crates/ah-rest-server/src/auto_snapshot.rs - `session_snapshot_provider` reads `continuousSnapshots`; `requested_continuous_snapshots`, `inherited_continuous_snapshots`
+    - crates/ah-rest-server/src/models.rs, handlers/tasks.rs, handlers/sdk.rs, handlers/sessions.rs - sessions the server creates record the opt-in; `session_snapshot_provider_label` reads `transport`
+    - issues/2026-11-29-the-acp-launch-path-records-its-resolved-provider-which-opts-an-auto-launch-into-rest-per-event-snapshots.org - Progress (2026-12-01)
+    - crates/ah-rest-server/src/models.rs - `InternalSession::created_from_request`, `PERSISTED_CREATED_FROM_REQUEST_KEY`, `creator()`
+    - crates/ah-rest-server/src/auto_snapshot.rs - `SessionCreator`; `session_snapshot_provider(session, creator)`
+    - issues/2026-12-01-ah-branch-create-does-not-report-the-agentharborfs-transport-it-used-so-a-branch-of-an-interpose-snapshot-reads-as-fskit.org - follow-up (not M2 scope): the accepted FSKit mislabel
+
+*** Outstanding Tasks
+    - [ ] Option A (operator's decision of 2026-11-30, relayed by ah-fleet-mgmt; replaces option C): a direct AgentHarborFS launch binds its branch directory over the source path, as ZFS/Btrfs do, and `ah session run` uses the same path-preserving view; with its spec text and launch-side change (a separate task)
+    - [ ] Operator approval of the pending Spec Changes entries (specs/CLI/README.md "Session Workspace Recording", specs/FS-Snapshots/FS-Snapshots-Overview.md, and the option C entries); the continuousSnapshots opt-in key and the AgentHarborFS `transport` are implemented with passing tests (2026-12-01) and stay pending that approval
 
 *** Modules to Study & Entry Points
     - crates/ah-cli/src/session_cmd.rs — `SessionCommands` (add `Run` beside `Attach`), `handle_session_attach` for session resolution

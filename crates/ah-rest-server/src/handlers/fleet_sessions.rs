@@ -191,6 +191,8 @@ pub fn session_from_fleet(entry: &FleetSession) -> Session {
             resources: None,
         },
         workspace: WorkspaceInfo {
+            continuous_snapshots: None,
+            transport: None,
             snapshot_provider: String::new(),
             snapshot_preference: Vec::new(),
             mount_path: String::new(),

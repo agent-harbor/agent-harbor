@@ -542,30 +542,32 @@ mod tests {
     }
 
     /// A direct AgentHarborFS launch records the branch directory its agent
-    /// works in as the workspace, with no bound clone: the command runs
-    /// there directly, whichever transport made the branch.
+    /// works in as the workspace (provider `agentharborfs`, its transport in
+    /// the provider metadata), with no bound clone: the command runs there
+    /// directly, whichever transport made the branch.
     #[test]
     fn an_agentharborfs_session_runs_in_its_branch_directory() {
-        for (provider, branch_dir) in [
+        for (transport, branch_dir) in [
             (
-                "agentharborfs-fuse",
+                "fuse",
                 "/run/user/1000/agentharborfs-d2d91b8d/branches/3ca19cc1890942e8",
             ),
             (
-                "agentharborfs-interpose",
+                "interpose",
                 "/run/user/1000/rt/backstore-1-2-0/branch-view/branches/813fb0e1360c8da7",
             ),
         ] {
-            let afs = session(provider, RuntimeType::Local, branch_dir);
+            let mut afs = session("agentharborfs", RuntimeType::Local, branch_dir);
+            afs.workspace.transport = Some(transport.to_string());
             let runtime = SessionRuntime::of(&afs);
             assert_eq!(
                 runtime,
                 SessionRuntime::Local {
                     workspace: PathBuf::from(branch_dir)
                 },
-                "{provider}"
+                "{transport}"
             );
-            assert_eq!(refusal("ses-1", &runtime), None, "{provider}");
+            assert_eq!(refusal("ses-1", &runtime), None, "{transport}");
         }
     }
 

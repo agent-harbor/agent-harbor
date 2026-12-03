@@ -5717,6 +5717,86 @@ impl AgentStartArgs {
         )
     }
 
+    /// This launch's opt-in to continuous snapshots as its session's
+    /// workspace record carries it (`continuousSnapshots`): the decision
+    /// [`Self::continuous_snapshot_provider`] makes and the launch exports to
+    /// its agent as `AH_CONTINUOUS_SNAPSHOTS`
+    /// (`specs/CLI/README.md` § "Session Workspace Recording").
+    ///
+    /// `None` when an orchestrator's `--continuous-snapshots` override decided
+    /// it: the REST executor passes `off` to every agent it launches only to
+    /// keep the agent's own hook quiet, because the server takes the session's
+    /// snapshots itself and has recorded the session's opt-in
+    /// (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous snapshots
+    /// are opt-in"), so the launch records no decision of its own.
+    pub(crate) fn recorded_continuous_snapshots(
+        &self,
+    ) -> Option<ah_rest_api_contract::ContinuousSnapshots> {
+        if self.continuous_snapshots.is_some() {
+            return None;
+        }
+        Some(ah_rest_api_contract::ContinuousSnapshots::from_opted_in(
+            self.continuous_snapshot_provider().is_some(),
+        ))
+    }
+
+    /// What the ACP path records about the workspace `ws` it was handed
+    /// (`specs/CLI/README.md` § "Session Workspace Recording"): the provider
+    /// that prepared it (`in_place` for a genuinely in-place working copy), the
+    /// clone's dataset when the provider names one, the working-copy mode, and
+    /// the launch's own opt-in to continuous snapshots, never inferred from
+    /// the provider: an `auto` launch that resolved to ZFS records `zfs` and
+    /// `off`, so the REST server does not snapshot it per event
+    /// (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous snapshots
+    /// are opt-in").
+    ///
+    /// An AgentHarborFS workspace's `transport` is recorded as its provider
+    /// metadata. A launch an orchestrator drives (`--continuous-snapshots`
+    /// given: the REST executor's) records no opt-in of its own
+    /// ([`Self::recorded_continuous_snapshots`]); the session's record keeps
+    /// the one the server wrote when it created the session.
+    pub(crate) fn acp_workspace_record(
+        &self,
+        ws: &PreparedWorkspace,
+    ) -> crate::run_sessions::WorkspaceRecord {
+        let is_in_place = ws.working_copy == ah_domain_types::WorkingCopyMode::InPlace;
+        let recorded_provider = if is_in_place {
+            "in_place".to_string()
+        } else {
+            format!("{:?}", ws.provider).to_lowercase()
+        };
+        let clone_dataset = if is_in_place {
+            None
+        } else {
+            crate::run_sessions::clone_dataset_from_cleanup_token(&ws.cleanup_token)
+        };
+        let transport =
+            (ws.provider == ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs).then(|| {
+                crate::run_sessions::agentharborfs_transport(
+                    self.transport_selector(),
+                    &ws.cleanup_token,
+                    std::env::consts::OS,
+                )
+            });
+        crate::run_sessions::WorkspaceRecord {
+            bound_clone: clone_dataset.map(|dataset| (ws.exec_path.clone(), dataset)),
+            working_copy: Some(ws.working_copy.as_str().to_string()),
+            transport: transport.map(str::to_string),
+            continuous_snapshots: self.recorded_continuous_snapshots(),
+            ..crate::run_sessions::WorkspaceRecord::new(recorded_provider, ws.exec_path.clone())
+        }
+    }
+
+    /// The `--fs-snapshots` selector that chose this launch's transport: its
+    /// own flag, or, when that is `auto`, the configured one.
+    fn transport_selector(&self) -> FsSnapshotsType {
+        match self.fs_snapshots {
+            FsSnapshotsType::Auto => crate::continuous_snapshots::configured_fs_snapshots()
+                .unwrap_or(FsSnapshotsType::Auto),
+            selector => selector,
+        }
+    }
+
     fn custom_llm_api_capture_backend(&self, agent_software: AgentSoftware) -> Option<&str> {
         matches!(agent_software, AgentSoftware::AntiGravity)
             .then_some(self.llm_api.as_deref())
@@ -7129,55 +7209,57 @@ impl AgentStartArgs {
         let dataset =
             crate::run_sessions::clone_dataset_from_cleanup_token(&workspace.cleanup_token)
                 .unwrap_or_default();
-        runs.record_workspace(
-            provider,
-            source_path,
-            Some((exec_path, dataset.as_str())),
-            Some(workspace.working_copy.as_str()),
-            None,
-        )
+        runs.record_workspace(&crate::run_sessions::WorkspaceRecord {
+            bound_clone: Some((exec_path.to_path_buf(), dataset)),
+            working_copy: Some(workspace.working_copy.as_str().to_string()),
+            continuous_snapshots: self.recorded_continuous_snapshots(),
+            ..crate::run_sessions::WorkspaceRecord::new(provider, source_path)
+        })
         .await;
     }
 
     /// Record the AgentHarborFS branch this launch prepared on the session
     /// row its launcher registered for it (`specs/CLI/README.md` § "Session
-    /// Workspace Recording"), before the agent starts: the branch directory
-    /// the agent runs in (`workspace.exec_path`, the host-visible
-    /// kernel-transport or interpose branch directory; `specs/CLI/snapshot.md`
-    /// § `ah branch exec`) as the workspace path, the transport it was made
-    /// through as the provider
-    /// ([`crate::run_sessions::agentharborfs_recorded_provider`]), the
-    /// working-copy mode and the branch's `ah branch` id. `ah session run`
+    /// Workspace Recording"), before the agent starts: the provider
+    /// `agentharborfs`, the branch directory the agent runs in
+    /// (`workspace.exec_path`, the host-visible kernel-transport or interpose
+    /// branch directory; `specs/CLI/snapshot.md` § `ah branch exec`) as the
+    /// workspace path, the working-copy mode, the launch's opt-in to
+    /// continuous snapshots, and as provider metadata the branch's `ah
+    /// branch` id and the transport it was made through
+    /// ([`crate::run_sessions::agentharborfs_transport`]). `ah session run`
     /// then runs a workspace tool in that directory, as the agent sees it,
     /// with no namespace (`crate::session_run`).
     ///
     /// The row is chosen as for a bound clone
     /// ([`Self::launch_registered_runs`]); where the agent runs is not
-    /// changed.
+    /// changed. Every AgentHarborFS workspace is recorded with a transport,
+    /// FSKit's included.
     async fn record_agentharborfs_launch_workspace(
         &self,
         workspace: &PreparedWorkspace,
         branch_id: Option<&str>,
     ) {
-        let Some(provider) =
-            crate::run_sessions::agentharborfs_recorded_provider(&workspace.cleanup_token)
-        else {
-            tracing::debug!(
-                branch = %workspace.exec_path.display(),
-                "an AgentHarborFS workspace without a branch's cleanup token; not recorded"
-            );
-            return;
-        };
+        let transport = crate::run_sessions::agentharborfs_transport(
+            self.transport_selector(),
+            &workspace.cleanup_token,
+            std::env::consts::OS,
+        );
         let Some(runs) = self.launch_registered_runs(&workspace.exec_path).await else {
             return;
         };
-        runs.record_workspace(
-            provider,
-            &workspace.exec_path,
-            None,
-            Some(workspace.working_copy.as_str()),
-            branch_id,
-        )
+        runs.record_workspace(&crate::run_sessions::WorkspaceRecord {
+            working_copy: Some(workspace.working_copy.as_str().to_string()),
+            branch_id: branch_id.map(str::to_string),
+            transport: Some(transport.to_string()),
+            continuous_snapshots: self.recorded_continuous_snapshots(),
+            // The provider stays `agentharborfs`; `agentharborfs-<transport>`
+            // is only an `--fs-snapshots` selector value.
+            ..crate::run_sessions::WorkspaceRecord::new(
+                "agentharborfs",
+                workspace.exec_path.clone(),
+            )
+        })
         .await;
     }
 
@@ -8901,6 +8983,7 @@ impl AgentStartArgs {
             repo_root: self.cwd.clone().or_else(|| std::env::current_dir().ok()),
             agent: Some(self.agent),
             branch: self.branch.clone(),
+            continuous_snapshots: self.recorded_continuous_snapshots(),
             priority: resolved.level,
             description: self.description.clone(),
             // `ah agent start` takes no `--name`. A launcher's name travels on
@@ -18704,7 +18787,7 @@ impl AgentStartArgs {
                 SessionEvent::WorkspacePrepared {
                     working_dir: ws.exec_path.clone(),
                     working_copy: working_copy.to_string(),
-                    provider: provider.clone(),
+                    provider,
                     ts: chrono::Utc::now(),
                 },
             ));
@@ -18720,28 +18803,9 @@ impl AgentStartArgs {
             // safe isolated run could not be told from one editing the host
             // checkout. See `crate::run_sessions::RunSessions::record_workspace`
             // and issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org.
-            let is_in_place = ws.working_copy == ah_domain_types::WorkingCopyMode::InPlace;
-            let recorded_provider = if is_in_place {
-                "in_place".to_string()
-            } else {
-                provider.clone()
-            };
-            let clone_dataset = if is_in_place {
-                None
-            } else {
-                crate::run_sessions::clone_dataset_from_cleanup_token(&ws.cleanup_token)
-            };
+            let record = self.acp_workspace_record(ws);
             if let Some(runs) = crate::run_sessions::RunSessions::open(&session_id).await {
-                let bound =
-                    clone_dataset.as_deref().map(|dataset| (ws.exec_path.as_path(), dataset));
-                runs.record_workspace(
-                    &recorded_provider,
-                    &ws.exec_path,
-                    bound,
-                    Some(ws.working_copy.as_str()),
-                    None,
-                )
-                .await;
+                runs.record_workspace(&record).await;
             }
         }
 

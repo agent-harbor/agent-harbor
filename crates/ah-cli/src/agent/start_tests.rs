@@ -18875,3 +18875,208 @@ fn the_launch_resolves_the_monitor_rearm_bounds_from_the_repository_config() {
          configuration) keeps the defaults rather than refusing the launch"
     );
 }
+
+/// What the REST server's automatic per-event snapshots do once an ACP launch
+/// has recorded its workspace, read back by a restarted server
+/// (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous snapshots are
+/// opt-in"; issues/2026-11-29-the-acp-launch-path-records-its-resolved-provider-which-opts-an-auto-launch-into-rest-per-event-snapshots.org).
+/// The server snapshots only a session it created itself from a request, and
+/// only when the record says `on`; every launch that records its own
+/// workspace snapshots through its own hook.
+///
+/// - A REST session the server created from a request naming a provider
+///   (recorded `on`), whose agent the executor launches with
+///   `--continuous-snapshots off`, keeps the server's per-event snapshots
+///   after the agent has recorded its AgentHarborFS workspace, both in the
+///   server that created it and in a fresh store (a restarted server, nothing
+///   cached).
+/// - A direct ACP launch in place that opted in (`--fs-snapshots zfs`, recorded
+///   `on`) takes none from the server.
+/// - A direct `auto` ACP launch that resolved to ZFS records `zfs` and `off`,
+///   and takes none.
+///
+/// Real `RunSessions` writes into a real SQLite database, which the REST
+/// server's own `DatabaseSessionStore` created the REST session in and reads
+/// back. Nothing is mocked.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn an_acp_launch_record_keeps_the_rest_opt_in_and_records_its_own_off() {
+    use ah_rest_server::models::SessionStore as _;
+    let _env = crate::test_env::EnvSnapshot::take();
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    assert_eq!(
+        crate::continuous_snapshots::configured_fs_snapshots(),
+        None,
+        "this test assumes no configured fs-snapshots selector in the unit-test process"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("daemon.sqlite");
+
+    async fn server_store(path: &Path) -> ah_rest_server::models::DatabaseSessionStore {
+        let db = ah_local_db::Database::open_sqlite_path(path, &ah_local_db::PoolConfig::default())
+            .await
+            .unwrap();
+        ah_rest_server::models::DatabaseSessionStore::new(std::sync::Arc::new(db))
+    }
+    async fn server_snapshots(
+        store: &ah_rest_server::models::DatabaseSessionStore,
+        session_id: &str,
+    ) -> (
+        ah_rest_api_contract::WorkspaceInfo,
+        Option<ah_fs_snapshots::SnapshotProviderKind>,
+    ) {
+        let internal = store
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .expect("the server reads the session");
+        let provider = ah_rest_server::auto_snapshot::session_snapshot_provider(
+            &internal.session,
+            internal.creator(),
+        );
+        (internal.session.workspace, provider)
+    }
+
+    // A REST session the server creates from a request naming
+    // `agentharborfs`: recorded `on`, created from a request.
+    let request: ah_rest_api_contract::CreateTaskRequest =
+        serde_json::from_value(serde_json::json!({
+            "prompt": "a REST session",
+            "repo": { "mode": "none" },
+            "runtime": { "type": "local" },
+            "agents": [serde_json::to_value(ah_domain_types::AgentChoice {
+                agent: ah_domain_types::AgentSoftwareBuild {
+                    software: AgentSoftware::Acp,
+                    version: "latest".to_string(),
+                },
+                model: "default".to_string(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+                tier: None,
+            })
+            .unwrap()],
+            "output": serde_json::to_value(ah_rest_api_contract::OutputConfig::default()).unwrap(),
+            "working_copy_mode": "agentharborfs",
+            "workspace_path": "/w/repo",
+        }))
+        .expect("a task request");
+    let server = server_store(&path).await;
+    let rest_id = server
+        .create_session(&request)
+        .await
+        .expect("the server creates the session")
+        .pop()
+        .expect("a session id");
+    let (_, before) = server_snapshots(&server, &rest_id).await;
+    assert_eq!(
+        before,
+        Some(ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs),
+        "vacuity: before its agent records anything the server snapshots the session"
+    );
+    let executor_launch = Wrapper::parse_from([
+        "cmd",
+        "--agent",
+        "acp",
+        "--fs-snapshots",
+        "agentharborfs",
+        "--continuous-snapshots",
+        "off",
+    ])
+    .args;
+    let handed = PreparedWorkspace {
+        exec_path: PathBuf::from("/run/user/1000/agentharborfs-d2d91b8d/branches/b1"),
+        working_copy: WorkingCopyMode::CowOverlay,
+        provider: ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs,
+        cleanup_token: "agentharborfs:fuse:b1:/run/user/1000/agentharborfs-d2d91b8d".to_string(),
+    };
+    let record = executor_launch.acp_workspace_record(&handed);
+    assert_eq!(record.continuous_snapshots, None, "{record:?}");
+    let runs = crate::run_sessions::RunSessions::with_database_path(&path, &rest_id)
+        .await
+        .expect("a session database");
+    runs.record_workspace(&record).await;
+    let restarted = server_store(&path).await;
+    for (when, store) in [
+        ("the server that created it", &server),
+        ("a restarted server", &restarted),
+    ] {
+        let (workspace, provider) = server_snapshots(store, &rest_id).await;
+        if std::ptr::eq(store, &restarted) {
+            assert_eq!(
+                workspace.mount_path,
+                handed.exec_path.to_string_lossy(),
+                "{when}: the agent's record is what is read: {workspace:?}"
+            );
+        }
+        assert!(
+            workspace.continuous_snapshots_on(),
+            "{when}: the server's opt-in survives the agent's record: {workspace:?}"
+        );
+        assert_eq!(
+            provider,
+            Some(ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs),
+            "{when}: the server keeps snapshotting the REST session: {workspace:?}"
+        );
+    }
+
+    // Direct ACP launches: a launcher registered the row and the launch
+    // recorded its own workspace.
+    let in_place = PreparedWorkspace {
+        exec_path: PathBuf::from("/w/repo"),
+        working_copy: WorkingCopyMode::InPlace,
+        provider: ah_fs_snapshots::SnapshotProviderKind::Zfs,
+        cleanup_token: "zfs:inplace:/w/repo".to_string(),
+    };
+    let zfs = PreparedWorkspace {
+        exec_path: PathBuf::from("/w/repo"),
+        working_copy: WorkingCopyMode::CowOverlay,
+        provider: ah_fs_snapshots::SnapshotProviderKind::Zfs,
+        cleanup_token: "zfs:branch:pool/w-ah_branch_x".to_string(),
+    };
+    for (direct_id, flags, handed, provider, opt_in) in [
+        (
+            "acp-record-direct-in-place-on",
+            &["--working-copy", "in-place", "--fs-snapshots", "zfs"][..],
+            &in_place,
+            "in_place",
+            ah_rest_api_contract::ContinuousSnapshots::On,
+        ),
+        (
+            "acp-record-direct-auto",
+            &["--fs-snapshots", "auto"][..],
+            &zfs,
+            "zfs",
+            ah_rest_api_contract::ContinuousSnapshots::Off,
+        ),
+    ] {
+        let runs = crate::run_sessions::RunSessions::with_database_path(&path, direct_id)
+            .await
+            .expect("a session database");
+        runs.register_run("direct launch", dir.path(), AgentSoftware::Acp, &[]).await;
+        let mut argv = vec!["cmd", "--agent", "acp"];
+        argv.extend(flags);
+        let direct_launch = Wrapper::parse_from(argv).args;
+        runs.record_workspace(&direct_launch.acp_workspace_record(handed)).await;
+        let (workspace, server_provider) =
+            server_snapshots(&server_store(&path).await, direct_id).await;
+        assert_eq!(
+            workspace.snapshot_provider, provider,
+            "{direct_id}: {workspace:?}"
+        );
+        assert_eq!(
+            workspace.continuous_snapshots,
+            Some(opt_in),
+            "{direct_id}: the launch's own decision: {workspace:?}"
+        );
+        assert_eq!(
+            server_provider, None,
+            "{direct_id}: the server takes no per-event snapshots of a launch's session"
+        );
+    }
+}

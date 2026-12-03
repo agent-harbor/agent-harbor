@@ -252,6 +252,8 @@ fn create_owned_session_at(
             resources: None,
         },
         workspace: WorkspaceInfo {
+            continuous_snapshots: None,
+            transport: None,
             snapshot_provider: "git".to_string(),
             mount_path: mount_path.to_string(),
             host: None,

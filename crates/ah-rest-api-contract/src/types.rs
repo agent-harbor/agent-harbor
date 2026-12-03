@@ -4170,6 +4170,32 @@ pub struct WorkspaceInfo {
         skip_serializing_if = "Option::is_none"
     )]
     pub bound_clone: Option<BoundClone>,
+    /// Whether the session opted into continuous snapshots: the launch's own
+    /// decision (the one it exports to its agent as `AH_CONTINUOUS_SNAPSHOTS`),
+    /// or, for a session the REST server creates from a request, `on` when
+    /// the request names a provider in `snapshot_provider`
+    /// (`specs/CLI/README.md` § "Session Workspace Recording",
+    /// `specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous snapshots
+    /// are opt-in"). The REST server's automatic per-event snapshots read
+    /// this, never `snapshot_provider`. Absent (a record written before the
+    /// key existed, or one that names neither value) means off
+    /// ([`Self::continuous_snapshots_on`]).
+    #[serde(
+        rename = "continuousSnapshots",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "ContinuousSnapshots::deserialize_lenient"
+    )]
+    pub continuous_snapshots: Option<ContinuousSnapshots>,
+    /// For an AgentHarborFS workspace, the transport its branch was made
+    /// through (`fuse`, FUSE-T included; `fskit`; `winfsp`; `interpose`),
+    /// provider metadata recorded beside the branch id
+    /// (`specs/CLI/README.md` § "Session Workspace Recording"). Consumers
+    /// that label the session's snapshots or report what they capture read
+    /// it. `None` for every other provider and for a record that predates
+    /// the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
 }
 
 impl WorkspaceInfo {
@@ -4180,6 +4206,62 @@ impl WorkspaceInfo {
     /// isolated run that failed to record is never shown as a confirmed
     /// in-place run.
     pub const UNRECORDED_PROVIDER: &'static str = "unrecorded";
+
+    /// Whether this record says the session opted into continuous snapshots.
+    /// A record without the key is off.
+    #[must_use]
+    pub fn continuous_snapshots_on(&self) -> bool {
+        self.continuous_snapshots == Some(ContinuousSnapshots::On)
+    }
+}
+
+/// A session's continuous-snapshot opt-in as its workspace record carries it
+/// (`continuousSnapshots`: `on` or `off`; [`WorkspaceInfo::continuous_snapshots`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ContinuousSnapshots {
+    /// The session opted in.
+    On,
+    /// The session did not opt in.
+    Off,
+}
+
+impl ContinuousSnapshots {
+    /// `On` for a launch or request that opted in, `Off` otherwise.
+    #[must_use]
+    pub fn from_opted_in(opted_in: bool) -> Self {
+        if opted_in { Self::On } else { Self::Off }
+    }
+
+    /// The recorded spelling, `on` or `off`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    /// Read a recorded `continuousSnapshots` without failing the record it
+    /// is part of: a value that is neither `on` nor `off` (or not a string)
+    /// reads as not recorded, which means off, rather than making the whole
+    /// workspace record unreadable.
+    fn deserialize_lenient<'de, D>(deserializer: D) -> Result<Option<Self>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+        Ok(
+            value.as_ref().and_then(serde_json::Value::as_str).and_then(|text| {
+                match text.trim().to_ascii_lowercase().as_str() {
+                    "on" => Some(Self::On),
+                    "off" => Some(Self::Off),
+                    _ => None,
+                }
+            }),
+        )
+    }
 }
 
 /// A namespaced home clone bound over a session's workspace path

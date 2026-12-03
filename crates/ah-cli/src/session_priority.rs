@@ -1134,6 +1134,7 @@ mod tests {
             prompt: "owned by another writer".to_string(),
             workspace_path: directory.path(),
             workspace_provider: None,
+            continuous_snapshots: None,
             agent: None,
             workers: &[],
             priority: SessionPriority::Low,

@@ -335,6 +335,33 @@ pub struct InternalSession {
     /// releases it. Not part of the public `Session`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provisioned_workspace_cleanup: Option<ProvisionedWorkspaceCleanup>,
+    /// Whether this server created the session itself, from a request (a
+    /// task, a session, a branch or sub-session it launches through its
+    /// executor), rather than recording one a launcher started and
+    /// registered. Only such a session takes the server's automatic
+    /// per-event snapshots, and only when its workspace record says
+    /// `continuousSnapshots: on`; every launch that records its own
+    /// workspace takes its continuous snapshots through its own agent's hook
+    /// (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous snapshots
+    /// are opt-in"; [`crate::auto_snapshot::session_snapshot_provider`]).
+    ///
+    /// A fact about the session, not about its workspace record: the agent
+    /// the executor launches rewrites `workspace` when it records its own,
+    /// and this stays. Persisted in the session's runtime configuration
+    /// under [`PERSISTED_CREATED_FROM_REQUEST_KEY`]; a row without it (one a
+    /// launcher registered, or one written before the key existed) reads as
+    /// not created from a request. Not part of the public `Session`.
+    #[serde(default)]
+    pub created_from_request: bool,
+}
+
+impl InternalSession {
+    /// Who created the session, as the server's automatic per-event
+    /// snapshots ask it ([`Self::created_from_request`]).
+    #[must_use]
+    pub fn creator(&self) -> crate::auto_snapshot::SessionCreator {
+        crate::auto_snapshot::SessionCreator::of(self.created_from_request)
+    }
 }
 
 /// The cleanup handle of a workspace the executor provisioned for a session
@@ -555,7 +582,16 @@ struct PersistedSessionRuntimeParts {
     /// another machine registered ([`PERSISTED_REPORTED_UPGRADE_KEY`]).
     reported_runner_behind: bool,
     reported_agent_upgrade_pending: bool,
+    /// Whether the server created the session from a request
+    /// ([`InternalSession::created_from_request`]).
+    created_from_request: bool,
 }
+
+/// The key the persisted record marks a session this server created from a
+/// request under ([`InternalSession::created_from_request`]): `true`, or
+/// absent. Read leniently: anything but `true` reads as not created from a
+/// request, which takes no automatic per-event snapshots.
+pub const PERSISTED_CREATED_FROM_REQUEST_KEY: &str = "created_from_request";
 
 /// The key the persisted record stores a session's `--description` under
 /// ([`Session::description`]): written by the launcher that registers the
@@ -753,6 +789,12 @@ fn persisted_runtime_config_json(internal: &InternalSession) -> String {
                 serde_json::to_value(cleanup).unwrap_or(serde_json::Value::Null),
             );
         }
+        if internal.created_from_request {
+            map.insert(
+                PERSISTED_CREATED_FROM_REQUEST_KEY.to_string(),
+                serde_json::Value::Bool(true),
+            );
+        }
     }
     serde_json::to_string(&value)
         .unwrap_or_else(|_| serde_json::to_string(&session.runtime).unwrap_or_else(|_| "{}".into()))
@@ -862,6 +904,10 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         reported_runner_behind: reported_mark("runner_behind"),
         reported_agent_upgrade_pending: reported_mark("agent_upgrade_pending"),
         withheld,
+        created_from_request: value
+            .get(PERSISTED_CREATED_FROM_REQUEST_KEY)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
     }
 }
 
@@ -2052,6 +2098,15 @@ impl SessionStore for InMemorySessionStore {
                     agent: agent_config.clone(),
                     runtime: request.runtime.clone(),
                     workspace: WorkspaceInfo {
+                        // The request's opt-in to continuous snapshots: it names a provider
+                        // (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous snapshots
+                        // are opt-in").
+                        continuous_snapshots: Some(
+                            crate::auto_snapshot::requested_continuous_snapshots(
+                                request.working_copy_mode.as_deref().unwrap_or("isolated"),
+                            ),
+                        ),
+                        transport: None,
                         // Use working_copy_mode from request, default to "isolated" if not specified
                         snapshot_provider: request
                             .working_copy_mode
@@ -2112,6 +2167,7 @@ impl SessionStore for InMemorySessionStore {
 
                 let status_event = SessionEvent::status(SessionStatus::Queued, now_ms);
                 let internal_session = InternalSession {
+                    created_from_request: true,
                     extras_request: crate::models::StoredExtrasRequest::from_task_request(
                         request.extras.as_ref(),
                     ),
@@ -2348,7 +2404,9 @@ impl SessionStore for InMemorySessionStore {
 
         if auto_snapshot::should_snapshot(&event) {
             if let Some(session) = self.get_session(session_id).await? {
-                match auto_snapshot::create_snapshot(&session.session, &event).await {
+                match auto_snapshot::create_snapshot(&session.session, session.creator(), &event)
+                    .await
+                {
                     Ok(Some(diff_event)) => self.push_event(session_id, diff_event).await?,
                     Ok(None) => {}
                     Err(err) => {
@@ -3722,6 +3780,8 @@ impl DatabaseSessionStore {
         // explicitly, or the common explicit-in-place run would read as
         // `unrecorded`).
         let workspace = persisted.workspace.clone().unwrap_or_else(|| WorkspaceInfo {
+            continuous_snapshots: None,
+            transport: None,
             snapshot_provider: "in_place".to_string(),
             snapshot_preference: Vec::new(),
             mount_path: record.workspace_path.clone().unwrap_or("/tmp/workspace".to_string()),
@@ -3809,6 +3869,7 @@ impl DatabaseSessionStore {
             content_id: String::new(),
         });
         InternalSession {
+            created_from_request: persisted.created_from_request,
             session: Session {
                 cost: None,
                 id: record.id,
@@ -3883,6 +3944,9 @@ impl DatabaseSessionStore {
         persisted: InternalSession,
     ) -> InternalSession {
         cached.output = persisted.output;
+        // A fact of the session the row keeps: a session the cache built
+        // from a request already says so.
+        cached.created_from_request |= persisted.created_from_request;
         cached.session.status = persisted.session.status;
         cached.session.started_at = persisted.session.started_at.or(cached.session.started_at);
         cached.session.ended_at = persisted.session.ended_at;
@@ -5191,6 +5255,7 @@ impl DatabaseSessionStore {
                     .as_ref()
                     .and_then(|snapshot| starting_point_selection_from_snapshot(snapshot, None));
                 let internal_session = InternalSession {
+                    created_from_request: true,
                     extras_request: crate::models::StoredExtrasRequest::from_task_request(
                         request.extras.as_ref(),
                     ),
@@ -5209,6 +5274,15 @@ impl DatabaseSessionStore {
                         agent: agent_config.clone(),
                         runtime: request.runtime.clone(),
                         workspace: WorkspaceInfo {
+                            // The request's opt-in to continuous snapshots: it names a provider
+                            // (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous snapshots
+                            // are opt-in").
+                            continuous_snapshots: Some(
+                                crate::auto_snapshot::requested_continuous_snapshots(
+                                    request.working_copy_mode.as_deref().unwrap_or("isolated"),
+                                ),
+                            ),
+                            transport: None,
                             // Use working_copy_mode from request, default to "isolated" if not specified
                             snapshot_provider: request
                                 .working_copy_mode
@@ -6669,7 +6743,13 @@ impl SessionStore for DatabaseSessionStore {
             let event_clone = event.clone();
             if let Some(session) = self.get_session(&session_id).await? {
                 tokio::spawn(async move {
-                    match auto_snapshot::create_snapshot(&session.session, &event_clone).await {
+                    match auto_snapshot::create_snapshot(
+                        &session.session,
+                        session.creator(),
+                        &event_clone,
+                    )
+                    .await
+                    {
                         Ok(_diff_event) => {
                             // Snapshot created successfully. diff_event is not broadcasted
                             // because we can't access the session store from the background task.
@@ -7397,6 +7477,61 @@ mod tests {
             stored.iter().all(|config| !config.contains(secret)),
             "the stored record holds the credential: {stored:?}"
         );
+        Ok(())
+    }
+
+    /// A session the server creates from a request records the request's
+    /// opt-in to continuous snapshots (`on` only when it names a provider in
+    /// `snapshot_provider`; `specs/FS-Snapshots/FS-Snapshots-Overview.md`
+    /// § "Continuous snapshots are opt-in"), and the record survives a reload
+    /// from the database by a store whose cache never held the session, as
+    /// after a restart, together with the fact that the server created it
+    /// (`InternalSession::created_from_request`). The per-event snapshots
+    /// follow the record read back.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_requested_provider_records_continuous_snapshots_that_survive_a_reload()
+    -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        for (mode, expected) in [
+            (Some("zfs"), ContinuousSnapshots::On),
+            (Some("git"), ContinuousSnapshots::On),
+            (Some("in_place"), ContinuousSnapshots::Off),
+            (Some("overlay"), ContinuousSnapshots::Off),
+            (None, ContinuousSnapshots::Off),
+        ] {
+            let mut task = test_request(None);
+            task.working_copy_mode = mode.map(str::to_string);
+            let id = store.create_session(&task).await?.pop().expect("session id");
+            let cached = store.get_session(&id).await?.expect("session");
+            assert_eq!(
+                cached.session.workspace.continuous_snapshots,
+                Some(expected),
+                "{mode:?}"
+            );
+            assert!(
+                cached.created_from_request,
+                "{mode:?}: created from a request"
+            );
+            let reread = DatabaseSessionStore::new(Arc::clone(&db));
+            let read = reread.get_session(&id).await?.expect("session");
+            assert_eq!(
+                read.session.workspace.continuous_snapshots,
+                Some(expected),
+                "{mode:?}: the opt-in is read back from the stored record"
+            );
+            assert!(
+                read.created_from_request,
+                "{mode:?}: that the server created it is read back from the stored record"
+            );
+            assert_eq!(
+                crate::auto_snapshot::session_snapshot_provider(&read.session, read.creator())
+                    .is_some(),
+                expected == ContinuousSnapshots::On,
+                "{mode:?}: per-event snapshots follow the record"
+            );
+        }
         Ok(())
     }
 
@@ -9781,6 +9916,7 @@ mod tests {
         labels.insert("review.focus".to_string(), "devcontainer".to_string());
 
         let internal = InternalSession {
+            created_from_request: false,
             extras_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
@@ -9812,6 +9948,8 @@ mod tests {
                     resources: None,
                 },
                 workspace: WorkspaceInfo {
+                    continuous_snapshots: None,
+                    transport: None,
                     snapshot_provider: "devcontainer".to_string(),
                     snapshot_preference: Vec::new(),
                     mount_path: "/home/agent/agent-harbor".to_string(),
