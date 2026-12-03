@@ -35,17 +35,32 @@
 //! worker, so one server's outage delays nothing that goes to another
 //! (AD-AREQ5).
 //!
-//! An answer that the server does not know the session (`404`) — it lost the
-//! registration — re-registers it and re-uploads from the first record, at
-//! most [`DirectUpstreamConfig::max_reregistrations`] times. An answer that
+//! A hub answers `401`, `403` and `404` for a while after a cutover that has
+//! not yet brought over the API key or the session row (FHA-M5,
+//! [`crate::upload_refusal`], shared with the `--remote-server` uploader), so
+//! those answers are retried, with the session's backoff, for the cutover
+//! window ([`DirectUpstreamConfig::cutover_buffer`], `[hub] cutover-buffer`),
+//! each retry logged at warn level. An append's or a finalize's `404` means
+//! the server does not know the session (it lost the registration, or a
+//! cutover has not brought it over): it re-registers the session and
+//! re-uploads from the first record, as often as the window lets it. A run
+//! of these answers that outlasts the window stops the session's upload to
+//! that server visibly: an error log and the `<events.ahr>.upload-stopped`
+//! marker; the records stay in `events.ahr`. The stop lasts until the daemon
+//! starts again, which tries the session again from the outbox's
+//! acknowledged record and removes the marker once the server accepts it. A
+//! `401` is this device's own credential, not a cutover's symptom: it is
+//! retried without a limit, logged at WARN at most every ten minutes.
+//! An answer that
 //! the server **deleted** the session (`410 Gone`, code `session_deleted`, to
 //! a registration, an append or a finalize) ends that session's replication
 //! to that server for good: it is never registered there again, since that is
 //! what would bring a deleted session back (`specs/Session-Activity-States.md`
 //! § Abandoning a session is deleting it). The local copy is kept. Any other
-//! refusal (`400`, `403`, `409`: the id is a session the server did not get
-//! from this machine) also ends that session's upload to that server.
-//! Transport failures and `5xx` are retried.
+//! `4xx` (`400`, `409`: the id is a session the server did not get from this
+//! machine) stops that session's upload to that server at once, the same
+//! visible and recoverable way. Transport failures, `5xx` and a credential that cannot be had
+//! are retried without a limit.
 //!
 //! The same workers also hold each server's **reverse stream**
 //! (`GET /api/v1/daemon-channel`): the server sends attach, diff, logs and
@@ -85,6 +100,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::server_pool::{ConnectionState, ServerConnectionPool};
+use crate::upload_refusal::{Failure, RefusalStreak, Refused, UploadStopped, classify_failure};
 
 /// What the daemon knows about one of its sessions, and how it reaches the
 /// session's terminal and workspace. Implemented over the daemon's own REST
@@ -346,8 +362,11 @@ pub struct DirectUpstreamConfig {
     pub poll_interval: Duration,
     /// The most records one append carries.
     pub batch_records: usize,
-    /// How many times a session the server lost is registered again.
-    pub max_reregistrations: u32,
+    /// How long `401`, `403` and `404` answers about a session are retried
+    /// before its upload to the server stops (`[hub] cutover-buffer`,
+    /// [`crate::upload_refusal::DEFAULT_CUTOVER_BUFFER`]). A `404` re-registers
+    /// the session as often as this window lets it.
+    pub cutover_buffer: Duration,
     /// The longest one request to a server may take.
     pub request_timeout: Duration,
     /// The longest the reverse stream may stay silent (the server sends a
@@ -377,7 +396,7 @@ impl Default for DirectUpstreamConfig {
         Self {
             poll_interval: Duration::from_millis(500),
             batch_records: 256,
-            max_reregistrations: 3,
+            cutover_buffer: crate::upload_refusal::DEFAULT_CUTOVER_BUFFER,
             request_timeout: Duration::from_secs(30),
             channel_idle_timeout: Duration::from_secs(45),
             max_backoff: Duration::from_secs(30),
@@ -980,7 +999,28 @@ struct Sent {
     /// The wait before [`Self::retry_at`], doubling with each answer of the
     /// streak up to the configured `max_backoff`.
     retry_backoff: Duration,
+    /// The run of cutover refusals (`401`, `403`, `404`) the session's
+    /// requests to the server are in: timed against the cutover window, and
+    /// ended by an accepted append or finalize, or by an accepted
+    /// registration when nothing is left to upload. It describes the session
+    /// on the server, so a new connection keeps it.
+    refusal: RefusalStreak,
+    /// The session's upload to the server stopped after a refusal
+    /// ([`stop_refused`]): this worker sends it nothing more. It is kept in
+    /// memory only, with the `<events.ahr>.upload-stopped` marker, and not
+    /// in the outbox, so the next daemon start tries the session again: once
+    /// the hub is right again the upload resumes from the outbox's
+    /// acknowledged record, and the marker is removed.
+    stopped: bool,
+    /// When a `401` about this session was last logged at WARN: a `401` is
+    /// retried without a limit, and logged at WARN at most once per
+    /// [`UNAUTHORIZED_WARN_INTERVAL`].
+    unauthorized_warned_at: Option<Instant>,
 }
+
+/// How often a session whose requests the server keeps answering `401` is
+/// logged at WARN; the repeats in between are DEBUG.
+const UNAUTHORIZED_WARN_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 /// Forget what was sent on a connection that ended or was replaced, so
 /// every session is registered again on the next one; but keep each
@@ -1175,13 +1215,6 @@ fn status_of(err: &RestClientError) -> Option<reqwest::StatusCode> {
     }
 }
 
-/// Retrying cannot change these answers.
-fn is_refusal(err: &RestClientError) -> bool {
-    status_of(err).is_some_and(|status| {
-        status.is_client_error() && status != reqwest::StatusCode::UNAUTHORIZED
-    })
-}
-
 /// Why a tracked session has no readable outbox for a server.
 enum Unowed {
     /// The outbox exists and cannot be read.
@@ -1361,7 +1394,7 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
                 continue;
             }
             let entry = sent.entry(session_id.clone()).or_default();
-            if entry.retry_at.is_some_and(|retry_at| Instant::now() < retry_at) {
+            if entry.stopped || entry.retry_at.is_some_and(|retry_at| Instant::now() < retry_at) {
                 continue;
             }
             match pay_session(&inner, &client, &server, session_id, outbox, entry, step).await {
@@ -1620,31 +1653,204 @@ fn give_up(inner: &Inner, server: &str, session_id: &str, mut outbox: OutboxStat
     }
 }
 
-/// The server answered an append or a finalize `404`: it lost the session.
-/// Register it again and resend every record (the server's high-water mark
-/// drops any it still has), at most
-/// [`DirectUpstreamConfig::max_reregistrations`] times for the outbox, counted
-/// across both requests; past that, give the upload up.
+/// Stop the session's upload to `server` after a refusal: an error log and
+/// the `<events.ahr>.upload-stopped` marker ([`crate::upload_refusal`]); this
+/// worker sends the session nothing more ([`Sent::stopped`]). The records stay
+/// in `events.ahr`, and the outbox keeps what the server acknowledged, so the
+/// next daemon start tries the session again.
+fn stop_refused(
+    inner: &Inner,
+    server: &str,
+    session_id: &str,
+    outbox: &OutboxState,
+    sent: &mut Sent,
+    status: Option<u16>,
+    reason: String,
+) {
+    tracing::error!(
+        event = "upstream_session_upload_stopped",
+        session_id = %session_id,
+        server = %server,
+        status,
+        acked = outbox.acked,
+        reason = %reason,
+        "the server refused the session's upload; it has stopped until the daemon starts again, and its records stay in events.ahr"
+    );
+    let mut marker = UploadStopped::now(status, reason, outbox.acked);
+    marker.server = Some(server.to_string());
+    if let Err(err) =
+        crate::upload_refusal::write_upload_stopped(&inner.recordings_dir, session_id, &marker)
+    {
+        warn!(session_id = %session_id, server = %server, error = %err, "cannot write the upload-stopped marker");
+    }
+    sent.stopped = true;
+}
+
+/// The server accepted a request about the session: end its refusal streak,
+/// and remove an upload-stopped marker an earlier daemon left for this
+/// server, since the upload has resumed.
+fn accepted(inner: &Inner, server: &str, session_id: &str, acked: u64, sent: &mut Sent) {
+    sent.refusal.accepted();
+    sent.unauthorized_warned_at = None;
+    let Some(marker) = crate::upload_refusal::upload_stopped(&inner.recordings_dir, session_id)
+    else {
+        return;
+    };
+    if marker.server.as_deref() != Some(server) {
+        return;
+    }
+    match crate::upload_refusal::remove_upload_stopped(&inner.recordings_dir, session_id) {
+        Ok(()) => info!(
+            event = "upstream_session_upload_resumed",
+            session_id = %session_id,
+            server = %server,
+            acked,
+            stopped_at = %marker.stopped_at,
+            "the server accepts the session's upload again; the upload-stopped marker is removed"
+        ),
+        Err(err) => {
+            warn!(session_id = %session_id, server = %server, error = %err, "cannot remove the upload-stopped marker");
+        }
+    }
+}
+
+/// A request about the session failed with `err`, which is neither a
+/// deletion nor (for an append) a finalized recording: retry it, or stop the
+/// upload, as [`crate::upload_refusal::classify_failure`] and the cutover
+/// window say. `what` names the request (`registration`, `upload` or
+/// `finalize`); an upload's or a finalize's `404` means the server does not
+/// know the session, which is then registered again ([`server_lost_session`]).
+fn refused_or_failed(
+    inner: &Inner,
+    server: &str,
+    session_id: &str,
+    outbox: OutboxState,
+    sent: &mut Sent,
+    err: &RestClientError,
+    what: &'static str,
+) -> Pass {
+    let registration = what == "registration";
+    match classify_failure(err) {
+        Failure::Transient | Failure::NoCredential => {
+            let (streak, event) = if registration {
+                (
+                    &mut sent.registration_failing,
+                    "upstream_session_registration_failed",
+                )
+            } else {
+                (&mut sent.upload_failing, "upstream_session_upload_failed")
+            };
+            retried_failure(streak, event, session_id, server, outbox.acked, err);
+            retry_after(err)
+        }
+        Failure::Final(status) => {
+            let reason = format!("{what} refused: {}", scrubbed_error(err));
+            stop_refused(
+                inner,
+                server,
+                session_id,
+                &outbox,
+                sent,
+                Some(status),
+                reason,
+            );
+            Pass::Done
+        }
+        // A `401` is this device's own credential for the server (expired or
+        // rotated), not a cutover's: fixing it may take an operator longer
+        // than the window, so it is retried without a limit, like a
+        // credential that cannot be had, and logged at WARN at a bounded
+        // rate. (The `--remote-server` uploader keeps its own rule.)
+        Failure::RefusedForNow(401) => {
+            let now = Instant::now();
+            let due = sent
+                .unauthorized_warned_at
+                .is_none_or(|at| now.duration_since(at) >= UNAUTHORIZED_WARN_INTERVAL);
+            if due {
+                sent.unauthorized_warned_at = Some(now);
+                warn!(
+                    event = "upstream_session_unauthorized",
+                    session_id = %session_id,
+                    server = %server,
+                    request = what,
+                    acked = outbox.acked,
+                    error = %scrubbed_error(err),
+                    "the server does not accept this device's credential; retrying without a limit"
+                );
+            } else {
+                debug!(
+                    event = "upstream_session_unauthorized",
+                    session_id = %session_id,
+                    server = %server,
+                    request = what,
+                    "the server still does not accept this device's credential"
+                );
+            }
+            retry_after(err)
+        }
+        Failure::RefusedForNow(status) => {
+            let window = inner.config.cutover_buffer;
+            match sent.refusal.refused(window) {
+                Refused::Stop { for_how_long } => {
+                    let reason = format!(
+                        "{}: {what} refused: {}",
+                        crate::upload_refusal::window_exceeded_reason(status, for_how_long, window),
+                        scrubbed_error(err)
+                    );
+                    stop_refused(
+                        inner,
+                        server,
+                        session_id,
+                        &outbox,
+                        sent,
+                        Some(status),
+                        reason,
+                    );
+                    Pass::Done
+                }
+                Refused::Retry { for_how_long } => {
+                    warn!(
+                        event = "upstream_session_refused_for_now",
+                        session_id = %session_id,
+                        server = %server,
+                        status,
+                        request = what,
+                        refused_for_secs = for_how_long.as_secs(),
+                        window_secs = window.as_secs(),
+                        error = %scrubbed_error(err),
+                        "the server refuses the session; retrying for the cutover window"
+                    );
+                    if registration {
+                        sent.registration_failing = true;
+                    } else {
+                        sent.upload_failing = true;
+                    }
+                    if !registration && status == 404 {
+                        server_lost_session(inner, server, session_id, outbox, sent);
+                    }
+                    // The session waits out its own backoff before it is
+                    // asked again; the others go on.
+                    Pass::RetrySession
+                }
+            }
+        }
+    }
+}
+
+/// The server answered an append or a finalize `404` within the cutover
+/// window: it does not know the session. Register it again and resend every
+/// record (the server's high-water mark drops any it still has).
 ///
-/// Each re-registration is logged at INFO: the bound keeps them few.
+/// Each re-registration is logged at INFO: the session's backoff keeps them
+/// few.
 fn server_lost_session(
     inner: &Inner,
     server: &str,
     session_id: &str,
     mut outbox: OutboxState,
     sent: &mut Sent,
-) -> Pass {
+) {
     outbox.reregistrations += 1;
-    if outbox.reregistrations > inner.config.max_reregistrations {
-        give_up(
-            inner,
-            server,
-            session_id,
-            outbox,
-            "the server kept losing the session".to_string(),
-        );
-        return Pass::Done;
-    }
     info!(
         event = "upstream_session_reregistering",
         session_id = %session_id,
@@ -1662,7 +1868,6 @@ fn server_lost_session(
         warn!(session_id = %session_id, server = %server, error = %err, "cannot persist the upload state");
     }
     sent.registration = None;
-    Pass::Done
 }
 
 /// Pay what `session_id` owes `server`, as far as possible now.
@@ -1759,6 +1964,19 @@ async fn pay_session(
                         warn!(session_id = %session_id, server = %server, error = %err, "cannot persist the upload state");
                     }
                 }
+                // With nothing left to upload no append will confirm that the
+                // server takes the session again, so the registration does.
+                if outbox.acked >= sent.tail.records() {
+                    if sent.refusal.is_running() {
+                        info!(
+                            event = "upstream_session_accepted_again",
+                            session_id = %session_id,
+                            server = %server,
+                            "the server accepts the session again"
+                        );
+                    }
+                    accepted(inner, server, session_id, outbox.acked, sent);
+                }
                 let recovered = std::mem::take(&mut sent.registration_failing);
                 log_registered(session_id, server, &registration, local_record, recovered);
                 // SH-AREQ3: the name the server gave the session, when it is
@@ -1776,26 +1994,16 @@ async fn pay_session(
             Err(err) if deleted_on_server(&err) => {
                 return deleted_by_server(inner, server, session_id, outbox, "registration").await;
             }
-            Err(err) if is_refusal(&err) => {
-                give_up(
+            Err(err) => {
+                return refused_or_failed(
                     inner,
                     server,
                     session_id,
                     outbox,
-                    format!("registration refused: {}", scrubbed_error(&err)),
-                );
-                return Pass::Done;
-            }
-            Err(err) => {
-                retried_failure(
-                    &mut sent.registration_failing,
-                    "upstream_session_registration_failed",
-                    session_id,
-                    server,
-                    outbox.acked,
+                    sent,
                     &err,
+                    "registration",
                 );
-                return retry_after(&err);
             }
         }
     }
@@ -1850,13 +2058,11 @@ async fn pay_session(
                 // The server holds every record up to `end` (ones it had are
                 // dropped by its high-water mark).
                 outbox.acked = answer.acknowledged_seq.max(end).min(total);
+                accepted(inner, server, session_id, outbox.acked, sent);
                 end_upload_streak(sent, session_id, server, outbox.acked);
                 if let Err(err) = write_outbox(&inner.recordings_dir, session_id, server, &outbox) {
                     warn!(session_id = %session_id, server = %server, error = %err, "cannot persist the upload state");
                 }
-            }
-            Err(err) if status_of(&err) == Some(reqwest::StatusCode::NOT_FOUND) => {
-                return server_lost_session(inner, server, session_id, outbox, sent);
             }
             Err(err) if deleted_on_server(&err) => {
                 return deleted_by_server(inner, server, session_id, outbox, "append").await;
@@ -1875,26 +2081,8 @@ async fn pay_session(
                 let _ = write_outbox(&inner.recordings_dir, session_id, server, &outbox);
                 return Pass::Done;
             }
-            Err(err) if is_refusal(&err) => {
-                give_up(
-                    inner,
-                    server,
-                    session_id,
-                    outbox,
-                    format!("upload refused: {}", scrubbed_error(&err)),
-                );
-                return Pass::Done;
-            }
             Err(err) => {
-                retried_failure(
-                    &mut sent.upload_failing,
-                    "upstream_session_upload_failed",
-                    session_id,
-                    server,
-                    outbox.acked,
-                    &err,
-                );
-                return retry_after(&err);
+                return refused_or_failed(inner, server, session_id, outbox, sent, &err, "upload");
             }
         }
     }
@@ -1918,6 +2106,7 @@ async fn pay_session(
         .await
         {
             Ok(_) => {
+                accepted(inner, server, session_id, total, sent);
                 end_upload_streak(sent, session_id, server, total);
                 outbox.finalized = true;
                 let _ = write_outbox(&inner.recordings_dir, session_id, server, &outbox);
@@ -1929,34 +2118,16 @@ async fn pay_session(
                     "the session's recording is on the server"
                 );
             }
-            Err(err) if status_of(&err) == Some(reqwest::StatusCode::NOT_FOUND) => {
-                // The server lost the session after acknowledging all of it
-                // (a `404` cannot follow a finalize that succeeded: that one
-                // settled the outbox). It holds none of the recording now.
-                return server_lost_session(inner, server, session_id, outbox, sent);
-            }
             Err(err) if deleted_on_server(&err) => {
                 return deleted_by_server(inner, server, session_id, outbox, "finalize").await;
             }
-            Err(err) if is_refusal(&err) => {
-                give_up(
-                    inner,
-                    server,
-                    session_id,
-                    outbox,
-                    format!("finalize refused: {}", scrubbed_error(&err)),
-                );
-            }
+            // A `404` here: the server lost the session after acknowledging
+            // all of it (a `404` cannot follow a finalize that succeeded: that
+            // one settled the outbox), or a cutover has not brought it over.
             Err(err) => {
-                retried_failure(
-                    &mut sent.upload_failing,
-                    "upstream_session_upload_failed",
-                    session_id,
-                    server,
-                    outbox.acked,
-                    &err,
+                return refused_or_failed(
+                    inner, server, session_id, outbox, sent, &err, "finalize",
                 );
-                return retry_after(&err);
             }
         }
     }

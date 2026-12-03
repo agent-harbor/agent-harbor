@@ -4037,6 +4037,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         let self_rest_url = rest_endpoint
             .as_ref()
             .map(|rest| format!("{rest_scheme}://{}:{}", rest.host, rest.port));
+        // FHA-M5: how long the hub's refusals are retried across a cutover
+        // (`[hub] cutover-buffer`), read once for both upload paths: the
+        // `--remote-server` uploader below and the connected servers'
+        // `direct_upstream`.
+        let cutover_buffer = configured_cutover_buffer();
         let uploader = match remote_server.as_deref().filter(|_| explicit_remote_server) {
             Some(url) if Some(url) == self_rest_url.as_deref() => {
                 info!(
@@ -4090,9 +4095,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 };
                 match uploader_res {
                     Ok(u) => {
-                        // FHA-M5: how long the hub's refusals are retried
-                        // across a cutover (`[hub] cutover-buffer`).
-                        let window = configured_cutover_buffer();
+                        let window = cutover_buffer;
                         info!(
                             remote = %url,
                             cutover_buffer_secs = window.as_secs(),
@@ -4141,6 +4144,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 ),
                 ah_server::direct_upstream::DirectUpstreamConfig {
                     reverse_stream,
+                    cutover_buffer,
                     daemon: registered_daemon(reverse_stream),
                     ..ah_server::direct_upstream::DirectUpstreamConfig::default()
                 },

@@ -2168,7 +2168,32 @@ AD-AREQ5):
    errors. While the connection is down it holds the records, and it
    resumes from the server's last acknowledged offset when the
    connection is back. One server's outage never delays another's
-   uploads. Records are sent as recorded, numbered by their position in
+   uploads. A server's `403` and `404`, which a hub answers for a while
+   after a cutover that has not yet brought over the session (FHA-M5), are
+   retried with the session's backoff for `[hub] cutover-buffer`
+   ([Configuration.md](Configuration.md) § `[hub]` Section), each retry
+   logged at `warn`; a `404` to an append or a finalize also registers the
+   session again and resends its records, as often as that window lets it.
+   A run of these answers longer than the window, and any other `4xx`
+   (except a `409` to an append, which means the server already holds the
+   finished recording, and a deleted session's `410`), stop the session's
+   upload to that server visibly: an `error` log and the
+   `<events.ahr>.upload-stopped` marker naming the status, the reason, the
+   server and the last acknowledged record. The records stay in
+   `events.ahr`, and the upload state keeps what the server acknowledged:
+   the stop lasts until the daemon starts again, which tries the session
+   again from there and removes the marker once the server accepts it. So
+   once the hub is right again, restarting the device's daemon sends what
+   the stopped upload owed. A `401` is this device's own credential for the
+   server (expired or rotated), not a cutover's symptom, and fixing it may
+   take an operator longer than the window: it is retried without a limit,
+   logged at `warn` at most every ten minutes per session, as are network
+   errors, `5xx` and a credential that cannot be had. (The uploader of a
+   daemon started with `--remote-server` stops on a `401` past the window,
+   as on `403` and `404`: its credential is a recording-upload token the hub
+   issues and renews, so a `401` that renewal does not cure is the hub's
+   answer, Self-Hosted-Fleet.md §3.5.)
+   Records are sent as recorded, numbered by their position in
    the session's recording, except that the launch's metadata event
    (`session_metadata`) keeps only the agent and the kind of workspace:
    its working directory, prompt, starting point and LLM proxy stay on

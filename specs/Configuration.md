@@ -1675,15 +1675,26 @@ cutover-buffer = "30m"   # default; 1 minute to 24 hours (s, m or h)
 ```
 
 - `cutover-buffer`: the longest stop of the hub a cutover or an upgrade may
-  take. The recording uploader retries the hub's `401`, `403` and `404`
-  answers this long, each retry logged at warn level with the session and the
-  status, because a hub answers them for a while after a cutover that has not
-  yet brought over an API key or a session row. Past it, the session's upload
-  stops visibly: an error log, and an `upload-stopped` marker beside the
-  session's recording (`<events.ahr>.upload-stopped`, with the status, the
-  reason, the time and the last acknowledged sequence number); the frames
-  stay in `events.ahr`. Other `4xx` answers stop the upload at once, and
-  network errors and `5xx` are retried without a limit. A deployment sets the
+  take. Both of the daemon's recording upload paths retry the hub's refusals
+  this long, each retry logged at warn level with the session and the
+  status, because a hub answers them for a while after a cutover that has
+  not yet brought over an API key or a session row: the upload to each
+  connected server (`[servers.<name>]`,
+  [Auto-Daemonization.md § AHR streaming upstream](Auto-Daemonization.md#ahr-streaming-upstream))
+  retries `403` and `404`, and registers a session again on a `404` as
+  often as the window lets it; the uploader of a daemon started with
+  `--remote-server` retries `401`, `403` and `404`. A connected server's
+  `401` is the device's own credential, not a cutover's, and is retried
+  without a limit. The value is read once when the daemon starts, for both.
+  Past it, the session's upload stops visibly: an error log, and an
+  `upload-stopped` marker beside the session's recording
+  (`<events.ahr>.upload-stopped`, with the status, the reason, the time, the
+  last acknowledged sequence number and, for a connected server, its name);
+  the frames stay in `events.ahr`. Other `4xx` answers stop the upload at
+  once, and network errors and `5xx` are retried without a limit. A stopped
+  upload resumes when the daemon starts again: it tries the session again
+  from the last acknowledged record and removes the marker once the hub
+  accepts it. A deployment sets the
   value from its rehearsal's measured stop-to-healthy time, with a margin
   ([docs/PostgreSQL-Deployment.md](../docs/PostgreSQL-Deployment.md)). A
   value refused keeps the default and is logged as an error.

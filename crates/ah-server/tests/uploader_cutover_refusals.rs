@@ -12,6 +12,7 @@
 //! * `a_refusal_that_outlasts_the_window_stops_visibly`
 //! * `a_bad_request_stops_at_once_and_visibly`
 //! * `a_hub_away_longer_than_the_window_loses_no_frame`
+//! * `a_restarted_daemon_whose_upload_is_accepted_removes_the_stop_marker`
 //!
 //! The times are the production ones scaled down: the window is a few seconds
 //! instead of `[hub] cutover-buffer`'s 30 minutes, and the backoff is the
@@ -235,4 +236,37 @@ async fn a_hub_away_longer_than_the_window_loses_no_frame() {
     .await;
     assert_eq!(*hub.accepted.lock().unwrap(), vec![1, 2, 3, 4, 5, 6]);
     assert_eq!(upload_stopped(recordings.path(), session), None);
+}
+
+/// A stop an earlier daemon recorded is over once the hub accepts this
+/// daemon's upload of the session: the `<events.ahr>.upload-stopped` marker is
+/// removed, as the connected-server upload does, so it never names a stop
+/// that has ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restarted_daemon_whose_upload_is_accepted_removes_the_stop_marker() {
+    let recordings = tempfile::tempdir().expect("tempdir");
+    let session = "cutover-resumed";
+    // The earlier daemon's stop.
+    let (url, hub) = spawn_hub(StatusCode::BAD_REQUEST, None).await;
+    let first = uploader(&url, recordings.path(), Duration::from_secs(9));
+    first.enqueue(session, frame(1));
+    let dir = recordings.path().to_path_buf();
+    wait_until("the upload stopping", Duration::from_secs(30), || {
+        upload_stopped(&dir, session).is_some()
+    })
+    .await;
+    drop(first);
+    // The hub is right again, and the daemon starts again.
+    *hub.refuse_until.lock().unwrap() = Some(Instant::now());
+    let second = uploader(&url, recordings.path(), Duration::from_secs(9));
+    second.enqueue(session, frame(2));
+    let accepted = Arc::clone(&hub.accepted);
+    wait_until("the upload resuming", Duration::from_secs(30), || {
+        accepted.lock().unwrap().contains(&2)
+    })
+    .await;
+    wait_until("the marker being removed", Duration::from_secs(10), || {
+        upload_stopped(&dir, session).is_none()
+    })
+    .await;
 }

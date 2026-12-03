@@ -6,9 +6,22 @@
   :recorded: 2026-12-02
   :observed_in: code reading on =agents= (=4721a813035=), FHA-M5 (hub-ha-nixos), while classifying what a device sends its hub during a cutover
   :area: =crates/ah-server/src/uploader.rs= (=AhrUploader=), =crates/ah-server/src/recorder.rs= (=enqueue_upstream=), =crates/ah-rest-server/src/ahr_events.rs= (=events.ahr=)
+  :owner: hub-ha-history (FHA-M5; assigned by hub-ha, 2026-12-02)
   :planned_in: milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org (FHA-M5; must land before any production cutover, FHA-AREQ5)
   :related: [[file:../specs/Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]] § 10 (FHA-AREQ5: a cutover stop of the deployment's bound loses nothing); plan =milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org= FHA-M5 (the daemon upload buffer); =docs/PostgreSQL-Deployment.md= "What the devices send while the hub is stopped"
   :END:
+
+* Scope
+
+  Only the =AhrUploader= of a daemon started with an explicit
+  =--remote-server= (=daemon/runtime.rs=: an ACP client given a remote
+  server, an enrolled executor). A device's upload to its connected servers
+  (=[servers.<name>]=, =crates/ah-server/src/direct_upstream.rs=), which is
+  how the fleet's devices reach their hub, already reads =events.ahr= from
+  the hub's last acknowledged record kept in =upstream/<server>.json=: its
+  memory is bounded and it resumes after a restart (found by hub-ha-history,
+  2026-12-02). Its gap in a cutover was the refusal handling, fixed in
+  FHA-M5 (=crates/ah-server/src/upload_refusal.rs=).
 
 * Observed
 
