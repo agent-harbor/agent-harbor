@@ -64,7 +64,10 @@ pub use fts_segment_upgrade::{
     SegmentUpgradeStep, set_upgrade_record_max_frame_bytes_for_tests,
     whole_record_rebuilds_for_tests,
 };
-pub use fts_segments::{SegmentIndexReport, rebuild_drops_for_tests, reindex_decodes_for_tests};
+pub use fts_segments::{
+    SegmentIndexReport, fail_next_rebuild_drop_for_tests, rebuild_drops_for_tests,
+    reindex_decodes_for_tests,
+};
 pub use fts_sessions::OpenRepairReport;
 pub use fts_store::{
     Fts5HistoryStore, HISTORY_DATABASE_FILE_NAME, history_database_key,

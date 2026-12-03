@@ -2382,11 +2382,18 @@ list`, `search`, `show` and `status` (its record counts, storage totals
           rebuild leaves it unindexed (not searchable) and moves its cursor
           past it. An interrupted rebuild is finished by the server in the
           background, never in a store's open; so is a rebuild a store's
-          open would start (a segment index of another format): the open
-          records it and serves, and the server drops the old tables one
+          open would start on a store that holds data (a segment index of
+          another format, or none recorded): the open records it and
+          serves, reading no table beyond the schema and one row, and the server drops the old tables one
           per transaction (each drop walks and frees every page of its
           table), then creates the new ones and reindexes in bounded
-          batches. Deferred records are counted
+          batches. Each DROP runs with `secure_delete` OFF on its connection,
+          restored right after on every path (an exception, agent-upgrades
+          2026-12-03): SQLCipher turns it on for every connection, so a drop
+          would zero every freed page, writing the whole table to the WAL and
+          again into the file. The freed pages keep their old content, which
+          stays SQLCipher ciphertext under the same key, and they belong to
+          derived indexes whose source rows stay in the same file. Deferred records are counted
           (`ah_hub_history_segment_upgrade_records` /
           `ah_hub_history_segment_reindex_records` and
           `ah_hub_history_segment_reindex_bytes`, state `deferred`) and each

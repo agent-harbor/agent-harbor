@@ -644,6 +644,10 @@ pub fn start_background_open(state: &AppState) {
         // process.
         let _opening = OpeningGuard(Arc::clone(&state.session_index));
         let started = Instant::now();
+        // An open can run for minutes (a migration, a WAL recovery, a
+        // rebuild), and every caller meanwhile hears "not ready" at debug
+        // only: the start and the end are logged (0.6.18 HF-rebuild-nometa).
+        info!("session index: opening the store");
         match open_index_store(&state).await {
             Ok(store) => {
                 *state.session_index.store.lock().await = Some(store);
@@ -665,7 +669,11 @@ pub fn start_background_open(state: &AppState) {
                         *failed = Some(Instant::now());
                     }
                 } else {
-                    warn!(error = %message, "session index: the store failed to open");
+                    warn!(
+                        error = %message,
+                        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        "session index: the store failed to open"
+                    );
                 }
                 if let Ok(mut failure) = state.session_index.open_failure.lock() {
                     *failure = Some(OpenFailure {

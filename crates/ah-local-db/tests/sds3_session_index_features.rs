@@ -474,6 +474,13 @@ async fn a_store_with_token_rows_is_migrated_to_segments_when_it_opens() {
         .await
         .expect("reopen");
     assert_eq!(store.index_features(), HistoryIndexFeatures::default());
+    // The open leaves the migration to the background (0.6.18
+    // HF-rebuild-nometa): a server finishes it a transaction at a time.
+    assert!(store.reindex_pending().await.expect("pending"));
+    store
+        .finish_reindex_in_turns(|| std::future::ready(()), |_| {})
+        .await
+        .expect("the migration");
     let left: Vec<String> = sqlx::query(
         "SELECT name FROM sqlite_master WHERE name IN \
          ('chat_session_tokens', 'conversations_words', 'conversations_subs')",

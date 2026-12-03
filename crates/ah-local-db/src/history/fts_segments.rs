@@ -716,9 +716,6 @@ pub struct SegmentIndexReport {
     pub records: u64,
     /// Segments the rebuild wrote.
     pub segments: u64,
-    /// Coding records whose token rows the rebuild removed (a store from
-    /// before the segment index).
-    pub token_rows_retired: u64,
     /// Records a rebuild left unindexed because they are too large to index
     /// in one transaction (`fts_segment_upgrade::UPGRADE_RECORD_MAX_FRAME_BYTES`,
     /// 0.6.18 HF-reindex). Their cursor moved past them.
@@ -805,13 +802,14 @@ impl super::Fts5HistoryStore {
         &self,
         wanted: Option<HistoryIndexFeatures>,
     ) -> ChatHistoryResult<SegmentIndexReport> {
-        let (recorded_raw, resuming, upgrading, pending) = {
+        let (recorded_raw, resuming, upgrading, pending, holds_data) = {
             let mut conn = self.pool.acquire().await?;
             let recorded = meta_get(&mut conn, META_SEGMENT_INDEX).await?;
             let resuming = meta_get(&mut conn, META_REBUILD_CURSOR).await?.is_some();
             let upgrading = super::fts_segment_upgrade::upgrade_open(&mut conn).await?;
             let pending = meta_get(&mut conn, META_REBUILD_PENDING).await?;
-            (recorded, resuming, upgrading, pending)
+            let holds_data = store_holds_data(&mut conn).await?;
+            (recorded, resuming, upgrading, pending, holds_data)
         };
         let recorded = recorded_raw.as_deref().and_then(parse_meta);
         // A rebuild an earlier open left to the background is still running:
@@ -893,7 +891,6 @@ impl super::Fts5HistoryStore {
                         Box::pin(self.rebuild_segment_tables(wanted.unwrap_or(features))).await?;
                     report.records += next.records;
                     report.segments += next.segments;
-                    report.token_rows_retired += next.token_rows_retired;
                 }
                 Ok(report)
             }
@@ -915,12 +912,16 @@ impl super::Fts5HistoryStore {
                     ..SegmentIndexReport::default()
                 })
             }
-            // Another format or unreadable features, on a store that has a
-            // segment index, and nothing asks for features (a store's open):
-            // the rebuild is left to the background, its drops one table per
-            // transaction (0.6.18 HF-rebuild-bg). Production's open ran it
-            // inline, its drops in one transaction that never committed.
-            (current, _) if wanted.is_none() && recorded_raw.is_some() => {
+            // Another format, unreadable features or NO recorded segment
+            // index, on a store that holds data, and nothing asks for
+            // features (a store's open): the rebuild is left to the
+            // background, its drops one table per transaction (0.6.18
+            // HF-rebuild-bg). Production's open ran it inline, its drops in
+            // one transaction that never committed. Its store recorded no
+            // segment index at all (the 2026-12-01 rebuild never reached the
+            // end, where the meta is written), so hff6, which asked for a
+            // recorded one, still rebuilt inline (0.6.18 HF-rebuild-nometa).
+            (current, _) if wanted.is_none() && (recorded_raw.is_some() || holds_data) => {
                 let features = current.unwrap_or_default();
                 meta_set_now(&self.pool, META_REBUILD_PENDING, &meta_value(features)).await?;
                 self.set_index_features(features);
@@ -944,15 +945,10 @@ impl super::Fts5HistoryStore {
         &self,
         features: HistoryIndexFeatures,
     ) -> ChatHistoryResult<SegmentIndexReport> {
-        let legacy = {
-            let mut conn = self.pool.acquire().await?;
-            legacy_token_records(&mut conn).await?
-        };
         meta_set_now(&self.pool, META_REBUILD_PENDING, &meta_value(features)).await?;
         while self.rebuild_drop_step().await? {}
         let mut report = Box::pin(self.reindex_records(features)).await?;
         report.rebuilt = true;
-        report.token_rows_retired = legacy;
         Ok(report)
     }
 
@@ -963,9 +959,9 @@ impl super::Fts5HistoryStore {
     /// whether a step ran (`false`: no rebuild is pending).
     async fn rebuild_drop_step(&self) -> ChatHistoryResult<bool> {
         let mut tx = crate::chat_history::ImmediateTx::begin(&self.pool).await?;
-        let result = Box::pin(async {
+        let step = Box::pin(async {
             let Some(target) = meta_get(tx.conn(), META_REBUILD_PENDING).await? else {
-                return Ok(false);
+                return Ok(DropStep::NotPending);
             };
             for table in REBUILD_DROPPED_TABLES {
                 let exists = sqlx::query(
@@ -976,9 +972,7 @@ impl super::Fts5HistoryStore {
                 .await?
                 .is_some();
                 if exists {
-                    sqlx::query(&format!("DROP TABLE {table}")).execute(&mut *tx.conn()).await?;
-                    REBUILD_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return Ok(true);
+                    return Ok(DropStep::Drop(table));
                 }
             }
             // Every old table is gone: the new ones, and the cursor.
@@ -995,10 +989,28 @@ impl super::Fts5HistoryStore {
                 .execute(&mut *tx.conn())
                 .await?;
             self.set_index_features(features);
-            Ok(true)
+            Ok(DropStep::Created)
         })
         .await;
-        tx.finish(result).await
+        let table = match step {
+            Ok(DropStep::Drop(table)) => table,
+            Ok(DropStep::NotPending) => return tx.finish(Ok(false)).await,
+            Ok(DropStep::Created) => return tx.finish(Ok(true)).await,
+            Err(error) => return tx.finish(Err(error)).await,
+        };
+        // The DROP alone runs with `secure_delete` off ([`SecureDeleteOff`]).
+        let mut off = SecureDeleteOff::begin(tx).await?;
+        let statement = if FAIL_NEXT_DROP.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            "DROP TABLE rebuild_drop_injected_failure".to_string()
+        } else {
+            format!("DROP TABLE {table}")
+        };
+        let dropped = sqlx::query(&statement).execute(off.conn()).await;
+        let tx = off.restore().await?;
+        if dropped.is_ok() {
+            REBUILD_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        tx.finish(dropped.map(|_| true).map_err(Into::into)).await
     }
 
     /// Index every record after the rebuild cursor, then every adapter
@@ -1145,23 +1157,92 @@ impl super::Fts5HistoryStore {
     }
 }
 
-/// How many records held token rows before a rebuild drops the table: the
-/// records of a store from before the segment index. 0 when there is none.
-async fn legacy_token_records(conn: &mut AnyConnection) -> ChatHistoryResult<u64> {
-    let exists = sqlx::query(
-        "SELECT 1 AS one FROM sqlite_master WHERE type = 'table' AND name = 'chat_session_tokens'",
-    )
-    .fetch_optional(&mut *conn)
-    .await?
-    .is_some();
-    if !exists {
-        return Ok(0);
+/// What one table-phase step of a pending rebuild found to do.
+enum DropStep {
+    /// No rebuild is pending.
+    NotPending,
+    /// The next old table to drop.
+    Drop(&'static str),
+    /// No old table was left: the new tables and the cursor were written.
+    Created,
+}
+
+/// `secure_delete` off on a rebuild's dropping connection, for its DROP only
+/// (0.6.18 HF-rebuild-nometa; agent-upgrades, 2026-12-03).
+///
+/// SQLCipher turns `secure_delete` on for every keyed connection, so a DROP
+/// overwrites every page it frees with zeros: the whole table is written to
+/// the WAL, then again into the file by the checkpoint (production: hours for
+/// one FTS table). Off, a drop writes only the freelist's trunk pages. The
+/// freed pages keep their old content, which stays SQLCipher ciphertext under
+/// the same key, and they belong to derived indexes whose source rows stay in
+/// the same file (`specs/Encrypted-Chat-History-Database.md`).
+///
+/// The guard owns the transaction until [`Self::restore`] gives it back with
+/// the previous setting: a guard dropped before that (an error, a panic, a
+/// cancelled future) drops the transaction unfinished, which closes its
+/// connection and rolls the step back, so no connection returns to the pool
+/// with `secure_delete` off.
+struct SecureDeleteOff {
+    tx: Option<crate::chat_history::ImmediateTx>,
+    previous: i64,
+}
+
+impl SecureDeleteOff {
+    async fn begin(mut tx: crate::chat_history::ImmediateTx) -> ChatHistoryResult<Self> {
+        let previous: i64 = sqlx::query_scalar("PRAGMA secure_delete")
+            .fetch_one(&mut *tx.conn())
+            .await?;
+        let mut off = Self {
+            tx: Some(tx),
+            previous,
+        };
+        sqlx::query("PRAGMA secure_delete = OFF").execute(off.conn()).await?;
+        Ok(off)
     }
-    let count: i64 = sqlx::query("SELECT COUNT(DISTINCT session_id) AS n FROM chat_session_tokens")
-        .fetch_one(&mut *conn)
-        .await?
-        .try_get("n")?;
-    Ok(u64::try_from(count).unwrap_or(0))
+
+    fn conn(&mut self) -> &mut AnyConnection {
+        self.tx.as_mut().expect("held until restored").conn()
+    }
+
+    /// The transaction back, with `secure_delete` as it was.
+    async fn restore(mut self) -> ChatHistoryResult<crate::chat_history::ImmediateTx> {
+        let statement = format!("PRAGMA secure_delete = {}", self.previous);
+        sqlx::query(&statement).execute(self.conn()).await?;
+        Ok(self.tx.take().expect("held until restored"))
+    }
+}
+
+impl Drop for SecureDeleteOff {
+    fn drop(&mut self) {
+        // Not restored: closed with its transaction (`ImmediateTx`'s drop).
+        drop(self.tx.take());
+    }
+}
+
+/// Whether the store holds anything a rebuild must index or drop: a record,
+/// a conversation, or a table a rebuild drops. A new store holds none of
+/// them, and its open creates the segment tables at once. Reads the schema
+/// and the first row of two tables only: never a scan. (Before 0.6.18
+/// HF-rebuild-nometa the rebuild counted the records with token rows,
+/// `COUNT(DISTINCT session_id)` over `chat_session_tokens`, a full scan of
+/// the legacy table inside the open, for a report field nothing read.)
+async fn store_holds_data(conn: &mut AnyConnection) -> ChatHistoryResult<bool> {
+    let tables: i64 = sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ({})",
+        REBUILD_DROPPED_TABLES.map(|table| format!("'{table}'")).join(", ")
+    ))
+    .fetch_one(&mut *conn)
+    .await?;
+    if tables > 0 {
+        return Ok(true);
+    }
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM chat_sessions) OR EXISTS (SELECT 1 FROM conversations)",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(rows != 0)
 }
 
 /// One rebuild batch of records after `after`: the next cursor and what it
@@ -1274,6 +1355,16 @@ static REINDEX_DECODES: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 
 /// Tables a rebuild dropped in this process (tests: an open drops none).
 static REBUILD_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Tests only: the next rebuild DROP fails (process-wide, once).
+static FAIL_NEXT_DROP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tests only: make the next DROP of a rebuild's table phase fail, as an
+/// error inside the step would.
+#[doc(hidden)]
+pub fn fail_next_rebuild_drop_for_tests() {
+    FAIL_NEXT_DROP.store(true, std::sync::atomic::Ordering::SeqCst);
+}
 
 /// Tests only: how many tables a rebuild dropped (process-wide).
 #[doc(hidden)]
