@@ -700,6 +700,15 @@ slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
 filter = 'package(=ah-semantic-index) & test(=sie3_local_default_result_is_recorded)'
 slow-timeout = { period = "600s", terminate-after = 6, grace-period = "10s" }
 
+# The Manager fork cells (`acp-client-runs-scenario::manager_fork`) start real
+# agent processes (agy, claude-code-acp, goose, codex, ...) against the
+# scenario mock, and each first rebuilds `llm-api-proxy`
+# (`workspace_binaries::resolve_or_build_binary` always runs `cargo build`),
+# which alone can pass 60 s on a loaded host. 10 minutes bound a hung agent.
+[[profile.default.overrides]]
+filter = 'package(=acp-client-runs-scenario) & binary(=manager_fork)'
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "10s" }
+
 # RA-M7a's idle-monitor test holds a monitor idle for 60 s by design (no
 # queue read in that minute), then checks a delivery within 100 ms: it runs
 # about 65 s, past the default 2 × 30 s.

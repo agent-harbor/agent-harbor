@@ -2152,9 +2152,10 @@ agent (`manager.acp-command`).
   Otherwise it is the Manager model's ACP stdio command, which is how a normal
   session picks it.
 - agy's in-process fork needs a running agy instance, so it runs on that host
-  in this mode. ☐ Its `ForkConversation` agent is not built: an agy Manager in
-  this mode is refused at install, and the refusal is logged and shown by the
-  Manager status.
+  in this mode, as `AgyForkAgent` (`manager_acp_launch.rs`). Its process is
+  started with `--log-file` in the host's log directory, added to
+  `manager.acp-command` when that names none, because the fork reads the
+  language server's port from that log.
 - The selection is `manager_mode` in
   `crates/ah-rest-server/src/manager_fresh_spawn.rs`. The server reads the
   style as `ServerConfig::manager_agent_ui_style`; the daemon reads it from
@@ -2180,8 +2181,8 @@ operator can change it; the questions it raises for the operator are in
 (`crates/ah-rest-server/src/manager_acp_host.rs`, `LongLivedAcpHost`; ◐ its
 lifecycle is built and tested against doubles of the agent, the session
 recorder, the proxy's registry and the answer ledger. Their production
-implementations are `AhAgentStartStarter`, `AcpForkHostAgent` and
-`StateDirRegistry` (`manager_acp_launch.rs`), `StoreRecorder`
+implementations are `AhAgentStartStarter`, `AcpForkHostAgent` (claude-code-acp),
+`AgyForkAgent` (agy) and `StateDirRegistry` (`manager_acp_launch.rs`), `StoreRecorder`
 (`manager_acp_recorder.rs`) and `CaptureDirLedger::acp()`. The install
 wiring is in `manager_fresh_spawn::install`, for the ACP mode above. ☐ None
 of this has run against a live claude-code-acp yet) starts the agent process,
