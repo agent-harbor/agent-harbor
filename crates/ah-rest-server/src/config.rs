@@ -628,6 +628,12 @@ pub struct ServerConfig {
     /// Rate limiting configuration
     pub rate_limit: RateLimitConfig,
 
+    /// The per-credential limits of the two session-import routes
+    /// (`specs/Fleet-Session-Archive.md` §3, "Request limits of the import
+    /// routes"). Not read from the TOML file: the defaults are the decided
+    /// limits, and tests lower them to keep their windows short.
+    pub session_import_rate_limit: SessionImportRateLimitConfig,
+
     /// Agent Client Protocol gateway configuration
     pub acp: AcpConfig,
 
@@ -1714,6 +1720,7 @@ impl Default for ServerConfig {
             hub_mountinfo_path: None,
             config_file: None,
             rate_limit: RateLimitConfig::default(),
+            session_import_rate_limit: SessionImportRateLimitConfig::default(),
             acp: AcpConfig::default(),
             execution: ExecutionConfig::default(),
             starting_point: None,
@@ -2614,6 +2621,38 @@ impl Default for RateLimitConfig {
         Self {
             requests_per_minute: 60,
             burst_size: 10,
+        }
+    }
+}
+
+/// The per-credential request limits of `POST /api/v1/sessions/import/held`
+/// and `POST /api/v1/sessions/import` (`specs/Fleet-Session-Archive.md` §3,
+/// "Request limits of the import routes";
+/// [`crate::middleware::session_import_rate_limit`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionImportRateLimitConfig {
+    /// Held lookups (up to 500 keys each) one credential may make per
+    /// [`Self::window`]. Default 12.
+    pub held_per_window: u32,
+    /// Registrations (one session each) one credential may make per
+    /// [`Self::window`]. Default 120.
+    pub register_per_window: u32,
+    /// The sliding window both limits count over. Default one minute.
+    pub window: std::time::Duration,
+}
+
+/// The decided limit of the held lookup, per credential and minute.
+pub const SESSION_IMPORT_HELD_PER_MINUTE: u32 = 12;
+
+/// The decided limit of the registration, per credential and minute.
+pub const SESSION_IMPORT_REGISTER_PER_MINUTE: u32 = 120;
+
+impl Default for SessionImportRateLimitConfig {
+    fn default() -> Self {
+        Self {
+            held_per_window: SESSION_IMPORT_HELD_PER_MINUTE,
+            register_per_window: SESSION_IMPORT_REGISTER_PER_MINUTE,
+            window: std::time::Duration::from_secs(60),
         }
     }
 }

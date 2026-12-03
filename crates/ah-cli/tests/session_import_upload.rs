@@ -61,6 +61,11 @@
 //!   configured credential, and the run switches once to the token of the
 //!   enrollment that connects this host to that server; without one the
 //!   refusal stands.
+//! * The server's per-credential registration limit (§3 "Request limits of
+//!   the import routes", HSS1): an upload of more sessions than a lowered
+//!   limit admits waits out the `429` answers and uploads every session,
+//!   logging each wait; a server that never admits the registration ends the
+//!   session `failed` after the bounded retries, not a hang.
 //!
 //! # Mocks and fault injection
 //!
@@ -75,7 +80,13 @@
 //! the real control socket, because the open-source hub cannot run
 //! multi-tenant and so no real daemon can obtain a token a multi-tenant
 //! server accepts; its token is minted by that server's own signer, and the
-//! real daemon's path is the preceding test. All transcripts are synthetic.
+//! real daemon's path is the preceding test. The pacing tests lower the
+//! server's import limits to a window of a second or two
+//! (`ServerConfig::session_import_rate_limit`), and the exhausted-bound test
+//! lowers the client's 20 retries to 2 with the internal test hook
+//! `_AH_TEST_IMPORT_RATE_LIMIT_RETRIES`, so neither waits minutes; the
+//! limiter and the pacing are the production code. All transcripts are
+//! synthetic.
 
 use ah_process_output::ReliableOutput;
 #[path = "common/failure_log.rs"]
@@ -105,7 +116,8 @@ use ah_rest_api_contract::{SessionEvent, SessionImportAction, SessionImportRespo
 use ah_rest_client::{AuthConfig, AuthMethod, RestClient};
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig, ahr_events::events_ahr_path,
-    ahr_events::reconstruct_session_events, dependencies::DefaultServerDependencies,
+    ahr_events::reconstruct_session_events, config::SessionImportRateLimitConfig,
+    dependencies::DefaultServerDependencies,
 };
 use failure_log::FailureLog;
 use reqwest::{Client, StatusCode};
@@ -158,6 +170,12 @@ impl TestServer {
     /// A real server in `mode`. A multi-tenant one also verifies JWTs and
     /// recording-upload tokens signed with [`TEST_JWT_SECRET`].
     async fn start_in(mode: DeploymentMode) -> Self {
+        Self::start_with(mode, SessionImportRateLimitConfig::default()).await
+    }
+
+    /// [`Self::start_in`] with the import routes' per-credential limits
+    /// `limits` (the pacing tests lower them to a short window).
+    async fn start_with(mode: DeploymentMode, limits: SessionImportRateLimitConfig) -> Self {
         let tmp = TempDir::new().expect("server dir");
         let recordings_dir = tmp.path().join("recordings");
         std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
@@ -173,6 +191,7 @@ impl TestServer {
             api_key: Some(OWNER_KEY.to_string()),
             api_keys: Some(HashMap::new()),
             index_recordings_on_upload: true,
+            session_import_rate_limit: limits,
             ..Default::default()
         };
         let deps = DefaultServerDependencies::new_read_only(config.clone())
@@ -1984,5 +2003,123 @@ async fn a_conversion_over_the_time_limit_is_abandoned_and_retried_by_the_next_r
     assert_eq!(
         second["converted"], 1,
         "and converts nothing else: {second:#}"
+    );
+}
+
+/// Fleet-Session-Archive §3, "Request limits of the import routes": against a
+/// server that admits two registrations per 2-second window, an upload of five
+/// sessions waits out the `429` answers and uploads every one, none `failed`,
+/// logging each wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_over_the_registration_limit_is_paced_not_failed() {
+    let mut log = FailureLog::new(SUITE, "registration_limit_paced");
+    let server = TestServer::start_with(
+        DeploymentMode::SingleUser,
+        SessionImportRateLimitConfig {
+            held_per_window: 12,
+            register_per_window: 2,
+            window: Duration::from_secs(2),
+        },
+    )
+    .await;
+    let host = Host::new();
+    host.configure(&server.base_url, Some(OWNER_KEY), "");
+    let sessions: Vec<PathBuf> = (1..=5)
+        .map(|n| {
+            host.claude(
+                &format!("5{n}5{n}5{n}5{n}-0000-4000-8000-00000000000{n}"),
+                "/home/dev/fsa6",
+                1,
+            )
+        })
+        .collect();
+
+    let started = std::time::Instant::now();
+    let output = host.upload_output(&mut log, &[], &[("RUST_LOG", "info")]).await;
+    let elapsed = started.elapsed();
+    assert!(
+        output.status.success(),
+        "a paced upload succeeds; log {}",
+        log.path().display()
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("the report is JSON");
+    log.note(&format!("paced run ({elapsed:?}): {report:#}"));
+    assert_eq!(count(&report, "actions", "created"), 5, "{report:#}");
+    assert_eq!(count(&report, "actions", "failed"), 0, "{report:#}");
+    for session in &sessions {
+        let result = result_for(&report, session);
+        assert_eq!(result["action"], "created", "{report:#}");
+        let session_id = result["session_id"].as_str().expect("session id");
+        assert!(
+            !server.events(session_id).is_empty(),
+            "{session_id} has its recording"
+        );
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the server limits the registration; waiting"),
+        "every wait is logged: {stderr}"
+    );
+    // Five registrations at two per two seconds take at least one window.
+    assert!(
+        elapsed >= Duration::from_secs(2),
+        "the upload was paced: {elapsed:?}"
+    );
+}
+
+/// A server that keeps answering `429` past the client's bound ends the
+/// session `failed` after a bounded number of waits, not a hang, and the run
+/// exits non-zero; the next run retries it. The test hook lowers the 20
+/// retries to 2, so the test waits two 1-second windows rather than twenty.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_keeps_refusing_ends_the_session_failed_not_hung() {
+    let mut log = FailureLog::new(SUITE, "registration_limit_exhausted");
+    let server = TestServer::start_with(
+        DeploymentMode::SingleUser,
+        SessionImportRateLimitConfig {
+            held_per_window: 12,
+            register_per_window: 0,
+            window: Duration::from_secs(1),
+        },
+    )
+    .await;
+    let host = Host::new();
+    host.configure(&server.base_url, Some(OWNER_KEY), "");
+    let session = host.claude("66666666-6666-4666-8666-666666666666", "/home/dev/fsa6", 1);
+
+    let started = std::time::Instant::now();
+    let output = host
+        .upload_output(
+            &mut log,
+            &[],
+            &[
+                ("RUST_LOG", "info"),
+                ("_AH_TEST_IMPORT_RATE_LIMIT_RETRIES", "2"),
+            ],
+        )
+        .await;
+    let elapsed = started.elapsed();
+    assert!(!output.status.success(), "the failed upload fails the run");
+    assert!(
+        elapsed < Duration::from_secs(60),
+        "the bound ended the request: {elapsed:?}"
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("the report is JSON");
+    log.note(&format!("refused run ({elapsed:?}): {report:#}"));
+    let result = result_for(&report, &session);
+    assert_eq!(result["action"], "failed", "{report:#}");
+    assert!(
+        result.to_string().contains("429"),
+        "the failure names the 429: {report:#}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr.matches("the server limits the registration; waiting").count(),
+        2,
+        "two waits, each logged: {stderr}"
+    );
+    assert!(
+        stderr.contains("giving up on this request"),
+        "giving up is logged: {stderr}"
     );
 }

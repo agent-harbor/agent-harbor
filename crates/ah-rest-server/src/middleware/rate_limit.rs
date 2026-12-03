@@ -44,6 +44,16 @@
 //! — and every relay webhook request is counted per client IP
 //! (`ip:<X-Forwarded-For>`), not under the synthetic default tenant the
 //! tenant middleware gives tenant-exempt routes.
+//!
+//! # The counting
+//!
+//! Every bucket is a sliding window of request times ([`SlidingWindowLimiter`]):
+//! a request is admitted while fewer than the limit were admitted in the last
+//! window. The limiter keeps at most a fixed number of keys, dropping idle ones
+//! first, so a stream of distinct keys (forged `X-Forwarded-For` values, many
+//! credentials) cannot grow it without bound. The session-import routes count
+//! per credential in a limiter of their own
+//! ([`crate::middleware::session_import_rate_limit`]).
 
 use crate::config::RateLimitConfig;
 use crate::inbound_email::{INBOUND_MESSAGES_PATH, InboundEmailApi};
@@ -53,9 +63,129 @@ use crate::inbound_email::{INBOUND_MESSAGES_PATH, InboundEmailApi};
 const INBOUND_EMAIL_PREFIX: &str = "/api/v1/inbound-email/";
 use ah_local_db::TenantContext;
 use axum::{extract::Request, http::StatusCode, middleware::Next, response::Response};
-use std::collections::HashMap;
-use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// The window of the per-tenant and per-IP limit: requests per minute.
+const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+
+/// The most buckets [`RateLimitState`] keeps. At the default 60 requests a
+/// minute a bucket holds at most 60 times (about 1 KiB), so the limiter stays
+/// within about 10 MiB however many keys it sees.
+const RATE_LIMIT_MAX_KEYS: usize = 10_000;
+
+/// Sliding-window request counting per key, bounded in memory.
+///
+/// Each key holds the times of the requests it was admitted in the last
+/// `window`; a request is admitted while fewer than the limit were, and a
+/// refused one is told how long until the oldest of them leaves the window
+/// (its `Retry-After`). Refused requests are not recorded, so a caller that
+/// keeps knocking does not push its own recovery further out.
+///
+/// At most `max_keys` keys are kept. A new key that would exceed that first
+/// drops every key with no request left in the window (forgetting such a key
+/// changes nothing: it is admitted as a new key would be), and when every key
+/// is still active, the key whose latest request is the oldest. A key holds at
+/// most `limit` times, so the memory is bounded by `max_keys × limit` times.
+///
+/// The clock is an argument ([`Self::check_at`]), so a test moves time
+/// without sleeping.
+#[derive(Debug)]
+pub struct SlidingWindowLimiter {
+    window: Duration,
+    max_keys: usize,
+    keys: Mutex<HashMap<String, VecDeque<Instant>>>,
+}
+
+impl SlidingWindowLimiter {
+    /// A limiter counting over `window` that keeps at most `max_keys` keys
+    /// (at least one).
+    pub fn new(window: Duration, max_keys: usize) -> Self {
+        Self {
+            window,
+            max_keys: max_keys.max(1),
+            keys: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The window the limits count over.
+    pub fn window(&self) -> Duration {
+        self.window
+    }
+
+    /// [`Self::check_at`] now.
+    pub fn check(&self, key: &str, limit: u32) -> Result<(), Duration> {
+        self.check_at(key, limit, Instant::now())
+    }
+
+    /// Admit a request of `key` at `now` under `limit` requests per window,
+    /// and record it; or refuse it with the time until the key's oldest
+    /// request in the window leaves it (the whole window for a limit of 0).
+    pub fn check_at(&self, key: &str, limit: u32, now: Instant) -> Result<(), Duration> {
+        let limit = limit as usize;
+        // Early in a monotonic clock's life `now - window` may not exist;
+        // then nothing has left the window yet.
+        let window_start = now.checked_sub(self.window);
+        let expired = |time: &Instant| window_start.is_some_and(|start| *time <= start);
+        let mut keys = self.lock();
+        if let Some(log) = keys.get_mut(key) {
+            while log.front().is_some_and(&expired) {
+                log.pop_front();
+            }
+            if log.len() < limit {
+                log.push_back(now);
+                return Ok(());
+            }
+            let wait = log
+                .front()
+                .map(|oldest| (*oldest + self.window).saturating_duration_since(now))
+                .unwrap_or(self.window);
+            return Err(wait);
+        }
+        if limit == 0 {
+            return Err(self.window);
+        }
+        if keys.len() >= self.max_keys {
+            keys.retain(|_, log| log.back().is_some_and(|latest| !expired(latest)));
+        }
+        if keys.len() >= self.max_keys {
+            let stalest = keys
+                .iter()
+                .min_by_key(|(_, log)| log.back().copied())
+                .map(|(key, _)| key.clone());
+            if let Some(stalest) = stalest {
+                keys.remove(&stalest);
+            }
+        }
+        keys.insert(key.to_string(), VecDeque::from([now]));
+        Ok(())
+    }
+
+    /// The requests `key` was admitted in the window before `now`.
+    pub fn count_at(&self, key: &str, now: Instant) -> usize {
+        let window_start = now.checked_sub(self.window);
+        self.lock()
+            .get(key)
+            .map(|log| {
+                log.iter()
+                    .filter(|time| window_start.is_none_or(|start| **time > start))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// How many keys the limiter holds.
+    pub fn key_count(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// The key map. A panic while it was held (none of the code above can
+    /// panic) leaves it consistent, so a poisoned lock is still used.
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, VecDeque<Instant>>> {
+        self.keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
 
 /// Rate limiting state with per-key buckets.
 ///
@@ -63,9 +193,9 @@ use tokio::sync::Mutex;
 /// The state is shared across all requests via Arc.
 #[derive(Clone)]
 pub struct RateLimitState {
-    /// Map of rate limit key to request timestamps within the window.
-    /// Keys are formatted as "tenant:<id>" or "ip:<address>".
-    requests: Arc<Mutex<HashMap<String, Vec<std::time::Instant>>>>,
+    /// The request times within the window, per key. Keys are formatted as
+    /// "tenant:<id>" or "ip:<address>".
+    requests: Arc<SlidingWindowLimiter>,
     config: RateLimitConfig,
     /// The inbound message API, whose adapter keys get buckets of their own.
     inbound_email: Option<Arc<InboundEmailApi>>,
@@ -75,7 +205,10 @@ impl RateLimitState {
     /// Create a new rate limit state with the given configuration.
     pub fn new(config: RateLimitConfig) -> Self {
         Self {
-            requests: Arc::new(Mutex::new(HashMap::new())),
+            requests: Arc::new(SlidingWindowLimiter::new(
+                RATE_LIMIT_WINDOW,
+                RATE_LIMIT_MAX_KEYS,
+            )),
             config,
             inbound_email: None,
         }
@@ -136,22 +269,8 @@ impl RateLimitState {
     /// [`Self::check_rate_limit`] against `requests_per_minute` instead of the
     /// configured limit.
     pub async fn check_rate_limit_with(&self, key: &str, requests_per_minute: u64) -> bool {
-        let mut requests = self.requests.lock().await;
-        let now = std::time::Instant::now();
-
-        let client_requests = requests.entry(key.to_string()).or_default();
-
-        // Remove old requests outside the time window (60 seconds)
-        let window_start = now - std::time::Duration::from_secs(60);
-        client_requests.retain(|&time| time > window_start);
-
-        // Check if under limit
-        if (client_requests.len() as u64) < requests_per_minute {
-            client_requests.push(now);
-            true
-        } else {
-            false
-        }
+        let limit = u32::try_from(requests_per_minute).unwrap_or(u32::MAX);
+        self.requests.check(key, limit).is_ok()
     }
 
     /// Build the rate limit key for a request.
@@ -176,14 +295,7 @@ impl RateLimitState {
     /// Get the current request count for a key (for testing/monitoring).
     #[cfg(test)]
     pub async fn get_request_count(&self, key: &str) -> usize {
-        let requests = self.requests.lock().await;
-        let now = std::time::Instant::now();
-        let window_start = now - std::time::Duration::from_secs(60);
-
-        requests
-            .get(key)
-            .map(|times| times.iter().filter(|&&t| t > window_start).count())
-            .unwrap_or(0)
+        self.requests.count_at(key, Instant::now())
     }
 }
 
@@ -441,5 +553,92 @@ mod tests {
 
         // Custom tenant should still be allowed
         assert!(state.check_rate_limit(&custom_key).await);
+    }
+
+    // =========================================================================
+    // SlidingWindowLimiter: the counting both limiters share, on a test clock
+    // =========================================================================
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    /// The limit admits exactly `limit` requests per window, refuses the next
+    /// with the time until the oldest leaves the window, does not count the
+    /// refusals, and recovers as the window slides.
+    #[test]
+    fn sliding_window_refuses_past_the_limit_and_recovers() {
+        let limiter = SlidingWindowLimiter::new(MINUTE, 16);
+        let start = Instant::now();
+        for second in 0..12 {
+            assert_eq!(
+                limiter.check_at("a", 12, start + Duration::from_secs(second)),
+                Ok(())
+            );
+        }
+        // The 13th, at 30 s: the first (at 0 s) leaves the window at 60 s.
+        let at = start + Duration::from_secs(30);
+        assert_eq!(limiter.check_at("a", 12, at), Err(Duration::from_secs(30)));
+        // Knocking again does not move the recovery.
+        assert_eq!(limiter.check_at("a", 12, at), Err(Duration::from_secs(30)));
+        assert_eq!(limiter.count_at("a", at), 12);
+        // Another key has its own window.
+        assert_eq!(limiter.check_at("b", 12, at), Ok(()));
+        // At 60 s exactly the first request has left; one slot is free.
+        let later = start + MINUTE;
+        assert_eq!(limiter.check_at("a", 12, later), Ok(()));
+        assert_eq!(
+            limiter.check_at("a", 12, later),
+            Err(Duration::from_secs(1))
+        );
+    }
+
+    /// A limit of zero refuses every request for a whole window and keeps no
+    /// key for it.
+    #[test]
+    fn sliding_window_limit_zero_refuses_everything() {
+        let limiter = SlidingWindowLimiter::new(MINUTE, 16);
+        assert_eq!(limiter.check_at("a", 0, Instant::now()), Err(MINUTE));
+        assert_eq!(limiter.key_count(), 0);
+    }
+
+    /// However many distinct keys arrive, the limiter keeps at most its bound:
+    /// idle keys go first, then the key whose latest request is the oldest.
+    #[test]
+    fn sliding_window_memory_is_bounded_by_its_key_bound() {
+        let limiter = SlidingWindowLimiter::new(MINUTE, 100);
+        let start = Instant::now();
+        // 10,000 distinct keys within one window: the map never exceeds 100.
+        for n in 0..10_000u64 {
+            let at = start + Duration::from_millis(n);
+            assert_eq!(limiter.check_at(&format!("k{n}"), 3, at), Ok(()));
+            assert!(limiter.key_count() <= 100, "{} keys", limiter.key_count());
+        }
+        assert_eq!(limiter.key_count(), 100);
+        // Once the window has passed, every old key is idle: the first new
+        // key drops them all.
+        let later = start + MINUTE + Duration::from_secs(20);
+        assert_eq!(limiter.check_at("after", 3, later), Ok(()));
+        assert_eq!(limiter.key_count(), 1);
+        // The stalest active key is evicted when every key is active, never a
+        // key just admitted.
+        let limiter = SlidingWindowLimiter::new(MINUTE, 2);
+        assert_eq!(limiter.check_at("old", 1, start), Ok(()));
+        assert_eq!(
+            limiter.check_at("recent", 1, start + Duration::from_secs(1)),
+            Ok(())
+        );
+        assert_eq!(
+            limiter.check_at("newest", 1, start + Duration::from_secs(2)),
+            Ok(())
+        );
+        let at = start + Duration::from_secs(3);
+        assert_eq!(limiter.count_at("old", at), 0);
+        assert_eq!(
+            limiter.check_at("recent", 1, at),
+            Err(Duration::from_secs(58))
+        );
+        assert_eq!(
+            limiter.check_at("newest", 1, at),
+            Err(Duration::from_secs(59))
+        );
     }
 }

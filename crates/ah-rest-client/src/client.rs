@@ -3241,6 +3241,26 @@ impl RestClient {
         self.post("/api/v1/sessions/import/held", body).await
     }
 
+    /// [`Self::import_session`], keeping the hub's `Retry-After` of a
+    /// refusal: the server limits registrations per credential and answers
+    /// `429` with it (Fleet-Session-Archive.md §3, "Request limits of the
+    /// import routes").
+    pub async fn import_session_with_retry_after(
+        &self,
+        body: &SessionImportRequest,
+    ) -> Result<SessionImportResponse, crate::herd::HubError> {
+        self.post_with_retry_after("/api/v1/sessions/import", body).await
+    }
+
+    /// [`Self::session_import_held`], keeping the hub's `Retry-After` of a
+    /// refusal (as [`Self::import_session_with_retry_after`]).
+    pub async fn session_import_held_with_retry_after(
+        &self,
+        body: &ah_rest_api_contract::SessionImportHeldRequest,
+    ) -> Result<ah_rest_api_contract::SessionImportHeldResponse, crate::herd::HubError> {
+        self.post_with_retry_after("/api/v1/sessions/import/held", body).await
+    }
+
     /// [`Self::recording_append`] for an imported session: the request names
     /// the recording generation of the registration it uploads for
     /// ([`RECORDING_GENERATION_HEADER`]), which the server requires for an
@@ -3815,6 +3835,30 @@ impl RestClient {
         body: &B,
     ) -> RestClientResult<T> {
         self.request(Method::POST, path, Some(body)).await
+    }
+
+    /// [`Self::post`], keeping the `Retry-After` of a refusal
+    /// ([`crate::herd::retry_after_header`]), which the generic error drops.
+    async fn post_with_retry_after<T: DeserializeOwned, B: serde::Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, crate::herd::HubError> {
+        let unhinted = |error: RestClientError| crate::herd::HubError {
+            error,
+            retry_after: None,
+        };
+        let url = self.base_url.join(path).map_err(|error| unhinted(error.into()))?;
+        let request = self.http_client.post(url).json(body);
+        let response = self.send_authenticated(request).await.map_err(unhinted)?;
+        let retry_after = if response.status().is_success() {
+            None
+        } else {
+            crate::herd::retry_after_header(response.headers())
+        };
+        self.handle_response(response)
+            .await
+            .map_err(|error| crate::herd::HubError { error, retry_after })
     }
 
     async fn put<T: DeserializeOwned, B: serde::Serialize>(
