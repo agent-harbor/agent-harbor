@@ -19,6 +19,43 @@ Production-ready PostgreSQL database with connection pooling, backups, and monit
 - SSL/TLS configuration for secure connections
 - Comprehensive backup retention policies
 
+### `ah-hub-database`, `ah-hub-etcd`, `ah-hub-database-router` - the hub's HA PostgreSQL pair
+
+The hub's highly available database (specs/Durable-Execution-State-and-HA.md
+§ 10, FHA-M6): PostgreSQL 17 under Patroni with etcd, synchronous replication
+that degrades to asynchronous while the standby is away, TLS with
+`verify-full` and a `hostssl`-only `pg_hba`, pgBackRest with an encrypted
+off-host repository and continuous WAL archiving, a monthly restore drill,
+volume options with a separate-and-encrypted check, and Prometheus alert
+rules (`monitoring.rulesFile`). `ah-hub-etcd` is the etcd member that the
+database hosts and a witness run. `ah-hub-database-router` is the HAProxy
+on a hub replica host that follows Patroni's `GET /primary`. The fleet hub
+turns it on with `database.backend = "postgresql-cluster"`. Point-in-time
+restores bootstrap a new cluster behind a restore-barrier hook. Topology,
+certificates, secrets and the restore procedure:
+[docs/PostgreSQL-Deployment.md § High availability](../../docs/PostgreSQL-Deployment.md#high-availability-the-nixos-database-pair).
+
+```nix
+services.agent-harbor.hub-database = {
+  enable = true;
+  name = "db-a";
+  members = { db-a.address = "10.0.0.11"; db-b.address = "10.0.0.12"; };
+  hub.clientNetworks = [ "10.0.1.21/32" "10.0.1.22/32" ];
+  hub.passwordFile = "/run/secrets/hub-db/hub-password";
+  secrets = { replicationPasswordFile = ...; rewindPasswordFile = ...; restApiPasswordFile = ...; };
+  tls = { caFile = ...; certFile = ...; keyFile = ...; };   # names the node and the router's serviceName
+  etcd = { endpoints = [ "10.0.0.11:2379" "10.0.0.12:2379" "10.0.0.13:2379" ]; tls = { ... }; };
+  backup = {
+    repository = { type = "s3"; path = "/hub"; s3-bucket = "..."; s3-endpoint = "..."; s3-region = "..."; };
+    environmentFile = "/run/secrets/hub-db/pgbackrest.env";   # PGBACKREST_REPO1_S3_KEY=...
+    cipherPassFile = "/run/secrets/hub-db/repo-cipher-pass";
+  };
+};
+```
+
+Tests: `just test-nixos-hub-pg-failover`, `just test-nixos-hub-pg-backup-restore`,
+`just test-hub-database-modules-nix`.
+
 ### `ah-access-point` - Access Point Service
 
 Production-ready systemd service for the Agent Harbor REST API server with multi-tenant support.

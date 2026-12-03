@@ -15,7 +15,7 @@ export const SECTION_LABEL = 'text-[11px] font-semibold uppercase tracking-[0.04
 
 /** A text field or a field-like button: the input fill inside the >= 3:1 edge. */
 export const INPUT_BASE =
-  'rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand-primary focus:ring-1 focus:ring-brand-primary/40 focus:outline-none';
+  'rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand-primary focus-ring focus:outline-none';
 
 /** A text field in a FieldRow: the column's width. */
 export const TEXT_INPUT = `w-full ${INPUT_BASE}`;

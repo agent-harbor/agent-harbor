@@ -102,6 +102,14 @@ const COLUMNS: &str = "session_id, fold_version, file_identity, head_bytes, boun
      status_at, started_at, latest_event_at, task_prompt, first_prompt_title, fold_state, \
      usage_fold";
 
+/// The columns [`RecordingSummaries::listed`] reads: [`COLUMNS`] without the
+/// usage fold, which a session list never reads (its cost comes from
+/// `usage_folds`, for the page only).
+const LISTED_COLUMNS: &str = "session_id, fold_version, file_identity, head_bytes, \
+     boundary_bytes, folded_offset, stalled, recording_len, recording_modified_ms, \
+     agent_event_count, status, status_at, started_at, latest_event_at, task_prompt, \
+     first_prompt_title, fold_state";
+
 /// The listable rows: [`RecordingSummaryRecord::is_listable`].
 const LISTABLE: &str = "stalled = 0 AND agent_event_count > 0";
 
@@ -110,6 +118,14 @@ const IDS_PER_STATEMENT: usize = 500;
 
 impl RecordingSummaries {
     fn map(row: &sqlx::any::AnyRow) -> crate::Result<RecordingSummaryRecord> {
+        Self::map_columns(row, true)
+    }
+
+    /// [`Self::map`] of a row read with or without its `usage_fold` column.
+    fn map_columns(
+        row: &sqlx::any::AnyRow,
+        with_usage_fold: bool,
+    ) -> crate::Result<RecordingSummaryRecord> {
         Ok(RecordingSummaryRecord {
             session_id: row.try_get("session_id")?,
             fold_version: row.try_get("fold_version")?,
@@ -128,7 +144,11 @@ impl RecordingSummaries {
             task_prompt: row.try_get("task_prompt")?,
             first_prompt_title: row.try_get("first_prompt_title")?,
             fold_state: row.try_get("fold_state")?,
-            usage_fold: row.try_get("usage_fold")?,
+            usage_fold: if with_usage_fold {
+                row.try_get("usage_fold")?
+            } else {
+                None
+            },
             usage_window: None,
         })
     }
@@ -152,13 +172,32 @@ impl RecordingSummaries {
         pool: &sqlx::AnyPool,
         session_ids: &[String],
     ) -> crate::Result<Vec<RecordingSummaryRecord>> {
+        Self::listable_columns(pool, session_ids, COLUMNS, true).await
+    }
+
+    /// [`Self::listable`] for a session list: the same rows, without their
+    /// usage folds (`usage_fold` is `None`), which a list never reads and which
+    /// it would otherwise copy for every row (25.3 / 0.6.18, 2026-11-30).
+    pub async fn listed(
+        pool: &sqlx::AnyPool,
+        session_ids: &[String],
+    ) -> crate::Result<Vec<RecordingSummaryRecord>> {
+        Self::listable_columns(pool, session_ids, LISTED_COLUMNS, false).await
+    }
+
+    async fn listable_columns(
+        pool: &sqlx::AnyPool,
+        session_ids: &[String],
+        columns: &str,
+        with_usage_fold: bool,
+    ) -> crate::Result<Vec<RecordingSummaryRecord>> {
         let mut records = Vec::new();
         for chunk in session_ids.chunks(IDS_PER_STATEMENT) {
             let placeholders = vec!["?"; chunk.len()].join(", ");
             let sql = portable(
                 pool,
                 &format!(
-                    "SELECT {COLUMNS} FROM recording_summaries \
+                    "SELECT {columns} FROM recording_summaries \
                      WHERE {LISTABLE} AND session_id IN ({placeholders})"
                 ),
             )
@@ -168,7 +207,7 @@ impl RecordingSummaries {
                 query = query.bind(session_id);
             }
             for row in query.fetch_all(pool).await? {
-                records.push(Self::map(&row)?);
+                records.push(Self::map_columns(&row, with_usage_fold)?);
             }
         }
         Ok(records)
@@ -458,6 +497,28 @@ mod tests {
         assert_eq!(
             listable.iter().map(|row| row.session_id.as_str()).collect::<Vec<_>>(),
             ["s-1"]
+        );
+        // A list's read: the same rows, without the usage fold it never reads.
+        let with_usage = RecordingSummaryRecord {
+            usage_fold: Some(r#"{"offset":1}"#.to_string()),
+            ..RecordingSummaries::get(pool, "s-1").await.expect("get").expect("s-1")
+        };
+        RecordingSummaries::upsert(pool, ORG, &with_usage).await.expect("usage fold");
+        let listable = RecordingSummaries::listable(pool, &ids).await.expect("listable");
+        assert!(
+            listable[0].usage_fold.is_some(),
+            "listable reads the usage fold"
+        );
+        let listed = RecordingSummaries::listed(pool, &ids).await.expect("listed");
+        assert_eq!(
+            listed,
+            listable
+                .iter()
+                .map(|row| RecordingSummaryRecord {
+                    usage_fold: None,
+                    ..row.clone()
+                })
+                .collect::<Vec<_>>()
         );
         assert_eq!(
             RecordingSummaries::positions(pool).await.expect("positions").len(),

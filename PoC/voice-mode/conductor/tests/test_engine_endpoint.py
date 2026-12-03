@@ -181,6 +181,31 @@ async def test_prepare_answer_hear_and_hang_up():
             await hub.close()
 
 
+@pytest.mark.parametrize("frame, reason", [
+    # The hub's hang-up for the user's Hang up (crates/ah-rest-server, the
+    # engine contract's hangup{reason}); specs/REST-Service/API.md: the user
+    # hangs up as `user_requested`. Found by call-surfaces, 2026-12-02.
+    ({"type": "hangup", "reason": "user_requested"}, "user_requested"),
+    ({"type": "hangup", "reason": "max_duration"}, "max_duration"),
+    # No reason, or one that is not a call end reason: client_closed, as before.
+    ({"type": "hangup"}, "client_closed"),
+    ({"type": "hangup", "reason": "bored"}, "client_closed"),
+    ({"type": "hangup", "reason": 7}, "client_closed"),
+])
+async def test_the_hubs_hangup_ends_the_call_with_its_reason(frame, reason):
+    async with Server("subset", canned="Hello.") as talker:
+        async with EngineHarness(talker) as h:
+            hub = await h.hub()
+            await hub.send_json(prepare_frame())
+            await warmed(hub)
+            await hub.send_json({"type": "answer"})
+            assert (await next_json(hub, "state"))["state"] == "connected"
+            await hub.send_json(frame)
+            assert (await next_json(hub, "ended")) == {"type": "ended", "reason": reason}
+            assert h.call_server.calls[0]["ended"] == reason
+            await hub.close()
+
+
 async def test_no_audio_is_taken_before_the_answer():
     async with Server("subset", canned="Hello.") as talker:
         talker.args.speed = 20.0
@@ -289,10 +314,38 @@ async def test_an_inbox_call_takes_its_items_from_prepare():
             await hub.close()
 
 
+# The hub's exact prepare frame for a ring published without a talker summary
+# (crates/ah-rest-server/src/voice_engine.rs, VoiceEngine::prepare), from
+# call-surfaces, 2026-12-01. The summary is optional (specs/REST-Service/API.md,
+# call requests); without one the talker is briefed with the whole brief.
+HUB_FRAME = {"type": "prepare", "kind": "call_request", "title": "T", "situation": "S.",
+             "why_now": None, "questions": ["Retry or hold?"], "summary": None, "identifiers": [],
+             "record": {"keep_audio": False}, "brief": "# Call brief: T\n\nS.\n"}
+
+
+async def test_the_hubs_prepare_without_a_summary_briefs_the_talker_with_the_brief():
+    async with Server("subset", canned="ok") as talker:
+        async with EngineHarness(talker) as h:
+            hub = await h.hub()
+            await hub.send_json(HUB_FRAME)
+            assert (await warmed(hub))["state"] == "ready"
+            assert talker.sessions[0].items[0] == ("text", "system", "[call brief] # Call brief: T\n\nS.")
+            await hub.close()
+
+
+async def test_an_empty_summary_also_falls_back_to_the_brief():
+    async with Server("subset", canned="ok") as talker:
+        async with EngineHarness(talker) as h:
+            hub = await h.hub()
+            await hub.send_json(prepare_frame(summary=""))
+            await warmed(hub)
+            assert talker.sessions[0].items[0] == ("text", "system", "[call brief] # Call brief: Engine title")
+            await hub.close()
+
+
 # -- what is refused, and endings -----------------------------------------------
 
 @pytest.mark.parametrize("frame, says", [
-    (prepare_frame(summary=None), "summary"),
     (prepare_frame(brief=""), "brief"),
     (prepare_frame(kind="later"), "kind"),
     (prepare_frame(talker="karaoke"), "talker must be one of"),

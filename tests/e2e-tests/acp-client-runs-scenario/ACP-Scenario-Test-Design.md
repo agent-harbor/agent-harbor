@@ -804,7 +804,9 @@ pub struct HarnessMatrixResults {
 
 **Parity Checking**:
 
-- Same number of events (within acceptable threshold, ~20%)
+- Event counts within tolerance: the largest count exceeds the smallest by at
+  most half the smallest, or by 4 when that is more, to absorb architectural
+  differences between harnesses (`src/harness_matrix.rs`)
 - Same event types in similar order
 - Same tool calls and execution IDs
 - Same final stop reason
@@ -825,7 +827,6 @@ assert!(results.has_parity());
 
 - Parity tests pass for **LocalTask** and **RestTask** harnesses with MockAgent
 - **AcpClient is skipped** when using MockAgent (requires real agents)
-- Event count threshold is 50% to accommodate architectural differences between harnesses
 
 ### Sandboxed Matrix Runner (`sandboxed_matrix_runner.rs`)
 

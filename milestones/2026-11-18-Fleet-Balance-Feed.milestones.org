@@ -278,10 +278,15 @@
     - [ ] Tests first: an action endpoint under the remedies resource that runs only actions at =execute= autonomy that are free and need no decision, and refuses every other action with the documented error.
     - [ ] The remedy record's lifecycle follows (offered to accepted to running).
     - [ ] The endpoint is added to the REST API spec index.
+    - [ ] Each action's level is its configured =fleet.balance.remedies.<action>.autonomy=, else its default level, else its highest; a configured level above the action's highest is refused at load (Remedies.md § Autonomy).
 
 *** Verification
     - test_name: test_popup_action_endpoint_refuses_costing_and_deciding_actions
       description: A costing action and an action needing a decision are refused; a free automatic one starts and moves the remedy to accepted.
+      status: pending
+
+    - test_name: test_an_autonomy_above_the_actions_highest_is_refused
+      description: =backlog.hunt= configured =execute= loads and runs at =execute=, unconfigured it runs at its default =prepare=; an action whose highest is =prepare= configured =execute= is refused with the key named.
       status: pending
 
 *** Modules to Study & Entry Points
@@ -345,6 +350,7 @@
     - [ ] =fleet.away_spare= detection on the spare now (=S= and =I_away - W= without the peak cap), its clear reasons (=operator_returned=, =capacity_gone=, =disabled=; away work that fills the capacity does not clear it), restarts, and =GET /api/v1/fleet/away=.
     - [ ] Durable condition state: the open window's id and start, its starts and last clear, the morning report's issuance, and backlog-low's last start, last clear and re-arm, stored before the event that changes them and resumed after a restart.
     - [ ] =fleet.backlog_low= with its hysteresis and cooldown.
+    - [ ] Away work stops on =cleared=: every run started because the condition held (a binding's campaign or per-event run, a scheduled task or =schedule=-source binding gated on the away state) records its =away_window_id=, checks the window before each further item, starts none after =cleared= whatever the reason, and drains, pauses or continues by its =on-clear= (=drain= for a scheduled task) (Away-Hours.md § Stopping when the operator returns).
 
 *** Verification
     - test_name: test_away_condition_starts_on_a_fleet_with_no_history
@@ -353,12 +359,18 @@
     - test_name: test_away_work_that_fills_the_capacity_keeps_the_condition
       description: A level-triggered binding fills the spare; the condition holds and the campaign keeps running until the operator returns.
       status: pending
+    - test_name: test_samples_with_no_room_count_toward_neither_plenty_nor_low
+      description: A day with every executor offline and ready work queued (=room= 0), then the machines return with =cover= under =low-cover= for =settle=; the condition does not start, because the offline day added no hours of plenty. Control: a day of =cover= 2 followed by the same low period starts it.
+      status: pending
+    - test_name: test_scheduled_away_work_starts_nothing_after_the_operator_returns
+      description: A scheduled task passes its first-step check in a window and starts one session per item from a queue of five; after the first, the operator returns (=operator_returned=). No further session starts, the running one drains. Control: a schedule with no away check runs all five. Same for a per-event binding's run.
+      status: pending
     - test_name: test_hub_restart_resumes_the_away_window
       description: A restart mid-window publishes no second =started=, keeps the window id and the start count, and one morning report follows the operator's return.
       status: pending
 
 *** Modules to Study & Entry Points
-    - =specs/Fleet-Balance/Away-Hours.md= § The away condition; =specs/Fleet-Balance/Backlog-Remedies.md= § Plenty and low; =specs/Trigger-Bindings.md= § Fleet conditions.
+    - =specs/Fleet-Balance/Away-Hours.md= § The away condition and § Stopping when the operator returns; =specs/Fleet-Balance/Backlog-Remedies.md= § Plenty and low; =specs/Trigger-Bindings.md= § Fleet conditions.
 
 * References
   - =~/ah/tray-audit.md= and =~/ah/tray-decisions.md= (Q3).

@@ -80,7 +80,7 @@ type ModelItemHandlers = {
 
 /** A chip's −, + and ×: a 24 px round target (WUI-HF-7) with a 12 px stroke glyph. */
 const CHIP_BUTTON =
-  'flex h-6 w-6 flex-none items-center justify-center rounded-full text-secondary transition-colors hover:bg-surface-hover hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 cursor-pointer';
+  'flex h-6 w-6 flex-none items-center justify-center rounded-full text-secondary transition-colors hover:bg-surface-hover hover:text-heading focus-ring cursor-pointer';
 
 const ChipGlyph = (props: { d: string }) => (
   <svg

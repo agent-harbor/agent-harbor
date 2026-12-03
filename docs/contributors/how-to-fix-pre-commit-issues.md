@@ -341,6 +341,10 @@ clippy-push-gate: `cargo metadata` failed, so what the push reaches is unknown -
 clippy-push-gate: initialise the platform submodule: git submodule update --init platform
 ```
 
+A clone made solely in order to push, because your main checkout cannot, needs
+this step and two others; [how-to-land-from-a-separate-clone.md](how-to-land-from-a-separate-clone.md)
+lists them in order.
+
 A submodule is named when cargo's error quotes a missing path inside it and
 the submodule is not checked out at the commit the superproject records (its
 directory is empty, or holds another commit). Any other failure, including a

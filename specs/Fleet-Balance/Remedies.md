@@ -292,10 +292,12 @@ stateDiagram-v2
 | `prepare`   | Every step up to the one that needs a person, then raises a request | The decision, login or payment, in that request |
 | `execute`   | The whole action, then reports it                                   | Nothing; may reverse it                         |
 
-Each action in the catalogues declares the highest level it supports. The
-operator can lower any action's level with
-`fleet.balance.remedies.<action>.autonomy`. An action runs at `execute` only
-when all of these hold:
+Each action in the catalogues declares the highest level it supports, and
+its default level when that is lower than the highest. The operator sets an
+action's level, up to its highest, with
+`fleet.balance.remedies.<action>.autonomy`; a level above the highest is
+refused. _Amended 2026-12-01 (☐ proposed): the default level._ An action runs
+at `execute` only when all of these hold:
 
 - it is free, or it costs money under a **remedy policy** (below);
 - it is reversible or self-limiting, such as a rental that auto-stops when idle;

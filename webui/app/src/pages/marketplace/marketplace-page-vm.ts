@@ -11,10 +11,10 @@ import { createSignal } from 'solid-js';
 
 import type { MarketplaceServices } from './services';
 
-export type MarketplaceTab = 'extras' | 'department-connectors';
+export type MarketplaceTab = 'extensions' | 'department-connectors';
 
 export const MARKETPLACE_TABS: ReadonlyArray<{ id: MarketplaceTab; label: string }> = [
-  { id: 'extras', label: 'Extensions' },
+  { id: 'extensions', label: 'Extensions' },
   { id: 'department-connectors', label: 'Department Connectors' },
 ];
 
@@ -30,7 +30,7 @@ export function createMarketplacePageVM(
   services: MarketplaceServices,
   options: { tab?: MarketplaceTab } = {},
 ): MarketplacePageVM {
-  const [tab, setTab] = createSignal<MarketplaceTab>(options.tab ?? 'extras');
+  const [tab, setTab] = createSignal<MarketplaceTab>(options.tab ?? 'extensions');
   return {
     tab,
     setTab,

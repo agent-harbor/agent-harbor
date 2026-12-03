@@ -67,6 +67,19 @@ class Ingest(unittest.TestCase):
 
 
 class Persist(unittest.TestCase):
+    def test_directory_ledger_is_chunked_per_round_and_round_trips(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t) / "finding-states"
+            rows = {}
+            fs.seed(rows, "r1", {"c": [F(f"title {i}") for i in range(fs.CHUNK + 5)]}, set())
+            fs.seed(rows, "r2", {"c": [F("other")]}, set())
+            fs.save(d, rows)
+            self.assertEqual(sorted(f.name for f in d.glob("*.org")), ["r1-01.org", "r1-02.org", "r2-01.org"])
+            self.assertEqual(fs.load(d), rows)
+            del rows[("r2", "c", "other")]
+            fs.save(d, rows)  # a chunk with no rows left is removed
+            self.assertEqual(sorted(f.name for f in d.glob("*.org")), ["r1-01.org", "r1-02.org"])
+
     def test_org_ledger_round_trips_and_a_hand_edit_is_read(self):
         with tempfile.TemporaryDirectory() as t:
             p = Path(t) / "finding-states.org"

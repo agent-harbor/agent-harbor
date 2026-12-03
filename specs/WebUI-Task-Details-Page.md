@@ -376,7 +376,9 @@ height and the hit area below are kept.
   request until it is answered, and the gap from a turn end to the next prompt.
   Derived spans are marked "approximate" in the popup. When the server sends
   `idleSpans` they win and the mark goes away.
-- _Design:_ `ActivityStrip` (replacing the body of `SessionTimelineScrubber`;
+- _Design:_ `ActivityStrip` (replacing the body of `SessionTimelineScrubber`,
+  which was removed on 2026-11-27 when the shared session's follower seek
+  control moved onto this strip;
   the pure logic is `viewmodel/activity-strip-vm.ts`) is a 6 px strip flush
   with the top edge of the viewport, above the header row, 16 px tall on hover
   for hit-testing. The strip is one bar over the session's span (start to end,
@@ -1613,11 +1615,22 @@ sessions. Then I can interact with the top bar to switch the currently displayed
   (feed, terminal or LLM view) to that session, and the Instructions Card follows it. The
   glyph whose transcript is shown has the selected fill; both glyphs are toggle buttons
   (`aria-pressed`), reachable by Tab, named "Show the Manager's transcript" and "Show
-  <session>'s transcript". The asking agent's terminal is that session's TUI view (TDP-AREQ11). While the form shows
-  the embedded session view, the central column shows the Manager's transcript, and its glyph in
-  the pair is selected. When the form is collapsed or closed, the central column returns to the
-  asking agent's transcript (operator, 2026-11-27). _Approved 2026-11-30 by ZK
-  (ah-manager-questions, ux-home A)._
+  <session>'s transcript". The asking agent's terminal is that session's TUI view
+  (TDP-AREQ11). While the form shows the embedded session view, the central column shows the
+  Manager's transcript, and its glyph in the pair is selected. When the form is collapsed or
+  closed, the central column returns to the asking agent's transcript (operator, 2026-11-27).
+  _Approved 2026-11-30 by ZK (ah-manager-questions, ux-home A)._
+  - Each session on the page has its own terminal and LLM models, so the column's TUI and LLM
+    views of the Manager show the Manager's own terminal and traffic, never another session's.
+    A model opens nothing until its view is first shown, and is disposed when its session
+    leaves the page. An asking session that isn't on this page, as on the Manager's own page,
+    shows "Open <session>" instead. The page's session set is the focused session and, while a
+    reframed question is shown, the Manager: at most two.
+  - Watch only is kept per session: the column's box shows and changes the value of the session
+    whose terminal the column shows. The Manager's terminal starts interactive, like every
+    other terminal. _Approved 2026-12-02 by ZK (ah-manager-questions q5)._
+  - When no Manager is live, the pill shows only the asker, and the embedded view stays in the
+    column.
 - **Composing.** While the Manager composes a reframed question, the original item's row shows
   "Manager composing" with a stop button, and the operator can answer the original meanwhile.
   The indicator, like the revealed follow-up questions below, follows `ui.motion` and

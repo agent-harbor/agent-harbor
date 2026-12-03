@@ -22,7 +22,7 @@
  * (`usePortalPlatformServices`) and the org id from the platform context.
  *
  * No Stripe loader is threaded through — the paid-Extension purchase flow is a plain
- * Stripe Checkout REDIRECT (the returned URL from `createExtraCheckout`), so the
+ * Stripe Checkout REDIRECT (the returned URL from `createExtensionCheckout`), so the
  * shell never imports `@stripe/stripe-js`.
  */
 
@@ -38,7 +38,7 @@ export default function MarketplaceRoute() {
   const { user } = usePlatform();
   const vm = createPortalMarketplacePageVM(
     {
-      extras: useMarketplaceServices().extras,
+      extensions: useMarketplaceServices().extensions,
       marketplace: usePortalPlatformServices().marketplace,
     },
     { orgId: () => user()?.orgId ?? '' },
