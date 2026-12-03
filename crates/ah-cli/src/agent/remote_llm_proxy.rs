@@ -874,7 +874,7 @@ pub async fn open_capture_session(
         .context("prepare the remote LLM proxy client")?
         .with_connect_retry(launch.connect_retry.clone());
     let mut params = params;
-    let mut prepared = client.prepare(&params).await;
+    let prepared = client.prepare(&params).await;
     // ASTR-AREQ1: a host that predates strategies refuses the strategy as an
     // unknown field, and opened nothing; the launch does not run on another
     // strategy instead.
@@ -905,15 +905,17 @@ pub async fn open_capture_session(
              without them, and the launch may get another account than the one that holds the \
              prompt cache"
         );
-        params.continues_native_session = None;
-        params.forked_from = None;
         // The relay's capture-session request (`prepare_relay`, its
         // re-registration) is built from the launch again: it must be the
         // request this proxy accepted.
         launch.continues_native_session = None;
         launch.forked_from = None;
-        prepared = client.prepare(&params).await;
     }
+    let prepared = retry_once_without_hints(&mut params, prepared, |params| {
+        let client = &client;
+        async move { client.prepare(&params).await }
+    })
+    .await;
     match prepared {
         Ok(prepared) => {
             let issued = prepared.capture_session;
@@ -1657,6 +1659,34 @@ fn retries_without_continuation(
         && params.manager_feed.is_none()
         && params.prefix_normalization.is_none()
         && refused_as_invalid_request(error)
+}
+
+/// The answer to one capture-session opening.
+type RetryAnswer = Result<
+    crate::llm_proxy_client::PreparedRemoteProxy,
+    crate::llm_proxy_client::RemoteProxyClientError,
+>;
+
+/// Decision Q119 and ABG-M1: when `first` is the refusal of a proxy that
+/// predates `continues_native_session` or `forked_from`
+/// ([`retries_without_continuation`]), clear both from `params` and ask
+/// `prepare` exactly once more; otherwise return `first` as it is. The
+/// second answer is final, whatever it is: there is no further retry.
+async fn retry_once_without_hints<F, Fut>(
+    params: &mut CaptureSessionParams,
+    first: RetryAnswer,
+    mut prepare: F,
+) -> RetryAnswer
+where
+    F: FnMut(CaptureSessionParams) -> Fut,
+    Fut: std::future::Future<Output = RetryAnswer>,
+{
+    if !first.as_ref().is_err_and(|error| retries_without_continuation(params, error)) {
+        return first;
+    }
+    params.continues_native_session = None;
+    params.forked_from = None;
+    prepare(params.clone()).await
 }
 
 /// The proxy's refusal code for a capture-session request it cannot read
@@ -4171,6 +4201,78 @@ mod tests {
             &params(Some("parent-1")),
             &other
         ));
+    }
+
+    /// ABG-M1: against a proxy that refuses `forked_from` as unknown (one
+    /// older than it), the device asks exactly once more, without the hints,
+    /// and the second answer is final even when it is another refusal.
+    /// Control: a first answer that is not that refusal is used as it is,
+    /// with no second request.
+    #[tokio::test]
+    async fn an_older_proxys_refusal_is_retried_exactly_once_without_the_hints() {
+        use crate::llm_proxy_client::RemoteProxyClientError;
+        let refusal = || RemoteProxyClientError::ProxyRefused {
+            status: 400,
+            code: INVALID_CAPTURE_SESSION_REQUEST_CODE.to_string(),
+            message: None,
+        };
+        let sent = std::sync::Mutex::new(Vec::<CaptureSessionParams>::new());
+        let mut params = CaptureSessionParams {
+            forked_from: Some("parent-1".to_string()),
+            ..session_params(AgentSoftware::Claude, "child", None, Some("alpha"), None)
+        };
+        let answer = retry_once_without_hints(&mut params, Err(refusal()), |params| {
+            sent.lock().expect("sent").push(params);
+            async move { Err(refusal()) }
+        })
+        .await;
+        let sent = sent.into_inner().expect("sent");
+        assert_eq!(
+            sent.len(),
+            1,
+            "exactly one request after the first: {sent:?}"
+        );
+        assert!(sent[0].forked_from.is_none(), "the retry drops forked_from");
+        assert_eq!(
+            sent[0].associated_account.as_deref(),
+            Some("alpha"),
+            "the hint stays"
+        );
+        assert!(params.forked_from.is_none());
+        assert!(
+            matches!(
+                answer,
+                Err(RemoteProxyClientError::ProxyRefused { status: 400, .. })
+            ),
+            "the second refusal is final"
+        );
+
+        // Control: any other first answer is used as it is.
+        let mut asked = 0;
+        let mut params = CaptureSessionParams {
+            forked_from: Some("parent-1".to_string()),
+            ..session_params(AgentSoftware::Claude, "child", None, None, None)
+        };
+        let other = RemoteProxyClientError::ProxyRefused {
+            status: 502,
+            code: "remote_proxy_no_account".to_string(),
+            message: None,
+        };
+        let answer = retry_once_without_hints(&mut params, Err(other), |_| {
+            asked += 1;
+            async move { Err(refusal()) }
+        })
+        .await;
+        assert_eq!(asked, 0, "no second request for another refusal");
+        assert!(matches!(
+            answer,
+            Err(RemoteProxyClientError::ProxyRefused { status: 502, .. })
+        ));
+        assert_eq!(
+            params.forked_from.as_deref(),
+            Some("parent-1"),
+            "nothing dropped"
+        );
     }
 
     #[test]

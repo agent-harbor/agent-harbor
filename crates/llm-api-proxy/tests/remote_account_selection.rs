@@ -706,6 +706,63 @@ async fn a_fork_after_a_switch_starts_on_the_parents_current_account() {
     );
 }
 
+/// ABG-M1 mixed rollout, the proxy's side: an opening that carries a field
+/// this proxy does not know (what a proxy older than `forked_from` sees) is
+/// refused `400 remote_proxy_invalid_capture_session_request` before anything
+/// is issued: no capture session is created, so no binding counts against any
+/// account's bound. Control: the same opening without the field is issued.
+#[tokio::test]
+async fn an_opening_with_an_unknown_field_is_refused_and_opens_nothing() {
+    let mut log = TestLog::new("an_opening_with_an_unknown_field_is_refused_and_opens_nothing");
+    let work = tempfile::tempdir().expect("tempdir");
+    let provider = ProviderSim::start(work.path()).await;
+    let setup = setup_with(work.path(), &provider, &["alpha"], "").await;
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+    let sessions_dir = setup.state_dir.join("capture-sessions");
+    let count = || std::fs::read_dir(&sessions_dir).map(|dir| dir.count()).unwrap_or(0);
+    let before = count();
+
+    let refused = open(
+        &proxy,
+        &ca_pem,
+        serde_json::json!({
+            "ah_session_id": "from-a-newer-device", "agent": "claude",
+            "associated_account": "alpha", "a_field_from_the_future": "parent-1"
+        }),
+    )
+    .await;
+    log.check(
+        refused.status == 400
+            && refused.json["error"] == "remote_proxy_invalid_capture_session_request",
+        format!(
+            "an unknown field is refused as invalid: {} {}",
+            refused.status, refused.json
+        ),
+    );
+    log.check(
+        count() == before,
+        format!(
+            "the refused opening created no capture session ({before} before, {} after)",
+            count()
+        ),
+    );
+
+    let issued = open(
+        &proxy,
+        &ca_pem,
+        hinted_session("from-a-newer-device", "alpha"),
+    )
+    .await;
+    log.check(
+        issued.status == 201 && count() == before + 1,
+        format!(
+            "control: the same opening without the field is issued: {}",
+            issued.json
+        ),
+    );
+}
+
 /// A base-URL Messages request of the conversation `conversation` whose
 /// body is `body`.
 async fn call_in_conversation_with(
