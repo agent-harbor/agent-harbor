@@ -4693,6 +4693,11 @@ fn build_live_switchable_session(
     // Name the leader the way this terminal lets the operator type it
     // (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2).
     session.set_leader_form(crate::live_keys::LeaderForm::detect());
+    // New conversation opens its session in Agent Harbor's own tmux, so it is
+    // offered only when this session runs inside that server, not in the
+    // operator's own multiplexer (`specs/Session-Viewer-Status-Bar.md`
+    // SVSB-AREQ18, the operator's decision of 2026-12-02).
+    session.set_multiplexer_is_agent_harbors(ah_mux::tmux::is_in_ah_tmux());
     // Next in inbox brings an item's own pane to the front before following
     // it here: a marked pane of the enclosing multiplexer, else the user's
     // focus command (`specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md`
@@ -18315,6 +18320,7 @@ mod esc_action_tests {
             inbox: false,
             recorded_changes: true,
             account_popup: false,
+            new_conversation: true,
         };
         let close = palette_entries(&keymap, available, crate::live_keys::LeaderForm::Plain)
             .into_iter()
