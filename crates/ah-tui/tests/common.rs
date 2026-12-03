@@ -449,6 +449,7 @@ pub fn make_minimal_task_cards(count: usize) -> Vec<Arc<Mutex<TaskExecutionViewM
                 activity: vec![],
                 delivery_status: vec![],
                 working_dir: None,
+                handle: None,
             };
 
             let metadata = TaskMetadataViewModel {
@@ -569,6 +570,7 @@ pub fn make_task_cards_with_activity(
                 activity: vec![],
                 delivery_status: vec![],
                 working_dir: None,
+                handle: None,
             };
 
             let metadata = TaskMetadataViewModel {
@@ -731,6 +733,7 @@ pub fn make_task_cards_with_diverse_agents(
                 activity: vec![],
                 delivery_status: vec![],
                 working_dir: None,
+                handle: None,
             };
 
             let metadata = TaskMetadataViewModel {
@@ -845,6 +848,7 @@ pub fn make_task_cards_with_extreme_activity(
                 activity: vec![],
                 delivery_status: vec![],
                 working_dir: None,
+                handle: None,
             };
 
             let metadata = TaskMetadataViewModel {
@@ -934,6 +938,7 @@ pub fn make_task_cards_with_token_boundaries(
                 activity: vec![],
                 delivery_status: vec![],
                 working_dir: None,
+                handle: None,
             };
 
             let metadata = TaskMetadataViewModel {
@@ -1015,6 +1020,7 @@ pub fn make_task_cards_with_state(
                 activity: vec![],
                 delivery_status: vec![],
                 working_dir: None,
+                handle: None,
             };
 
             let metadata = TaskMetadataViewModel {
@@ -1105,6 +1111,7 @@ pub fn make_task_card_running_with_time(
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
 
     let metadata = TaskMetadataViewModel {
@@ -1178,6 +1185,7 @@ pub fn make_task_card_with_tokens(
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
 
     let metadata = TaskMetadataViewModel {
@@ -1280,6 +1288,7 @@ pub fn make_task_card_with_title(
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
 
     let metadata = TaskMetadataViewModel {
@@ -1381,6 +1390,7 @@ pub fn make_arena_task_card_with_agents(
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
 
     let mut arena = ArenaTaskViewModel::maybe_from_agents(&task.agents, task.state).expect("arena");

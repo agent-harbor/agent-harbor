@@ -32,6 +32,7 @@ pub mod execution_profiles;
 pub mod fleet;
 pub mod fleet_balance;
 pub mod fleet_servers;
+pub mod inbox_cursors;
 pub mod inbox_events;
 pub mod link_map;
 pub mod llm_proxy;
@@ -46,6 +47,7 @@ pub mod plan_worth;
 pub mod proposals;
 pub mod recording;
 pub mod redaction;
+pub mod related_options;
 pub mod sandbox_jobs;
 pub mod session_handles;
 pub mod session_lifecycle;
@@ -94,6 +96,7 @@ pub use error::*;
 pub use execution_profiles::*;
 pub use fleet::*;
 pub use fleet_servers::*;
+pub use inbox_cursors::*;
 pub use inbox_events::*;
 pub use link_map::{
     LinkResolution, LinkSpan, LinkTarget, ResolvePathRequest, ResolvePathResponse, SPAN_ACTIVITY,
@@ -117,6 +120,9 @@ pub use proposals::{
     ProposalRoutedLevel, ProposalRouting, ProposalStatus, problem_policy_revision,
 };
 pub use recording::*;
+pub use related_options::{
+    FeedbackAnswers, FeedbackQuestion, FeedbackQuestionOption, FeedbackRequires, RelatedOptions,
+};
 pub use session_handles::*;
 pub use session_lifecycle::*;
 pub use session_search::*;
@@ -304,6 +310,10 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SpendApprovalErrorBody,
             SpendNextApprover,
             InboxResponse,
+            InboxCursorMoveRequest,
+            InboxCursorMoveResponse,
+            InboxCursorPosition,
+            InboxCursorAhead,
             InboxDegradedServer,
             InboxBackfill,
             CreateProposalRequest,
@@ -475,6 +485,9 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FeedbackStatus,
             CreateFeedbackRequest,
             FeedbackOption,
+            FeedbackQuestion,
+            FeedbackQuestionOption,
+            FeedbackRequires,
             FeedbackAttachmentType,
             FeedbackAttachment,
             SourceCapture,

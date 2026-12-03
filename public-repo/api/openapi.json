@@ -7836,6 +7836,20 @@
                   "$ref": "#/components/schemas/OperationEffect"
                 },
                 "description": "Its effects under the named workspace's policy, one per operation."
+              },
+              "exclude": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "With `?workspace=`, for a capability set whose workspace entry\nexcludes members: those members (`specs/Department-SaaS-Connectors.md`\n§ \"Connector records and surfaces\": \"a set's entry gives its\n`exclude`\")."
+              },
+              "notAdmitted": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "With `?workspace=`, for a capability set with a workspace entry: the\noperations' capabilities of the set the entry neither admits nor\nexcludes ([`not_admitted`]), which its effect can only make stricter."
               }
             }
           }
@@ -10269,9 +10283,6 @@
       "CreateFeedbackRequest": {
         "type": "object",
         "description": "Request body for creating a new feedback request.\n\nPOST /api/v1/tasks/{id}/feedback",
-        "required": [
-          "question"
-        ],
         "properties": {
           "attachments": {
             "type": [
@@ -10308,7 +10319,7 @@
             "items": {
               "$ref": "#/components/schemas/FeedbackOption"
             },
-            "description": "Options for multiple choice (required when type is \"options\")"
+            "description": "Options for multiple choice (an \"options\" request carries these or\n`questions`, not both)"
           },
           "origin": {
             "oneOf": [
@@ -10323,7 +10334,17 @@
           },
           "question": {
             "type": "string",
-            "description": "The question or message to present to the user"
+            "description": "The question or message to present to the user. Required except on a\nrelated-options request (`questions`), whose own questions carry the\ntext; there it defaults to the first question's text\n([`Self::display_question`])."
+          },
+          "questions": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/FeedbackQuestion"
+            },
+            "description": "Up to four related questions asked together, whose options may\nrequire choices in other questions (`specs/Agent-Feedback.md`\n§ \"Related options\"). Only on an \"options\" request, instead of\n`options`; answered with `{ \"answers\": { \"<header>\": [...] } }`."
           },
           "sessionId": {
             "type": [
@@ -15004,6 +15025,83 @@
           }
         }
       },
+      "FeedbackQuestion": {
+        "type": "object",
+        "description": "One question of a related-options request.",
+        "required": [
+          "header",
+          "question",
+          "options"
+        ],
+        "properties": {
+          "header": {
+            "type": "string",
+            "description": "A short name for the question, unique in the request; `requires`\nreferences and the response's `answers` name the question by it."
+          },
+          "multiSelect": {
+            "type": "boolean",
+            "description": "Whether more than one option may be chosen."
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FeedbackQuestionOption"
+            },
+            "description": "The options offered, in the order they are shown."
+          },
+          "question": {
+            "type": "string",
+            "description": "The question text."
+          }
+        }
+      },
+      "FeedbackQuestionOption": {
+        "type": "object",
+        "description": "One option of a [`FeedbackQuestion`].",
+        "required": [
+          "label"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What choosing it implies."
+          },
+          "label": {
+            "type": "string",
+            "description": "The option's label, unique within its question."
+          },
+          "requires": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FeedbackRequires",
+                "description": "The choices this option needs: one `\"<header>: <label>\"`, or a list of\nthem of which any one will do."
+              }
+            ]
+          }
+        }
+      },
+      "FeedbackRequires": {
+        "oneOf": [
+          {
+            "type": "string",
+            "description": "A single required choice, `\"<header>: <label>\"`."
+          },
+          {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Several choices, any one of which satisfies the requirement."
+          }
+        ],
+        "description": "The `requires` of an option: one reference, or a list of which any one will do."
+      },
       "FeedbackResponse": {
         "type": "object",
         "description": "Feedback request details response.\n\nGET /api/v1/tasks/{id}/feedback/{fid} response",
@@ -15124,6 +15222,16 @@
           "question": {
             "type": "string",
             "description": "The question or message presented to the user"
+          },
+          "questions": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/FeedbackQuestion"
+            },
+            "description": "The related questions of a related-options request\n(`specs/Agent-Feedback.md` § \"Related options\")."
           },
           "respondedBy": {
             "type": [
@@ -16224,6 +16332,133 @@
           }
         }
       },
+      "InboxCursorAhead": {
+        "type": "object",
+        "description": "The targets of the next presses, if nothing changes in between (proposed,\n§ \"Fast Next and Prev\").",
+        "required": [
+          "next",
+          "prev",
+          "basedOn"
+        ],
+        "properties": {
+          "basedOn": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The `cursorVersion` these were computed at.",
+            "minimum": 0
+          },
+          "next": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The item ids the next presses of Next land on, at most\n[`INBOX_CURSOR_AHEAD`]; fewer when the walk has nowhere further to go."
+          },
+          "prev": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The same for Prev."
+          }
+        }
+      },
+      "InboxCursorMoveRequest": {
+        "type": "object",
+        "description": "The optional body of a cursor move (proposed, § \"Fast Next and Prev\").\nAn empty body is a move by the server's rules alone.",
+        "properties": {
+          "expectedVersion": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The `cursorVersion` the press was made against. In a burst of presses\nfrom one `ahead`, press *k* sends `ahead.basedOn + k - 1`, the version\nthe earlier presses leave.",
+            "minimum": 0
+          },
+          "landedOn": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The item id the front-end already switched to. When `expectedVersion`\nis current and the item is listed, the cursor lands on it, so the\nserver agrees with what the operator sees."
+          }
+        },
+        "additionalProperties": false
+      },
+      "InboxCursorMoveResponse": {
+        "type": "object",
+        "description": "The answer to `POST /api/v1/inbox/cursors/{name}/next` and `…/prev`.",
+        "required": [
+          "visitedDepth",
+          "cursorVersion",
+          "ahead"
+        ],
+        "properties": {
+          "ahead": {
+            "$ref": "#/components/schemas/InboxCursorAhead"
+          },
+          "cursorVersion": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "item": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxItem",
+                "description": "The item landed on, as `GET /api/v1/inbox` lists it; `null` when there\nwas nowhere to move, and then the cursor is unchanged."
+              }
+            ]
+          },
+          "visitedDepth": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "InboxCursorPosition": {
+        "type": "object",
+        "description": "Where a cursor is: on `GET /api/v1/inbox?cursor=<name>` and in a `changed`\nframe's `cursors`.",
+        "required": [
+          "name",
+          "visitedDepth",
+          "cursorVersion",
+          "ahead"
+        ],
+        "properties": {
+          "ahead": {
+            "$ref": "#/components/schemas/InboxCursorAhead"
+          },
+          "cursorVersion": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many moves it has made.",
+            "minimum": 0
+          },
+          "itemId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The item it is on, `null` when on none (never moved, or its item left\nthe inbox)."
+          },
+          "name": {
+            "type": "string",
+            "description": "The cursor's name."
+          },
+          "visitedDepth": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many items its visited stack holds.",
+            "minimum": 0
+          }
+        }
+      },
       "InboxDegradedServer": {
         "type": "object",
         "description": "A connected server missing from a merged inbox, and why.",
@@ -16392,6 +16627,17 @@
               {
                 "$ref": "#/components/schemas/InboxBackfill",
                 "description": "How far the server has come building the persisted wait state of the\nsessions it had before it kept one (`specs/REST-Service/API.md`\n§ Inbox, `specs/Session-Activity-States.md` § The wait state is kept\nper session): absent once every session has a complete row, and on a\nserver that keeps none. While present, the items list only the\nsessions whose wait is known."
+              }
+            ]
+          },
+          "cursor": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxCursorPosition",
+                "description": "The cursor named by `?cursor=<name>`, where it is and where the next\npresses go (`specs/REST-Service/API.md` § \"Inbox cursors\"). Absent\nwithout the parameter."
               }
             ]
           },
@@ -34162,8 +34408,15 @@
       },
       "UpdateSessionRequest": {
         "type": "object",
-        "description": "Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may\nchange. Today that is only the priority.\n\nUnknown fields are refused rather than ignored, so a client that believes\nit changed something the server does not support is told so.",
+        "description": "Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may\nchange, its priority and its name.\n\nUnknown fields are refused rather than ignored, so a client that believes\nit changed something the server does not support is told so.",
         "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session's new name (`specs/Session-Handles.md` SH-AREQ8), a slug\nunder SH-AREQ2's grammar, which the server checks and never rewrites.\nIt is taken in the scope of the session's handle, and refused (`409`,\nnaming the holder) when a live session of that scope holds it. The\nold name stays in the session's handle history."
+          },
           "priority": {
             "oneOf": [
               {

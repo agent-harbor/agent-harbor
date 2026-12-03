@@ -1,4 +1,4 @@
-<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage IIRC cachable implemened Decentralised ROSHM ROSMCAT ROSMOB chaind decentralised shuold thier superadmin superadmin's -->
+<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage IIRC cachable implemened Decentralised ROSHM ROSMCAT ROSMOB chaind decentralised shuold thier superadmin superadmin's CPATH CPLUS Solana configurably getentropy getrlimit neccessary recrator -->
 
 <!-- cspell:words omnibox -->
 
@@ -20,6 +20,10 @@ Entries a confirmation session can act on, written by the question broker. The m
   specs compares the text with the live site and leans toward the site; it does not reset the specs to the
   implementation, which is still a work in progress. Every difference it finds is recorded (in the spec's open
   questions or an issue), not silently resolved in either direction.
+
+- **The operator's "keep" approves a Proposed commit** (operator, 2026-12-03, Q-1011). When the operator answers
+  "keep" for an agent-written Proposed commit, that is their approval: the follow-up replaces the "Proposed" marker
+  with "Approved — Zahary Karadjov, <date of the keep answer>".
 
 ## Handed over (for the manager to relay to the owning campaign; not asked)
 
@@ -236,6 +240,8 @@ See each Q file for the owner and the evidence.
   > A generation update is a transaction: B is prepared and read back, sealed alongside A for B's predicted PCR values, published as pending-boot and confirmed after a healthy boot. A candidate boots a bounded number of times before the last confirmed generation is selected again. A one-way migration marks its generation as the rollback floor; rollback below it needs a snapshot taken before the migration.
 
 ### Q-615 — a monitored process killed by a signal is event loss (2026-11-30)
+
+**Superseded 2026-12-03 by Q-1016** (the in-flight word); do not apply this entry.
 
 - Decision: not the recommendation. Any monitored process that dies by a signal grades the capture incomplete; this
   closes the window between the real call returning and the record reaching shared memory, at no hot-path cost.
@@ -2111,3 +2117,445 @@ read` and the chrome title `No known input required`." For `control-center-error
   > Hits of different triggers within one utterance (one VAD segment) are one arbitration, and one utterance starts at most one session. The hub verifies the candidates in the order of their onsets; the first the verifier passes wins, and the others are dropped, their excerpts with them. A trigger word inside the winning excerpt is part of the request the winner receives.
 
   Gap record once decided: ledger `L-F4` (an integration test of the hub's arbitration).
+
+### Q-1116 — `awaiting_first_request` (2026-12-02)
+
+- Decision: a session that hangs before its first request is detected by the proxy and reported as `awaiting_first_request`, whatever the agent kind.
+- Applies to: Inbox entry `re053/new:4` (`questions/inbox/re053-new.md`), and the batch entries it reconciles: `d084/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Recommendation and drafted wording, verbatim from `Q-1116.md`: Option 1. HD-AREQ2 asks for detection whatever the cause, and the proxy is the only detector that sees every agent kind. Drafted wording for the table, a new first row: "| `awaiting_first_request` | none: the capture session was opened and no request followed | the agent is stuck at startup (a prompt, a login, a crash loop) |". In the paragraph after the table: "`awaiting_first_request`, like `turn_ended`, is a halt only in an unattended session."
+
+### Q-1118 — Active until landed (2026-12-02)
+
+- Decision: a branch stays active in the AREQ ledger until it has landed, even when its milestones are complete.
+- Applies to: Inbox entry `re053/new:6` (`questions/inbox/re053-new.md`), and the batch entries it reconciles: `d084/Q3`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Recommendation and drafted wording, verbatim from `Q-1118.md`: Option 1. Drafted wording for FM-AREQ43: "A branch is **active** while at least one milestones file declares it and has a milestone that is not completed, while a live session works on it, or while it holds an approved AREQ card that its repository's agentic mainline does not, until it lands or the operator withdraws the card."
+
+### Q-1119 — Workspace-wide numbers, flag (2026-12-02)
+
+- Decision: a proposed AREQ card takes the next free number of its namespace across every branch the ledger reads, and colliding cards are flagged.
+- Applies to: Inbox entry `re053/new:7` (`questions/inbox/re053-new.md`), and the batch entries it reconciles: `d084/Q4`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Recommendation and drafted wording, verbatim from `Q-1119.md`: Option 1. Drafted wording: "A proposed card takes the next free number of its namespace across every branch the ledger reads, its pending writes included. Two different cards with one id on two branches are a collision: the ledger lists both, flagged, and an approval of either waits until the one that lands second is renumbered at its merge."
+
+### Q-1117 — a prevented halt counts only when the stalled command succeeds (2026-12-02)
+
+- Decision: option 1, not the recommendation. An anti-halting incident is confirmed only by the stalled command
+  exiting 0, or by a re-run of it (same executable and arguments) started after the conclusion exiting 0. Nothing
+  else counts as a prevented halt; there is no second "activity resumed" count in the metric.
+- Applies to: Inbox entry `re053/new:5` (`questions/inbox/re053-new.md`), and the batch entries it reconciles: `d084/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. `Agent-Anti-Halting.md` and `Prevented-Halts-Metric.md`.
+- Drafted wording (Agent-Anti-Halting.md):
+
+  > The incident is **confirmed** by the stalled command exiting 0, or by a command the agent started after the
+  > conclusion with the same executable and arguments exiting 0. Any other recovery, such as a different command
+  > exiting 0 or a file written, leaves the incident open and is not a prevented halt.
+
+  and Prevented-Halts-Metric.md: "Only `AntiHaltingResumeConfirmed` counts as a prevented halt."
+
+### Q-1113 — Jules `--parallel` returns every session id (2026-12-02)
+
+- Decision: a Jules submission with `--parallel N` returns all N session ids.
+- Applies to: Inbox entry `re053/new:1` (`questions/inbox/re053-new.md`), and the batch entries it reconciles: `d080/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, from the facts section of `Q-1113.md`:
+
+  Drafted wording (`docs/JULES_CLOUD_ADAPTER.md` § submitTask, and the `TaskSubmitResult` contract):
+
+  > With `parallel: N` (at most 5), Jules starts N sessions for the same task. `submitTask` returns all of them:
+  > `TaskSubmitResult.sessionIds` lists every session id (one entry when N is 1), and `sessionId` stays as the first for
+  > compatibility. Each session is an ordinary Agent Harbor cloud session: status, results and pull work per id, and the
+  > user picks the best one. `ah task cloud submit --parallel N` prints one "Session ID" line per session.
+
+### Q-1115 — the resume summary is sent at once when a schedule or watcher would not be re-armed (2026-12-02)
+
+- Decision: after an upgrade at an idle checkpoint, the resume summary is sent immediately when, after the items the
+  agent re-arms by itself are omitted, it still names a schedule or a watcher; otherwise it waits for the next
+  prompt. **This amends OD-17's "never starts a turn"**: OD-17 gains this one exception (the drafter's note that
+  "nothing changes" in OD-17 is superseded).
+- Applies to: Inbox entry `re053/new:3` (`questions/inbox/re053-new.md`), and the batch entries it reconciles: `d082/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. `specs/Live-Upgrades.md` § The resume summary and OD-17; ledger `L-F20`.
+- Drafted wording, from `Q-1115.md`:
+
+  **Recommendation:** option 1. Drafted wording, a new rule in `specs/Live-Upgrades.md` § The resume summary, after the checkpoint-upgrade rule:
+
+  > - When the summary of a checkpoint upgrade still names a schedule or a watcher after the items the agent re-arms by itself are omitted, it is sent as soon as the first rule allows, as a recovery's is: the agent may have work due before anyone prompts it. This is the one case in which an upgrade at an idle prompt starts a turn.
+
+  and OD-17 gains: "except that a checkpoint upgrade whose resume summary still names a schedule or a watcher the
+  agent does not re-arm itself sends it at once (§ The resume summary)."
+
+### Q-1120 — Resume from continuation (2026-12-02)
+
+- Decision: a capped full listing reaches the tail by resuming from its continuation, since unchanged tail conversations keep their relative order.
+- Applies to: Inbox entry `re053/new:8` (`questions/inbox/re053-new.md`), and the batch entries it reconciles: `d084/Q5`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Recommendation and drafted wording, verbatim from `Q-1120.md`: Option 1. Unchanged tail conversations keep their relative order, so a continuation through them is sound, and the reorder concern of §6.6 applies only to the front, which every run re-lists anyway. Drafted wording for §5.4: "A full listing that stops at the provider's cap keeps its continuation (Grok's page token, ChatGPT's offset) and its scan generation in `chat_sync_listings`; the next run lists the front as usual and then resumes the generation where it stopped. The generation is complete only when it reaches a page that ends the listing; until then no conversation is inferred deleted and `W` does not move. A continuation the provider no longer accepts restarts the generation from the front."
+
+### Q-1121 — v2 AAD with session_kind (2026-12-02)
+
+- Decision: the chat-history blob AAD moves to v2 and binds `session_kind`.
+- Applies to: Inbox entry `re053/new:9` (`questions/inbox/re053-new.md`), and the batch entries it reconciles: `d084/Q6`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Recommendation and drafted wording, verbatim from `Q-1121.md`: Option 1. Drafted wording for §3.1: `aad: "AH/chat-history/blob/v2|{session_id}|{origin_kind}|{session_kind}|{provider}|{schema_version}"`, with "A row sealed under `v1` is opened with the `v1` AAD and re-sealed under `v2` on its next write."
+
+### Q-1122 — Refuse + always base-check (2026-12-02)
+
+- Decision: `repro infra apply` refuses a host the registry does not declare (exit 1, naming the host), and always runs the base check for every host.
+- Applies to: Inbox entry `re054/new:1` (`questions/inbox/re054-new.md`), and the batch entries it reconciles: `d088/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, from `Q-1122.md`:
+
+  **Drafted wording** (replacing the quoted sentence in §"Hosts whose system is managed elsewhere"): "A registry that does not declare the host is a refusal: the command exits 1 naming the host identity, the registry path and the hosts it declares, with nothing written, unless `--undeclared-host` is given. Without a registry the command still observes the host's base (§"Add-on hosts, the base check and system-scope selection") and refuses a distribution host, whose system objects must be declared in a registry before Reprobuild writes them." And in §"Add-on hosts...": replace "A host the registry does not declare is not checked." with "The base is observed for every host, declared or not."
+
+  Tracker record: `reprobuild-pm/issues/2026-11-30-an-undeclared-host-identity-skips-the-managed-elsewhere-refusal-and-the-base-check.md`.
+
+### Q-1125 — Preflight is fleet tooling's (2026-12-02)
+
+- Decision: the committed runner census (`tools/runner-fleet-census.json`) gets no age limit that fails CI. Checking
+  that a runner with the required labels is actually available is a scheduling-time preflight, and it belongs to the
+  fleet tooling; the spec says so. (d083 had proposed recording the census's time and revision and warning past 14
+  days, since CI cannot refresh the census itself; this option leaves that to the fleet tooling.)
+- Applies to: inbox `re054/new:4` and `d083/Q2`; codetracer-pm's runner-selector test spec and
+  `tools/runner-fleet-census.json`; the related record
+  `issues/2026-11-30-the-runner-selector-guard-checks-each-runs-on-label-alone-and-passes-a-label-set-no-runner-carries.md`
+  (`ccc6bfd9`, the label-set half, unaffected).
+- Drafted wording (the census section, no draft existed):
+
+  > The census records which runner label sets the fleet has; it is not evidence that a runner is free when a run
+  > starts. Checking availability at scheduling time is the fleet tooling's job (its preflight), and CI does not fail
+  > on the census's age.
+
+### Q-1123 — Mode B runs a package's nimble build hooks as a monitored action (2026-12-02)
+
+- Decision: option 2, not the recommendation. When a package's own `.nimble` has `before`/`after` hooks of `build`
+  or `install`, or a top-level `exec()`, Mode B evaluates them with `nim e` on the `.nimble` (NimScript, never
+  `nimble`) as one monitored action before the compile; its writes are declared outputs, so the generated files exist
+  for the build. A `task` that no build hook calls is still not run.
+- Applies to: Inbox entry `re054/new:2` (`questions/inbox/re054-new.md`), and the batch entries it reconciles: `d088/Q2`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. reprobuild-pm `spec/Language-Conventions/Nim.md` § "Mode B — Crude fallback" and § "Recognition";
+  `spec/Nimble-Package-Catalog.md` NPC-AREQ23; the record
+  `issues/2026-11-30-a-nim-package-whose-nimble-hooks-select-the-fallback-is-built-without-running-them.md`; reprobuild
+  `conventions/nim.nim` (it must inspect the `.nimble` for hooks and `exec()`).
+- Drafted wording, Nim.md § "Mode B — Crude fallback", replacing the Argv bullet's NimScript sentence:
+
+  > **Hooks.** Before the compile, Mode B runs the package's `before build` hook and any top-level `exec()` by
+  > evaluating its `.nimble` with `nim e` (NimScript; `nimble` is never invoked), as one monitored action whose files
+  > written are its declared outputs; after the compile it runs the `after build` hook the same way. `install` hooks
+  > run as part of the package's install edge. A `task` that no hook calls is not run.
+
+  and NPC-AREQ23, replacing "are not run; a package whose `bin` depends on them has `has_hooks` and is refused":
+
+  > are run as monitored actions by the Nim convention's Mode B (Nim.md § "Mode B — Crude fallback"); their outputs
+  > are declared, so a package whose `bin` depends on them builds.
+
+### Q-1124 — `.envrc` authorization binds every sourced input by default, configurably (2026-12-02)
+
+- Decision (operator: "Ii believe we already have a spec for this which uses configuration to decide the behavior. 1 is the default"): the authorization covers, by default, every input the `.envrc` sources: the untracked
+  `.env`, `../direnv-nix-flake-overrides/plugin/flake-overrides.bash` and the automatic sibling flake overrides
+  (`NIX_FLAKE_OVERRIDE_AUTO=1`). A change to any of them makes `direnv exec` and the shell prompt again. How much is
+  bound is a configuration setting.
+- **The spec the operator remembers was not found.** Searched: reprobuild-pm `latest` (`Shell-Direnv-Hook.md`,
+  `CLI/allow.md`, `Workspace-Settings-Files.md`), the codetracer-specs mirror and metacraft-dev-guidelines. The nearest
+  texts: reprobuild-pm `spec/Shell-Direnv-Hook.md` § "Allow Database" (an allowed root records the BLAKE3 digest of its
+  **recipe closure**, the project file and every module it imports, with `REPRO_DEV_ENV_AUTO_ALLOW=1` as the
+  CI bypass), and `spec/Workspace-Settings-Files.md`, whose example names `[foreign_env] auto_load_envrc /
+auto_load_flake` without defining it. The session checks with the operator which spec was meant, and otherwise
+  places the setting in `[foreign_env]`.
+- Applies to: Inbox entry `re054/new:3` (`questions/inbox/re054-new.md`), and the batch entries it reconciles: `d083/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'. codetracer-pm `spec/Testing/Solana-Declared-Nim-Environment-Trust.md` (it binds the tracked tree and
+  the tracked `.envrc` only), build-decoder's later `direnv exec`, and the setting's owning spec.
+- Drafted wording, **the drafter's proposal** (`Workspace-Settings-Files.md`, defining `[foreign_env]`):
+
+  > `[foreign_env] envrc_binding` selects what authorizing a foreign `.envrc` covers. `"sourced"` (the default) binds
+  > the digest of the `.envrc` and of every file it sources or watches, including untracked `.env` files, sibling
+  > plugins and automatic sibling flake overrides; a change to any of them requires authorizing again. `"tracked"`
+  > binds only the tracked tree and the tracked `.envrc`, and says that sourced untracked inputs are outside the
+  > guarantee.
+
+  and in Solana-Declared-Nim-Environment-Trust.md: the trust binding covers every input the locked `.envrc` sources,
+  per `[foreign_env] envrc_binding` (default `"sourced"`), and build-decoder's later `direnv exec` is checked against
+  that binding.
+
+### Q-1127 — the inherited `CPATH` suffix is dropped (2026-12-03)
+
+- Decision: the compiler step clears the inherited `CPATH`, so a header outside the declared profile (the measured
+  decoy) can no longer be found before the system headers. The section is rewritten to the mechanism the workflow
+  already uses, `--passC:-I<dir>` for each declared include directory and no `CPATH`.
+- Applies to: codetracer-pm `Trace-Format-Declared-Native-C-Profiles.md` (the provenance boundary and the CPATH
+  section), the native-C profile workflow, inbox `re054/new:6` and `d083/Q4`.
+- Drafted wording (replacing the CPATH paragraph):
+
+  > The compiler step runs with `CPATH`, `C_INCLUDE_PATH` and `CPLUS_INCLUDE_PATH` cleared. Each include directory of
+  > the declared profile is passed as `--passC:-I<dir>`, so the compiler searches only the profile's directories and
+  > its own system headers; an include directory inherited from the environment is never searched.
+
+### Q-1128 — Trace-Writer-Shared-Library-Producer.md is approved as implemented (2026-12-03)
+
+- Decision: the operator approves the spec and its amendment as implemented. **This is a named human approval**: the
+  follow-up session sets the status line to Approved, naming Zahary Karadjov and 2026-12-03. The implementation
+  (trace-format-nim `5802203` on dev, `e606c36` on agents) stands unchanged.
+- Applies to: codetracer-pm `Trace-Writer-Shared-Library-Producer.md` and its amendment, inbox `re054/new:7` and
+  `d083/Q5`.
+- Drafted status line: `Status: Approved — Zahary Karadjov, 2026-12-03 (as implemented in trace-format-nim 5802203).`
+
+### Q-1130 — Budget for a spare core (2026-12-03)
+
+- Decision: the 69 µs per-operation pause budget holds when the writer has a spare core; the condition is stated with the budget.
+- Applies to: Inbox entry `re054/new:9` (`questions/inbox/re054-new.md`), and the batch entries it reconciles: `d089/Q7`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, from `Q-1130.md`:
+
+  Recommendation: (a). Draft for §8.1 "Budgets" and OQ-4: "pause ≤ 69 µs per operation in the
+  recorder wherever each recorded thread's helper has a CPU; on a host with no spare core the bound
+  is the inline fallback's, at most 33 chunk publications (DR-11)."
+
+### Q-1131 — MUSTs + writer×reader matrix (2026-12-03)
+
+- Decision: the conformance qualification is a release gate: every MUST has a non-vacuous check, and a writer-by-reader matrix runs.
+- Applies to: Inbox entry `re054/new:10` (`questions/inbox/re054-new.md`), and the batch entries it reconciles: `d089/Q8`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, from `Q-1131.md`:
+
+  Recommendation: (a). Draft, as a new first section of `conformance-testing.md`: "**Qualification.**
+  A writer or reader of this format is conformant when every reference reader reads, from every
+  reference writer, a non-empty fixture of every record family, and asserts the resolved entries, not
+  identifiers or counts. Each such test is shown to fail against a deliberately broken input. A
+  missing writer–reader pair, or a fixture whose emptiness makes an assertion vacuous, fails
+  qualification." The two SHOULDs become MUSTs.
+
+### Q-1132 — Reserved; readers derive (2026-12-03)
+
+- Decision: the `meta.dat` totals fields stay reserved in a file written once at open, and readers derive the counts.
+- Applies to: Inbox entry `re054/new:11` (`questions/inbox/re054-new.md`), and the batch entries it reconciles: `d090/Q1`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, from `Q-1132.md`:
+  - **Drafted wording for A.**
+  - `internal-files.md` § "Extended Fields", add a note: "- `total_threads`, `total_events` and `total_checkpoints` are reserved: a writer writes `0` and a reader ignores them. The counts of a recording are derived from its members (`codetracer-specs` `CTFS-Binary-Format.md` §4.1). `start_time_unix_us` is the wall-clock time at open."
+  - `CTFS-Binary-Format.md` §4.1 is replaced by the meanings only, without the second copy of the layout and without the history: "`internal-files.md` §"Extended Fields (flags bitmask)" specifies the bytes of `meta.dat`'s flag-bit-0 block. For an MCR recording: `total_threads`, `total_events` and `total_checkpoints` are written `0`; the thread count is the number of records in the per-thread family (§2.x), the event count is the sum of the per-thread streams' event counts, and the checkpoint count is the number of entries of the GEID index. `hook_profile` and `hook_strategies` name the active hook profile and mechanisms per the MCR multi-mechanism hooking spec."
+  - **Gap plan after the answer:** an issue in codetracer-pm for `ct_trace_store` (stop writing totals at close) and for any reader that shows them.
+
+### Q-1124 (update, 2026-12-03) — envrc authorization scope: the drafted setting is the decision
+
+Supersedes the earlier Q-1124 entry's proposal. The operator asked to check the implementation first ("Try to check
+the implementation code. If it's not implemented, use the drafted setting"). Reprobuild has `[foreign_env]
+auto_load_envrc` / `auto_load_flake` (whether to activate a foreign env at all, default off) but no setting for what
+an authorization binds. Decision: add `[foreign_env] envrc_binding = "sourced" | "tracked"`, default `"sourced"`
+(the authorization binds every sourced input: the untracked `.env`, the flake-overrides plugin, the automatic sibling
+overrides; a change re-prompts). Define it in Workspace-Settings-Files.md beside the two existing keys
+(`types.nim:805-820`), and reuse the observed evaluation manifest the prompt key already computes
+(`devEnvPromptWatchEntries`). Facts in `Q-1124.md` § "Implementation check".
+
+### Q-1126 — the Cargo slot is not retired while in use (2026-12-03)
+
+- Decision: option (a) now, with per-compiler target paths (option c) as the plan.
+- Applies to: codetracer-pm `UI-Cargo-Output-Ownership.md` § The slot, `ci/lib/repro-cargo-slot.sh`, inbox
+  `re054/new:5` and `d083/Q3`.
+- Drafted wording (§ The slot): "The slot step refuses to retire `active` while any Cargo lock inside it is held,
+  naming the holder's lock file."
+
+### Q-1129 — a trace with unknown event kinds is refused: "needs a newer CodeTracer" (2026-12-03)
+
+- Decision (operator: "Refuse. Fix the claim in the spec. The product should just state that the recording requires a more recent version of CodeTracer"): a reader that meets an event kind it does not know refuses the whole trace; there is no
+  partial decode and no partial-success publication. The product states that the recording requires a more recent
+  version of CodeTracer, naming the version when the trace records it.
+- Applies to: trace-format-spec `trace-events.md` § Forward Compatibility (the skip-unknown-tags claim for tags >= 10
+  goes), `rust-checked-finalized-reader-seam.md` (its ban on partial-success publication stands, without the
+  exception), the readers' decode paths, the product's error surface, inbox `re054/new:8` and `d083/Q6`.
+- Drafted wording, `trace-events.md` § Forward Compatibility (replacing the skip rule):
+
+  > A reader that meets an event tag it does not know refuses the trace: it publishes nothing from it and reports
+  > that the recording requires a newer reader. When the trace's metadata names the format version or the writer
+  > version that produced it, the report names the CodeTracer version that reads it. A reader never skips an unknown
+  > event, because the events after it may depend on it.
+
+  and in the product (the open-trace error): "This recording needs a newer version of CodeTracer (version X or
+  later)."
+
+### Q-1010 — `safety-prompts` alone does not permit `continue` (2026-12-03)
+
+- Decision: `safety-prompts`, which is on by default, only permits accepting a third-party agent's destructive-command
+  prompt. It does not imply `continue`, so a session whose set is otherwise `none` is still not steered.
+- Applies to: agent-harbor `specs/Agent-Question-Automation.md` § Category values and § Mapping onto
+  `ConsentBoundary`; the Q-805 entry above (its "every other category implies `continue`" becomes "every other
+  category except `safety-prompts`"); `crates/ah-rest-server/src/manager_consent.rs` `consent_permits`, which today
+  treats any category other than `none` as permitting `continue` and must exclude `safety-prompts`; inbox `ed002/NQ-1`.
+- Drafted wording (AQA, the new `continue` row's note): "Every other category except `safety-prompts` implies it."
+
+### Q-1011 — the operator's "keep" approves a Proposed commit (2026-12-03)
+
+- Decision (the operator's rule): a "keep" answer for an agent-written Proposed commit is the operator's approval. The
+  follow-up session replaces the commit's "Proposed" status marker with "Approved — Zahary Karadjov, <date of the
+  keep answer>".
+- Applies to, now: agent-harbor `specs/Tenant-Data-Moves.md` (status note at lines 3-9; commits `dfb3bd39fc` and
+  `5912521ce`, kept in Q-702 on 2026-11-30) and codetracer-specs' Seek-Based CTFS reader (commits `f943fed8` and
+  `09befce6`, kept in Q-712 on 2026-11-30). Later: every Proposed commit the operator keeps (see § Standing rules).
+- Drafted marker: `Status: Approved — Zahary Karadjov, 2026-11-30 (kept in Q-702).`
+
+### Q-1136 — a partner link reaches the checkout as a parameter and a 30-day cookie (2026-12-03)
+
+- Decision: option 1, with the recommended commercial policy (30 days, last click wins, recorded on the signal).
+- Applies to: metacraft-pm `partner-program-portal.md` § Sales enablement setup (item 4), `billing-service.md`
+  `POST /api/v1/checkout` (`partner_link` becomes a reserved metadata key), the product checkouts and the back-office
+  ingestion (one gap record covers them).
+- Drafted wording, verbatim from `Q-1136.md`:
+
+  **Drafted spec wording (option 1),** to replace item 4 of `partner-program-portal.md` § Sales enablement setup:
+
+  > 4. A partner link is `GET /l/{link}` on the portal. The portal records the click in `link_clicks` and redirects to the product's landing URL with `mcl_ref=<link id>`. The product keeps that value for 30 days from the click, the most recent click replacing an earlier one, and passes it to `metacraft-billing`'s checkout as `metadata.partner_link`. The back office records a `partner_checkout_link` signal from the completed checkout, with the link id as its `source_reference`, and decides attribution from the signal. `link_clicks` is evidence for disputes and abuse controls, never an attribution input.
+
+### Q-1012 — the example-recordings lane moves to `@dev` like the other lanes (2026-12-03)
+
+- Decision: option 2, not the recommendation. `example-recordings-downstream.yml` is called at `@dev` with the Q-961
+  rule (it records `lane_workflow_revision`, and a manual rerun may set `lane-revision`); codetracer's revision under
+  test comes from a pin file, as XRC-PHPREC-01's does, no longer from the `@` ref.
+- Applies to: codetracer-pm `Cross-Repo-CI-Integration.md` § "example-recordings downstream lane" (its "At which
+  revisions" bullet) and the lane's workflow (not yet pushed, per its status note); inbox `ed010/NQ-1`.
+- Drafted wording (replacing the "At which revisions" bullet):
+
+  > The lane calls `example-recordings-downstream.yml@dev` and records the workflow commit it resolved to, as every
+  > reusable lane does (§ "Reusable lane workflows"). The codetracer revision under test is read from the lane's pin
+  > file, as XRC-PHPREC-01's is, and passed as the `codetracer-revision` input.
+
+### Q-1013 — every released build's local stores count as production (2026-12-03)
+
+- Decision: option 2. Q-101's "no flatten in production" covers the local SQLite stores (`daemon.sqlite`, `state.db`)
+  of every machine running a released build, not only hosted deployments: once a production release ships, the
+  SQLite root is listed in `production_geneses.toml`, and those stores move only by forward migrations.
+- Applies to: agent-harbor `specs/Local-State-Isolation.md` DBISO-AREQ17 and DBISO-AREQ21,
+  `specs/Database-Promotion-Gates.md` § The flatten (Scope table, the SQLite row), `docs/Database-Migrations.md`
+  rule 4, `production_geneses.toml`, DBISO-M10 (a SQLite forward path), inbox `ed014/NQ-1`.
+- Drafted wording (DBISO-AREQ21, replacing "only for lineages that no production deployment runs"):
+
+  > The flatten of DBISO-AREQ17 stays available only until the first production release of its lineage ships.
+  > From then on the lineage's PostgreSQL and SQLite roots are both listed in `production_geneses.toml`, and every
+  > store of that lineage, hosted or on a user's machine, moves only by forward migrations.
+
+### Q-1014 — platform's issues move to their own pm repository (2026-12-03)
+
+- Decision: option 3, not the recommendation. Platform's in-repo `issues/` moves to a pm repository of its own,
+  separate from agent-harbor-pm. **For the session to propose:** the repository's name (for example `platform-pm`),
+  its visibility (private, as platform is) and its creation; then the `platform` entry of `[[issues.tracker]]` points
+  at it.
+- Applies to: the Q-004 move plan (its milestones file gains a platform part, which it left out pending this answer),
+  agent-harbor-pm `README.md` (PM-14 names where each family's issues live), the platform repository's `issues/`, the
+  `[[issues.tracker]]` configuration, inbox `ed014/NQ-2`.
+- Drafted wording (PM-14, after the agent-harbor sentence from Q-004):
+
+  > platform files its issues in its own pm repository (`platform-pm`, private), not in agent-harbor-pm. Its
+  > `[[issues.tracker]]` entry points there.
+
+### Q-1015 — the recorder issues no internal calls at hook depth after bootstrap (2026-12-03)
+
+- Decision (part 1, option C): following Q-944's "avoid it" approach, the recorder makes the calls whose results it
+  needs (`getrlimit`, `getentropy`, `sigaction`, `shm_open`, `mkdir`, …) before the bootstrap capture, and removes the
+  rest, so nothing at hook depth needs a recorded result and `.recint_band` goes. Calls with no pre-bootstrap form
+  (the trace writer's `write`, its thread's creation) are the session's to list and resolve; each is reported back
+  rather than kept in a band.
+- **Open, not decided:** part (2), where detour stub pages are placed (captured kernel-picked VAs, deterministic
+  reservation near each image, or the reserved region with a longer tier). The session brings it back as a question.
+- Applies to: codetracer-pm `MCR-Recreation-API-v2.md` (the band), `MCR-Emulator-Replay-Contract.md`,
+  `MCR-Bootstrap-Determinism.md` §1A.9.4, codetracer-native-recorder `ct_emulator/src/ct_emulator/ctfs_bridge.nim`
+  (`recintBandHeadMatches` and the band arms), inbox `ed022/followup-1`.
+- Drafted wording (replacing the band's description in the replay contract):
+
+  > After bootstrap the recorder issues no system call at hook depth whose result replay would have to serve: what it
+  > needs is obtained before the bootstrap capture and lives in the reserved region. There is no recorder-internal
+  > band.
+
+### Q-1016 — the in-flight word replaces "death by signal is loss" (2026-12-03; supersedes Q-615)
+
+- Decision: the shim sets a per-thread in-flight word in shared memory (consumer-owned, so it survives the producer)
+  before each hooked call and clears it after the event is published. A producer that died with its word set means
+  event loss for the capture, graded by the loss-class contract (a lost write is Level 2). A death by signal alone
+  is not loss: a tool that kills its own helpers keeps its cache hits when no word was left set. Cost: two stores
+  per hooked call.
+- Supersedes the Q-615 entry above (2026-11-30, "any death by signal is loss"); its drafted residual wording is not to
+  be applied. io-mon's strict expected-failure test `e727c97`
+  (`tests/linux/test_io_mon_kill_after_mutation_before_publish.nim`) stays the fix's test; io-mon's real-build
+  oracle (battery D run A) keeps its current expectation.
+- Applies to: io-mon `spec/io-mon-Lossless-Event-Capture.md` § the residual (lines 91-111), `spec/Monitor-Loss-Path-
+Invalidation.md` (a loss-class row for a set in-flight word), the shim, the final merge, the reprobuild LF-7 record,
+  inbox `ed028/N1`.
+- Drafted wording (replaces the residual paragraph, "The residual is a producer killed after the real call returns
+  ... The detection mechanism is not yet chosen"):
+
+  > Each hooked thread holds an in-flight word in consumer-owned shared memory, set before the real call and cleared
+  > after the event is published. The final merge treats a word left set by a dead producer as event loss of the
+  > class named in §"Contract For Future Loss Classes" (a lost write is Level 2). A producer that dies by a signal
+  > with no word set has lost nothing, and its capture is graded on what it published.
+
+### Q-1134 — a trace embeds its active filter files (2026-12-03)
+
+- Decision: option A. The recorder stores each active filter file's bytes, unchanged, as `filters/<sha256>`, and
+  tooling checks each against its hash.
+- **Open:** the operator asked "Are trace filters relevant only for materialized traces? I don't see how they could
+  work for a memory recrator such as RR or MCR"; a fork is researching it. The session waits for that answer before
+  extending the rule to memory recorders.
+- Applies to: trace-format-spec § 7 (the filter provenance fields) and § 2 (out of scope), `internal-files.md`
+  (the `filters/<sha256>` member); gap plan: a trace-format-spec issue and a codetracer-pm milestone item per Tier-2
+  recorder (Python first, TF-M6).
+- Drafted wording (§ 7, after the field list, from `Q-1134.md`):
+
+  > The recorder also stores each active filter file's bytes, unchanged, in the member `filters/<sha256>`
+  > (`internal-files.md`). Tooling audits a trace from those members, and checks each against its `sha256`.
+
+### Q-1135 — `ct shell` uses instruction-0 injection (2026-12-03)
+
+- Decision (operator: "Use the i0 approach. I guess it would be problematic on a mac where most executable lack the debugging entitlement neccessary for i0"): `ct shell` reaches every build child through the instruction-0 injection already built for
+  the recorder (`MCR-Linux-Instruction0.md`, nim-stackable-hooks `platform-primitives.md`): it works for statically
+  linked launchers and raw `execve` as well, with no dynamic loader needed. What is missing is applying it to every
+  child of the shell's command.
+- **macOS limit (for the session to verify):** a binary signed with the hardened runtime and without the
+  `get-task-allow` entitlement cannot be injected at its first instruction, which covers most system and many
+  third-party binaries. The session states the exact scope (SIP-protected binaries, hardened-runtime binaries) and the
+  fallback: a child that cannot be injected is reported by name as not instrumented, never silently skipped.
+- Applies to: codetracer-pm's `ct shell` spec (§ 1, § 2.2, § 3: the feature is unbuilt), `MCR-Linux-Instruction0.md`,
+  the macOS `--attach=instruction0` path; gap plan: a codetracer-pm milestone with per-platform acceptance tests.
+- Drafted wording (§ 1 and § 2.2):
+
+  > `ct shell` instruments every process its command starts by injecting the recorder at the process's first
+  > instruction (instruction-0 injection), whether the launcher is dynamically or statically linked and whether it
+  > starts the child through `execve`, `posix_spawn` or a raw system call. On macOS a binary that refuses injection
+  > (hardened runtime without `get-task-allow`) is not instrumented; at the end of each command the shell lists every
+  > such process by path.
+
+### Q-1018 — build-body exports use Nim's `*` marker (2026-12-03)
+
+- Decision: `let x* = ...` marks a binding for export (follow-up of Q-629); the DSL macro strips the marker.
+- Applies to: reprobuild-pm `spec/Project-DSL-Composition.md` § "Binding visibility" (the Decision Needed block),
+  M3's reject test. Drafted wording: in `Q-1018.md`.
+
+### Q-1019 — before A20, high-stakes hosts are not admitted through the full agent (2026-12-03)
+
+- Decision: password-vault hosts, mainnet validators and comparable hosts wait for A20; other hosts may be admitted at stages
+  2–3 (follow-up of Q-638).
+- Applies to: reprobuild-pm `spec/ReproOS-Add-On-Mode.md` § 12.4 (D8 bullet) and the threat model's D8 "Until A20
+  lands". Drafted wording: in `Q-1019.md`.
+
+### Q-1020 — keep the stale-parent fallback, refuse on an old daemon (2026-12-03)
+
+- Decision: a parent that is not live falls back to a host lease; a daemon below `SubLeaseMinor` makes the client exit
+  1 naming the upgrade (follow-up of Q-670; removes `b49dc27a`'s old-daemon fallback).
+- Applies to: `spec/RunQuota-Protocol-And-Client-Libraries.md` § Nested bridges, runquota client code and its test.
+  Drafted wording: in `Q-1020.md`.
+
+### Q-1134 (follow-up) — trace filters apply only to materialized traces (2026-12-03)
+
+- Decision (operator: "Filters are only for materialized traces because materialized traces work even when we haven't
+  recorded the full program. Details can be omitted anywhere. The spec should probably be renamed to hint at this more
+  strongly and it should be explained in the opening paragraphs"): trace filters apply only to materialized traces
+  (value-emitting recorders and materialized outputs), because a materialized trace stays usable with any detail
+  omitted. MCR and rr recordings are not filtered. Embedding the filter files (the earlier Q-1134 decision) stands.
+- Applies to: codetracer's `Trace-Filters.md`, renamed to say its scope (the session proposes the name, e.g.
+  `Materialized-Trace-Filters.md`, and updates every link to it); its opening paragraphs explain that filters exist
+  because a materialized trace works without the full program, and that full-memory recordings are out of scope.
+- Drafted wording (the spec's opening paragraph):
+
+  > Filters apply to materialized traces only. A materialized trace stays useful when any detail is left out, so a
+  > recorder that emits values can drop whole scopes and redact values as it records. A full-memory recording (MCR,
+  > rr) replays the program's whole memory and is not filtered.
+
+### Q-1017 — a shared process library tears down unmonitored runs (2026-12-03)
+
+- Decision: the spawn helpers (`child_process`, `spawn_guard`, `runquota_process`) and RunQuota's kqueue tree tracker
+  move into one shared process library used by RunQuota, `ct test`, reprobuild and io-mon (io-mon depends on it, not
+  the reverse). An unmonitored macOS `runquota run` tears down by the library's member list; no io-mon shims. The
+  library's name and repository are the session's proposal (follow-up of Q-619).
+- Residual, named in the spec: a short-lived intermediate that exits before the tracker records its child can leave
+  that child untracked.
+- Applies to: RunQuota's teardown and process specs, io-mon's process-tree guard spec, the macOS teardown text drafted
+  for Q-619; gap plan: a milestone for the extraction with a `setsid()` escaper test on macOS.
+
+### Q-1151 — H1 tracks a per-bucket split depth (2026-12-03)
+
+- Decision: the bucket block's reserved bytes 2-7 record the depth of an out-of-turn split; addressing follows it
+  (`hk mod 2^(d+1)`), and an in-turn split of such a bucket only advances `p` (follow-up of Q-976).
+- Applies to: codetracer-trace-format-spec `ctfs-keyed-families.md` § 5.8.4 (Address; Insert step 1) and the issue
+  record on H1's unkeyed hash and chain cap. Public repository: cite only public documents.

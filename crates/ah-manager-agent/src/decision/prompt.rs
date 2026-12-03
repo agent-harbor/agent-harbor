@@ -402,6 +402,11 @@ impl PromptAssembler {
                 context.instructions_inbox.clone().unwrap_or_else(|| empty.clone()),
             ),
             ("AVAILABLE_CLI_TOOLS", context.render_tools()),
+            (
+                "SESSION_STATUS",
+                context.session_status.clone().unwrap_or_else(|| "(not read)".to_string()),
+            ),
+            ("OPERATOR_ANSWERS", context.render_operator_answers()),
             ("CONSENT_BOUNDARY", consent.render()),
             // New-task-triage / channel variables not modelled at M0 render as
             // explicit empty markers so no placeholder is left dangling.
@@ -573,6 +578,54 @@ mod tests {
     }
 
     #[test]
+    fn draft_answer_injects_session_status_and_operator_answers() {
+        // Both are listed by `Manager-Agent-Invocations.md` §Draft answer.
+        let cache_prefix = assembler()
+            .assemble_draft_answer(
+                &DecisionPoint::parked("fr-9", "Q?", vec![]),
+                &DecisionContext::neutral("/repo/specs"),
+            )
+            .unwrap()
+            .cache_prefix;
+        assert!(cache_prefix.contains("{{SESSION_STATUS}}"));
+        assert!(cache_prefix.contains("{{OPERATOR_ANSWERS}}"));
+
+        let mut ctx = DecisionContext::neutral("/repo/specs");
+        ctx.session_status = Some("goal: port the cache; state: paused".into());
+        ctx.operator_answers = Some(vec![crate::decision::OperatorAnswer {
+            request_id: "4".into(),
+            question: "Which backend?".into(),
+            answer: "Redis".into(),
+            comment: None,
+            answered_at: Some("2026-12-01T10:00:00.000Z".into()),
+        }]);
+        let full = assembler()
+            .assemble_draft_answer(&DecisionPoint::parked("fr-9", "Q?", vec![]), &ctx)
+            .unwrap()
+            .full;
+        assert!(find_unfilled_placeholder(&full).is_none());
+        assert!(full.contains("`ah session status`: goal: port the cache; state: paused"));
+        assert!(full.contains("- fr 4 (2026-12-01T10:00:00.000Z): Which backend? -> Redis"));
+
+        // A store that was read and holds no answer reads differently from one
+        // that was not read; neither leaves a placeholder.
+        ctx.operator_answers = Some(Vec::new());
+        ctx.session_status = None;
+        let full = assembler()
+            .assemble_draft_answer(&DecisionPoint::parked("fr-9", "Q?", vec![]), &ctx)
+            .unwrap()
+            .full;
+        assert!(full.contains("recent answers to this session: (none)"));
+        assert!(full.contains("`ah session status`: (not read)"));
+        ctx.operator_answers = None;
+        let full = assembler()
+            .assemble_draft_answer(&DecisionPoint::parked("fr-9", "Q?", vec![]), &ctx)
+            .unwrap()
+            .full;
+        assert!(full.contains("recent answers to this session: (not read)"));
+    }
+
+    #[test]
     fn draft_answer_cache_prefix_is_stable_across_differing_contexts() {
         let a = assembler();
         let dp1 = DecisionPoint::parked("fr-1", "Q1?", vec!["m".into()]);
@@ -582,6 +635,8 @@ mod tests {
         let mut ctx2 = DecisionContext::neutral("/root/b");
         ctx2.autonomy_bias = 0.9;
         ctx2.plan = Some("plan-b".into());
+        ctx2.session_status = Some("goal: b; state: running".into());
+        ctx2.operator_answers = Some(Vec::new());
 
         let p1 = a.assemble_draft_answer(&dp1, &ctx1).unwrap();
         let p2 = a.assemble_draft_answer(&dp2, &ctx2).unwrap();

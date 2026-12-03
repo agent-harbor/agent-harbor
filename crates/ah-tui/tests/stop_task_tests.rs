@@ -174,6 +174,7 @@ fn make_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewModel {
         activity: Vec::new(),
         delivery_status: Vec::new(),
         working_dir: None,
+        handle: None,
     };
 
     TaskExecutionViewModel {
@@ -258,6 +259,7 @@ fn make_arena_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewMod
         activity: Vec::new(),
         delivery_status: Vec::new(),
         working_dir: None,
+        handle: None,
     };
 
     TaskExecutionViewModel {

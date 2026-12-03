@@ -38,7 +38,31 @@
 //! forwarded again (`specs/REST-Service/API.md` `POST /api/v1/llm-proxy/usage`,
 //! "Re-posts"), so a re-post is safe whether or not the hub took the post that
 //! got no answer. A refusal (`401`/`403`, the first logged at warn level naming
-//! the scope) and any other answer are final and drop the post's items.
+//! the scope) and any other answer are final and drop the post's items, counted
+//! `refused`, with two exceptions ("A refused post" and "A hub that does not
+//! take `seq` yet" in the spec's "Record numbers"): a `400` with the code
+//! [`USAGE_ITEM_INVALID_CODE`] splits the batch in halves, each posted again,
+//! until the refused item is alone and dropped; and a `400` with no `code` to
+//! a batch carrying `seq` is posted once more without it, and once a hub takes
+//! that, the feed sends no `seq` for the rest of its process lifetime. Every
+//! answer other than `2xx` is logged with its status and the problem body's
+//! code (else its `type`), title and detail, at most [`PROBLEM_LOG_BYTES`].
+//!
+//! **Record numbers.** [`UsageForwarder::emit`] numbers each record of a
+//! capture session (`seq`, from 1) when the proxy produces it, before anything
+//! can drop it, so every loss after that is a hole the reader sees; a re-post
+//! and a split keep the numbers. With a state directory the next numbers are
+//! kept in [`USAGE_SEQ_FILE`] (written like the backlog file, when they changed
+//! and at most every [`SPILL_INTERVAL`], and at shutdown), so a restart goes
+//! on from them. A session is forgotten [`SEQ_IDLE_LIMIT`] after its last
+//! record, or, past [`SEQ_SESSIONS_MAX`] sessions, the least recently
+//! numbered first; a forgotten session numbers from 1 again
+//! (`specs/LLM-Request-Capture.md` LRC-AREQ1, "Record numbers (`seq`)").
+//!
+//! **Every drop is counted by its reason** ([`FeedDrops`], exported as
+//! `ah_llm_proxy_usage_feed_dropped_total{reason}`): `queue_full`,
+//! `backlog_full`, `refused`, and `backlog_file` (each malformed item of a
+//! backlog file read at start, and one for a file that cannot be used).
 //!
 //! **Kept across a restart.** With a state directory
 //! ([`UsageFeedConfig::state_dir`], `serve-remote --state-dir`) the backlog
@@ -55,12 +79,12 @@
 //! A record lost here is not lost to the session's figures for good: the
 //! device falls back to the agent's transcript, marked partial.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ah_rest_api_contract::{
     LLM_PROXY_USAGE_BATCH_MAX, LlmProxyUsageBatch, LlmProxyUsageItem, SessionLlmUsageEvent,
@@ -105,6 +129,34 @@ const DROPPED_SESSIONS_LOGGED: usize = 8;
 /// The most distinct sessions a drop tally counts; its `sessions` field is
 /// at least this many when it reads this.
 const DROPPED_SESSIONS_COUNTED: usize = 1024;
+
+/// The file in the state directory that keeps each capture session's next
+/// record number across a restart (see the module documentation, "Record
+/// numbers").
+pub const USAGE_SEQ_FILE: &str = "usage-seq.json";
+
+/// The format tag of [`USAGE_SEQ_FILE`].
+pub const USAGE_SEQ_FORMAT: &str = "ah-usage-seq/v1";
+
+/// How long after a session's last record its number is kept: the hub's
+/// binding lifetime of a capture session's records.
+pub const SEQ_IDLE_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The most capture sessions numbered at once; past it the least recently
+/// numbered session is forgotten.
+pub const SEQ_SESSIONS_MAX: usize = 4096;
+
+/// The largest [`USAGE_SEQ_FILE`] read at start: [`SEQ_SESSIONS_MAX`] entries
+/// of a few hundred bytes each fit many times over.
+const SEQ_FILE_BYTES_MAX: u64 = 4 * 1024 * 1024;
+
+/// The code of the hub's `400` for a batch with one malformed item
+/// (`specs/REST-Service/API.md`, `POST /api/v1/llm-proxy/usage`): the batch is
+/// split to isolate it.
+pub const USAGE_ITEM_INVALID_CODE: &str = "llm_usage_item_invalid";
+
+/// The most bytes of a problem body's fields one log line carries.
+pub const PROBLEM_LOG_BYTES: usize = 512;
 
 /// How much the backlog holds at most (see the module documentation, "The
 /// backlog"). An item that does not fit drops the oldest items first.
@@ -245,6 +297,107 @@ impl UsageFeedConfig {
     }
 }
 
+/// The server's answer to one post: its status and, for an answer other
+/// than `2xx`, what its problem body says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostAnswer {
+    /// The HTTP status.
+    pub status: u16,
+    /// The problem body's members the feed acts on and logs; `None` for a
+    /// `2xx`, and for a body that is not a JSON object.
+    pub problem: Option<ProblemSummary>,
+}
+
+impl From<u16> for PostAnswer {
+    /// An answer with this status and no problem body.
+    fn from(status: u16) -> Self {
+        Self {
+            status,
+            problem: None,
+        }
+    }
+}
+
+/// The members of an RFC 9457 problem body
+/// (<https://www.rfc-editor.org/rfc/rfc9457>) the feed reads: the hub's
+/// extension member `code` (`specs/REST-Service/API.md`, `POST
+/// /api/v1/llm-proxy/usage`) and the standard ones it logs. The hub's
+/// `detail` names a field and a rule, never a record's content.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProblemSummary {
+    /// The stable error code, when the hub sends one.
+    pub code: Option<String>,
+    /// The problem type URI.
+    pub problem_type: Option<String>,
+    /// The short summary.
+    pub title: Option<String>,
+    /// The explanation of this occurrence.
+    pub detail: Option<String>,
+}
+
+impl ProblemSummary {
+    /// The summary of a problem body; `None` when it is not a JSON object.
+    /// Members that are not strings are left out.
+    pub fn from_body(body: &[u8]) -> Option<Self> {
+        let serde_json::Value::Object(members) = serde_json::from_slice(body).ok()? else {
+            return None;
+        };
+        let text =
+            |name: &str| members.get(name).and_then(|value| value.as_str()).map(str::to_string);
+        Some(Self {
+            code: text("code"),
+            problem_type: text("type"),
+            title: text("title"),
+            detail: text("detail"),
+        })
+    }
+
+    /// One log field: the code (else the type), title and detail, at most
+    /// [`PROBLEM_LOG_BYTES`].
+    fn log_text(&self) -> String {
+        let kind = match (&self.code, &self.problem_type) {
+            (Some(code), _) => Some(("code", code)),
+            (None, Some(problem_type)) => Some(("type", problem_type)),
+            (None, None) => None,
+        };
+        let members = [
+            kind,
+            self.title.as_ref().map(|title| ("title", title)),
+            self.detail.as_ref().map(|detail| ("detail", detail)),
+        ];
+        let mut text = members
+            .into_iter()
+            .flatten()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        truncate_at_char(&mut text, PROBLEM_LOG_BYTES);
+        text
+    }
+}
+
+/// Cut `text` to at most `max` bytes, at a character boundary.
+fn truncate_at_char(text: &mut String, max: usize) {
+    if text.len() <= max {
+        return;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+}
+
+/// The problem of a post's answer, for a log line (empty without one).
+fn problem_text(result: &anyhow::Result<PostAnswer>) -> String {
+    result
+        .as_ref()
+        .ok()
+        .and_then(|answer| answer.problem.as_ref())
+        .map(ProblemSummary::log_text)
+        .unwrap_or_default()
+}
+
 /// What one post's outcome means for its items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PostOutcome {
@@ -252,6 +405,9 @@ enum PostOutcome {
     Taken,
     /// The server refused this proxy's token or scope: final.
     Refused(u16),
+    /// The server refused one malformed item of the batch
+    /// ([`USAGE_ITEM_INVALID_CODE`]): split the batch to isolate it.
+    ItemInvalid,
     /// The server answered something a re-post cannot change: final.
     Rejected(u16),
     /// The server answered a transient status: post again.
@@ -262,13 +418,16 @@ enum PostOutcome {
 }
 
 impl PostOutcome {
-    fn of(result: &anyhow::Result<u16>) -> Self {
-        match result {
-            Ok(status) if (200..300).contains(status) => Self::Taken,
-            Ok(status @ (401 | 403)) => Self::Refused(*status),
-            Ok(status @ (408 | 429 | 500..=599)) => Self::Transient(*status),
-            Ok(status) => Self::Rejected(*status),
-            Err(_) => Self::NoAnswer,
+    fn of(result: &anyhow::Result<PostAnswer>) -> Self {
+        let Ok(answer) = result else {
+            return Self::NoAnswer;
+        };
+        match answer.status {
+            status if (200..300).contains(&status) => Self::Taken,
+            status @ (401 | 403) => Self::Refused(status),
+            status @ (408 | 429 | 500..=599) => Self::Transient(status),
+            400 if answer.code() == Some(USAGE_ITEM_INVALID_CODE) => Self::ItemInvalid,
+            status => Self::Rejected(status),
         }
     }
 
@@ -277,17 +436,39 @@ impl PostOutcome {
     }
 }
 
+impl PostAnswer {
+    /// The problem body's `code`, if any.
+    fn code(&self) -> Option<&str> {
+        self.problem.as_ref()?.code.as_deref()
+    }
+
+    /// A `400` whose body has no `code`: what a hub built before `seq`
+    /// answers to a batch carrying it.
+    fn is_codeless_400(&self) -> bool {
+        self.status == 400 && self.code().is_none()
+    }
+}
+
 /// Where a [`UsageForwarder`] posts its batches: the server, with the
 /// proxy's service token (`super::ServerClient`), or a test's receiver.
 pub trait UsagePoster: Send + Sync + fmt::Debug {
-    /// Post one batch; the HTTP status the server answered.
-    fn post<'a>(&'a self, batch: &'a LlmProxyUsageBatch) -> BoxFuture<'a, anyhow::Result<u16>>;
+    /// Post one batch; what the server answered.
+    fn post<'a>(
+        &'a self,
+        batch: &'a LlmProxyUsageBatch,
+    ) -> BoxFuture<'a, anyhow::Result<PostAnswer>>;
 }
 
 /// What emits the usage records of the requests a proxy serves.
 pub trait UsageSink: Send + Sync {
     /// Queue one item; never blocks.
     fn emit(&self, item: LlmProxyUsageItem);
+
+    /// The items dropped so far, by reason; `None` for a sink that does not
+    /// count them.
+    fn drops(&self) -> Option<FeedDrops> {
+        None
+    }
 }
 
 /// The item of a capture session's record (`record: None`: the session's
@@ -303,6 +484,7 @@ pub fn usage_item(
         // The identity the proxy authenticated: the hub binds the session's
         // records to the user who issued this token.
         token_sha256: session.token_sha256.clone(),
+        seq: None,
         record,
     }
 }
@@ -314,14 +496,217 @@ struct FeedCounters {
     queue_dropped: AtomicU64,
     /// Items the backlog dropped for room.
     backlog_dropped: AtomicU64,
+    /// Items a final answer of the hub dropped.
+    refused: AtomicU64,
+    /// Malformed items of a backlog file read at start, and one per file
+    /// that could not be used.
+    backlog_file: AtomicU64,
     /// Items the backlog holds, a post in flight included.
     held: AtomicUsize,
+}
+
+/// The items a forwarder dropped, by reason (see the module documentation,
+/// "Every drop is counted by its reason").
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FeedDrops {
+    /// Dropped because the queue was full.
+    pub queue_full: u64,
+    /// Dropped by the backlog for room (its oldest).
+    pub backlog_full: u64,
+    /// Dropped on a final answer of the hub.
+    pub refused: u64,
+    /// Malformed items of a backlog file read at start, plus one per file
+    /// that could not be used (its item count is unknown).
+    pub backlog_file: u64,
+}
+
+impl FeedDrops {
+    /// The reasons with their counts, in the exported order.
+    pub fn by_reason(&self) -> [(&'static str, u64); 4] {
+        [
+            ("queue_full", self.queue_full),
+            ("backlog_full", self.backlog_full),
+            ("refused", self.refused),
+            ("backlog_file", self.backlog_file),
+        ]
+    }
+}
+
+/// One capture session's numbering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SeqEntry {
+    /// The number of the session's next record.
+    next: u64,
+    /// When the session last numbered a record (Unix seconds).
+    last_used_unix_s: u64,
+}
+
+impl SeqEntry {
+    fn idle_at(&self, now_unix_s: u64) -> bool {
+        now_unix_s.saturating_sub(self.last_used_unix_s) > SEQ_IDLE_LIMIT.as_secs()
+    }
+}
+
+/// The record numbers of the capture sessions this proxy numbers (see the
+/// module documentation, "Record numbers"), shared by the handle, which
+/// numbers, and the task, which writes them to [`USAGE_SEQ_FILE`].
+#[derive(Debug, Default)]
+struct SeqBook {
+    sessions: HashMap<String, SeqEntry>,
+    /// Changed since [`USAGE_SEQ_FILE`] was last written.
+    dirty: bool,
+}
+
+impl SeqBook {
+    /// The number of `session`'s next record, produced at `now_unix_s`.
+    fn stamp(&mut self, session: &str, now_unix_s: u64) -> u64 {
+        if !self.sessions.contains_key(session) && self.sessions.len() >= SEQ_SESSIONS_MAX {
+            self.forget_least_recent();
+        }
+        let fresh = SeqEntry {
+            next: 1,
+            last_used_unix_s: now_unix_s,
+        };
+        let entry = self.sessions.entry(session.to_string()).or_insert(fresh);
+        if entry.idle_at(now_unix_s) {
+            // Forgotten: the session numbers from 1 again, which its reader
+            // sees as a number going backwards.
+            *entry = fresh;
+        }
+        let seq = entry.next;
+        entry.next = seq.saturating_add(1);
+        entry.last_used_unix_s = now_unix_s;
+        self.dirty = true;
+        seq
+    }
+
+    /// Forget the session that numbered a record least recently.
+    fn forget_least_recent(&mut self) {
+        let oldest = self
+            .sessions
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used_unix_s)
+            .map(|(session, _)| session.clone());
+        if let Some(session) = oldest {
+            self.sessions.remove(&session);
+        }
+    }
+
+    /// Forget the sessions idle past [`SEQ_IDLE_LIMIT`], then the least
+    /// recent past [`SEQ_SESSIONS_MAX`].
+    fn forget_stale(&mut self, now_unix_s: u64) {
+        self.sessions.retain(|_, entry| !entry.idle_at(now_unix_s));
+        while self.sessions.len() > SEQ_SESSIONS_MAX {
+            self.forget_least_recent();
+        }
+    }
+}
+
+/// [`USAGE_SEQ_FILE`] as written and read.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeqDocument {
+    format: String,
+    sessions: BTreeMap<String, SeqEntry>,
+}
+
+/// What reading [`USAGE_SEQ_FILE`] found.
+#[derive(Debug)]
+enum SeqRead {
+    /// No file.
+    Missing,
+    /// The sessions' numbering.
+    Loaded(HashMap<String, SeqEntry>),
+    /// A file that cannot be used, and why.
+    Unusable(String),
+}
+
+/// Read [`USAGE_SEQ_FILE`] at `path` as [`read_spill`] reads the backlog
+/// file (owner-only, bounded).
+fn read_seq_file(path: &Path) -> SeqRead {
+    let text = match read_owner_only_bounded(path, SEQ_FILE_BYTES_MAX) {
+        Ok(text) => text,
+        Err(OwnerOnlyReadError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return SeqRead::Missing;
+        }
+        Err(OwnerOnlyReadError::Io { action, source }) => {
+            return SeqRead::Unusable(format!("{action}: {source}"));
+        }
+        Err(OwnerOnlyReadError::Permissions { mode }) => {
+            return SeqRead::Unusable(format!(
+                "owned by another user or accessible to others (mode {mode:03o})"
+            ));
+        }
+    };
+    match serde_json::from_str::<SeqDocument>(&text) {
+        Ok(document) if document.format != USAGE_SEQ_FORMAT => SeqRead::Unusable(format!(
+            "unknown format {:?}",
+            document.format.chars().take(64).collect::<String>()
+        )),
+        Ok(document) if document.sessions.values().any(|entry| entry.next == 0) => {
+            SeqRead::Unusable("a session's next number is 0".to_string())
+        }
+        Ok(document) => SeqRead::Loaded(document.sessions.into_iter().collect()),
+        Err(error) => SeqRead::Unusable(format!("not valid: {error}")),
+    }
+}
+
+/// The numbering a forwarder starts with: what `path` keeps, if anything.
+/// An unusable file is logged and removed, and numbering starts afresh. The
+/// read is small and bounded and runs once, at start, before the first
+/// record can be numbered, so it is done here rather than on the task.
+fn load_seq_book(path: &Path, now_unix_s: u64) -> SeqBook {
+    let mut book = SeqBook::default();
+    match read_seq_file(path) {
+        SeqRead::Missing => {}
+        SeqRead::Loaded(sessions) => {
+            book.sessions = sessions;
+            book.forget_stale(now_unix_s);
+            tracing::info!(
+                path = %path.display(),
+                sessions = book.sessions.len(),
+                "loaded the usage record numbers a previous start kept"
+            );
+        }
+        SeqRead::Unusable(reason) => {
+            tracing::warn!(
+                path = %path.display(),
+                reason,
+                "the usage record number file cannot be used; removed, numbering every session \
+                 from 1 again"
+            );
+            match std::fs::remove_file(path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "cannot remove the usage record number file"
+                ),
+                _ => {}
+            }
+        }
+    }
+    book
+}
+
+/// Now, in Unix seconds (0 for a clock before 1970).
+fn unix_now_s() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
+}
+
+/// Lock `book`; a panic elsewhere while it was held leaves numbers that are
+/// still numbers, so a poisoned lock is used as it is.
+fn lock_book(book: &Mutex<SeqBook>) -> MutexGuard<'_, SeqBook> {
+    book.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The queue and its sender task (see the module documentation).
 pub struct UsageForwarder {
     queue: mpsc::Sender<LlmProxyUsageItem>,
     counters: Arc<FeedCounters>,
+    seq: Arc<Mutex<SeqBook>>,
 }
 
 impl fmt::Debug for UsageForwarder {
@@ -330,6 +715,7 @@ impl fmt::Debug for UsageForwarder {
             .field("dropped", &self.dropped())
             .field("backlog_dropped", &self.backlog_dropped())
             .field("held", &self.held())
+            .field("drops", &self.drops())
             .finish()
     }
 }
@@ -358,11 +744,19 @@ impl UsageForwarder {
     }
 
     /// Start the sender task on the current runtime as `config` says. With a
-    /// state directory, the task first loads the backlog a previous feed kept
-    /// there, and posts it before any new item.
+    /// state directory, the record numbers a previous feed kept there are
+    /// loaded first, and the task loads the backlog it kept and posts it
+    /// before any new item.
     pub fn start_configured(poster: Arc<dyn UsagePoster>, config: UsageFeedConfig) -> Arc<Self> {
         let (queue, receiver) = mpsc::channel::<LlmProxyUsageItem>(config.capacity.max(1));
         let counters = Arc::new(FeedCounters::default());
+        let seq_path = config.state_dir.as_ref().map(|dir| dir.join(USAGE_SEQ_FILE));
+        let seq = Arc::new(Mutex::new(
+            seq_path
+                .as_deref()
+                .map(|path| load_seq_book(path, unix_now_s()))
+                .unwrap_or_default(),
+        ));
         let feed = Feed {
             poster,
             receiver,
@@ -377,9 +771,20 @@ impl UsageForwarder {
             retry_at: None,
             refusal_logged: AtomicBool::new(false),
             counters: counters.clone(),
+            seq: seq.clone(),
+            seq_file: seq_path.map(|path| SeqFile {
+                path,
+                written_at: None,
+                failing: false,
+            }),
+            hub_takes_no_seq: false,
         };
         tokio::spawn(feed.run());
-        Arc::new(Self { queue, counters })
+        Arc::new(Self {
+            queue,
+            counters,
+            seq,
+        })
     }
 
     /// How many items were dropped because the queue was full.
@@ -392,6 +797,16 @@ impl UsageForwarder {
         self.counters.backlog_dropped.load(Ordering::Relaxed)
     }
 
+    /// The items dropped so far, by reason.
+    pub fn drops(&self) -> FeedDrops {
+        FeedDrops {
+            queue_full: self.dropped(),
+            backlog_full: self.backlog_dropped(),
+            refused: self.counters.refused.load(Ordering::Relaxed),
+            backlog_file: self.counters.backlog_file.load(Ordering::Relaxed),
+        }
+    }
+
     /// How many items the backlog holds, a post in flight included: the
     /// items not yet delivered, apart from those still in the queue.
     pub fn held(&self) -> usize {
@@ -400,13 +815,23 @@ impl UsageForwarder {
 }
 
 impl UsageSink for UsageForwarder {
-    fn emit(&self, item: LlmProxyUsageItem) {
+    /// Number `item` if it is a record (see the module documentation, "Record
+    /// numbers"), then queue it. The number is taken before the queue can
+    /// drop the item, so a drop here is a hole too.
+    fn emit(&self, mut item: LlmProxyUsageItem) {
+        if item.record.is_some() {
+            item.seq = Some(lock_book(&self.seq).stamp(&item.capture_session_id, unix_now_s()));
+        }
         if self.queue.try_send(item).is_err() {
             let dropped = self.counters.queue_dropped.fetch_add(1, Ordering::Relaxed) + 1;
             if dropped.is_power_of_two() {
                 tracing::warn!(dropped, "usage record queue full; records dropped");
             }
         }
+    }
+
+    fn drops(&self) -> Option<FeedDrops> {
+        Some(UsageForwarder::drops(self))
     }
 }
 
@@ -477,6 +902,14 @@ struct Backlog {
     bounds: BacklogBounds,
     /// What was dropped for room since the last log line.
     dropped: DropTally,
+    /// The sizes of the front groups of items to post alone, in order: the
+    /// halves of a batch the hub refused for one malformed item, split until
+    /// that item is alone. A group bounds a post's size only, so items the
+    /// backlog drops for room meanwhile shift its edges without harm.
+    segments: VecDeque<usize>,
+    /// The post in flight is the front group of [`Self::segments`], of this
+    /// size.
+    in_flight_segment: Option<usize>,
 }
 
 impl Backlog {
@@ -487,6 +920,8 @@ impl Backlog {
             in_flight: 0,
             bounds,
             dropped: DropTally::default(),
+            segments: VecDeque::new(),
+            in_flight_segment: None,
         }
     }
 
@@ -529,10 +964,14 @@ impl Backlog {
     /// flight until [`Self::delivered`], [`Self::discard_in_flight`] or
     /// [`Self::release`].
     fn take_batch(&mut self) -> LlmProxyUsageBatch {
+        self.in_flight_segment = self.segments.pop_front();
+        let max_items = self.in_flight_segment.map_or(LLM_PROXY_USAGE_BATCH_MAX, |size| {
+            size.clamp(1, LLM_PROXY_USAGE_BATCH_MAX)
+        });
         let mut bytes = 0;
         let mut items = Vec::new();
         for held in &self.items {
-            if items.len() == LLM_PROXY_USAGE_BATCH_MAX
+            if items.len() == max_items
                 || (!items.is_empty() && bytes + held.bytes > POST_BYTES_MAX)
             {
                 break;
@@ -557,6 +996,7 @@ impl Backlog {
             tally.add(&held.item);
         }
         self.in_flight = 0;
+        self.in_flight_segment = None;
         tally
     }
 
@@ -564,6 +1004,22 @@ impl Backlog {
     /// what came in while it was in flight may now drop them for room; how
     /// many were dropped.
     fn release(&mut self) -> usize {
+        if let Some(size) = self.in_flight_segment.take() {
+            self.segments.push_front(size);
+        }
+        self.in_flight = 0;
+        self.make_room()
+    }
+
+    /// The hub refused the post in flight (two items or more) for one
+    /// malformed item: its halves are posted next, one at a time; how many
+    /// items were dropped for room meanwhile, as in [`Self::release`].
+    fn split_in_flight(&mut self) -> usize {
+        let count = self.in_flight;
+        let first = count / 2;
+        self.segments.push_front(count - first);
+        self.segments.push_front(first);
+        self.in_flight_segment = None;
         self.in_flight = 0;
         self.make_room()
     }
@@ -715,6 +1171,42 @@ struct Feed {
     retry_at: Option<Duration>,
     refusal_logged: AtomicBool,
     counters: Arc<FeedCounters>,
+    /// The record numbers the handle stamps.
+    seq: Arc<Mutex<SeqBook>>,
+    /// Where they are kept, with a state directory.
+    seq_file: Option<SeqFile>,
+    /// The hub took a batch only once its `seq` was stripped: no batch
+    /// carries `seq` any more in this process (see the module documentation).
+    hub_takes_no_seq: bool,
+}
+
+/// [`USAGE_SEQ_FILE`] of one state directory and when it was written.
+#[derive(Debug)]
+struct SeqFile {
+    path: PathBuf,
+    /// When the file was last written, or a write last failed.
+    written_at: Option<Duration>,
+    /// The last write failed (logged once until one succeeds).
+    failing: bool,
+}
+
+/// Whether any item of `batch` carries a record number.
+fn carries_seq(batch: &LlmProxyUsageBatch) -> bool {
+    batch.items.iter().any(|item| item.seq.is_some())
+}
+
+/// `batch` without record numbers, for a hub that predates them.
+fn without_seq(batch: &LlmProxyUsageBatch) -> LlmProxyUsageBatch {
+    LlmProxyUsageBatch {
+        items: batch
+            .items
+            .iter()
+            .map(|item| LlmProxyUsageItem {
+                seq: None,
+                ..item.clone()
+            })
+            .collect(),
+    }
 }
 
 /// Complete after `wait` on `clock`; never without one.
@@ -738,8 +1230,31 @@ impl Feed {
                 self.hold(item);
             }
             self.log_backlog_drops();
-            let batch = self.backlog.take_batch();
-            let result = self.post(&batch).await;
+            let mut batch = self.backlog.take_batch();
+            if self.hub_takes_no_seq {
+                batch = without_seq(&batch);
+            }
+            let mut result = self.post(&batch).await;
+            if carries_seq(&batch) && result.as_ref().is_ok_and(PostAnswer::is_codeless_400) {
+                // A hub built before `seq` refuses any batch carrying it with
+                // a `400` and no code: post the same items once more without
+                // it, so a mixed rollout loses no record.
+                tracing::info!(
+                    count = batch.items.len(),
+                    problem = %problem_text(&result),
+                    "the server answered 400 with no code to usage records carrying seq; \
+                     posting them once more without it"
+                );
+                batch = without_seq(&batch);
+                result = self.post(&batch).await;
+                if result.as_ref().is_ok_and(|answer| (200..300).contains(&answer.status)) {
+                    self.hub_takes_no_seq = true;
+                    tracing::warn!(
+                        "the Agent Harbor server does not take usage record numbers (seq) yet; \
+                         this proxy sends none until it restarts, so devices see no numbers"
+                    );
+                }
+            }
             let stop = self.settle(&batch, result).await;
             self.sync_spill().await;
             if stop {
@@ -747,6 +1262,10 @@ impl Feed {
             }
         }
         self.log_backlog_drops();
+        // The numbers handed out since the last write, for the next start.
+        if lock_book(&self.seq).dirty {
+            self.write_seq().await;
+        }
     }
 
     /// Hold an item taken from the queue.
@@ -759,6 +1278,18 @@ impl Feed {
     fn count_backlog_drops(&self, dropped: usize) {
         if dropped > 0 {
             self.counters.backlog_dropped.fetch_add(dropped as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn count_refused(&self, dropped: usize) {
+        if dropped > 0 {
+            self.counters.refused.fetch_add(dropped as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn count_backlog_file_drops(&self, dropped: usize) {
+        if dropped > 0 {
+            self.counters.backlog_file.fetch_add(dropped as u64, Ordering::Relaxed);
         }
     }
 
@@ -777,9 +1308,36 @@ impl Feed {
         }
     }
 
-    fn spill_wait(&self) -> Option<Duration> {
-        let due = self.spill.as_ref()?.due_at()?;
+    /// When [`USAGE_SEQ_FILE`] is due to be written, if it is: as soon as
+    /// the numbers changed, then at most every [`SPILL_INTERVAL`].
+    fn seq_due_at(&self) -> Option<Duration> {
+        let file = self.seq_file.as_ref()?;
+        lock_book(&self.seq)
+            .dirty
+            .then(|| file.written_at.map_or(Duration::ZERO, |at| at + SPILL_INTERVAL))
+    }
+
+    /// How long until the backlog file or the number file is due.
+    fn file_wait(&self) -> Option<Duration> {
+        let due = [
+            self.spill.as_ref().and_then(Spill::due_at),
+            self.seq_due_at(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()?;
         Some(due.saturating_sub(self.clock.now()))
+    }
+
+    /// Write whichever of the backlog file and the number file is due.
+    async fn write_due_files(&mut self) {
+        let now = self.clock.now();
+        if self.spill.as_ref().and_then(Spill::due_at).is_some_and(|due| due <= now) {
+            self.write_spill().await;
+        }
+        if self.seq_due_at().is_some_and(|due| due <= now) {
+            self.write_seq().await;
+        }
     }
 
     /// Wait until the backlog holds an item and no failed post's wait is
@@ -802,12 +1360,12 @@ impl Feed {
                 .retry_at
                 .filter(|_| !self.backlog.is_empty())
                 .map(|at| at.saturating_sub(clock.now()));
-            let spill_wait = self.spill_wait();
+            let file_wait = self.file_wait();
             tokio::select! {
                 biased;
                 received = self.receiver.recv(), if !self.closed => self.accept(received),
                 () = sleep_for(clock.as_ref(), retry_wait) => self.retry_at = None,
-                () = sleep_for(clock.as_ref(), spill_wait) => self.write_spill().await,
+                () = sleep_for(clock.as_ref(), file_wait) => self.write_due_files().await,
             }
         }
     }
@@ -815,27 +1373,32 @@ impl Feed {
     /// Post `batch`, taking items from the queue and writing the backlog
     /// file as it comes due while the post is in flight, so a post that
     /// takes up to the client's limit never leaves the queue to fill.
-    async fn post(&mut self, batch: &LlmProxyUsageBatch) -> anyhow::Result<u16> {
+    async fn post(&mut self, batch: &LlmProxyUsageBatch) -> anyhow::Result<PostAnswer> {
         let poster = self.poster.clone();
         let clock = self.clock.clone();
         let post = poster.post(batch);
         tokio::pin!(post);
         loop {
-            let spill_wait = self.spill_wait();
+            let file_wait = self.file_wait();
             tokio::select! {
                 biased;
                 result = &mut post => return result,
                 received = self.receiver.recv(), if !self.closed => self.accept(received),
-                () = sleep_for(clock.as_ref(), spill_wait) => self.write_spill().await,
+                () = sleep_for(clock.as_ref(), file_wait) => self.write_due_files().await,
             }
         }
     }
 
     /// Act on the outcome of posting `batch`; `true` when the task should
     /// stop (the queue is closed and the hub does not take posts).
-    async fn settle(&mut self, batch: &LlmProxyUsageBatch, result: anyhow::Result<u16>) -> bool {
+    async fn settle(
+        &mut self,
+        batch: &LlmProxyUsageBatch,
+        result: anyhow::Result<PostAnswer>,
+    ) -> bool {
         let count = batch.items.len();
         let outcome = PostOutcome::of(&result);
+        let problem = problem_text(&result);
         if !outcome.retryable() {
             if self.failures > 0 {
                 tracing::info!(
@@ -853,16 +1416,38 @@ impl Feed {
                 if !self.refusal_logged.swap(true, Ordering::Relaxed) {
                     tracing::warn!(
                         status,
+                        problem,
                         "the Agent Harbor server refuses this proxy's usage records; \
                          mint its service token with --scope llm-usage:write so \
                          devices see their sessions' usage live"
                     );
+                } else {
+                    tracing::debug!(status, problem, count, "usage records refused again");
                 }
-                self.backlog.discard_in_flight();
-            }
-            PostOutcome::Rejected(status) => {
-                tracing::warn!(status, count, "the server did not take usage records");
                 let tally = self.backlog.discard_in_flight();
+                self.count_refused(tally.items());
+            }
+            PostOutcome::ItemInvalid if self.backlog.in_flight > 1 => {
+                tracing::info!(
+                    status = 400,
+                    problem,
+                    count,
+                    "the server refused one malformed usage record of a batch; posting its \
+                     halves to isolate it"
+                );
+                let dropped = self.backlog.split_in_flight();
+                self.count_backlog_drops(dropped);
+            }
+            PostOutcome::ItemInvalid | PostOutcome::Rejected(_) => {
+                let status = result.as_ref().map_or(0, |answer| answer.status);
+                tracing::warn!(
+                    status,
+                    problem,
+                    count,
+                    "the server did not take usage records"
+                );
+                let tally = self.backlog.discard_in_flight();
+                self.count_refused(tally.items());
                 log_rejected(&tally, &format!("HTTP {status}"));
             }
             PostOutcome::Transient(_) | PostOutcome::NoAnswer => {
@@ -871,6 +1456,7 @@ impl Feed {
                 match outcome {
                     PostOutcome::Transient(status) => tracing::warn!(
                         status,
+                        problem,
                         count,
                         attempt,
                         "the server did not take usage records"
@@ -950,6 +1536,8 @@ impl Feed {
                     "the usage record backlog file cannot be used; removed, starting with an \
                      empty backlog"
                 );
+                // Its item count is unknown: one, so the loss shows.
+                self.count_backlog_file_drops(1);
                 remove_spill_file(&path).await;
             }
             SpillRead::Loaded { items, malformed } => {
@@ -957,6 +1545,7 @@ impl Feed {
                 for item in items {
                     self.hold(item);
                 }
+                self.count_backlog_file_drops(malformed);
                 if malformed > 0 {
                     tracing::warn!(
                         path = %path.display(),
@@ -1031,6 +1620,59 @@ impl Feed {
                         error,
                         "cannot write the usage record backlog file; a restart now loses what \
                          the backlog holds"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Write [`USAGE_SEQ_FILE`] now (atomically, mode `0600`), forgetting
+    /// the stale sessions first.
+    async fn write_seq(&mut self) {
+        let now = self.clock.now();
+        let Some(file) = &mut self.seq_file else {
+            return;
+        };
+        let encoded = {
+            let mut book = lock_book(&self.seq);
+            book.forget_stale(unix_now_s());
+            book.dirty = false;
+            serde_json::to_vec(&SeqDocument {
+                format: USAGE_SEQ_FORMAT.to_string(),
+                sessions: book.sessions.iter().map(|(id, entry)| (id.clone(), *entry)).collect(),
+            })
+        };
+        file.written_at = Some(now);
+        let written = match encoded {
+            Ok(bytes) => {
+                let path = file.path.clone();
+                tokio::task::spawn_blocking(move || {
+                    write_atomic(&path, &bytes, USAGE_BACKLOG_FILE_MODE)
+                        .map_err(|error| error.to_string())
+                })
+                .await
+                .unwrap_or_else(|error| Err(format!("writer failed: {error}")))
+            }
+            Err(error) => Err(format!("cannot encode it: {error}")),
+        };
+        match written {
+            Ok(()) => {
+                if std::mem::replace(&mut file.failing, false) {
+                    tracing::info!(
+                        path = %file.path.display(),
+                        "the usage record number file is written again"
+                    );
+                }
+            }
+            Err(error) => {
+                // Not written: write it again when next due.
+                lock_book(&self.seq).dirty = true;
+                if !std::mem::replace(&mut file.failing, true) {
+                    tracing::warn!(
+                        path = %file.path.display(),
+                        error,
+                        "cannot write the usage record number file; a restart now numbers \
+                         sessions from 1 again"
                     );
                 }
             }
@@ -1139,10 +1781,13 @@ mod tests {
     }
 
     impl UsagePoster for Recording {
-        fn post<'a>(&'a self, batch: &'a LlmProxyUsageBatch) -> BoxFuture<'a, anyhow::Result<u16>> {
+        fn post<'a>(
+            &'a self,
+            batch: &'a LlmProxyUsageBatch,
+        ) -> BoxFuture<'a, anyhow::Result<PostAnswer>> {
             Box::pin(async move {
                 record_post(&self.batches, batch.clone());
-                Ok(self.status)
+                Ok(self.status.into())
             })
         }
     }
@@ -1163,6 +1808,7 @@ mod tests {
             ah_session_id: "ses".into(),
             device_id: "dev".into(),
             token_sha256: "00".repeat(32),
+            seq: None,
             record: Some(SessionLlmUsageEvent {
                 request_id: id.as_bytes().to_vec(),
                 ..Default::default()
@@ -1286,11 +1932,14 @@ mod tests {
     }
 
     impl UsagePoster for Scripted {
-        fn post<'a>(&'a self, batch: &'a LlmProxyUsageBatch) -> BoxFuture<'a, anyhow::Result<u16>> {
+        fn post<'a>(
+            &'a self,
+            batch: &'a LlmProxyUsageBatch,
+        ) -> BoxFuture<'a, anyhow::Result<PostAnswer>> {
             Box::pin(async move {
                 record_post(&self.batches, batch.clone());
                 let answer = self.answers.lock().expect("lock").pop_front().unwrap_or(self.last);
-                answer.map_err(post_error)
+                answer.map(PostAnswer::from).map_err(post_error)
             })
         }
     }
@@ -1468,13 +2117,16 @@ mod tests {
     }
 
     impl UsagePoster for Outage {
-        fn post<'a>(&'a self, batch: &'a LlmProxyUsageBatch) -> BoxFuture<'a, anyhow::Result<u16>> {
+        fn post<'a>(
+            &'a self,
+            batch: &'a LlmProxyUsageBatch,
+        ) -> BoxFuture<'a, anyhow::Result<PostAnswer>> {
             Box::pin(async move {
                 let at = self.start.elapsed();
                 let taken = at >= self.outage;
                 record_post(&self.posts, (at, taken, batch.clone()));
                 if taken {
-                    return Ok(200);
+                    return Ok(200.into());
                 }
                 tokio::time::sleep(self.post_takes).await;
                 Err(post_error(
@@ -1611,7 +2263,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_byte_bound_drops_the_oldest_too() {
         let poster = Outage::new(Duration::from_secs(30), Duration::ZERO);
-        let size = json_size(&item("r000"));
+        // The backlog holds each record as the forwarder numbered it (seq 1-8,
+        // one digit each).
+        let size = json_size(&LlmProxyUsageItem {
+            seq: Some(1),
+            ..item("r000")
+        });
         let forwarder = UsageForwarder::start_configured(
             poster.clone(),
             UsageFeedConfig {
@@ -1835,6 +2492,14 @@ mod tests {
                 log.text()
             );
             assert!(!path.exists(), "{case}: removed");
+            assert_eq!(
+                forwarder.drops(),
+                FeedDrops {
+                    backlog_file: 1,
+                    ..FeedDrops::default()
+                },
+                "{case}: an unusable file counts one"
+            );
         }
 
         // One malformed item among good ones: dropped and counted.
@@ -1858,15 +2523,24 @@ mod tests {
         let malformed = log.lines_with("dropped malformed items");
         assert_eq!(malformed.len(), 1, "{}", log.text());
         assert_eq!(field(&malformed[0], "malformed"), 1);
+        assert_eq!(
+            forwarder.drops().backlog_file,
+            1,
+            "the malformed item is counted"
+        );
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(!path.exists(), "removed once delivered");
     }
 
     /// A refusal or a rejection is final: posted once, and the next item is
-    /// posted afresh.
+    /// posted afresh. A `400` is final too when its body has a code other
+    /// than [`USAGE_ITEM_INVALID_CODE`] (`tests/usage_feed_seq.rs`,
+    /// `a_400_with_another_code_is_not_bisected`); a `400` with no code to a
+    /// batch carrying `seq` is first posted once more without it
+    /// (`an_old_hub_gets_every_record_without_seq` there).
     #[tokio::test]
     async fn a_refused_or_rejected_post_is_not_posted_again() {
-        for status in [400u16, 401, 403, 404, 413] {
+        for status in [401u16, 403, 404, 413] {
             let poster = Scripted::new(&[Ok(status), Ok(200)]);
             let forwarder = UsageForwarder::start_with(poster.clone(), 16, FAST);
             forwarder.emit(item("a"));
@@ -1918,7 +2592,7 @@ mod tests {
             fn post<'a>(
                 &'a self,
                 _batch: &'a LlmProxyUsageBatch,
-            ) -> BoxFuture<'a, anyhow::Result<u16>> {
+            ) -> BoxFuture<'a, anyhow::Result<PostAnswer>> {
                 Box::pin(futures::future::pending())
             }
         }
@@ -1931,5 +2605,239 @@ mod tests {
             forwarder.emit(item(id));
         }
         assert_eq!(forwarder.dropped(), 2);
+    }
+
+    /// The record numbers of `batches`' records, in post order.
+    fn seqs_of(batches: &[LlmProxyUsageBatch]) -> Vec<Option<u64>> {
+        batches
+            .iter()
+            .flat_map(|batch| batch.items.iter())
+            .filter(|item| item.record.is_some())
+            .map(|item| item.seq)
+            .collect()
+    }
+
+    /// LSM8-D16 / M2f `a_dropped_record_leaves_a_counted_hole`: records are
+    /// numbered when they are produced, so records 1-4, where the queue is
+    /// full at record 2 and the hub answers the post holding record 4 with a
+    /// final `413`, reach the hub as 1 and 3 taken; one `queue_full` and one
+    /// `refused` are counted. Control: with room in the queue and `200`s,
+    /// 1-4 are taken and nothing is counted.
+    #[tokio::test]
+    async fn a_dropped_record_leaves_a_counted_hole() {
+        for (capacity, last_answer) in [(1, 413u16), (16, 200)] {
+            let poster = Scripted::new(&[Ok(200), Ok(200), Ok(last_answer)]);
+            let forwarder = UsageForwarder::start(poster.clone(), capacity);
+            // Emitted without yielding: the task cannot take "a" before "b"
+            // comes, so a queue of 1 is full for "b".
+            forwarder.emit(item("a"));
+            forwarder.emit(item("b"));
+            until(Duration::from_secs(10), "a posted", || {
+                !poster.posts().is_empty()
+            })
+            .await;
+            for id in ["c", "d"] {
+                let posted = poster.posts().len();
+                forwarder.emit(item(id));
+                until(Duration::from_secs(10), id, || {
+                    poster.posts().len() > posted
+                })
+                .await;
+            }
+            settle(&poster, poster.posts().len()).await;
+            let batches = poster.batches.lock().expect("lock").clone();
+            let taken: Vec<Option<u64>> = if capacity == 1 {
+                seqs_of(&batches[..batches.len() - 1])
+            } else {
+                seqs_of(&batches)
+            };
+            if capacity == 1 {
+                assert_eq!(poster.posts(), vec![vec!["a"], vec!["c"], vec!["d"]]);
+                assert_eq!(taken, vec![Some(1), Some(3)], "b's number is the hole");
+                assert_eq!(
+                    seqs_of(&batches[2..]),
+                    vec![Some(4)],
+                    "d refused with its number"
+                );
+                assert_eq!(
+                    forwarder.drops(),
+                    FeedDrops {
+                        queue_full: 1,
+                        refused: 1,
+                        ..FeedDrops::default()
+                    }
+                );
+            } else {
+                assert_eq!(
+                    taken,
+                    vec![Some(1), Some(2), Some(3), Some(4)],
+                    "control: no hole"
+                );
+                assert_eq!(forwarder.drops(), FeedDrops::default());
+            }
+        }
+    }
+
+    /// M2f `a_repost_keeps_its_original_seq`, its variant: a post that got
+    /// no answer (a timeout) is posted again with the same numbers.
+    #[tokio::test]
+    async fn a_repost_after_a_timeout_keeps_its_numbers() {
+        let poster = Scripted::new(&[Err("operation timed out"), Ok(200)]);
+        let forwarder = UsageForwarder::start_with(poster.clone(), 16, FAST);
+        forwarder.emit(item("a"));
+        forwarder.emit(item("b"));
+        settle(&poster, 2).await;
+        let batches = poster.batches.lock().expect("lock").clone();
+        assert_eq!(batches.len(), 2, "posted, then posted again");
+        assert_eq!(seqs_of(&batches[..1]), vec![Some(1), Some(2)]);
+        assert_eq!(
+            seqs_of(&batches[1..]),
+            seqs_of(&batches[..1]),
+            "the same numbers"
+        );
+    }
+
+    /// The items the backlog drops for room are counted `backlog_full`, and
+    /// nothing else is counted.
+    #[tokio::test]
+    async fn the_backlog_drops_for_room_are_counted() {
+        let poster = Scripted::new(&[Err("tcp connect error: Connection refused")]);
+        let forwarder = UsageForwarder::start_configured(
+            poster.clone(),
+            UsageFeedConfig {
+                retry: FAST,
+                bounds: BacklogBounds {
+                    max_items: 3,
+                    max_bytes: 1024 * 1024,
+                },
+                ..UsageFeedConfig::new(16)
+            },
+        );
+        for id in numbered(5) {
+            forwarder.emit(item(&id));
+        }
+        until(Duration::from_secs(10), "two dropped for room", || {
+            forwarder.drops().backlog_full == 2
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            forwarder.drops(),
+            FeedDrops {
+                backlog_full: 2,
+                ..FeedDrops::default()
+            }
+        );
+        assert_eq!(forwarder.held(), 3);
+    }
+
+    /// A session's numbers are kept while it produces records, forgotten
+    /// once it is idle past [`SEQ_IDLE_LIMIT`] (not at it), and, past
+    /// [`SEQ_SESSIONS_MAX`] sessions, the least recently numbered session is
+    /// forgotten first; a forgotten session numbers from 1 again.
+    #[test]
+    fn a_session_is_forgotten_when_idle_or_past_the_cap() {
+        let start = 1_000_000;
+        let limit = SEQ_IDLE_LIMIT.as_secs();
+        let mut book = SeqBook::default();
+        assert_eq!(book.stamp("a", start), 1);
+        assert_eq!(book.stamp("a", start + 10), 2);
+        assert_eq!(
+            book.stamp("a", start + 10 + limit),
+            3,
+            "idle exactly the limit: kept"
+        );
+        assert_eq!(
+            book.stamp("a", start + 10 + 2 * limit + 1),
+            1,
+            "idle past the limit: from 1 again"
+        );
+
+        let mut book = SeqBook::default();
+        for n in 0..SEQ_SESSIONS_MAX {
+            book.stamp(&format!("s{n}"), start + n as u64);
+        }
+        let later = start + SEQ_SESSIONS_MAX as u64;
+        assert_eq!(
+            book.stamp("s0", later),
+            2,
+            "s0 numbered again: now the most recent"
+        );
+        assert_eq!(book.stamp("new", later + 1), 1);
+        assert_eq!(book.sessions.len(), SEQ_SESSIONS_MAX);
+        assert!(
+            !book.sessions.contains_key("s1"),
+            "the least recent is forgotten"
+        );
+        assert_eq!(book.stamp("s2", later + 2), 2, "the others are kept");
+        assert_eq!(
+            book.stamp("s1", later + 3),
+            1,
+            "a forgotten session numbers from 1"
+        );
+    }
+
+    /// An unusable number file is logged and removed, numbering starts at 1,
+    /// and the file is written again, owner-only, with the new numbers.
+    #[tokio::test]
+    async fn an_unusable_number_file_is_removed_and_numbering_restarts() {
+        let log = Captured::default();
+        let _guard = log.install();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(USAGE_SEQ_FILE);
+        write_atomic(&path, b"{not json", 0o600).expect("write");
+        let poster = Recording::new(200);
+        let forwarder =
+            UsageForwarder::start_configured(poster.clone(), with_state_dir(dir.path(), 16));
+        assert_eq!(
+            log.lines_with("number file cannot be used").len(),
+            1,
+            "{}",
+            log.text()
+        );
+        forwarder.emit(item("a"));
+        until(Duration::from_secs(10), "a posted", || {
+            !poster.ids().is_empty()
+        })
+        .await;
+        assert_eq!(
+            seqs_of(&poster.batches.lock().expect("lock")),
+            vec![Some(1)]
+        );
+        until(Duration::from_secs(10), "the file written again", || {
+            matches!(read_seq_file(&path), SeqRead::Loaded(ref sessions)
+                if sessions.get("cs").map(|entry| entry.next) == Some(2))
+        })
+        .await;
+    }
+
+    /// A problem body is logged by its code, else its type, with its title
+    /// and detail, cut to [`PROBLEM_LOG_BYTES`] at a character boundary; a
+    /// body that is not a JSON object has no summary.
+    #[test]
+    fn a_problem_is_logged_by_code_else_type_and_capped() {
+        let coded = ProblemSummary::from_body(
+            br#"{"type":"t","title":"Bad Request","status":400,"detail":"item 2","code":"c"}"#,
+        )
+        .expect("a problem");
+        assert_eq!(coded.log_text(), "code=c; title=Bad Request; detail=item 2");
+        let typed =
+            ProblemSummary::from_body(br#"{"type":"t","title":"x","code":7}"#).expect("a problem");
+        assert_eq!(
+            typed.log_text(),
+            "type=t; title=x",
+            "a code that is not text is left out"
+        );
+        assert_eq!(ProblemSummary::from_body(b"not json"), None);
+        assert_eq!(ProblemSummary::from_body(b"[1]"), None);
+        let long = serde_json::json!({ "detail": "\u{e9}".repeat(PROBLEM_LOG_BYTES) });
+        let text = ProblemSummary::from_body(long.to_string().as_bytes())
+            .expect("a problem")
+            .log_text();
+        assert!(
+            text.len() <= PROBLEM_LOG_BYTES && text.len() > PROBLEM_LOG_BYTES - 4,
+            "{}",
+            text.len()
+        );
     }
 }

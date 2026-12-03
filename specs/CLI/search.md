@@ -106,6 +106,14 @@ index has vectors, how many. A repository value of a trusted-only key is
 reported as a `warning:` line and ignored. Each result is printed as
 `path#anchor` of its section. The JSON output is the results array.
 
+Inside a Reprobuild workspace, documentation search covers every repository
+the workspace has enabled, with one query
+([Semantic-Index.md § Workspace Search](../Semantic-Index.md#workspace-search)).
+Each result is printed as `<repository>: path#anchor`, and in the JSON output
+each result carries a `repository` field. When the repositories cannot be
+listed, it prints `note: searching this repository only: <why>` on stderr and
+searches the repository it runs in.
+
 For full details on federated session search across remote servers and enrolled executors, see [Federated Session Search](../Federated-Session-Search.md).
 
 ### ah search reindex
@@ -117,7 +125,8 @@ DESCRIPTION
   Bring the semantic index up to date: re-index documents whose content or
   chunking changed, remove documents whose files are gone, and embed every
   chunk that has no vector of the configured model (all of them after a
-  change of model).
+  change of model). Inside a Reprobuild workspace it does this for the index
+  of every repository of the workspace.
 
 OPTIONS
   --stats                    Show index statistics after reindex, with vector coverage

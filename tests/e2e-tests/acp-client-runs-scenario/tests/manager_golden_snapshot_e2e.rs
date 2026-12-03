@@ -300,6 +300,7 @@ async fn seed_session_and_feedback(
     let fstore = FeedbackRequestStore::new(db.pool(), &tenant);
     fstore
         .create(&CreateFeedbackRequestParams {
+            questions: None,
             task_id: session_id.to_string(),
             feedback_type: FeedbackType::Question,
             question: PARKED_QUESTION.into(),

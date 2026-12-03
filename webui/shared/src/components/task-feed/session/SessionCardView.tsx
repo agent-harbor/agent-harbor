@@ -426,10 +426,14 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
               cursor-pointer hover:text-brand hover:underline
                focus-ring
             `}
-            title={props.prompt}
+            title={props.nameTitle ? props.prompt || props.truncatedPrompt : props.prompt}
+            data-named={props.nameTitle ? 'true' : undefined}
             onClick={e => e.stopPropagation()}
           >
-            {props.truncatedPrompt}
+            {/* SH-AREQ6 (operator, 2026-11-30): a session holding a handle is
+                titled by it in full; its prompt or description goes to the
+                tooltip. */}
+            {props.nameTitle ?? props.truncatedPrompt}
           </a>
         </h3>
       </div>
@@ -519,7 +523,9 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
         class="mb-1.5 flex min-w-0 flex-wrap items-center gap-1 pl-6 text-xs text-muted"
         data-testid="session-card-meta"
       >
-        <Show when={props.handle}>
+        {/* The handle in the meta line only when it no longer titles the
+            card: a superseded one, struck through (WSID-AREQ1). */}
+        <Show when={props.nameTitle ? undefined : props.handle}>
           {handle => (
             <>
               <span
