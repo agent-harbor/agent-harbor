@@ -330,6 +330,10 @@ export function CallBar(props: CallBarProps): JSX.Element {
       role="region"
       aria-label={`Call: ${props.vm.title}`}
       data-testid="call-bar"
+      // A live call's bar stays above the on-screen keyboard while the rest
+      // of the bottom band steps aside (app.css, WUI-PHONE-AREQ1); an ended
+      // call's bar hides with the band.
+      data-call-live={props.vm.endedReason() === undefined ? '' : undefined}
     >
       <span class="min-w-0 flex-1 truncate font-medium text-primary">{props.vm.title}</span>
       <span class="text-xs text-secondary" data-testid="call-bar-state">
