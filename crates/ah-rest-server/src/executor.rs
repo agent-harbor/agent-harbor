@@ -5294,11 +5294,14 @@ impl TaskExecutor {
         session_id: &str,
         answer: &str,
     ) -> anyhow::Result<()> {
-        self.deliver_terminal_control(
-            session_id,
-            TaskManagerMessage::DeliverQuestionAnswer(answer.as_bytes().to_vec()),
-        )
-        .await
+        // An ACP session holds its permission requests and takes their
+        // answers over its turn-control link; any other session's question is
+        // its recorder's.
+        let frame = TaskManagerMessage::DeliverQuestionAnswer(answer.as_bytes().to_vec());
+        if self.turn_controls.send(session_id, frame.clone()).await {
+            return Ok(());
+        }
+        self.deliver_terminal_control(session_id, frame).await
     }
 
     /// Interrupt `session_id`'s current turn and keep the session
