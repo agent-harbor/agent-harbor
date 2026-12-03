@@ -87,6 +87,18 @@ describe('parseCallEvent', () => {
     });
   });
 
+  it('reads the state names of the call engine (the conductor), as the hub relays them', () => {
+    // PoC/voice-mode/conductor/call_mode.py's states, seen against the real engine
+    // (crates/ah-rest-server/tests/voice_engine_conductor.rs, 2026-12-02).
+    const state = (name: string) => parseCallEvent('state', JSON.stringify({ state: name }));
+    expect(state('connected')).toEqual({ event: 'state', state: 'listening' });
+    expect(state('user-speaking')).toEqual({ event: 'state', state: 'user_speaking' });
+    expect(state('assistant-speaking')).toEqual({ event: 'state', state: 'speaking' });
+    for (const same of ['listening', 'thinking', 'interrupted', 'ended']) {
+      expect(state(same)).toEqual({ event: 'state', state: same });
+    }
+  });
+
   it('drops what is not a call event, rather than show it half-understood', () => {
     expect(parseCallEvent('state', '{"state":"dancing"}')).toBeNull();
     expect(parseCallEvent('transcript', '{"role":"robot","turn":1,"text":"x"}')).toBeNull();

@@ -1064,9 +1064,11 @@ fn sample(text: &str, series: &str) -> Option<f64> {
         .find_map(|line| line.strip_prefix(series)?.strip_prefix(' ')?.parse().ok())
 }
 
-/// Whether `text` holds any sample of `family`.
-fn has_samples(text: &str, family: &str) -> bool {
-    text.lines().any(|line| line.starts_with(family) && !line.starts_with('#'))
+/// Whether `text` holds a sample of `family` whose value is not 0.
+fn has_nonzero_samples(text: &str, family: &str) -> bool {
+    text.lines().filter(|line| line.starts_with(family)).any(|line| {
+        line.rsplit_once(' ').and_then(|(_, value)| value.parse::<f64>().ok()) != Some(0.0)
+    })
 }
 
 /// LOSS-T-19 (`specs/Loss-Metrics.md`; milestones LSM2b and LSM8). Two real
@@ -1261,9 +1263,11 @@ async fn serve_remote_exports_the_unspent_limit_loss_from_the_hub() {
                 "ah_llm_proxy_account_unspent_limit_loss_ratio_total",
                 "ah_llm_proxy_account_windows_ended_total",
             ] {
+                // The account is declared at 0 from the first scrape
+                // (LOSS-AREQ7); without the read scope nothing is counted.
                 log.check(
-                    !has_samples(&text, family),
-                    format!("writer: no {family} sample without the read scope"),
+                    !has_nonzero_samples(&text, family),
+                    format!("writer: no {family} count without the read scope"),
                 );
             }
         }

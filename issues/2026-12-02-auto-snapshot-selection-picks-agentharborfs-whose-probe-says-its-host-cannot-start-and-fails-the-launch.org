@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-12-02
   :recorded: 2026-12-02
   :observed_in: nixos-ci-bare-002, a fresh worktree of agent-harbor (step-1 RunQuota work, rq-ahsbx) built from agents ~c0f7e52609, running crates/ah-cli/tests/sandbox_runquota_linux.rs; the same launches on nixos-ci-bare-001 fell back to an in-place workspace
   :area: crates/ah-fs-snapshots (provider detection and scoring for --fs-snapshots auto; the AgentHarborFS provider's capability probe)
@@ -49,3 +50,24 @@
   provider (disabled / in-place), not AgentHarborFS; and an ah-cli test that
   ~ah sandbox -- true~ in a temporary non-Git directory with no snapshots
   daemon reachable succeeds.
+
+* Resolution
+
+  ~crates/ah-fs-snapshots/src/agentharborfs.rs~ (~detect_capabilities~): when
+  no FUSE mount contains the path and nothing can bring a host up (Linux: no
+  ah-fs-snapshots daemon reachable; Windows: the WinFsp host helper is not
+  discoverable), AgentHarborFS now scores 0 instead of a "baseline" 5. Score 0
+  is what the selector treats as unusable (~select_best_index~ takes only a
+  score above 0), so ~--fs-snapshots auto~ falls through to the next capable
+  provider, or to none, as the spec requires; an explicit
+  ~--fs-snapshots agentharborfs~ is now refused at once by
+  ~provider_for_kind~ with the probe's notes, instead of failing later in the
+  FUSE mount. The 5 was meant to sit below Git's 10, which it does only in a
+  Git repository; in any other directory every other provider scored 0 and the
+  5 won.
+
+  Test: ~agentharborfs::tests::an_unstartable_host_scores_zero_so_auto_never_selects_it~
+  (Linux) points the daemon socket at a path that does not exist and probes a
+  fresh directory: score 0, with the "daemon is not running" note. It fails
+  before this change (score 5) and passes after. The Windows branch is changed
+  the same way and not run here.

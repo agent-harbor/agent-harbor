@@ -364,13 +364,13 @@
     - [X] Anti-halting (=live_anti_halting.rs:1341=) sleeps to its next deadline while no command runs; the fusion flush (=record.rs:13446=) is armed only while something is pending. (Done as: the flush runs every second while there was an event in the last 30 s, a tracker deadline stands, or exactly at a Codex settle deadline, and every 5 s otherwise; it is never off, because the watcher threads that fill the state feed and the attribution log tell the loop nothing.)
 
     - [X] (3b, =ra-idle-floor=) The recorder's injection offer follows the daemon's queue wait (RA-M7a's =tui-inject= route); the 500 ms poll stays as the fallback when the session has no daemon token, the daemon refuses or does not support the wait, or it is away.
-    - [ ] (RA-M4b, =ra-idle-floor=, after RA-M3 and RA-M11 land) The 1 Hz relay heartbeat is gone: the recorder loop is marked parked while it waits and the watchdog flags a stall only when it is not (one mechanism around the loop's =select!=, so a branch added later cannot miss it); the account tick is a deadline (=AccountModel::next_look=, RA-M3/RA-M11); the test below asserts its target of 2 a second.
+    - [X] (RA-M4b, =ra-idle-floor=, after RA-M3 and RA-M11 land; done as: the loop parks before its =select!= (=unparked_select!= in =record.rs= unparks at the start of every branch body), the watchdog sleeps on a gate while it is parked; the account row sleeps to =AccountModel::next_look= and wakes on =answers().arrived()=; measured 2.83 a second, test budget 4.5, target 2 not yet met: the watchdog's two wakes per loop event, the 5 s fusion flush and the 15 s checkpoint heartbeat remain; a poll of a branch future that blocks the thread inside the =select!= is not seen as a stall) The 1 Hz relay heartbeat is gone: the recorder loop is marked parked while it waits and the watchdog flags a stall only when it is not (one mechanism around the loop's =select!=, so a branch added later cannot miss it); the account tick is a deadline (=AccountModel::next_look=, RA-M3/RA-M11); the test below asserts its target of 2 a second.
 
     Measured (bench method, one idle =ah claude= wrapper around the stand-in agent, isolated home, the same probe on the merge base and on this branch): 28.6 wakeups/s before (ah-worker 12.4, ah-main 5.6, relay watchdog 4.0, background control 4.0, worker 2.4); 5.4 to 6.1 after. What is left: one aligned 1 Hz wake of the loop (the relay beat and the account tick, about 4 context switches a wake: timer worker, =ah-main=, parking) and the 15 s checkpoint heartbeat. The two bench tables are in the commit message of =1c3cacafdc=.
 
 *** Verification
     - test_name: an_idle_wrapper_has_no_periodic_wakeups_of_its_own
-      description: An `ah claude` wrapper around a stand-in agent, idle for 60 s, wakes fewer than 2 times a second in total, excluding R3's poll while it is still there (counted per thread from /proc/<pid>/task/*/status). INTERIM: the test asserts 9 a second today (measured 5.4 to 7.5 under load, 28.6 before RA-M4) and holds the gain; RA-M4b tightens it to 2.
+      description: An `ah claude` wrapper around a stand-in agent, idle for 60 s, wakes fewer than 2 times a second in total, excluding R3's poll while it is still there (counted per thread from /proc/<pid>/task/*/status). INTERIM: the test asserts 4.5 a second today (measured 2.83 after RA-M4b, 5.95 after RA-M4, 28.6 before) and holds the gain; the remaining watchdog, fusion and checkpoint wakes bring it to 2.
       status: pending
     - test_name: a_safety_prompt_is_still_recognized_after_an_idle_hour
       description: A stand-in agent prints a safety prompt after a long idle period (the clock advanced in the test); the recognizer reports it within its deadline.
@@ -537,7 +537,7 @@
       description: A proxy writes the file itself only when no daemon was reached or it declined as version skew; a typed refusal opens no writable pool, and a host launch whose daemon refused the limit-ingest mint records no limits.
       status: passed
       note: =llm-api-proxy daemon_access::a_refusal_from_a_daemon_that_answers_opens_no_writable_pool= (the three non-skew refusals open nothing, the five skew kinds fall back and write), =ah-cli a_host_launch_records_through_the_daemon_and_falls_back_to_the_database= (refused records nothing), =ah-server session_capability=.
-    - test_name: ra_m7b_bench_on_xps_nixos
+    - test_name: bench_ra_m7b_opens_and_idle_cost_against_s4
       description: RA-M7b on xps-nixos, 2026-11-27, =ah-release= built at 4547be4deaad (=i125j7wa=) against 73d4702ccb4a
       (S4, =138fnfzh=), every process of each run from the binary under test (=ah-redundancy-audit=).
       Opens: =driver.sh 2= run under =strace -f -e openat= (=ptrace_scope= 1 allows only descendants), 16 minutes.
@@ -767,6 +767,6 @@
         - =Retry-After: 20= is honoured.
         The existing refusal, reset and logging tests pass against the new rules.
       status: passed
-    - test_name: ra_m11_production_peak_after_a_hub_restart
+    - test_name: production_peak_of_account_limits_and_usage_stream_connections
       description: the peak per second of =GET /api/v1/account-limits= and of usage-stream connections (=GET /api/v1/sessions/{id}/events= from wrappers), in the minute after a hub restart, before and after the pin carrying this. Both come from the hub's access log. Before: 452 account-limits requests in the first 70 s at 09:16 on 2026-11-27. The steady rate (about 600/min) is expected to stay the same until RA-M3: a wrapper still polls about every 30 s. A flat steady rate is therefore not a failure of this milestone; the peak after a restart is what it changes.
       status: pending (measured after the first hub restart under a wrapper pin carrying =5f822117850c=)

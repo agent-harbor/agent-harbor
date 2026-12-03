@@ -324,6 +324,53 @@ progress)").
   pointer); a parity test that the home page and the task-details page render
   the same sidebar DOM for the same services.
 
+**How the tree stays current** (_amendment from OBS-M16, the operator's
+request-volume review, 2026-12-01; proposed_). The review found the sidebar
+re-reading `GET /api/v1/manager/conversations`, `GET /api/v1/initiatives` and
+`GET /api/v1/sessions` every 5 s while visible (`HOME_POLL_MS`): 363 reads in
+ten minutes. The sidebar now follows the
+[session lifecycle feed](REST-Service/API.md#session-lifecycle-feed-federated-remote-daemon-m2):
+
+- The session list is read once when the sidebar is shown, and again on
+  `resync`. Each `lifecycle` frame is applied to the session rows in place,
+  through the tree that is reconciled by id, so scroll, focus and expansion
+  stay. A frame that names a session the tree does not hold is followed,
+  300 ms later and together with the others named meanwhile, by a read of that
+  one session (`GET /api/v1/sessions/{id}`) and one read of conversations and
+  initiatives, since the session may belong to a plan or a conversation's fork.
+  More than 20 such sessions at once re-read the list instead.
+- Conversations and initiatives have no feed. They are read on the shared
+  backed-off poll at its slow rates: every 15 s while shown (`POLL_IDLE_MS`),
+  and a tick every 30 s while hidden (`POLL_HIDDEN_MS`) that reads nothing.
+- When the feed is unavailable (501 from a server that keeps no journal, a
+  refusal, a network error, a stream that drops and cannot be reopened), the
+  sessions join that slow poll. The feed is retried meanwhile, with a doubling
+  delay with 20 % jitter: from 2 s to 60 s, or from 60 s to 10 min after a
+  501 answer. A stream that had been up for 30 s and drops is reopened after
+  1 s, from its cursor, and the sessions are not polled meanwhile.
+- A hidden tab reads nothing, as before. Its stream stays open and its frames
+  are applied; a stream dropped while hidden is reopened from its cursor when
+  a tab is shown again, and the reads that waited (a `resync`, a session to
+  look up) run then.
+- Browsers allow about six HTTP/1.1 connections per origin across all tabs,
+  and a hub reached over plain HTTP (a local daemon, a load balancer without
+  TLS) speaks HTTP/1.1. So one tab of the browser holds the stream and relays
+  its frames to the others on a `BroadcastChannel`. The owner is elected with
+  a Web Lock; when it closes, the next tab takes the lock and reconnects from
+  the last relayed cursor. A browser without Web Locks or `BroadcastChannel`
+  opens one stream per tab.
+
+In ten minutes, shown, the sidebar now sends 41 reads of conversations, 41 of
+initiatives and 1 of the session list with the feed up (plus one session read
+per new session), and 41 of each with the feed down.
+
+- _Observed by:_ `components/sidebar/__tests__/sidebar-request-budget.test.ts`
+  (the requests over ten minutes on a fake clock, with the feed up, down and
+  absent, and while hidden); `lib/__tests__/session-lifecycle-feed.test.ts` (the
+  retry, the resume cursor, and the cross-tab owner and relay); the
+  `LiveLifecycle` story and a View test where a session appears, changes
+  status and ends from the stand-in feed's frames.
+
 <a id="whome-areq3-a-full-screen-button-expands-the-sidebar-into-the-current-dashboard-page"></a>
 
 ### WHOME-AREQ3: Widening a sidebar reflows it; a double click on its toggle maximizes it

@@ -2641,10 +2641,38 @@ compaction delivers each record once, live.
     restarted proxy continues each capture session from the stored number. A
     crash between two writes can make the proxy reuse numbers it had already
     given; the reader handles that as below.
+  - **The counters are bounded.** The proxy forgets a capture session's
+    counter 24 hours after the session's last record (the hub's binding
+    lifetime) or, past 4096 sessions, the one that numbered a record least
+    recently. A forgotten session that produces another record numbers it
+    from 1 again, which the reader sees as a `seq` going backwards and marks
+    partial (below); so does an unusable `usage-seq.json`, which is logged and
+    removed. (Manager decision, 2026-12-02.)
+  - **Every drop has a counted reason.** `backlog_file` counts each malformed
+    item of a backlog file read at start, and one for a backlog file that
+    cannot be used at all, whose item count is unknown.
   - **A re-post keeps its numbers.** A re-posted record carries the `seq` it was
     stamped with: a backlog re-post, a re-post after a proxy restart, and the
     re-post of each half of a batch the proxy splits after a `400`
     (`llm_usage_item_invalid`; see REST-Service/API.md).
+  - **A refused post.** For a `400` with the code `llm_usage_item_invalid` the
+    proxy splits the batch in halves and posts each again, until the refused
+    item is alone; it drops that item and counts it `refused`. A `400` with
+    another code is final: the batch is dropped and each item counted
+    `refused`. On every answer other than `2xx` the proxy logs the status and
+    the body's `code` (else its problem `type`), title and detail, at most 512
+    bytes, and never a record.
+  - **A hub that does not take `seq` yet.** A `400` without a `code` member is
+    what a hub built before `seq` answers to a batch carrying it. The proxy
+    posts that batch once more with no `seq` on any item. If the hub takes it,
+    the proxy logs a warning once and sends no `seq` for the rest of its
+    process lifetime (its readers then see no numbers, as before `seq`); if it
+    is still refused, the batch is dropped and its items counted `refused`.
+    (Manager decision, 2026-12-02: no record is lost on a mixed rollout.)
+  - **Rollout: the hub first.** A hub that takes `seq` (it accepts the field
+    and answers an item error with its code and index) is deployed before the
+    proxies that send it; both go in one pin. The previous rule keeps a proxy
+    that reaches an older hub from losing records, at the cost of the numbers.
   - **The hub** stores and forwards `seq` with the record and keeps no other
     state for it.
   - **The reader**, per capture session:
