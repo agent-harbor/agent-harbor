@@ -1,6 +1,6 @@
 ---
 name: contract-intake
-description: Take in counterparty MSAs, DPAs and NDAs from PandaDoc and DocuSign and diff each clause by clause against the commercial-terms playbook, through the docusign-pandadoc-legal connector, and propose PandaDoc documents from templates and sends for signature for approval. Use when a legal task involves a contract in e-signature intake, a redline against the playbook, or a contract to draft or send.
+description: Take in counterparty MSAs, DPAs and NDAs from PandaDoc and DocuSign and diff each clause by clause against the commercial-terms playbook, through the docusign-pandadoc-legal connector, and propose PandaDoc documents and DocuSign draft envelopes from templates, and sends for signature, for approval. Use when a legal task involves a contract in e-signature intake, a redline against the playbook, or a contract to draft or send.
 ---
 
 # Contract intake
@@ -40,12 +40,14 @@ clauses, so the note says the body is missing and gives no clause verdict.
 
 ## Propose
 
-A contract reaches PandaDoc only through a person's approval:
+A contract reaches PandaDoc or DocuSign only through a person's approval:
 
-| Change                                      | Tool                                      |
-| ------------------------------------------- | ----------------------------------------- |
-| Create a document from an approved template | `pandadoc.documents.create_from_template` |
-| Send a draft document for signature         | `pandadoc.documents.send`                 |
+| Change                                           | Tool                                      |
+| ------------------------------------------------ | ----------------------------------------- |
+| Create a document from an approved template      | `pandadoc.documents.create_from_template` |
+| Send a draft document for signature              | `pandadoc.documents.send`                 |
+| Create a DocuSign draft envelope from a template | `docusign.envelopes.create_draft`         |
+| Send a DocuSign draft envelope for signature     | `docusign.envelopes.send`                 |
 
 `pandadoc.documents.create_from_template` takes `template_id`, `name` (1 to
 255 characters) and `recipients` (1 to 50 entries
@@ -61,12 +63,22 @@ recipients; there is no silent send. PandaDoc sends only a document in
 `draft`, so read `pandadoc.documents.details` first and propose a send only
 for a `draft` document. A template with an approval workflow answers the
 send with `waiting_approval`: once it is approved in PandaDoc, propose the
-send again. Nothing can be deleted, and DocuSign envelopes cannot be drafted
-or sent yet.
+send again. Nothing can be deleted.
 
-**How a write is held.** Calling either tool returns
+`docusign.envelopes.create_draft` takes `account_id`, `template_id`,
+`email_subject` (at most 100 characters, DocuSign's limit), an optional
+`email_blurb` (at most 10000) and `template_roles` (1 to 50 entries
+`{role_name, name, email}`, each role named once). It saves a draft
+envelope (status `created`) and sends nothing to anyone.
+`docusign.envelopes.send` takes `account_id` and `envelope_id`, and sends
+only an envelope still in `created`; any other status is an error and
+nothing is written. DocuSign is not reachable yet, so an approved DocuSign
+write fails without sending anything: propose one only when the task asks
+for DocuSign.
+
+**How a write is held.** Calling any of these tools returns
 `{"status": "proposal_queued", "proposal_id": …, "artifact_path": …}` at
-once, and nothing has reached PandaDoc. A draft is a `contracts.draft`
+once, and nothing has reached PandaDoc or DocuSign. A draft is a `contracts.draft`
 request and a send a `contracts.send` request, both decided under
 `legal.approve`; the file is under
 `departments/legal/outbox/contract-drafts/` or
