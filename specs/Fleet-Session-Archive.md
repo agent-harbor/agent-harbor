@@ -1417,7 +1417,10 @@ n / (n + 1.2)) / 8`, in `[0, 1)`, so occurrences never lift a session past a
     user's tenant-scoped pseudonym; a read that cannot be recorded is not
     served.
 - **CLI.** `ah search --sessions <query>` (options `--server <name|url>`,
-  `--agent`, `--limit`, `--format text|table|json`) asks one server (the one
+  `--agent`, `--limit`, `--format text|table|json|jsonl`, `--count`,
+  `--ids-only`; the query in the session-search language, read by the
+  client first and refused when the server cannot serve an operator:
+  Hub-Synced-Session-Search.md, "The CLI (HSS3)") asks one server (the one
   `--server` names, else this machine's daemon) and prints a table, one row
   per hit (score, session, agent, kind `harbor` for a session the server
   holds or `native` for one found in place, origin, update time, title)

@@ -7,6 +7,7 @@
 //! normalized shape, with positions in Unicode scalar values. No mocks: the
 //! parser is a pure function and the fixture is the shared file itself.
 
+use std::io::Write as _;
 use std::path::PathBuf;
 
 use ah_search_query::{ParsedQuery, Term, TermKind, char_offset, parse};
@@ -67,7 +68,9 @@ fn conformance_fixtures_parse_as_expected() {
     let cases = fixture["cases"].as_array().expect("a cases array");
     assert!(cases.len() > 50, "the fixtures hold {} cases", cases.len());
     let mut failures = Vec::new();
+    let mut checked = 0_usize;
     for case in cases {
+        checked += 1;
         let query = case["query"].as_str().expect("a query");
         let expected = case["terms"].as_array().expect("terms");
         let actual = normalized(query, &parse(query));
@@ -79,6 +82,9 @@ fn conformance_fixtures_parse_as_expected() {
             ));
         }
     }
+    // Every case was compared; the count is printed so a run's output shows
+    // how many fixtures it checked (`--success-output final`).
+    let _ = writeln!(std::io::stdout(), "checked {checked} conformance cases");
     assert!(
         failures.is_empty(),
         "{} cases differ:\n{}",
