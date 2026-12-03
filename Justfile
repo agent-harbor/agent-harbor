@@ -347,6 +347,32 @@ CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
   CARGO_BUILD_PARITY_BINARIES + " " + \
   CARGO_BUILD_LLM_API_PROXY
 
+# The platform submodule's crates are path dependencies of this workspace's
+# crates (`ah-rest-server` and others reference ../../platform/crates/...), so
+# Cargo pulls them in as MEMBERS here even though Cargo.toml never names them —
+# `cargo metadata --no-deps` lists 4 of the platform's 6 crates among our 231.
+# A `--workspace` run therefore executes their tests, and `just test-rust` then
+# runs the very same tests AGAIN in the platform leg: 1140 duplicated tests,
+# 4.5% of this leg.
+#
+# Both legs wrap in scripts/with-ephemeral-postgres.sh, so this is two genuine
+# runs of the same tests, not one real and one skipped. The saving is therefore
+# duplication only: these crates keep full coverage in the leg that owns them.
+#
+# NOT listed: ah-platform-access-point and ah-platform-analytics. Nothing here
+# path-depends on them, so they never entered this workspace and are already
+# platform-leg-only.
+#
+# CONSEQUENCE: with AH_SKIP_PLATFORM_TESTS=1 these crates are covered by NEITHER
+# leg, and that is real coverage lost, not vacuous. Accepted deliberately — the
+# flag documents itself as "run only this workspace" and these crates are the
+# platform's workspace — but run `just test-platform` if you need them.
+RUST_TEST_EXCLUDES_SHARED_PLATFORM_CRATES := \
+  "--exclude ah-auth " + \
+  "--exclude ah-billing " + \
+  "--exclude ah-platform-api " + \
+  "--exclude ah-vault-sync"
+
 # Windows test exclusions:
 # - unified-e2e requires Mutagen and full E2E infrastructure not yet available on Windows.
 #
@@ -356,7 +382,8 @@ CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
 # tab, render, and vt100 terminal-state logic.
 RUST_TEST_EXCLUDES_WINDOWS := \
   "--exclude unified-e2e " + \
-  "--exclude cgroup-enforcement-tests"
+  "--exclude cgroup-enforcement-tests " + \
+  RUST_TEST_EXCLUDES_SHARED_PLATFORM_CRATES
 
 # macOS FUSE package exclusions
 # These packages depend on the `fuser` crate which requires macFUSE (an external dependency).
@@ -369,13 +396,15 @@ RUST_TEST_EXCLUDES_MACOS := \
   "--exclude agentharborfs-fuse " + \
   "--exclude agentharborfs-fuse-host " + \
   "--exclude agentharborfs-fuse-stress --exclude loop-driver-poc --exclude ah-fs-snapshots " + \
-  "--exclude cgroup-enforcement-tests"
+  "--exclude cgroup-enforcement-tests " + \
+  RUST_TEST_EXCLUDES_SHARED_PLATFORM_CRATES
 
 # Linux FUSE package exclusions
 # agentharborfs-fuse-host must be excluded to prevent nextest from recompiling it without
 # the `fuse` feature, which would overwrite the binary built by build-fuse-test-binaries.
 RUST_TEST_EXCLUDES_LINUX := \
-  "--exclude agentharborfs-fuse-host"
+  "--exclude agentharborfs-fuse-host " + \
+  RUST_TEST_EXCLUDES_SHARED_PLATFORM_CRATES
 
 # Limit parallel build jobs on Windows to avoid rustc/LLVM OOM.
 # Large test binaries (acp-client-runs-scenario, ah-rest-server) can each
