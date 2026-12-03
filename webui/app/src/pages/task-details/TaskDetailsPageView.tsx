@@ -57,10 +57,8 @@ import {
   createSessionPriority,
 } from '../../components/task-details/TaskPriorityLight';
 import { TaskProgressViewer } from '@agent-harbor/webui-shared/components/task-details/TaskProgressViewer';
-import {
-  PageTopBar,
-  TopBarSearch,
-} from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import { SessionSearchBox } from '@agent-harbor/webui-shared/components/task-details/SessionSearchBox';
 import {
   PageStatusBar,
   StatusBarDivider,
@@ -357,8 +355,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     handleHealthChipActivate,
     handleLoadFullFile,
     handleOpenFileLink,
-    searchCompletions,
-    openSearchCompletion,
+    searchSources,
+    searchValues,
+    openSearchHit,
     handleOpenTerminalFileLink,
     handleOpenTerminalSession,
     terminalLinkResolver,
@@ -451,7 +450,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     timelineSeek,
     upgradeState,
     workspaceName,
-    workspacePath,
     branchName,
     branchCopy,
     copyBranchName,
@@ -1368,16 +1366,16 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           }
           actions={
             <>
-              {/* The "Search specs, tasks, sessions…" box of the April design
-                  (⌘K / Ctrl+K); its completions drop down under it as the
-                  operator types (the operator, 2026-11-19). */}
-              <TopBarSearch
-                complete={searchCompletions}
-                onSelect={openSearchCompletion}
-                disabled={!workspacePath()}
-                bindShortcut={active()}
-                {...(workspacePath() ? {} : { title: 'No workspace path available' })}
-                testId="semantic-search-toggle"
+              {/* The top bar's search box (specs/Hub-Synced-Session-Search.md,
+                  HSS4): the hub's sessions and the workspace's documents, the
+                  `?` filter language, Ctrl/⌘+K and Ctrl/⌘+Shift+K; its hits
+                  drop down under it (the operator, 2026-11-19: no modal). */}
+              <SessionSearchBox
+                sources={searchSources()}
+                {...(searchValues ? { values: searchValues } : {})}
+                navigate={openSearchHit}
+                bindShortcuts={active()}
+                testId="session-search"
               />
             </>
           }
