@@ -4303,6 +4303,57 @@ naming the connector, in two cases, and runs no connector in either:
 
 A launch never runs a connector without a session.
 
+**How the launch asks, and how long the session lives** (agent-proposed,
+`approval: pending`, found while building slice 8). The launch reuses the
+request the daemon already serves for a foreground launch's session row
+(the launch registration over its control socket, [Account Limits
+Dashboard](Account-Limits-Dashboard.md)) and adds no new one. Since the
+daemon writes that row on a best-effort basis, the launch then asks the
+daemon for the row's state, and counts the session as registered only when
+the daemon holds it `running`. The launch does not write the row itself
+when no daemon answers: a row written beside a daemon that is not running
+is not one the daemon's server holds. The session lasts as long as the
+launch. When the launch ends, it settles the row through the same daemon: as succeeded
+once the agent started, and as failed when the launch was refused or the
+agent never started. A daemon that is gone by then settles the row at its next
+start, like any `running` row whose launcher is gone.
+
+**Which workspace's policy the registered session reads** (open question,
+`approval: pending`, found while building slice 8). The daemon records the
+launch's directory as the session's workspace path. A session's policy,
+however, is the policy of its catalog workspace (`ws_<ULID>`), or the tenant
+default when it has none (APR-AREQ11). Nothing today ties a directory to a
+catalog workspace, so the registered session reads the tenant default. Take
+a developer who runs `ah agent start --with quickbooks-ledger` in a checkout
+of the finance repo, where the admin has made `ledger.read` `approval` for
+the finance workspace and left the tenant default at `unattended`:
+
+- (a) the tenant default: the launch's reads run unattended, though the same
+  agent started from the finance workspace's page would have its reads held.
+  This is what the code does today.
+- (b) the daemon matches the directory to the catalog workspace that has
+  enrolled that checkout's repository, and registers the session in it. The
+  reads are held as on the workspace's page. A directory that matches no
+  workspace falls back to the tenant default.
+- (c) as (b), but a launch whose directory matches no catalog workspace is
+  refused, naming the connector. No directory launch then reads the tenant
+  default by accident.
+
+**Whether the agent itself runs in the registered session** (open question,
+`approval: pending`, found while building slice 8). Today only the gateways
+receive the registered id, as `--session`. The agent's own process gets no
+`AH_SESSION_ID`, so its recording, its sub-session reports and the session
+row each stand alone. The developer in the example above sees two entries
+for one run: the connector session, and the recording the direct launch
+registers.
+
+- (a) only the gateways: one launch shows as two entries, and the agent's
+  sub-sessions are not tied to the session whose policy holds their calls.
+- (b) the agent runs in the registered session (its `AH_SESSION_ID`). The
+  run shows as one session, and its recording and sub-sessions attach to the
+  row the policy is read for. A direct launch with a connector then
+  registers its recording in that row, not separately.
+
 This changed two approved sentences of decision B (§ Approved sentences this
 section changed).
 
