@@ -162,6 +162,13 @@ describe('TaskDetailsPageView over fake services', () => {
       expect(title.className).not.toContain('truncate');
       expect(title.getAttribute('title')).toContain('nixos-ci-bare-001:oauth2');
       expect(title.getAttribute('title')).toContain('Implement OAuth2 authentication');
+      // The tooltip's host and old title are the title's accessible description
+      // too, for keyboard, touch and screen-reader users.
+      const describedBy = title.getAttribute('aria-describedby');
+      expect(describedBy).toBeTruthy();
+      const description = document.getElementById(describedBy!)!.textContent;
+      expect(description).toContain('nixos-ci-bare-001:oauth2');
+      expect(description).toContain('Implement OAuth2 authentication');
     });
     // The header's title is the full handle.
     expect(within(header).getByTestId('session-breadcrumbs').textContent).toContain(

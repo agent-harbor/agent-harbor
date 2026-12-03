@@ -3039,6 +3039,17 @@ scope always a host.
   one. `GET /tasks/{id}/sessions` does not carry `handle` yet, so on a task
   route only the focused session's row shows it; on a standalone session route,
   whose graph is built from `GET /sessions`, every row does.
+- _Renames while the sidebar is open (open, 2026-12-03):_ the sidebar reads
+  the sessions once and then follows the lifecycle feed (OBS-M16). A
+  lifecycle frame carries the session's `handle` (FES-M2), but the server
+  sends a frame only when a session's status changes, so a rename sends none,
+  and the row keeps the handle it read. A session renamed after the sidebar's
+  read keeps its old name in its row until the next list read (a feed resync,
+  the slow poll while the feed is down, or a reload). The cards, the task page
+  and the inbox read the session again and show the new name. The follow-up
+  sends a frame when a session's handle changes (`PATCH /api/v1/sessions/{id}`
+  and the hub following a daemon's rename, SH-AREQ8) and has the row take the
+  frame's handle when it carries one (agent-upgrades and ux-home, 2026-12-03).
 - _Search (not built):_ the sidebar search matching a handle (a substring of the
   display, or a `handle:` filter of the history query) needs the history query
   to know the field; it is open.

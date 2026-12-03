@@ -143,6 +143,13 @@ function Row(props: {
   title: string;
   /** The title's tooltip, when it says more than the title (default: the title). */
   tooltip?: string;
+  /**
+   * What the tooltip adds to the title, as the title's accessible description
+   * (`aria-describedby`): a tooltip reaches only a pointer, so keyboard, touch
+   * and screen-reader users get the host and the old title of a named session
+   * this way.
+   */
+  description?: string;
   depth?: number;
   selected?: boolean;
   /** A collapsed row whose hidden sessions hold the selection. */
@@ -195,11 +202,19 @@ function Row(props: {
           }`}
           title={props.tooltip ?? props.title}
           aria-current={props.selected ? 'page' : undefined}
+          aria-describedby={props.description ? `sidebar-row-desc-${props.id}` : undefined}
           data-row-title
           onClick={() => props.onOpen()}
         >
           {props.title}
         </button>
+        <Show when={props.description}>
+          {description => (
+            <span id={`sidebar-row-desc-${props.id}`} class="sr-only">
+              {description()}
+            </span>
+          )}
+        </Show>
         {props.trailing}
       </div>
       {props.second}
@@ -385,6 +400,7 @@ function SessionRow(props: {
         id={props.node.id}
         title={title()}
         tooltip={tooltip()}
+        {...(named() ? { description: tooltip() } : {})}
         depth={props.depth}
         mono
         wrap={named() !== undefined}
