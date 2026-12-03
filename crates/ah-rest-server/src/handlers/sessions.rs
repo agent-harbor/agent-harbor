@@ -11368,12 +11368,14 @@ pub async fn update_session(
         }
         // SH-AREQ8 under SH-AREQ5: a held name is a conflict naming its
         // holder, an ended session cannot be renamed.
-        crate::session_handles::rename(&state.db, &tenant_ctx, &session_id, &name)
+        let binding = crate::session_handles::rename(&state.db, &tenant_ctx, &session_id, &name)
             .await
             .map_err(ServerError::Database)?;
         // The sessions' lists and the inbox read the handle per request; the
-        // ingest facts of the session cache its row.
+        // ingest facts of the session cache its row; a follower of the
+        // lifecycle feed learns the new name from a frame.
         crate::ingest_facts::invalidate(&state, &session_id);
+        crate::session_handles::announce_rename(&state, &session_id, &binding);
     }
     let Some(priority) = request.priority else {
         return Ok(Json(renamed_view(&state, &tenant_ctx, &session_id).await?));

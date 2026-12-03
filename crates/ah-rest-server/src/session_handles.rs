@@ -266,19 +266,19 @@ pub async fn rename(
 /// free in that name's scope: a superseded session never takes a name back
 /// (SH-AREQ5), and a name another live session holds here is not taken over,
 /// as a first registration's is not. In both cases the session keeps the
-/// name it has, and the registration's answer carries that one. Returns
-/// whether the name changed.
+/// name it has, and the registration's answer carries that one. Returns the
+/// session's new binding when the name changed, `None` when it did not.
 pub async fn follow_registered_name(
     conn: &mut sqlx::AnyConnection,
     org_id: &str,
     session_id: &str,
     name: &SessionName,
-) -> ah_local_db::Result<bool> {
+) -> ah_local_db::Result<Option<HandleBinding>> {
     let Some(current) = SessionHandles::current_for(conn, org_id, session_id).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     if current.handle.name == *name || !current.holder_live {
-        return Ok(false);
+        return Ok(None);
     }
     // Under a savepoint: a refusal the store reaches after releasing the old
     // name (a claim racing in) is rolled back to it, so the registration's
@@ -286,15 +286,27 @@ pub async fn follow_registered_name(
     // without a name.
     let mut savepoint = sqlx::Connection::begin(&mut *conn).await?;
     match SessionHandles::rename_on(savepoint.as_mut(), org_id, session_id, name, false).await {
-        Ok(_) => {
+        Ok(binding) => {
             savepoint.commit().await?;
-            Ok(true)
+            Ok(Some(binding))
         }
         Err(ah_local_db::Error::SessionNameHeld { .. } | ah_local_db::Error::Conflict(_)) => {
             savepoint.rollback().await?;
-            Ok(false)
+            Ok(None)
         }
         Err(error) => Err(error),
+    }
+}
+
+/// Announce a rename on the lifecycle feed (SH-AREQ8, WSID-AREQ1): a
+/// follower's session list, the WebUI sidebar among them, reads the sessions
+/// once and then follows the feed (OBS-M16), so without a frame a renamed
+/// session would keep its old name there until the next resync. Call it after
+/// the rename's transaction committed. A server without a lifecycle journal,
+/// or a session the journal has not published as active, announces nothing.
+pub fn announce_rename(state: &AppState, session_id: &str, binding: &HandleBinding) {
+    if let Some(journal) = state.session_store.session_lifecycle() {
+        journal.handle_changed(session_id, SessionHandleView::of(&binding.handle));
     }
 }
 
