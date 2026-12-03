@@ -452,19 +452,20 @@ impl AcpForkHost {
         // Every update the agent sent before its response is already queued:
         // the peer reads stdout in order and broadcasts notifications before
         // it completes the response that follows them.
-        let mut chunks = drain_matching(&mut updates, |message| {
-            agent_message_text(message, session_id).map(str::to_string)
+        let mut turn = drain_matching(&mut updates, |message| {
+            session_update_of(message, session_id).cloned()
         })?;
         if let Some(quiet) = self.late_update_quiet {
             let cap = Instant::now() + self.request_timeout;
-            chunks.extend(collect_late_agent_text(&mut updates, session_id, quiet, cap).await?);
+            turn.extend(collect_late_updates(&mut updates, session_id, quiet, cap).await?);
         }
         Ok(TurnOutcome {
-            text: chunks.concat(),
+            text: turn.iter().filter_map(agent_message_chunk_text).collect(),
             stop_reason: result.get("stopReason").and_then(Value::as_str).map(str::to_string),
             turn_id: None,
             started_at,
             finished_at,
+            updates: turn,
         })
     }
 
@@ -591,10 +592,8 @@ pub async fn probe_acp_session_fork(
     }
 }
 
-/// The text of `message` when it is an `agent_message_chunk` update of
-/// `session_id`.
-fn agent_message_text<'a>(message: &'a Value, session_id: &str) -> Option<&'a str> {
-    let update = session_update_of(message, session_id)?;
+/// The text of an `agent_message_chunk` update.
+fn agent_message_chunk_text(update: &Value) -> Option<&str> {
     if update.get("sessionUpdate").and_then(Value::as_str) != Some("agent_message_chunk") {
         return None;
     }
@@ -613,40 +612,38 @@ fn session_update_of<'a>(message: &'a Value, session_id: &str) -> Option<&'a Val
     params.get("update")
 }
 
-/// The reply text of `session_id` that arrives after its `session/prompt`
+/// The updates of `session_id` that arrive after its `session/prompt`
 /// response, from an agent that relays updates out of band (see the module
-/// documentation): every `agent_message_chunk` of the session until the
-/// session has sent nothing for `quiet`, or until `cap`.
+/// documentation): every update of the session until the session has sent
+/// nothing for `quiet`, or until `cap`.
 ///
 /// Any update of the session restarts the quiet window, since the agent's
 /// relay forwards a turn's updates of every kind in one ordered stream; other
 /// sessions' updates do not, because they say nothing about this session's
 /// backlog.
-async fn collect_late_agent_text(
+async fn collect_late_updates(
     updates: &mut broadcast::Receiver<Value>,
     session_id: &str,
     quiet: Duration,
     cap: Instant,
-) -> Result<Vec<String>> {
-    let mut chunks = Vec::new();
+) -> Result<Vec<Value>> {
+    let mut late = Vec::new();
     let mut silent_until = (Instant::now() + quiet).min(cap);
     loop {
         let message = match tokio::time::timeout_at(silent_until, updates.recv()).await {
-            Err(_elapsed) => return Ok(chunks),
+            Err(_elapsed) => return Ok(late),
             Ok(Ok(message)) => message,
             // The agent exited: nothing more can arrive.
-            Ok(Err(RecvError::Closed)) => return Ok(chunks),
+            Ok(Err(RecvError::Closed)) => return Ok(late),
             Ok(Err(RecvError::Lagged(skipped))) => {
                 bail!("lost {skipped} agent notifications while collecting a reply")
             }
         };
-        if session_update_of(&message, session_id).is_none() {
+        let Some(update) = session_update_of(&message, session_id) else {
             continue;
-        }
+        };
         silent_until = (Instant::now() + quiet).min(cap);
-        if let Some(text) = agent_message_text(&message, session_id) {
-            chunks.push(text.to_string());
-        }
+        late.push(update.clone());
     }
 }
 
@@ -801,6 +798,14 @@ done
         let outcome = host.prompt(&session, "PARENT-TURN-3").await?;
         assert_eq!(outcome.text, "PARENT-ANSWER-3");
         assert_eq!(outcome.stop_reason.as_deref(), Some("end_turn"));
+        // The turn's updates are its own session's, the late tail included,
+        // and not the other session's chunk sent between them.
+        let texts: Vec<&str> = outcome
+            .updates
+            .iter()
+            .filter_map(|update| update.pointer("/content/text")?.as_str())
+            .collect();
+        assert_eq!(texts, ["PARENT-", "ANSWER-3"]);
         shut_down_cleanly(&host).await?;
         Ok(())
     }
@@ -820,6 +825,7 @@ done
             let session = host.new_session(Path::new("/")).await?;
             let outcome = host.prompt(&session, "PARENT-TURN-3").await?;
             assert_eq!(outcome.text, "PARENT-", "{name} {version}");
+            assert_eq!(outcome.updates.len(), 1, "{name} {version}");
             shut_down_cleanly(&host).await?;
         }
         Ok(())

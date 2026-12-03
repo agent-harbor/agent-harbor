@@ -2364,7 +2364,9 @@ which we should have suitable UI."
   and whose relation to its parent is `fork`, the relation an imported fork
   carries ([Fleet-Session-Archive.md §3](Fleet-Session-Archive.md#3-import-flow),
   "Sub-agents and forks"). Its events are its own turn only: the evaluation's
-  prompt, the agent's updates and its turn end. The history it inherits is the
+  prompt, the agent's tool calls and their results (its ACP `tool_call` and
+  `tool_call_update` updates, converted as the server's ACP bridge converts
+  any agent's), its reply as one line, and its turn end. The history it inherits is the
   parent's, not replayed into it, so its reply is read from its events as any
   spawn's is (`ManagerSessionHost::events`), and the inbox and the activity
   state read it as any sub-session ([Session-Activity-States.md](Session-Activity-States.md)).

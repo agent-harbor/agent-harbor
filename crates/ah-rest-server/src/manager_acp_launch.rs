@@ -350,14 +350,12 @@ impl ManagerAcpAgent for AcpForkHostAgent {
         self.host.new_session(&self.cwd).await
     }
 
-    /// ☐ The turn's updates are not collected: `AcpForkHost::prompt` keeps
-    /// only the reply's text, so the recorder records the text and the end.
     async fn prompt(&self, session: &str, text: &str) -> anyhow::Result<AcpTurn> {
         let outcome = self.host.prompt(session, text).await?;
         Ok(AcpTurn {
             text: outcome.text,
             stop_reason: outcome.stop_reason,
-            updates: Vec::new(),
+            updates: outcome.updates,
         })
     }
 
@@ -444,13 +442,12 @@ impl ManagerAcpAgent for AgyForkAgent {
         self.host.new_session(&self.cwd).await
     }
 
-    /// ☐ The turn's updates are not collected, as for claude-code-acp.
     async fn prompt(&self, session: &str, text: &str) -> anyhow::Result<AcpTurn> {
         let outcome = self.host.prompt(session, text).await?;
         Ok(AcpTurn {
             text: outcome.text,
             stop_reason: outcome.stop_reason,
-            updates: Vec::new(),
+            updates: outcome.updates,
         })
     }
 
