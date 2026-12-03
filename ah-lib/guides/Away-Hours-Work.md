@@ -116,7 +116,9 @@ concurrency = "coalesce"
 When the operator keeps regular hours, a [scheduled task](../../specs/Scheduled-Tasks.md)
 is easier to read and predict: a cron in their timezone, `Forbid` concurrency,
 misfire `skip`. Make its first step check `GET /api/v1/fleet/away` and stop
-when the state is `inactive`, so a late evening costs one short run. Use a
+when the state is `inactive`, so a late evening costs one short run, and have
+it check again before each further item, so it stops when the operator
+returns ([Away-Hours.md § Stopping when the operator returns](../../specs/Fleet-Balance/Away-Hours.md#stopping-when-the-operator-returns)). Use a
 schedule for work that must happen at a time whatever the presence: a
 nightly full test run, a weekly dreaming session. Your tools are
 `manager.scheduled_task.*`; `parse_natural` turns "weekdays at 23:00 Berlin"
@@ -167,11 +169,12 @@ into a schedule for you to check.
 
 ### Stopping when the operator returns
 
-When the condition clears with `operator_returned`, stop starting work. A
-level-triggered binding does this itself; its `on-clear` chooses between
-draining (each session finishes its item and pauses, the default), pausing at
-once, or continuing work the operator wants finished. Do the same for work
-you started from your behavior file. The away work's review items enter the
+When the condition clears, away work starts nothing more; what counts as away
+work and how running sessions stop is in
+[Away-Hours.md § Stopping when the operator returns](../../specs/Fleet-Balance/Away-Hours.md#stopping-when-the-operator-returns).
+A level-triggered binding does this itself, and its `on-clear` chooses between
+draining (the default), pausing at once, or continuing. Do the same for work
+you started from your behavior file or a schedule. The away work's review items enter the
 inbox after what was already waiting.
 
 ### The morning report

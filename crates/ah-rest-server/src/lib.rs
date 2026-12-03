@@ -119,6 +119,7 @@ pub mod inbound_email;
 pub mod inbound_messages;
 pub mod inbox;
 pub mod inbox_claims;
+pub mod inbox_cursors;
 pub mod inbox_upkeep;
 pub mod ingest_facts;
 pub mod irc_inbound;
@@ -158,6 +159,7 @@ pub mod operation_execution;
 pub mod operation_registry;
 /// WA3b — the operations a session subset is composed of, through `ah`.
 pub mod subset_operations;
+pub(crate) mod unknown_sessions;
 /// The outbound address policy, moved to `ah-outbound-address` so the
 /// repository state fetcher shares it; re-exported under its old path.
 pub use ah_outbound_address as outbound_address;
@@ -189,6 +191,7 @@ pub mod pty_stream;
 pub mod quic_recording_ingest;
 /// RAR5: wakes sessions parked until their account's rate-limit reset.
 pub mod rate_limit_wake;
+pub mod recent_recordings;
 /// Live-Upgrades OD-5: the sessions a restarted daemon has not heard from yet.
 pub mod reconnect_window;
 pub mod recording_summaries;
@@ -215,6 +218,7 @@ pub mod services;
 pub mod session_credentials;
 pub mod session_deletion;
 pub mod session_delivery;
+pub(crate) mod session_event_cache;
 pub mod session_git;
 pub mod session_handles;
 pub mod session_index;

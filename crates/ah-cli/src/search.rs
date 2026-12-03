@@ -11,20 +11,28 @@
 //! endpoint only when a trusted scope names it (SI-AREQ6). Whenever it ranks
 //! by keywords alone although vectors were asked for, it says so on stderr,
 //! with the reason (SI-AREQ1).
+//!
+//! Inside a Reprobuild workspace it searches every repository of the
+//! workspace with one query, and names the repository of each result
+//! (SI-AREQ4, `specs/Semantic-Index.md` § Workspace Search).
 
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout/stderr
 
 use ah_config_types::semantic_index::{SemanticIndexLayer, resolve_semantic_index};
+use ah_process_output::ReliableOutput as _;
 use ah_semantic_index::settings::{ProcessSecrets, SearchSettings};
+use ah_semantic_index::workspace::{
+    Repository, WorkspaceIndex, WorkspaceReport, default_index_dir, index_file_name,
+    reindex_documents, scanner_config,
+};
 use ah_semantic_index::{
-    DocType, QueryOptions, QueryReport, RankedResult, SearchMode, SemanticIndex,
-    SqliteSemanticIndex,
-    scanner::{ScannerConfig, scan_documents},
+    DocType, EmbeddingProvider, FusionMethod, QueryOptions, QueryReport, RankedResult, SearchMode,
+    SemanticIndex, SqliteSemanticIndex, VectorCoverage, scanner::ScannerConfig,
 };
 use anyhow::Context as _;
 use clap::{Args, Subcommand, ValueEnum};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::config::ConfigResult;
 use crate::rest_cli::RestTargetArgs;
@@ -222,9 +230,10 @@ pub async fn run(args: &SearchArgs, repo_root: &Path, config: &ConfigResult) -> 
     for line in &settings.ignored {
         eprintln!("warning: {line}");
     }
+    let scope = SearchScope::of(repo_root);
     match &args.command {
         Some(SearchCommands::Reindex { stats, rebuild }) => {
-            run_reindex(repo_root, &settings, *stats, *rebuild).await
+            run_reindex(&scope, &settings, *stats, *rebuild).await
         }
         Some(SearchCommands::Refs { .. }) => {
             eprintln!("ah search refs: not yet implemented");
@@ -239,115 +248,266 @@ pub async fn run(args: &SearchArgs, repo_root: &Path, config: &ConfigResult) -> 
                 anyhow::bail!("Usage: ah search <QUERY>\n       ah search reindex");
             }
             let query = args.query.join(" ");
-            run_search(args, &query, repo_root, &settings).await
+            run_search(args, &query, &scope, &settings).await
         }
     }
 }
 
-/// The index of `repo_root`, opened with `settings`: its chunking, fusion
-/// weights and provider. A provider that cannot be built is returned as the
-/// reason instead, and the index works by keywords.
-async fn open_index(
-    repo_root: &Path,
+/// What a documentation search covers.
+pub enum SearchScope {
+    /// One repository, with its index at `db-path` under its root.
+    Repository(PathBuf),
+    /// Every repository of a Reprobuild workspace, each with its index in
+    /// the user cache.
+    Workspace {
+        root: PathBuf,
+        repositories: Vec<Repository>,
+    },
+}
+
+/// The file that marks the root of a Reprobuild workspace.
+const WORKSPACE_MARKER: &str = "repro-workspace.toml";
+
+impl SearchScope {
+    /// The scope of a search run at `start`: the workspace of the nearest
+    /// directory at or above it holding `repro-workspace.toml`, else the
+    /// repository at `start`. A workspace whose repositories cannot be
+    /// listed is searched as the repository at `start`, and that is said
+    /// on stderr.
+    pub fn of(start: &Path) -> Self {
+        let Some(root) = start.ancestors().find(|dir| dir.join(WORKSPACE_MARKER).is_file()) else {
+            return Self::Repository(start.to_path_buf());
+        };
+        match workspace_repositories(root) {
+            Ok(repositories) => Self::Workspace {
+                root: root.to_path_buf(),
+                repositories,
+            },
+            Err(why) => {
+                eprintln!("note: searching this repository only: {why}");
+                Self::Repository(start.to_path_buf())
+            }
+        }
+    }
+}
+
+/// The checked-out repositories of the workspace at `root`, as Reprobuild
+/// lists them (`repro ws repos list --enabled --json`). Reprobuild owns the
+/// workspace's membership, so its manifests are not read here.
+///
+/// # Errors
+///
+/// `repro` cannot be run or fails, its output is not the listing, or the
+/// listing has no checked-out repository.
+pub fn workspace_repositories(root: &Path) -> Result<Vec<Repository>, String> {
+    let output = std::process::Command::new("repro")
+        .args([
+            "ws",
+            "repos",
+            "list",
+            "--enabled",
+            "--json",
+            "--workspace-root",
+        ])
+        .arg(root)
+        .stdin(std::process::Stdio::null())
+        .reliable_output()
+        .map_err(|e| format!("cannot run `repro` to list the workspace's repositories: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "`repro ws repos list` failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    parse_repository_listing(&output.stdout, root)
+}
+
+/// The repositories of a `reprobuild.workspace-set-repos-list.v1` listing
+/// whose checkouts exist under `root`, in its order.
+///
+/// # Errors
+///
+/// The listing is not one, or has no checked-out repository.
+pub fn parse_repository_listing(json: &[u8], root: &Path) -> Result<Vec<Repository>, String> {
+    #[derive(serde::Deserialize)]
+    struct Listing {
+        repos: Vec<Entry>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        repo: String,
+        path: String,
+    }
+    let listing: Listing = serde_json::from_slice(json)
+        .map_err(|e| format!("`repro ws repos list` printed no listing: {e}"))?;
+    let repositories: Vec<Repository> = listing
+        .repos
+        .into_iter()
+        .map(|entry| Repository {
+            name: entry.repo,
+            root: root.join(entry.path),
+        })
+        .filter(|repository| repository.root.is_dir())
+        .collect();
+    if repositories.is_empty() {
+        return Err("the workspace lists no checked-out repository".into());
+    }
+    Ok(repositories)
+}
+
+/// The provider of `settings`, shared by every index of a search. A
+/// provider that cannot be built is returned as the reason instead, and the
+/// search works by keywords.
+fn build_provider(
     settings: &SearchSettings,
-) -> anyhow::Result<(SqliteSemanticIndex, Option<String>)> {
-    let db_path = repo_root.join(&settings.db_path);
+) -> (Option<Arc<dyn EmbeddingProvider>>, Option<String>) {
+    let mut unavailable = settings.embedding_unavailable.clone();
+    let provider = settings.embedding.as_ref().and_then(|embedding| match embedding.build() {
+        Ok(provider) => Some(Arc::from(provider)),
+        Err(e) => {
+            unavailable = Some(format!("the embedding provider could not start: {e}"));
+            None
+        }
+    });
+    (provider, unavailable)
+}
+
+/// The index at `db_path`, opened with `settings`' chunking and fusion and
+/// with `provider`.
+async fn open_index(
+    db_path: &Path,
+    settings: &SearchSettings,
+    provider: Option<&Arc<dyn EmbeddingProvider>>,
+) -> anyhow::Result<SqliteSemanticIndex> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut index = SqliteSemanticIndex::open(&db_path)
-        .await?
+    let mut index = SqliteSemanticIndex::open(db_path)
+        .await
+        .with_context(|| format!("opening the index {}", db_path.display()))?
         .with_chunking(settings.chunking)?
         .with_fusion_weights(settings.fusion)?;
-    let mut unavailable = settings.embedding_unavailable.clone();
-    if let Some(embedding) = &settings.embedding {
-        match embedding.build() {
-            Ok(provider) => index = index.with_embeddings(provider),
-            Err(e) => unavailable = Some(format!("the embedding provider could not start: {e}")),
+    if let Some(provider) = provider {
+        index = index.with_shared_embeddings(provider.clone());
+    }
+    Ok(index)
+}
+
+/// An index of a search, and what it is the index of.
+struct Member {
+    /// The repository's name; `None` outside a workspace.
+    label: Option<String>,
+    db_path: PathBuf,
+    /// The scan that fills it; `None` for the docsets' own index.
+    scan: Option<ScannerConfig>,
+}
+
+/// The name of the index of docset entries in a workspace.
+const DOCSETS_LABEL: &str = "docsets";
+
+/// The indexes of `scope`: the repository's, or each repository's and the
+/// docsets' of a workspace.
+fn members(scope: &SearchScope, settings: &SearchSettings) -> Vec<Member> {
+    match scope {
+        SearchScope::Repository(root) => vec![Member {
+            label: None,
+            db_path: root.join(&settings.db_path),
+            scan: Some(ScannerConfig::new(root)),
+        }],
+        SearchScope::Workspace { root, repositories } => {
+            let dir = default_index_dir();
+            repositories
+                .iter()
+                .map(|repository| Member {
+                    label: Some(repository.name.clone()),
+                    db_path: dir.join(index_file_name(&repository.name, &repository.root)),
+                    scan: Some(scanner_config(repository, repositories)),
+                })
+                .chain(std::iter::once(Member {
+                    label: Some(DOCSETS_LABEL.into()),
+                    db_path: dir.join(index_file_name(DOCSETS_LABEL, root)),
+                    scan: None,
+                }))
+                .collect()
         }
     }
-    Ok((index, unavailable))
 }
 
 async fn run_reindex(
-    repo_root: &Path,
+    scope: &SearchScope,
     settings: &SearchSettings,
     show_stats: bool,
     rebuild: bool,
 ) -> anyhow::Result<()> {
-    let db_path = repo_root.join(&settings.db_path);
-    if rebuild && db_path.exists() {
-        std::fs::remove_file(&db_path)?;
-    }
-    let (index, unavailable) = open_index(repo_root, settings).await?;
+    let (provider, unavailable) = build_provider(settings);
     if let Some(why) = &unavailable {
         eprintln!("keyword-only: {why}");
     }
-
-    // Re-index what changed (content or chunking), and drop what is gone.
-    let docs = scan_documents(&ScannerConfig::new(repo_root));
-    let mut changed = 0;
-    for doc in &docs {
-        changed += usize::from(index.update(&doc.meta, &doc.content).await?);
-    }
-    let present: HashSet<&str> = docs.iter().map(|d| d.meta.id.as_str()).collect();
-    let mut removed = 0;
-    for id in index.document_ids()? {
-        // Docset entries are not files of the scan; they are re-ingested below.
-        if !present.contains(id.as_str()) && !id.starts_with("docset:") {
-            index.remove(&id).await?;
-            removed += 1;
+    // Outside a workspace the docsets go into the repository's index.
+    let docsets_dir = std::env::var_os("DASHT_DOCSETS_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_dir());
+    for member in members(scope, settings) {
+        let prefix = member.label.as_deref().map(|l| format!("{l}: ")).unwrap_or_default();
+        let is_docsets = member.scan.is_none();
+        if is_docsets && docsets_dir.is_none() {
+            continue;
         }
-    }
-    eprintln!(
-        "Indexed {} documents ({changed} changed, {removed} removed).",
-        docs.len()
-    );
-
-    // Ingest docsets from DASHT_DOCSETS_DIR
-    if let Ok(docsets_dir) = std::env::var("DASHT_DOCSETS_DIR") {
-        let docsets_path = PathBuf::from(&docsets_dir);
-        if docsets_path.is_dir() {
-            eprintln!("Ingesting docsets from {}...", docsets_path.display());
-            let count =
-                ah_semantic_index::docset_ingester::ingest_all_docsets(&index, &docsets_path)
-                    .await?;
-            eprintln!("Ingested {count} docset entries.");
+        if rebuild && member.db_path.exists() {
+            std::fs::remove_file(&member.db_path)?;
         }
-    }
+        let index = open_index(&member.db_path, settings, provider.as_ref()).await?;
 
-    // Chunks without a vector of the configured model: new or changed text
-    // whose embedding failed, every chunk after a change of model, and chunks
-    // the provider refused before.
-    if let Some(model) = index.embedding_model().map(str::to_string) {
-        match index.refresh_embeddings() {
-            Ok(report) => {
-                if report.embedded > 0 {
-                    eprintln!("Embedded {} chunks with {model}.", report.embedded);
-                }
-                if report.rejected > 0 {
-                    eprintln!(
-                        "warning: {model} refused {} chunks, which are found by keywords only: {}",
-                        report.rejected,
-                        report.rejection.as_deref().unwrap_or("no reason given")
-                    );
-                }
-            }
-            Err(e) => eprintln!("keyword-only: the embedding provider failed: {e}"),
-        }
-    }
-
-    if show_stats {
-        let count = index.document_count().await?;
-        let vocab = index.vocabulary().await?;
-        eprintln!("Index statistics:");
-        eprintln!("  Documents: {count}");
-        eprintln!("  Vocabulary terms: {}", vocab.len());
-        if let Some(coverage) = index.vector_coverage()? {
+        // Re-index what changed (content or chunking), and drop what is gone.
+        if let Some(scan) = &member.scan {
+            let summary = reindex_documents(&index, scan).await?;
             eprintln!(
-                "  Vectors: {} of {} chunks ({})",
-                coverage.embedded, coverage.chunks, coverage.model
+                "{prefix}Indexed {} documents ({} changed, {} removed).",
+                summary.documents, summary.changed, summary.removed
             );
+        }
+        let takes_docsets = is_docsets || matches!(scope, SearchScope::Repository(_));
+        if let (true, Some(dir)) = (takes_docsets, &docsets_dir) {
+            eprintln!("{prefix}Ingesting docsets from {}...", dir.display());
+            let count = ah_semantic_index::docset_ingester::ingest_all_docsets(&index, dir).await?;
+            eprintln!("{prefix}Ingested {count} docset entries.");
+        }
+
+        // Chunks without a vector of the configured model: new or changed
+        // text whose embedding failed, every chunk after a change of model,
+        // and chunks the provider refused before.
+        if let Some(model) = index.embedding_model().map(str::to_string) {
+            match index.refresh_embeddings() {
+                Ok(report) => {
+                    if report.embedded > 0 {
+                        eprintln!("{prefix}Embedded {} chunks with {model}.", report.embedded);
+                    }
+                    if report.rejected > 0 {
+                        eprintln!(
+                            "warning: {prefix}{model} refused {} chunks, which are found by keywords only: {}",
+                            report.rejected,
+                            report.rejection.as_deref().unwrap_or("no reason given")
+                        );
+                    }
+                }
+                Err(e) => eprintln!("keyword-only: {prefix}the embedding provider failed: {e}"),
+            }
+        }
+
+        if show_stats {
+            let count = index.document_count().await?;
+            let vocab = index.vocabulary().await?;
+            eprintln!("{prefix}Index statistics:");
+            eprintln!("  Index: {}", member.db_path.display());
+            eprintln!("  Documents: {count}");
+            eprintln!("  Vocabulary terms: {}", vocab.len());
+            if let Some(coverage) = index.vector_coverage()? {
+                eprintln!(
+                    "  Vectors: {} of {} chunks ({})",
+                    coverage.embedded, coverage.chunks, coverage.model
+                );
+            }
         }
     }
 
@@ -358,16 +518,17 @@ async fn run_reindex(
 async fn run_search(
     args: &SearchArgs,
     query: &str,
-    repo_root: &Path,
+    scope: &SearchScope,
     settings: &SearchSettings,
 ) -> anyhow::Result<()> {
-    // Auto-index if database doesn't exist
-    if !repo_root.join(&settings.db_path).exists() {
+    // Build the indexes that do not exist yet (a reindex is incremental, so
+    // the others are only checked).
+    let members = members(scope, settings);
+    if members.iter().any(|m| m.scan.is_some() && !m.db_path.exists()) {
         eprintln!("Index not found. Building index...");
-        run_reindex(repo_root, settings, false, false).await?;
+        run_reindex(scope, settings, false, false).await?;
     }
-
-    let (index, unavailable) = open_index(repo_root, settings).await?;
+    let (provider, unavailable) = build_provider(settings);
 
     // Build query options
     let mut doc_types = Vec::new();
@@ -399,22 +560,49 @@ async fn run_search(
         ..Default::default()
     };
 
-    let report = index.query_with_report(query, &options).await?;
-    if let Some(notice) = keyword_only_notice(&report, unavailable.as_deref(), mode) {
-        eprintln!("{notice}");
+    if let SearchScope::Repository(_) = scope {
+        let index = open_index(&members[0].db_path, settings, provider.as_ref()).await?;
+        let report = index.query_with_report(query, &options).await?;
+        if let Some(notice) = keyword_only_notice(&report, unavailable.as_deref(), mode) {
+            eprintln!("{notice}");
+        }
+        return match args.format {
+            OutputFormat::Text | OutputFormat::Table => {
+                print_text_results(report.results.iter().map(|r| (r.location(), r)), query);
+                Ok(())
+            }
+            OutputFormat::Json => print_json(&report.results),
+            OutputFormat::Jsonl => print_jsonl(&report.results),
+        };
     }
 
-    match args.format {
-        OutputFormat::Text | OutputFormat::Table => print_text_results(&report.results, query),
-        OutputFormat::Json => print_json_results(&report.results)?,
-        OutputFormat::Jsonl => {
-            for result in &report.results {
-                println!("{}", serde_json::to_string(result)?);
-            }
+    let mut indexes = vec![];
+    for member in members {
+        // The docsets' index exists only once docsets were ingested.
+        if member.db_path.exists() {
+            let label = member.label.unwrap_or_default();
+            indexes.push((
+                label,
+                open_index(&member.db_path, settings, provider.as_ref()).await?,
+            ));
         }
     }
-
-    Ok(())
+    let workspace = WorkspaceIndex::new(indexes, settings.fusion, FusionMethod::default());
+    let report = workspace.query_with_report(query, &options)?;
+    if let Some(notice) = workspace_notice(&report, unavailable.as_deref(), mode) {
+        eprintln!("{notice}");
+    }
+    match args.format {
+        OutputFormat::Text | OutputFormat::Table => {
+            print_text_results(
+                report.results.iter().map(|r| (r.location(), &r.result)),
+                query,
+            );
+            Ok(())
+        }
+        OutputFormat::Json => print_json(&report.results),
+        OutputFormat::Jsonl => print_jsonl(&report.results),
+    }
 }
 
 /// What `ah search` prints on stderr about how the results were ranked: why
@@ -436,7 +624,35 @@ pub fn keyword_only_notice(
     if let Some(reason) = &report.keyword_only {
         return Some(reason.to_string());
     }
-    let vectors = report.vectors.as_ref().filter(|v| v.is_partial())?;
+    report.vectors.as_ref().and_then(coverage_note)
+}
+
+/// [`keyword_only_notice`] for a workspace search: the reason of each
+/// repository that could not rank by vectors, which made the whole query
+/// keyword-only, or else how much of the workspace has vectors.
+pub fn workspace_notice(
+    report: &WorkspaceReport,
+    unavailable: Option<&str>,
+    mode: SearchMode,
+) -> Option<String> {
+    if mode == SearchMode::Keyword {
+        return None;
+    }
+    if let Some(why) = unavailable {
+        return Some(format!("keyword-only: {why}"));
+    }
+    if !report.keyword_only.is_empty() {
+        let lines: Vec<String> = report.keyword_only.iter().map(ToString::to_string).collect();
+        return Some(lines.join("\n"));
+    }
+    report.vectors.as_ref().and_then(coverage_note)
+}
+
+/// That only part of the index has vectors of the model, when it does.
+fn coverage_note(vectors: &VectorCoverage) -> Option<String> {
+    if !vectors.is_partial() {
+        return None;
+    }
     let mut note = format!(
         "note: {} of {} chunks have vectors of {}; the others are found by keywords only",
         vectors.embedded, vectors.chunks, vectors.model
@@ -483,18 +699,23 @@ pub fn session_query_help() -> String {
     out
 }
 
-fn print_text_results(results: &[RankedResult], query: &str) {
-    if results.is_empty() {
+/// Each result as `<n>. <location> (<score>%) [<type>]`, its title and
+/// snippet. The location is `path#anchor` of the section (SI-AREQ3), with
+/// the repository in front in a workspace (SI-AREQ4).
+fn print_text_results<'a>(
+    results: impl ExactSizeIterator<Item = (String, &'a RankedResult)>,
+    query: &str,
+) {
+    if results.len() == 0 {
         eprintln!("No results found for: {query}");
         return;
     }
 
-    for (i, result) in results.iter().enumerate() {
-        // `path#anchor` for a section (SI-AREQ3), so the line opens it.
+    for (i, (location, result)) in results.enumerate() {
         println!(
             "{}. {} ({:.0}%) [{}]",
             i + 1,
-            result.location(),
+            location,
             result.score * 100.0,
             format!("{:?}", result.document.doc_type).to_lowercase(),
         );
@@ -509,7 +730,57 @@ fn print_text_results(results: &[RankedResult], query: &str) {
     }
 }
 
-fn print_json_results(results: &[RankedResult]) -> anyhow::Result<()> {
+/// The results array: [`RankedResult`]s, or in a workspace
+/// [`ah_semantic_index::workspace::WorkspaceResult`]s, which add the
+/// `repository`.
+fn print_json<T: serde::Serialize>(results: &[T]) -> anyhow::Result<()> {
     println!("{}", serde_json::to_string_pretty(results)?);
     Ok(())
+}
+
+/// The results as JSON Lines: one compact object per line, in rank order.
+fn print_jsonl<T: serde::Serialize>(results: &[T]) -> anyhow::Result<()> {
+    for result in results {
+        println!("{}", serde_json::to_string(result)?);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shape `repro ws repos list --enabled --json` prints (Reprobuild
+    /// 0.2.35); the integration test runs the real `repro`.
+    #[test]
+    fn a_listing_gives_the_checked_out_repositories_in_order() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("agent-harbor")).unwrap();
+        std::fs::create_dir_all(root.path().join("third-party/codex")).unwrap();
+        let json = br#"{
+          "schema": "reprobuild.workspace-set-repos-list.v1",
+          "workspaceRoot": "/w", "set": "",
+          "repos": [
+            {"repo": "agent-harbor", "path": "agent-harbor", "remote": "p", "revision": "", "enabled": true},
+            {"repo": "oq", "path": "oq", "remote": "p", "revision": "", "enabled": true},
+            {"repo": "codex", "path": "third-party/codex", "remote": "o", "revision": "main", "enabled": true}
+          ]}"#;
+        let repositories = parse_repository_listing(json, root.path()).unwrap();
+        assert_eq!(
+            repositories,
+            vec![
+                Repository {
+                    name: "agent-harbor".into(),
+                    root: root.path().join("agent-harbor")
+                },
+                Repository {
+                    name: "codex".into(),
+                    root: root.path().join("third-party/codex")
+                },
+            ],
+            "`oq` is not checked out"
+        );
+        assert!(parse_repository_listing(br#"{"repos": []}"#, root.path()).is_err());
+        assert!(parse_repository_listing(b"error: no workspace", root.path()).is_err());
+    }
 }

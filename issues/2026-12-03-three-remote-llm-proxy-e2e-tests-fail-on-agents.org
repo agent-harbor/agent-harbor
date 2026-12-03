@@ -1,0 +1,90 @@
+#+TITLE: Three remote_llm_proxy_e2e tests fail on agents, one of them by its own timing
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-03
+  :owner: the remote proxy's lane (selection-and-accounts manager; ra-proxy-quiet)
+  :observed_in: agents 886202e68a, nixos-ci-bare-002, under scripts/run-test-suite.sh with the default nextest profile
+  :area: crates/ah-cli/tests/remote_llm_proxy_e2e.rs, .config/nextest.toml
+  :related: [[file:../specs/Session-Viewer-Status-Bar.md][Session-Viewer-Status-Bar.md]], [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]], [[file:../specs/Credentials-Management.md][Credentials-Management.md]]
+  :END:
+
+* Observed
+
+  Run on its own, the selection below fails three of three, on the base
+  commit 886202e68a unchanged (12:22 to 12:50, bare-002 at a load average
+  around 20) and the same way with the test-daemon-leak-guard branch on top
+  of it (12:17 to 12:21):
+
+  #+begin_src sh
+  ./scripts/run-test-suite.sh cargo nextest run -p ah-cli --test remote_llm_proxy_e2e --no-fail-fast \
+    -E 'test(=e2e_remote_proxy_account_switch_refuses_pinned_and_unpermitted)
+        | test(=e2e_remote_proxy_context_breakdown_reaches_the_viewer_through_the_hub)
+        | test(=e2e_remote_proxy_runway_and_account_popup_reach_the_live_view)'
+  #+end_src
+
+  The rest of =remote_llm_proxy_e2e= and =held_login_remote_launch_e2e=
+  passes (69 of 72 in the full run of both binaries).
+
+** =e2e_remote_proxy_account_switch_refuses_pinned_and_unpermitted= fails in 2 s
+
+   The first switch, the vacuity guard that must succeed, is refused:
+
+   #+begin_example
+   panicked at crates/ah-cli/tests/remote_llm_proxy_e2e.rs:7211:9:
+   vacuity guard: an ordinary session is switched: 409 {"reason":"target_not_permitted",
+   "message":"that account cannot be the session's: the policy does not permit it, it is
+   limited or unhealthy, the proxy host does not hold it, or it is the session's own"}
+   #+end_example
+
+   The named and the governed sessions open as expected (201, =named= and
+   =only_account=) before it; the proxy reports =default_accounts=1= from
+   its registry at start. The refusal comes within about 2 s of the
+   sessions opening, so either the switch is attempted before the hub knows
+   the proxy holds =host-claude-team= (the comment above the call says the
+   guard waits for that), or the second account is not enrolled.
+
+** =e2e_remote_proxy_context_breakdown_reaches_the_viewer_through_the_hub= cannot fit its limit
+
+   Every check passes up to the last section, which stops the proxy and
+   sleeps 47 s on purpose ("The hub treats a proxy as polling for 45
+   seconds after its last poll"). The default profile's slow-timeout is
+   30 s × 2 (60 s, then a 10 s grace), and nothing in =.config/nextest.toml=
+   overrides it for this binary. With the earlier sections taking more than
+   about 13 s, which a loaded host always does, nextest terminates the test
+   in that sleep, and its final ask fails against the hub it has already
+   torn down:
+
+   #+begin_example
+   TIMEOUT [ 63.665s] ... e2e_remote_proxy_context_breakdown_reaches_the_viewer_through_the_hub
+   panicked at crates/ah-cli/tests/remote_llm_proxy_e2e.rs:6183:41:
+   the ask: reqwest::Error { kind: Request, url: "http://127.0.0.1:39497/api/v1/sessions/ses-remote-e2e-1/context-breakdown",
+   ... ConnectError("tcp connect error", 127.0.0.1:39497, ... ConnectionRefused ...) }
+   #+end_example
+
+   So the test is load-sensitive by construction.
+
+** =e2e_remote_proxy_runway_and_account_popup_reach_the_live_view= times out at 70 s
+
+   It is killed at the limit (=TIMEOUT [ 70.024s]=) after the proxy is ready
+   and registered, with no failing check logged. It drives a browser
+   against the WebUI with its own deadlines of 240 s
+   (=WEBUI_READY_DEADLINE=) and 600 s (=BROWSER_DEADLINE=), far beyond the
+   60 s the profile allows. Its daemon outlives it, and the suite's
+   leftover-daemon check (=scripts/check-test-daemons.sh=) reports and stops
+   it.
+
+* Expected
+
+  Each test passes on an otherwise idle or a loaded host within the time
+  the profile gives it.
+
+* Suggested direction
+
+  - Give the tests that wait by design a nextest override with a budget
+    that covers the wait (or shorten the hub's polling window under a test
+    run so the wait is a few seconds).
+  - In the account-switch test, wait until the hub reports the proxy
+    holding the target account before the vacuity-guard switch, with a
+    bounded deadline, instead of switching at once.

@@ -90,6 +90,18 @@ export function readSessionIntentDelivery(run: AhRun): SessionIntentDelivery {
   return { kind: 'failed', reason };
 }
 
+/**
+ * The route a session intent opens when no viewer took it, or `null` when a
+ * live viewer did. A `no-viewer` answer and a failed delivery both fall back to
+ * the task page (Intents.md, Does), which opens at the popup's panel.
+ */
+export function fallbackRoute(
+  intent: SessionIntent,
+  delivery: SessionIntentDelivery,
+): string | null {
+  return delivery.kind === 'delivered' ? null : taskPageRoute(intent);
+}
+
 /** Delivers `intent` to the session's viewers through `ah`. */
 export async function deliverSessionIntent(
   intent: SessionIntent,

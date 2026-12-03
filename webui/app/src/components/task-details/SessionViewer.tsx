@@ -9,7 +9,7 @@
  * reframed question draws the asking session with it inside its form
  * (TDP-AREQ26, `size="embedded"`): one viewer component, no second wrapper.
  *
- * The views themselves (the `ActivityFeed`, the page's one `TerminalPanel`,
+ * The views themselves (the `ActivityFeed`, the session's one `TerminalPanel`,
  * the `LlmTrafficPanel`) are the caller's: the viewer owns only which one
  * shows. The terminal and the LLM view mount the first time they are shown
  * (`terminalOpened`, `llmOpened`) and then stay, hidden, like the feed.
