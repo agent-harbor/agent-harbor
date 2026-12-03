@@ -1,0 +1,71 @@
+#+TITLE: The daemon on macOS spins at 500-850% CPU within an hour: a SQLite connection storm from the per-event recordings_index task, fixed on agents by RA-M1a and not in the deployed build
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: m3 (macOS 26.5.1) daemon pid 83929 and m4 daemon pid 48092, the deployed nix-profile build agent-harbor-cli-0.6.17 /nix/store/5r12ys2g...
+  :area: crates/ah-server/src/recorder.rs (RecordingIndexUpdater), crates/ah-local-db (pool)
+  :END:
+
+* Observed
+
+  - m3: the daemon (=ah daemon serve --daemon-child=, ppid 1) spun at 633% CPU
+    with 6 GB and 433 threads 58 min after its start (2026-12-01 17:30 to
+    18:30 +0200). m4: pid 48092 had a 7.9 GB peak footprint.
+  - Samples: =m4:~/.local/state/fleet-main-manager/samples/ah-daemon-48092-spin.sample.txt=
+    and =m3:/tmp/ah-daemon-83929-spin.sample.txt=.
+  - In the m4 sample 1,585 of the sampled stacks are in
+    =sqlx_sqlite::connection::establish::EstablishParams::establish= (one
+    worker thread per new connection; the worker numbers reached 1.5 million)
+    and 509 in =VirtualStatement::prepare_next= (the schema parse of each new
+    connection).
+  - Callers, by the nearest =ah_= frames above =PoolInner::connect=
+    (743 samples) and =AnyConnection::connect= (1,339 samples):
+    =ah_server::recorder::RecordingIndexUpdater::spawn_update= -> =update=
+    -> =ah_local_db::dialect::portable=. Next: =badge_periodic_merge::
+    PeriodicMergeDetector::pass= (22 and 44 samples), =session_delivery::
+    recover_unprojected_delivery_history= (2 and 4), =spawn_orphan_sweeper=
+    (6).
+  - =spawn_update= spawns one task per recorded event; each runs two
+    statements on the shared pool and waits for a connection; the pool fills,
+    closes and reopens connections under the load.
+
+* Cause
+
+  The deployed build predates RA-M1a (=fe5e577700=, 2026-11-26 02:09 +0200,
+  on agents), which replaced =spawn_update= with one writer task per session
+  that commits the latest mark in one grouped statement
+  (=RecordingIndexUpdater::mark= / =write_marks=). The string
+  "no runtime to write the daemon-local recordings_index mark on" is in
+  agents' build and absent from =/nix/store/5r12ys2g...-agent-harbor-cli-0.6.17/bin/.ah-wrapped=
+  (the old "failed to update daemon-local recordings_index row" is there).
+  A build from =agents= has no =spawn_update= and its caller does not appear
+  in the connection path.
+
+* What is not yet shown
+
+  That a build from agents stays flat through an hour of recording on m3.
+  Verify: run an agents build as the app's daemon on m3, record several
+  sessions, and sample at 30 and 60 min: sqlx worker thread count (expect
+  tens, not hundreds) and CPU.
+
+* Fix, sized
+
+  1. Ship RA-M1a to the Macs: the next pin (no code change).
+  2. The daemon's pools are already bounded (=HubDatabase::pool_config=: 4
+     connections each on SQLite; =Database::open= with the default config:
+     10, plus a read pool of 4), so the storm is not one pool's size: the
+     worker counter (=sqlx-sqlite-worker-N=, process-wide) reached 1.5
+     million in 3.7 days, about 4.7 connections opened a second, with about
+     980 alive at the sample. A bound on the pool does not change that;
+     removing the per-event task does. No pool change is made.
+  3. Test (landed with this issue):
+     =a_burst_of_marks_opens_no_more_connections_than_the_pool_bound=
+     (=crates/ah-server/src/recorder.rs=, Linux): 40 sessions x 250 marks at
+     once open at most 14 SQLite connection threads. It passes on agents
+     (RA-M1a); it was not run against the pre-RA-M1a code, so it guards the
+     bound rather than reproducing the storm.
+  4. Verification, once the pin that holds RA-M1a reaches m3: the daemon
+     records several sessions for an hour; the =sqlx-sqlite-worker= thread
+     count and CPU at 30 and 60 minutes (expected: tens of threads, flat CPU).

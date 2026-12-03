@@ -14,10 +14,21 @@
  */
 
 import type { ExecutorSummaryService } from '../services/executor-summary';
-import type { Session, SessionEvent, SessionPriority } from '@agent-harbor/rest-client';
+import type {
+  Session,
+  SessionEvent,
+  SessionLifecycleEvent,
+  SessionLifecycleHandlers,
+  SessionPriority,
+  SessionStatus,
+} from '@agent-harbor/rest-client';
 import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
 
 import { createFixtureHomeApi } from './home';
+import {
+  createSessionLifecycleFeed,
+  type SessionLifecycleFeed,
+} from '../lib/session-lifecycle-feed';
 import type { FleetPulseServices } from '../components/fleet-pulse/fleet-pulse-services';
 import { createStandInFleetPulseServices, type StandInFleetOptions } from './fleet-pulse';
 import { isFinished } from '../pages/home/home-tree';
@@ -159,16 +170,152 @@ export function standInSessionRecord(node: TreeSession, index = 0): Session {
   } as unknown as Session;
 }
 
-/** The tree's reads with every session carrying its card's record. */
+/** The tree's reads with every session carrying its card's record, and one session's read. */
 function withSessionRecords(tree: WorkspaceTreeApi): WorkspaceTreeApi {
+  const listSessions = async () =>
+    (await tree.listSessions()).map((s, i) => ({
+      ...s,
+      record: s.record ?? standInSessionRecord(s, i),
+    }));
   return {
     listConversations: () => tree.listConversations(),
     listInitiatives: () => tree.listInitiatives(),
+    listSessions,
+    getSession: async id => {
+      const found = (await listSessions()).find(s => s.id === id);
+      if (!found) throw Object.assign(new Error(`No session ${id}.`), { status: 404 });
+      return found;
+    },
+  };
+}
+
+/**
+ * The session-lifecycle feed's stand-in (OBS-M16): the production feed
+ * (`lib/session-lifecycle-feed.ts`) over a connection the stand-in answers,
+ * with no network, and the tree it changes. A story or a test starts a
+ * session, changes its status, ends or removes it, and the frames reach the
+ * sidebar as the server's would; `available(false)` answers every connection
+ * 501 (a server with no journal), so the sidebar falls back to its slow poll.
+ */
+export interface StandInLifecycle {
+  feed: SessionLifecycleFeed;
+  /** The tree with the sessions the stand-in started, changed and removed. */
+  tree: WorkspaceTreeApi;
+  /** A new session: it is in the tree's next read, and `session_created` is sent. */
+  start(session: TreeSession): void;
+  /** A status change (`session_completed` for a finished status). */
+  setStatus(id: string, status: SessionStatus): void;
+  /** The session is deleted (`session_removed`). */
+  remove(id: string): void;
+  /** The server asks the followers to rebuild (`resync`). */
+  resync(): void;
+  /** Whether the server serves the feed (false: 501); `false` also drops an open stream. */
+  available(up: boolean): void;
+  /** How many connections the feed opened. */
+  connections(): number;
+}
+
+export function createStandInLifecycle(base: WorkspaceTreeApi): StandInLifecycle {
+  const started: TreeSession[] = [];
+  const statuses = new Map<string, SessionStatus>();
+  const removed = new Set<string>();
+  let seq = 0;
+  let serving = true;
+  let opened = 0;
+  let current: SessionLifecycleHandlers | undefined;
+  const cursor = () => `stand-in-${seq}`;
+  const later = (run: () => void) => void Promise.resolve().then(run);
+
+  const tree: WorkspaceTreeApi = {
+    listConversations: () => base.listConversations(),
+    listInitiatives: () => base.listInitiatives(),
     listSessions: async () =>
-      (await tree.listSessions()).map((s, i) => ({
-        ...s,
-        record: s.record ?? standInSessionRecord(s, i),
-      })),
+      [...(await base.listSessions()), ...started]
+        .filter(s => !removed.has(s.id))
+        .map(s => {
+          const status = statuses.get(s.id);
+          return status ? { ...s, status } : s;
+        }),
+  };
+
+  const send = (event: Omit<SessionLifecycleEvent, 'at' | 'originFrontEnd'>) => {
+    seq++;
+    const frame: SessionLifecycleEvent = {
+      ...event,
+      originFrontEnd: 'webui',
+      at: new Date().toISOString(),
+    };
+    const id = cursor();
+    const handlers = current;
+    if (handlers) later(() => handlers === current && handlers.onLifecycle(frame, id));
+  };
+
+  const feed = createSessionLifecycleFeed({
+    connect: (handlers, options) => {
+      opened++;
+      current = handlers;
+      later(() => {
+        if (handlers !== current) return;
+        if (!serving) {
+          current = undefined;
+          handlers.onError({ kind: 'unavailable', status: 501 });
+        } else if (options.after === cursor()) {
+          handlers.onCaughtUp?.({ cursor: cursor(), replayed: 0 });
+        } else {
+          handlers.onResync({
+            cursor: cursor(),
+            reason: options.after ? 'cursor_expired' : 'no_cursor',
+          });
+        }
+      });
+      return {
+        close: () => {
+          if (current === handlers) current = undefined;
+        },
+        cursor: cursor,
+      };
+    },
+  });
+
+  return {
+    feed,
+    tree,
+    start(session) {
+      started.push(session);
+      send({
+        kind: 'session_created',
+        sessionId: session.id,
+        status: session.status as SessionStatus,
+      });
+    },
+    setStatus(id, status) {
+      const previousStatus = statuses.get(id);
+      statuses.set(id, status);
+      send({
+        kind: isFinished(status) ? 'session_completed' : 'session_status_changed',
+        sessionId: id,
+        status,
+        ...(previousStatus ? { previousStatus } : {}),
+        updatedAt: new Date().toISOString(),
+      });
+    },
+    remove(id) {
+      removed.add(id);
+      send({ kind: 'session_removed', sessionId: id, status: statuses.get(id) ?? 'completed' });
+    },
+    resync() {
+      const handlers = current;
+      if (handlers) later(() => handlers.onResync({ cursor: cursor(), reason: 'lagged' }));
+    },
+    available(up) {
+      serving = up;
+      const handlers = current;
+      if (!up && handlers) {
+        current = undefined;
+        later(() => handlers.onError({ kind: 'closed' }));
+      }
+    },
+    connections: () => opened,
   };
 }
 
@@ -217,7 +364,13 @@ export interface StandInSidebarOptions {
   readHistory?: (
     params: Record<string, string>,
   ) => Promise<ListReadResult<ChatHistorySessionItemDto>>;
+  /** The slow poll's delay (0: read once on show); default 0. */
   pollMs?: number;
+  /**
+   * The session-lifecycle feed's stand-in; default: one over `tree`, serving.
+   * `false`: no feed, the sessions are read with the other lists.
+   */
+  lifecycle?: StandInLifecycle | false;
   /** The page URL's `?q=` (a test's signal); absent: none. */
   urlQuery?: SidebarUrlQuery;
   /** The session cards' reads and actions; default: `createStandInCardServices()`. */
@@ -259,8 +412,12 @@ export function createStandInWorkspaceSidebarServices(
         ),
       };
     });
+  const base = options.tree ?? createFixtureHomeApi();
+  const lifecycle =
+    options.lifecycle === false ? undefined : (options.lifecycle ?? createStandInLifecycle(base));
   return {
-    tree: withSessionRecords(options.tree ?? createFixtureHomeApi()),
+    tree: withSessionRecords(lifecycle ? lifecycle.tree : base),
+    ...(lifecycle ? { lifecycle: lifecycle.feed } : {}),
     history: {
       list: createSessionListStore(readHistory),
       facets: async () => emptyHistoryFacets(),

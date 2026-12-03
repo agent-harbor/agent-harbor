@@ -3,7 +3,8 @@
 
 //! The `docusign-pandadoc` connector (`docusign-pandadoc-legal` Extension):
 //! contract intake on PandaDoc and DocuSign eSignature, and the clause diff
-//! of a contract against a playbook. It has no write tier yet (below).
+//! of a contract against a playbook; and, in `write-gated` mode, two
+//! PandaDoc write tools (below).
 //!
 //! - **PandaDoc** (<https://developers.pandadoc.com/reference/about>) with an
 //!   OAuth access token in `PANDADOC_ACCESS_TOKEN`, sent as a bearer token
@@ -27,26 +28,39 @@
 //!   comparing a contract's Markdown with a playbook clause by clause
 //!   ([`super::contract_clauses`]).
 //!
-//! **Writes (operator decision O).** The catalog's write column for this
-//! connector is "`legal.approve` / `publication.approve`" for every write it
-//! lists: creating a draft envelope or document from an approved template,
-//! and sending a redlined response or a signature request. A write-gated
-//! rule names exactly one approval category, and which one applies to these
-//! tools is open operator decision O. So every write tool
-//! ([`BLOCKED_ON_DECISION_O`]) is in no manifest tier (the gateway refuses it
-//! as unclassified), listed in no mode, and sent by no function, and the
-//! manifest fixes `--mode read-only`; the mode changes nothing here.
+//! **Write tools** (`specs/Department-SaaS-Connectors.md` § Legal and
+//! knowledge connector handlers, "The write-gated mode" and "Write tools";
+//! M6 S2, approval pending). In `write-gated` mode the handler also lists
+//! the PandaDoc [`WRITE_TOOLS`], after the read tier: a document created from
+//! a template ([`create_document_from_template`], capability
+//! `contracts.draft`) and a document sent for signature ([`send_document`],
+//! capability `contracts.send`), both decided under `legal.approve`. The
+//! Connector Tool Gateway holds each as a proposal, and the handler runs one
+//! only as the execution of an approved proposal ([`crate::approved`]); any
+//! other call of one is the not-executed tool error and sends nothing. In
+//! `read-only` mode they are not listed, so a call of one is an unknown tool.
+//! The executor runs them with `pandadoc-write-oauth` (scopes `read` and
+//! `write`), injected into the same [`PANDADOC_CREDENTIAL_ENV`] the session's
+//! read-only `pandadoc-oauth` uses. PandaDoc takes no idempotency key, so the
+//! proposal id is only returned with the result.
+//!
+//! The DocuSign write tools ([`BLOCKED_ON_DECISION_O`]: a draft envelope and
+//! its send) belong to a later slice of M6 (S3): until it is built they are
+//! in no manifest tier (the gateway refuses them as unclassified), listed in
+//! no mode, and sent by no function.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use reqwest::Method;
 use serde_json::{Map, Value, json};
 
 use super::contract_clauses::{DEFAULT_PLAYBOOK, DEFAULT_PLAYBOOK_NAME, clause_diff};
 use super::normalize::decimal_at;
 use super::support::{
-    Args, BearerCredential, JsonApi, array, date_schema, id_schema, limit_schema, list_output,
-    object_schema, query, text, text_schema, tool,
+    Args, BearerCredential, JsonApi, array, check_idempotency_key, date_schema, id_schema,
+    is_plain_email, limit_schema, list_output, object_schema, query, text, text_schema, tool,
+    write_output, write_tool_not_executed_here,
 };
 use crate::handler::{
     AccessMode, ConnectorHandler, ToolCall, ToolDefinition, ToolError, ToolOutput,
@@ -74,16 +88,44 @@ pub const READ_TOOLS: &[&str] = &[
     "legal.clauses.diff",
 ];
 
-/// The catalog's write tools (drafts from an approved template and sends),
-/// whose approval category is "`legal.approve` / `publication.approve`": in
-/// no tier, never listed or executed until operator decision O settles how
-/// such a tool is routed.
-pub const BLOCKED_ON_DECISION_O: &[&str] = &[
+/// The write tools, listed in `write-gated` mode only and run only as an
+/// approved execution, in the order the manifest's write tier names them.
+/// Neither is idempotent: a second create adds a second document, and what
+/// PandaDoc answers to a second send of a sent document is not documented.
+pub const WRITE_TOOLS: &[&str] = &[
     "pandadoc.documents.create_from_template",
-    "docusign.envelopes.create_draft",
     "pandadoc.documents.send",
-    "docusign.envelopes.send",
 ];
+
+/// The DocuSign write tools (a draft envelope from a template, and its
+/// send), which waited on operator decision O and whose slice of M6's write
+/// tools (S3) is not built: in no tier, never listed or executed.
+pub const BLOCKED_ON_DECISION_O: &[&str] =
+    &["docusign.envelopes.create_draft", "docusign.envelopes.send"];
+
+/// The longest document name a create accepts, in characters.
+pub const MAX_DOCUMENT_NAME_CHARS: usize = 255;
+
+/// The most recipients one created document names.
+pub const MAX_RECIPIENTS: usize = 50;
+
+/// The longest recipient role, first name or last name, in characters.
+pub const MAX_RECIPIENT_TEXT_CHARS: usize = 100;
+
+/// The most template variables (`tokens`) one created document sets.
+pub const MAX_TOKENS: usize = 100;
+
+/// The longest template variable name, in characters.
+pub const MAX_TOKEN_NAME_CHARS: usize = 100;
+
+/// The longest template variable value, in characters.
+pub const MAX_TOKEN_VALUE_CHARS: usize = 4000;
+
+/// The longest email subject of a send, in characters.
+pub const MAX_SUBJECT_CHARS: usize = 255;
+
+/// The longest email message of a send, in characters.
+pub const MAX_MESSAGE_CHARS: usize = 5000;
 
 /// The tool error of a call that would reach DocuSign in a build with no
 /// DocuSign API base.
@@ -128,16 +170,20 @@ pub const MAX_DIFF_MARKDOWN: usize = 512 * 1024;
 /// The `docusign-pandadoc` connector handler. `docusign` is `None` in every
 /// production build (see the module documentation).
 pub struct DocusignPandadocConnector {
+    mode: AccessMode,
     pandadoc: JsonApi,
     docusign: Option<JsonApi>,
 }
 
 impl DocusignPandadocConnector {
-    /// A handler over the PandaDoc API and, when given, a DocuSign API. The
-    /// access mode does not change what it lists: there is no write tier
-    /// until operator decision O.
-    pub fn new(_mode: AccessMode, pandadoc: JsonApi, docusign: Option<JsonApi>) -> Self {
-        Self { pandadoc, docusign }
+    /// A handler over the PandaDoc API and, when given, a DocuSign API;
+    /// `write-gated` mode also lists [`WRITE_TOOLS`].
+    pub fn new(mode: AccessMode, pandadoc: JsonApi, docusign: Option<JsonApi>) -> Self {
+        Self {
+            mode,
+            pandadoc,
+            docusign,
+        }
     }
 }
 
@@ -163,6 +209,47 @@ pub fn build(context: &ConnectorContext) -> Result<Arc<dyn ConnectorHandler>, Ht
     )))
 }
 
+/// The schema of a required, non-blank text field of at most `max`
+/// characters inside a nested object.
+fn bounded_text_schema(max: usize, description: &str) -> Value {
+    json!({"type": "string", "minLength": 1, "maxLength": max, "pattern": "\\S", "description": description})
+}
+
+/// The schema of `recipients` ([`create_document_from_template`]).
+fn recipients_schema() -> Value {
+    json!({
+        "type": "array",
+        "minItems": 1,
+        "maxItems": MAX_RECIPIENTS,
+        "description": "The template's recipients, each assigned one of its roles.",
+        "items": object_schema(
+            json!({
+                "email": {"type": "string", "format": "email", "description": "A plain address (local@domain)."},
+                "role": bounded_text_schema(MAX_RECIPIENT_TEXT_CHARS, "The template role this recipient fills. Required: PandaDoc adds a recipient without a role as a CC."),
+                "first_name": bounded_text_schema(MAX_RECIPIENT_TEXT_CHARS, "The recipient's first name."),
+                "last_name": bounded_text_schema(MAX_RECIPIENT_TEXT_CHARS, "The recipient's last name."),
+            }),
+            &["email", "role"],
+        ),
+    })
+}
+
+/// The schema of `tokens` ([`create_document_from_template`]).
+fn tokens_schema() -> Value {
+    json!({
+        "type": "array",
+        "maxItems": MAX_TOKENS,
+        "description": "Template variables to fill, each name at most once.",
+        "items": object_schema(
+            json!({
+                "name": bounded_text_schema(MAX_TOKEN_NAME_CHARS, "The variable's name, e.g. Client.Company."),
+                "value": bounded_text_schema(MAX_TOKEN_VALUE_CHARS, "The variable's value."),
+            }),
+            &["name", "value"],
+        ),
+    })
+}
+
 fn markdown_schema(description: &str) -> Value {
     json!({"type": "string", "minLength": 1, "maxLength": MAX_DIFF_MARKDOWN, "description": description})
 }
@@ -175,7 +262,7 @@ impl ConnectorHandler for DocusignPandadocConnector {
 
     fn tools(&self) -> Vec<ToolDefinition> {
         let statuses: Vec<&str> = PANDADOC_STATUSES.iter().map(|(name, _)| *name).collect();
-        vec![
+        let mut tools = vec![
             tool(
                 "pandadoc.documents.list",
                 "PandaDoc documents (the MSA, DPA and NDA intake queue), most recently changed first.",
@@ -222,7 +309,38 @@ impl ConnectorHandler for DocusignPandadocConnector {
                     &["document_markdown"],
                 ),
             ),
-        ]
+        ];
+        if self.mode == AccessMode::WriteGated {
+            tools.extend([
+                tool(
+                    "pandadoc.documents.create_from_template",
+                    "Create a PandaDoc document from a template, with its recipients in the template's roles and optional template variables and folder. PandaDoc creates it asynchronously (status uploaded, then draft). Write-gated: held as a contracts.draft proposal for legal.approve.",
+                    object_schema(
+                        json!({
+                            "template_id": id_schema("The template."),
+                            "name": text_schema(MAX_DOCUMENT_NAME_CHARS, "The new document's name."),
+                            "recipients": recipients_schema(),
+                            "tokens": tokens_schema(),
+                            "folder_id": id_schema("The folder to create the document in."),
+                        }),
+                        &["template_id", "name", "recipients"],
+                    ),
+                ),
+                tool(
+                    "pandadoc.documents.send",
+                    "Send a PandaDoc document in draft status to its recipients for signature; PandaDoc emails them. Write-gated: held as a contracts.send proposal for legal.approve.",
+                    object_schema(
+                        json!({
+                            "document_id": id_schema("The document, which must be in draft status."),
+                            "subject": text_schema(MAX_SUBJECT_CHARS, "The email subject."),
+                            "message": text_schema(MAX_MESSAGE_CHARS, "The email message."),
+                        }),
+                        &["document_id"],
+                    ),
+                ),
+            ]);
+        }
+        tools
     }
 
     async fn call_tool(&self, call: ToolCall) -> Result<ToolOutput, ToolError> {
@@ -238,6 +356,12 @@ impl ConnectorHandler for DocusignPandadocConnector {
                 }
             }
             "legal.clauses.diff" => clauses_diff(arguments),
+            // Only an approved proposal's execution runs a write; any other
+            // call of one sends nothing (`crate::approved`).
+            name if WRITE_TOOLS.contains(&name) => match call.approved_execution.as_deref() {
+                Some(key) => write(&self.pandadoc, name, arguments, key).await,
+                None => Err(write_tool_not_executed_here(name)),
+            },
             other => Err(ToolError::failed(format!(
                 "the docusign-pandadoc connector has no tool {other}"
             ))),
@@ -316,17 +440,8 @@ async fn pandadoc_details(
     let signers: Vec<Value> = array(&body, "recipients")
         .iter()
         .map(|recipient| {
-            let name = [
-                recipient.get("first_name").and_then(Value::as_str).unwrap_or(""),
-                recipient.get("last_name").and_then(Value::as_str).unwrap_or(""),
-            ]
-            .iter()
-            .filter(|part| !part.trim().is_empty())
-            .copied()
-            .collect::<Vec<_>>()
-            .join(" ");
             json!({
-                "signer_name": if name.is_empty() { Value::Null } else { Value::String(name) },
+                "signer_name": signer_name(recipient),
                 "email": text(recipient, "/email"),
                 "role": text(recipient, "/role"),
                 "completed": recipient.get("has_completed").and_then(Value::as_bool).unwrap_or(false),
@@ -353,6 +468,270 @@ async fn pandadoc_details(
     Ok(ToolOutput::new(
         json!({"connector": CONNECTOR, "kind": "contract", "record": record}),
     ))
+}
+
+/// A PandaDoc recipient's first and last name joined, or `null` when it has
+/// neither.
+fn signer_name(recipient: &Value) -> Value {
+    let name = [
+        recipient.get("first_name").and_then(Value::as_str).unwrap_or(""),
+        recipient.get("last_name").and_then(Value::as_str).unwrap_or(""),
+    ]
+    .iter()
+    .filter(|part| !part.trim().is_empty())
+    .copied()
+    .collect::<Vec<_>>()
+    .join(" ");
+    if name.is_empty() {
+        Value::Null
+    } else {
+        Value::String(name)
+    }
+}
+
+/// A required, non-blank text field `key` of a nested object (a recipient or
+/// a template variable) of at most `max` characters, refusing control
+/// characters other than newlines and tabs, as [`Args::req_text`] does for a
+/// top-level argument. `what` names the object in the error.
+fn nested_text<'a>(
+    args: &Args<'a>,
+    what: &str,
+    key: &str,
+    max: usize,
+) -> Result<&'a str, ToolError> {
+    args.req_text(key, max).map_err(|_| {
+        invalid(format!(
+            "{what}: `{key}` is required, 1 to {max} characters, not blank, without control \
+             characters"
+        ))
+    })
+}
+
+/// An optional, non-blank text field of a nested object, as [`nested_text`].
+fn nested_opt_text<'a>(
+    args: &Args<'a>,
+    what: &str,
+    key: &str,
+    max: usize,
+) -> Result<Option<&'a str>, ToolError> {
+    if args.raw(key).is_none_or(Value::is_null) {
+        return Ok(None);
+    }
+    nested_text(args, what, key, max).map(Some)
+}
+
+/// An optional, non-blank top-level text argument of at most `max`
+/// characters: absent is `None`; present, it must hold a non-blank character
+/// ("Text arguments ... may not be blank").
+fn opt_nonblank_text<'a>(
+    args: &Args<'a>,
+    key: &str,
+    max: usize,
+) -> Result<Option<&'a str>, ToolError> {
+    match args.opt_text(key, max)? {
+        Some(text) if text.trim().is_empty() => Err(invalid(format!(
+            "`{key}` may not be blank (1 to {max} characters)"
+        ))),
+        other => Ok(other),
+    }
+}
+
+/// The body of `POST /public/v1/documents` for
+/// `pandadoc.documents.create_from_template`, checked against its rule
+/// (`specs/Department-SaaS-Connectors.md` § Legal and knowledge connector
+/// handlers, "Write tools"): `template_id` an id; `name` 1 to
+/// [`MAX_DOCUMENT_NAME_CHARS`] characters; `recipients` 1 to
+/// [`MAX_RECIPIENTS`] objects of exactly `email` (a plain address), `role` (1
+/// to [`MAX_RECIPIENT_TEXT_CHARS`] characters, required because PandaDoc adds
+/// a recipient without a role as a CC) and the optional `first_name` and
+/// `last_name` (as long); `tokens`, optional, at most [`MAX_TOKENS`] objects of
+/// exactly `name` (unique, 1 to [`MAX_TOKEN_NAME_CHARS`] characters) and
+/// `value` (1 to [`MAX_TOKEN_VALUE_CHARS`]); `folder_id`, optional, an id. No
+/// text may be blank. The body names exactly those fields under PandaDoc's
+/// names (`template_uuid`, `folder_uuid`) and sends an optional one only when
+/// given: never pricing tables, fields, images, content placeholders or
+/// metadata. Pure.
+/// <https://developers.pandadoc.com/reference/create-document-from-pandadoc-template>
+pub fn document_from_template_body(arguments: &Map<String, Value>) -> Result<Value, ToolError> {
+    let args = Args::new(
+        arguments,
+        &["template_id", "name", "recipients", "tokens", "folder_id"],
+    )?;
+    let template = args.req_id("template_id")?;
+    let name = args.req_text("name", MAX_DOCUMENT_NAME_CHARS)?;
+    let mut recipients = Vec::new();
+    for (index, recipient) in
+        args.req_objects("recipients", MAX_RECIPIENTS)?.into_iter().enumerate()
+    {
+        let what = format!("recipients[{index}]");
+        let fields = Args::new(recipient, &["email", "role", "first_name", "last_name"])
+            .map_err(|error| invalid(format!("{what}: {error}")))?;
+        let email = fields.opt_str("email").ok().flatten().filter(|email| is_plain_email(email));
+        let Some(email) = email else {
+            return Err(invalid(format!(
+                "{what}: `email` is required and must be a plain address (local@domain)"
+            )));
+        };
+        let role = nested_text(&fields, &what, "role", MAX_RECIPIENT_TEXT_CHARS)?;
+        let mut entry = Map::new();
+        entry.insert("email".into(), Value::String(email.to_string()));
+        entry.insert("role".into(), Value::String(role.to_string()));
+        for key in ["first_name", "last_name"] {
+            if let Some(text) = nested_opt_text(&fields, &what, key, MAX_RECIPIENT_TEXT_CHARS)? {
+                entry.insert(key.into(), Value::String(text.to_string()));
+            }
+        }
+        recipients.push(Value::Object(entry));
+    }
+    let mut body = Map::new();
+    body.insert("name".into(), Value::String(name.to_string()));
+    body.insert("template_uuid".into(), Value::String(template.to_string()));
+    body.insert("recipients".into(), Value::Array(recipients));
+    match args.raw("tokens") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) if items.len() <= MAX_TOKENS => {
+            let mut names = std::collections::BTreeSet::new();
+            let mut tokens = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                let what = format!("tokens[{index}]");
+                let token =
+                    item.as_object().ok_or_else(|| invalid(format!("{what} must be an object")))?;
+                let fields = Args::new(token, &["name", "value"])
+                    .map_err(|error| invalid(format!("{what}: {error}")))?;
+                let name = nested_text(&fields, &what, "name", MAX_TOKEN_NAME_CHARS)?;
+                let value = nested_text(&fields, &what, "value", MAX_TOKEN_VALUE_CHARS)?;
+                if !names.insert(name) {
+                    return Err(invalid(format!(
+                        "{what}: the template variable {name:?} is named twice"
+                    )));
+                }
+                tokens.push(json!({"name": name, "value": value}));
+            }
+            body.insert("tokens".into(), Value::Array(tokens));
+        }
+        Some(_) => {
+            return Err(invalid(format!(
+                "`tokens` must be an array of at most {MAX_TOKENS} objects"
+            )));
+        }
+    }
+    if let Some(folder) = args.opt_id("folder_id")? {
+        body.insert("folder_uuid".into(), Value::String(folder.to_string()));
+    }
+    Ok(Value::Object(body))
+}
+
+/// The path and body of `POST /public/v1/documents/{document_id}/send` for
+/// `pandadoc.documents.send`, checked against its rule: `document_id` an
+/// id; `subject`, optional, 1 to [`MAX_SUBJECT_CHARS`] characters; `message`,
+/// optional, 1 to [`MAX_MESSAGE_CHARS`]; neither blank. The body is `subject`
+/// and `message` when given (`{}` with neither) and nothing else: never
+/// `silent`, so PandaDoc emails the recipients as its default does, and
+/// never `sender`, `reply_to`, `forwarding_settings` or `selected_approvers`.
+/// Pure. <https://developers.pandadoc.com/reference/send-document>
+pub fn send_request(arguments: &Map<String, Value>) -> Result<(String, Value), ToolError> {
+    let args = Args::new(arguments, &["document_id", "subject", "message"])?;
+    let document = args.req_id("document_id")?;
+    let mut body = Map::new();
+    if let Some(subject) = opt_nonblank_text(&args, "subject", MAX_SUBJECT_CHARS)? {
+        body.insert("subject".into(), Value::String(subject.to_string()));
+    }
+    if let Some(message) = opt_nonblank_text(&args, "message", MAX_MESSAGE_CHARS)? {
+        body.insert("message".into(), Value::String(message.to_string()));
+    }
+    Ok((
+        format!("/public/v1/documents/{document}/send"),
+        Value::Object(body),
+    ))
+}
+
+/// PandaDoc's answer with each recipient's `shared_link` removed: the link
+/// opens the document as that recipient and lets whoever holds it sign, so
+/// it never reaches the session, whose receipt and proposal artifact carry
+/// the raw answer (§ Legal and knowledge connector handlers,
+/// "`pandadoc.documents.send`"). Pure.
+pub fn without_signing_links(mut answer: Value) -> Value {
+    if let Some(recipients) = answer.get_mut("recipients").and_then(Value::as_array_mut) {
+        for recipient in recipients {
+            if let Some(recipient) = recipient.as_object_mut() {
+                recipient.remove("shared_link");
+            }
+        }
+    }
+    answer
+}
+
+/// `pandadoc.documents.create_from_template`: `POST /public/v1/documents`
+/// with [`document_from_template_body`]. The result is the `contract` record
+/// of a listing; PandaDoc creates the document asynchronously, so its status
+/// is usually `uploaded` and becomes `draft` later. Not idempotent: a
+/// second send creates a second document.
+pub async fn create_document_from_template(
+    api: &JsonApi,
+    arguments: &Map<String, Value>,
+    idempotency_key: &str,
+) -> Result<ToolOutput, ToolError> {
+    check_idempotency_key(idempotency_key)?;
+    let body = document_from_template_body(arguments)?;
+    let answer = api.send_json(Method::POST, "/public/v1/documents", &body).await?;
+    let record = pandadoc_record(&answer);
+    Ok(write_output(
+        CONNECTOR,
+        "contract",
+        record,
+        answer,
+        idempotency_key,
+        false,
+    ))
+}
+
+/// `pandadoc.documents.send`: `POST /public/v1/documents/{id}/send` with
+/// [`send_request`]. PandaDoc sends only a document in `document.draft`; it
+/// refuses any other status, a send repeated after a lost answer included,
+/// and that refusal is the provider error (the status is not read first).
+/// The result is the listing's `contract` record with `recipients` as
+/// `{signer_name, email}`, and the raw answer [`without_signing_links`]. Not
+/// idempotent.
+pub async fn send_document(
+    api: &JsonApi,
+    arguments: &Map<String, Value>,
+    idempotency_key: &str,
+) -> Result<ToolOutput, ToolError> {
+    check_idempotency_key(idempotency_key)?;
+    let (path, body) = send_request(arguments)?;
+    let answer = without_signing_links(api.send_json(Method::POST, &path, &body).await?);
+    let mut record = pandadoc_record(&answer);
+    record["recipients"] = array(&answer, "recipients")
+        .iter()
+        .map(|recipient| json!({"signer_name": signer_name(recipient), "email": text(recipient, "/email")}))
+        .collect();
+    Ok(write_output(
+        CONNECTOR,
+        "contract",
+        record,
+        answer,
+        idempotency_key,
+        false,
+    ))
+}
+
+/// Run write tool `name` as an approved proposal's execution, under its
+/// idempotency key `key` (the proposal id, [`crate::approved`]). Only
+/// [`ConnectorHandler::call_tool`] calls this, and only for a call the server
+/// marked as the approved execution.
+async fn write(
+    api: &JsonApi,
+    name: &str,
+    arguments: &Map<String, Value>,
+    key: &str,
+) -> Result<ToolOutput, ToolError> {
+    match name {
+        "pandadoc.documents.create_from_template" => {
+            create_document_from_template(api, arguments, key).await
+        }
+        "pandadoc.documents.send" => send_document(api, arguments, key).await,
+        other => Err(write_tool_not_executed_here(other)),
+    }
 }
 
 /// A checked `docusign.envelopes.list` request.

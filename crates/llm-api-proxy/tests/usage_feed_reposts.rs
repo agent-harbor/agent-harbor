@@ -371,6 +371,7 @@ async fn run(first: FirstPost, name: &str) {
             ah_session_id: session.clone(),
             device_id: device.clone(),
             token_sha256: token_sha256.clone(),
+            seq: None,
             record: Some(SessionLlmUsageEvent {
                 request_id: id.as_bytes().to_vec(),
                 role: b"main".to_vec(),
@@ -586,6 +587,7 @@ async fn a_hub_refusing_connections_for_two_minutes_gets_every_record_once() {
             ah_session_id: session.clone(),
             device_id: device.clone(),
             token_sha256: token_sha256.clone(),
+            seq: None,
             record: Some(SessionLlmUsageEvent {
                 request_id: id.as_bytes().to_vec(),
                 role: b"main".to_vec(),

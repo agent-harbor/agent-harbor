@@ -6,19 +6,20 @@
 //! (`ah_cli::extensions::gateway::run_proxy`, with the policy loaded the way
 //! `ah extensions connector-gateway` loads it, from the built-in Extension)
 //! in front of the built `ah-mcp-connector` binary started with the
-//! manifest's own arguments (`docusign-pandadoc --mode read-only`). A read
-//! of the PandaDoc intake queue passes through to PandaDoc, a forbidden
-//! document deletion is refused by the gateway without reaching anything,
-//! and a draft from an approved template and a send for signature, which no
-//! tier names while operator decision O is open, are refused as
-//! unclassified: no proposal is held by the real REST server and nothing
-//! reaches PandaDoc.
+//! manifest's own arguments in the default mode
+//! (`docusign-pandadoc --mode ${options.access_mode}`, which resolves to
+//! `write-gated`). A read of the PandaDoc intake queue passes through to
+//! PandaDoc, a forbidden document deletion is refused by the gateway without
+//! reaching anything, and a DocuSign draft envelope and envelope send, which
+//! no tier names until their slice of M6's write tools (S3) is built, are
+//! refused as unclassified: no proposal is held by the real REST server and
+//! nothing reaches a provider.
 //!
 //! `the_packaged_legal_policies_hold_writes_by_capability` puts the same
-//! gateway in front of the connectors whose write tier is built (Notion,
-//! since M6 S1) in their default `write-gated` mode: each write is held as a
-//! pending proposal under its capability's bundle, and nothing reaches the
-//! provider.
+//! gateway in front of the connectors whose write tier is built (Notion
+//! since M6 S1, PandaDoc since M6 S2) in their default `write-gated` mode:
+//! each write is held as a pending proposal under its capability's bundle,
+//! and nothing reaches the provider.
 //!
 //! This drives the gateway directly rather than through `ah <agent> --with
 //! docusign-pandadoc-legal`, so that the proposal store can be inspected.
@@ -29,7 +30,8 @@
 //!   (`HTTPS_PROXY` and a per-test CA bundle reach `api.pandadoc.com`
 //!   without a network or an account). Its answers are hand-authored from
 //!   the PandaDoc and Notion API references
-//!   (`tests/fixtures/legal/pandadoc-reads.json`, `notion-writes.json`).
+//!   (`tests/fixtures/legal/pandadoc-reads.json`, `pandadoc-writes.json`,
+//!   `notion-writes.json`).
 //!   Only a recorder at the API can show that no write reached it.
 //! - **The REST server is the crate's `RestHarness`** over an in-memory
 //!   database with a stand-in task controller, exactly as the gateway's own
@@ -127,9 +129,14 @@ async fn the_packaged_legal_policy_passes_reads_and_refuses_deletion_drafts_and_
     // docusign-pandadoc-legal` loads it: the built-in package.
     let policy = load_connector_policy("docusign-pandadoc-legal")
         .expect("the built-in docusign-pandadoc-legal resolves");
-    assert!(
-        policy.write_gated_tools.is_empty(),
-        "no write tier while decision O is open"
+    assert_eq!(
+        policy
+            .write_gated_tools
+            .iter()
+            .map(|rule| rule.tool.as_str())
+            .collect::<Vec<_>>(),
+        ah_mcp_connector::connectors::docusign_pandadoc::WRITE_TOOLS,
+        "the write tier is the PandaDoc writes (S2); the DocuSign writes wait on S3"
     );
 
     let config = ServerConfig {
@@ -165,9 +172,17 @@ async fn the_packaged_legal_policy_passes_reads_and_refuses_deletion_drafts_and_
     );
     let (mut agent_writes, proxy_reads) = tokio::io::duplex(1 << 20);
     let (proxy_writes, agent_reads) = tokio::io::duplex(1 << 20);
-    // The connector's command line, exactly as the built-in manifest gives it.
-    let arguments = common::manifest_server_args("docusign-pandadoc-legal");
-    assert_eq!(arguments, ["docusign-pandadoc", "--mode", "read-only"]);
+    // The connector's command line, as the built-in manifest gives it with
+    // its `access_mode` option at the default.
+    assert_eq!(
+        common::manifest_server_args("docusign-pandadoc-legal"),
+        ["docusign-pandadoc", "--mode", "${options.access_mode}"]
+    );
+    let arguments = [
+        "docusign-pandadoc".to_string(),
+        "--mode".into(),
+        "write-gated".into(),
+    ];
     let mut answers = BufReader::new(agent_reads).lines();
 
     let agent = async {
@@ -179,10 +194,11 @@ async fn the_packaged_legal_policy_passes_reads_and_refuses_deletion_drafts_and_
             json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "pandadoc.documents.list",
                    "arguments": {"status": "draft", "query": "MSA", "count": 2}}}),
             json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "pandadoc.documents.delete", "arguments": {"document_id": "msFYActMfJHqNTKH8YSvF1"}}}),
-            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "pandadoc.documents.create_from_template",
-                   "arguments": {"name": "Initech MSA", "template_id": "tmplMSA2026", "recipients": [{"email": "legal@initech.example", "role": "Client"}]}}}),
-            json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "pandadoc.documents.send",
-                   "arguments": {"document_id": "msFYActMfJHqNTKH8YSvF1", "message": "Please sign"}}}),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "docusign.envelopes.create_draft",
+                   "arguments": {"account_id": "8f1c2d3e-4a5b-4c6d-8e7f-9a0b1c2d3e4f", "template_id": "tmpl-nda", "email_subject": "Please sign: Initech NDA",
+                                 "template_roles": [{"role_name": "Client", "name": "Peter Gibbons", "email": "legal@initech.example"}]}}}),
+            json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "docusign.envelopes.send",
+                   "arguments": {"account_id": "8f1c2d3e-4a5b-4c6d-8e7f-9a0b1c2d3e4f", "envelope_id": "e-1"}}}),
         ] {
             transcript.push(format!(">> {message}"));
             agent_writes.write_all(format!("{message}\n").as_bytes()).await.unwrap();
@@ -217,15 +233,16 @@ async fn the_packaged_legal_policy_passes_reads_and_refuses_deletion_drafts_and_
         "the connector exited cleanly"
     );
 
-    // tools/list through the gateway: the read tier, never a forbidden or
-    // unclassified tool.
+    // tools/list through the gateway: the read tier then the write tier,
+    // never a forbidden or unclassified tool.
     let listed: Vec<&str> = replies[1]["result"]["tools"]
         .as_array()
         .unwrap()
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    let expected: Vec<&str> = policy.read_only_tool_names().collect();
+    let mut expected: Vec<&str> = policy.read_only_tool_names().collect();
+    expected.extend(policy.write_gated_tools.iter().map(|rule| rule.tool.as_str()));
     assert_eq!(listed, expected);
 
     // The read reached PandaDoc and came back normalised.
@@ -240,9 +257,9 @@ async fn the_packaged_legal_policy_passes_reads_and_refuses_deletion_drafts_and_
     let refusal = replies[3]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(refusal.contains("forbidden"), "{refusal}");
 
-    // The draft and the send: no tier names them (operator decision O is
-    // open), so the gateway refuses each as unclassified, holds no proposal
-    // and sends nothing.
+    // The DocuSign draft and send: no tier names them until S3, so the
+    // gateway refuses each as unclassified, holds no proposal and sends
+    // nothing.
     for reply in &replies[4..6] {
         assert_eq!(reply["result"]["isError"], true, "{reply}");
         let unlisted = reply["result"]["content"][0]["text"].as_str().unwrap();
@@ -280,10 +297,13 @@ async fn the_packaged_legal_policy_passes_reads_and_refuses_deletion_drafts_and_
 /// its capability's bundle, with its artifact in the session's workspace;
 /// nothing reaches the provider; a deletion is still refused.
 ///
-/// This slice (S1) covers `notion-knowledge`: `notion.pages.update` and
+/// Slice S1 covers `notion-knowledge`: `notion.pages.update` and
 /// `notion.databases.create_row` under `knowledge.write`, bundle
-/// `publication.approve`. The Google Workspace and PandaDoc slices add their
-/// connectors to [`HELD_WRITES`].
+/// `publication.approve`. Slice S2 covers the PandaDoc writes of
+/// `docusign-pandadoc-legal`: `pandadoc.documents.create_from_template`
+/// under `contracts.draft` and `pandadoc.documents.send` under
+/// `contracts.send`, both bundle `legal.approve`. The Google Workspace and
+/// DocuSign slices add theirs to [`HELD_WRITES`].
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_packaged_legal_policies_hold_writes_by_capability() {
     /// One write to hold: the tool, its arguments, its capability, bundle
@@ -304,31 +324,64 @@ async fn the_packaged_legal_policies_hold_writes_by_capability() {
         writes: &'static [HeldWrite],
         forbidden: (&'static str, fn() -> Value),
     }
-    const HELD_WRITES: &[HeldWrites] = &[HeldWrites {
-        extension: "notion-knowledge",
-        handler: "notion",
-        credential_env: "NOTION_ACCESS_TOKEN",
-        writes: &[
-            (
-                "notion.pages.update",
-                || json!({"page_id": "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", "properties": {"Status": {"status": {"name": "Under review"}}}}),
-                "knowledge.write",
-                "publication.approve",
-                "departments/ops/outbox/notion-page-updates/",
+    const HELD_WRITES: &[HeldWrites] = &[
+        HeldWrites {
+            extension: "notion-knowledge",
+            handler: "notion",
+            credential_env: "NOTION_ACCESS_TOKEN",
+            writes: &[
+                (
+                    "notion.pages.update",
+                    || json!({"page_id": "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", "properties": {"Status": {"status": {"name": "Under review"}}}}),
+                    "knowledge.write",
+                    "publication.approve",
+                    "departments/ops/outbox/notion-page-updates/",
+                ),
+                (
+                    "notion.databases.create_row",
+                    || json!({"database_id": "0f1e2d3c-4b5a-4968-8776-5a4b3c2d1e0f", "properties": {"Name": {"title": [{"text": {"content": "Initech"}}]}}}),
+                    "knowledge.write",
+                    "publication.approve",
+                    "departments/ops/outbox/notion-rows/",
+                ),
+            ],
+            forbidden: (
+                "notion.pages.archive",
+                || json!({"page_id": "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"}),
             ),
-            (
-                "notion.databases.create_row",
-                || json!({"database_id": "0f1e2d3c-4b5a-4968-8776-5a4b3c2d1e0f", "properties": {"Name": {"title": [{"text": {"content": "Initech"}}]}}}),
-                "knowledge.write",
-                "publication.approve",
-                "departments/ops/outbox/notion-rows/",
+        },
+        HeldWrites {
+            extension: "docusign-pandadoc-legal",
+            handler: "docusign-pandadoc",
+            credential_env: "PANDADOC_ACCESS_TOKEN",
+            writes: &[
+                (
+                    "pandadoc.documents.create_from_template",
+                    || {
+                        json!({"template_id": "hryJY9mqYZHjQCYQuSjRQg", "name": "Globex NDA",
+                              "recipients": [{"email": "bill@globex.example", "role": "Client"}]})
+                    },
+                    "contracts.draft",
+                    "legal.approve",
+                    "departments/legal/outbox/contract-drafts/",
+                ),
+                (
+                    "pandadoc.documents.send",
+                    || {
+                        json!({"document_id": "msFYActMfJHqNTKH8YSvF1", "subject": "Please sign: Acme MSA",
+                              "message": "Hello Jordan,\nthe MSA is ready for your signature."})
+                    },
+                    "contracts.send",
+                    "legal.approve",
+                    "departments/legal/outbox/signature-requests/",
+                ),
+            ],
+            forbidden: (
+                "pandadoc.documents.delete",
+                || json!({"document_id": "msFYActMfJHqNTKH8YSvF1"}),
             ),
-        ],
-        forbidden: (
-            "notion.pages.archive",
-            || json!({"page_id": "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"}),
-        ),
-    }];
+        },
+    ];
 
     let mut log = TestLog::new("legal_gateway_policy", "held_writes");
     let home = tempfile::tempdir().unwrap();
@@ -338,9 +391,9 @@ async fn the_packaged_legal_policies_hold_writes_by_capability() {
     std::fs::write(&ca_path, ca.certificate_pem()).unwrap();
     // The replay would answer every write, so only its recorder can show
     // that none was sent.
-    let providers = InterceptingProxy::start(ca, legal_fixtures("notion-writes.json"))
-        .await
-        .unwrap();
+    let mut replay = legal_fixtures("notion-writes.json");
+    replay.0.extend(legal_fixtures("pandadoc-writes.json").0);
+    let providers = InterceptingProxy::start(ca, replay).await.unwrap();
     // SAFETY: set before any thread of this test reads the environment; the
     // test process runs this test alone (nextest).
     unsafe {

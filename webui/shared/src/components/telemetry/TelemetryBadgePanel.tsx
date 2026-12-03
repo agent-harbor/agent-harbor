@@ -76,7 +76,7 @@ const card = 'rounded-xl border border-bdr bg-surface-overlay p-4';
 const heading = 'mb-3 text-sm font-semibold text-heading';
 const note = 'text-xs text-secondary';
 const field =
-  'rounded-lg border border-bdr bg-surface-hover px-3 py-2 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none';
+  'rounded-lg border border-bdr bg-surface-hover px-3 py-2 text-sm text-primary focus:border-brand/50 focus-ring focus:outline-none';
 const smallButton =
   'shrink-0 cursor-pointer rounded-lg border border-bdr px-3 py-1 text-xs text-primary transition-colors hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50';
 

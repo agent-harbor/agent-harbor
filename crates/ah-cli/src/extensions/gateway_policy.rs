@@ -13,8 +13,13 @@
 //! copy decides only the reads that run inside the session: a `read_only`
 //! tool is forwarded to the session's connector server only when the copy
 //! gives its `(capability, read_only)` operation the effect `unattended`.
+//! The copy is keyed by tool capability and tier
+//! (`specs/Department-SaaS-Connectors.md` § "Capability sets", "Each
+//! operation's capability"): the capability of a call is its tool's tool
+//! capability, which the server's effective policy lists one row per tier.
 //! For a write-gated tool the copy only refuses early: when it makes the
-//! rule's own `(capability, write_gated)` operation `denied`, the gateway
+//! tool capability of the rule's own capability, in the `write_gated` tier,
+//! `denied`, the gateway
 //! refuses the call without sending it to the server, which would refuse it
 //! too.
 //! [`PolicyCache`] keeps that copy:
@@ -324,7 +329,8 @@ pub struct CallRecord {
     pub extension: String,
     /// The tool.
     pub tool: String,
-    /// The capability its entry names.
+    /// Its tool capability: the capability its entry names, with the
+    /// connector's and the tool's segments.
     pub capability: String,
     /// The tier (`read_only`).
     pub tier: String,

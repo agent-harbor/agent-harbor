@@ -254,7 +254,7 @@ function TabSelect(props: ChangesTabBarProps): JSX.Element {
       <button
         ref={button}
         type="button"
-        class="flex h-7 min-w-0 max-w-full items-center self-center gap-1.5 rounded-md border border-bdr-interactive bg-surface-inset px-2 text-xs font-medium text-heading hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-brand"
+        class="flex h-7 min-w-0 max-w-full items-center self-center gap-1.5 rounded-md border border-bdr-interactive bg-surface-inset px-2 text-xs font-medium text-heading hover:bg-surface-hover focus-ring"
         aria-haspopup="listbox"
         aria-expanded={open()}
         aria-label={`Changes category: ${currentTab().label}`}

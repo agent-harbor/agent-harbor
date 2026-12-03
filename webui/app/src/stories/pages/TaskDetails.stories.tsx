@@ -1257,7 +1257,10 @@ export const RingMicrophoneBlocked: Story = {
   },
 };
 
-/** Answered here: the call panel opens over the page, and collapses into the call bar (WCALL-AREQ4). */
+/**
+ * Answered here: the call panel takes the right sidebar's place, and collapses
+ * into the call bar, giving the sidebar back (WCALL-AREQ4).
+ */
 export const RingAnsweredCallPanel: Story = {
   tags: ['calls'],
   render: () =>
@@ -1272,8 +1275,12 @@ export const RingAnsweredCallPanel: Story = {
   play: async () => {
     const toast = await screen.findByTestId('call-ring-toast', {}, SLOW);
     await userEvent.click(within(toast).getByRole('button', { name: /^Answer/ }));
-    await expect(await screen.findByTestId('active-call-panel', {}, SLOW)).toBeVisible();
+    const panel = await screen.findByTestId('active-call-panel', {}, SLOW);
+    await expect(panel).toBeVisible();
+    await expect(screen.getByTestId('task-details-files-panel')).toContainElement(panel);
+    await expect(screen.getByTestId('task-details-review-sidebar')).not.toBeVisible();
     await userEvent.click(screen.getByTestId('call-collapse'));
     await expect(await screen.findByTestId('call-bar', {}, SLOW)).toBeVisible();
+    await expect(screen.getByTestId('task-details-review-sidebar')).toBeVisible();
   },
 };

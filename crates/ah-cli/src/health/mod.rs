@@ -31,6 +31,7 @@ mod screen_capture;
 #[cfg(debug_assertions)]
 pub(crate) mod scripted_grants;
 mod self_test;
+mod session_trust_check;
 mod snapshot_daemon_check;
 pub mod starting_points;
 pub(crate) mod terminal;

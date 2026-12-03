@@ -76,7 +76,7 @@ export interface BudgetPauseCardProps {
 }
 
 const actionClass =
-  'rounded border px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-brand';
+  'rounded border px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 focus-ring';
 const approveClass = `${actionClass} border-status-success/50 bg-status-success-bg text-status-success-text hover:bg-status-success/25`;
 const secondaryClass = `${actionClass} border-bdr bg-surface-card text-secondary hover:bg-surface-hover/50 hover:text-heading`;
 const cancelClass = `${actionClass} border-status-error/40 bg-transparent text-status-error-text hover:bg-status-error-bg`;
