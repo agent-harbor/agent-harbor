@@ -502,15 +502,37 @@ operator decision 2026-11-25). The front-end starts no runner itself, and the
 launcher of rules 2 and 3 below is then the daemon. The runner's lifetime is
 still independent of the daemon's: a unit of the user manager, or a double
 fork, is not the daemon's child for long. _Amendment (Agent Session
-Supervision M4 P3, 2026-11-25)._ As built (M4 P3b, 2026-11-26), the daemon's
-task executor starts the runner as its own child in the daemon's unit, the
-shape [Agent-Session-Supervision.md §5](Agent-Session-Supervision.md#5-recovery-classification-and-continuation-input)
-"Implementation" describes for a daemon-forked runner; the transient unit of
-rule 1 for a daemon-started runner is not built yet, and a daemon restart
-under `KillMode=control-group` would still reach such a runner. The daemon
-passes the runner its execution epoch (`--execution-epoch`) and its
-`[supervision]` settings as arguments. _Amendment (Agent Session Supervision
-M4 P3b, 2026-11-26)._ An `ah <agent>` started by an agent (a sub-session) and a daemon
+Supervision M4 P3, 2026-11-25)._ The daemon passes the runner its execution epoch (`--execution-epoch`) and
+its `[supervision]` settings as arguments. _Amendment (Agent Session
+Supervision M4 P3b, 2026-11-26)._ As built (M4, 2026-12-03), on Linux with a
+reachable user manager the per-user daemon's task executor starts every
+runner it launches as the transient unit of rule 1, generation 1
+(`ah-runner-<session-id>-1`: a launch adopts no predecessor), `Type=exec`
+with `Delegate=yes` and `--collect`, its output appended to the session's
+runner log in the runners directory. The environment goes through the file
+of rule 2 (`<unit>.env` in the runners directory): the unit's command is
+`ah __ah-runner-environment <file> <runner command>`, a private mode of `ah`
+that, before anything else in `main`, refuses a file that is not a regular
+file of this user readable only by it, reads it, deletes it and executes the
+runner in place under exactly its entries plus the variables the user manager
+set for the unit, so the unit's main process is the runner; a file it cannot
+take starts nothing. The launch's secrets, which a child of the daemon gets on
+an inherited descriptor, are served once on the launch-secrets socket instead,
+whose address is in the file (pending the operator's review: a new decision,
+see [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md)). The daemon keeps `systemd-run --wait` as its
+child to learn the runner's exit status; that watch ending by a signal (the
+daemon's own unit stopping) leaves the runner running. A stop or cancel of the
+session stops the unit through the user manager and waits until it is no
+longer active. A unit of that name that already exists is never adopted or
+stopped: the launch fails (pending the operator's review: until a daemon adopts
+a runner that outlived it, deliverable 7 of the M4 plan, a relaunch of a
+session whose runner still runs is refused rather than replacing it). Without a user manager, or for a session id that
+cannot be part of a unit's name, the runner stays the daemon's child in the
+daemon's unit (the shape
+[Agent-Session-Supervision.md §5](Agent-Session-Supervision.md#5-recovery-classification-and-continuation-input)
+"Implementation" describes for a daemon-forked runner, not yet the double fork
+of rule 3), and the daemon logs why. _Amendment (Agent Session Supervision M4,
+2026-12-03)._ An `ah <agent>` started by an agent (a sub-session) and a daemon
 spawned from inside an agent's tree (issue
 `2026-11-03-a-daemon-auto-spawned-inside-an-agent-session-dies-when-that-session-ends`)
 go through the same path, so no session's command-tree supervisor adopts

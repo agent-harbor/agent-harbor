@@ -1015,6 +1015,36 @@ pub fn runner_generation_manifest_file_name(session_id: &str, generation: u64) -
     format!("{stem}.{generation}.json")
 }
 
+/// The transient user service the runner of `session_id`'s `generation` is
+/// started as: `ah-runner-<session id>-<generation>` (`specs/Live-Upgrades.md`
+/// § Who starts the runner, rule 1). The generation is part of the name
+/// because the old and the new runner of one session run side by side during
+/// a hand-over; a runner that adopts no predecessor is generation 1.
+pub fn runner_unit_name(session_id: &str, generation: u64) -> String {
+    format!("ah-runner-{session_id}-{generation}")
+}
+
+/// Whether `session_id` can be part of a unit name as it is: ASCII letters,
+/// digits, `-`, `_` and `.`, short enough that [`runner_unit_name`] with its
+/// `.service` suffix stays under systemd's 255-byte limit
+/// (<https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#Description>).
+pub fn session_id_names_a_unit(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id.len() <= 200
+        && session_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+}
+
+/// The log a runner of `session_id` started as a unit appends its output to,
+/// in the runners directory `run_dir`: `<encoded id>.runner.log`, shared by
+/// every generation of the session.
+pub fn runner_log_path(run_dir: &std::path::Path, session_id: &str) -> std::path::PathBuf {
+    let manifest = runner_manifest_file_name(session_id);
+    let stem = manifest.strip_suffix(".json").unwrap_or(&manifest);
+    run_dir.join(format!("{stem}.runner.log"))
+}
+
 /// `session_id`'s agent file: `{session_id}.agent.json` in
 /// [`runner_manifests_dir`], wherever its manifest is, so a daemon finds it
 /// by the session id alone (`specs/Live-Upgrades.md` § Detecting a pending

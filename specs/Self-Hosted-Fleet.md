@@ -1893,7 +1893,15 @@ values in memory. They are used in-process and never exported. So the agent has 
 in its environment nor the descriptor open. `ah agent record` runs its child on a PTY whose
 descriptors above stderr are closed, so for that one hop it serves the values once over a socket named by
 `AH_LAUNCH_SECRETS_SOCKET` (on Linux an abstract one, so nothing is left on disk; elsewhere in a fresh
-owner-only directory), refusing another user and closing after one read or two minutes. Environment-based unlock is unchanged for a person running
+owner-only directory), refusing another user and closing after one read or two minutes. A runner
+the daemon starts as a transient systemd user service of its own
+([Live-Upgrades.md § Who starts the runner](Live-Upgrades.md#who-starts-the-runner)) cannot inherit a
+descriptor from the daemon either, so the daemon serves it the values the same way, once, on that
+socket, whose address it hands the runner in the runner's environment file; the values themselves are
+never in the file or the unit's properties. _Amendment (Agent Session Supervision M4, 2026-12-03),
+pending the operator's review: it extends the one-hop socket to a second hop, whose window lasts until the
+runner unit has started._
+Environment-based unlock is unchanged for a person running
 `ah agent start`. Not available on Windows, where a launch needing these values refuses at the
 unlock or the entitlement check.
 

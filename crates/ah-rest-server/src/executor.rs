@@ -2593,6 +2593,13 @@ pub struct TaskExecutor {
     /// `ah_session_supervision::runner_settings`). Defaults when the host gave
     /// none.
     runner_supervision: ah_session_supervision::runner_settings::RunnerSupervisionSettings,
+    /// Whether the managed launch starts each runner as a transient systemd
+    /// user service of its own where a user manager answers
+    /// (`specs/Live-Upgrades.md` § Who starts the runner, rule 1), rather than
+    /// as this process's child. Set by the per-user daemon
+    /// ([`Self::with_runner_units`]); an executor built for anything else
+    /// (a test, the standalone REST server) keeps its runners its children.
+    runner_units: bool,
     session_socket_paths: Arc<Mutex<HashMap<String, PathBuf>>>,
     /// What [`Self::attach_recorder_control`] registered per session, so a
     /// live registration is only replaced by its own owner and
@@ -3254,6 +3261,7 @@ impl TaskExecutor {
             task_manager_socket_path,
             socket_dir: None,
             runner_supervision: Default::default(),
+            runner_units: false,
             session_socket_paths: Arc::new(Mutex::new(HashMap::new())),
             recorder_control_attachments: Arc::new(Mutex::new(HashMap::new())),
             undelivered_recorder_stops: Arc::new(Mutex::new(HashMap::new())),
@@ -3320,6 +3328,18 @@ impl TaskExecutor {
         settings: ah_session_supervision::runner_settings::RunnerSupervisionSettings,
     ) -> Self {
         self.runner_supervision = settings;
+        self
+    }
+
+    /// Start each runner as a transient systemd user service of its own,
+    /// `ah-runner-<session id>-<generation>`, where a systemd user manager
+    /// answers (`specs/Live-Upgrades.md` § Who starts the runner, rules 1 and
+    /// 2; Agent Session Supervision §3.2 rule 3), so it outlives this process
+    /// and a stop of this process's unit. Without a user manager the runner
+    /// stays this process's child, and the launch logs why. The per-user
+    /// daemon sets it.
+    pub fn with_runner_units(mut self, enabled: bool) -> Self {
+        self.runner_units = enabled;
         self
     }
 
@@ -3697,6 +3717,7 @@ impl TaskExecutor {
             task_manager_socket_path: self.task_manager_socket_path.clone(),
             socket_dir: self.socket_dir.clone(),
             runner_supervision: self.runner_supervision.clone(),
+            runner_units: self.runner_units,
             session_socket_paths: Arc::clone(&self.session_socket_paths),
             recorder_control_attachments: Arc::clone(&self.recorder_control_attachments),
             undelivered_recorder_stops: Arc::clone(&self.undelivered_recorder_stops),

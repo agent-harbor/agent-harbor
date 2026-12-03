@@ -656,15 +656,12 @@ pub fn runner_unit_name(session_id: &str) -> String {
 /// runner's parent is the manager, not the viewer or the pane.
 #[must_use]
 pub fn user_service_manager_available() -> bool {
-    if !cfg!(target_os = "linux") {
-        return false;
+    #[cfg(unix)]
+    {
+        ah_proc_contain::runner_env::user_manager_reachable()
     }
-    std::process::Command::new("systemctl")
-        .args(["--user", "show-environment"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    #[cfg(not(unix))]
+    false
 }
 
 /// [`hand_off_to_a_detached_child`] for a run parented by the user's service
