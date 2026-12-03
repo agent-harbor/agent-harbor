@@ -371,10 +371,10 @@
    LLM-Request-Capture.md LRC-AREQ1, "Remote proxy": the proxy numbers each capture session's records (=seq=), so a record dropped by the bounded queue or the backlog, or held by a hub that restarted, is a missing =seq= the reader marks partial. Today the gap marker covers only a stream that fell behind and a backlog cut at the hub; a drop at the proxy (=UsageForwarder::backlog_dropped=, the full queue) or a hub restart reaches the reader as nothing.
 
 *** Deliverables
-    - [ ] Proxy (owned by selection-and-accounts, selmetrics; lands with their LSM8-D16; not this campaign's code, =crates/llm-api-proxy/src/remote/usage_feed.rs=): the proxy stamps each usage record's =seq= when it produces it, from 1 per capture session, before the request-side queue (LLM-Request-Capture.md LRC-AREQ1, "Record numbers").
-    - [ ] Proxy (selection-and-accounts): each capture session's next =seq= is kept in =usage-seq.json= in =--state-dir=, on the backlog file's write schedule, so it survives a restart whether or not the backlog file exists.
-    - [ ] Proxy (selection-and-accounts): every drop after stamping is counted by reason in =ah_llm_proxy_usage_feed_dropped_total{reason}= (=queue_full=, =backlog_full=, =refused=, =backlog_file=).
-    - [ ] Proxy (selection-and-accounts): a re-post keeps each record's original =seq=, including the halves of a batch split after =400 llm_usage_item_invalid= (LSM8-D16).
+    - [x] Proxy (owned by selection-and-accounts, selmetrics; lands with their LSM8-D16; not this campaign's code, =crates/llm-api-proxy/src/remote/usage_feed.rs=): the proxy stamps each usage record's =seq= when it produces it, from 1 per capture session, before the request-side queue (LLM-Request-Capture.md LRC-AREQ1, "Record numbers").
+    - [x] Proxy (selection-and-accounts): each capture session's next =seq= is kept in =usage-seq.json= in =--state-dir=, on the backlog file's write schedule, so it survives a restart whether or not the backlog file exists.
+    - [x] Proxy (selection-and-accounts): every drop after stamping is counted by reason in =ah_llm_proxy_usage_feed_dropped_total{reason}= (=queue_full=, =backlog_full=, =refused=, =backlog_file=).
+    - [x] Proxy (selection-and-accounts): a re-post keeps each record's original =seq=, including the halves of a batch split after =400 llm_usage_item_invalid= (LSM8-D16).
     - [ ] The hub stores and forwards =seq= and keeps no state for it beyond the record.
     - [ ] The recorder marks its figures partial (=source: gap=) from the first missing =seq= on, and records the hole.
     - [ ] The recorder ignores a =seq= it holds with the same request id (a re-post), and keeps a record whose =seq= goes backwards with a new request id, counting it once and marking the figures partial from there; it never drops a record for its =seq=.
@@ -388,15 +388,15 @@
     - test_name: a_dropped_record_leaves_a_counted_hole
       file: =crates/llm-api-proxy= tests (selection-and-accounts, with LSM8-D16)
       description: records stamped 1-4 where the queue is full at record 2 and the hub answers the post holding record 4 with a final =4xx=; the posted =seq= values are 1 and 3, and =ah_llm_proxy_usage_feed_dropped_total= counts one =queue_full= and one =refused=. Control: with room and a =200=, 1-4 are posted and nothing is counted.
-      status: pending
+      status: passing 2026-12-03 (unit test in =crates/llm-api-proxy/src/remote/usage_feed.rs=); mutations "stamp at post time" and "queue_full counted before stamping" red (posted [1, 2], want [1, 3])
     - test_name: the_seq_counter_survives_a_proxy_restart_without_a_backlog
       file: =crates/llm-api-proxy= tests (selection-and-accounts)
       description: a capture session's records 1-3 are posted and taken (the backlog file is removed); the proxy restarts and the session's next record is stamped 4, read from =usage-seq.json=. Control: with =usage-seq.json= removed before the restart the next record is stamped 1, which the reader test below handles.
-      status: pending
+      status: passing 2026-12-03 (=crates/llm-api-proxy/tests/usage_feed_seq.rs=; red on the unmodified proxy: no =usage-seq.json=); mutation "counter not persisted" red
     - test_name: a_repost_keeps_its_original_seq
       file: =crates/llm-api-proxy= tests (selection-and-accounts, with LSM8-D16)
       description: a batch of records 5-8 answered =400 llm_usage_item_invalid= for record 7 is split and re-posted; the hub receives 5, 6 and 8 with those numbers, and record 7 is counted =refused=. Variant: a backlog re-post after a timeout carries the same numbers as the first post.
-      status: pending
+      status: passing 2026-12-03 (=crates/llm-api-proxy/tests/usage_feed_seq.rs=, stub hub; the timeout variant is the unit test =a_repost_after_a_timeout_keeps_its_numbers=); mutation "renumber on split" red
     - test_name: the_reader_ignores_a_reposted_seq_and_keeps_a_backward_one
       file: the recorder's live usage feed tests (=ah_tui::live_usage_feed=)
       description: after 1-3, a second 3 with the same request id is ignored and the figures stay complete; then a 2 with a new request id (a reused number) is kept, counted once, and marks the figures partial. Control: a stream of 1-3 with no repeat stays complete.
@@ -1334,7 +1334,7 @@
 
 ** M9h: Granted Extension intents reach the viewer, and M9d's end-to-end popup test
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M9d, M9e, M9f
    :executor: status-bar-q2 (ah-status-row)
    :END:
@@ -1347,20 +1347,20 @@
 
 *** Deliverables
     - [X] 1. The viewed path (landed as 6320f24a00f9 on agents, 2026-12-01; commit 2562558657). The core sends a decided intent for scope =viewed= back to the requesting viewer over its per-viewer plugin-frame stream, which the viewer already reads. The TUI takes it and applies it the way M9e's viewer intent does: the cost, context or account popup, or Switch Account's confirmation with =to= preselected. No new connection.
-    - [ ] 2. The any path. A decided intent for scope =any= (another session of the tenant) goes from the server to the user's daemon, which delivers it to that session's live viewer (=delivered=) or answers =no-viewer= so the app opens the task page at its panel. The spec does not yet say how the server reaches the daemon: that channel is specified first, in Intents.md, before it is built.
-    - [ ] 3. The core's answer. Until deliverables 1 and 2 land, a granted popup stays =unavailable= with the reason stated in Intents.md; after them, a granted popup in a live viewer is =run= and delivered, and a refused one changes nothing.
+    - [X] 2. The any path. A decided intent for scope =any= (another session of the tenant) goes from the server to the user's daemon, which delivers it to that session's live viewer (=delivered=) or answers =no-viewer= so the app opens the task page at its panel. The spec does not yet say how the server reaches the daemon: that channel is specified first, in Intents.md, before it is built.
+    - [X] 3. The core's answer. Until deliverables 1 and 2 land, a granted popup stays =unavailable= with the reason stated in Intents.md; after them, a granted popup in a live viewer is =run= and delivered, and a refused one changes nothing.
 
 *** Verification
     - test_name: end to end from an Extension (M9d's verification, moved from M9e)
       file: =crates/ah-rest-server/tests/plugin_intent_end_to_end.rs= with the fixture =crates/ah-rest-server/tests/fixtures/extension-intent=: the real plugin host and server, and the Extension installed through the one install path (M9f). The viewer is read from its per-viewer stream, as the TUI reads it; the TUI's own decoding of the event is tested by =account_switch_picker=.
       description: A fixture Extension granted =intent.session.open-popup= for =viewed= has its widget click run the cost popup in the viewer that shows the session, through the real grant, delivery and viewer, with no stub and no skip. A refused intent changes nothing, and revoking the grant makes the next click refused.
-      status: pending
+      status: passing (2026-12-03, arch: =plugin_intent_end_to_end= 1/1, 6.3 s, on status-bar-m9h @ c3270ec3b6)
       vacuity_guard: The granted click asserts the popup that opened.
       negative_control: Revoking the grant makes the next click refused.
     - test_name: the any path to a viewer
       file: =crates/ah-server= tests of the daemon's own viewer registry (=dashboards::a_session_intent_reaches_the_viewer_that_shows_that_session_only=) and the =viewerIntent= answer in =crates/ah-rest-server= (=viewer_intent_wire_tests=, =session_answer_tests=). Not yet a daemon process with a real viewer attached.
       description: A granted intent for another session is delivered to that session's viewer only; with no live viewer the answer is =no-viewer= and the task page opens at its panel.
-      status: pending
+      status: passing (2026-12-03, arch: =granted_intent_reaches_viewer_m9h= 1/1 on status-bar-m9h @ c3270ec3b6, 22 s: the granted click reaches the viewer of the session, the most recently focused viewer takes it and the other's channel stays empty, a revoked grant is answered not-granted and reaches no viewer; the no-viewer answer opens the task page at its panel, electron-app =session-intent= 23/23)
       vacuity_guard: The other session's viewer is asserted unchanged.
       negative_control: A grant for a session the plugin's viewer does not show is refused.
 

@@ -13,6 +13,7 @@ import type { ChatHistorySessionItemDto } from '../../pages/task-details/history
 import { createMockChangesApi } from '../../stand-ins/changes';
 import { createStandInWorkspaceSidebarServices } from '../../stand-ins/sidebar';
 import { createFixtureHomeApi } from '../../stand-ins/home';
+import { createStandInSessionSearch } from '../../stand-ins/session-search';
 import { createHomePageVM } from '../../pages/home/home-page-vm';
 import { HomePageView } from '../../pages/home/HomePageView';
 import type { HomeApi, HomeLaunchServices } from '../../pages/home/services';
@@ -82,6 +83,8 @@ export function page(opts: HomePageOptions = {}) {
         ? {}
         : { changes: opts.changes ?? createMockChangesApi({ latencyMs: 120 }) }),
       workspaceSwitcher: opts.workspaceSwitcher ?? createFakeWorkspaceSwitcher(),
+      // The top bar search box: the stand-in session index (HSS4).
+      search: createStandInSessionSearch(),
       ...(opts.launch === null ? {} : { launch: opts.launch ?? createFixtureLaunch() }),
     }),
     { conversationId, ...(opts.expanded ? { expanded: opts.expanded } : {}) },

@@ -1,0 +1,134 @@
+#+TITLE: Test daemons signed in to the production hub through the host's managed configuration (security)
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-12-03) by this branch; see Resolution and Open
+  :recorded: 2026-12-03
+  :observed_in: gpu-server-002 (NixOS fleet host), agent-harbor test runs of one worktree (=~/.aht-f9a65297/run-4115170=, =run-456875=), 2026-12-02 about 09:00 to 2026-12-03 about 02:00; code read on agents 886202e68a
+  :area: crates/config-core/src/paths.rs, crates/config-core/src/lib.rs, crates/ah-cli/src/fleet/ (declared.rs, mod.rs, test_isolation.rs), crates/ah-cli/src/daemon/test_run_binding.rs, crates/ah-cli/tests/{remote_llm_proxy_e2e,held_login_remote_launch_e2e,servers_proxy_cli}.rs
+  :related: [[file:2026-11-05-leaked-test-daemons-poll-host-zfs-and-melt-the-host.org][2026-11-05-leaked-test-daemons-poll-host-zfs-and-melt-the-host]], [[file:2026-11-18-superseded-executor-svids-leave-the-executor-registered-and-the-daemon-gets-409-enrollment-already-active-forever.org][2026-11-18 (409 enrollment_already_active)]], [[file:../specs/Configuration.md][Configuration.md]] §"Host layers under a test run", [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]] §3.2.2 "Under a test run", [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]] § Test-run binding
+  :END:
+
+* Observed
+
+  On gpu-server-002 the fleet's main manager stopped ten =ah daemon serve
+  --daemon-child= processes, 15 to 17 hours old, about 140 MB each, parented
+  by the user's systemd manager, their runner gone and their working
+  directory deleted: eight from test run =run-4115170= and two from
+  =run-456875= of one worktree (=~/.aht-f9a65297/=).
+
+  What they left behind:
+  - Each run directory holds only one =.tmp*= directory per daemon (eight and
+    two), and each of those only =ah-home/= (=daemon.sqlite= and its WAL, a
+    =server.pid.instance-lock=, =credentials/vault/session.json= and its lock)
+    and =enrollment-state/=. Everything else of the runs is gone: the suite
+    ended and removed its tree, and the daemons, still writing, created these
+    directories again.
+  - Every =enrollment-state/enrollments.toml= holds an automatic row for the
+    *production* hub: =name = "100.83.29.229"=, =remote-server =
+    "http://100.83.29.229:39030"= (=macbook-2012= on the mesh network),
+    =source = "auto"=, =last-error= =self-enroll refused: HTTP 409 Conflict
+    … enrollment_already_active … executor_id = "byo-304700aefe91e7b7-…"=.
+
+  So test daemons signed in to the production hub with the host's API key and
+  asked it, again and again, to enroll the host's own device (the 409 is the
+  hub saying the host's real daemon holds that enrollment). That is a test
+  reaching production with production credentials, and part of the 409
+  traffic the 2026-12-01 hub volume review counted.
+
+* Cause
+
+  1. *The host's managed layer.* The NixOS module writes
+     =/etc/agent-harbor/users/<account>.toml= (the managed layer,
+     Configuration.md §"The managed layer"). On gpu-server-002 it declares
+     =[servers.macbook-2012]= with =url = "http://100.83.29.229:39030"= and
+     =api_key_file = "/run/agenix/agent-harbor-daemon/api-key-macbook-2012"=.
+     Neither =AH_HOME= nor =HOME= moves it, so every daemon of the account
+     loads it and its declared-enrollment step signs in with that key
+     (Self-Hosted-Fleet.md §3.2.1). =scripts/run-test-suite.sh= has pointed
+     =AH_MANAGED_CONFIG= at a file that does not exist since 2026-11-28
+     (da56130cff), which keeps a test run off it.
+  2. *Two tests scrub that variable away.*
+     =remote_llm_proxy_e2e::device_ah_with= and the launch helper of
+     =held_login_remote_launch_e2e= remove every =AH_*=, =XDG_*= and
+     provider variable from the =ah= they start, to free it from the
+     runner's session. That also removed =AH_MANAGED_CONFIG= (so the managed
+     layer loaded and the daemon signed in to production) and the suite
+     identity =AH_TEST_SUITE_*= (so the owner binding of 2026-11-05 did not
+     bind the daemon to the run, and the suite guard =check-test-daemons.sh=,
+     which looks for the run's id, did not see it). Both write
+     =enrollment-state= beside =ah-home= in their test directory, the layout
+     left behind. (=servers_proxy_cli= has the same layout but does not
+     scrub; its =Cli= set only =AH_HOME=, leaving =HOME= and the XDG
+     directories on the developer's.)
+  3. *The home binding missed a re-created home.* Under =NEXTEST= (which the
+     scrubs keep) a test daemon shuts down once its =AH_HOME=, having
+     existed, is removed; it polls once a second. These daemons kept writing
+     into their home (the vault session lock, the enrollment registry, their
+     database), re-creating the directories between polls, so the poll found
+     the path present each time.
+
+* Resolution
+
+  - *Host layers withheld from a test run* (=config_core::paths::host_layers_withheld=;
+    Configuration.md §"Host layers under a test run"). Under =NEXTEST=,
+    =AH_TEST_HARNESS= or =AH_TEST_SUITE_RUN_ID=, the loader reads neither the
+    machine's real system file nor the per-account managed file derived from
+    it. A test that wants one points the system file into a temporary tree or
+    names its managed file with =AH_MANAGED_CONFIG=. This holds when a test
+    scrubs =AH_*=, because the scrubs keep =NEXTEST=.
+  - *A test run's fleet reaches only this host*
+    (=crates/ah-cli/src/fleet/test_isolation.rs=; Self-Hosted-Fleet.md
+    §3.2.2 "Under a test run"). Under a test run a declaration or vault join
+    of a server not on this host (an address that is not loopback, or a name
+    that does not resolve only to loopback) is an error on its row with a
+    warning, and the fleet pass skips a stored session for such a server: no
+    sign-in, no self-enroll mint, no enrollment. Independent of the
+    configuration and the environment a test gives its daemon.
+  - *A replaced home counts as removed* (=test_run_binding::poll_once=;
+    Auto-Daemonization.md § Test-run binding): the watch records the home's
+    identity (device and inode) and releases the daemon when the path comes
+    back with another one.
+  - *The tests.* =remote_llm_proxy_e2e= and =held_login_remote_launch_e2e=
+    keep =AH_TEST_SUITE_*=, =AH_TEST_HARNESS= and =AH_MANAGED_CONFIG= when
+    they scrub, so their daemons are bound to the run and the suite guard
+    names, stops and fails a leaked one with its test. =servers_proxy_cli='s
+    =Cli= sets =HOME= and the XDG directories in the test's tree, as its
+    =IsolatedCli= does.
+
+  A leaked daemon now fails its run with the test named: the suite guard
+  (=scripts/check-test-daemons.sh=, 2026-11-05) reports each daemon carrying
+  the run's id with its test, stops it and fails the run; the fixed scrubs
+  keep that id.
+
+* Tests
+
+  - =config-core= =host_layer_tests=: every test-run marker is recognised, a
+    scrub that kept only =NEXTEST= included; only the machine's real system
+    file is withheld, only under a test run.
+  - =ah-cli= =fleet::test_isolation= unit tests: the server of this leak and a
+    LAN address are refused under a test run; loopback addresses and a name
+    resolving only to loopback are allowed; an unresolvable name and a
+    malformed URL are refused; outside a test run nothing is refused or
+    resolved.
+  - =ah-cli= =daemon::test_run_binding=: a home replaced between two polls
+    releases the daemon; an unreadable probe or a platform without an
+    identity does not misfire; the real probe gives a re-created directory
+    another identity.
+
+* Open
+
+  - Other tests scrub =AH_*= or clear their child's environment
+    (=session_new_seed_from= keeps the suite identity; others do not). The
+    two rules above make such a daemon safe (no host layers, no server off
+    this host), but it is still bound to its run only through its home.
+    A shared helper for "free this child from the runner's session" that
+    keeps the run's identity would close that for every test.
+  - The fleet rule covers the daemon's declared sign-in, vault join and
+    self-enrollment. Commands a test runs directly (=ah login --server=,
+    =ah servers ...=) are not refused by it; with the host layers withheld
+    they have no production server or key to use unless the test supplies
+    one.
+  - The operating system's keyring is not moved by =AH_HOME= either. No
+    leaked daemon here used it, but a test that reaches code reading it
+    reads the user's.

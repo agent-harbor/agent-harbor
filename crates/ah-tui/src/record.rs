@@ -10603,10 +10603,13 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     let exit_state = apply_to_state_feed(state_feed.as_deref(), &activity, |_, _| {
         vec![ah_agent_activity::Signal::AgentExited]
     });
-    let terminal_status = settle_terminal_status(
+    // A supervised session's exit 0 is published as a wait for the manager
+    // (Agent Session Supervision SS-15): the wait's events precede the status.
+    let terminal_end = settle_terminal_status(
         result.exit_status.code,
         result.exit_status.signaled,
         passthrough_stopped_because.get().copied(),
+        args.supervision.serves_supervised_launch(),
         terminal_status_sink.as_ref(),
     );
     if let Some(forwarder) = &event_forwarder {
@@ -10615,11 +10618,9 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         for event in exit_state.into_iter().filter(|event| !is_recording_only(event)) {
             forwarder.send(event, "exit activity state").await;
         }
-        let event = SessionEvent::status(
-            terminal_status,
-            chrono::Utc::now().timestamp_millis() as u64,
-        );
-        forwarder.send(event, "terminal status event").await;
+        for event in terminal_end.events(chrono::Utc::now().timestamp_millis() as u64) {
+            forwarder.send(event, "terminal status event").await;
+        }
     }
     if let Some(forwarder) = event_forwarder {
         forwarder.finish().await;
@@ -15339,15 +15340,16 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                     emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
                                 }
 
-                                let terminal_status = settle_terminal_status(code, signaled, recorder_stop, terminal_status_sink.as_ref());
+                                // A supervised session's exit 0 is published as a wait for
+                                // the manager (Agent Session Supervision SS-15): the wait's
+                                // events precede the status.
+                                let terminal_end = settle_terminal_status(code, signaled, recorder_stop, args.supervision.serves_supervised_launch(), terminal_status_sink.as_ref());
                                 // Send exit status event if SSE streaming is enabled
                                 if daemon_client.daemon.is_some() {
-                                    let status_event = SessionEvent::status(
-                                        terminal_status,
-                                        recorder_event_timestamp(),
-                                    );
-                                    if let Err(e) = send_sse_event(&mut daemon_client, status_event).await {
-                                        warn!("Failed to send exit status event: {}", e);
+                                    for status_event in terminal_end.events(recorder_event_timestamp()) {
+                                        if let Err(e) = send_sse_event(&mut daemon_client, status_event).await {
+                                            warn!("Failed to send exit status event: {}", e);
+                                        }
                                     }
                                 }
 

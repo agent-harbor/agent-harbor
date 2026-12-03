@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The core side of the plugin `repositories.read` capability (protocol 1.7,
-//! milestone RSF-M3; `specs/Repository-State-Fetcher.md` § "Promotion monitor
-//! (plugin capability `repositories.read`, RSF-M3)", `specs/Plugin-Framework.md`
-//! § Host Capabilities, "Repositories read").
+//! milestone RSF-M3, and its 1.8 extension, RSF-M4;
+//! `specs/Repository-State-Fetcher.md` § "Promotion monitor (plugin capability
+//! `repositories.read`, RSF-M3)" and § "Promotion monitor, part two: prefixes,
+//! comparisons and change notices (RSF-M4)", `specs/Plugin-Framework.md` §
+//! Host Capabilities, "Repositories read").
 //!
 //! A plugin granted `repositories.read` names a repository by forge URL; its
 //! host writes a `repositories/query` line on its stdout, tagged with the
@@ -58,6 +60,18 @@
 //! interests the options still name and releases the others, every
 //! [`INTEREST_RENEWAL`] and after a configuration reload changes a plugin's
 //! options.
+//!
+//! **Protocol 1.8.** A query may name a `branchPrefix` (only the branches
+//! whose names start with it are listed). `repositories/compare`
+//! ([`decide_compare`], [`answer_compare`]) compares a base revision with a
+//! list of heads or with the branches of a prefix, per remote, through
+//! `MirrorReader::compare`, with only model tips or full commit ids reaching
+//! Git. And [`spawn_change_notices`] turns each `RepositoryEvent` of the
+//! fetcher into one `repositories/changed` notice per plugin holding a live
+//! interest in that canonical form for that tenant ([`change_notices`]),
+//! handed to the running host, which writes it only to a generation whose
+//! `hello` granted that plugin `repositories.read` for that tenant. Notices are
+//! not durable.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, RwLock, Weak};
@@ -68,21 +82,27 @@ use ah_plugin_protocol::plugin_options::{
     PluginOptionDecl, check_option_value, declared_options, repository_url_values,
 };
 use ah_plugin_protocol::repositories::{
-    RELATION_CONTAINS, REPOSITORIES_ERROR_FAILED, REPOSITORIES_ERROR_INVALID,
+    ChangedBranch, CompareHead, CompareRemote, RELATION_CONTAINS, REPOSITORIES_CHANGED_METHOD,
+    REPOSITORIES_COMPARE_RESULT_METHOD, REPOSITORIES_ERROR_FAILED, REPOSITORIES_ERROR_INVALID,
     REPOSITORIES_ERROR_LIMIT, REPOSITORIES_ERROR_NOT_GRANTED, REPOSITORIES_ERROR_NOT_NAMED,
     REPOSITORIES_ERROR_SHARED_TIER, REPOSITORIES_ERROR_UNAVAILABLE,
     REPOSITORIES_REGISTER_RESULT_METHOD, REPOSITORIES_RESULT_METHOD, REPOSITORY_BRANCHES_MAX,
     REPOSITORY_INTERESTS_MAX, REPOSITORY_RELATIONS_MAX, REPOSITORY_URL_MAX_BYTES, RelationAnswer,
-    RelationQuery, RepositoriesQueryParams, RepositoriesRegisterParams,
+    RelationQuery, RepositoriesChangedParams, RepositoriesCompareParams,
+    RepositoriesCompareResultParams, RepositoriesQueryParams, RepositoriesRegisterParams,
     RepositoriesRegisterResultParams, RepositoriesResultParams, RepositoryRemote,
-    is_full_commit_id,
+    check_branch_prefix, is_full_commit_id,
 };
-use ah_repository_fetcher::{FetcherService, MirrorReader, RemoteKey, RepositoryFetcher};
+use ah_repository_fetcher::{
+    FetcherService, HeadComparison, MirrorReader, RemoteKey, RepositoryEvent, RepositoryFetcher,
+};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::plugin_frames::DEFAULT_TENANT;
-use crate::plugin_sessions::{org_of_tenant, plugins_declaring};
+use crate::plugin_sessions::{org_of_tenant, plugins_declaring, tenant_of_org};
 
 /// How many `repositories/query` reads the supervisor runs at once for one
 /// host generation; further queries wait for one to finish.
@@ -199,75 +219,164 @@ fn canonical_of(plugin: &str, url: &str) -> Result<String, String> {
     })
 }
 
-/// Decide a `repositories/query` line from its routing tag (`scope`,
-/// `tenant`) and params, against the grants the tenant's `hello` declared.
-/// Pure: the read itself is [`answer`].
-pub fn decide(
+/// The outcome of the checks every `repositories.read` request shares
+/// ([`decide_request`]).
+enum Decided<P> {
+    /// Go ahead: `request` names the repository of form `canonical`, for
+    /// `tenant` (organization `org`).
+    Go {
+        tenant: String,
+        org: String,
+        canonical: String,
+        request: P,
+    },
+    /// Refuse with `code`, answering `request_id` of `plugin`.
+    Refuse {
+        tenant: Option<String>,
+        request_id: String,
+        plugin: String,
+        code: &'static str,
+        message: String,
+    },
+    /// Nothing can be answered: the line names no request id to answer to.
+    Drop,
+}
+
+/// A request of the `repositories.read` capability as [`decide_request`]
+/// checks it: its plugin, the URL it names, and its own shape.
+trait CapabilityRequest: DeserializeOwned {
+    /// The method, for messages.
+    const METHOD: &'static str;
+    /// What the plugin did, for the shared-tier refusal ("asked for
+    /// repository state").
+    const ACTION: &'static str;
+    fn plugin(&self) -> &str;
+    fn url(&self) -> &str;
+    /// Why the request is malformed beyond its URL, if it is.
+    fn check(&self) -> Result<(), String>;
+}
+
+impl CapabilityRequest for RepositoriesQueryParams {
+    const METHOD: &'static str = "repositories/query";
+    const ACTION: &'static str = "asked for repository state";
+    fn plugin(&self) -> &str {
+        &self.plugin
+    }
+    fn url(&self) -> &str {
+        &self.url
+    }
+    fn check(&self) -> Result<(), String> {
+        if self.relations.len() > REPOSITORY_RELATIONS_MAX {
+            return Err(format!(
+                "asked for {} relations; at most {REPOSITORY_RELATIONS_MAX} are answered per query",
+                self.relations.len()
+            ));
+        }
+        if let Some(why) = self.relations.iter().find_map(|r| r.revisions().err()) {
+            return Err(format!("asked for a malformed relation: {why}"));
+        }
+        self.branch_prefix.as_deref().map_or(Ok(()), check_branch_prefix)
+    }
+}
+
+impl CapabilityRequest for RepositoriesCompareParams {
+    const METHOD: &'static str = "repositories/compare";
+    const ACTION: &'static str = "asked for a comparison";
+    fn plugin(&self) -> &str {
+        &self.plugin
+    }
+    fn url(&self) -> &str {
+        &self.url
+    }
+    fn check(&self) -> Result<(), String> {
+        RepositoriesCompareParams::check(self)
+    }
+}
+
+impl CapabilityRequest for RepositoriesRegisterParams {
+    const METHOD: &'static str = "repositories/register";
+    const ACTION: &'static str = "registered interest";
+    fn plugin(&self) -> &str {
+        &self.plugin
+    }
+    fn url(&self) -> &str {
+        &self.url
+    }
+    fn check(&self) -> Result<(), String> {
+        match interest_consumer(&self.plugin) {
+            Some(_) => Ok(()),
+            None => Err(format!(
+                "plugin id {:?} cannot name a fetcher consumer",
+                self.plugin
+            )),
+        }
+    }
+}
+
+/// The checks every `repositories.read` request shares, in order: a request
+/// id to answer (else dropped), not the shared tier (`shared-tier`), a
+/// well-formed request naming its plugin and a forge URL (`invalid`), and the
+/// grant in the tenant's `hello` (`not-granted`). Pure.
+fn decide_request<P: CapabilityRequest>(
     scope: Option<&str>,
     tenant: Option<&str>,
     params: &Value,
     grants: &RepositoriesGrants,
-) -> RepositoriesDecision {
+) -> Decided<P> {
     let request_id = params.get("requestId").and_then(Value::as_str).filter(|s| !s.is_empty());
     let plugin = params.get("plugin").and_then(Value::as_str).unwrap_or("");
     let Some(request_id) = request_id else {
         warn!(
             plugin,
-            "plugin-host: a repositories/query without a requestId; dropped"
+            method = P::METHOD,
+            "plugin-host: a repositories.read request without a requestId; dropped"
         );
-        return RepositoriesDecision::Drop;
+        return Decided::Drop;
     };
-    let tenant_tag = tenant.map(str::to_string);
-    let refuse = |code: &str, message: String| RepositoriesDecision::Refuse {
-        tenant: tenant_tag.clone(),
-        result: RepositoriesResultParams::refused(request_id, plugin, code, message),
+    let refuse = |code: &'static str, message: String| Decided::Refuse {
+        tenant: tenant.map(str::to_string),
+        request_id: request_id.to_string(),
+        plugin: plugin.to_string(),
+        code,
+        message,
     };
     if scope == Some("shared") {
         return refuse(
             REPOSITORIES_ERROR_SHARED_TIER,
             format!(
-                "plugin {plugin} asked for repository state from its shared-tier execution, \
-                 which has no tenant whose repositories it could read"
+                "plugin {plugin} {} from its shared-tier execution, which has no tenant whose \
+                 repositories it could read",
+                P::ACTION
             ),
         );
     }
-    let query: RepositoriesQueryParams = match serde_json::from_value(params.clone()) {
-        Ok(query) => query,
+    let request: P = match serde_json::from_value(params.clone()) {
+        Ok(request) => request,
         Err(err) => {
             return refuse(
                 REPOSITORIES_ERROR_INVALID,
-                format!("plugin {plugin} sent a malformed repositories/query: {err}"),
+                format!("plugin {plugin} sent a malformed {}: {err}", P::METHOD),
             );
         }
     };
-    if query.plugin.is_empty() {
+    if request.plugin().is_empty() {
         return refuse(
             REPOSITORIES_ERROR_INVALID,
-            "a repositories/query must name its plugin".to_string(),
+            format!("a {} must name its plugin", P::METHOD),
         );
     }
-    let canonical = match canonical_of(plugin, &query.url) {
+    if let Err(why) = request.check() {
+        return refuse(
+            REPOSITORIES_ERROR_INVALID,
+            format!("plugin {plugin}: {why}"),
+        );
+    }
+    let canonical = match canonical_of(plugin, request.url()) {
         Ok(canonical) => canonical,
         Err(why) => return refuse(REPOSITORIES_ERROR_INVALID, why),
     };
-    if query.relations.len() > REPOSITORY_RELATIONS_MAX {
-        return refuse(
-            REPOSITORIES_ERROR_INVALID,
-            format!(
-                "plugin {plugin} asked for {} relations; at most {REPOSITORY_RELATIONS_MAX} are \
-                 answered per query",
-                query.relations.len()
-            ),
-        );
-    }
-    if let Some(why) = query.relations.iter().find_map(|r| r.revisions().err()) {
-        return refuse(
-            REPOSITORIES_ERROR_INVALID,
-            format!("plugin {plugin} asked for a malformed relation: {why}"),
-        );
-    }
     let tenant = tenant.unwrap_or(DEFAULT_TENANT).to_string();
-    if !grants.allows(&tenant, &query.plugin) {
+    if !grants.allows(&tenant, request.plugin()) {
         return refuse(
             REPOSITORIES_ERROR_NOT_GRANTED,
             format!(
@@ -277,11 +386,46 @@ pub fn decide(
             ),
         );
     }
-    RepositoriesDecision::Read {
+    Decided::Go {
         org: org_of_tenant(&tenant).to_string(),
         tenant,
         canonical,
-        query,
+        request,
+    }
+}
+
+/// Decide a `repositories/query` line from its routing tag (`scope`,
+/// `tenant`) and params, against the grants the tenant's `hello` declared.
+/// Pure: the read itself is [`answer`].
+pub fn decide(
+    scope: Option<&str>,
+    tenant: Option<&str>,
+    params: &Value,
+    grants: &RepositoriesGrants,
+) -> RepositoriesDecision {
+    match decide_request::<RepositoriesQueryParams>(scope, tenant, params, grants) {
+        Decided::Go {
+            tenant,
+            org,
+            canonical,
+            request,
+        } => RepositoriesDecision::Read {
+            tenant,
+            org,
+            canonical,
+            query: request,
+        },
+        Decided::Refuse {
+            tenant,
+            request_id,
+            plugin,
+            code,
+            message,
+        } => RepositoriesDecision::Refuse {
+            tenant,
+            result: RepositoriesResultParams::refused(&request_id, &plugin, code, message),
+        },
+        Decided::Drop => RepositoriesDecision::Drop,
     }
 }
 
@@ -329,6 +473,12 @@ async fn read(
     let mut remotes = Vec::new();
     for record in state.by_canonical(canonical).await? {
         let branches = state.branches(&record.remote_id).await?;
+        // Protocol 1.8: a prefix lists only the matching branches; the
+        // relations still resolve against every branch of the model.
+        let listed = match query.branch_prefix.as_deref() {
+            Some(prefix) => with_prefix(&branches, prefix),
+            None => branches.clone(),
+        };
         let relations = if query.relations.is_empty() {
             Vec::new()
         } else if record.confirmed_at.is_none() {
@@ -348,9 +498,19 @@ async fn read(
             .await
             .map_err(|error| anyhow::anyhow!("git worker failed: {error}"))??
         };
-        remotes.push(remote_of(&record, branches, relations));
+        remotes.push(remote_of(&record, listed, relations));
     }
     Ok(remotes)
+}
+
+/// The branches whose names start with `prefix` (byte-wise, as Git compares
+/// ref names), in name order.
+fn with_prefix(branches: &BTreeMap<String, String>, prefix: &str) -> BTreeMap<String, String> {
+    branches
+        .range(prefix.to_string()..)
+        .take_while(|(name, _)| name.starts_with(prefix))
+        .map(|(name, tip)| (name.clone(), tip.clone()))
+        .collect()
 }
 
 /// The commit a relation's revision names in a remote: a branch's tip from
@@ -412,15 +572,21 @@ pub fn remote_of(
     }
 }
 
+/// One Core→Host line of the capability, tagged with `tenant` like every
+/// routed line.
+fn line(method: &str, tenant: Option<&str>, params: &impl Serialize) -> String {
+    serde_json::json!({
+        "method": method,
+        "tenant": tenant,
+        "params": params,
+    })
+    .to_string()
+}
+
 /// The `repositories/result` line written to the host's stdin, tagged with
 /// the tenant the query came from like every routed line.
 pub fn result_line(tenant: Option<&str>, result: &RepositoriesResultParams) -> String {
-    serde_json::json!({
-        "method": REPOSITORIES_RESULT_METHOD,
-        "tenant": tenant,
-        "params": result,
-    })
-    .to_string()
+    line(REPOSITORIES_RESULT_METHOD, tenant, result)
 }
 
 // ---------------------------------------------------------------------------
@@ -498,73 +664,39 @@ pub enum RegisterDecision {
 }
 
 /// Decide a `repositories/register` line as [`decide`] decides a query: the
-/// shared tier, a malformed request or URL and a missing grant are refused
-/// here; the options and the cap are checked by [`register`].
+/// shared tier, a malformed request or URL (or a plugin id that cannot name a
+/// fetcher consumer) and a missing grant are refused here; the options and
+/// the cap are checked by [`register`].
 pub fn decide_register(
     scope: Option<&str>,
     tenant: Option<&str>,
     params: &Value,
     grants: &RepositoriesGrants,
 ) -> RegisterDecision {
-    let request_id = params.get("requestId").and_then(Value::as_str).filter(|s| !s.is_empty());
-    let plugin = params.get("plugin").and_then(Value::as_str).unwrap_or("");
-    let Some(request_id) = request_id else {
-        warn!(
+    match decide_request::<RepositoriesRegisterParams>(scope, tenant, params, grants) {
+        Decided::Go {
+            tenant,
+            org,
+            canonical,
+            request,
+        } => RegisterDecision::Register {
+            decls: grants.declared(&tenant, &request.plugin),
+            tenant,
+            org,
+            canonical,
+            request,
+        },
+        Decided::Refuse {
+            tenant,
+            request_id,
             plugin,
-            "plugin-host: a repositories/register without a requestId; dropped"
-        );
-        return RegisterDecision::Drop;
-    };
-    let tenant_tag = tenant.map(str::to_string);
-    let refuse = |code: &str, message: String| RegisterDecision::Refuse {
-        tenant: tenant_tag.clone(),
-        result: RepositoriesRegisterResultParams::refused(request_id, plugin, code, message),
-    };
-    if scope == Some("shared") {
-        return refuse(
-            REPOSITORIES_ERROR_SHARED_TIER,
-            format!(
-                "plugin {plugin} registered interest from its shared-tier execution, which has \
-                 no tenant whose repositories it could name"
-            ),
-        );
-    }
-    let request: RepositoriesRegisterParams = match serde_json::from_value(params.clone()) {
-        Ok(request) => request,
-        Err(err) => {
-            return refuse(
-                REPOSITORIES_ERROR_INVALID,
-                format!("plugin {plugin} sent a malformed repositories/register: {err}"),
-            );
-        }
-    };
-    if interest_consumer(&request.plugin).is_none() {
-        return refuse(
-            REPOSITORIES_ERROR_INVALID,
-            format!("plugin id {plugin:?} cannot name a fetcher consumer"),
-        );
-    }
-    let canonical = match canonical_of(plugin, &request.url) {
-        Ok(canonical) => canonical,
-        Err(why) => return refuse(REPOSITORIES_ERROR_INVALID, why),
-    };
-    let tenant = tenant.unwrap_or(DEFAULT_TENANT).to_string();
-    if !grants.allows(&tenant, &request.plugin) {
-        return refuse(
-            REPOSITORIES_ERROR_NOT_GRANTED,
-            format!(
-                "plugin {plugin} was not granted repositories.read for tenant {tenant} (its \
-                 manifest must declare \"repositories\": [\"read\"] and the plugin must be \
-                 enabled for the tenant)"
-            ),
-        );
-    }
-    RegisterDecision::Register {
-        org: org_of_tenant(&tenant).to_string(),
-        decls: grants.declared(&tenant, &request.plugin),
-        tenant,
-        canonical,
-        request,
+            code,
+            message,
+        } => RegisterDecision::Refuse {
+            tenant,
+            result: RepositoriesRegisterResultParams::refused(&request_id, &plugin, code, message),
+        },
+        Decided::Drop => RegisterDecision::Drop,
     }
 }
 
@@ -768,12 +900,331 @@ pub fn register_result_line(
     tenant: Option<&str>,
     result: &RepositoriesRegisterResultParams,
 ) -> String {
-    serde_json::json!({
-        "method": REPOSITORIES_REGISTER_RESULT_METHOD,
-        "tenant": tenant,
-        "params": result,
+    line(REPOSITORIES_REGISTER_RESULT_METHOD, tenant, result)
+}
+
+// ---------------------------------------------------------------------------
+// Protocol 1.8 (RSF-M4): comparisons.
+// ---------------------------------------------------------------------------
+
+/// What to do with one `repositories/compare` line.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CompareDecision {
+    /// Answer `request` about the repository of form `canonical` from
+    /// `org`'s model.
+    Compare {
+        tenant: String,
+        org: String,
+        canonical: String,
+        request: RepositoriesCompareParams,
+    },
+    /// Answer at once with this refusal.
+    Refuse {
+        tenant: Option<String>,
+        result: RepositoriesCompareResultParams,
+    },
+    /// Nothing can be answered: the line names no request id to answer to.
+    Drop,
+}
+
+/// Decide a `repositories/compare` line as [`decide`] decides a query; a
+/// comparison with both or neither of `heads` and `branchPrefix`, more than
+/// 64 heads or a prefix over 255 bytes is `invalid`.
+pub fn decide_compare(
+    scope: Option<&str>,
+    tenant: Option<&str>,
+    params: &Value,
+    grants: &RepositoriesGrants,
+) -> CompareDecision {
+    match decide_request::<RepositoriesCompareParams>(scope, tenant, params, grants) {
+        Decided::Go {
+            tenant,
+            org,
+            canonical,
+            request,
+        } => CompareDecision::Compare {
+            tenant,
+            org,
+            canonical,
+            request,
+        },
+        Decided::Refuse {
+            tenant,
+            request_id,
+            plugin,
+            code,
+            message,
+        } => CompareDecision::Refuse {
+            tenant,
+            result: RepositoriesCompareResultParams::refused(&request_id, &plugin, code, message),
+        },
+        Decided::Drop => CompareDecision::Drop,
+    }
+}
+
+/// Answer a decided comparison from `fetcher`'s model of organization `org`:
+/// for each remote of form `canonical`, the base resolved as a relation's
+/// revision is, and each head (the listed ones in order, or the branches of
+/// the prefix by name, at most [`REPOSITORY_BRANCHES_MAX`]) compared with it
+/// through `MirrorReader::compare`. `unavailable` without a fetcher; `failed`
+/// (the reason in the server log only) when a read fails.
+pub async fn answer_compare(
+    fetcher: Option<Arc<RepositoryFetcher>>,
+    org: &str,
+    canonical: &str,
+    request: &RepositoriesCompareParams,
+) -> RepositoriesCompareResultParams {
+    let Some(fetcher) = fetcher else {
+        return RepositoriesCompareResultParams::refused(
+            &request.request_id,
+            &request.plugin,
+            REPOSITORIES_ERROR_UNAVAILABLE,
+            "no repository state fetcher runs on this server, so repository state is unavailable",
+        );
+    };
+    match compare(&fetcher, org, canonical, request).await {
+        Ok((fetched, remotes)) => {
+            RepositoriesCompareResultParams::answered(request, canonical, fetched, remotes)
+        }
+        Err(err) => {
+            warn!(plugin = %request.plugin, org, canonical, error = %format!("{err:#}"), "plugin repositories comparison failed");
+            RepositoriesCompareResultParams::refused(
+                &request.request_id,
+                &request.plugin,
+                REPOSITORIES_ERROR_FAILED,
+                "comparing in the repository failed",
+            )
+        }
+    }
+}
+
+/// The remotes of `canonical` in `org`'s model, compared; and whether any
+/// of them has been fetched.
+async fn compare(
+    fetcher: &Arc<RepositoryFetcher>,
+    org: &str,
+    canonical: &str,
+    request: &RepositoriesCompareParams,
+) -> anyhow::Result<(bool, Vec<CompareRemote>)> {
+    let state = fetcher.state(org);
+    let mut fetched = false;
+    let mut remotes = Vec::new();
+    for record in state.by_canonical(canonical).await? {
+        fetched |= record.confirmed_at.is_some();
+        let tips = state.branches(&record.remote_id).await?;
+        let (heads, truncated): (Vec<String>, bool) = match (&request.heads, &request.branch_prefix)
+        {
+            (Some(heads), _) => (heads.clone(), false),
+            (None, Some(prefix)) => {
+                let matching = with_prefix(&tips, prefix);
+                let truncated = matching.len() > REPOSITORY_BRANCHES_MAX;
+                (
+                    matching.into_keys().take(REPOSITORY_BRANCHES_MAX).collect(),
+                    truncated,
+                )
+            }
+            // `decide_compare` refused a comparison naming neither.
+            (None, None) => (Vec::new(), false),
+        };
+        let base_tip = resolve(&tips, &request.base);
+        let resolved: Vec<Option<String>> = heads.iter().map(|head| resolve(&tips, head)).collect();
+        let answers = match &base_tip {
+            // Never fetched (no mirror to compare in), or a base the model
+            // does not name: every head is unknown, and Git is not run.
+            Some(base) if record.confirmed_at.is_some() => {
+                let (fetcher, org, remote_id) = (
+                    Arc::clone(fetcher),
+                    org.to_string(),
+                    record.remote_id.clone(),
+                );
+                let (base, resolved) = (base.clone(), resolved.clone());
+                tokio::task::spawn_blocking(
+                    move || -> anyhow::Result<Vec<Option<HeadComparison>>> {
+                        let reader = fetcher.mirror_reader(&org, &remote_id)?;
+                        // Only model tips and full commit ids reach Git; the
+                        // answers come back in the order of `known`, so each
+                        // resolved head takes the next one.
+                        let known: Vec<&str> =
+                            resolved.iter().flatten().map(String::as_str).collect();
+                        let mut compared = reader.compare(&base, &known)?.into_iter();
+                        Ok(resolved
+                            .iter()
+                            .map(|tip| tip.as_ref().and_then(|_| compared.next().flatten()))
+                            .collect())
+                    },
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("git worker failed: {error}"))??
+            }
+            _ => vec![None; heads.len()],
+        };
+        remotes.push(CompareRemote {
+            base_tip,
+            heads: heads
+                .into_iter()
+                .zip(answers)
+                .map(|(head, answer)| match answer {
+                    Some(c) => CompareHead::known(head, c.ahead, c.behind, c.committed_at),
+                    None => CompareHead::unknown(head),
+                })
+                .collect(),
+            truncated,
+            extra: serde_json::Map::new(),
+        });
+    }
+    Ok((fetched, remotes))
+}
+
+/// The `repositories/compare-result` line written to the host's stdin,
+/// tagged with the tenant the request came from.
+pub fn compare_result_line(
+    tenant: Option<&str>,
+    result: &RepositoriesCompareResultParams,
+) -> String {
+    line(REPOSITORIES_COMPARE_RESULT_METHOD, tenant, result)
+}
+
+// ---------------------------------------------------------------------------
+// Protocol 1.8 (RSF-M4): change notices.
+// ---------------------------------------------------------------------------
+
+/// The plugins whose interests are held under a consumer name: the consumer
+/// `plugin-<id>` is plugin `<id>`.
+fn plugin_of_consumer(consumer: &str) -> Option<&str> {
+    consumer.strip_prefix("plugin-").filter(|id| !id.is_empty())
+}
+
+/// The notice params of `event` for `plugin`, of a remote of form
+/// `canonical` whose model is at `generation` (a state change carries no
+/// generation of its own).
+pub fn changed_params(
+    event: &RepositoryEvent,
+    plugin: &str,
+    canonical: &str,
+    generation: i64,
+) -> RepositoriesChangedParams {
+    let mut params = RepositoriesChangedParams {
+        plugin: plugin.to_string(),
+        canonical: canonical.to_string(),
+        generation,
+        branches: Vec::new(),
+        default_changed: false,
+        state: None,
+        extra: serde_json::Map::new(),
+    };
+    match event {
+        RepositoryEvent::RemoteChanged(changed) => {
+            params.generation = changed.generation;
+            let mut branches: Vec<ChangedBranch> = changed
+                .branches
+                .iter()
+                .map(|change| ChangedBranch {
+                    name: change.branch.clone(),
+                    old: change.old.clone(),
+                    new: change.new.clone(),
+                    extra: serde_json::Map::new(),
+                })
+                .collect();
+            branches.sort_by(|a, b| a.name.cmp(&b.name));
+            params.branches = branches;
+            params.default_changed = changed.default_branch.old != changed.default_branch.new
+                || changed.default_tip.old != changed.default_tip.new;
+        }
+        RepositoryEvent::RemoteStatusChanged(changed) => {
+            params.state = Some(changed.new.as_str().to_string());
+        }
+    }
+    params
+}
+
+/// The notices one fetcher event makes: one per plugin holding a live
+/// interest (consumer `plugin-<id>`) in the changed remote's canonical form
+/// in that organization, each for the tenant of that organization. None for
+/// a remote without a canonical form (a local path) or that no plugin is
+/// interested in.
+pub async fn change_notices(
+    fetcher: &RepositoryFetcher,
+    event: &RepositoryEvent,
+) -> anyhow::Result<Vec<(String, RepositoriesChangedParams)>> {
+    let (org, remote_id) = match event {
+        RepositoryEvent::RemoteChanged(changed) => (&changed.org_id, &changed.remote_id),
+        RepositoryEvent::RemoteStatusChanged(changed) => (&changed.org_id, &changed.remote_id),
+    };
+    let interests = fetcher.live_interests_in(org).await?;
+    let interested =
+        || interests.iter().filter_map(|i| plugin_of_consumer(&i.consumer).map(|p| (p, i)));
+    if interested().next().is_none() {
+        return Ok(Vec::new());
+    }
+    let Some(record) = fetcher.state(org).remote(remote_id).await? else {
+        return Ok(Vec::new());
+    };
+    let Some(canonical) = record.canonical_remote.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let plugins: BTreeSet<&str> = interested()
+        .filter(|(_, interest)| interest.interest_key == canonical)
+        .map(|(plugin, _)| plugin)
+        .collect();
+    let tenant = tenant_of_org(org);
+    Ok(plugins
+        .into_iter()
+        .map(|plugin| {
+            (
+                tenant.to_string(),
+                changed_params(event, plugin, canonical, record.generation),
+            )
+        })
+        .collect())
+}
+
+/// The `repositories/changed` line written to the host's stdin, tagged with
+/// the tenant whose model changed.
+pub fn changed_line(tenant: &str, params: &RepositoriesChangedParams) -> String {
+    line(REPOSITORIES_CHANGED_METHOD, Some(tenant), params)
+}
+
+/// Forward the fetcher's change events as `repositories/changed` notices to
+/// the running plugin host (the one registered with
+/// `crate::plugin_host_supervisor::register_host_supervisor`), while the
+/// task runs. Subscribes before returning, so no event after this call is
+/// missed; an event the subscription lagged past, or with no host running,
+/// is not delivered (notices are not durable). Started beside the fetcher
+/// (`crate::server`).
+pub fn spawn_change_notices(fetcher: &Arc<RepositoryFetcher>) -> tokio::task::JoinHandle<()> {
+    let mut events = fetcher.subscribe();
+    let fetcher = Arc::clone(fetcher);
+    tokio::spawn(async move {
+        loop {
+            let event = match events.recv().await {
+                Ok(event) => event,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                    debug!(
+                        missed,
+                        "plugin repository notices lagged; those are not delivered"
+                    );
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            };
+            let notices = match change_notices(&fetcher, &event).await {
+                Ok(notices) => notices,
+                Err(err) => {
+                    warn!(error = %format!("{err:#}"), "plugin repository notices: reading the interests failed");
+                    continue;
+                }
+            };
+            if notices.is_empty() {
+                continue;
+            }
+            let Some(host) = crate::plugin_host_supervisor::current_supervisor() else {
+                continue;
+            };
+            for (tenant, params) in &notices {
+                host.send_repositories_changed(tenant, params);
+            }
+        }
     })
-    .to_string()
 }
 
 #[cfg(test)]
@@ -955,5 +1406,176 @@ mod tests {
                 "state"
             ])
         );
+    }
+
+    #[test]
+    fn a_prefix_lists_only_the_branches_starting_with_it() {
+        let tip = "a".repeat(40);
+        let branches: BTreeMap<String, String> = [
+            "agents",
+            "agents-to-dev-a",
+            "agents-to-dev-b",
+            "agentsx",
+            "main",
+            "release/1",
+        ]
+        .iter()
+        .map(|b| (b.to_string(), tip.clone()))
+        .collect();
+        let names =
+            |prefix: &str| -> Vec<String> { with_prefix(&branches, prefix).into_keys().collect() };
+        assert_eq!(
+            names("agents-to-dev-"),
+            ["agents-to-dev-a", "agents-to-dev-b"]
+        );
+        assert_eq!(
+            names("agents"),
+            ["agents", "agents-to-dev-a", "agents-to-dev-b", "agentsx"]
+        );
+        assert!(names("zzz").is_empty());
+        assert_eq!(
+            names("").len(),
+            branches.len(),
+            "the empty prefix lists every branch"
+        );
+        // Over 1000 matching: the first 1000 by name, truncated.
+        let many: BTreeMap<String, String> =
+            (0..1001).map(|i| (format!("p-{i:04}"), tip.clone())).collect();
+        let remote = remote_of(
+            &RemoteRecord {
+                org_id: "o".into(),
+                remote_id: "0".repeat(32),
+                canonical_remote: None,
+                display_url: String::new(),
+                fetch_urls: Vec::new(),
+                last_fetch_url: None,
+                mirror_kind: MirrorKind::Daemon,
+                default_branch: None,
+                default_tip: None,
+                generation: 1,
+                state: RemoteState::Ok,
+                last_error: None,
+                last_attempt_at: None,
+                confirmed_at: None,
+                changed_at: None,
+                consecutive_failures: 0,
+                next_due_at: None,
+                tier: RemoteTier::Active,
+            },
+            with_prefix(&many, "p-"),
+            Vec::new(),
+        );
+        assert_eq!(remote.branches.len(), 1000);
+        assert!(remote.branches_truncated);
+    }
+
+    #[test]
+    fn a_comparison_names_heads_or_a_prefix_and_is_refused_otherwise() {
+        let g = grants();
+        let url = "https://github.com/o/r";
+        let compare = |extra: Value| {
+            let mut params =
+                json!({ "requestId": "r1", "plugin": "reader", "url": url, "base": "main" });
+            params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            decide_compare(Some("tenant"), Some("org-a"), &params, &g)
+        };
+        let code = |d: CompareDecision| match d {
+            CompareDecision::Refuse { result, .. } => result.error.map(|e| e.code),
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        assert!(matches!(
+            compare(json!({ "branchPrefix": "agents-to-dev-" })),
+            CompareDecision::Compare { .. }
+        ));
+        assert!(matches!(
+            compare(json!({ "heads": ["a", "b"] })),
+            CompareDecision::Compare { .. }
+        ));
+        for bad in [
+            json!({}),
+            json!({ "heads": ["a"], "branchPrefix": "a" }),
+            json!({ "heads": vec!["a"; 65] }),
+            json!({ "heads": [""] }),
+            json!({ "branchPrefix": "a".repeat(256) }),
+            json!({ "base": "", "heads": ["a"] }),
+        ] {
+            assert_eq!(
+                code(compare(bad.clone())),
+                Some(REPOSITORIES_ERROR_INVALID.into()),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            code(decide_compare(
+                Some("tenant"),
+                Some("org-a"),
+                &json!({ "requestId": "r", "plugin": "sessions-only", "url": url, "base": "main", "heads": [] }),
+                &g
+            )),
+            Some(REPOSITORIES_ERROR_NOT_GRANTED.into())
+        );
+        // A query's prefix is checked the same way.
+        assert_eq!(
+            refusal_code(&decide(
+                Some("tenant"),
+                Some("org-a"),
+                &json!({ "requestId": "r", "plugin": "reader", "url": url, "branchPrefix": "a".repeat(256) }),
+                &g
+            )),
+            Some(REPOSITORIES_ERROR_INVALID)
+        );
+    }
+
+    #[test]
+    fn a_notice_names_the_moved_branches_or_the_new_state() {
+        use ah_repository_fetcher::{BranchChange, Change, RemoteChanged, RemoteStatusChanged};
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let moved = RepositoryEvent::RemoteChanged(RemoteChanged {
+            org_id: "o".into(),
+            remote_id: "r".into(),
+            generation: 5,
+            default_branch: Change {
+                old: Some("main".into()),
+                new: Some("main".into()),
+            },
+            default_tip: Change {
+                old: Some(a.clone()),
+                new: Some(a.clone()),
+            },
+            branches: vec![
+                BranchChange {
+                    branch: "topic".into(),
+                    old: Some(a.clone()),
+                    new: None,
+                },
+                BranchChange {
+                    branch: "feature".into(),
+                    old: None,
+                    new: Some(b.clone()),
+                },
+            ],
+        });
+        let params = changed_params(&moved, "watcher", "forge.test/acme/widget", 0);
+        assert_eq!(
+            serde_json::to_value(&params).unwrap(),
+            json!({ "plugin": "watcher", "canonical": "forge.test/acme/widget", "generation": 5,
+                    "branches": [{ "name": "feature", "new": b }, { "name": "topic", "old": a }] }),
+            "a created and a deleted branch, by name; the default branch did not change"
+        );
+        let state = RepositoryEvent::RemoteStatusChanged(RemoteStatusChanged {
+            org_id: "o".into(),
+            remote_id: "r".into(),
+            old: RemoteState::Ok,
+            new: RemoteState::Unreachable,
+            error: Some("fatal: https://user:pw@h/r".into()),
+        });
+        assert_eq!(
+            serde_json::to_value(changed_params(&state, "watcher", "h/r", 7)).unwrap(),
+            json!({ "plugin": "watcher", "canonical": "h/r", "generation": 7, "state": "unreachable" }),
+            "only the new state: no error text, no URL"
+        );
+        assert_eq!(plugin_of_consumer("plugin-watcher"), Some("watcher"));
+        assert_eq!(plugin_of_consumer("badges"), None);
+        assert_eq!(plugin_of_consumer("plugin-"), None);
     }
 }

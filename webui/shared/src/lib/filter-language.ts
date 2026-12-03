@@ -44,7 +44,14 @@ export type FilterQueryErrorCode =
   /** A leading `-` on a key that cannot be negated. */
   | 'negation_unsupported'
   /** A comma list, or a repetition, of a single-valued key. */
-  | 'single_value_key';
+  | 'single_value_key'
+  /**
+   * A regular-expression construct in a text term (the session search,
+   * specs/Hub-Synced-Session-Search.md: the language has none).
+   */
+  | 'regex_unsupported'
+  /** A `prefix*` of fewer than three letters or digits (the session search). */
+  | 'prefix_too_short';
 
 // =============================================================================
 // Tokenizer
@@ -344,7 +351,7 @@ export function parseFilterQuery(input: string, spec: FilterLanguageSpec): Parse
   const errors: FilterQueryError[] = [];
   const words: string[] = [];
   const invalid = (raw: RawTerm, failure: TermFailure) => {
-    const error = { start: raw.start, end: raw.end, ...failure };
+    const error = { start: raw.start, end: raw.end, code: failure.code, message: failure.message };
     errors.push(error);
     terms.push({ type: 'invalid', ...raw, error });
   };
@@ -443,7 +450,12 @@ export function canonicalFilterQuery(input: string, terms: readonly FilterQueryT
   return changed ? out.replace(/ {2,}/g, ' ').trim() : input;
 }
 
-export type TermFailure = { code: FilterQueryErrorCode; message: string };
+export type TermFailure = {
+  code: FilterQueryErrorCode;
+  message: string;
+  /** For `unterminated_quote`: the offset of the unclosed quote in the value text. */
+  offset?: number;
+};
 export type ValuesResult = { ok: true; values: string[] } | ({ ok: false } & TermFailure);
 
 /**
@@ -462,6 +474,7 @@ export function parseValues(key: string, text: string): ValuesResult {
   for (;;) {
     let value = '';
     if (text.charAt(i) === '"') {
+      const open = i;
       i++;
       let closed = false;
       while (i < length) {
@@ -480,7 +493,12 @@ export function parseValues(key: string, text: string): ValuesResult {
         i++;
       }
       if (!closed) {
-        return { ok: false, code: 'unterminated_quote', message: `Unclosed quote in ${key}:` };
+        return {
+          ok: false,
+          code: 'unterminated_quote',
+          message: `Unclosed quote in ${key}:`,
+          offset: open,
+        };
       }
       if (i < length && text.charAt(i) !== ',') {
         return {
