@@ -384,6 +384,9 @@ impl crate::account_limits::IngestPoster for ServerClient {
                     ah_rest_api_contract::ACCOUNT_LIMIT_OBSERVATIONS_BATCH_PATH
                 )))
                 .header(reqwest::header::AUTHORIZATION, self.service_token.bearer())
+                // One post is one write transaction on the hub: it gets its
+                // own limit, longer than the client's (AL17 sink (c), "Posts").
+                .timeout(crate::remote::limit_outbox::POST_TIMEOUT)
                 .json(batch)
                 .send()
                 .await
