@@ -4225,7 +4225,9 @@ async fn run_passthrough_usage_feed(
                 }
             } => match record {
                 Some(record) => {
-                    if let Some(event) = usage.offer_proxy(record) {
+                    // LRC-AREQ1, "Record numbers": a hole in the remote
+                    // proxy's numbers is passed on as a gap marker first.
+                    for event in usage.offer_remote(record) {
                         pass_on(event).await;
                     }
                 }
@@ -4275,7 +4277,8 @@ async fn run_passthrough_usage_feed(
             } => match record {
                 Some(record) => {
                     remote_quiet_since = tokio::time::Instant::now();
-                    if let Some(event) = usage.offer_proxy(record) {
+                    // LRC-AREQ1, "Record numbers", as above.
+                    for event in usage.offer_remote(record) {
                         pass_on(event).await;
                     }
                 }
@@ -4693,6 +4696,11 @@ fn build_live_switchable_session(
     // Name the leader the way this terminal lets the operator type it
     // (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2).
     session.set_leader_form(crate::live_keys::LeaderForm::detect());
+    // New conversation opens its session in Agent Harbor's own tmux, so it is
+    // offered only when this session runs inside that server, not in the
+    // operator's own multiplexer (`specs/Session-Viewer-Status-Bar.md`
+    // SVSB-AREQ18, the operator's decision of 2026-12-02).
+    session.set_multiplexer_is_agent_harbors(ah_mux::tmux::is_in_ah_tmux());
     // Next in inbox brings an item's own pane to the front before following
     // it here: a marked pane of the enclosing multiplexer, else the user's
     // focus command (`specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md`
@@ -14891,7 +14899,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     } => {
                         match remote_usage {
                             Some(record) => {
-                                if let Some(event) = usage_feed.offer_proxy(record) {
+                                // LRC-AREQ1, "Record numbers": a hole in the
+                                // remote proxy's numbers is written as a gap
+                                // marker first.
+                                for event in usage_feed.offer_remote(record) {
                                     write_usage_record(&session, &mut daemon_client, &event, &mut agent_event_idx);
                                 }
                             }
@@ -16316,7 +16327,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         )
         .await
         {
-            if let Some(event) = usage_feed.offer_proxy(record) {
+            for event in usage_feed.offer_remote(record) {
                 write_usage_record(&session, &mut daemon_client, &event, &mut agent_event_idx);
             }
         }
@@ -18347,6 +18358,7 @@ mod esc_action_tests {
             inbox: false,
             recorded_changes: true,
             account_popup: false,
+            new_conversation: true,
         };
         let close = palette_entries(&keymap, available, crate::live_keys::LeaderForm::Plain)
             .into_iter()

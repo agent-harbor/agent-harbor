@@ -41,6 +41,12 @@
   With =../../specs/= re-rooted to
   =../../../../specs/= (=repackaged=), no other line differs.
 
+  Confirmed again on 2026-12-04 on a clean checkout of =agents= at
+  =b4c29930ef= (=just test-rust-package-focused ah-extensions
+  test_accounting_operations_practice_wraps_the_skill=: 1 run, 1 failed).
+  The diff is unchanged: the same three commits, no new ones. The fix is
+  still open and still owned by whoever made those commits.
+
 * Expected
 
   The packaged practice's skill is the standalone skill with its links

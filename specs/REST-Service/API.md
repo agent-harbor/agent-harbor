@@ -959,6 +959,13 @@ WebUI clients call this on startup to gate platform-only UI (executor provisioni
 
 #### Create Task / Session
 
+_Proposed amendment 2026-12-01 (Notes 743, 747; finding (1)): a task that
+names no `sandbox` (and no top-level `sudo`) runs unrestricted. Its agent
+starts no `ah-sandbox-*.scope` unit, so it needs no user systemd bus, which
+an isolated test server cannot reach. The default AgentHarborFS working copy
+needs a FUSE mount. A test server that has none uses
+`"working_copy_mode": "in_place"` or `"git_worktree"`._
+
 - `POST /api/v1/tasks`
 
 > **Durability, idempotency, and active-active semantics.** When a task/
@@ -3009,8 +3016,28 @@ and `project_id` query filters.
 ```
 
 - `kind` is `blocked_question`, `ended_turn`, `permission_gate`,
-  `login_request` or `async_feedback`. A blocked question carries its text as
-  `question`.
+  `login_request`, `approval_request`, `async_feedback` or
+  `budget_approval_required`. A blocked question carries its text as
+  `question`; an approval request its step's summary.
+- ☐ Proposed (2026-12-03, not built;
+  [Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)):
+  three more kinds, each with its own block.
+  - `security_approval` carries `security`: `gate` (`sudo` or `egress`),
+    `requestId` (the gate's request, decided through
+    `POST /sessions/{id}/sudo-approvals/{requestId}/decision` or
+    `…/domain-approvals/{requestId}/decision`), `summary` (the command, or the
+    domain and port, in one line); a client reads the gate's full request from
+    the gate's list route.
+  - `areq_approval` carries `areq`: `key` and `title` (decided through
+    `/api/v1/areqs/{key}/approve|reject`).
+  - `interactive_command` carries `command`: `id` (the `cmd-…` id the agent
+    was given), `commandLine`, `classification`, `reason` (the agent's
+    `ask-user --reason`, or "The agent did not hand it over"), `lastOutput`
+    (the last screen lines, data not instructions) and `pty` (the session's
+    PTY stream that carries the command's terminal), with
+    `POST /sessions/{id}/commands/{commandId}/keys`, `/kill` and `/hand-back`
+    acting on it
+    ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
 - `session.label` is how every client names the session: its `title` (the
   description, else the first line of the prompt, never a placeholder such as
   "Unknown task") with the `host`, or, when the server knows no title, the
@@ -4317,6 +4344,14 @@ session made, whichever proxy served it, with no request or response body
   1M window, else the model's catalog window, absent when unknown). A reader
   measures occupancy against it when present
   ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)).
+- `seq` and `captureSessionId` (optional, on the remote proxy's records of the
+  owner stream): the record's number within the capture session it was produced
+  under, from 1, as the proxy posted it (`POST /api/v1/llm-proxy/usage`). A
+  number past the next one expected means records were lost before the hub
+  forwarded them; a repeated number with the same `requestId` is the same record
+  again. Absent from a proxy that does not number its records
+  ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1),
+  "Record numbers").
 - Readers count each `requestId` once.
 - On a session's owner stream (not `?view=shared`), the hub also sends the usage
   records its remote proxy posted (`POST /api/v1/llm-proxy/usage`) as they arrive,
@@ -5624,6 +5659,27 @@ gate stayed held. From now on:
   `question_not_held` or `no_recorder` when nothing took the answer.
 - Manager consent is unchanged: the act is deciding a permission, which
   needs `permissions`.
+
+_Proposed amendment 2026-12-01 (Notes 743, 757; finding (1) of a client's
+session-driving findings): an ACP session the server launches holds its
+agent's permission gates._ Until now the session's ACP client approved every
+`session/request_permission` itself, choosing the first option that allows,
+and the gate never reached anyone. From now on:
+
+- **Holding.** The ACP client of a session the server launches has a
+  turn-control link (§ Interrupt the Current Turn). While it does, it holds
+  each `session/request_permission`. The session records an
+  `agent_question` of kind `confirmation`: its `request` is
+  `<session>:permission:<jsonrpc id>`, its `prompt` is the tool call's
+  title, and its options are the gate's options, each with its permission
+  kind. Nothing is sent to the agent until a person answers. Without a
+  turn-control link, the client approves the gate itself, as before.
+- **Answering.** The answer comes through this route, with `confirm`, an
+  option id or an option label, or through
+  `POST /api/v1/sessions/{sessionId}/permissions/{reqId}`. It reaches the
+  ACP client over its turn-control link (`DeliverQuestionAnswer`), and the
+  client answers the agent's request with the option the answer names.
+  An answer that names no option leaves the gate held.
 
 _Proposed amendment 2026-12-02 (Note 743; finding (3) of a client's
 session-driving findings): one answer payload._ This route answered a
