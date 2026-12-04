@@ -325,3 +325,28 @@
 
 *** Outstanding Tasks
     - [ ] Write the test above first; it fails on today's page, whose crumb shows the selected workspace.
+
+** WBG-M15: The task page's status bar carries only the inbox strip, and only after Next
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] The task page portals no session handle chip, no upgrade badges and no session or fork =<select>= into the status bar's =start= group ([[file:../specs/Design-System/WebUI/status-bar.md][status-bar.md]] STAT-3, STAT-26; TDP-AREQ21 "Not in it"). Today =TaskDetailsPageView= portals all four, shown from 1536 px. Where each one lives instead is its own spec's (the handle and the session selector in the top bar's Header model).
+    - [ ] The inline =InboxItemStrip= shows only while the operator arrived through Next (STAT-22, STAT-3): an ordinary visit to a page whose session waits in the inbox shows no strip in the bar and no compact position beside the bell. Today the strip shows the warmth chip and the explanation on every visit and gates only "n of N" on =arrivedByNavigation=.
+    - [ ] A stand-in inbox whose Next opens the item's page, so the story =pages-taskdetails--arrived-through-next= ([[file:../specs/Design-System/WebUI/status-bar.md][status-bar.md]] § 9 "Still missing") can be captured at 900, 1280, 1600 and 1920 px.
+
+*** Verification
+    - test_name: the task page's status bar shows the inbox strip only after Next
+      file: webui/app/src/components/layout/__tests__/app-frame-status-bar.test.tsx
+      description: The task page in the app frame, its session waiting in the inbox, at 1280 px and at 1600 px. An ordinary visit (the route opened directly): the =start= group holds no =inbox-item-strip=, no handle chip, no upgrade badges, no session or fork select, and no compact position beside the bell. The same page reached through Next, once to a warm page (TDP-AREQ1) and once to a cold one: from 1536 px the strip with the explanation and "n of N", below it the compact position beside the bell and no strip; exactly one of the two at either width. Then the item leaves the inbox (answered elsewhere, or the session becomes unreadable): the strip and the compact position go, and nothing else takes their place. Control: an ordinary visit to a page whose session is not in the inbox shows the bar's global group only, as today at 900 px.
+      status: pending
+
+*** Key Source Files
+    - webui/app/src/pages/task-details/TaskDetailsPageView.tsx - the =PageStatusBar= =start= group.
+    - webui/app/src/components/task-details/InboxItemStrip.tsx - the strip and its =arrivedByNavigation= gate.
+    - webui/app/src/components/common/InboxNavigation.tsx - =StatusBarInbox= and the compact position.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's page, which shows the handle chip, the selects and the strip on an ordinary visit.
