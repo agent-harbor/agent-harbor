@@ -4313,46 +4313,38 @@ daemon for the row's state, and counts the session as registered only when
 the daemon holds it `running`. The launch does not write the row itself
 when no daemon answers: a row written beside a daemon that is not running
 is not one the daemon's server holds. The session lasts as long as the
-launch. When the launch ends, it settles the row through the same daemon: as succeeded
-once the agent started, and as failed when the launch was refused or the
-agent never started. A daemon that is gone by then settles the row at its next
-start, like any `running` row whose launcher is gone.
+launch, and since the agent runs in it (below), it ends as the agent's run
+ends: the launch settles the row through the same daemon with the agent's
+outcome, and as failed when the launch was refused or the agent never
+started. A daemon that is gone by then settles the row at its next start,
+like any `running` row whose launcher is gone.
 
-**Which workspace's policy the registered session reads** (open question,
-`approval: pending`, found while building slice 8). The daemon records the
-launch's directory as the session's workspace path. A session's policy,
-however, is the policy of its catalog workspace (`ws_<ULID>`), or the tenant
-default when it has none (APR-AREQ11). Nothing today ties a directory to a
-catalog workspace, so the registered session reads the tenant default. Take
-a developer who runs `ah agent start --with quickbooks-ledger` in a checkout
+**The workspace whose policy the registered session reads** (operator,
+open question "which workspace's policy the registered session reads",
+option (b); _Approved 2026-12-04 by ZK (slice 8: the registered session's
+workspace)._). The daemon records the launch's directory as the session's
+workspace path. A session's policy is the policy of its catalog workspace
+(`ws_<ULID>`), or the tenant default when it has none (APR-AREQ11). So the
+daemon matches the launch's directory to the catalog workspace that has
+enrolled the repository the directory is a checkout of, and registers the
+session in that workspace. A directory that matches no workspace registers
+a session with no catalog workspace, which reads the tenant default. A
+developer who runs `ah agent start --with quickbooks-ledger` in a checkout
 of the finance repo, where the admin has made `ledger.read` `approval` for
-the finance workspace and left the tenant default at `unattended`:
+the finance workspace, has the reads held, as when the agent is started
+from the finance workspace's page. _(When more than one catalog workspace
+has enrolled the repository, the launch is refused, naming the connector and
+the workspaces, since neither policy is more plainly the developer's:
+agent-proposed 2026-12-04, `approval: pending`.)_
 
-- (a) the tenant default: the launch's reads run unattended, though the same
-  agent started from the finance workspace's page would have its reads held.
-  This is what the code does today.
-- (b) the daemon matches the directory to the catalog workspace that has
-  enrolled that checkout's repository, and registers the session in it. The
-  reads are held as on the workspace's page. A directory that matches no
-  workspace falls back to the tenant default.
-- (c) as (b), but a launch whose directory matches no catalog workspace is
-  refused, naming the connector. No directory launch then reads the tenant
-  default by accident.
-
-**Whether the agent itself runs in the registered session** (open question,
-`approval: pending`, found while building slice 8). Today only the gateways
-receive the registered id, as `--session`. The agent's own process gets no
-`AH_SESSION_ID`, so its recording, its sub-session reports and the session
-row each stand alone. The developer in the example above sees two entries
-for one run: the connector session, and the recording the direct launch
-registers.
-
-- (a) only the gateways: one launch shows as two entries, and the agent's
-  sub-sessions are not tied to the session whose policy holds their calls.
-- (b) the agent runs in the registered session (its `AH_SESSION_ID`). The
-  run shows as one session, and its recording and sub-sessions attach to the
-  row the policy is read for. A direct launch with a connector then
-  registers its recording in that row, not separately.
+**The agent runs in the registered session** (operator, open question
+"whether the agent itself runs in the registered session", option (b);
+_Approved 2026-12-04 by ZK (slice 8: the agent's session id)._). The launch
+passes the registered id to each gateway as `--session` and to the agent as
+its `AH_SESSION_ID`. The run is one session: the agent's recording and its
+sub-session reports attach to the row whose policy holds its connector
+calls. A direct launch with a connector therefore registers its recording in
+that row and registers no second one.
 
 This changed two approved sentences of decision B (§ Approved sentences this
 section changed).
