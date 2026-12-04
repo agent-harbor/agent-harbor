@@ -3108,6 +3108,14 @@ under load. The tables read as follows:
     queue-location marker"). On such a hub, or when the marker cannot be used,
     it never opens the file. It retries with backoff (1 s, doubling to 30 s)
     for up to 60 s per write, says why once, then reports the write failed.
+    So does a writer whose environment selects a PostgreSQL hub
+    (`AH_HUB_POSTGRES_URL`, the daemon's own selector), whatever it finds on
+    disk.
+  - A writer that finds no state directory at all, and no sign of a
+    PostgreSQL hub, is on a host that never ran a daemon. It creates the
+    directory and the file as before, saying so once per process with the
+    path. An existing directory without a marker is a host whose state is in
+    the file, as before (amended 2026-12-04 for FHA-M4).
   - The retry never lengthens a launch: the agent starts, and its session row
     arrives late, or the write fails with a warning.
   - The retry never stalls the proxy's requests: its writes are already off
