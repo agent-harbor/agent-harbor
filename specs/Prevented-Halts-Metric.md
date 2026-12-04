@@ -1,7 +1,7 @@
 ---
 title: Prevented Halts Metric
 status: Draft
-last_updated: 2026-11-26
+last_updated: 2026-12-04
 ---
 
 # Prevented Halts Metric
@@ -56,7 +56,9 @@ session lives, and published to them
 Namespace `PHM`. PHM-AREQ1 records the operator's requirement of 2026-11-25
 that the count is computed once, by this spec's derivation, in the daemon or in
 the process that hosts the session, and that every UI only displays what that
-process publishes.
+process publishes. PHM-AREQ2 records the operator's decision of 2026-12-04 that
+the count is kept per specific cause, each with a name a person can read, shown
+in a popup from the halts indicator.
 
 <a id="phm-areq1"></a>
 
@@ -117,6 +119,43 @@ Distinguishing the two needs a third display state across both UIs, which is a
 presentation change the operator did not ask for. It is deliberately out of
 scope here; do not infer it from this clause.
 
+<a id="phm-areq2"></a>
+
+### PHM-AREQ2: Leaf counters with readable names, shown in a popup; no event-log UI `[status:approved]`
+
+Approved by the operator, 2026-12-04.
+
+The prevented-halts count is kept per **leaf**: the most specific cause the
+recorded event can tell apart, not an aggregate category. Leaves are grouped
+only where they are very strongly related. Each leaf has one user-facing name,
+used by every surface that shows it. The halts indicator in the TUI status row
+and in the WebUI opens a popup that lists the session's non-zero leaves by
+name with their counts. There is no new surface that shows the individual
+counted events; a developer tool extracts them from the session's AHR for
+diagnosis.
+
+_Why:_ the operator, 2026-12-04: the meter "started showing data on some
+hosts, but now I find it a bit confusing as I have no idea what was counted.
+Shall we introduce a popup similar to the popups being displayed for the
+other TUI status bar items, showing per-category counts? … I think it would be
+too noisy to show them [the events] and I don't see a need for new UX surfaces
+for displaying the full log, but we might have some developer tools for
+extracting the data for diagnostic purposes. … the popup I described should
+work both for the TUI session view and the WebUI"; "I want to count more
+specific leafs and less aggregate categories in general (leafs can be grouped
+when they are very strongly related)"; "Each counter should have a
+user-friendly name that is used in the UI". The leaves and names in
+[Leaf counters and their names](#leaf-counters-and-their-names) were proposed
+by anti-halting-mgr and accepted by the operator the same day.
+
+_Observed_ (2026-12-04, `agents` at `35759f0ccd`): the published level
+`SessionEvent::PreventedHalts { count, timestamp }` carries only the total,
+so neither surface can say what was counted. The derivation keys its store
+counter by five `kind`s, and one of them, `anti_halting`, holds eight stall
+diagnoses and the accepted safety prompts together. Clicking the halts
+indicator opens the Session Analytics view in the TUI and the analytics page in
+the WebUI rather than a popup.
+
 ## Definition
 
 A **prevented halt** is an occurrence in which Agent Harbor's machinery kept a session
@@ -167,6 +206,77 @@ sat awaiting user action, which is a halt. (A continuation the loop driver would
 automatically without any user action is not a Manager-driven continuation and is not counted
 here — it is the `dispatcher_restart` row when applicable.)
 
+## Leaf counters and their names
+
+Serves: [PHM-AREQ2](#phm-areq2).
+
+A leaf is identified by a stable key, `<source>.<cause>`, and has one name.
+The names below are the text the TUI, the WebUI, the analytics views and the
+developer tool show. They are defined once, in one table in code next to
+`PreventedHaltsDerivation`, and every surface reads them from there (a UI that
+cannot link Rust receives them over the API with the counts). The popup writes
+a line as `<count> × <name>`.
+
+| Leaf key                  | Name                                         | Counted event (row of [Counted Events](#counted-events))                                   |
+| ------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `proxy.rate_limit`        | Rate limit waited out                        | Rate-limit absorbed, for a 429 or a provider's rate-limit answer                           |
+| `proxy.overload`          | Provider overload waited out                 | Rate-limit absorbed, for a capacity or overload answer (529, Codex `server_is_overloaded`) |
+| `proxy.rotation`          | Switched to another account                  | Credential rotation succeeded                                                              |
+| `proxy.overload_resume`   | Resumed after a provider outage              | The overload resume of [Halt-Discovery.md HD-AREQ6](Halt-Discovery.md), once it is counted |
+| `loop.dispatcher_restart` | Work loop restarted                          | Dispatcher restarted                                                                       |
+| `manager.answer`          | Question answered by the Manager             | Session continued by the Manager, answering a question the session was blocked on          |
+| `manager.continue`        | Continued by the Manager                     | Session continued by the Manager after the agent ended its turn                            |
+| `stall.interactive`       | Command stuck on a prompt                    | Anti-halting intervention resumed progress, `stall_type = interactive`                     |
+| `stall.deadlock`          | Command deadlocked                           | the same, `stall_type = deadlock`                                                          |
+| `stall.network`           | Command stuck on the network                 | the same, `stall_type = network`                                                           |
+| `stall.waiting_for_event` | Command waiting for an event that never came | the same, `stall_type = waiting_for_event`                                                 |
+| `stall.file_io`           | Command stuck on disk I/O                    | the same, `stall_type = file_io`                                                           |
+| `stall.resource_wait`     | Command waiting on a resource                | the same, `stall_type = resource_wait`                                                     |
+| `stall.busy_loop`         | Command spinning in a loop                   | the same, `stall_type = busy_loop`                                                         |
+| `stall.unknown`           | Command stalled (cause unknown)              | the same, `stall_type = unknown`, or a stall type this table does not name                 |
+| `safety.prompt`           | Safety prompt answered                       | Safety prompt accepted behind the gate                                                     |
+
+Rules:
+
+- **A leaf the event cannot tell apart is a recording gap, not a merged leaf.**
+  Where a source event does not yet record what its leaf needs (whether a
+  proxy hold was a rate limit or an overload; whether a Manager continuation
+  answered a question or followed a turn end), the source records it. Until it
+  does, its episodes count under the leaf the event can prove, and the gap is
+  written in [Implementation Status](#implementation-status).
+- **A rotation splits further when its reason is recorded.** If the proxy's
+  `CredentialSwitchEvent` records why it rotated (usage window used up,
+  authentication failed, and so on), `proxy.rotation` becomes one leaf per
+  reason, each named here before it ships.
+- **A new source or cause adds a leaf here, with its name,** in the same change
+  that makes the derivation count it.
+- **The total is the sum of the leaves.** Dedup is unchanged: one episode is one
+  count in exactly one leaf.
+- **Groups.** The popup heads leaves of one source with the source's name only
+  when two or more of that source's leaves are non-zero: `proxy` "LLM provider",
+  `loop` "Work loop", `manager` "Manager", `stall` "Stuck commands". Under
+  "Stuck commands" one line says what Agent Harbor did: it told the agent what
+  the command was stuck on, and the agent got going again.
+
+### Publication of the leaves
+
+The published level carries the leaves:
+`SessionEvent::PreventedHalts { count, leaves, timestamp }`, where `leaves` is
+the non-zero `(leaf key, count)` pairs and `count` is their sum. It stays a
+level (idempotent under reconnect, replay and late joiners), computed by the
+same fold in the same process ([PHM-AREQ1](#phm-areq1)); the surfaces still
+only render it. The store's `PreventedHalt` counter is keyed by the leaf key
+in place of today's five `kind`s, and the analytics breakdown and
+`ah.prevented_halts.count` use the same keys.
+
+### The developer tool
+
+`ah session-file inspect-ahr <AHR_FILE> --prevented-halts [--json]` lists the
+counted episodes of a recording: for each, its time, its leaf key and name,
+the source event it was selected from, and its dedup key; then the per-leaf
+totals. It runs `PreventedHaltsDerivation` itself, so its totals equal what the
+session published. It is a diagnostic tool, not a UI surface.
+
 ## Counting Methodology
 
 - **Per-session count.** A session's prevented-halts count is the number of distinct counted
@@ -178,7 +288,8 @@ here — it is the `dispatcher_restart` row when applicable.)
 - **Attribution.** Events emitted by the orchestration layer (dispatcher restart, Manager
   resume) are attributed to the session that was kept alive (the continued dispatcher session,
   or the agent that was unblocked), so the per-session indicator reflects help that session
-  received. A per-`kind` breakdown is available for the Analytics views.
+  received. The per-leaf breakdown ([Leaf counters and their names](#leaf-counters-and-their-names))
+  is published with the count and used by the Analytics views.
 - **Tiers.** Project and global rollups are sums of the per-session counts, computed by the
   analytics rollup layer ([`Session-Analytics.md`](Session-Analytics.md)). This spec defines
   only the selection + dedup rule; the store and rollups are part of the analytics substrate.

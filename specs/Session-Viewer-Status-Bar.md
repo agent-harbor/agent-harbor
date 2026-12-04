@@ -62,7 +62,8 @@ Operator decisions of 2026-11-04 and 2026-11-05, approved 2026-11-05
 (SVSB-AREQ11, SVSB-AREQ12), with SVSB-AREQ12's replay-viewer and
 attach-viewer parts approved 2026-11-17; and of 2026-11-19, refined
 2026-11-21 (SVSB-AREQ14, implemented); and of 2026-12-02 (SVSB-AREQ15 to
-SVSB-AREQ18, and SVSB-AREQ7 and SVSB-AREQ14 amended by them). SVSB-AREQ13 is
+SVSB-AREQ18, and SVSB-AREQ7 and SVSB-AREQ14 amended by them); and of
+2026-12-04 (SVSB-AREQ19). SVSB-AREQ13 is
 still proposed; its widget is built but not yet live (no production viewer
 configures a tool).
 
@@ -575,6 +576,25 @@ of a fixed agent rather than a conversation of the session's agent is an open
 defect
 ([issue](../issues/2026-12-02-new-conversation-does-nothing-without-a-snapshot-moment-and-otherwise-launches-a-codex-task-in-agent-harbors-private-tmux.org)).
 
+<a id="svsb-areq19"></a>
+
+### SVSB-AREQ19: The halts indicator opens a popup of what was counted
+
+Approved by the operator 2026-12-04.
+
+Clicking the halts indicator opens the [halts popup](#halts-popup), a
+status-row popup (SVSB-AREQ11) that lists the session's non-zero prevented-halt
+leaves by their names with their counts
+([Prevented-Halts-Metric.md PHM-AREQ2](Prevented-Halts-Metric.md#phm-areq2)).
+The WebUI's halts chip opens the same content in its shared popup. The popup's
+last line opens the Session Analytics session view, which the indicator opened
+directly before. _Why_: the operator, 2026-12-04: "I find it a bit confusing as
+I have no idea what was counted. Shall we introduce a popup similar to the
+popups being displayed for the other TUI status bar items, showing
+per-category counts? … the popup I described should work both for the TUI
+session view and the WebUI." _Observed_: on 2026-12-04 the indicator showed
+only `N halts prevented`, and a click opened the analytics view.
+
 ## Segments
 
 | Segment             | Full label                                   | Compact label                        | Shown when                                                                                                                                                                                        | Click / key                                                                                                                                                                | Meaning                                                                                                                               |
@@ -590,7 +610,7 @@ defect
 | Spending rate       | `$4.20/h` / `≈$4.20/h` / `~$4.20/h`          | same                                 | a usage source is attached; not in a native view whose agent shows it ([SVSB-AREQ16](#svsb-areq16))                                                                                               | opens the [cost popup](#cost-popup)                                                                                                                                        | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                                            |
 | Runway              | `⟳ 1h40m` / `⟳ resets 2h`                    | same                                 | the account has window observations, in a template that names it (no default template does, [SVSB-AREQ17](#svsb-areq17)); not in a native view whose agent shows it ([SVSB-AREQ16](#svsb-areq16)) | opens the [account popup](#account-popup), as the cost popup's account line does                                                                                           | [Account-Limits-Dashboard.md](Account-Limits-Dashboard.md#al-areq13)                                                                  |
 | Context             | `N% ctx`                                     | same                                 | a usage source is attached; not in a native view whose agent shows it ([SVSB-AREQ16](#svsb-areq16))                                                                                               | opens the [context breakdown](#context-breakdown)                                                                                                                          | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq3)                                                                            |
-| Halts               | `N halts prevented`                          | `N halts`                            | always                                                                                                                                                                                            | opens the Session Analytics session view                                                                                                                                   | [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)                                                                                |
+| Halts               | `N halts prevented`                          | `N halts`                            | always                                                                                                                                                                                            | opens the [halts popup](#halts-popup) ([SVSB-AREQ19](#svsb-areq19))                                                                                                        | [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)                                                                                |
 | Changes             | `N changes recorded · S MB`                  | `N changes · S MB`, then `N changes` | snapshots enabled (SVSB-AREQ1)                                                                                                                                                                    | opens the recorded-changes modal; `keys:show-recorded-changes`                                                                                                             | [Session-Analytics.md](Session-Analytics.md)                                                                                          |
 | Shared              | `shared · N`                                 | same                                 | not built: every default template names `{shared}`, but no view supplies the widget, so it renders nothing; planned: while a share of the session is active                                       | planned: opens the Share popup                                                                                                                                             | [Session-Sharing.md](Session-Sharing.md)                                                                                              |
 | Tools               | `t Shell  g Changes  e Editor`               | `t g e`; keyless: none (as built)    | while at least one workspace tool is configured (SVSB-AREQ13: built, but no production viewer configures one yet)                                                                                 | a chip opens or focuses its tool, as its `keys:open-workspace-*` key does                                                                                                  | [TUI-PRD.md § Task Window](TUI-PRD.md#task-window-and-workspace-tools)                                                                |
@@ -1027,8 +1047,8 @@ the Agent Activity view's context sidebar key and opens no popup.
 
 Every popup the status row and its leader-mode row open is the
 [shared status-row popup](#the-shared-status-row-popup) (SVSB-AREQ11): the
-cost popup, the context breakdown, the account popup, the version popup and a
-contributed widget's panel popup ([Contributed widgets](#contributed-widgets)).
+cost popup, the context breakdown, the account popup, the version popup, the
+halts popup and a contributed widget's panel popup ([Contributed widgets](#contributed-widgets)).
 The sections after the first give each popup's content only. The WebUI opens
 the cost popup and the context breakdown from the spend and context indicators
 of the task page's Instructions Card, and its spend popup also holds the choice
@@ -1494,6 +1514,23 @@ It says where each value comes from:
   its usage records, the replay viewer's usage source (SVSB-AREQ3), the
   request its `N% ctx` measures; `unknown` for a recording with no usage
   records.
+
+<a id="halts-popup"></a>
+
+### Halts popup
+
+Serves: SVSB-AREQ19.
+
+Opened by a click on the halts indicator. Titled `Halts prevented`. Its rows
+come from the published level only (PHM-AREQ1): one row per non-zero leaf,
+`<count> × <name>`, in the order of the leaf table in
+[Prevented-Halts-Metric.md § Leaf counters and their names](Prevented-Halts-Metric.md#leaf-counters-and-their-names),
+with that section's group headings and its note under "Stuck commands". A
+session with no prevented halts shows one row, `Nothing has been needed yet`.
+The last row, `Open analytics`, opens the Session Analytics session view (also
+on `Enter`). The popup holds no counting rule and no names of its own: the
+names arrive with the counts or from the one table in code. The WebUI shows the
+same rows in its shared popup, anchored to the halts chip.
 
 ### The version popup in the attach viewer
 
