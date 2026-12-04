@@ -892,6 +892,15 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// * `inbox_cursors`: each cursor's item, visited stack and version.
 ///
+/// The GitHub-Channel project bindings (External-Conversation-Routing.md
+/// "chat_project_bindings"; migration
+/// `20261204000100_github_channel_postgres_stores`, FHA-M4), which a
+/// single-owner server on PostgreSQL reads and writes on its main database.
+/// No hosted path serves GitHub-Channel yet, so none reads or writes them:
+///
+/// * `chat_project_bindings`: each forge project's binding to an
+///   organization's workspace.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -899,7 +908,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 55] = [
+const UNSERVED_TENANT_TABLES: [&str; 56] = [
     "agents",
     "runtimes",
     "operations",
@@ -955,7 +964,26 @@ const UNSERVED_TENANT_TABLES: [&str; 55] = [
     "vcs_forge_lookups",
     "extension_owner_grants",
     "inbox_cursors",
+    "chat_project_bindings",
 ];
+
+/// Product relations with no tenant column that no hosted serving path reads
+/// or writes. They cannot take the forced tenant floor (it is keyed on a
+/// tenant column), so convergence replaces their complete ACL with nothing:
+/// every grantee but the owner loses every table and column privilege,
+/// including the DML the platform migration grants the request role on every
+/// table. A future hosted accessor gets "permission denied" until it is
+/// designed and granted. The real-hosted boot check
+/// (`validate_real_hosted_unserved_tenantless_relation`) asserts the same.
+///
+/// * `chat_webhook_deliveries`: the GitHub-Channel webhook delivery claims
+///   (migration `20261204000100_github_channel_postgres_stores`, FHA-M4). A
+///   delivery is claimed before it is routed to any organization, so the
+///   relation has no tenant column.
+///
+/// `server_nodes` has no tenant column either but is served (the gateway's
+/// [`SERVER_NODES_GATEWAY_PRIVILEGES`]), so it is converged on its own.
+const UNSERVED_TENANTLESS_TABLES: [&str; 1] = ["chat_webhook_deliveries"];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";
 /// EP17), which the server starts at boot
@@ -1041,7 +1069,12 @@ const REPOSITORY_FETCHER_PRIVILEGES: [(&str, &str); 5] = [
 /// id, migration `20261107000300_session_handles`) is one of them: without it
 /// the request role kept USAGE on `session_handles_id_seq` and the hosted
 /// boot check refused every hosted server.
-const UNSERVED_TENANT_ID_SEQUENCE_TABLES: [&str; 3] = ["agents", "runtimes", "session_handles"];
+const UNSERVED_TENANT_ID_SEQUENCE_TABLES: [&str; 4] = [
+    "agents",
+    "runtimes",
+    "session_handles",
+    "chat_project_bindings",
+];
 
 /// Request-role privileges on `share_grants` (Session-Sharing permalink
 /// capability grants). `ShareGrantStore` mints (INSERT), lists and checks
@@ -3287,6 +3320,15 @@ async fn converge_session_delivery_policy(
                         "GRANT SELECT ON TABLE {unserved_table} TO {maintenance}"
                     ))
                     .execute(transaction.as_mut())
+                    .await?;
+                }
+                // Tenant-less relations no hosted path touches: no grantee
+                // but the owner keeps anything.
+                for unserved_table in UNSERVED_TENANTLESS_TABLES {
+                    revoke_complete_relation_acl(
+                        transaction.as_mut(),
+                        &format!("{schema}.\"{unserved_table}\""),
+                    )
                     .await?;
                 }
                 for unserved_table in UNSERVED_TENANT_ID_SEQUENCE_TABLES {

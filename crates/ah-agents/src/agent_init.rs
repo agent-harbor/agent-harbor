@@ -293,7 +293,10 @@ fn agent_launch_command(
 /// --stdio-bridge`, under `ah agent start --acp-stdio`). The agent is
 /// launched as [`spawn_and_initialize`] launches it (environment, working
 /// directory, process group), and its group is retired once it exits, so a
-/// helper it left behind does not outlive it.
+/// helper it left behind does not outlive it. With
+/// [`AgentInitConfig::group_watchdog`] the group is retired even when this
+/// process is killed and runs no code (`specs/ACP.md` § "Adapter Process
+/// Lifetime").
 pub async fn run_agent_with_inherited_stdio(
     command: &AcpLaunchCommand,
     config: &AgentInitConfig,
@@ -314,10 +317,68 @@ pub async fn run_agent_with_inherited_stdio(
     let (mut child, process_group) = spawned;
     #[cfg(not(unix))]
     let mut child = spawned;
+    // With nothing to overlap it with, the watchdog is armed at once: the
+    // agent runs unwatched only for the watchdog's own start-up. Held until
+    // the agent exits, it retires the group if this process is killed first
+    // (the bridge's caller stopping it with `SIGKILL`, say), helpers of the
+    // agent's included.
+    #[cfg(unix)]
+    let mut group_watchdog = start_group_watchdog(command, config, &process_group).await?;
+    #[cfg(unix)]
+    arm_group_watchdog(command, group_watchdog.as_mut(), &process_group).await?;
     let status = child.wait().await.context("Failed to wait for the agent process")?;
     #[cfg(unix)]
     process_group.retire(crate::agent_process_group::TERMINATION_GRACE).await;
+    #[cfg(unix)]
+    drop(group_watchdog);
     Ok(status)
+}
+
+/// Start the agent group's watchdog when `config` asks for one
+/// ([`AgentInitConfig::group_watchdog`]), right after the agent was spawned
+/// into `process_group`. On failure the group is retired, since the agent
+/// must not run unwatched, and the error names the agent.
+#[cfg(unix)]
+async fn start_group_watchdog(
+    command: &AcpLaunchCommand,
+    config: &AgentInitConfig,
+    process_group: &crate::agent_process_group::ProcessGroupRegistration,
+) -> Result<Option<crate::agent_process_group::watchdog::GroupWatchdog>> {
+    let Some(program) = &config.group_watchdog else {
+        return Ok(None);
+    };
+    match crate::agent_process_group::watchdog::GroupWatchdog::spawn(program, process_group) {
+        Ok(watchdog) => Ok(Some(watchdog)),
+        Err(error) => {
+            process_group.retire(crate::agent_process_group::TERMINATION_GRACE).await;
+            Err(anyhow::Error::new(error).context(format!(
+                "start the group watchdog of agent {}",
+                command.to_command_string()
+            )))
+        }
+    }
+}
+
+/// Wait for a started watchdog to report itself armed
+/// ([`crate::agent_process_group::watchdog::ARM_TIMEOUT`]); on failure the
+/// agent's group is retired, as in [`start_group_watchdog`].
+#[cfg(unix)]
+async fn arm_group_watchdog(
+    command: &AcpLaunchCommand,
+    watchdog: Option<&mut crate::agent_process_group::watchdog::GroupWatchdog>,
+    process_group: &crate::agent_process_group::ProcessGroupRegistration,
+) -> Result<()> {
+    let Some(watchdog) = watchdog else {
+        return Ok(());
+    };
+    if let Err(error) = watchdog.armed(crate::agent_process_group::watchdog::ARM_TIMEOUT).await {
+        process_group.retire(crate::agent_process_group::TERMINATION_GRACE).await;
+        return Err(anyhow::Error::new(error).context(format!(
+            "arm the group watchdog of agent {}",
+            command.to_command_string()
+        )));
+    }
+    Ok(())
 }
 
 /// The agent's command as [`spawn_and_initialize`] launches it, not yet
@@ -514,24 +575,7 @@ pub async fn spawn_and_initialize(
     // agent unwatched is one spawn wide. It is armed (awaited) after the
     // handshake, which its own start-up overlaps.
     #[cfg(unix)]
-    let mut group_watchdog = match &config.group_watchdog {
-        Some(program) => {
-            match crate::agent_process_group::watchdog::GroupWatchdog::spawn(
-                program,
-                &process_group,
-            ) {
-                Ok(watchdog) => Some(watchdog),
-                Err(error) => {
-                    process_group.retire(crate::agent_process_group::TERMINATION_GRACE).await;
-                    return Err(anyhow::Error::new(error).context(format!(
-                        "start the group watchdog of agent {}",
-                        command.to_command_string()
-                    )));
-                }
-            }
-        }
-        None => None,
-    };
+    let mut group_watchdog = start_group_watchdog(command, config, &process_group).await?;
 
     // Extract stdin/stdout from the child process
     let stdin = child.stdin.take().context("Failed to get agent stdin")?;
@@ -586,17 +630,7 @@ pub async fn spawn_and_initialize(
     let agent_capabilities = AcpAgentCapabilities::from_initialize_response(&init_response);
 
     #[cfg(unix)]
-    if let Some(watchdog) = group_watchdog.as_mut() {
-        if let Err(error) = watchdog.armed(crate::agent_process_group::watchdog::ARM_TIMEOUT).await
-        {
-            // The agent must not run unwatched: retire it now.
-            process_group.retire(crate::agent_process_group::TERMINATION_GRACE).await;
-            return Err(anyhow::Error::new(error).context(format!(
-                "arm the group watchdog of agent {}",
-                command.to_command_string()
-            )));
-        }
-    }
+    arm_group_watchdog(command, group_watchdog.as_mut(), &process_group).await?;
 
     Ok(AgentInitResult {
         stdin_writer,

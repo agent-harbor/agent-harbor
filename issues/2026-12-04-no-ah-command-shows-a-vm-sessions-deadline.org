@@ -1,0 +1,40 @@
+#+TITLE: No ah command shows a VM session's deadline, so a clamped deadline is visible only in the launch response and the lease
+
+* Issue
+  :PROPERTIES:
+  :status: open (deferred by the manager, nsp-mgr, 2026-12-04: option (a) for AWP2, this record is option (b); no owner, no milestone)
+  :recorded: 2026-12-04
+  :observed_in: agent-harbor awp-adapter branch, AWP2 deliverable 2 (AWS tags and the deadline cap)
+  :area: [[file:../crates/ah-rest-api-contract/src/types.rs][ah-rest-api-contract]] =Session=; the session record in ah-local-db; =ah session show=
+  :related: [[file:../milestones/2026-11-25-AWS-Provisioning-Contract.milestones.org][AWP]] AWP2 deliverable 2; [[file:../specs/Cloud-VM-AWS-Account-Contract.md][Cloud-VM-AWS-Account-Contract.md]] § "Tags and the deadline"
+  :END:
+
+  A record of a deferred addition, not a defect in shipped behaviour.
+
+* Observed
+
+  - AWP2 clamps a session's deadline to the request time plus the AWS
+    adapter's =limits.max_deadline= (4 h by default) when the deployment's
+    maximum session lifetime (24 h by default) exceeds it. The clamp is applied
+    where the REST handler decides the deadline, so the instance lease's
+    =expires_at=, the bootstrap token and the session-scoped SVID (and its
+    =issued_svids.session_deadline= row) and the =ah:deadline= tag all carry
+    the clamped value, and the REST launch response reports it in
+    =session_deadline_unix=. The =ExecuteAgent= that =vm-sessions/launch=
+    dispatches carries no deadline (=session_deadline_unix: None=).
+  - No =ah= command shows a session's deadline. =ah session show= renders the
+    REST =Session= type, which has no deadline field, and the session record
+    has no deadline column. The value exists only in the lease, the token
+    claim, the SVID issuance row and the launch response.
+
+* Expected
+
+  A caller who did not keep the launch response can see when the session's VM
+  will be terminated: the session record stores the effective deadline, the
+  REST =Session= type carries it, and =ah session show= prints it.
+
+* Decision
+
+  The manager chose to ship AWP2 without it (option (a), 2026-12-04): nothing
+  shows a deadline today, so no caller is told 24 h while the VM is terminated
+  at 4 h. Adding it is a schema and API change and needs its own milestone.

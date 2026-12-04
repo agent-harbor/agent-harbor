@@ -237,7 +237,8 @@ pub struct ProfileBadgeArgs {
     pub hide_codebase_totals: bool,
 
     /// List the organizations whose sessions can feed your badge, each
-    /// marked included, hidden by you, or opted out by the organization.
+    /// marked included, hidden by you, or opted out by the organization, and
+    /// those you are no longer a member of marked as such.
     #[arg(long)]
     pub orgs: bool,
 
@@ -523,14 +524,21 @@ pub fn embed_snippet(format: SnippetFormat, origin: &str, handle: &str) -> Strin
     }
 }
 
-/// One row of `--orgs`.
+/// The status column of one row of `--orgs`: whether the organization
+/// feeds the badge, and, for one the user is no longer a member of (whose
+/// sessions still count unless it is hidden or opted out), that they left.
 fn org_status(org: &TelemetryBadgeOrganization) -> String {
-    if org.opted_out {
-        "opted out by the organization (cannot be shown)".to_string()
+    let status = if org.opted_out {
+        "opted out by the organization (cannot be shown)"
     } else if org.hidden {
-        "hidden by you".to_string()
+        "hidden by you"
     } else {
-        "included".to_string()
+        "included"
+    };
+    if org.former_member {
+        format!("{status}, no longer a member")
+    } else {
+        status.to_string()
     }
 }
 
@@ -744,6 +752,7 @@ mod tests {
             included: !hidden && !opted_out,
             hidden,
             opted_out,
+            former_member: false,
         }
     }
 
@@ -943,6 +952,24 @@ mod tests {
         assert!(lines[2].ends_with("hidden by you"));
         assert!(lines[3].ends_with("opted out by the organization (cannot be shown)"));
         assert!(render_orgs(&[])[0].starts_with("No organizations"));
+        // An organization the user left keeps its state and says they left.
+        let left = TelemetryBadgeOrganization {
+            former_member: true,
+            ..org("org-d", false, false)
+        };
+        let hidden_left = TelemetryBadgeOrganization {
+            former_member: true,
+            ..org("org-e", true, false)
+        };
+        let lines = render_orgs(&[left, hidden_left]);
+        assert!(
+            lines[1].ends_with("  included, no longer a member"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[2].ends_with("  hidden by you, no longer a member"),
+            "{lines:?}"
+        );
     }
 
     /// The atomic write replaces an existing file and leaves no temporary

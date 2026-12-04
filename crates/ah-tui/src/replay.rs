@@ -304,6 +304,15 @@ pub async fn configure_replay_viewer(
         viewer.view_model_mut().set_halts_prevented(count as usize);
     }
     let agent = recorded_agent(events);
+    // A built-in indicator the recorded agent shows on its own screen, at the
+    // version the recording names, is hidden from the native row
+    // (SVSB-AREQ16, ACM-AREQ2).
+    viewer
+        .view_model_mut()
+        .set_agent_screen_facts(crate::view::status_bar::agent_screen_facts(
+            agent.software,
+            agent.version.as_deref(),
+        ));
     viewer.set_version_sources(crate::view_model::version_popup::VersionSources {
         local: ah_version.map(crate::view_model::version_popup::LocalVersion::from_version_line),
         daemon_pid_file: None,
