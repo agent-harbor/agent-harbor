@@ -346,7 +346,14 @@ A process can be given two copies of the shim: two files of one build (cargo's `
 > socket and the shim into it; whitespace in a path is refused; the shim
 > restores a blessing only when it names the socket the process inherited and
 > the child is given the libraries. The list of launchers follows the
-> implementation. Reported to the operator.
+> implementation. After a second review the same day: `ah server
+drop-privs-exec` decides again as the account it drops to; a socket not yet
+> bound counts as served only when no other account can write its directory;
+> a relative client path is refused, not made absolute; a preload is split
+> exactly as the platform's loader splits it, and a command-trace shim named
+> by a shim-path setting is a client under any file name; a value that is
+> not valid Unicode is withheld and marked; the PTY spawn decides for every
+> recorder path. Reported to the operator.
 
 **Why Agent Harbor sets a reprobuild variable.** Agent Harbor requires no
 particular build system or development tool. It does know the quirks of
@@ -386,7 +393,9 @@ REPRO_MONITOR_BLESSED_DAEMON=endpoint=unix:<AH_CMDTRACE_SOCKET's absolute path>;
   order and without repeats. Agent Harbor injects at most three: the
   command-trace shim, the sandbox interpose shim and the AgentHarborFS
   interpose shim where a branch is bound. The paths are the files as
-  preloaded, made absolute. The monitor refuses a value with more than three
+  preloaded. A relative path is refused, never made absolute: the loader
+  resolves it against each process's own working directory, which the
+  launcher cannot know. The monitor refuses a value with more than three
   clients, so a launch that would name more, for example because a process
   carries two files of the command-trace shim, does not set the variable and
   logs why.
@@ -399,12 +408,15 @@ REPRO_MONITOR_BLESSED_DAEMON=endpoint=unix:<AH_CMDTRACE_SOCKET's absolute path>;
   this where it decides the value: the socket must be a socket, not a
   symbolic link to one, owned by the launching account. A socket not yet
   bound counts as served by that account when its directory is a directory
-  that account owns, since only that account can bind there.
+  that account owns and no other account can write (no group or other write
+  permission), since only that account can bind there.
 - **What Agent Harbor guarantees:** no path in the value contains `;`, `=`
   or whitespace (glibc's loader splits a preload value on spaces as well as
   colons, so such a path is not the file preloaded), and there are no
-  patterns. A launch whose paths would break this does
-  not set the variable, and logs why. It never sets a malformed value.
+  patterns. A socket or a client path that is not valid Unicode cannot be
+  written byte for byte, and is refused the same way. A launch whose paths
+  would break this does not set the variable, and logs why. It never sets a
+  malformed value.
 - **The monitor's side:** the grammar's other rules, and the checks the
   monitor makes at connect time, are the monitor's own specification.
   Examples are refusing an unknown key or a second endpoint, and checking the
@@ -414,23 +426,37 @@ REPRO_MONITOR_BLESSED_DAEMON=endpoint=unix:<AH_CMDTRACE_SOCKET's absolute path>;
 `ah_command_trace_proto::monitor_blessing::value(endpoint, clients)` spells
 the value. `monitor_blessing::decide` decides it from a launch's final
 environment: its `AH_CMDTRACE_SOCKET`, and every Agent Harbor library its
-final preload names, inherited ones included (recognised by file name, plus
-the libraries the launcher put there itself). Every place that rewrites the
-preload variable or the trace socket calls it, so the value is never spelled
-by hand and never describes another launch's preload. Those places are:
+final preload names, inherited ones included. The preload is split exactly
+as the platform's loader splits it: at colons and spaces on Linux
+([ld.so(8)](https://man7.org/linux/man-pages/man8/ld.so.8.html), `LD_PRELOAD`),
+at colons only on macOS (dyld, `DYLD_INSERT_LIBRARIES`). A library is
+recognised by its file name, or because the launcher put it there itself, or
+because a shim-path setting names it (`AH_CMDTRACE_SHIM_PATH`,
+`AH_COMMAND_TRACE_SHIM`, `AH_CMDTRACE_CONNECT_REDIRECT_SHIM`;
+`monitor_blessing::SHIM_PATH_ENVS`), so a command-trace shim under another
+file name is still a client. All variables are read as raw bytes. Every place
+that rewrites the preload variable or the trace socket calls it, so the value
+is never spelled by hand and never describes another launch's preload. Those
+places are:
 
-- the recorder's PTY spawn, and the recorder's composed environment
-  (`compose_recorder_env`), which the in-VM local services use;
-- the command-trace bridge of the ACP agents, and `ah tui record`, which is
-  also how the REST executor's launches are blessed: the executor passes its
-  socket to the recorder it starts, which relays to it and gives the agent
-  its own;
+- the recorder's PTY spawn, which decides for every command a recorder
+  starts: `ah tui record`, the passthrough recorder
+  (`compose_recorder_env`, which the in-VM local services use) and the remote
+  session daemon's routed commands. A recorder names the libraries it put in
+  the preload (`PtyRecorderConfig::blessing_known_libraries`). The REST
+  executor's launches are blessed there too: the executor passes its socket
+  to the recorder it starts, which relays to it and gives the agent its own;
+- `ah server drop-privs-exec`, which the in-VM recorder runs the agent
+  through: after dropping to the agent's account it decides again, as that
+  account, so a socket the recorder's account serves is not blessed;
+- the command-trace bridge of the ACP agents;
 - an agent's launch and exec, including `ah agent start` inside a recorder,
   the PTY agent runner and the remote LLM proxy's launch;
 - the sandbox launcher, and its setup helper, which starts without the
-  AgentHarborFS interpose shim;
+  AgentHarborFS interpose shim and decides its own blessing for what it
+  still loads; the workload gets the caller's preload, blessing and marker
+  back, absences included;
 - `llm-api-proxy`'s shim injection;
-- the remote session daemon's routed commands;
 - `ah branch exec` and the AgentHarborFS interpose mode.
 
 A launch that cannot be blessed (no trace socket, a socket not served by the
@@ -496,16 +522,26 @@ variable. The monitor decides whether to honour it, and it fails closed:
 - `monitor_blessing::tests::decide_blesses_an_own_socket_and_every_agent_harbor_library_preloaded`,
   `…::decide_withholds_an_endpoint_not_served_by_this_account`,
   `…::decide_without_a_library_or_a_socket`, `…::apply_to_env_list_sets_or_marks`,
-  `…::names_endpoint_compares_the_endpoint_only`,
-  `…::a_path_with_whitespace_sets_no_value`;
+  `…::names_endpoint_compares_the_endpoint_bytes`,
+  `…::a_path_with_whitespace_sets_no_value`,
+  `…::a_non_unicode_socket_or_client_is_withheld_and_marked`,
+  `…::preload_entries_split_as_the_loader_does`,
+  `…::a_shim_named_by_a_setting_is_a_client_whatever_its_file_name`;
 - `latched_env::tests::a_follower_whose_anchor_was_absent_at_load_is_not_restored`,
   `…::a_follower_is_not_restored_where_the_launcher_withheld_it`,
   `…::the_strip_path_restores_no_follower`;
 - e2e `a_withheld_blessing_stays_withdrawn_in_children` and
   `a_blessing_of_another_socket_is_not_restored`, against the real shim and
   trace server;
-- the sandbox launcher's, the setup helper's and the interpose mode's
-  blessing tests.
+- end to end, each failing when its launcher's decision is deleted: the PTY
+  spawn (`crates/ah-recorder/tests/pty_monitor_blessing.rs`), the remote
+  session daemon's routed commands (`m3_command_exec.rs`), the setup
+  helper's restore for the workload
+  (`crates/sandbox-core/tests/monitor_blessing_e2e.rs`), `ah branch exec`
+  and `ah sandbox --fs-snapshots agentharborfs-interpose`
+  (`branch_exec_interpose.rs`), the interpose mode (`shared_fs_tests.rs`),
+  `llm-api-proxy`'s injection, an agent's launch (`ah-agents` `traits.rs`),
+  and `drop-privs-exec` (`drop_privs_exec_blessing.rs`, run as uid 0).
 
 ## Goals
 
