@@ -1,0 +1,39 @@
+#+TITLE: The hub reports working for ledger sessions whose turn is over, "Goal paused" among them
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: the fleet hub (macbook-2012, 0.6.18-dev, hub-hff12); recorders on nixos-ci-bare-001, -002, -003 and m4
+  :area: crates/ah-agent-activity/src/claude_ledger.rs (turn start and end), crates/ah-agent-activity/src/tracker.rs
+  :related: [[file:../milestones/2026-11-05-Needs-Input-Classifier.milestones.org][NI-M6 After sample (2026-12-04)]]
+  :END:
+
+* Observed
+
+  In NI-M6's AFTER sample, 9 =claude-task-ledger= sessions were =working=
+  with every count 0 while the screen showed the turn over and an idle
+  prompt: d00e0a2c, 9a094da8, 685cbbb4 (numbered "Decisions for the
+  operator"), 04ae3532, 6d444d74, 72592fd3, 061f6312 ("Which route should I
+  take?"), 4d422e66, b096866d. Three of them (04ae3532, 4d422e66,
+  b096866d) show Claude Code's "Goal paused ... send a message to continue"
+  after a Stop hook blocked the turn repeatedly; several were compacted
+  while idle. Their =state_since= ranges from hours to days before the
+  capture.
+
+* Expected
+
+  Session-Activity-States.md: a turn that has ended with nothing running is
+  =waiting_on_operator=. A turn the ledger saw start but never end leaves
+  the session =working= indefinitely, which hides it from the operator.
+
+* Not verified
+
+  - Which transcript line ends a turn that a Stop hook blocked and the
+    /goal feature paused, and whether the ledger reads it.
+  - Whether idle compaction writes lines the ledger reads as a new turn.
+
+* Possible directions
+
+  - Read one affected transcript (d00e0a2c, 72592fd3 or 4d422e66 run on
+    bare-002) from its last user prompt on; add the shape as a scenario.
