@@ -343,8 +343,11 @@ generation, loginEpoch, subject?, accountId? }`; one that does not
      and `region`; a state for another `buildEnv`/`region` is refused.
      `auth.lock` serializes writers. A refresh is committed in two phases
      (a pending `refresh` in the state, then the credential), so a run that
-     dies mid-refresh is recovered on the next start (`AUTH_REFRESH_COMMIT_PENDING`
-     until it is).
+     dies between those two writes is recovered on the next start
+     (`AUTH_REFRESH_COMMIT_PENDING` until it is). A run that dies after the
+     server answered and before the first write keeps the old refresh token;
+     if the server rotated it, the next refresh gets `invalid_grant` and the
+     login is redone (below).
    - **Refresh** happens on demand: when a caller needs more validity than
      the access token has left, or after a 401. It posts
      `grant_type=refresh_token` with the client, scope and audience. A
