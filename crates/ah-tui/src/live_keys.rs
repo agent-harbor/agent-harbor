@@ -606,6 +606,11 @@ pub struct LiveCommandAvailability {
     /// segment's popup exists: `keys:show-account-popup`
     /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ7).
     pub account_popup: bool,
+    /// New conversation can act here: the session runs inside Agent Harbor's
+    /// own multiplexer and records filesystem snapshots
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ18):
+    /// `keys:new-conversation`.
+    pub new_conversation: bool,
 }
 
 impl LiveCommandAvailability {
@@ -615,6 +620,7 @@ impl LiveCommandAvailability {
             KeyboardOperation::ShowAccountPopup => self.account_popup,
             KeyboardOperation::ShowRecordedChanges => self.recorded_changes,
             KeyboardOperation::InboxNext | KeyboardOperation::InboxPrev => self.inbox,
+            KeyboardOperation::NewConversation => self.new_conversation,
             _ => true,
         }
     }
@@ -1038,13 +1044,40 @@ mod tests {
         inbox: true,
         recorded_changes: true,
         account_popup: true,
+        new_conversation: true,
     };
     /// A session that takes snapshots, without an inbox.
     const NO_INBOX: LiveCommandAvailability = LiveCommandAvailability {
         inbox: false,
         recorded_changes: true,
         account_popup: true,
+        new_conversation: true,
     };
+
+    /// M16 (SVSB-AREQ18): New conversation is listed only where it is
+    /// offered, and its absence changes no other row.
+    #[test]
+    fn the_palette_lists_new_conversation_only_where_it_is_offered() {
+        let keymap = KeymapConfig::default();
+        let with = palette_entries(&keymap, ALL, LeaderForm::Plain);
+        let without = palette_entries(
+            &keymap,
+            LiveCommandAvailability {
+                new_conversation: false,
+                ..ALL
+            },
+            LeaderForm::Plain,
+        );
+        let ops = |entries: &[PaletteEntry]| -> Vec<KeyboardOperation> {
+            entries.iter().map(|e| e.operation).collect()
+        };
+        let (with, without) = (ops(&with), ops(&without));
+        let new = KeyboardOperation::NewConversation;
+        assert!(with.contains(&new), "listed where it is offered");
+        assert!(!without.contains(&new), "not listed where it is not");
+        let others: Vec<_> = with.iter().copied().filter(|op| *op != new).collect();
+        assert_eq!(without, others);
+    }
 
     /// The palette lists every command once, and the inbox commands only while
     /// an inbox is available, with their bare keys.
@@ -1102,6 +1135,7 @@ mod tests {
             inbox: false,
             recorded_changes: false,
             account_popup: true,
+            new_conversation: true,
         };
         assert!(!lists_it(no_snapshots));
         assert_eq!(
