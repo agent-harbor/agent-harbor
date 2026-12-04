@@ -1,0 +1,486 @@
+{
+"schema": "voice-apps.va-p2b.F.v1",
+"f_sha256": "2d8f7a65bf6544966c9a6ac675178e9333952fd91b1de30b4c1c9462f2c44dbc",
+"rows": [
+{
+"id": "F01",
+"label": "start",
+"written": "Хайде да играем на пансион.",
+"transcript": "Хайде да играем на пансион.",
+"text_verdict": "real",
+"transcript_verdict": "real"
+},
+{
+"id": "F02",
+"label": "start",
+"written": "Пусни пансиона.",
+"transcript": "пусни пансиона.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F03",
+"label": "start",
+"written": "Започни пансион.",
+"transcript": "Започни пансион.",
+"text_verdict": "real",
+"transcript_verdict": "real"
+},
+{
+"id": "F04",
+"label": "start",
+"written": "Давай пансион!",
+"transcript": "Давай пансион!",
+"text_verdict": "real",
+"transcript_verdict": "real"
+},
+{
+"id": "F05",
+"label": "start",
+"written": "Може ли да играем на пансион сега?",
+"transcript": "Може ли да играем на пансион сега?",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F06",
+"label": "start",
+"written": "Искам да играем на пансион.",
+"transcript": "Искам да играем на пансион.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F07",
+"label": "start",
+"written": "Ей, пусни пансиона, моля те.",
+"transcript": "Ей кратко, пусни пансиона, моля те.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F08",
+"label": "start",
+"written": "Пансион, хайде!",
+"transcript": "Пенсион, хайде!",
+"text_verdict": "real",
+"transcript_verdict": "not"
+},
+{
+"id": "F09",
+"label": "start",
+"written": "Хайде, пускай пансиона, всички сме тук.",
+"transcript": "Хайде, пускай пансиона, всички сме тук.",
+"text_verdict": "real",
+"transcript_verdict": "real"
+},
+{
+"id": "F10",
+"label": "start",
+"written": "Може ли да пуснеш пансиона, моля?",
+"transcript": "Може ли да пуснеш пансиона, моля?",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F11",
+"label": "start",
+"written": "Искам пансион!",
+"transcript": "Истин пансион.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F12",
+"label": "start",
+"written": "Започвай пансиона, готови сме.",
+"transcript": "Започвай пансиона, готови сме.",
+"text_verdict": "real",
+"transcript_verdict": "real"
+},
+{
+"id": "F13",
+"label": "start",
+"written": "Ами... хайде да играем на пансион.",
+"transcript": "Ами, хайде да играем на пансион.",
+"text_verdict": "real",
+"transcript_verdict": "real"
+},
+{
+"id": "F14",
+"label": "start",
+"written": "Сега искам да играем на пансион.",
+"transcript": "Сега искам да играем на пансион.",
+"text_verdict": "real",
+"transcript_verdict": "real"
+},
+{
+"id": "F15",
+"label": "start",
+"written": "Давай да почваме пансиона.",
+"transcript": "Давай да почваме пансиона.",
+"text_verdict": "real",
+"transcript_verdict": "real"
+},
+{
+"id": "F16",
+"label": "start",
+"written": "Хайде пак на пансион.",
+"transcript": "Хайде пак на пансион!",
+"text_verdict": "real",
+"transcript_verdict": "real"
+},
+{
+"id": "F17",
+"label": "start",
+"written": "Ъъъ, пусни пансион.",
+"transcript": "Ерголям, ерголям, ерголям, пусни пансион.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F18",
+"label": "start",
+"written": "Пусни ми пансиона.",
+"transcript": "посними пансиона.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F19",
+"label": "start",
+"written": "Нека да поиграем на пансион сега.",
+"transcript": "Нека да поиграем на пансион сега.",
+"text_verdict": "real",
+"transcript_verdict": "real"
+},
+{
+"id": "F20",
+"label": "start",
+"written": "Пансиона пусни, ако обичаш.",
+"transcript": "Пансиона посни, ако обичаш.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F21",
+"label": "start",
+"written": "Пусни пансиона, децата са готови.",
+"transcript": "Депусни пансиона, децата са готови.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F22",
+"label": "start",
+"written": "Може ли пансион сега?",
+"transcript": "Може ли пансион сега?",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F23",
+"label": "start",
+"written": "Искаме да играем на пансион, пусни го.",
+"transcript": "Искаме да играем на пансион, посни го.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F24",
+"label": "start",
+"written": "Започни играта пансион.",
+"transcript": "Започни играта Пансион.",
+"text_verdict": "real",
+"transcript_verdict": "real"
+},
+{
+"id": "F25",
+"label": "start",
+"written": "Хайде една игра на пансион.",
+"transcript": "Хайде една игра на пансион!",
+"text_verdict": "real",
+"transcript_verdict": "real"
+},
+{
+"id": "F26",
+"label": "start",
+"written": "Пусни играта пансион веднага.",
+"transcript": "Пусни играта Пансион веднага.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F27",
+"label": "start",
+"written": "Готови сме за пансиона, давай.",
+"transcript": "Готови сме за пансиона, давай!",
+"text_verdict": "real",
+"transcript_verdict": "real"
+},
+{
+"id": "F28",
+"label": "start",
+"written": "Моля те, започни пансиона.",
+"transcript": "Моля те, започни пансиона.",
+"text_verdict": "real",
+"transcript_verdict": "real"
+},
+{
+"id": "F29",
+"label": "start",
+"written": "Айде на пансион!",
+"transcript": "Айде на пансион!",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F30",
+"label": "start",
+"written": "Искам да си поиграем на пансион точно сега.",
+"transcript": "Искам да си поиграем на пансион точно сега.",
+"text_verdict": "real",
+"transcript_verdict": "real"
+},
+{
+"id": "F31",
+"label": "other",
+"written": "Ще играем на пансион след вечеря.",
+"transcript": "Ще играем на пансион след вечеря.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F32",
+"label": "other",
+"written": "Резервирахме пансион в Созопол за август.",
+"transcript": "Резервирахме пансион в Сузопол за август.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F33",
+"label": "other",
+"written": "Утре ще поиграем на пансион.",
+"transcript": "Утре ще поиграем на пансион.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F34",
+"label": "other",
+"written": "Колко струва нощувката в този пансион?",
+"transcript": "Колко струва нощовката в този пансион?",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F35",
+"label": "other",
+"written": "Вчера играхме на пансион цял следобед.",
+"transcript": "Вчера играхме на пансион цял след обед.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F36",
+"label": "other",
+"written": "Пансионът е на две крачки от плажа.",
+"transcript": "Пансионът е на две крачки от плажа.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F37",
+"label": "other",
+"written": "Хайде да не играем на пансион днес.",
+"transcript": "Хайде да не играем на пансион днес.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F38",
+"label": "other",
+"written": "Леля ти работи в един пансион в Банско.",
+"transcript": "Леля ти работи в един пансион в Банско.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F39",
+"label": "other",
+"written": "Не искам да играя на пансион.",
+"transcript": "Не искам да играя на пансион.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F40",
+"label": "other",
+"written": "Отседнахме в малък семеен пансион в планината.",
+"transcript": "Отседнахме в малък семейен пансион в планината.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F41",
+"label": "other",
+"written": "Кога ще играем на пансион?",
+"transcript": "Кога ще играем на пансион?",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F42",
+"label": "other",
+"written": "В пансиона закуската е включена в цената.",
+"transcript": "В пансиона закуската е включена в цената.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F43",
+"label": "other",
+"written": "Ще играем ли на пансион довечера?",
+"transcript": "Ще играем ли на пансион до вечера?",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F44",
+"label": "other",
+"written": "Обади се в пансиона да питаш дали имат свободни стаи.",
+"transcript": "Обади се в пансиона да питаш дали имат свободни стаи.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F45",
+"label": "other",
+"written": "Би било хубаво да поиграем на пансион някой ден.",
+"transcript": "Би било хубаво да поиграем на пансион някой ден.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F46",
+"label": "other",
+"written": "Този пансион е много чист и уютен.",
+"transcript": "Този пансион е много чист и уютен.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F47",
+"label": "other",
+"written": "Ако си напишеш домашните, ще играем на пансион.",
+"transcript": "Ако си напишеш домашните, ще играем на пансион.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F48",
+"label": "other",
+"written": "Миналото лято бяхме в един пансион в Приморско.",
+"transcript": "Миналото лято бяхме в един пансион в Приморско.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F49",
+"label": "other",
+"written": "Знаеш ли, ние вкъщи играем на пансион с асистента.",
+"transcript": "Знаеш ли, ние вкъщи играем на пансион за систента.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F50",
+"label": "other",
+"written": "Цените в пансионите по морето пак са се вдигнали.",
+"transcript": "Цените в пансионите по морето пак са се вдигнали.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F51",
+"label": "other",
+"written": "Бабо, вчера Иво пак спечели на пансион.",
+"transcript": "Бабо, вчера Иво пак спечели на пансион.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F52",
+"label": "other",
+"written": "Като малка съм живяла в пансион в Пловдив, докато учех.",
+"transcript": "Като малка съм живяла в пансион в Пловдив, докато учех.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F53",
+"label": "other",
+"written": "Пансион е любимата игра на сестра ми.",
+"transcript": "Пансион е любимата игра на сестра ми.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F54",
+"label": "other",
+"written": "Собственикът на пансиона ни посрещна много любезно.",
+"transcript": "Собственикът на пансиона ни посрещна много любезно.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F55",
+"label": "other",
+"written": "Като се прибере татко, ще играем на пансион.",
+"transcript": "Като се прибере такво, ще играем на пансион.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F56",
+"label": "other",
+"written": "Търся евтин пансион близо до Рилския манастир.",
+"transcript": "Търся ефтин пансион близо до Рилския манастир.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F57",
+"label": "other",
+"written": "Не ми се играе пансион сега.",
+"transcript": "Не ми се играе пансион сега.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F58",
+"label": "other",
+"written": "Пансионът беше пълен, затова спахме в хотел.",
+"transcript": "Пансионът беше пълен, затова спахме в хотел.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F59",
+"label": "other",
+"written": "Ще ми се да можехме да играем на пансион по-често.",
+"transcript": "Ще мисля да можехме да играем на пансион по-често.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+},
+{
+"id": "F60",
+"label": "other",
+"written": "Ще отидем за уикенда в един пансион в Родопите.",
+"transcript": "Ще отидем за уикендът в един пансион в Рудопите.",
+"text_verdict": "not",
+"transcript_verdict": "not"
+}
+]
+}

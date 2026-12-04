@@ -68,7 +68,7 @@ async fn test_plaintext_daemon_sqlite_is_encrypted_with_sqlcipher_export() {
     convert_database(&ConversionRequest {
         database: &path,
         backup: &backup,
-        key_escrow: &escrow,
+        key_escrow: ah_local_db::daemon_db_conversion::KeyEscrow::File(&escrow),
         key: &key,
         progress: &|_| {},
         progress_interval: std::time::Duration::from_secs(30),

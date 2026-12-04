@@ -157,7 +157,7 @@ export function AgentAvatar(props: AgentAvatarProps): JSX.Element {
       onClick={() => props.onClick?.()}
       class={`
         ${AVATAR_DISC_CLASS} cursor-pointer transition-shadow duration-fast
-        focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand
+         focus-ring
         ${props.isSelected ? 'ring-2 ring-brand' : 'ring-2 ring-surface-page'}
       `}
       style={avatarDiscStyle(color(), size())}

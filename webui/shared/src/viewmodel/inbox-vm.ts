@@ -35,6 +35,8 @@ import type {
   SessionPriority,
 } from '@agent-harbor/rest-client';
 
+import { sessionHandleDisplay } from '../lib/session-handle.js';
+
 /** A connected server missing from a daemon's merged inbox, and why. */
 export type InboxDegradedServer = NonNullable<InboxResponse['degraded']>[number];
 
@@ -140,6 +142,26 @@ export function warmthChip(
     default:
       return null;
   }
+}
+
+/**
+ * The title of an inbox item: its session's full handle, `host:name`, when
+ * the session holds one (SH-AREQ6; operator, 2026-11-30: the inbox item title
+ * has room for it), else [`inboxSessionLabel`]. A superseded handle is not the
+ * session's name any more and does not title it.
+ */
+export function inboxSessionTitle(session: InboxItem['session']): string {
+  const handle = sessionHandleDisplay(session);
+  return handle && !handle.superseded ? handle.text : inboxSessionLabel(session);
+}
+
+/**
+ * The tooltip of an inbox item's title: the server's label (which says what
+ * the session is doing, its title or agent) when the handle titles the item,
+ * else nothing beyond the title itself.
+ */
+export function inboxSessionTooltip(session: InboxItem['session']): string {
+  return inboxSessionLabel(session);
 }
 
 /**

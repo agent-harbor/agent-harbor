@@ -126,7 +126,7 @@ function BranchCopy(props: {
         {onCopy => (
           <button
             type="button"
-            class={`flex h-6 flex-none cursor-pointer items-center rounded px-1.5 text-[11px] transition-colors hover:bg-surface-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 ${
+            class={`flex h-6 flex-none cursor-pointer items-center rounded px-1.5 text-[11px] transition-colors hover:bg-surface-hover hover:text-primary focus-ring ${
               props.state === 'failed' ? 'font-medium text-status-error-text' : 'text-muted'
             }`}
             onClick={() => onCopy()()}

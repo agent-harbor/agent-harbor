@@ -126,6 +126,12 @@ pkgs.testers.runNixOSTest {
     idle.succeed("systemctl cat ah-inference-node.service ah-inference-engine-fast.service")
     idle.fail("systemctl is-active ah-inference-node.service")
     idle.fail("systemctl is-active ah-inference-engine-fast.service")
+    # Nothing on `idle` places a model, so its models directory exists only
+    # if the module creates it; the control unit fails to start (226/NAMESPACE)
+    # when it is missing.
+    idle.succeed("test \"$(stat -c %U:%G:%a /var/lib/ah-inference/models)\" = ah-inference:ah-inference:750")
+    idle.succeed("systemctl start ah-inference-node.service")
+    idle.wait_for_unit("ah-inference-node.service")
 
     machine.wait_for_unit("ah-inference-node.service")
     for name, port in (("fast", 18080), ("slow", 18081)):

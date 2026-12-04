@@ -7,6 +7,23 @@
 # worktree-specific tmux sockets.
 
 if [[ "${AH_TEST_RESOURCE_GUARD:-}" = "1" ]]; then
+  # scripts/run-test-suite.sh unsets the ambient Agent Harbor variables; a
+  # hand-typed `AH_TEST_RESOURCE_GUARD=1 cargo nextest run` keeps them, and
+  # then (with `AH_BIN`) tests the installed `ah` rather than this checkout's
+  # build. Only the installed ones are refused; see ah_installed_vars_set.
+  # shellcheck source=lib/ambient-ah-vars.sh
+  source "$(dirname "${BASH_SOURCE[0]}")/lib/ambient-ah-vars.sh"
+  ambient="$(ah_installed_vars_set)"
+  if [[ -n "$ambient" ]]; then
+    echo ""
+    echo "ERROR: this test run inherits Agent Harbor variables that name an installed build:"
+    printf '  %s\n' $ambient
+    echo ""
+    echo "  scripts/run-test-suite.sh unsets them (see scripts/lib/ambient-ah-vars.sh)."
+    echo "  Use the \`just test-*\` targets, or unset them before running cargo directly."
+    echo ""
+    exit 1
+  fi
   # Enable verbose logging in interpose shims so test failures capture
   # full traces. Write to $NEXTEST_ENV so nextest passes them to test binaries.
   if [[ -n "${NEXTEST_ENV:-}" ]]; then

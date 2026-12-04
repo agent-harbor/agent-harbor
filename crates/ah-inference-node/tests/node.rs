@@ -631,3 +631,257 @@ PY
     tx.send(true).unwrap();
     tokio::time::timeout(Duration::from_secs(60), task).await.unwrap().unwrap();
 }
+
+/// IN-AREQ13: fail-closed commercial license gate across supervisor + /v1/node.
+///
+/// Sets up a two-engine TTS node (`drama-3-int4` on `sglang-omni` with
+/// `public_hosting_requires_license = true` and `qwen3-tts-1.7b-customvoice` on
+/// `vllm-omni` with `Apache-2.0`) using fixture engines, and verifies all three
+/// postures:
+/// 1. `exposure = "public"` without a commercial license blocks `drama-3-int4`
+///    (`state = "license-required"`, process never launched, `public_hosting_allowed = false`)
+///    while starting `qwen3-tts-1.7b-customvoice` (`state = "ready"`, `public_hosting_allowed = true`).
+/// 2. `exposure = "public"` with a valid non-expired commercial license +
+///    non-empty `license_file` starts `drama-3-int4` (`public_hosting_allowed = true`).
+/// 3. `exposure = "internal"` without a commercial license starts `drama-3-int4`
+///    locally while advertising `public_hosting_allowed = false` and its
+///    `attribution = "Built with Fish Audio"`.
+fn tts_license_gate_node(exposure: &str, license_toml: &str) -> (tempfile::TempDir, Node) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let drama_bytes = b"drama3-weights\n".to_vec();
+    let drama_sha = hex::encode(Sha256::digest(&drama_bytes));
+    let qwen_bytes = b"qwen-tts-weights\n".to_vec();
+    let qwen_sha = hex::encode(Sha256::digest(&qwen_bytes));
+    std::fs::write(
+        dir.join("catalog.toml"),
+        format!(
+            r#"schema = "{CATALOG_SCHEMA}"
+
+[[model]]
+id = "drama-3-int4"
+description = "Fish Audio Drama 3 INT4"
+engine = "sglang-omni"
+capabilities = ["tts"]
+license = "Fish-Audio-Community-1.0"
+public_hosting_requires_license = true
+attribution = "Built with Fish Audio"
+revision = "a6f588691a13b6607cb09f9800556487ab7aa0fe"
+[[model.file]]
+path = "weights.bin"
+url = "http://127.0.0.1:9/drama.bin"
+size = {drama_len}
+sha256 = "{drama_sha}"
+
+[[model]]
+id = "qwen3-tts-1.7b-customvoice"
+description = "Qwen3-TTS 1.7B CustomVoice"
+engine = "vllm-omni"
+capabilities = ["tts"]
+license = "Apache-2.0"
+public_hosting_requires_license = false
+revision = "0c0e3051f131929182e2c023b9537f8b1c68adfe"
+[[model.file]]
+path = "weights.bin"
+url = "http://127.0.0.1:9/qwen.bin"
+size = {qwen_len}
+sha256 = "{qwen_sha}"
+"#,
+            drama_len = drama_bytes.len(),
+            qwen_len = qwen_bytes.len(),
+        ),
+    )
+    .unwrap();
+
+    let sglang_dir = dir.join("sglang-bin");
+    let vllm_dir = dir.join("vllm-bin");
+    std::fs::create_dir_all(&sglang_dir).unwrap();
+    std::fs::create_dir_all(&vllm_dir).unwrap();
+    let sglang_engine = fixture_engine(&sglang_dir);
+    let vllm_engine = fixture_engine(&vllm_dir);
+
+    std::fs::write(
+        dir.join("node.toml"),
+        format!(
+            r#"[inference-node]
+listen = "127.0.0.1"
+port = {ctrl_port}
+exposure = "{exposure}"
+models-dir = "{models_dir}"
+catalog = "catalog.toml"
+pull-on-start = false
+programs = {{ sglang-omni = "{sglang}", vllm-omni = "{vllm}" }}
+{license_toml}
+[[inference-node.engine]]
+name = "tts-drama"
+capability = "tts"
+engine = "sglang-omni"
+model = "drama-3-int4"
+port = {drama_port}
+
+[[inference-node.engine]]
+name = "tts-qwen"
+capability = "tts"
+engine = "vllm-omni"
+model = "qwen3-tts-1.7b-customvoice"
+port = {qwen_port}
+"#,
+            ctrl_port = free_port(),
+            models_dir = dir.join("models").display(),
+            sglang = sglang_engine.display(),
+            vllm = vllm_engine.display(),
+            drama_port = free_port(),
+            qwen_port = free_port(),
+        ),
+    )
+    .unwrap();
+
+    let (file, catalog) = ConfigFile::load(&dir.join("node.toml")).unwrap();
+    let manager = ModelManager::new(&file.node.models_dir, None).unwrap();
+    for (id, bytes) in [
+        ("drama-3-int4", &drama_bytes),
+        ("qwen3-tts-1.7b-customvoice", &qwen_bytes),
+    ] {
+        let f = file.node.models_dir.join(id).join("weights.bin");
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, bytes).unwrap();
+        manager.verify(catalog.get(id).unwrap()).unwrap();
+    }
+    let model_file = file.node.models_dir.join("drama-3-int4/weights.bin");
+    let node = Node {
+        _tmp: tempfile::tempdir().unwrap(),
+        dir,
+        node: Arc::new(file.node),
+        catalog: Arc::new(catalog),
+        manager,
+        model_file,
+    };
+    (tmp, node)
+}
+
+async fn wait_for_named_state(
+    sup: &Supervisor,
+    name: &str,
+    want: impl Fn(&EngineState) -> bool,
+    what: &str,
+) -> EngineState {
+    let statuses = sup.statuses();
+    for _ in 0..300 {
+        if let Some(s) = statuses.read().await.get(name) {
+            if want(&s.state) {
+                return s.state.clone();
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!(
+        "engine {name} never reached {what}: {:?}",
+        statuses.read().await.get(name).map(|s| s.state.clone())
+    );
+}
+
+#[tokio::test]
+async fn public_exposure_blocks_unlicensed_drama3_and_allows_qwen_tts_in_manifest() {
+    let (_guard, n) = tts_license_gate_node("public", "");
+    let (base, sup, tx) = serve(&n, None).await;
+
+    wait_for_named_state(&sup, "tts-qwen", |s| *s == EngineState::Ready, "ready").await;
+    let drama_state = wait_for_named_state(
+        &sup,
+        "tts-drama",
+        |s| matches!(s, EngineState::LicenseRequired { .. }),
+        "license-required",
+    )
+    .await;
+    assert!(matches!(drama_state, EngineState::LicenseRequired { .. }));
+    // Fail-closed: Drama 3 process was NEVER spawned.
+    assert!(
+        !n.dir.join("sglang-bin/argv.txt").exists(),
+        "unlicensed Drama 3 engine must never be started under public exposure"
+    );
+
+    let http = reqwest::Client::new();
+    let manifest: serde_json::Value =
+        http.get(format!("{base}/v1/node")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(manifest["exposure"], "public");
+    let caps = manifest["capabilities"].as_array().unwrap();
+    let drama = caps.iter().find(|c| c["model"]["id"] == "drama-3-int4").unwrap();
+    assert_eq!(drama["state"], "license-required");
+    assert_eq!(drama["protocol"], "openai-audio-speech");
+    assert_eq!(drama["model"]["license"], "Fish-Audio-Community-1.0");
+    assert_eq!(drama["model"]["public_hosting_allowed"], false);
+    assert_eq!(drama["model"]["attribution"], "Built with Fish Audio");
+
+    let qwen = caps.iter().find(|c| c["model"]["id"] == "qwen3-tts-1.7b-customvoice").unwrap();
+    assert_eq!(qwen["state"], "ready");
+    assert_eq!(qwen["protocol"], "openai-audio-speech");
+    assert_eq!(qwen["model"]["license"], "Apache-2.0");
+    assert_eq!(qwen["model"]["public_hosting_allowed"], true);
+    assert!(qwen["model"].get("attribution").is_none());
+
+    tx.send(true).unwrap();
+}
+
+#[tokio::test]
+async fn public_exposure_allows_drama3_with_valid_commercial_license_and_internal_allows_without() {
+    // 1. Public exposure WITH valid commercial license -> starts & public_hosting_allowed = true.
+    let lic_dir = tempfile::tempdir().unwrap();
+    let lic_file = lic_dir.path().join("fish-commercial.json");
+    std::fs::write(&lic_file, r#"{"agreement":"FISH-COMM-2026-42"}"#).unwrap();
+    let license_toml = format!(
+        r#"[[inference-node.commercial_licenses]]
+model_id = "drama-3-int4"
+agreement_ref = "FISH-COMM-2026-42"
+licensee = "Example Cloud Inc"
+expires_at = "2099-12-31T23:59:59Z"
+license_file = "{}"
+"#,
+        lic_file.display()
+    );
+    let (_guard_pub, n_pub) = tts_license_gate_node("public", &license_toml);
+    let (base_pub, sup_pub, tx_pub) = serve(&n_pub, None).await;
+    wait_for_named_state(&sup_pub, "tts-drama", |s| *s == EngineState::Ready, "ready").await;
+    let manifest_pub: serde_json::Value = reqwest::Client::new()
+        .get(format!("{base_pub}/v1/node"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let drama_pub = manifest_pub["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["model"]["id"] == "drama-3-int4")
+        .unwrap();
+    assert_eq!(drama_pub["state"], "ready");
+    assert_eq!(drama_pub["model"]["public_hosting_allowed"], true);
+    assert_eq!(drama_pub["model"]["attribution"], "Built with Fish Audio");
+    tx_pub.send(true).unwrap();
+
+    // 2. Internal exposure WITHOUT commercial license -> starts locally,
+    //    public_hosting_allowed = false, attribution still advertised.
+    let (_guard_int, n_int) = tts_license_gate_node("internal", "");
+    let (base_int, sup_int, tx_int) = serve(&n_int, None).await;
+    wait_for_named_state(&sup_int, "tts-drama", |s| *s == EngineState::Ready, "ready").await;
+    let manifest_int: serde_json::Value = reqwest::Client::new()
+        .get(format!("{base_int}/v1/node"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(manifest_int["exposure"], "internal");
+    let drama_int = manifest_int["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["model"]["id"] == "drama-3-int4")
+        .unwrap();
+    assert_eq!(drama_int["state"], "ready");
+    assert_eq!(drama_int["model"]["public_hosting_allowed"], false);
+    assert_eq!(drama_int["model"]["attribution"], "Built with Fish Audio");
+    tx_int.send(true).unwrap();
+}

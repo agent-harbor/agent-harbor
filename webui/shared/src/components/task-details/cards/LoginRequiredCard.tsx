@@ -232,7 +232,7 @@ export function LoginRequiredCard(props: LoginRequiredCardProps): JSX.Element {
                           type="button"
                           disabled={!canCancel()}
                           onClick={() => void cancel(request.id)}
-                          class={`rounded-lg border px-3 py-1.5 text-sm font-medium transition-all duration-base focus-visible:ring-2 focus-visible:ring-status-error focus-visible:outline-none ${
+                          class={`rounded-lg border px-3 py-1.5 text-sm font-medium transition-all duration-base focus-ring ${
                             canCancel()
                               ? 'cursor-pointer border-status-error/40 bg-status-error/20 text-status-error-text hover:bg-status-error/30'
                               : 'cursor-not-allowed border-bdr bg-surface-hover text-muted'

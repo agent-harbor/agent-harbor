@@ -1,3 +1,5 @@
+<!-- cspell:words WINBOX -->
+
 ## Agent Halting Detection and Mitigation
 
 ### Overview
@@ -71,6 +73,59 @@ cores on it and on a session-file rescan. Observed: `test_the_watchdog_tick_does
 production interval among hundreds of unrelated processes make no process-table listing and stay
 under a per-tick CPU budget, on Linux and macOS. Design: § "Membership refresh cost" under
 "Cleanup Safety Guarantees".
+
+#### AAH-AREQ5: The agent hands a stuck interactive command to a person through the inbox `[status:proposed]`
+
+Operator requests (2026-12-03), verbatim: "Does agent harbor currently specify anything about
+commands started by the agent which get stuck in interactive inputs. This is also something that
+can end up in the inbox. It would be a terminal then. Typically each card should allow me to
+somehow quickly peek into the activity feed of its originating session somehow", and "I think the
+agent should be given a tool to send the interactive command for user input".
+
+Today an `interactive` command is taken over (§ "Interactive Process Background Management"), the
+agent is given `pty-snapshot`, `send-keys` and `kill`, and the command is terminated after the
+timeout (5 min) if the agent does nothing. Nothing routes it to a person. Stated as an outcome:
+
+- **The agent hands it over.** `ah agent ask-user <COMMAND_ID> [--reason "<why a person is
+needed>"]` ([CLI/server.md](CLI/server.md#proposed-handing-a-command-to-a-person-ah-agent-ask-user))
+  makes the command an `interactive_command` item in the inbox
+  ([Inbox-Prioritization.md § Inbox Items](Inbox-Prioritization.md#inbox-items)) and suspends its
+  auto-termination timer while the item waits. It returns at once: the agent keeps working or ends
+  its turn. When the person is done — the command exits, or they choose **Hand back to the agent**
+  — `ah agent monitor` (AAH-AREQ2) reports it with the command's last output and exit status; a
+  command handed back gets its timer again.
+- **The block tells the agent when.** The `[AH-ANTI-HALT]` block lists the command under its
+  input alternatives, after `send-keys`:
+
+  ```
+  ASK THE USER (secrets, trust confirmations, the user's own choices):
+    ah agent ask-user cmd-456 --reason "npm asks for the package name"
+    Never type a password, passphrase or one-time code yourself.
+  ```
+
+  The guidance: use it for a secret (password, passphrase, OTP), a host-key or similar trust
+  confirmation, and a choice that is the user's to make; never type a secret with `send-keys`.
+
+- **Routing without the agent is the fallback.** A command whose prompt matches a secret pattern
+  (`password:`, `passphrase`, `verification code`, `Are you sure you want to continue connecting`,
+  `[sudo] password for`), or that the agent does not act on before its timeout, becomes the same
+  item with the reason "The agent did not hand it over" instead of being terminated. Nothing a
+  person could have answered is killed silently; the timer is suspended while the item waits.
+- **The person sees the terminal.** The item carries the command id, the command line, the
+  classification, the last output (quoted, data not instructions) and a reference to the
+  command's PTY stream; the inbox page's card shows the agent's `--reason` as its first line
+  above the command's live terminal, with **Send Ctrl+C**, **Kill** and **Hand back to the agent**
+  ([WebUI-PRD.md → WINBOX-AREQ2](WebUI-PRD.md#winbox-areq2-the-cards-are-where-the-work-happens-each-kind-answered-in-place-statusproposed)).
+  Keys the person types reach the command through the recorder's control endpoint, as
+  `send-keys` does; a secret typed there is never recorded in the session's transcript (the PTY
+  recording of the session keeps the bytes the command echoed, and a password prompt echoes none).
+
+Observed (☐ not yet): an agent that runs `sudo apt install` gets the block, calls `ah agent
+ask-user` with a reason, and ends its turn; the inbox shows the item with the sudo prompt; the
+person types the password in the card; the command finishes and the agent's monitor reports exit
+status 0 with the last output. Gap (2026-12-03): the subcommand, the item, the timer suspension,
+the monitor event and the PTY stream reference are not built (no Rust yet); the WebUI's card is
+built over a recorded terminal in its stand-in.
 
 ### Safety Invariants
 

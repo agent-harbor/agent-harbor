@@ -1124,6 +1124,16 @@ not older than `DEFAULT_MAX_RECORD_AGE`) as veto-live's.
   `write_confined` or `propagation_live`, carried it — and counted as an
   anti-halting prevented halt.
 
+### A person's answer from the browser
+
+☐ Proposed (2026-12-03, [AQA-AREQ4](Agent-Question-Automation.md#aqa-areq4)). A parked safety
+prompt reaches the browser whole (the reason as the danger, the command, the agent's `Yes` and
+`No`), and a person can give either answer there, as at the terminal. The gate above decides only
+when Agent Harbor answers by itself; a person's `Yes` is that person's decision and is delivered
+as given. The exec-time veto still judges the command, and the acceptance is logged with the
+command and who gave it. The card asks for the approval twice: choosing `Yes` shows the command
+again, and only its own **run it** button sends the answer.
+
 ### How each condition is established
 
 `ah_recorder::safety_prompt_gate` is the gate, and it is the same decision in

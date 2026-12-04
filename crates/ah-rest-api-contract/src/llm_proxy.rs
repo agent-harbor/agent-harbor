@@ -558,6 +558,12 @@ pub struct LlmProxyUsageItem {
     /// The usage record; `None` for the opening notice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<crate::types::SessionLlmUsageEvent>,
+    /// The record's number within its capture session, from 1, stamped when
+    /// the proxy produced it and kept across a re-post
+    /// (`specs/LLM-Request-Capture.md` LRC-AREQ1, "Record numbers"). `None`
+    /// for the opening notice, and from a proxy that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
 }
 
 /// The body of [`LLM_PROXY_USAGE_PATH`].

@@ -647,6 +647,22 @@ test-nixos-fleet-hub-volume:
 test-nixos-oss-hub-appliance:
     {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh appliance
 
+# The hub's PostgreSQL pair (FHA-M6): Patroni with etcd, synchronous
+# replication and the router; the primary is powered off (t_hub_pg_failover).
+test-nixos-hub-pg-failover:
+    {{nix}} build -L ".#checks.$({{nix}} eval --impure --expr builtins.currentSystem --raw).ah-hub-pg-failover-test"
+
+# The hub database's backups (FHA-M6): LUKS volumes, an encrypted SFTP
+# repository, the restore drill, and a point-in-time restore behind the
+# restore-barrier hook (t_hub_pg_backup_restore).
+test-nixos-hub-pg-backup-restore:
+    {{nix}} build -L ".#checks.$({{nix}} eval --impure --expr builtins.currentSystem --raw).ah-hub-pg-backup-restore-test"
+
+# The hub database modules without a VM: their evaluation and refusals, and
+# the alert rules' promtool unit tests (FHA-M6).
+test-hub-database-modules-nix:
+    system=$({{nix}} eval --impure --expr builtins.currentSystem --raw) && {{nix}} build -L ".#checks.${system}.ah-hub-database-eval-test" ".#checks.${system}.ah-hub-database-alerts-test"
+
 # Exercise the exact SC28 devcontainer entrypoint in a NixOS VM, including
 # AgentHarborFS socket permissions, readiness failures, and process cleanup.
 test-devcontainer-agentharborfs-entrypoint:
