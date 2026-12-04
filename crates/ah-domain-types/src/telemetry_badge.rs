@@ -363,12 +363,12 @@ pub struct BadgeSessionLessMerge {
 /// A deduplicated commit of one user's ledger (`badge_attributed_commits`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BadgeLedgerCommit {
-    /// The organization of the session whose observation the row is counted
-    /// under: the first observing session's, moved to a later observer's
-    /// when the recorded one no longer feeds the badge (§ "Badge Scope
-    /// Across Organizations"). `None` for a row an older build wrote, which
-    /// counts nowhere until a session of a feeding organization observes it
-    /// again. Private.
+    /// The organization the row is counted under. As stored, the
+    /// organization of its first recorded observation (`None` for a row an
+    /// older build wrote without one); as the badge counts it, the
+    /// organization of its earliest observation that feeds the badge, whose
+    /// time and line counts the row then carries (§2 "Organization of a
+    /// row"). Private.
     pub org_id: Option<String>,
     /// 64 lowercase hex characters. Private (module documentation).
     pub repo_fingerprint: String,

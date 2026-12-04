@@ -536,6 +536,32 @@ or `/finalize`:
      organizations observed keeps counting when one of them opts out or is hidden, with no
      further session activity, and counts again under the first when it opts back in; one only
      an excluded organization observed does not count. _Approved 2026-12-04 by ZK (badges M8: per-organization observations behind a deduplicated row)._
+     As implemented (amended in M8, approval: pending):
+     - _Relations._ A commit's observations are `badge_commit_org_observations` (user, repository,
+       the commit id the organization observed, `org_id`, the commit's patch id once known, the
+       first observation time, and the added, removed and documentation line counts of that
+       first observation); a request's are `badge_pr_org_observations` (user, repository, forge,
+       number, `org_id`, the first observation time). Both are badge relations (§ "Badge Scope
+       Across Organizations", hosted posture). A row's own `org_id` stays the organization of its
+       first recorded observation; no observation moves it.
+     - _Joining a commit's observations to its row._ An observation names the commit id it
+       observed, not the row's current id (a rebase moves the row to a newer id, and two rows of
+       one change merge, item 2 above): it belongs to the row with that id or with its patch id.
+       Every observation of a commit id that lacks a patch id takes the one any observation of
+       that id carries, so an observation recorded before the commit's patch id event reached the
+       server still joins the row of a rebased form.
+     - _Requests._ A request has no line counts, and its opening and merge times are the
+       request's own (item 2): its observation decides only whether and under which organization
+       the request counts. `opened`, `merged` and `updated` observations are recorded as the
+       observing organization's (an `updated` one only for a request the ledger has); a merge
+       observed in Git, a session-less merge and a forge confirmation record none, as they leave
+       the row's organization as it is.
+     - _Ties and older rows._ Of two observations with the same time the one of the smaller
+       organization id counts. A row with no recorded observation of its own `org_id` (a row an
+       older build wrote, or one the migration's seed could not read, such as on a hosted
+       database whose ledger is under forced row security) counts that organization as an
+       observation with the row's own time and counts; a row without an `org_id` counts once an
+       organization's session observes it.
 3. **Merge State: Git Detection, Optional Forge Verification**:
    A request counts as merged once a session observed its merge in Git (§1 item 5, the ledger
    rule of item 2) or a session merged it through the forge CLI; neither needs a forge webhook.
@@ -751,8 +777,9 @@ appear only in this authenticated, owner-only list, never on the badge or in
 `telemetry-badge.json`.
 
 On the hosted platform the badge relations (`user_telemetry_badge_configs`,
-`badge_attributed_commits`, `badge_attributed_prs`, `badge_user_rollups` and
-`org_telemetry_badge_settings`) are user-scoped data that crosses tenants: one user's badge
+`badge_attributed_commits`, `badge_attributed_prs`, the per-organization observations
+`badge_commit_org_observations` and `badge_pr_org_observations` (§2 "Organization of a row"),
+`badge_user_rollups` and `org_telemetry_badge_settings`) are user-scoped data that crosses tenants: one user's badge
 spans organizations, and a public badge is resolved from a handle, not from a signed user.
 Only the dedicated badge service path reads or writes them
 ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md), class B). To serve a badge there, the

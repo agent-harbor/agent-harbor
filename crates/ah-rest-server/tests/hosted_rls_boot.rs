@@ -3357,8 +3357,8 @@ async fn hosted_server_refuses_drifted_vault_relations() {
 #[tokio::test(flavor = "multi_thread")]
 async fn hosted_badge_observations_change_only_the_callers_rows() {
     use ah_domain_types::telemetry_badge::{
-        BadgeOrgExclusions, BadgePullRequestAction, BadgePullRequestObservation,
-        BadgePullRequestStatus, BadgeSessionLessMerge,
+        BadgePullRequestAction, BadgePullRequestObservation, BadgePullRequestStatus,
+        BadgeSessionLessMerge,
     };
     use ah_local_db::{
         BadgeLedgerStore, BadgeObserver, BadgeUserRollupStore, MaterializedBadgeRollup,
@@ -3383,7 +3383,6 @@ async fn hosted_badge_observations_change_only_the_callers_rows() {
     let ledger = BadgeLedgerStore::new(&badge_pool);
     let rollups = BadgeUserRollupStore::new(&badge_pool);
     let org = uuid::Uuid::new_v4().to_string();
-    let none = BadgeOrgExclusions::default();
     let head = "1".repeat(40);
     for (user, number) in [("alice", 7), ("bob", 7), ("bob", 8)] {
         ledger
@@ -3391,7 +3390,6 @@ async fn hosted_badge_observations_change_only_the_callers_rows() {
                 &BadgeObserver {
                     user_id: user,
                     org_id: &org,
-                    exclusions: &none,
                 },
                 &BadgePullRequestObservation {
                     session_id: format!("s-{user}-{number}"),
@@ -3469,16 +3467,14 @@ async fn hosted_badge_observations_change_only_the_callers_rows() {
 ///   ordinary request statements or widen the service: a request SELECT, a
 ///   PUBLIC SELECT, the badge membership made inheritable, the service
 ///   policy widened to every role, RLS no longer forced, a worker grant;
-///   and each privilege of the badge role outside the five relations, which
+///   and each privilege of the badge role outside the badge relations, which
 ///   every badge statement would carry across organizations: a SELECT on
 ///   `sessions`, a column SELECT on `tasks`, an INSERT on a table of another
 ///   schema, and a default privilege on tables created later.
 ///   The reverted catalog boots again.
 #[tokio::test]
 async fn hosted_badge_relations_are_reachable_only_through_the_badge_service_role() {
-    use ah_domain_types::telemetry_badge::{
-        BadgeCommitObservation, BadgeOrgExclusions, TelemetryBadgeConfig,
-    };
+    use ah_domain_types::telemetry_badge::{BadgeCommitObservation, TelemetryBadgeConfig};
     use ah_local_db::{
         BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore, BadgeUserRollupStore,
         CommitLedgerOutcome, MaterializedBadgeRollup, TelemetryBadgeConfigStore,
@@ -3529,7 +3525,6 @@ async fn hosted_badge_relations_are_reachable_only_through_the_badge_service_rol
         uuid::Uuid::new_v4().to_string(),
         uuid::Uuid::new_v4().to_string(),
     );
-    let none = BadgeOrgExclusions::default();
     let commit = |id: char, at: u64| BadgeCommitObservation {
         session_id: format!("s-{id}"),
         repo_fingerprint: "a".repeat(64),
@@ -3551,7 +3546,6 @@ async fn hosted_badge_relations_are_reachable_only_through_the_badge_service_rol
         let observer = BadgeObserver {
             user_id: user,
             org_id: org,
-            exclusions: &none,
         };
         outcomes.push(ledger.record_commit(&observer, &commit(id, 100)).await.expect("record"));
     }
@@ -3638,7 +3632,7 @@ async fn hosted_badge_relations_are_reachable_only_through_the_badge_service_rol
             format!("GRANT SELECT ON TABLE public.badge_attributed_prs TO {worker}"),
             format!("REVOKE SELECT ON TABLE public.badge_attributed_prs FROM {worker}"),
         ),
-        // The badge role holds nothing outside the five relations.
+        // The badge role holds nothing outside the badge relations.
         (
             format!("badge service role `{badge_role}`"),
             format!("GRANT SELECT ON TABLE public.sessions TO {badge_role}"),
@@ -3753,7 +3747,7 @@ async fn hosted_badge_relations_are_reachable_only_through_the_badge_service_rol
 #[tokio::test]
 async fn hosted_forge_merge_confirmation_runs_through_the_badge_service_role() {
     use ah_domain_types::telemetry_badge::{
-        BadgeForgeMerge, BadgeOrgExclusions, BadgePullRequestAction, BadgePullRequestObservation,
+        BadgeForgeMerge, BadgePullRequestAction, BadgePullRequestObservation,
     };
     use ah_local_db::{
         BadgeLedgerStore, BadgeObserver, BadgeUserRollupStore, MaterializedBadgeRollup,
@@ -3801,7 +3795,6 @@ async fn hosted_forge_merge_confirmation_runs_through_the_badge_service_role() {
         .await
         .expect("badge service pool");
     let ledger = BadgeLedgerStore::new(&badge_pool);
-    let none = BadgeOrgExclusions::default();
     let (org_a, org_b) = (
         uuid::Uuid::new_v4().to_string(),
         uuid::Uuid::new_v4().to_string(),
@@ -3812,7 +3805,6 @@ async fn hosted_forge_merge_confirmation_runs_through_the_badge_service_role() {
                 &BadgeObserver {
                     user_id: user,
                     org_id: org,
-                    exclusions: &none,
                 },
                 &BadgePullRequestObservation {
                     session_id: format!("s-{user}"),

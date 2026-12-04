@@ -4450,7 +4450,7 @@ async fn validate_real_hosted_badge_relation(
 /// privileges would reach the badge relations from every request statement,
 /// which is exactly what the class forbids.
 ///
-/// The role must also hold nothing outside the five badge relations
+/// The role must also hold nothing outside the badge relations
 /// ([`ah_local_db::HOSTED_BADGE_RELATIONS`]): no table, view, sequence or
 /// column privilege on any other relation, in any schema, and no default
 /// privilege that would grant it one on a relation created later. Every

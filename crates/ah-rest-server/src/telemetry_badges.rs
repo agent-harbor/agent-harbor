@@ -447,7 +447,6 @@ async fn materialize(
             let observer = BadgeObserver {
                 user_id,
                 org_id: &session.org_id,
-                exclusions: &exclusions,
             };
             record_phase(&ledger, &observer, observations, phase).await?;
         }
@@ -461,17 +460,17 @@ async fn materialize(
             events: &session.events,
         })
         .collect();
-    // Rows counted under an organization that no longer feeds the badge (or
-    // under none) are left out; a feeding organization's session that
-    // observed the same commit or request took the row over above.
-    let mut commits = ledger.commits(user_id).await?;
-    commits.retain(|commit| exclusions.feeds(commit.org_id.as_deref()));
-    let mut requests = ledger.pull_requests(user_id).await?;
+    // Each row counts under the earliest observation of an organization
+    // that feeds the badge now, with that observation's time and counts, and
+    // not at all when no feeding organization observed it (§2 "Organization
+    // of a row"): decided here, from this materialization's exclusions, so an
+    // opt-out or a hide needs no further session activity to move a row
+    // another organization also observed.
+    let commits = ledger.counted_commits(user_id, &exclusions).await?;
+    let mut requests = ledger.counted_pull_requests(user_id, &exclusions).await?;
     // With `require_forge_verified_commits` only the requests a forge webhook
     // confirmed merged count (`crate::badge_forge_webhook`).
-    requests.retain(|request| {
-        exclusions.feeds(request.org_id.as_deref()) && config.counts_pull_request(request)
-    });
+    requests.retain(|request| config.counts_pull_request(request));
     Ok(compute_user_badge_rollup(
         &inputs,
         &commits,
@@ -594,9 +593,9 @@ pub enum BadgeIngestOutcome {
 /// installation the local owner for a task without one (§ "Who the user
 /// is"), exactly as [`user_badge_rollup`] finds the owner's sessions. A
 /// session of an organization that does not feed the badge, because it
-/// opted out of badges or the owner hid it, is recorded under that
-/// organization, and the rollup leaves those rows out until the
-/// organization opts back in or the owner shows it again.
+/// opted out of badges or the owner hid it, is recorded as that
+/// organization's observation, and the rollup leaves out what only such
+/// organizations observed until one opts back in or is shown again.
 ///
 /// Every write is idempotent (§2, Commit and Request ledger rules), so a
 /// retransmitted batch or the whole recording replayed at `/finalize`
@@ -630,21 +629,18 @@ pub async fn record_session_attribution(
         return Ok(BadgeIngestOutcome::NoOwner);
     };
     let user_id = owner.user_id.as_str();
-    let config = TelemetryBadgeConfigStore::new(ingest.badge_pool).get(user_id).await?.config;
-    let opted_out = BadgeOrgSettingsStore::new(ingest.badge_pool).opted_out_org_ids().await?;
     // A session of an organization that opted out of badges, or that the
-    // owner hid, is recorded under that organization: the rollup leaves its
-    // rows out while the organization is excluded and counts them once it
-    // opts back in or is shown again (§ "Badge Scope Across Organizations").
-    // Its uploaded frames are not in the stored session events the
-    // materialization replays, so skipping them here would lose them for
-    // good. The observer takes no row over from another organization
-    // (`BadgeObserver`).
-    let exclusions = org_exclusions(&opted_out, &config);
+    // owner hid, is recorded under that organization like any other: the
+    // materialization leaves out what only excluded organizations observed
+    // and counts it once one of them opts back in or is shown again (§2
+    // "Organization of a row"). Its uploaded frames are not in the stored
+    // session events the materialization replays, so skipping them here
+    // would lose them for good. Which organization a row counts under is
+    // not decided here, so neither the opt-outs nor the owner's settings are
+    // read.
     let observer = BadgeObserver {
         user_id,
         org_id: &ownership.org_id,
-        exclusions: &exclusions,
     };
     record_observations(
         &BadgeLedgerStore::new(ingest.badge_pool),

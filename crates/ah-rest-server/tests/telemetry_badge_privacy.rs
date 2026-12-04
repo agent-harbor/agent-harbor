@@ -42,8 +42,9 @@ use ah_rest_api_contract::{
 use ah_rest_server::DeploymentMode;
 use ah_rest_server::models::{DatabaseSessionStore, SessionStore};
 use ah_rest_server::telemetry_badges::{
-    BadgeOwner, badge_org_inclusions, public_user_badge_rollup, save_org_badge_opt_out,
-    save_telemetry_badge_config, user_badge_rollup,
+    BadgeIngest, BadgeIngestOutcome, BadgeOwner, badge_org_inclusions, public_user_badge_rollup,
+    record_session_attribution, save_org_badge_opt_out, save_telemetry_badge_config,
+    user_badge_rollup,
 };
 use serde_json::json;
 use std::io::Write;
@@ -1423,4 +1424,233 @@ async fn test_badge_opt_out_between_read_and_store_is_not_served() {
          was served; {}",
         log.hint()
     );
+}
+
+/// One day, in seconds.
+const DAY: u64 = 86_400;
+
+/// Record `events` of `session_id` (a session of `org`) as the recording
+/// ingest does when an uploaded batch or `/finalize` reaches the server
+/// (`specs/Public-Telemetry-Badges.md` §2 "Ledger timing"): the production
+/// [`record_session_attribution`], the call the recording handlers make. The
+/// events are not stored as session events, so no later materialization
+/// replays them: the ledger is all that remembers them, as for any uploaded
+/// session.
+async fn ingest_uploaded(
+    database: &Database,
+    org: &str,
+    session_id: &str,
+    events: &[SessionEvent],
+) {
+    let outcome = record_session_attribution(
+        BadgeIngest {
+            db: database,
+            badge_pool: database.pool(),
+            mode: DeploymentMode::SingleUser,
+        },
+        org,
+        session_id,
+        events,
+    )
+    .await
+    .expect("record the uploaded frames in the ledger");
+    assert!(
+        matches!(outcome, BadgeIngestOutcome::Recorded { .. }),
+        "the upload of {session_id} reached alice's ledger: {outcome:?}"
+    );
+}
+
+/// An uploaded session of `org` (a task of alice's moved into `org`, with no
+/// stored events) whose recording frames carry `commits`, each observed at
+/// its time.
+async fn uploaded_session(
+    database: &Database,
+    store: &DatabaseSessionStore,
+    task_id: &str,
+    org: &str,
+    commits: &[(RepoFingerprints, CommitStats, u64)],
+) -> String {
+    let task = task_of(database, task_id, Some(ALICE)).await;
+    let session =
+        session_with_events(store, Some(&task), SessionStatus::Completed, |_| Vec::new()).await;
+    move_to_org(database, &session, &task, org).await;
+    let mut events = Vec::new();
+    for (fingerprints, stats, at) in commits {
+        events.push(commit_event(&session, fingerprints, stats, *at));
+        events.push(patch_id_event(&session, fingerprints, stats, *at));
+    }
+    ingest_uploaded(database, org, &session, &events).await;
+    session
+}
+
+/// What a rollup counts of alice's commits, by which the test tells under
+/// which organization's observation each commit counts: (commits in the last
+/// 7 days, commits in the last 30 days, lines added and removed in the last
+/// 30 days).
+fn commit_counts(rollup: &ah_analytics::UserBadgeRollup) -> (u64, u64, u64, u64) {
+    let week = rollup.window(BadgeWindow::Days7);
+    let month = rollup.window(BadgeWindow::Days30);
+    (
+        week.git.commits,
+        month.git.commits,
+        month.git.lines_added,
+        month.git.lines_removed,
+    )
+}
+
+/// Materialize alice's rollup at `*bucket` (then move to the next 5-minute
+/// bucket), log it as `what`, and return its [`commit_counts`].
+async fn materialize(
+    database: &Database,
+    store: &DatabaseSessionStore,
+    bucket: &mut u64,
+    log: &mut TestLog,
+    what: &str,
+) -> (u64, u64, u64, u64) {
+    let rollup = user_badge_rollup(database, store, &alice(), *bucket)
+        .await
+        .expect("materialize alice's rollup");
+    *bucket += 300;
+    let counts = commit_counts(&rollup);
+    log.line(format!(
+        "{what}: {counts:?} {:#?}",
+        rollup.window(BadgeWindow::Days30)
+    ));
+    counts
+}
+
+/// **M8** — `specs/Public-Telemetry-Badges.md` §2 "Organization of a row":
+/// the ledger keeps one observation per observing organization beside each
+/// deduplicated row, and a materialization counts the row under the earliest
+/// observation of an organization that feeds the badge, taking that
+/// observation's time and line counts, decided from the opt-outs current at
+/// the materialization. Uploaded sessions are not replayed (their frames are
+/// not stored session events), so an opt-out with no further session
+/// activity must not lose a commit another organization observed too.
+///
+/// Over the production stores, nothing mocked: a real migrated SQLite
+/// database, alice's tasks and sessions stored as the task handler stores
+/// them, their frames recorded through the production ingest
+/// ([`ingest_uploaded`]) and the opt-outs saved through
+/// [`save_org_badge_opt_out`]. Each organization's observation of a commit
+/// differs in time and line counts, so the totals show whose observation a
+/// commit counts under:
+///
+/// - commit X: organization A observes it 20 days ago (10 added, 1
+///   removed), then B one hour ago (20, 2);
+/// - commit Y, B first: B 20 days ago (40, 4), then A one hour ago (80, 8);
+/// - control, commit Z: only A observes it, two hours ago (100, 10).
+#[tokio::test]
+async fn test_badge_commit_seen_by_two_orgs_survives_one_opt_out() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut log = TestLog::new(
+        dir.path(),
+        "test_badge_commit_seen_by_two_orgs_survives_one_opt_out",
+    );
+    let database = Arc::new(Database::open_in_memory().await.expect("database"));
+    let store = DatabaseSessionStore::new(Arc::clone(&database));
+    let widgets = fingerprints('a');
+    let (org_a, org_b) = (
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    );
+    let (long_ago, recently, control_at) = (NOW - 20 * DAY, NOW - 3_600, NOW - 7_200);
+    // The same commit (same id, same patch id) as each organization's
+    // session measured it: the line counts differ only so that the totals
+    // tell the observations apart.
+    let x = |lines| commit('1', 'd', lines);
+    let y = |lines| commit('2', 'e', lines);
+    let z = commit('3', 'f', (100, 10));
+
+    // Commit X: A, then B. Commit Y: B, then A. Commit Z: A alone.
+    uploaded_session(
+        &database,
+        &store,
+        "task-x-a",
+        &org_a,
+        &[
+            (widgets.clone(), x((10, 1)), long_ago),
+            (widgets.clone(), z.clone(), control_at),
+        ],
+    )
+    .await;
+    uploaded_session(
+        &database,
+        &store,
+        "task-x-b",
+        &org_b,
+        &[(widgets.clone(), x((20, 2)), recently)],
+    )
+    .await;
+    uploaded_session(
+        &database,
+        &store,
+        "task-y-b",
+        &org_b,
+        &[(widgets.clone(), y((40, 4)), long_ago)],
+    )
+    .await;
+    uploaded_session(
+        &database,
+        &store,
+        "task-y-a",
+        &org_a,
+        &[(widgets.clone(), y((80, 8)), recently)],
+    )
+    .await;
+
+    // Each materialization runs in a bucket of its own, after the opt-out
+    // change before it dropped every materialized rollup.
+    let mut bucket = NOW;
+    // Both organizations feed the badge: X under A (20 days ago, 10/1), Y
+    // under B (20 days ago, 40/4), Z under A (two hours ago, 100/10).
+    let both_feed = (1, 3, 150, 15);
+
+    let counted = materialize(&database, &store, &mut bucket, &mut log, "both feed").await;
+    assert_eq!(
+        counted,
+        both_feed,
+        "each commit counts once, under its earliest observation; {}",
+        log.hint()
+    );
+
+    // ── A opts out, and no session runs afterwards ──
+    save_org_badge_opt_out(&database, &org_a, true).await.expect("A opts out");
+    let counted = materialize(&database, &store, &mut bucket, &mut log, "A opted out").await;
+    assert_eq!(
+        counted,
+        // X under B (one hour ago, 20/2), Y under B (20 days ago, 40/4); Z,
+        // which only A observed, stops counting.
+        (1, 2, 60, 6),
+        "X counts once under B with B's time and counts, Y stays B's, and Z (only A saw \
+         it) no longer counts; {}",
+        log.hint()
+    );
+
+    // ── A opts back in: X counts under A again ──
+    save_org_badge_opt_out(&database, &org_a, false).await.expect("A opts back in");
+    let counted = materialize(&database, &store, &mut bucket, &mut log, "A opted back in").await;
+    assert_eq!(
+        counted,
+        both_feed,
+        "X counts under A again, and Z counts again; {}",
+        log.hint()
+    );
+
+    // ── The first observer of Y, B, opts out: Y counts under A ──
+    save_org_badge_opt_out(&database, &org_b, true).await.expect("B opts out");
+    let counted = materialize(&database, &store, &mut bucket, &mut log, "B opted out").await;
+    assert_eq!(
+        counted,
+        // X under A (20 days ago, 10/1), Y under A (one hour ago, 80/8), Z
+        // under A (two hours ago, 100/10).
+        (2, 3, 190, 19),
+        "Y, which B observed first, counts once under A with A's time and counts; {}",
+        log.hint()
+    );
+
+    // ── B opts back in: Y counts under B again ──
+    save_org_badge_opt_out(&database, &org_b, false).await.expect("B opts back in");
+    let counted = materialize(&database, &store, &mut bucket, &mut log, "B opted back in").await;
+    assert_eq!(counted, both_feed, "Y counts under B again; {}", log.hint());
 }
