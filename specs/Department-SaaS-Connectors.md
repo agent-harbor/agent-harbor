@@ -4328,7 +4328,16 @@ workspace path. A session's policy is the policy of its catalog workspace
 daemon matches the launch's directory to the catalog workspace that has
 enrolled the repository the directory is a checkout of, and registers the
 session in that workspace. A directory that matches no workspace registers
-a session with no catalog workspace, which reads the tenant default. A
+a session with no catalog workspace, which reads the tenant default.
+_(How a directory matches, agent-proposed 2026-12-05, `approval: pending`:
+enrolling a checkout writes the catalog workspace's id into its
+`.ah-workspace` marker, so the daemon reads every marker at or above the
+launch's directory and takes the catalog workspaces whose enrollment is in
+force (`enrolled` or `provisional`). A marker whose id has no enrollment in
+force enrolled nothing. A launch whose session id came from its launcher,
+such as a recorded `ah <agent>` launch, has its existing session matched the
+same way, and is refused like any other when the match is ambiguous or no
+daemon answers.)_ A
 developer who runs `ah agent start --with quickbooks-ledger` in a checkout
 of the finance repo, where the admin has made `ledger.read` `approval` for
 the finance workspace, has the reads held, as when the agent is started
