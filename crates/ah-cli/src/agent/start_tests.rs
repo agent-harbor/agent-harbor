@@ -1245,6 +1245,66 @@ fn a_launch_ends_with_the_agents_status_even_when_its_workspace_stays() {
     .expect("write test log");
 }
 
+/// An operator-exported credential of the launched agent's own role reaches
+/// the Linux local sandbox, while an unrelated one does not. The allowlist the
+/// sandbox rebuilds the environment from holds no credential, so the agent's
+/// credential must arrive as a command entry, which the adapter's credential
+/// step (`apply_credential_role_to_command`) writes. Before, it wrote nothing
+/// for an operator's own credential, so a default (`local`) launch of
+/// `ah claude` with an exported `ANTHROPIC_API_KEY` ran Claude Code with no
+/// credential ("Not logged in"), which every REST task naming no sandbox does
+/// since SBP-M3 decision B (`specs/Credentials-Management.md` § "Credential
+/// Precedence for Proxied Agent Sessions", item 2).
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::parallel(env)]
+fn an_operators_exported_credential_of_the_agents_role_reaches_the_sandbox() {
+    let parent = vec![
+        ("PATH".to_string(), "/usr/bin".to_string()),
+        (
+            "ANTHROPIC_API_KEY".to_string(),
+            "sk-ant-the-operators-own".to_string(),
+        ),
+        ("OPENAI_API_KEY".to_string(), "an-unrelated-key".to_string()),
+    ];
+    let exported =
+        |name: &str| parent.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone());
+    for credential in [
+        ah_agents::llm_credentials::AgentCredential::Inherit,
+        ah_agents::llm_credentials::AgentCredential::Placeholder("ah-proxy-managed".to_string()),
+    ] {
+        let mut command = std::process::Command::new("claude");
+        ah_agents::llm_credentials::apply_credential_role_to_command(
+            &mut command,
+            ah_agents::llm_credentials::CLAUDE_API_KEY_ROLE,
+            &credential,
+            &exported,
+        );
+        let command_entries: Vec<(String, Option<String>)> = command
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        let environment: BTreeMap<_, _> =
+            build_sandbox_process_environment(parent.clone(), command_entries)
+                .into_iter()
+                .collect();
+        assert_eq!(
+            environment.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("sk-ant-the-operators-own"),
+            "{credential:?}: the agent's own credential must reach the sandbox"
+        );
+        assert!(
+            !environment.contains_key("OPENAI_API_KEY"),
+            "{credential:?}: another agent's credential stays out"
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[serial_test::parallel(env)]

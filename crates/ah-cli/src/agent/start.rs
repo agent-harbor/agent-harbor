@@ -14991,14 +14991,18 @@ impl AgentStartArgs {
         // A SANDBOXED launch at a custom endpoint carries the endpoint's key the
         // launch was given. The sandbox clears the inherited environment down
         // to an allow-list that holds no credential
-        // (`sandbox_parent_env_is_allowed`), and an inherited key
-        // is applied at the command boundary only when it is CONFIGURED
-        // (`llm_credentials::apply_credential_role_to_command`). So a key the
+        // (`sandbox_parent_env_is_allowed`), and until 2026-12-03 an
+        // inherited key was applied at the command boundary only when it was
+        // CONFIGURED (`llm_credentials::apply_credential_role_to_command` now
+        // also writes an operator's own spellings). So a key the
         // REST server exported for a task's `llmProvider`, which an
         // unsandboxed launch inherits, never reached a sandboxed agent:
         // Claude Code answered "Not logged in" without sending a request
         // (measured at agent-harbor f9d303ac3 with a task sandbox and a local
-        // provider). The key is the one the operator exported for this agent
+        // provider). Promoting it to the configured credential still matters:
+        // a configured credential displaces the role's other spellings, so
+        // the endpoint's key is the one the agent sends. The key is the one
+        // the operator exported for this agent
         // (its credential role's own variable), promoted to the configured
         // credential for the endpoint the launch names, so it crosses as a
         // command variable; nothing else from the parent does.

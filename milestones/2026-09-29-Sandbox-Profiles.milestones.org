@@ -383,6 +383,21 @@
       HTTP and =a_disabled_sandbox_with_posture_keys_is_refused_naming_them=.
       _Approved 2026-12-02 by ZK (SBP-M3 REST and OTel amendments)._
 
+    - Follow-up (2026-12-03), what the =local= default exposed:
+      - An operator-exported credential of the agent's own role
+        (=ANTHROPIC_API_KEY=, …) never reached a Linux-sandboxed agent: the
+        sandbox rebuilds the environment from an allowlist with no credential
+        (=build_sandbox_process_environment=), and
+        =llm_credentials::apply_credential_role_to_command= left an inherited
+        credential to inheritance. Fixed: it now writes every spelling of the
+        role the operator exported onto the command, unless the launch already
+        decided that spelling (Credentials-Management.md § Credential
+        Precedence, item 2). Tests:
+        =the_operators_credential_is_written_onto_the_command_not_left_to_inheritance=
+        (=ah-agents=) and
+        =an_operators_exported_credential_of_the_agents_role_reaches_the_sandbox=
+        (=ah-cli=).
+
 *** Spec Changes
     - spec: specs/CLI/sandbox.md
       sections: Sandbox Profile Selection and Shared Flags; Execution Mode & Security; Daemon Sandbox Jobs; Environment Variables; Exit Codes; Examples
