@@ -2137,8 +2137,9 @@ async fn a_server_that_keeps_refusing_ends_the_session_failed_not_hung() {
 /// per device (on a manual clock that never moves, so no window ever frees),
 /// two devices upload three sessions each, at once: both complete with no
 /// `429`, which they could not if they shared one bucket. Afterwards each
-/// device's bucket is full and the unknown device's is untouched, so the
-/// header named each device.
+/// device's bucket is full, so all six registrations were counted under the
+/// device the header named, and a request without the header (the unknown
+/// device, as large as the backstop) is still admitted.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_devices_with_the_owner_key_are_counted_apart() {
     let clock = LimiterClock::manual();
@@ -2201,8 +2202,9 @@ async fn two_devices_with_the_owner_key_are_counted_apart() {
         );
     }
 
-    // Each device's bucket holds its three registrations; the unknown
-    // device's holds none.
+    // Each device's bucket holds its three registrations, which accounts for
+    // all six; the unknown device is not limited by the named devices'
+    // buckets, only by the backstop (6 of 100 used).
     let register = |device: Option<&str>, native: &str, body_device: &str| {
         let mut request = server
             .client
@@ -2240,6 +2242,6 @@ async fn two_devices_with_the_owner_key_are_counted_apart() {
     assert_eq!(
         status,
         StatusCode::OK,
-        "the unknown device's bucket is untouched: every upload named its device"
+        "the unknown device is admitted beside the full device buckets"
     );
 }

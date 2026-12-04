@@ -2795,6 +2795,7 @@ impl Server {
                         SessionImportRouteLimit {
                             limiter: Arc::clone(&import_limiter),
                             route: SessionImportRoute::Register,
+                            deployment_mode: config.deployment_mode,
                         },
                         session_import_rate_limit,
                     ),
@@ -2809,6 +2810,7 @@ impl Server {
                         SessionImportRouteLimit {
                             limiter: Arc::clone(&import_limiter),
                             route: SessionImportRoute::Held,
+                            deployment_mode: config.deployment_mode,
                         },
                         session_import_rate_limit,
                     ),
