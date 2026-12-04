@@ -758,29 +758,21 @@ macro_rules! records_conn {
     };
 }
 
-/// Remove a merged-away session's search index entries (its blind-index
-/// rows, or its segments).
+/// Remove a merged-away session's search index entries: its FTS5 segments
+/// in `history.sqlite`. Records kept beside the sync state have no index
+/// (SDS30), so there is nothing to remove for them.
 async fn remove_record_extras(
     records: &mut RecordConn<'_>,
-    state: &mut AnyConnection,
     session_id: &str,
 ) -> ChatHistoryResult<()> {
-    match records {
-        RecordConn::SameAsState => {
-            sqlx::query("DELETE FROM chat_blind_index WHERE session_id = ?")
-                .bind(session_id)
-                .execute(&mut *state)
-                .await?;
-        }
-        RecordConn::Paged(conn) => {
-            // Its segments, rendered from the payload still stored, before
-            // the record goes (`crate::history::fts_segments`).
-            let features = crate::history::fts_segments::stored_features(conn).await?;
-            Box::pin(crate::history::fts_segments::drop_record_segments(
-                conn, features, session_id,
-            ))
-            .await?;
-        }
+    if let RecordConn::Paged(conn) = records {
+        // Its segments, rendered from the payload still stored, before the
+        // record goes (`crate::history::fts_segments`).
+        let features = crate::history::fts_segments::stored_features(conn).await?;
+        Box::pin(crate::history::fts_segments::drop_record_segments(
+            conn, features, session_id,
+        ))
+        .await?;
     }
     Ok(())
 }
@@ -978,7 +970,7 @@ pub(super) async fn merge_set(
     let fill_ahr_path = set.iter().find_map(|l| l.ahr_path.clone());
 
     for loser in &set {
-        remove_record_extras(records, conn, &loser.session_id).await?;
+        remove_record_extras(records, &loser.session_id).await?;
         if let Some((provider, key, id)) =
             sync_key_of_session(conn, scope, &loser.session_id).await?
         {
@@ -1046,13 +1038,6 @@ pub(super) async fn merge_set(
         .await?;
     }
     Ok((winner.session_id, set.len() as u64))
-}
-
-/// Delete every FTS snapshot: a sealed snapshot may name a merged-away id
-/// (spec §6.3). It is rebuilt by the next `save_fts_snapshot`.
-pub(super) async fn drop_fts_snapshots(conn: &mut AnyConnection) -> ChatHistoryResult<()> {
-    sqlx::query("DELETE FROM chat_fts_snapshots").execute(&mut *conn).await?;
-    Ok(())
 }
 
 /// The open-time data steps: the duplicate merge, then the seeding, in one
@@ -1126,7 +1111,6 @@ pub(crate) async fn open_maintenance_in(
         }
     }
     if merged_any {
-        drop_fts_snapshots(conn).await?;
         tracing::info!(
             rows_removed = report.rows_removed(),
             "chat history: merged duplicate sessions of one conversation"

@@ -6,7 +6,7 @@ last_updated: 2026-11-17
 
 # Pre-Built Department SaaS Connectors and Extension Presets
 
-<!-- cspell:words esign docusign pandadoc quickbooks xero hubspot brex intuit soql webflow bluesky ga4 redline redlines battlecards unreviewed exfiltrated iban msas payables BANKTRANSACTION itin firstname lastname rehydrator -->
+<!-- cspell:words retagging attenuable esign docusign pandadoc quickbooks xero hubspot brex intuit soql webflow bluesky ga4 redline redlines battlecards unreviewed exfiltrated iban msas payables BANKTRANSACTION itin firstname lastname rehydrator clis svcb -->
 
 > **Status:** ☐ Proposed. Composes [Extensions](Extensions.md),
 > [Workspace Templates](Workspace-Templates.md),
@@ -292,7 +292,8 @@ knowledge connectors join the list with `google-workspace-write-oauth`
 `pandadoc-write-oauth` (`read`, `write`) and `docusign-write-oauth`
 (`signature`) once their write tiers are approved; § Legal and knowledge
 connector handlers, "Write tools". `notion-knowledge` declares
-`notion-write-token` since M6 S1, built ahead of that approval.)_
+`notion-write-token` since M6 S1 and `docusign-pandadoc-legal`
+`pandadoc-write-oauth` since M6 S2, each built ahead of that approval.)_
 
 **QuickBooks gives the session no credential** (operator decision on the M4
 QuickBooks question, option 4, approved 2026-11-21 by operator, relayed by
@@ -339,6 +340,10 @@ connector's other providers are unchanged: Webflow (`webflow-site-token`,
 credentials, and their reads stay in `read_only_tools`.
 
 ### The connector server (`ah-mcp-connector`)
+
+_(Amended by [Drop-In Gated Executors](#drop-in-gated-executors),
+approved 2026-12-01 by ZK (drop-in package): a service may also ship as an Extension of
+route, command and tool maps with no compiled connector.)_
 
 > **Status (M4; approved 2026-11-21 by operator, relayed by fm-mgr; the
 > approved-execution sentence of "Command line" approved 2026-11-23 by
@@ -792,15 +797,30 @@ and the server writing no file, with these differences and additions:
 > of the three legal and knowledge connectors and the clause diff; ✓ the
 > `legal-suite` preset; ☐ DocuSign reached (the per-tenant host template,
 > § Manifest Validation Rules); ✓ Notion's write-gated mode, executor
-> credential and two write functions (M6 S1, built test-first ahead of the
-> approval of their text); ☐ the write-gated mode, executor credentials and
-> write functions of the other five write tools that waited on decision O
-> ("Write tools" below: agent-proposed, `approval: pending`, M6 Spec
-> Changes; they follow
+> credential and two write functions (M6 S1); ✓ `docusign-pandadoc-legal`'s
+> write-gated mode, `pandadoc-write-oauth` and the two PandaDoc write
+> functions (M6 S2, built test-first ahead of the approval of its
+> amendments, agent-proposed, `approval: pending`, M6 Spec Changes); ✓ the
+> rules of the two DocuSign write tools and their write functions, tested
+> in process (M6 S3a, built the same way); ☐ `docusign-write-oauth`, no
+> DocuSign session credential and its read on the executor route (operator
+> decision (a), _Approved 2026-12-01 by ZK (DocuSign session credential)._;
+> M6 S3b, which waits on the approval of the registry amendment it needs in
 > [Capabilities and Grant Bundles for Connector Tool Calls](#capabilities-and-grant-bundles-for-connector-tool-calls),
-> itself pending, and are not built); ☐ `gdocs.suggestions.create`, which
-> has no request to send and stays in no tier until the operator answers
-> "What `gdocs.suggestions.create` sends" below; ☐ webhook and polling
+> agent-proposed, `approval: pending`); ☐ the executor credential and write
+> function of `gdocs.comments.reply`, the last write tool that waited on
+> decision O, and `google-workspace-docs`'s write-gated mode
+> ("Write tools" below, _Approved 2026-12-01 by ZK (M6 write-tools text)._
+> They follow
+> [Capabilities and Grant Bundles for Connector Tool Calls](#capabilities-and-grant-bundles-for-connector-tool-calls),
+> approved 2026-11-28, and are not built); ☐ `gdocs.suggestions.create`
+> and `gdocs.documents.edit`, the operator's answer (build both a
+> comment carrying the proposed text and a direct edit under a new
+> `docs.edit` capability, _Approved 2026-12-01 by ZK
+> (gdocs.suggestions.create)._) as specified in "What
+> `gdocs.suggestions.create` sends" below (M6 S0c, agent-proposed,
+> `approval: pending`, with the `docs.edit` registry entry it needs, also
+> pending), not built, both in no tier until then; ☐ webhook and polling
 > triggers (decisions L, N).
 
 `ah-mcp-connector` serves the Extensions `google-workspace-docs`
@@ -811,16 +831,15 @@ handler's tools are exactly the tools its manifest's tiers name. They follow
 § Finance connector handlers for modes, arguments, provider errors and the
 server writing no file, with these differences and additions:
 
-- **Modes** _(as built for `google-workspace-docs` and
-  `docusign-pandadoc-legal`; the next item replaces this one for each as its
-  write tools are built, and `notion-knowledge` follows the next item since
-  M6 S1)_. These two have no write tier yet, so their manifests fix
-  `--mode read-only` and both modes list the same read tools. They do
-  **not** declare `forbidden_tools = ["*"]`: the catch-all would classify
-  the tools that wait on decision O as forbidden rather than leave them
-  unclassified. Having no write tier, neither is refused at launch by
-  operator decision C.
-- **The write-gated mode** _(M6, agent-proposed, `approval: pending`)_.
+- **Modes** _(as built for `google-workspace-docs`; the next item replaces
+  this one once its write tool is built. `notion-knowledge` follows the next
+  item since M6 S1 and `docusign-pandadoc-legal` since M6 S2)_. It has no
+  write tier yet, so its manifest fixes `--mode read-only` and both modes
+  list the same read tools. It does **not** declare
+  `forbidden_tools = ["*"]`: the catch-all would classify the tools that
+  wait on decision O as forbidden rather than leave them unclassified.
+  Having no write tier, it is not refused at launch by operator decision C.
+- **The write-gated mode** (M6, _Approved 2026-12-01 by ZK (M6 write-tools text)._).
   Each of the three manifests declares the option `access_mode`
   (`type = "enum"`, `enum = ["read-only", "write-gated"]`,
   `default = "write-gated"`, label "Connector access policy mode"), exactly
@@ -842,7 +861,16 @@ server writing no file, with these differences and additions:
   naming the connector and the credential, whatever `access_mode` says,
   because the refusal is about the declared write tier. That path therefore
   refuses `legal-suite` too, as it refuses `finance-suite` and
-  `marketing-suite` (§ Department Preset Bundles).
+  `marketing-suite` (§ Department Preset Bundles). _(As built for
+  `docusign-pandadoc-legal` since M6 S2, agent-proposed,
+  `approval: pending`: its write tier holds the two PandaDoc tools, and
+  since M6 S3a also the two DocuSign tools, after them. The refusal on a
+  path that cannot broker names its first session credential,
+  `docusign-oauth`. Once S3b removes that credential under operator
+  decision (a) (the DocuSign item below), it names `pandadoc-oauth`, the
+  first session credential left: the refusal is about what a launch would
+  put into the sandbox, so it names a session credential, never an
+  executor credential, which no launch puts there.)_
 - **Credentials and hosts.** `GOOGLE_WORKSPACE_ACCESS_TOKEN` (one Google
   token) goes to `www.googleapis.com` (Drive v3 under `/drive/v3`),
   `docs.googleapis.com` and `sheets.googleapis.com`; `NOTION_ACCESS_TOKEN`
@@ -860,11 +888,36 @@ server writing no file, with these differences and additions:
   error stating that nothing was sent. Its listing function exists and is
   tested in process. `DOCUSIGN_ACCESS_TOKEN` is independent of the
   PandaDoc token. The same holds for the two DocuSign write tools ("Write
-  tools" below; agent-proposed, pending): they enter the write tier, are
+  tools" below; as built since M6 S3a): they are in the write tier, are
   listed in `write-gated` mode and check their arguments, and an approved
   call of either is the same tool error, stating that nothing was sent,
   which the executor records as `execution_failed`. Their write functions
   exist and are tested in process against the fixture-replay server.
+- **No DocuSign session credential** (operator decision (a),
+  _Approved 2026-12-01 by ZK (DocuSign session credential)._; this wording
+  is agent-proposed, `approval: pending`). DocuSign's only eSignature scope
+  is `signature` ("Credentials" below), so no DocuSign sign-in a session
+  could hold is read-only. As for QuickBooks and WordPress.com, the session
+  gets none: `docusign-pandadoc-legal` declares no DocuSign
+  `[[credentials]]` entry (`docusign-oauth` is dropped), and
+  `docusign.envelopes.list` moves from `read_only_tools` to a
+  `write_gated_tools` rule,
+  `{ tool = "docusign.envelopes.list", capability = "contracts.read", artifact_dir = "departments/legal/inbox/docusign-pandadoc-legal/reads", idempotent = true }`
+  (the directory a held read of this connector takes by default, § The
+  manifest rule). The gateway holds each DocuSign read as a proposal under
+  `legal.approve`, and the handler runs it only as an approved execution,
+  with the executor's `docusign-write-oauth` in `DOCUSIGN_ACCESS_TOKEN`; any
+  other call of it is the not-executed tool error and sends nothing. The
+  PandaDoc reads stay in `read_only_tools` with the session's
+  `pandadoc-oauth`. On a launch path that cannot broker, decision C then
+  names `pandadoc-oauth` ("The write-gated mode" above). Not built yet
+  (M6 S3b): it needs the registry amendment that gives
+  `docusign.envelopes.list` the tier `write_gated` (§ The connector entries
+  of the registry, pending), and `docusign-write-oauth`, which waits on the
+  operator's answer on how the executor binds a two-provider connector's
+  credentials ("Credentials" below, M6 S3a amendment, pending). Until then
+  the manifest keeps `docusign-oauth` and the read in `read_only_tools`, as
+  built.
 - **Google Docs as Markdown.** `gdocs.documents.markdown` reads a document
   with `suggestionsViewMode=SUGGESTIONS_INLINE` and renders CommonMark: the
   `TITLE` style is a level-1 heading and `HEADING_1` to `HEADING_5` levels 2
@@ -922,21 +975,33 @@ server writing no file, with these differences and additions:
 
 #### Write tools
 
-> **Status (M6, agent-proposed, `approval: pending`, M6 Spec Changes):**
+> **Status (M6, _Approved 2026-12-01 by ZK (M6 write-tools text)._ M6 Spec Changes):**
 > ✓ the two Notion tools, their rules and `notion-write-token` (M6 S1,
 > built test-first ahead of approval, at the coordinating manager's
-> direction); ☐ the Google Workspace, PandaDoc and DocuSign tools, not
-> built. Decision O asked which single approval category each of
-> these tools routes to. The capability model answers it: each tool names a
+> direction); ✓ the two PandaDoc tools, their rules and
+> `pandadoc-write-oauth` (M6 S2, built the same way; its amendments to
+> this subsection, each marked below, are agent-proposed,
+> `approval: pending`); ✓ the two DocuSign tools and their rules (M6 S3a,
+> built the same way; tested in process, and an approved call sends nothing
+> until the per-tenant host template exists; its amendments, marked below,
+> are agent-proposed, `approval: pending`); ☐ the Google Workspace tools,
+> not built (`gdocs.suggestions.create` and `gdocs.documents.edit` are
+> specified by M6 S0c, agent-proposed, `approval: pending`); ☐
+> `docusign-write-oauth` and the DocuSign session credential's
+> removal (operator decision (a), M6 S3b; "Credentials" below says why the
+> executor credential waits).
+> Decision O asked which single
+> approval category each of these tools routes to. The capability model
+> answers it: each tool names a
 > capability, and the Google Docs tools escalate on the folders that
 > contain their target document (§ Capabilities and Grant Bundles for
 > Connector Tool Calls, "Write capabilities" and "Argument-conditioned
 > selection", approval pending).
 > This subsection gives each tool its rule, arguments, request, result and
-> credential under that model. Until its slice is built, each of the other
-> six tools stays as built: in no manifest tier (the gateway refuses it as
-> unclassified), listed by no handler in any mode (a call is `-32602`) and
-> sent by no function.
+> credential under that model. Until its slice is built,
+> `gdocs.comments.reply` stays as built: in no manifest tier (the gateway
+> refuses it as unclassified), listed by no handler in any mode (a call is
+> `-32602`) and sent by no function.
 
 **The rules.** Each tool is one `write_gated_tools` rule. None names an
 `amount_field`, because none moves money. `idempotent = true` only where a
@@ -945,7 +1010,8 @@ second send of the same request changes nothing at the provider.
 | Connector                 | Tool                                      | `capability`                                                                              | `artifact_dir`                                | `idempotent` |
 | ------------------------- | ----------------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------- | ------------ |
 | `google-workspace-docs`   | `gdocs.comments.reply`                    | `docs.suggest`, escalated on `$.folder_ids` in `legal_folder_ids` to `docs.suggest.legal` | `departments/legal/outbox/comment-replies`    | `false`      |
-| `google-workspace-docs`   | `gdocs.suggestions.create`                | no rule while the operator question below is open                                         |                                               |              |
+| `google-workspace-docs`   | `gdocs.suggestions.create`                | `docs.suggest`, escalated on `$.folder_ids` in `legal_folder_ids` to `docs.suggest.legal` | `departments/legal/outbox/suggestions`        | `false`      |
+| `google-workspace-docs`   | `gdocs.documents.edit`                    | `docs.edit`, escalated on `$.folder_ids` in `legal_folder_ids` to `docs.edit.legal`       | `departments/legal/outbox/document-edits`     | `false`      |
 | `docusign-pandadoc-legal` | `pandadoc.documents.create_from_template` | `contracts.draft`                                                                         | `departments/legal/outbox/contract-drafts`    | `false`      |
 | `docusign-pandadoc-legal` | `docusign.envelopes.create_draft`         | `contracts.draft`                                                                         | `departments/legal/outbox/contract-drafts`    | `false`      |
 | `docusign-pandadoc-legal` | `pandadoc.documents.send`                 | `contracts.send`                                                                          | `departments/legal/outbox/signature-requests` | `false`      |
@@ -953,9 +1019,19 @@ second send of the same request changes nothing at the provider.
 | `notion-knowledge`        | `notion.pages.update`                     | `knowledge.write`                                                                         | `departments/ops/outbox/notion-page-updates`  | `true`       |
 | `notion-knowledge`        | `notion.databases.create_row`             | `knowledge.write`                                                                         | `departments/ops/outbox/notion-rows`          | `false`      |
 
+_(M6 S0c amendment, agent-proposed, `approval: pending`: the rows of
+`gdocs.suggestions.create`, which had no rule while the operator question
+was open, and `gdocs.documents.edit`, new; "What `gdocs.suggestions.create`
+sends" below.)_
+
 `gdocs.comments.reply`'s rule carries
-`escalate = [{ field = "$.folder_ids", in_option = "legal_folder_ids", capability = "docs.suggest.legal" }]`,
-and `google-workspace-docs` declares that option: `key = "legal_folder_ids"`,
+`escalate = [{ field = "$.folder_ids", in_option = "legal_folder_ids", capability = "docs.suggest.legal" }]`.
+_(M6 S0c amendment, agent-proposed, `approval: pending`:
+`gdocs.suggestions.create`'s rule carries the same entry, and
+`gdocs.documents.edit`'s carries
+`escalate = [{ field = "$.folder_ids", in_option = "legal_folder_ids", capability = "docs.edit.legal" }]`,
+so the same option and the same ancestor chain select the legal
+refinement of each.)_ `google-workspace-docs` declares that option: `key = "legal_folder_ids"`,
 `type = "json"`,
 `schema = { type = "array", items = { type = "string", pattern = "^[A-Za-z0-9_-]{1,255}$" } }`,
 no `default` (a `json` option takes none yet, [Extensions](Extensions.md)),
@@ -969,8 +1045,8 @@ entry matches when any id in the chain is a legal folder, the capability
 section's rule for an array field, so a document anywhere under a legal
 folder gets `docs.suggest.legal`. This is the operator's answer to the
 capability section's open question 6, nested legal folders: an ancestor
-walk (operator, 2026-11-27 (relayed by fm-mgr); the text below is
-agent-proposed, `approval: pending`). A call without `folder_ids` names no
+walk (operator, 2026-11-27 (relayed by fm-mgr); the text below was
+agent-proposed, _Approved 2026-12-01 by ZK (M6 gdocs ancestor walk)._). A call without `folder_ids` names no
 chain, so the entry matches and the call is under `docs.suggest.legal`. The
 capability section's own edit for that answer (approved 2026-11-28 by
 operator, relayed by fm-mgr) makes `folder_ids` optional and bounds it at
@@ -985,7 +1061,8 @@ connector handlers, "Write functions"):
   handler calls it only for an approved execution.
 - None of the four providers takes an idempotency key, so the key is not
   sent. Each result is the marketing write result: `connector`, `kind`,
-  the normalised `record`, the provider's `raw` answer and
+  the normalised `record`, the provider's `raw` answer (less any field a
+  tool's own item below removes from it; M6 S2 amendment, pending) and
   `idempotency: {key, provider_deduplicates: false}`.
 - Each `inputSchema` rejects unknown keys and the function checks the same
   rules. Ids follow the path-segment rule of § Finance connector handlers
@@ -1139,7 +1216,8 @@ template.
     PandaDoc adds a recipient with no role as a CC), and names of at most
     100 characters;
   - `tokens`, optional, at most 100 entries `{name, value}`, with unique
-    names of 1 to 100 characters and values of at most 4000;
+    names of 1 to 100 characters and values of 1 to 4000 characters (not
+    blank, as every text argument; M6 S2 amendment, pending);
   - `folder_id`, optional, an id.
 - The request: `POST https://api.pandadoc.com/public/v1/documents` with the
   body
@@ -1168,9 +1246,22 @@ document to its recipients for signature.
   `selected_approvers`.
 - PandaDoc sends only a document in `document.draft`. A document in any
   other status, a send repeated after a lost answer included, is PandaDoc's
-  refusal (a tool error with its status).
+  refusal (a tool error with its status). _(M6 S2 amendment, pending, to
+  the end of the next item.)_ The function does not read the
+  status first. The page documents `409 Conflict` for a document still
+  `document.uploaded`; it does not say what a sent document answers.
+- A template with an approval workflow answers the send with the document
+  in `document.waiting_approval` instead of `document.sent`. The record
+  reports that status as it is. Once the document is approved in PandaDoc,
+  sending it is a new send, so the agent proposes it again.
 - The result: `kind` `contract`, with the listing's record and `recipients`
-  as `{signer_name, email}`.
+  as `{signer_name, email}`. _(M6 S2 amendment, pending, to the end of
+  this item.)_ PandaDoc's answer gives each recipient a
+  `shared_link`, the document's signing link for that recipient, which lets
+  whoever holds it open and sign the document as that recipient. The
+  function removes `shared_link` from every recipient of the answer before
+  it builds the result, so the link is in neither the record nor `raw`, and
+  never reaches the session through the receipt or the proposal artifact.
 - Not idempotent: the documentation does not say what a second send of a
   sent document answers, so the rule does not claim it.
 
@@ -1209,7 +1300,13 @@ envelope.
   ([Envelopes: update](https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/update/),
   "To send a draft envelope").
 - The result: `kind` `envelope`, with the record's `source_id` from the
-  answer's `envelopeId` and `status` `sent`.
+  answer's `envelopeId` and `status` `sent`. _(M6 S3a amendment, pending.)_
+  The record has the draft's shape,
+  `{source: "docusign", kind, source_id, status, status_changed_at}`, with
+  `status_changed_at` from the answer's `statusDateTime` when it has one:
+  an update's answer
+  ([EnvelopeUpdateSummary](https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/update/))
+  carries none, so it is `null`.
 - Not idempotent. The status read makes a repeated send a tool error rather
   than a second send, but the read and the `PUT` are two requests, so the
   rule does not claim it.
@@ -1271,7 +1368,10 @@ a page, to a Notion database.
 **Credentials** (the write-scopes decision, § The executor's write
 credential). The session's `[[credentials]]` are unchanged: Google's three
 `.readonly` scopes, Notion's `read_content`, PandaDoc's `read` and DocuSign's
-`signature`. Each connector gains one `[[executor_credentials]]` entry,
+`signature`. (Operator decision (a), _Approved 2026-12-01 by ZK (DocuSign
+session credential)._ This sentence is agent-proposed, `approval: pending`:
+DocuSign's goes, in M6 S3b; see "No DocuSign session credential" above.)
+Each connector gains one `[[executor_credentials]]` entry,
 which only the approved-call executor binds. It is injected into the session
 credential's own variable, so the code reads one name:
 
@@ -1282,6 +1382,24 @@ credential's own variable, so the code reads one name:
 | `docusign-pandadoc-legal` | `pandadoc-write-oauth`         | `pandadoc`         | `bearer_token`       | `read`, `write`                         | `PANDADOC_ACCESS_TOKEN`         |
 | `docusign-pandadoc-legal` | `docusign-write-oauth`         | `docusign`         | `oauth_subscription` | `signature`                             | `DOCUSIGN_ACCESS_TOKEN`         |
 
+**When `docusign-write-oauth` is declared** (M6 S3a amendment, agent-proposed,
+`approval: pending`). The DocuSign row arrives with M6 S3b, not with the
+DocuSign write tools of S3a. The approved-call executor binds every
+`[[executor_credentials]]` entry a connector declares, for each of its
+approved calls, and a credential the vault does not hold fails the call
+before the connector's server starts. Declaring `docusign-write-oauth`
+beside the DocuSign write tools would therefore fail every approved PandaDoc
+write for an operator who sealed only `pandadoc-write-oauth`, and gain
+nothing, since DocuSign cannot be reached until the per-tenant host template
+exists. Until S3b an approved DocuSign call runs with no
+`DOCUSIGN_ACCESS_TOKEN` and ends `execution_failed` with nothing sent. No
+other credential reaches a DocuSign request: each provider's client reads
+only its own variable, so PandaDoc's token is never sent to DocuSign.
+Whether the executor should bind only the executor credential of the called
+tool's provider, which would need a link from a rule or a provider to its
+credential in the manifest schema, is an open operator question (M6
+Outstanding Tasks); `docusign-write-oauth` waits for its answer.
+
 The reasons for each scope:
 
 - **Google.** `replies.create` accepts only `drive` or `drive.file`.
@@ -1290,7 +1408,21 @@ The reasons for each scope:
   covers the ancestor walk's `files.get` reads. Google lists `drive` as a
   restricted scope: an OAuth client used beyond its owner's organization
   needs Google's verification. The `google-workspace` sign-in profile must
-  allow requesting it for this credential.
+  allow requesting it for this credential. _(M6 S0c amendment,
+  agent-proposed, `approval: pending`.)_ `drive` also covers the two
+  Google Docs tools of "What `gdocs.suggestions.create` sends" below:
+  [comments.create](https://developers.google.com/workspace/drive/api/reference/rest/v3/comments/create)
+  accepts `drive` or `drive.file`,
+  [documents.get](https://developers.google.com/workspace/docs/api/reference/rest/v1/documents/get)
+  accepts `drive` among others, and
+  [documents.batchUpdate](https://developers.google.com/workspace/docs/api/reference/rest/v1/documents/batchUpdate)
+  accepts `documents`, `drive` or `drive.file`. So the direct edit needs no
+  `documents` scope, and `google-workspace-write-oauth` keeps its one
+  scope. `documents` ("See, edit, create, and delete all your Google Docs
+  documents", sensitive) is narrower than `drive` (restricted,
+  [Docs API scopes](https://developers.google.com/workspace/docs/api/auth)),
+  but `replies.create` and `comments.create` do not accept it, so it could
+  not replace `drive`, only be added to it.
 - **Notion.** A Notion token's capabilities belong to its integration, not
   to a scope requested at sign-in
   ([Integration capabilities](https://developers.notion.com/reference/capabilities)).
@@ -1311,14 +1443,21 @@ The reasons for each scope:
   So the executor's credential is no wider than the session's, and the
   session's DocuSign credential is not read-only (M6's Outstanding Tasks).
   The executor credential still keeps one rule for every connector: a write
-  runs only with a credential the session never holds.
+  runs only with a credential the session never holds. (Operator decision
+  (a), _Approved 2026-12-01 by ZK (DocuSign session credential)._ The rest
+  of this item is agent-proposed, `approval: pending`.) Because no DocuSign
+  credential can be read-only, the session holds none once M6 S3b is built:
+  `docusign-write-oauth` is then the connector's only DocuSign credential,
+  and it runs the read as well as the writes, as `qbo-write-oauth` and
+  `wordpress-com-write-oauth` do.
 
 The PandaDoc and Notion executor tokens are operator-sealed tokens, like the
 session ones: `ah credentials` has no PandaDoc or Notion sign-in (M6's
 Outstanding Tasks). With these four entries the three connectors join the
 list of § The executor's write credential.
 
-**What `gdocs.suggestions.create` sends (open operator question; M6's
+**What `gdocs.suggestions.create` sends (answered: build both (a) and
+(b), _Approved 2026-12-01 by ZK (gdocs.suggestions.create)._ M6's
 Outstanding Tasks).** The catalog's Google Docs write is "Propose
 tracked-change replies/suggestions". The Google Docs API reads suggestions
 (`suggestionsViewMode`,
@@ -1327,6 +1466,9 @@ but it documents no request that creates one, and `documents.batchUpdate`
 edits a document directly. The Drive API creates comments, but the Docs
 editors show a comment created through the API as unanchored
 ([Manage comments and replies](https://developers.google.com/workspace/drive/api/guides/manage-comments)).
+_(M6 S0c correction, agent-proposed, `approval: pending`: the Docs API now
+creates suggestions and anchored comments, and option (b) needs no
+`documents` scope; "What the Google Docs API offers now" below.)_
 Options:
 
 - (a) **A comment that carries the proposed text.** The tool takes
@@ -1354,14 +1496,313 @@ until a person acts, which is what "propose" means in the catalog. It needs
 no new capability or scope. It renames nothing the capability section
 already lists.
 
-Until the question is answered, `gdocs.suggestions.create` stays as built:
+The operator's answer is to build both
+(a) and (b): "the agent should be able to do both. It is up to the
+operators to decide what is acceptable or desired in a certain situation.
+The agent should be aware of what is expected from it through the prompt
+that the system gives to it." Each is governed by capability policy, (b)
+under a new `docs.edit` capability, and the system prompt tells the agent
+which is expected (_Approved 2026-12-01 by ZK
+(gdocs.suggestions.create)._). `docs.edit` needs an entry in
+[Capabilities and Grant Bundles for Connector Tool Calls](#capabilities-and-grant-bundles-for-connector-tool-calls);
+the tools' text here follows it in a later M6 slice.
+
+_(M6 S0c, agent-proposed, `approval: pending`, from here to the end of
+this subsection. The registry entry of `docs.edit` is drafted in that
+section, marked there and pending too.)_
+
+**What the Google Docs API offers now.** The options above say that the
+Docs API "documents no request that creates" a suggestion and that a
+comment created through the API is unanchored. The first is no longer
+true, and the second is true only of the Drive API. Google's Docs API
+release notes
+([Release notes](https://developers.google.com/workspace/docs/release-notes))
+add "Writing edits as suggestions by setting `writeControl.writeMode` to
+`SUGGEST`" and the comment requests, as a Developer Preview on 2026-07-07
+and generally available on 2026-09-30: `documents.batchUpdate`'s
+`WriteControl` has `writeMode` (`EDIT`, the default, or `SUGGEST`, "Apply
+all updates as suggestions",
+[documents.batchUpdate](https://developers.google.com/workspace/docs/api/reference/rest/v1/documents/batchUpdate);
+[Suggestions](https://developers.google.com/workspace/docs/api/how-tos/suggestions),
+"Create suggestions using suggest mode"), and the request union has
+`insertComment`, whose `range` is "The location in the document that is
+tied to this comment"
+([Requests](https://developers.google.com/workspace/docs/api/reference/rest/v1/documents/request)).
+The operator ruled on the options as written, so this subsection specifies
+form (a) as ruled, a Drive comment, and form (b) as ruled, a direct edit.
+Whether form (a) should instead be a real suggestion or an anchored comment
+is an operator question (M6 Outstanding Tasks). Either would reuse the
+locate step and the edit request below, so the choice changes one request,
+not the design. Option (b)'s statement that a direct edit needs Google's
+`documents` scope is also wrong: `documents.batchUpdate` accepts the
+`drive` scope that `google-workspace-write-oauth` already holds (the scope
+reasons above).
+
+**Two tools, not one tool with a mode.** Form (a) is
+`gdocs.suggestions.create`, and form (b) is a new tool,
+`gdocs.documents.edit`:
+
+- A capability belongs to a rule, and a rule to a tool. A `form` argument
+  would give one tool two capabilities selected by an argument that names
+  no target, which "Argument-conditioned selection" item 2 does not allow
+  (§ The manifest rule): a condition tests only an argument that
+  identifies the object the call changes.
+- The gateway hides from `tools/list` a write-gated tool whose rule's own
+  capability the policy makes `denied` (§ Capabilities and Grant Bundles
+  for Connector Tool Calls, slice 4). With two tools, an operator who
+  denies `docs.edit` removes the edit from the agent's tools, and the agent
+  never sees an operation it may not use.
+- The two send different requests to different hosts, with different
+  results. Each write function's request stays fixed.
+- The registry's `docs.suggest` row already names `gdocs.suggestions.create`.
+  A direct edit under that name would not be a suggestion.
+
+Both take the same arguments, so an agent changes form by changing the
+tool, and an approver reads the same proposed change either way. Each
+call proposes one change, so an approver can accept one change of a
+redline and reject another.
+
+**Locating the quoted text.** Both tools locate `quoted_text` in the
+document after the ancestor walk and before they write:
+
+1. The connector reads the document with
+   `GET https://docs.googleapis.com/v1/documents/{document_id}?suggestionsViewMode=SUGGESTIONS_INLINE`
+   ([documents.get](https://developers.google.com/workspace/docs/api/reference/rest/v1/documents/get)),
+   in the executor with the executor credential. `SUGGESTIONS_INLINE` is
+   the only mode whose indexes `documents.batchUpdate` accepts
+   ([Suggestions](https://developers.google.com/workspace/docs/api/how-tos/suggestions):
+   "Only this mode provides the correct indexes"), and it is the mode
+   `gdocs.documents.markdown` reads, so the text the agent saw is the text
+   matched. It does not send `includeTabsContent`, so the content is the
+   document's first tab, which is also the tab a request without `tabId`
+   edits ("When omitted, the request is applied to the first tab",
+   [Requests](https://developers.google.com/workspace/docs/api/reference/rest/v1/documents/request)).
+2. The searched text is every paragraph of the body, including the
+   paragraphs of table cells at any depth. Headers, footers, footnotes and
+   a table of contents are not searched. In a paragraph, each run of
+   consecutive `textRun` elements is one span. Any other element (an
+   inline object, a person chip, a footnote reference) ends a span, and so
+   does the character U+E907 that stands for a non-text element inside a
+   run
+   ([TextRun](https://developers.google.com/workspace/docs/api/reference/rest/v1/documents)).
+   A match lies inside one span, so it never crosses a paragraph or a
+   non-text element.
+3. Matching is exact: case-sensitive, by UTF-16 code unit, with no
+   normalisation of whitespace, quotation marks or Unicode forms. Document
+   indexes are UTF-16 code units (`StructuralElement`, same page).
+   Overlapping matches each count.
+4. Exactly one match is required. None is refused with
+   `quoted_text_not_found`, and more than one with `quoted_text_not_unique`
+   and the count. The agent quotes more of the surrounding text and holds
+   the call again.
+5. A match any character of which lies in a text run with a non-empty
+   `suggestedInsertionIds` or `suggestedDeletionIds` is refused with
+   `quoted_text_in_pending_suggestion`. Such text is a person's pending
+   suggestion, not the document's settled text, and acting on it would
+   decide that suggestion.
+6. A refusal is `-32602` naming the reason, after the reads that found it,
+   and no write is sent. A non-`2xx` answer to the read is the provider
+   error. The read yields the match's start and end indexes and the
+   document's `revisionId`.
+
+Because `quoted_text` holds no line break and is valid Unicode, a match
+never includes a paragraph's final newline and never splits a surrogate
+pair.
+
+**`gdocs.suggestions.create`** (`create_suggestion_comment`). It proposes
+one change to a Google Docs document as a Drive comment that quotes the
+text and its replacement. The document itself is unchanged until a person
+applies the change.
+
+- Arguments:
+  - `document_id`, an id;
+  - `folder_ids`, the document's ancestor chain, as for
+    `gdocs.comments.reply`: optional, and when present an array of 1 to 100
+    distinct ids. Without it the call is under `docs.suggest.legal`;
+  - `quoted_text`, the text to change, exactly as it stands in the
+    document, 1 to 1000 characters, not blank;
+  - `proposed_text`, its replacement, 0 to 1000 characters. Empty proposes
+    deleting `quoted_text`. Unlike other text arguments it may be blank,
+    since replacing a passage with a space is a change. It must differ from
+    `quoted_text`;
+  - `note`, optional, the reason for the change, 1 to 1000 characters, not
+    blank.
+- Neither `quoted_text` nor `proposed_text` may contain a line break
+  (U+000A, U+000B, U+000D), any other control character, or U+E907. `note`
+  may contain line breaks and no other control character.
+- **Errors before anything is sent.** A missing or unknown key, a bad id,
+  `folder_ids` out of its bounds or with a repeated id, a text argument out
+  of its bounds or with a forbidden character, a blank `quoted_text` or
+  `note`, and a `proposed_text` equal to `quoted_text` are each `-32602`
+  with nothing sent.
+- **The ancestor walk** is `gdocs.comments.reply`'s, steps 1 to 3, with its
+  refusals, its depth cap, its time of check and its handling of a call
+  without `folder_ids`. Then the connector locates `quoted_text` (above).
+  A Drive comment is unanchored, so that the quote occurs exactly once is
+  what tells its reader where the change goes.
+- **The request count.** A chain of `n` folders sends at most `n + 2`
+  Drive reads, the Docs read and then the one write. A refusal sends no
+  write.
+- The request:
+  `POST https://www.googleapis.com/drive/v3/files/{document_id}/comments?fields=id,content,createdTime,author(displayName,emailAddress)`
+  with the body `{"content": <content>}`
+  ([comments.create](https://developers.google.com/workspace/drive/api/reference/rest/v3/comments/create);
+  `fields` is required,
+  [Manage comments and replies](https://developers.google.com/workspace/drive/api/guides/manage-comments)).
+  `<content>` is built by the function from fixed labels and the
+  arguments, one item per line:
+
+  ```text
+  Suggested change. Replace:
+  <quoted_text>
+  With:
+  <proposed_text>
+  Reason:
+  <note>
+  ```
+
+  For an empty `proposed_text` the first four lines are
+  `Suggested change. Delete:` and `<quoted_text>`. Without `note` the last
+  two lines are left out. Neither text holds a line break, so each line is
+  exactly what the agent proposed. The function never sends `anchor`,
+  `quotedFileContent`, `resolved`, `replies` or any other field: the Docs
+  editors show a Drive comment anchored through the API as unanchored
+  (same guide), so an anchor would mark nothing.
+
+- **Time of check.** Drive offers no precondition on the document's text
+  for `comments.create`, so an edit between the locate read and the write
+  is not detected. The comment quotes the text it is about, so a stale
+  quote is visible to whoever reads it.
+- The result: `kind` `suggestion_comment`, with the record
+  `{source: "google-docs", kind, source_id, document_id, quoted_text, proposed_text, content, author: {full_name, email}, created_at}`.
+- Not idempotent: a second send adds a second comment.
+
+**`gdocs.documents.edit`** (`edit_document_text`). It replaces one passage
+of a Google Docs document's text directly. A person reading the document
+sees the new text, not a suggestion.
+
+- Arguments: `document_id`, `folder_ids`, `quoted_text` and
+  `proposed_text`, as for `gdocs.suggestions.create`, with the same bounds,
+  character rules and errors. There is no `note`: an edit carries no
+  message to the document's readers, so the reason belongs in the
+  proposal.
+- **The ancestor walk** and **locating the quoted text** are as for
+  `gdocs.suggestions.create`, and so is the request count.
+- The request:
+  `POST https://docs.googleapis.com/v1/documents/{document_id}:batchUpdate`
+  with the body
+
+  ```text
+  {
+    "requests": [
+      { "deleteContentRange": { "range": { "startIndex": <start>, "endIndex": <end> } } },
+      { "insertText": { "location": { "index": <start> }, "text": <proposed_text> } }
+    ],
+    "writeControl": { "requiredRevisionId": <revisionId> }
+  }
+  ```
+
+  where `<start>`, `<end>` and `<revisionId>` come from the locate read.
+  For an empty `proposed_text` the `insertText` request is left out
+  ([documents.batchUpdate](https://developers.google.com/workspace/docs/api/reference/rest/v1/documents/batchUpdate);
+  [DeleteContentRangeRequest and InsertTextRequest](https://developers.google.com/workspace/docs/api/reference/rest/v1/documents/request)).
+
+- **Why this request set.**
+  - **Pinned to the revision read.** `requiredRevisionId`: "If this is not
+    the latest revision of the document, the request is not processed and
+    returns a 400 bad request error." The range the connector computed is
+    therefore the range it edits, and the quote it found exactly once is
+    still there exactly once. A document changed after the locate read is
+    the provider error, with nothing changed. The function never sends
+    `targetRevisionId`, which would merge the edit into collaborators'
+    later changes, at a place the connector did not check.
+  - **All or nothing.** "If any request is not valid, then the entire
+    request will fail and nothing will be applied" (batchUpdate).
+  - **Two request types.** Deleting the passage and inserting the
+    replacement at its start index is the whole edit. The function sends no
+    other request type, so a call cannot change styles, tables, images,
+    headers, named ranges, comments or suggestions, or another tab. It
+    never sends `writeMode`, which defaults to a normal edit, nor `tabId`
+    or `segmentId`, so it edits the first tab's body, the text it searched.
+    `replaceAllText` is not used: it replaces every match, by Google's own
+    matching, which the connector cannot check before the write.
+  - **Valid ranges.** The deleted range lies inside one paragraph and never
+    includes the paragraph's final newline, a table's start or half of a
+    surrogate pair, which are among the deletions `deleteContentRange`
+    refuses. The insertion index is inside an existing paragraph, as
+    `insertText` requires. One change per call means no index moves
+    between requests.
+- **Formatting.** Inserted text takes "the styling of neighboring text"
+  (`InsertTextRequest`), so a replacement inside a bold or linked passage
+  may not keep that style. The edit changes text, not formatting. A person
+  restores a style the replacement lost.
+- **Time of check.** The Docs read and the write are pinned by the
+  revision. A move of the document between the ancestor walk and the write
+  is not detected, as for `gdocs.comments.reply`.
+- The result: `kind` `document_edit`, with the record
+  `{source: "google-docs", kind, source_id: document_id, document_id, quoted_text, proposed_text, start_index, revision_id}`.
+  `revision_id` is the answer's `writeControl.requiredRevisionId`, which
+  "indicates the revision ID of the document after the request was
+  applied".
+- Not idempotent. A second send reads the document again. The quote is
+  usually gone and the call is refused, but a `proposed_text` that contains
+  `quoted_text` matches again, so the rule does not claim it.
+
+**What the agent is told: the policy, an option and the skill.** The
+operator's answer splits the choice in two: what is acceptable, and what
+is desired in a situation.
+
+- **What is acceptable is the capability policy.** An operator sets
+  `docs.suggest`, `docs.suggest.legal`, `docs.edit` and `docs.edit.legal`,
+  at any of their levels (§ Capability sets), to `unattended`, `approval`
+  or `denied`. A `denied` edit is not listed to the agent, and a call of it
+  is refused. Only the policy binds: nothing an agent reads decides which
+  call runs.
+- **What is desired is an option, which the skill reads.**
+  `google-workspace-docs` declares the option `document_change_form`
+  (`type = "enum"`, `enum = ["suggest", "edit", "either"]`,
+  `default = "suggest"`, label "How the agent should propose changes to
+  Google Docs documents"). An operator sets it at any scope, or for one
+  task with `--with google-workspace-docs:document_change_form=edit`
+  ([Extensions → Options & Schema-Driven Dialogs](Extensions.md#options--schema-driven-dialogs)).
+  The connector's skill interpolates `${options.document_change_form}`,
+  so the agent's instructions name the expected form. Nothing in the
+  gateway, the server or the connector reads the option: it guides the
+  agent and grants nothing. The default is `suggest`, because a suggestion
+  leaves the document unchanged until a person acts.
+- **What the skill says.** The skill of `google-workspace-docs`
+  (`skills/google-docs-intake.md`) gains, with the tools:
+  1. the three write tools, their arguments, and how a write is held and
+     decided, as the Notion and contract skills state it;
+  2. the expected form, `${options.document_change_form}`: `suggest`
+     means a suggestion comment, `edit` a direct edit, and `either` that
+     the agent chooses;
+  3. that an instruction in the task about the form wins over the option;
+  4. how to choose under `either`: a suggestion for a change a person must
+     judge, or on a document people outside the organization read, and an
+     edit for a change the task itself states exactly;
+  5. that a tool missing from its tools is denied by the policy. When the
+     expected form is an edit and only the suggestion tool is listed, the
+     agent proposes a suggestion and says why. It never turns an expected
+     suggestion into an edit. With neither tool listed, it writes the
+     redline into the workspace, as the skill says today;
+  6. that `quoted_text` is the document's plain text, without the Markdown
+     escapes, CriticMarkup or emphasis markers `gdocs.documents.markdown`
+     adds, and what each refusal of the locate step asks of it.
+
+  The skill stays general: it names no operator's documents, folders or
+  people.
+
+Until they are built, `gdocs.suggestions.create` stays as built:
 in no manifest tier (the gateway refuses it as unclassified, before any
 policy is consulted), listed by no handler in any mode (a call is
-`-32602`), and sent by no function. It is not put into the write tier
-ahead of the answer. An approved call of a tool with no write function could
+`-32602`), and sent by no function, and `gdocs.documents.edit` does not
+exist. Neither is put into the write tier before its write function
+exists. An approved call of a tool with no write function could
 only end as `execution_failed`, and § The tier attribute keeps a tool that
 no handler implements out of every tier. The registry's `docs.suggest` and
-`docs.suggest.legal` rows still name it, as they name the tools of decision
+`docs.suggest.legal` rows still name `gdocs.suggestions.create`, and the
+`docs.edit` rows `gdocs.documents.edit`, as they name the tools of decision
 P that no installed connector runs.
 
 ### Manifest Validation Rules
@@ -1523,7 +1964,10 @@ field yet.
 > the vault; ✓ (M7d) launching a session with the broker running and the
 > placeholder in every declared target of the sandbox; ✓ (M7f) activating a connector's
 > `shield_patterns` in the live LLM proxy path for a local `ah <agent>`
-> launch. See
+> launch and for a task the REST server launches itself (slice S1,
+> 2026-11-30); ☐ (M7f S2/S3, after M8 delivers the Extension selection on
+> every hand-off) the hand-offs and remote executors, which refuse such a
+> connector until then. See
 > [Delivered by M2, and what is not](#delivered-by-m2-and-what-is-not).
 > ☐ (M8, agent-proposed, revised 2026-11-28 to the operator's answers,
 > approved 2026-11-29 by operator (relayed by fm-mgr); not built) a shared out-of-uid connector broker
@@ -1623,7 +2067,7 @@ two CLI flows and the WebUI **Credentials → Service Connectors** panel:
    the launcher broker runs under the launcher's uid. ✓ This refusal is
    implemented (M7d) on every launch path, before anything is translated,
    materialized or injected, naming the connectors and M8: the local launch
-   (`extras_launch.rs`), a launch on a remote executor (a `vm` or
+   (`extensions_launch.rs`), a launch on a remote executor (a `vm` or
    `devcontainer` sandbox type, before the executor boots), and a task the REST
    server launches (before its workspace is provisioned, and again at
    consumption for a relaunch and every role set). All three call the one
@@ -1765,7 +2209,7 @@ and M7f); what each has delivered so far is stated in the item:
    credential of a
    `saas-connector` is materialized as `ah_broker_ref:<service>:<name>` in its
    declared `inject_as` target, never as the sealed secret, and the vault is
-   not read for it at injection (`extras_launch::inject_credentials_with`);
+   not read for it at injection (`extensions_launch::inject_credentials_with`);
    other Extensions' credentials are resolved from the vault as before. The
    two launch paths:
    - **`ah <agent>` / `ah agent start` on the local executor.** After the
@@ -1792,10 +2236,12 @@ and M7f); what each has delivered so far is stated in the item:
      refused.
    - **A task the REST server launches.** The server, which holds no vault,
      materializes the task's set as before and hands its credentialed
-     connectors (their Extension directories) to the `ah agent start` it
-     spawns, in `AH_BROKERED_CONNECTOR_EXTENSIONS` (a platform path list;
-     `ConsumedExtras::brokered_connectors`), on the first launch and on every
-     relaunch. That launcher runs the same refusals and broker start, writes
+     connectors (their Extension directories) to the launcher it spawns, in
+     `AH_BROKERED_CONNECTOR_EXTENSIONS` (a platform path list;
+     `ConsumedExtensions::handed_off_connectors`, which since M7f S1 also holds
+     the connectors that declare `shield_patterns`,
+     [Where the patterns run](#where-the-patterns-run-the-sessions-llm-proxy)),
+     on the first launch and on every relaunch. That launcher runs the same refusals and broker start, writes
      the placeholders into the connectors' declared targets, gives their
      servers (which reach it in the server's `--mcp-config`) the proxy and
      CA, and removes the variable from its own environment. A role's set is
@@ -1890,6 +2336,10 @@ and M7f); what each has delivered so far is stated in the item:
      proxy agents and reqwest turn into that header. So a process of another
      uid, or of another session, cannot have the broker attach this
      session's credential to a request.
+   - _(Amended by [Drop-In Gated Executors](#drop-in-gated-executors),
+     approved 2026-12-01 by ZK (drop-in package): the same broker also serves the agent's
+     own traffic through a gate stage that classifies each request, and
+     blind-tunnels an unbound host only in an open network posture.)_
    - **Not built.** Pipelined HTTP/1.1 requests inside a tunnel: the shared
      request readers drop bytes read past one request, so a client that
      pipelines stalls (nothing unvalidated is ever forwarded). No common
@@ -1897,14 +2347,19 @@ and M7f); what each has delivered so far is stated in the item:
      (`llm-api-proxy`'s `credential_broker.rs`) still serves the four LLM
      provider hosts only.
 3. _Live shielding._ Delivered by M7f (operator decision E, 2026-11-15) for
-   the local launch path: `llm-api-proxy` links the registry and the launch
-   passes the union of its connectors' `shield_patterns` to it, as described in
+   the local launch path and for a task the REST server launches itself
+   (slice S1, 2026-11-30): `llm-api-proxy` links the registry and the
+   launcher passes the union of the session's connectors' `shield_patterns`
+   to it, as described in
    [Where the patterns run](#where-the-patterns-run-the-sessions-llm-proxy).
-   Every other launch path refuses a connector that declares patterns instead
-   of running it unshielded: a task the REST server launches (whether it runs
-   locally, on a remote REST executor or in a delegated VM) and a launch on a
-   remote executor (`--sandbox-type devcontainer` or `vm`). Carrying the
-   patterns to a proxy on those paths is not built.
+   Every launch path is to hand the patterns to the session's proxy, the
+   receiving side deriving them from the Extension selection the hand-off
+   delivers (M8). Until a path delivers the selection it refuses a connector
+   that declares patterns instead of running it unshielded: a task handed off
+   by its image starting point (to a remote REST access point or a delegated
+   cloud VM), a role's set, and a launch on a remote executor
+   (`--sandbox-type devcontainer` or `vm`), whose executor daemon does not
+   run the patterns either (M7f slices S2 and S3).
 4. _The per-tenant host template_ `${options.<key>}` (M5); until then
    `--egress-host` records the exact tenant host.
 5. _Live provider verification_ needs a registered OAuth application per provider.
@@ -2318,28 +2773,75 @@ connector or tool produced it.
   endpoint override, `--llm-api-proxy-url`), the agent runs behind the remote
   LLM proxy's device relay, or no capture wrapper can be built on the host. A
   pattern that silently does not run is worse than none. A launch whose
-  connectors declare none is unaffected.
-- **Paths that cannot shield refuse.** Only the local `ah <agent>` launch
-  hands the patterns to the proxy. Two paths do not, and refuse a connector
-  that declares any:
-  - _A task the REST server launches._ The server resolves and materializes
-    the task's Extensions itself and starts the agent through a launcher that
-    receives only the patterns of the Extensions it resolves on its own. The
-    executor resolves the task's set and every role's set, exactly as it
-    materializes them, before the session's workspace is provisioned and
-    before the launch is routed to the local host, a remote REST executor or a
-    delegated VM. A pattern-declaring connector fails the session with the
-    refusal in its own event record. Materialization refuses the same set
-    again, which covers a relaunch.
+  connectors declare none is unaffected. The launcher checks this from the
+  patterns of its own set before anything is materialized, and again at the
+  wrapper step for every pattern it exports; an agent `exec`'d without a
+  wrapper (the launch path taken when capture is off) is refused while any
+  pattern is exported (`ah_agents::request_capture::refuse_unwrapped_exec_with_department_shield_patterns`),
+  which is the check that covers the patterns of handed-over connectors.
+- **Every launch path hands the patterns to the session's proxy.** The
+  patterns run in the LLM proxy of the session, wherever the session runs,
+  and the side that starts the agent derives them from the session's own
+  Extension selection: the set it resolved itself, or the selection a
+  hand-off delivered to it. They are never sent apart from the selection,
+  and every side resolves them with the one shared function
+  (`ah_extensions::gateway_launch::connector_shield_patterns`), so an unknown
+  name refuses the launch wherever it is found. A hand-off that cannot
+  deliver the selection refuses the task before its agent starts
+  ([REST API → A task's Extensions are delivered or the task is refused](REST-Service/API.md);
+  [`--with` Selection](#--with-selection) item 2; M8), so a connector that
+  declares patterns never runs unshielded. The paths:
+  - _The local `ah <agent>` launch_ (`ah <agent>`, `ah agent start`, `ah acp
+client`) resolves its own set, as described above.
+  - _A task the REST server launches itself_ (✓ M7f slice S1, 2026-11-30).
+    The server resolves and materializes the task's Extensions itself and
+    runs no LLM proxy; its launcher does. Before the session's workspace is
+    provisioned the executor resolves the task's set and every role's set,
+    exactly as it materializes them, and refuses an unknown pattern name;
+    materialization resolves them again before anything is written, which
+    covers a relaunch. The executor then hands the launcher it spawns every
+    connector of the task's set that declares `shield_patterns` (with those
+    that declare credentials), as their Extension directories in
+    `AH_BROKERED_CONNECTOR_EXTENSIONS`. The launcher loads them, resolves
+    their patterns and adds them to those of its own set, and the
+    `--shield-department-pattern` flags of its capture wrapper carry the
+    union; the previous rule refuses the launch on a route that bypasses the
+    proxy, before the agent starts. A task another server hands to this one
+    over REST is a task of this server's own and is shielded the same way
+    once the hand-off delivers its selection (below).
+  - _A role's set_ is materialized for the role's sessions, and nothing hands
+    its connectors, or their patterns, to those sessions' proxies, as nothing
+    hands them its credentials. A role set holding a connector that declares
+    patterns is refused before provisioning and at materialization.
+
+  Still refused (a dated gap, 2026-11-30): the paths whose hand-off does not
+  deliver the selection yet. Each lifts its refusal once M8 delivers the
+  selection on it and the receiving side shields as above (M7f slices S2 and
+  S3):
+  - _A task handed off by its image starting point._ An image launch, which
+    runs inside provisioning, may route the session to a remote REST access
+    point (`dispatch_remote_rest_task`, which sends no `extensions` until M8) or
+    run it as a child session in a cloud VM (a delegated VM, whose agent the
+    guest's executor daemon starts). The executor refuses a task whose
+    starting point resolves to an image artifact, or does not resolve, before
+    its workspace is provisioned, since which way the launch goes is known
+    only after it; an image launch that would have returned a local workspace
+    is refused too.
+  - _`ah agent start --executor`_ sends the task to a remote REST server
+    without its selection (`build_direct_remote_task_request`, `extensions: None`)
+    until M8; that server then shields what it is delivered as above.
   - _A remote executor_ (`--sandbox-type devcontainer` or `vm`, local or cloud
-    orchestrator). The Extension set reaches the executor as a pre-materialized
-    bundle, and nothing in the executor hands the patterns to an LLM proxy. The
-    launch is refused right after the enablement gate, before argument
-    validation and before the executor is booted, and the bundle builder
-    refuses such a set too.
+    orchestrator). The executor daemon's `execute_agent`, which also starts
+    the agent of a hosted or bring-your-own placement, starts it behind a
+    capture proxy with no department shielding, and receives the Extension
+    set as a pre-translated bundle that carries no manifest, or, from a
+    hosted placement, not at all until M8, so none of that selection's
+    connectors runs there. A `devcontainer` or `vm` launch is refused right
+    after the enablement gate, before argument validation and before the
+    executor is booted, and the bundle builder refuses such a set too.
 
   Every refusal names the declaring connectors, the union of their patterns
-  and what routes the traffic around the proxy, in one shared wording
+  and what keeps the patterns from the session's proxy, in one shared wording
   (`ah_extensions::gateway_launch::refuse_shield_patterns_without_a_shielding_proxy`).
 
 - **Tokens in tool arguments.** In a trusted-local session the agent's tool
@@ -2453,7 +2955,9 @@ differently (a duplicate `"method"` key) cannot pass as something else; a line
 that is not JSON is refused, a batch containing a `tools/call` is refused, and a
 `tools/call` without an id is dropped. A connector that declares an `http` or
 `sse` MCP server cannot be proxied, so launching it is **refused** rather than
-left direct. When a launch cannot name an `ah` executable to run the
+left direct. _(Amended by [Drop-In Gated Executors](#drop-in-gated-executors),
+approved 2026-12-01 by ZK (drop-in package): a wrapped upstream server with a tool map
+may declare one.)_ When a launch cannot name an `ah` executable to run the
 gateway (a server binary shipped without `ah`), it is refused too
 (`AH_CONNECTOR_GATEWAY_EXE` names one explicitly).
 
@@ -2849,6 +3353,17 @@ against one of two targets, chosen per tool: the integration action registered
 under the tool's name when there is one, and otherwise the connector's own
 stdio MCP server, started by the server for the call ("The stdio executor"
 below).
+
+**The approved target.** ☐ Proposed (2026-11-30; not built:
+[record](../issues/2026-11-30-an-approved-connector-proposal-runs-against-whatever-target-is-configured-at-send-time-not-the-one-its-approver-saw.org)). A proposal records its **target** when it is held: the
+integration action registered under the tool's name (its name and a digest of
+its URL and headers), or the connector Extension's id and manifest digest, and
+the name and vault version of each executor credential the call would use.
+`ah proposals show` prints the target, and an approval approves that target.
+Before every send the server compares the target with what its store and vault
+hold; a difference refuses the send before anything is claimed (`409`, receipt
+`dispatch_failed`, reason naming what changed), and the proposal can only be
+rejected.
 
 **A registered integration action.** The
 operator registers an integration action under the **tool's name**
@@ -3301,7 +3816,10 @@ window is APR-AREQ9's: `0` seconds for `read` and `local`, `600` otherwise.
   field is a JSON number in USD ([Approval Proposals](#approval-proposals)),
   so the server gives the policy the step's amount as `currency = "USD"`, in
   cents. An entry whose limits are in another currency does not cover the step,
-  which then goes to a person (APR-AREQ9: not converted).
+  which then goes to a person (APR-AREQ9: not converted). _(A rule may instead
+  state its amount in a vendor's minor units and currency; see
+  [Amounts in minor units and other currencies](#amounts-in-minor-units-and-other-currencies),
+  approved 2026-12-01 by ZK (drop-in package).)_
 - **`counterparties`, `sites` and `templates`** apply to no connector
   capability, because no rule identifies a counterparty, a site or a template
   the server could check.
@@ -3339,17 +3857,21 @@ The Google Workspace and Notion bundles are as proposed (operator, 2026-11-27
 and `docs.suggest`, `knowledge.read` and `knowledge.write` are under
 `publication.approve`. M6 adds no `docs.read.legal` refinement. An
 organization that wants another split grants the capability to the role it
-wants.
+wants. (M6 S0c amendment, agent-proposed, `approval: pending`, after the
+operator's answer on `gdocs.suggestions.create`, _Approved 2026-12-01 by
+ZK (gdocs.suggestions.create)._) `docs.edit` follows `docs.suggest`: it is
+under `publication.approve`, and its refinement `docs.edit.legal` under
+`legal.approve`, as `docs.suggest.legal` is.
 
 **Read and local capabilities (new).** These cover every `read_only_tools`
-entry of the eleven built-in manifests and the seven reads in
-`write_gated_tools`: 64 operations (62 reads and 2 local calls) under 11 read
+entry of the eleven built-in manifests and the eight reads in
+`write_gated_tools` (DocuSign: operator decision (a), _Approved 2026-12-01 by ZK (DocuSign session credential)._ This wording is agent-proposed, `approval: pending`; built in M6 S3b.): 64 operations (62 reads and 2 local calls) under 11 read
 and 2 local family capabilities, 15 connector capabilities and 64 tool
 capabilities (§ Capability sets). The write table's rows each gain connector
 and tool capabilities too, derived as § Capability sets says from the
 installed connectors' rules, so their number changes as M4, M5 and M6 move
-tools into the write tier. M4 adds an eighth read in
-`write_gated_tools`, `quickbooks.purchases.list` (open question 8, § What M4,
+tools into the write tier. M4 adds a ninth read in
+`write_gated_tools` (an eighth before DocuSign's, above), `quickbooks.purchases.list` (open question 8, § What M4,
 M5 and M6 implement). Each row is one connector capability. Its name is the
 family capability, a dot and the connector segment (the Extension's name
 with each `-` replaced by `_`), so the first row is
@@ -3357,7 +3879,8 @@ with each `-` replaced by `_`), so the first row is
 capability, a dot and the tool segment (the tool's name with each `.`
 replaced by `_`), so `stripe.balance.get` has
 `payments.read.stripe_finance.stripe_balance_get`. The two `cms.read` rows
-are one connector capability, `cms.read.cms_social_publisher`.
+are one connector capability, `cms.read.cms_social_publisher`, and the two
+`contracts.read` rows are one, `contracts.read.docusign_pandadoc_legal` (DocuSign: operator decision (a), _Approved 2026-12-01 by ZK (DocuSign session credential)._ This wording is agent-proposed, `approval: pending`; built in M6 S3b.)
 
 | Family capability | Bundle                | Class   | Connector                         | Tier          | Tools                                                                                                                                                                                                                                                                       |
 | ----------------- | --------------------- | ------- | --------------------------------- | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -3375,14 +3898,18 @@ are one connector capability, `cms.read.cms_social_publisher`.
 | `cms.preview`     | `publication.approve` | `local` | `cms-social-publisher`            | `read_only`   | `cms.preview.render`                                                                                                                                                                                                                                                        |
 | `docs.read`       | `legal.approve`       | `read`  | `google-workspace-docs`           | `read_only`   | `gdrive.files.list`, `gdocs.documents.markdown`, `gdocs.comments.list`, `gsheets.values.get`                                                                                                                                                                                |
 | `knowledge.read`  | `publication.approve` | `read`  | `notion-knowledge`                | `read_only`   | `notion.search`, `notion.pages.get`, `notion.pages.markdown`, `notion.databases.query`                                                                                                                                                                                      |
-| `contracts.read`  | `legal.approve`       | `read`  | `docusign-pandadoc-legal`         | `read_only`   | `pandadoc.documents.list`, `pandadoc.documents.details`, `docusign.envelopes.list`                                                                                                                                                                                          |
+| `contracts.read`  | `legal.approve`       | `read`  | `docusign-pandadoc-legal`         | `read_only`   | `pandadoc.documents.list`, `pandadoc.documents.details`                                                                                                                                                                                                                     |
+| `contracts.read`  | `legal.approve`       | `read`  | `docusign-pandadoc-legal`         | `write_gated` | `docusign.envelopes.list` (DocuSign: operator decision (a), _Approved 2026-12-01 by ZK (DocuSign session credential)._ This wording is agent-proposed, `approval: pending`; built in M6 S3b.)                                                                               |
 | `contracts.diff`  | `legal.approve`       | `local` | `docusign-pandadoc-legal`         | `read_only`   | `legal.clauses.diff`                                                                                                                                                                                                                                                        |
 
 `ledger.read` spans both tiers through its two connector capabilities, and
 `cms.read.cms_social_publisher` spans both by itself (Webflow's read is
-`read_only`, WordPress.com's is `write_gated`). This is the case APR-AREQ7
-names for the tier attribute: under `standard`, the Xero and Webflow reads run
-alone and the QuickBooks and WordPress.com reads are held.
+`read_only`, WordPress.com's is `write_gated`), and so does
+`contracts.read.docusign_pandadoc_legal` (the PandaDoc reads are
+`read_only`, DocuSign's is `write_gated`) (DocuSign: operator decision (a), _Approved 2026-12-01 by ZK (DocuSign session credential)._ This wording is agent-proposed, `approval: pending`; built in M6 S3b.) This is the case APR-AREQ7
+names for the tier attribute: under `standard`, the Xero, Webflow and
+PandaDoc reads run alone and the QuickBooks, WordPress.com and DocuSign
+reads are held.
 
 The family capabilities keep the names of the 2026-11-16 proposal, which the
 operator confirmed (operator, 2026-11-27 (relayed by fm-mgr), open question
@@ -3417,6 +3944,8 @@ capabilities are derived as for a read (§ Capability sets), so
 | `crm.record.update`         | `publication.approve` | `record`  |                | none         | `hubspot.deals.update_stage`, `hubspot.notes.create`, `hubspot.tasks.create`, `salesforce.opportunities.update_stage`, `salesforce.notes.create` |
 | `docs.suggest`              | `publication.approve` | `outward` |                | none         | `gdocs.suggestions.create`, `gdocs.comments.reply` (decision O)                                                                                  |
 | `docs.suggest.legal`        | `legal.approve`       | `outward` | `docs.suggest` | none         | the same two tools, on a document under a legal folder (decision O)                                                                              |
+| `docs.edit`                 | `publication.approve` | `outward` |                | none         | `gdocs.documents.edit` (M6 S0c, agent-proposed, `approval: pending`)                                                                             |
+| `docs.edit.legal`           | `legal.approve`       | `outward` | `docs.edit`    | none         | the same tool, on a document under a legal folder (M6 S0c, agent-proposed, `approval: pending`)                                                  |
 | `contracts.draft`           | `legal.approve`       | `draft`   |                | none         | `pandadoc.documents.create_from_template`, `docusign.envelopes.create_draft` (decision O)                                                        |
 | `contracts.send`            | `legal.approve`       | `binding` |                | none         | `pandadoc.documents.send`, `docusign.envelopes.send` (decision O)                                                                                |
 | `knowledge.write`           | `publication.approve` | `record`  |                | none         | `notion.pages.update`, `notion.databases.create_row` (decision O)                                                                                |
@@ -3435,6 +3964,32 @@ question 9, option (a)):
 - `ledger.categorize` is of class `record`, because moving a bill to another
   account changes only the organization's books. It is `unattended` from
   `unattended-internal` on.
+
+**`docs.edit` and `docs.edit.legal`** (M6 S0c, agent-proposed,
+`approval: pending`; the operator's answer that the agent can both suggest
+and edit, with a new `docs.edit` capability for the edit, _Approved
+2026-12-01 by ZK (gdocs.suggestions.create)._). `gdocs.documents.edit`
+changes a Google Docs document's text directly (§ Legal and knowledge
+connector handlers, "What `gdocs.suggestions.create` sends"). It is a
+stronger write than a suggestion, so it has its own named capability
+rather than a row under `docs.suggest`, and an admin sets it apart from
+suggestions. Its rule escalates on `$.folder_ids` in `legal_folder_ids` to
+`docs.edit.legal`, as the suggestion rules escalate to
+`docs.suggest.legal`. The class is `outward`, as for `docs.suggest`: a
+document may be shared outside the organization, and the connector cannot
+tell. `record` would make an edit `unattended` from `unattended-internal`
+on, looser than a suggestion on the same document. `docs.edit` refines
+nothing. Refining `docs.suggest` would not make an edit at least as strict
+as a suggestion: refinement compares the same operation under the
+capability refined (APR-AREQ7), and `docs.suggest` has no member for
+`gdocs.documents.edit`. The family is `docs`, so `family:docs` covers
+`docs.read`, `docs.suggest` and `docs.edit`, each at every level. The
+tool capabilities are
+`docs.edit.google_workspace_docs.gdocs_documents_edit` and
+`docs.edit.legal.google_workspace_docs.gdocs_documents_edit`, five
+segments, within the naming rule. With these two rows the write table
+has 20 named capabilities instead of 18, and the legal and knowledge
+connectors have nine write tools instead of eight.
 
 Xero's two draft tools stay `draft` (operator, 2026-11-27 (relayed by
 fm-mgr), open question 10): a DRAFT bill or credit note commits nothing until
@@ -3777,6 +4332,7 @@ write_gated_tools = [
 | `read_only_tools` entry        | `{ tool, capability, artifact_dir? }`. `capability` is required and names a family capability of class `read` or `local` (§ Capability sets). A bare string is refused with an error naming the table form. `artifact_dir` is where a held read's proposal goes; absent, `departments/<department>/inbox/<extension name>/reads`.                                                                                       |
 | `write_gated_tools` rule       | `{ tool, capability, amount_field?, artifact_dir, idempotent?, escalate? }`. `capability` replaces `approval_category` and names a top-level capability (§ Capability sets). A rule naming `approval_category` is refused with an error naming the capability to use. A capability of class `read` is a family capability and needs `idempotent = true`, no `amount_field` and no `escalate`. A `local` one is refused. |
 | `amount_field`                 | Unchanged: a restricted field path to a JSON number in USD. It is allowed only on a rule whose capability lists the amount fields, and every rule of such a capability must have one.                                                                                                                                                                                                                                   |
+| `amount`                       | Approved 2026-12-01 by ZK (drop-in package): `{ unit, currency, currency_field, minor_exponent }` where exactly one of `currency` and `currency_field` is given and `minor_exponent` is optional; the unit and currency of the amount when they are not USD. `amount_field` stays required and names the field; see [Amounts in minor units and other currencies](#amounts-in-minor-units-and-other-currencies).        |
 | `escalate`                     | Optional, ordered `{ field, in_option, capability }` (below). Only on a rule whose capability is not of class `read`.                                                                                                                                                                                                                                                                                                   |
 | derived names                  | Refused: a connector with a `[connector_policy]` whose name is not lowercase ASCII letters, digits and `-`; a connector two of whose tools have the same tool segment; and one any of whose derived connector or tool capabilities breaks the registry's naming rule or equals another registered name (§ Capability sets).                                                                                             |
 | `forbidden_tools`              | Unchanged, and takes no capability.                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -3861,6 +4417,23 @@ and `docs.suggest.legal.google_workspace_docs.gdocs_comments_reply`:
   rule's candidate alone is `approval`, so the reply routes to
   `publication.approve`.
 
+_(M6 S0c, agent-proposed, `approval: pending`.)_ For an edit, the
+candidates are `docs.edit.google_workspace_docs.gdocs_documents_edit` and
+`docs.edit.legal.google_workspace_docs.gdocs_documents_edit`, and the same
+rule gives:
+
+- under `standard` with no entries, both are `approval`, so an edit routes
+  to `legal.approve`;
+- with an entry `"docs.suggest" = "unattended"` or
+  `"docs.suggest.legal" = "unattended"`, an edit is unchanged, because
+  neither entry names a `docs.edit` capability: it still routes to
+  `legal.approve`;
+- with an entry `"docs.edit" = "denied"` and no other, the gateway hides
+  `gdocs.documents.edit` and refuses a call of it (the rule's own
+  capability is `denied`), and the server refuses one that reaches it with
+  `403` `capability-denied`, since the strictest candidate is `denied`.
+  Suggestions are unaffected.
+
 The agent can neither choose nor dodge the selection:
 
 1. **The server selects.** The gateway sends `POST /api/v1/proposals` with the
@@ -3873,7 +4446,8 @@ The agent can neither choose nor dodge the selection:
    identifies the object the call changes, or where that object is, and the
    connector acts on that object and nothing else, and checks the argument
    against it before it sends anything. The Google Docs suggestion and reply
-   tools take `folder_ids` beside `document_id`: the document's ancestor
+   tools take `folder_ids` beside `document_id` (and so does the edit tool,
+   `gdocs.documents.edit`; M6 S0c, agent-proposed, `approval: pending`): the document's ancestor
    folders, its parent first and then each folder's parent, up to and
    including the root folder of its My Drive or shared drive. Drive gives an
    item at most one parent
@@ -3897,7 +4471,9 @@ The agent can neither choose nor dodge the selection:
    rule fails closed to the stricter capability:
    - An agent that cannot list every ancestor (a read fails, a folder is
      hidden from it, or there are more than 100) leaves `folder_ids` out. A
-     missing field matches, so the call is under `docs.suggest.legal`. (Until
+     missing field matches, so the call is under `docs.suggest.legal` (an
+     edit under `docs.edit.legal`; M6 S0c, agent-proposed,
+     `approval: pending`). (Until
      the server has trusted option values, every call takes the strictest
      effect of both capabilities and is routed as the previous paragraph
      says, with or without `folder_ids`.)
@@ -3944,8 +4520,8 @@ credential):
 - `denied`: the tool is removed from `tools/list`, and a call gets an MCP tool
   error naming the capability and the key.
 
-**A `write_gated` call** (every write, and the QuickBooks and WordPress.com
-reads). The server holds it as a proposal, as today. It re-reads the rule from
+**A `write_gated` call** (every write, and the QuickBooks, WordPress.com and
+DocuSign reads (DocuSign: operator decision (a), _Approved 2026-12-01 by ZK (DocuSign session credential)._ This wording is agent-proposed, `approval: pending`; built in M6 S3b.)). The server holds it as a proposal, as today. It re-reads the rule from
 its own Extension store, selects the capability and resolves the effect:
 
 - `unattended`, within the entry's limits: the server settles the proposal in
@@ -4012,7 +4588,7 @@ A process that bypasses the MCP route can read the server's broker secret and
 send its own request through the session's broker, which attaches the session
 credential. Against such a process, `approval` and `denied` on a read-tier read
 bind nothing. The binding enforcement is the credential's absence, which is why
-QuickBooks and WordPress.com hold none. So:
+QuickBooks, WordPress.com and DocuSign hold none (DocuSign: operator decision (a), _Approved 2026-12-01 by ZK (DocuSign session credential)._ This wording is agent-proposed, `approval: pending`; built in M6 S3b.) So:
 
 The gateway enforces the read policy of a connector whose session credential
 is bound, and the launch withholds that credential when nothing needs it:
@@ -4072,6 +4648,218 @@ call to the server of its own, as APR-AREQ9 requires. The uploads change
 nothing about the limit § Credential withholding records: the agent's uid
 writes the log, so a hostile agent can alter a record before it is
 uploaded.
+
+### Amounts in minor units and other currencies
+
+> **Status:** ✓ decision DI6 of Drop-In Gated Executors, written by the owner of this
+> section and extended with the conversion setting. _Approved 2026-12-01 by ZK (drop-in package)._
+
+A vendor's own API, command-line tool and MCP server state money as an
+integer of the currency's minor unit with a currency code (a refund of
+`1999` with `currency = "eur"`). `amount_field` is a JSON number in USD
+([Approval Proposals](#approval-proposals)). A `write_gated_tools` rule may
+state its amount in the vendor's form instead:
+
+```toml
+{ tool = "acme.refunds.create", capability = "payments.refund", amount_field = "$.amount", amount = { unit = "minor", currency_field = "$.currency" }, artifact_dir = "departments/finance/outbox/refunds" }
+```
+
+1. **The declaration.** `amount` has `unit`, `major` or `minor`, and exactly
+   one of `currency`, a fixed ISO 4217 code, and `currency_field`, a field path
+   with the grammar of `amount_field`. A rule with `amount_field` and no
+   `amount` keeps today's meaning, `unit = "major"` and `currency = "USD"`, so
+   no built-in manifest changes. A rule with `amount` takes the amount fields
+   as a rule with `amount_field` does (§ The connector entries of the
+   registry). The unit and the currency are the operation's, declared once on
+   its rule; where one operation is reached through several surfaces whose
+   arguments differ, each surface's map entry gives only the path of its
+   amount and currency (§ Drop-In Gated Executors).
+2. **The step's amount.** The server turns the amount into an integer number
+   of the currency's minor units, as APR-AREQ4's `maxPerStepMinor` is stated:
+   a `major` amount is multiplied by ten to the currency's ISO 4217 exponent
+   (USD 2, JPY 0, KWD 3) and must then be a whole number; a `minor` amount
+   must be a JSON integer, or a string of ASCII digits in a form body. The
+   currency is upper-cased and must be a three-letter code of the server's
+   ISO 4217 table. An amount over 10^12 major units, a missing or unknown
+   currency, or an amount that is not such an integer refuses the call, and
+   nothing is held or recorded, as § Approval Proposals refuses a bad amount.
+3. **A vendor's own exponent.** A vendor that departs from ISO 4217 for a
+   currency (it takes two decimal places where the standard has none) states
+   it on the rule, `minor_exponent = { HUF = 2 }`, and the server converts the
+   vendor's minor units to the standard's before anything compares them.
+   Without the entry, the standard's exponent applies.
+4. **No conversion between currencies by default** (APR-AREQ9; item 6 for the setting that changes it). `maxPerStepMinor`,
+   `periodCap` and `currency` of a workspace entry, a session grant and the
+   organization cap apply to a step only when their currency is the step's.
+   A step in another currency is outside them, so that entry or grant does not
+   settle it, and it goes to a person. The organization cap's period counter
+   counts each currency apart, and a step a person approves is counted in its own
+   currency.
+5. **Routing.** A spend envelope states USD (`MonthlyUsd`), so it never
+   covers an amount in another currency. Such a proposal is routed to the
+   **last level** of its chain, whose people decide it without an envelope
+   check, and the route records `routing.outcome = currency_not_enveloped`.
+   The alternative, `envelope_exhausted` (nobody may approve it until
+   envelopes state currencies, a change of
+   [Organizational Context](Organizational-Context.md)), would leave every
+   such call undecidable.
+
+6. **Optional conversion** (`connectors.currency_conversion = "on"`, with
+   `connectors.currency_rate_source`; [Configuration knobs](#configuration-knobs)).
+   The server converts a step's minor-unit amount into the currency of each limit,
+   grant, cap or envelope it is compared with (USD for a spend envelope), at the
+   rate the source gives for the step's time, rounding **up** so a conversion never
+   makes a step look smaller. The rate, its source and its time are recorded on the
+   proposal beside the amount, and the organization cap's period counter counts the
+   converted amount in the cap's currency. The rate is the one in force when the policy evaluates the step, and again at
+   `runs_at` for a windowed write (the later one decides); a rate stamped in the future
+   is unavailable. A converted step is checked against, and debits, the spend envelope
+   at its converted USD amount and is routed as any step. A rate that is unavailable or
+   older than `max_age_seconds` leaves the step unconverted, and items 4 and 5 apply to it. The
+   source is the organization's, never an Extension's or the agent's. With the
+   setting `off`, which is the default, nothing in this section changes.
+
+The situation each choice leaves:
+
+- **The finance approver** sees a euro refund at the top of the chain until a
+  workspace administrator writes euro limits; a lower level never decides it,
+  because no envelope of theirs can say how much it is.
+- **The workspace administrator** writes limits once per currency they want
+  settled by the policy.
+- **The agent** sees no difference.
+- Converting at a market rate by default would let a limit settle an amount that
+  nobody priced when the limit was written, and would put a rate source in the
+  executor's trust base; APR-AREQ9 refuses it, which is why conversion is a setting
+  an administrator switches on and names the source of (item 6).
+
+### Approval per scope
+
+> **Status:** ✓ decision DI7 of Drop-In Gated Executors, on the operator's ruling that
+> a per-scope approval value exists. _Approved 2026-12-01 by ZK (drop-in package)._
+
+An `approval` effect means a person decides **each call**, and every
+existing entry keeps that meaning. A workspace entry whose effect is
+`approval` may add `approvalScope = "grant"`; absent, it is `"call"`.
+
+- **`"call"`**: as today. Each held call is a proposal a person decides, unless
+  the approver chooses wider within the entry's ceiling ([The approver chooses
+  the scope](#the-approver-chooses-the-scope)).
+- **`"grant"`**: a person may answer a held call, or an access request of the
+  agent (Drop-In Gated Executors (a section approved 2026-12-01), the session
+  grant), with a **session capability grant** (APR-AREQ4, APR-AREQ9 item 4)
+  instead of a decision on the one call. The grant names the entry's
+  capability, or a member of it, with limits, an expiry no later than the
+  session's end and a cancel window. Calls the grant covers are then settled
+  by it as the generic layer already says: announced, after the cancel window,
+  and audited as uses of the grant. The person who grants must hold every
+  capability the grant reaches, as for any grant.
+
+The value is a property of the entry, not a fourth effect, because the
+effect a call resolves to is still `approval`, and `resolve_effect`, the
+strictest-effect rule, the organization cap and the gateway's copy do not
+change. A session grant can already cover a held call today; the value
+is the **default answer** a person is offered for the capability and whether
+an access request may ask for it. With `"call"`, an access request that reaches
+the capability is answered by holding its calls one by one, unless the approver
+chooses a wider answer within the ceiling.
+
+- **The ceiling** ([The approver chooses the scope](#the-approver-chooses-the-scope)) is a second key, `approvalCeiling`; the organization cap lowers it, as the
+  next item says for `approvalScope`.
+- **The organization cap** may state `approvalScope = "call"` on a key, and a
+  workspace entry under it may then not state `"grant"` (`400`).
+- **No existing setting changes.** `standard` and the other presets state no
+  `approvalScope`, so every existing capability stays per call until an administrator
+  writes `"grant"`. The default of a **new** setting is the operator's DI7 ruling: per
+  scope for reads and ordinary writes and per call for money, sends, publishes and
+  deletions, which maps to the classes as per scope for `read`, `local`, `draft` and
+  `record`, and per call for `outward`, `spend` and `binding`.
+- **A tightening ends it.** A change that makes a capability `denied`, or
+  removes `"grant"`, revokes the session grants it issued for that capability,
+  as "When the store changes" (§ Capability sets) applies a tightening at
+  once.
+
+### The approver chooses the scope
+
+> **Status:** ✓ Amendment to decision DI7, on the operator's ruling of
+> 2026-12-01 (relayed by fm-mgr). _Approved 2026-12-01 by ZK (DI9)._ The
+> execution-profile route of **Always** uses the Execution Profiles amendment (below), approved without expiry.
+
+The approval screen offers these answers to a held call or an access request:
+
+| Answer                                | What it does                                                                                                                                  |
+| ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Approve**                           | Decides this call only (`"call"`).                                                                                                            |
+| **Approve during session**            | Issues the session capability grant of [Approval per scope](#approval-per-scope) (`"grant"`): the calls it covers run until the session ends. |
+| **Always** (a dropdown on the button) | Stores a standing approval in the execution profile or the workspace policy (below).                                                          |
+| **Deny**                              | As today.                                                                                                                                     |
+
+**Policy sets the default and the ceiling; the approver chooses within them.**
+The `approvalScope` of an entry (DI7) is the **default**: the answer the screen
+offers first. An entry may also state `approvalCeiling`, `"call"` or `"grant"`,
+the widest answer the approver may choose.
+
+- **Absent, the ceiling is the default**, so no existing setting changes: a
+  capability that is per call today offers only **Approve**. An entry that states
+  a ceiling narrower than its default (`approvalScope = "grant"` with
+  `approvalCeiling = "call"`, both stated) is refused with `400`. A ceiling set by
+  the cap on an entry that states no default lowers the default with it: the
+  effective default is the narrower of the two.
+- The approver may always choose **narrower** than the default. Choosing wider
+  than the default (an entry that is per call by default with
+  `approvalCeiling = "grant"`) is the approver's decision for that one answer and
+  changes no policy.
+- **The cap lowers ceilings.** A cap that states `approvalScope = "call"` or
+  `approvalCeiling = "call"` on a key makes the ceiling of every entry under it
+  `"call"`, whether or not the entry states one, and an entry under it may not
+  state `"grant"` for either key (`400`). The strictest of the layers wins.
+- **A new setting's ceiling is its default** (DI7, the more restrictive of the
+  action's tag and the capability's class): per scope for `read` and `write`,
+  per call for `money`, `send`, `publish`, `delete`, `admin`, and the classes
+  `outward`, `spend` and `binding`. So until an administrator writes `approvalCeiling = "grant"`, an
+  approver cannot widen a `send` capability to a session. This restricts the
+  ruling's "may choose a wider scope" to what the policy opens (agent-proposed,
+  approved with DI9). Writing the ceiling is a policy edit that needs `org.change`.
+- On Path B the chosen answer decides the entry the broker issues: **Approve**
+  releases the one held call, **Approve during session** issues the `allow`
+  entries of the grant, with the cancel window of the grant. The audit trail
+  records the answer and the ceiling it was chosen under.
+- The approver of **Approve during session** holds every capability the grant
+  reaches (APR-AREQ4), as DI7 already says.
+
+**Always stores a standing approval.** It is **Approve during session** for every
+later session that the profile or the policy covers: a record of the capability,
+the scope entries and limits approved, with **no expiry**: it lasts until someone
+removes it. It
+changes no effect and no ceiling. At each launch the standing approval is
+issued as a session grant, **inside the ceiling of that moment**, and is dropped,
+with a note to the operator, if the ceiling no longer allows it. **Always is
+offered only where the ceiling is `"grant"`**, and each place only where the
+approver may write there:
+
+- **The workspace policy**: the standing approval is stored on the entry of the
+  capability (`standing`). The approver needs `org.change` and presents the
+  person credential, as for every write of the capability policy, and the screen
+  shows the `preview` of the change first.
+- **The execution profile** ([Execution Profiles](Execution-Profiles.md#standing-approvals),
+  _Approved 2026-12-01 by ZK (standing approvals, without expiry)._): the standing approval is added to the profile's
+  `standing-approvals` grant, which any other contributor that sets it narrows and
+  only the ceiling at launch authorizes.
+  A change is a new revision that applies to launches resolving the profile live or
+  through a binding re-pinned to it (a running session keeps its revision), under
+  the merge and launch rules of that section. The approver needs the permission that
+  publishing a revision already needs, the permission to manage the team's
+  resources.
+
+An approver without the right sees the option disabled with the reason. A standing
+approval is audited like every policy change, with the capabilities whose effective
+effect it moved. **Always is not offered** for an action tagged `money`, `send`, `publish`,
+`delete` or `admin`, for a capability of class `outward`, `spend` or `binding`,
+or for a `hold` entry, as `AllowPersist{User}` is not (approved with DI9). It is
+refused when **any** action or scope entry the standing approval would store
+carries one of those tags, so a bundle that mixes a `read` with a `send` gets
+none, and the check runs again at each launch. For those the administrator edits
+the policy deliberately in Settings → Capability policy. A tightening ends a standing
+approval at once, as "Approval per scope" says.
 
 ### Every connector call has a session
 
@@ -4202,14 +4990,16 @@ narrow with a capability profile (APR-AREQ4).
 `tier:write_gated = approval`. With the tiers above, every connector operation
 does under it what it does today:
 
-| Operation                                                                   | Today                                                 | Under `standard`                                                                       |
-| --------------------------------------------------------------------------- | ----------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| a `read_only_tools` tool                                                    | runs without a person (Read-Only Default, item 1)     | `unattended`, forwarded                                                                |
-| a `write_gated_tools` tool, the QuickBooks and WordPress.com reads included | held for a person (item 2; options 4 and 2)           | `approval`, held                                                                       |
-| a forbidden or unclassified tool                                            | refused (item 3)                                      | refused, with no lookup                                                                |
-| a webhook dispatch                                                          | decision L: dispatched (not built)                    | `unattended`, dispatched                                                               |
-| a poll of a read-tier tool                                                  | decision N: run (not built)                           | `unattended`, run through the executor                                                 |
-| the QuickBooks poll                                                         | not declarable (decision N requires a read-tier tool) | `approval`: one held proposal per occurrence, until an admin sets its `trigger` effect |
+| Operation                                                                             | Today                                                                | Under `standard`                                                                       |
+| ------------------------------------------------------------------------------------- | -------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| a `read_only_tools` tool                                                              | runs without a person (Read-Only Default, item 1)                    | `unattended`, forwarded                                                                |
+| a `write_gated_tools` tool, the QuickBooks, WordPress.com and DocuSign reads included | held for a person (item 2; options 4 and 2; DocuSign's decision (a)) | `approval`, held                                                                       |
+| a forbidden or unclassified tool                                                      | refused (item 3)                                                     | refused, with no lookup                                                                |
+| a webhook dispatch                                                                    | decision L: dispatched (not built)                                   | `unattended`, dispatched                                                               |
+| a poll of a read-tier tool                                                            | decision N: run (not built)                                          | `unattended`, run through the executor                                                 |
+| the QuickBooks poll                                                                   | not declarable (decision N requires a read-tier tool)                | `approval`: one held proposal per occurrence, until an admin sets its `trigger` effect |
+
+The DocuSign read in the second row: operator decision (a), _Approved 2026-12-01 by ZK (DocuSign session credential)._ This wording is agent-proposed, `approval: pending`; built in M6 S3b.
 
 The last row is the only new behaviour, and it applies only once GW8 exists. An
 admin who wants the QuickBooks poll to run alone sets
@@ -4682,6 +5472,11 @@ only a drafting bundle cannot approve `wordpress.posts.publish`.
 
 - The eight O tools enter the write tier with the capabilities above,
   `gdocs.suggestions.create` only once its request is settled (next item).
+  _(M6 S0c amendment, agent-proposed, `approval: pending`: its request is
+  specified, and the operator's answer adds a ninth tool,
+  `gdocs.documents.edit` under `docs.edit`, escalated to `docs.edit.legal`
+  on `$.folder_ids` in `legal_folder_ids`, which takes `folder_ids` and is
+  walked in the same way.)_
   `gdocs.suggestions.create` and `gdocs.comments.reply` (`docs.suggest`,
   escalated to `docs.suggest.legal` on `$.folder_ids` in `legal_folder_ids`)
   take `folder_ids`, the document's ancestor folders up to its drive's root,
@@ -4694,7 +5489,10 @@ only a drafting bundle cannot approve `wordpress.posts.publish`.
   no tier until the operator answers "What `gdocs.suggestions.create`
   sends" in § Legal and knowledge connector handlers, which specifies the
   other seven tools' requests, results and executor credentials (M6,
-  agent-proposed, pending).
+  agent-proposed, pending). _(M6 S0c amendment, agent-proposed,
+  `approval: pending`: that subsection now specifies
+  `gdocs.suggestions.create` and `gdocs.documents.edit`, and both stay in
+  no tier until their write functions are built.)_
 - The reads `docs.read` (under `legal.approve`), `knowledge.read` (under
   `publication.approve`) and `contracts.read`, and the local
   `contracts.diff`. `docs.suggest` and `knowledge.write` are under
@@ -4818,6 +5616,1129 @@ operator approved the section once these were folded in:
    `publication.approve`" for every write. It stays until the M6 change
    replaces it.
 
+## Drop-In Gated Executors
+
+> **Status:** ✓ Approved 2026-12-01 as a revision of this specification.
+> _Approved 2026-12-01 by ZK (drop-in package)._ Nothing here is built. It rests on the operator's
+> design directive of 2026-12-01, which this section paraphrases: agents know
+> the existing APIs, protocols and command-line tools of the services they
+> work with, and know nothing of a custom gated executor, so the design
+> should rely on drop-in replacements of those APIs and tools that add the
+> gate-keeping before the request reaches the original; the system must be
+> extensible to new services; such gated executors must be distributable as
+> Agent Harbor Extensions; and wrapping an upstream MCP server is acceptable,
+> though an agent may still reach for CLI tools, so a drop-in replacement is
+> always desirable when its development cost is not too high.
+> Vendor and tool names in this section (Stripe, `gh`, `curl`, AWS) are
+> examples of the kinds of service and client it covers, not a list of
+> supported products.
+> The plan is milestones M9 to M16 in the
+> [plan file](../milestones/2026-10-22-Department-SaaS-Connectors.milestones.org).
+
+### Why: the agent already knows the vendor's surface
+
+Today an agent sees a connector only as custom MCP tools (`stripe.refunds.create`)
+served by [`ah-mcp-connector`](#the-connector-server-ah-mcp-connector), and the
+consent gate is the stdio [gateway](#the-interceptor) in front of that server.
+A model has seen the vendor's real HTTP API, SDK and command-line tool many
+times and has never seen these tool names. Given only the custom tools it
+reaches for `curl`, the SDK or the CLI instead, which today find no
+credential and fail. The fix is not to teach the agent a new surface but to
+put the gate where the vendor's own surface already passes.
+
+Four surfaces, in order of preference (a drop-in replacement is always
+desirable when its cost is not too high):
+
+| #   | Surface                  | What the agent runs                                                  | Where the gate sits                              |
+| --- | ------------------------ | -------------------------------------------------------------------- | ------------------------------------------------ |
+| 1   | **HTTP gate**            | the vendor's real SDK, `curl` or CLI, against the vendor's real host | the session's egress broker, outside the sandbox |
+| 2   | **CLI drop-in**          | the vendor's real CLI under surface 1, or a same-named shim          | surface 1; or a gate service the shim calls      |
+| 3   | **Wrapped upstream MCP** | the vendor's own MCP server, under its own tool names                | the connector gateway, with a tool map           |
+| 4   | Custom MCP connector     | custom tools of `ah-mcp-connector` (today's built-in connectors)     | the connector gateway (unchanged)                |
+
+One Extension may ship several surfaces for the same service. They share the
+operation names and the tiers of its `[connector_policy]`, so a refund is
+held the same way whether the agent used the SDK, the CLI or an MCP tool.
+
+**The centre is dynamic approval.** Every surface exists to do one thing that a
+vendor's credentials rarely can: let a person approve **on demand**, while the agent
+waits, and then let the approved thing happen. It comes in two granularities. An
+**access request** (as `ah agent request-sudo` asks for a privileged command) widens
+the credential the agent's stock tool uses, for a time, and the agent then works with
+no per-call gate. A **held request** (the `428` exchange) is one individual action,
+approved on demand and run once, for what no scope can express: a payment, a send, a
+deletion. Both are decided by an operator, in structured terms, and neither needs the
+agent to learn anything but "ask, then retry"; see
+[Credential strategy and dynamic gating](#credential-strategy-and-dynamic-gating).
+
+### What is reused, and what is new
+
+Reused unchanged, because every surface reduces a request to the same
+**gated call**, `(connector, operation, arguments)`, where the operation is a
+tool name of the connector's `[connector_policy]`:
+
+| Existing machinery                                                                                                             | Reused as                                                                              |
+| ------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------- |
+| The three tiers and "a tool no tier lists fails closed" ([Read-Only Default](#read-only-default-vs-write-gated-tool-policies)) | every surface's classification result; an operation no tier lists is refused           |
+| Capabilities, tiers and effects ([Capabilities and Grant Bundles](#capabilities-and-grant-bundles-for-connector-tool-calls))   | selection, effect (`unattended`, `approval`, `denied`), limits, windows and settlement |
+| Proposals and the proposal store ([Approval Proposals](#approval-proposals))                                                   | the held call, routing, decisions, claims, the effect log and the receipt              |
+| `[[executor_credentials]]` and the call's broker (M7e)                                                                         | the credential an approved call runs with, never the session's                         |
+| The [destination lock](#destination-lock)                                                                                      | every request, held or forwarded, still reaches only the connector's exact hosts       |
+| `shield_patterns` ([Outbound Secret Shielding](#outbound-secret-shielding-for-department-data))                                | unchanged: they run in the session's LLM proxy                                         |
+
+New in this section: the **gate stage** in the egress broker (surface 1), the
+**route, command and tool maps** a manifest carries, the **replayable call**
+a proposal records beside its arguments, two new **executor dispatches**
+(`http-replay` and `cli-exec`) beside the stdio one, the **shim** and its
+installation, the wrapped-server rules, and the manifest rules that let a
+third party ship all of it as an Extension.
+
+### The gated call, common to every surface
+
+1. **Classification maps a request to an operation name.** Each surface has
+   its own map (below), and the map only names the operation. The operation's
+   tier lives in `[connector_policy]` as today (`read_only_tools`,
+   `write_gated_tools`, `forbidden_tools`), so the amount field, the approval
+   category, the artifact directory and the capability registry entries are
+   declared once, whichever surface reaches the operation.
+2. **Arguments are normalized to one JSON object** so `amount_field` (a field
+   path of the restricted form) and the proposal artifact work as they do for
+   an MCP call. HTTP: `{"path": {...captured segments}, "query": {...}, "body":
+<decoded body>}`; CLI: `{"args": {...parsed flags}, "positional": [...]}`;
+   MCP: the tool's `arguments`. A body is decoded as declared (`json`, or
+   `form` with the bracketed nesting of `application/x-www-form-urlencoded`,
+   which some vendors use); a body that does not decode as declared, is not
+   UTF-8 or starts with a byte-order mark is refused. **The request that is
+   classified is the request that is sent.** A duplicate key in a JSON object, a
+   repeated key of a form (outside the declared `[]` array notation) and a
+   repeated query parameter are refused, because two parsers could read them
+   differently; and what the broker forwards or replays is its own canonical
+   re-serialization of the decoded value (the rule the
+   [interceptor](#the-interceptor) states for MCP messages), with the
+   normalized path that matched, never the client's bytes. The one exception
+   is a `multipart` body, which is classified by its route alone (it supplies
+   no `amount_field`) and forwarded as received. The amount is read after
+   decoding and must be a JSON number (a form value, a decimal string of ASCII
+   digits); a missing or non-numeric amount refuses the call, as for an MCP
+   call. The existing `amount_field` is in USD; a rule may state its amount in the vendor's
+   form with `amount = { unit, currency | currency_field, minor_exponent }`, and the
+   server turns it into ISO 4217 minor units as [Amounts in minor units and other
+   currencies](#amounts-in-minor-units-and-other-currencies) says (decision DI6).
+3. **The decision is the gateway's, applied by the broker.** The gate evaluates
+   `evaluate_connector_tool`, then asks the server to hold or settle the call exactly as the gateway
+   does (`POST /api/v1/proposals`), and acts on the answer:
+
+   | Server answer (the `AH-Api-Revision` capability `proposals.policy-settlement`) | HTTP gate                                   | CLI shim                             | Wrapped MCP                            |
+   | ------------------------------------------------------------------------------ | ------------------------------------------- | ------------------------------------ | -------------------------------------- |
+   | forward (a `read_only` call under `unattended`)                                | forwards with the session's read credential | runs the real CLI as the read runner | forwards to the upstream server        |
+   | `proposal_queued`                                                              | the pending response, below                 | the pending message, exit 75         | the `proposal_queued` result, as today |
+   | `proposal_executed`                                                            | the vendor's own recorded response          | the recorded stdout, stderr and exit | the tool's own result                  |
+   | `proposal_executing`, `proposal_scheduled`                                     | the pending response with `runs_at`         | the pending message                  | the result as today                    |
+   | refused (forbidden, unclassified, `denied`)                                    | `403`, the refusal id                       | exit 77, the refusal id              | an MCP tool error                      |
+
+4. **Credential custody is the enforcement, not the network.** A session holds
+   only placeholders (`ah_broker_ref:<service>:<name>`), never a secret. A
+   request that goes around the gate, by another client or another route,
+   carries a placeholder the vendor rejects. So the gate can be a cooperative
+   proxy and still be a boundary, as it is for the MCP route today
+   ([Delivered by M2](#delivered-by-m2-and-what-is-not), item 2). The gate in
+   the broker is stronger than the stdio gateway on one point: the gateway is
+   the agent's own child process and a compromised agent can start the
+   connector's server without it, while the broker runs in the launcher,
+   outside the sandbox. It is still in the launcher's uid; M8 moves only a
+   third-party session's approved calls out of it.
+
+### Surface 1: the HTTP gate
+
+**Reaching it.** The agent, or its tool subprocesses, call the vendor's real
+host with the vendor's real client, through the session's broker (decision
+DI2). On a trusted-local session the launch gives the agent `HTTPS_PROXY` with
+a **gate listener's** proxy secret, the session CA through the variables
+clients read (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `CURL_CA_BUNDLE`,
+`REQUESTS_CA_BUNDLE`), and each credential's placeholder in the variable the
+vendor's client reads through `inject_as`, which the manifest already declares.
+Today only the connector servers get the proxy and the agent does not
+([Delivered by M2](#delivered-by-m2-and-what-is-not), item 1); this section
+gives it to the agent. A sandbox that has the egress
+firewall of [Extensions § Network egress](Extensions.md#network-egress-for-third-party-extensions)
+reaches the gated hosts by **resolver steering** (below) instead, so that no
+client needs a proxy setting, and it is given neither `HTTPS_PROXY` nor the
+gate listener's secret. _Approved 2026-12-01 by ZK (DI2)._ A `CONNECT` to a host no connector binds is
+blind-tunnelled, never inspected and never given a credential, when the
+launch's sandbox leaves the network open (a trusted-local launch with no
+egress firewall); where the sandbox restricts the network, the listener
+refuses it, as it refuses every unbound host today, so it cannot be a way
+around the sandbox's own allowlist.
+
+A broker has three roles, and only the first applies the gate stage:
+
+| Listener                                      | Used by                                              | Gate stage                                                                                                            |
+| --------------------------------------------- | ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| the **gate listener** (new, its own secret)   | the agent and its tool processes; the in-netns relay | applies the route map: forward a read, hold a write, refuse the rest                                                  |
+| the connector servers' listener (today's)     | the connector's and wrapped server's HTTP            | none: the MCP gateway has already classified the call, and the connector's own requests are not the agent's           |
+| a call's broker (M7e, `http-replay`, runners) | an approved call; the mode-S read runner             | none for an approved call (it is the approved path); the read runner's broker forwards only routes of read operations |
+
+Under the proxy environment the gate listener's secret is given to the agent
+and to no connector server (under steering, to the relay alone), so a
+connector server cannot use it to reach the gate stage. **The agent must not
+be able to use the connector servers' listener to skip the gate stage**, which
+needs the connector servers' own secret out of the agent's reach: a connector
+server starts non-dumpable, with no readable `environ`, and receives the secret
+on an inherited descriptor rather than in `HTTPS_PROXY`'s environment value. Today
+the secret is in that environment and a same-uid agent can read it (the issue
+recorded in `issues/2026-11-21-the-connector-broker-proxy-secret-does-not-separate-the-agent-from-its-own-connector-servers.org`),
+so the gate's boundary depends on fixing it, and M10 does. The two listeners have
+two secrets and two ports, and the launch names both to the sandbox.
+
+**Third-party sessions.** A `third_party_no_store` session gets no proxy, no CA,
+no placeholder and no gate listener, because the session holds no connector
+credential at all ([Delivered by M2](#delivered-by-m2-and-what-is-not), item 3
+and the M8 lift conditions): surface 1 and the shim's gate service are refused
+there, and a gated service is reached only as the held calls the gateway sends.
+In every session of that class a `[AH_TKN_<12 hex>]` token in the arguments of a
+call (a path, a query, a body, an `argv` word) refuses it, as the gateway
+refuses it for an MCP call.
+
+**Resolver steering** (restricted Linux sessions; _Approved 2026-12-01 by ZK (DI2)._ The relay design below is approved 2026-12-01 by ZK (drop-in package)). A
+session whose sandbox runs the filtering resolver and the
+deny-by-default ruleset of
+[Extensions § Network egress](Extensions.md#network-egress-for-third-party-extensions)
+reaches a gated host without any proxy setting:
+
+1. **The resolver answers a gated host with the netns's own loopback address**
+   (and still `NXDOMAIN` for every other name outside the allowlist). It
+   answers `AAAA` and `HTTPS`/`SVCB` queries for a gated host with an empty
+   answer (no data), because the latter carry address hints and ECH keys, and a
+   gated host never enters the allowed-IP set, even when the same name is also
+   an MCP host of the session. UDP port 443 is not served, so a client that
+   speaks only HTTP/3 fails closed. The gated hosts are those of the session's
+   gated connectors' `allowed_egress_hosts`; the session CA is installed in the
+   trust variables as above, and the placeholder in the vendor's variable.
+2. **An in-netns relay** (`ah-gate-relay`) listens on that loopback address,
+   port 443. **The launcher spawns it** in the host's user and process
+   namespaces and moves it into the sandbox's network namespace only, never
+   from the sandbox's child, and it binds before the agent starts, so the agent
+   cannot take the port first. For each connection it reads the TLS ClientHello's
+   server name (and nothing else of it; a hello split across records is
+   reassembled up to 16 KiB, under a read deadline and a cap on concurrent
+   connections), normalizes the name by the rules of the
+   [destination lock](#destination-lock), opens a connection to the session's
+   broker at the uplink's host address and the gate listener's port, sends
+   `CONNECT <server name>:443` with the **gate listener's proxy secret**, and,
+   on a `200`, replays the bytes it buffered and splices; any other status
+   closes the connection. A connection with no server name, an IP-literal
+   name, a name that is not a gated host (an encrypted or cover server name
+   included) or a hello that does not parse is closed. The relay terminates no
+   TLS, so the broker alone presents the session CA's leaf and applies the
+   tunnel gate, the destination lock (which also refuses a request whose `Host`
+   names another host than the server name) and the gate stage, as for a proxied
+   client.
+3. **The secret never enters the agent's reach.** The launcher passes it to the
+   relay on an inherited descriptor, never in an argument or the environment.
+   The relay is a process of the host's namespaces, which the agent cannot
+   signal, trace or read, and the sandbox's seccomp profile denies `ptrace`.
+   So an agent in a steered session cannot send the broker a request outside
+   the relay.
+4. **The ruleset admits the relay's uplink and not the agent's.** The relay
+   marks its uplink socket (`SO_MARK`), and the rule that admits the uplink
+   host address for the named ports accepts only marked packets; the agent has
+   no `CAP_NET_ADMIN` and cannot set the mark, the pattern the resolver's own
+   upstream already uses. No address of a gated host is added to the
+   allowed-IP set, so a request to such a host's real address, by IP, is
+   dropped as any other. A network namespace with no uplink leaves the gated
+   hosts unreachable, which fails closed.
+5. **The relay's life is the session's.** A relay that cannot start, or is not
+   ready, aborts the launch, as the resolver does; a relay that dies before the
+   session ends aborts the session. The agent has no other path to a gated
+   host, so a dead relay is a closed gate, not an open one.
+
+A client that cannot use a proxy and a CA bundle (certificate pinning, a
+vendor client with its own trust store, gRPC over HTTP/2: the broker
+negotiates HTTP/1.1 only) cannot reach a gated host, and fails closed rather
+than around the gate, with or without steering. A vendor whose SDK signs
+requests with the secret (a request-signing scheme such as AWS Signature
+Version 4) cannot use a placeholder at all and is out of scope for this
+surface. macOS has no per-host egress primitive (the restricted posture
+clamps the network off and admits the broker's loopback port), so there the
+proxy environment is the only mechanism; Windows is not supported.
+
+**The route map.** An Extension lists the routes of each gated host. A request is
+matched on the validated `CONNECT` host, then:
+
+| Field             | Meaning                                                                                                                                                                                                                                                                                                       |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `host`            | One exact host of `allowed_egress_hosts`; no wildcard.                                                                                                                                                                                                                                                        |
+| `method`          | One method or a list.                                                                                                                                                                                                                                                                                         |
+| `path`            | A pattern: literal segments, `{name}` (one segment, captured), `*` (one segment), `**` (rest, last only).                                                                                                                                                                                                     |
+| `query`           | Optional: parameters that must be present, or equal a value, to select this route.                                                                                                                                                                                                                            |
+| `body_format`     | `json`, `form`, `multipart` or `none`; how `arguments.body` is built.                                                                                                                                                                                                                                         |
+| `body_match`      | Optional JSON pointers and values that select among routes sharing a path (a JSON-RPC style `method` member).                                                                                                                                                                                                 |
+| `read_via_post`   | Optional, default false: allows a non-safe method on a `read_only` operation (rule 4 below).                                                                                                                                                                                                                  |
+| `graphql`         | Optional, default false: the route is a GraphQL endpoint (below).                                                                                                                                                                                                                                             |
+| `failure_when`    | Optional: a JSON pointer whose presence in a `2xx` answer makes it a failed effect (GraphQL `/errors`).                                                                                                                                                                                                       |
+| `operation`       | The operation name this route is.                                                                                                                                                                                                                                                                             |
+| `action`          | The service's **own** name for what this route does (`refunds.create`), as the [Negotiated Access Standard](Negotiated-Access-Standard.md#the-scope-entry) lists it in a scope entry. Required once a service takes Path B.                                                                                   |
+| `risk`            | The route's required [risk tag](Negotiated-Access-Standard.md#the-risk-tag): `read`, `write`, `money`, `send`, `publish`, `delete` or `admin`. Required on every route of a service that takes Path B; a missing or unknown tag is a manifest error. Policy and the approval screen key on it (decision NS4). |
+| `resource`        | A template over the path captures, the query and the body (`customer:{customer}`) naming the resource the request touches; compared with the credential's scope entries.                                                                                                                                      |
+| `idempotency`     | Optional: the header the vendor honours and its value, `"{proposal_id}"` by default (for example `Idempotency-Key`).                                                                                                                                                                                          |
+| `forward_headers` | Header names kept in the replay besides `Content-Type` and `Accept` (a vendor's version header).                                                                                                                                                                                                              |
+| `pending`         | Optional: the vendor-shaped body of the pending response (below).                                                                                                                                                                                                                                             |
+
+The most specific route wins (a literal beats `{name}`, which beats `*`, which
+beats `**`); two routes of the same specificity that can match one request are
+a manifest error, found at load, never at request time.
+
+**Fail-closed rules** (each refusal is a local `403`, with an
+`ah-connector-broker-refusal` id and no body from the vendor, as the broker
+already answers its refusals):
+
+1. **Unmapped.** A request on a gated host that no route matches is refused
+   (`gate_unmapped_route`), whatever its method. A mapped operation that no
+   tier lists is unclassified and refused too.
+2. **Normalization.** The path is normalized once (RFC 3986 section 6): a dot
+   segment, a `%2e`, an encoded slash or backslash, a NUL, a double slash or an
+   invalid percent-encoding in the raw path is refused, never repaired and
+   then matched. Matching is case-sensitive on the path.
+3. **Framing and headers.** The request is parsed strictly: a request with
+   both `Transfer-Encoding` and `Content-Length`, a duplicate `Content-Length`,
+   a `Transfer-Encoding` other than a lone `chunked`, an obsolete line fold, a
+   bare line feed, whitespace before a header's colon, an `Upgrade`
+   (WebSocket) or a `Content-Encoding` on a body is refused. `Expect:
+100-continue` is answered by the broker after classification, so a held
+   request's body is never sent upstream. Any header whose name contains
+   `method`, and a `_method` parameter, is refused unless a route declares it.
+   A body on a `GET`, `HEAD` or `DELETE` is refused unless the route declares a
+   `body_format`, and `HEAD` matches only a route that lists it. What reaches
+   the vendor is an allowlist: the credential's declared header, `Content-Type`,
+   `Accept`, `Accept-Language`, `User-Agent`, the route's `forward_headers` and
+   headers the broker frames itself, for a forwarded read as well as a replay.
+4. **A read must be safe.** A route that maps a method other than `GET`,
+   `HEAD` or `OPTIONS` to a `read_only` operation is a manifest error unless
+   it states `read_via_post = true` (a search endpoint, a GraphQL query), and
+   the Marketplace's audit view marks it ([Distributing](#distributing-gated-executors-as-extensions)).
+5. **Bodies.** A write is classified only after the broker has buffered the
+   whole body, decoded, at most 256 KiB (the proposal limit, which applies to
+   the decoded body here and to the normalized `arguments` in the artifact); a larger one is refused
+   (`gate_body_too_large`). A route with `body_format = "multipart"` is held with its
+   parts' names, types and digests in the artifact, and its raw bytes in the
+   replay, under the same limit. Chunked bodies are de-chunked by the
+   broker, which then sends its own framing, as it does today.
+
+**Closed maps.** A route that carries a `resource` template also declares every query
+parameter, body member and header through which the service selects a resource; a request
+with an undeclared one is refused. A resource named twice (the path and the body) must
+agree. A template that resolves to nothing is in no scope; one that resolves to several
+resources is in scope only if every one is. Resources are named by immutable identifiers
+where the service has them. A GraphQL document or a batch is in scope only if every root
+field or item is inside an `allow` entry, and a resource-scoped entry matches a GraphQL
+field only if its map entry is marked `closed` (its result cannot reach another resource).
+A request no route matches is refused as unmapped (`gate_unmapped_route`), with no hint
+to request access, because more scope cannot fix it.
+
+**GraphQL.** A GraphQL endpoint is one path, so the route map names it
+`graphql = true` and a second table maps root fields:
+
+```toml
+[[gate_graphql]]
+host = "api.example.com"
+path = "/graphql"
+fields = [
+  { type = "query",    field = "invoices",      operation = "example.invoices.list" },
+  { type = "mutation", field = "refundCreate",  operation = "example.refunds.create" },
+]
+```
+
+The gate parses the document with a real GraphQL parser, selects the operation
+the request names (`operationName`; a document with several operations and
+no name is refused), expands fragments, ignores aliases, and takes the **root
+fields of that operation**. Every root field must be mapped, else the request
+is refused. The request's tier is the strictest tier among its root fields, and a
+request with several root fields is held as one proposal (its arguments an
+array in field order) only when none of its operations declares an
+`amount_field`; otherwise it is refused, and the agent sends the fields
+separately. A
+subscription, an unknown directive, an introspection field the table does not
+map, a batch array of operations and a persisted-query request whose hash the
+table does not list (`persisted = [{ sha256 = "...", operation = "..." }]`) are
+refused. The arguments are the field's arguments with the variables resolved
+and inline literals taken as written, so an `amount_field` reads the value the
+vendor will see. A `200` answer whose body has an `errors` member is a failed
+effect (`failure_when = "/errors"`).
+
+**Batch endpoints.** A route that carries several operations in one request (a
+JSON array of calls, a `/batch` endpoint, a JSON-RPC batch) is refused unless the
+manifest declares `[[gate_batches]]`: `items` (a JSONPath to the array), the
+`item_route` each element is classified by, and `max_items` (at most 100). The
+request's tier is the strictest among its items, it is held as one proposal
+that lists them (refused when more than one item's operation declares an
+`amount_field`), and the replay sends the canonical re-serialization. A
+multipart batch is refused in this revision.
+
+**What a held write returns to the waiting client** (decision DI1). A
+request the server holds is not forwarded, and the client gets, at once:
+
+- status `428 Precondition Required` (RFC 6585: the server requires the
+  request to be conditional; here, on approval), not a `2xx`, which an
+  SDK would treat as a success and the agent would report as done, and not a
+  `5xx` or `429`, which SDKs retry with backoff;
+- headers `Ah-Proposal-Id`, and `Retry-After` set to a suggested wait;
+- a JSON body with `proposal_id`, `state: "pending"` and one sentence for the agent:
+  _this request is held for human approval; send the identical request again
+  after it is decided to receive the result_. A route's `pending` member
+  replaces the body with the vendor's own error shape (`{"error": {"type": ..., "message": ...}}`
+  for Stripe) so the SDK's error parser puts the sentence in its exception.
+
+A short bounded wait is allowed before that answer: `hold_wait_seconds` (a
+session setting, default `0`, at most `25`) keeps the connection open that
+long for a decision, so an approver who is already looking can release the
+request without the agent retrying. It never exceeds a client's usual timeout
+and it holds no unbounded connection.
+
+**Retry collects the result; the effect happens once.** The approval runs
+the recorded request once through the executor (below). The request
+fingerprint is the SHA-256 of the method, host, normalized path, sorted query,
+`Content-Type`, the values of the route's `forward_headers`, the header named by its
+`idempotency` member if the agent sent one, and the canonical body. Only a call the server recorded as a proposal has one (a held call, or a write settled by policy): a read forwarded under `unattended` is never replayed. When the same session sends a request with the fingerprint
+of one of its proposals:
+
+| Proposal state                        | Answer                                                                                                                    |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| pending                               | the pending response again; no second proposal                                                                            |
+| executed                              | the vendor's recorded status, safe headers and body, with `Ah-Replayed-Proposal: prop_...`; nothing is sent to the vendor |
+| failed (not retryable), rejected      | `403` with the decision's reason and no vendor call, until the record expires; the agent may then propose it again        |
+| failed, retryable (`dispatch_failed`) | the pending response; approving again sends ([Execution](#approval-proposals))                                            |
+| ambiguous, executing                  | the pending response; the effect is not re-sent ([Execution](#approval-proposals))                                        |
+| scheduled (a cancel window)           | the pending response with `runs_at`                                                                                       |
+| cancelled                             | `403` with the reason, as a rejection                                                                                     |
+| expired (24 hours after the decision) | treated as a new request                                                                                                  |
+
+The client's retry is therefore the natural "poll", and a client that never
+retries loses nothing: the approval already performed the call. A request that
+differs in any byte is a new proposal. An agent that changes an amount to dodge an
+approval gets a new proposal for the new amount; it cannot reuse an approval
+for another request, and one session cannot obtain another's answer, because
+the lookup is by session and fingerprint. Consequences stated: a deliberately
+repeated identical write after it executed returns the recorded result and
+does not run again (to run it again the agent changes something the vendor
+treats as a new request, such as its idempotency key, and gets a new
+proposal); SDKs do not retry a `428`, so a script that re-runs with a fresh
+nonce makes a new proposal each run, which is why a session holds at most 20
+pending proposals from the gate (`gate_too_many_pending`).
+
+**The executor's `http-replay` dispatch.** A fourth dispatch of the shared
+operation executor (beside the registered integration action, the stdio server
+and `cli-exec`, below) replays the recorded request. "An approval whose tool has
+neither a registered action nor a stdio server is refused (`422`)"
+([Execution](#approval-proposals)) gains the exception of an operation that a
+route, command or tool map of its Extension reaches. It starts the call's broker as M7e does,
+binding only the `[[executor_credentials]]` of the call's write tier (the
+session credentials for a held read, operator option (a)), writes the recorded
+method, path, query, allowlisted headers and body through the same destination
+lock and substitution as any request, adds the route's idempotency header
+(`{proposal_id}`), and records the vendor's status, headers (a safe list) and
+body, at most 1 MiB, in the proposal's receipt. No third-party code runs, so no
+sandbox is started. The outcome table of
+[Execution](#approval-proposals) applies unchanged: a `2xx` is
+`effect_performed`; another status the vendor answered is `execution_failed`,
+not retryable, and so is a `2xx` whose body matches the route's `failure_when`
+(the rule of [Execution](#approval-proposals) for a tool failure inside a
+`2xx`); no connection is `dispatch_failed`; a lost answer or a `502`, `503`,
+`504` is recovered or `ambiguous` and never re-sent. The recovery re-send
+(at most three) applies only when the rule has `idempotent = true` and the
+route carries an `idempotency` header; otherwise a lost answer is `ambiguous`.
+The receipt of an HTTP call holds the status, the safe headers and the body (or
+its digest), where a JSON-RPC receipt holds the answer: the receipt shapes of
+[Execution](#approval-proposals) gain this one. A recorded body
+over the limit is stored as its digest with the first 1 MiB, and a replay of it
+answers `502 gate_response_too_large` with the vendor's status in a header.
+
+**Substituting the placeholder.** The vendor's client puts the credential in a
+header value, in three shapes the broker must read: `Authorization: Bearer <p>`,
+a named header (`X-Api-Key: <p>`), and `Authorization: Basic base64(<p>:)` (a
+scheme some vendors use). The credential's `auth` field (`bearer`,
+`header:<name>` or `basic`) tells the broker which, and only that header is
+read. For `basic` the broker decodes the value with strict base64 (RFC 4648
+section 4, padded), and the decoded text must be exactly the placeholder, a
+colon and an empty password; anything else is refused. A placeholder in a query
+string, a body or any other header stays refused ([destination
+lock](#destination-lock), rule 3): a vendor that takes its key in the URL is
+not supported by this surface. The placeholder may carry the vendor's key
+shape so a client that validates a prefix accepts it
+(`placeholder_shape = "key_prefix_{ref}"`, an example, where `{ref}` is the
+usual `ah_broker_ref:...` body unchanged), so the lock's scan for
+`ah_broker_ref:` still finds it in a URL or a body and refuses it there. A
+client that also validates the key's character set is not supported.
+
+### Surface 2: CLI drop-ins
+
+A command-line tool is a client of the vendor's API, so the cheapest drop-in is
+the real tool under surface 1:
+
+- **Mode P, the proxied real CLI** (the default). The real `gh`, `stripe` or
+  `gcloud` runs in the session with the proxy, the CA and the placeholders in
+  the variables it reads (`GH_TOKEN`), and every API call it makes is classified
+  by the route map. No argv classification and no code is needed. The Extension
+  declares the tool in `[[gate_clis]]` (`name`, the environment variables that
+  carry the placeholder, and the trust-store variables the tool honours); a tool
+  that does not honour a proxy or a CA bundle cannot use mode P.
+- **Mode S, the shim.** A tool that cannot be gated at the HTTP layer (it
+  pins certificates, speaks gRPC or SSH, signs requests, or mutates local state
+  that the API call does not show), or that the Extension wants classified
+  before any network use, gets a **shim**: a static client, `ah-gate-shim`,
+  installed under the tool's own name. It sends its `argv`, working directory
+  and the contents of the files it names to the **gate service** of the
+  session (a unix socket the launch mounts into the sandbox, authenticated by the
+  session's proxy secret), which classifies and decides.
+
+**The command map** of mode S:
+
+```toml
+[[gate_clis]]
+name = "stripe"
+mode = "shim"
+global_flags = [{ flag = "--api-key", arity = 1, forbidden = true }, { flag = "-p", arity = 1 }]
+
+[[gate_commands]]
+cli = "stripe"
+argv = ["refunds", "create"]
+operation = "stripe.refunds.create"
+action = "refunds.create"      # Path B: the service's own action name
+risk = "money"                 # Path B: the required risk tag
+resource = "charge:{charge}"   # Path B: a template over the parsed flags
+file_args = []
+```
+
+A command, like a route, names its operation (the amount, the tier and the
+capability are the operation's, in `[connector_policy]`) and, on Path B, the same
+`action`, `risk` and `resource` members as a route.
+
+The classifier matches the leading non-flag words against the trie of `argv`
+entries, skips `global_flags` by their arity, and parses the remaining flags
+against the command's declared flags. It fails closed (exit 77, the refusal id,
+and a stderr line naming the map) on: an unmapped subcommand; a flag the map does
+not declare for that command (unless `allow_unknown_flags = true`); a
+global flag that is `forbidden` (an `--api-key` that would carry another
+credential); an alias or extension subcommand the map does not list; and
+`curl`-like escape hatches the Extension has not mapped (`gh api`, which an
+Extension maps through the HTTP route map or leaves unmapped). `--help`,
+`--version` and shell completion are answered by the shim locally from the
+map, without running the real tool.
+
+**Files.** A tool reads files named in its arguments, and a held write must run
+exactly what was approved. A command's `file_args` list the flags and `@file`
+forms that name files. **The shim reads them, with the agent's own permissions
+and in the agent's own mount view, and sends their contents with the `argv`**
+(at most 256 KiB in total, no symbolic link followed outside the workspace); the
+gate service opens no path the agent names, so it cannot be made to read a
+file the agent could not. The contents are copied into the proposal at hold
+time, and the runner is given the copies, with its `argv` rewritten to them. A
+path the map does not declare is not read by the runner, which sees no
+workspace.
+
+**The runners.** The real binary is never in the agent's sandbox. A **read
+runner** (a read operation under `unattended`) and the approved-call
+executor's `cli-exec` dispatch both start the real CLI in a fresh sandbox, as
+M7e starts a connector's server: a network that reaches the call's broker and
+nothing else, the credential as a placeholder, a private home, the stdout and
+stderr captured (at most 1 MiB each) and returned with the exit status. The
+read runner binds the session credentials, and `cli-exec` the
+`[[executor_credentials]]`. For a CLI whose tool is used in mode S for
+an operation but proxied in mode P for another, the HTTP gate and the shim
+classify independently and may both apply.
+
+**A held command.** The shim exits `75` (`EX_TEMPFAIL`), printing to stderr that the
+command is held (`proposal prop_...`), to be run again after the decision; with a
+`--json` or `-o json` flag it prints a JSON object with the same members
+as the HTTP pending body. Running the identical command again (same `argv`,
+same file contents) is the retry of the table above: it prints the recorded
+stdout and stderr and exits with the recorded status. The fingerprint is over
+the `argv` and the copied files.
+
+**Installing shims in a session.** The launch creates `<isolated home>/.ah/gate-bin/`,
+holding one link per `[[gate_clis]]` entry of mode `shim` named as the tool
+(`gh`, `stripe`), mounts it into the sandbox read-only, and puts it first on the
+agent's `PATH`. The sandbox profile hides the real tool's directory when it
+is private to the Extension (an Extension-shipped binary), and otherwise
+relies on custody: a direct call to the host's `/usr/bin/gh` has no
+credential, because the isolated home holds none of the user's tool state. A shim
+Extension carries the shim's name and digest as a `process.execute` capability
+request ([Extensions § Capability-bearing parts](Extensions.md#capability-bearing-parts-and-grants)).
+
+**Mode S needs custody to mean something.** The shim is a convenience, and the
+boundary is that the session holds no credential. A tool that keeps credentials
+of its own in local state (a login file, a keychain entry) can be run directly,
+past the shim, with those credentials, so a mode-S `[[gate_clis]]` entry must
+declare `no_local_credentials = true`, which the launch checks by giving the
+tool only the isolated home; an entry that cannot say so is mode P or nothing.
+
+### Surface 3: wrapped upstream MCP servers
+
+An Extension may declare a vendor's own MCP server in `[[mcp_servers]]`
+instead of a custom one, and a **tool map** that classifies its tools:
+
+```toml
+[[mcp_servers]]
+name = "stripe-upstream"
+type = "stdio"
+command = "${extension_dir}/bin/vendor-mcp"
+env = { NODE_USE_ENV_PROXY = "1" }
+
+[[gate_mcp_tools]]
+server = "stripe-upstream"
+upstream = "create_refund"
+operation = "stripe.refunds.create"
+action = "refunds.create"      # Path B: the service's own action name
+risk = "money"                 # Path B: the required risk tag
+resource = "charge:{charge}"   # Path B: a template over the tool arguments
+```
+
+The operation's rule in `[connector_policy]` carries the `amount_field`, over
+the arguments the upstream tool takes (`$.amount`).
+
+- **The agent sees the vendor's tool names**, unchanged, so a model that
+  knows the vendor's MCP server uses it as it knows it. The gateway maps the
+  upstream name to the operation internally.
+- **An upstream tool that no `[[gate_mcp_tools]]` entry maps is hidden from
+  `tools/list` and refused when called**, which is the existing rule for an
+  unclassified tool applied to the vendor's own names.
+- **Drift is pinned.** `tools_digest` records the SHA-256 of the upstream's
+  `tools/list` (names and input schemas). When the server answers with a
+  different list, tools whose entry changed or that are new are treated as
+  unmapped until the Extension is updated, and the gateway reports the drift
+  once to the session's owner. Description text is the vendor's and is
+  untrusted content, as a connector's results are today.
+- **A stdio upstream** runs under the existing gateway and the existing M7e
+  executor: held calls become proposals, and an approval starts the same
+  server in the call's sandbox with the executor credential in its declared
+  variable. The upstream's own HTTP client must honour the broker's proxy and CA
+  (`env`, as above for Node's fetch, which ignores `HTTPS_PROXY` otherwise); the
+  command is a file of the Extension's verified payload, digest-pinned, because the
+  call's sandbox reaches no package registry.
+- **A remote `http` or `sse` upstream** is no longer refused. The gateway
+  bridges the agent's stdio to the vendor's streamable-HTTP endpoint through the
+  session's broker, which binds the credential (an OAuth bearer) and locks the
+  destination. A held call is recorded as the JSON-RPC `tools/call` and an
+  approval replays it, which the registered integration-action path of
+  [Execution](#approval-proposals) already does for a streamable-HTTP endpoint;
+  the dispatch binds the executor credential instead of a configured URL header.
+  This changes the rule that a connector declaring an `http` or `sse` server
+  is refused ([The interceptor](#the-interceptor)): it stays for a connector that
+  declares one without a tool map.
+
+An agent that has a wrapped MCP server may still try the vendor's CLI or API,
+which is why an Extension that wants complete cover ships surface 1 for the same
+operations. Surface 3 alone gates only the MCP route.
+
+### The manifest
+
+An Extension with `categories = ["saas-connector", "gated-executor"]` may carry
+the tables below besides its `[connector_policy]`, `[[credentials]]` and
+`[[executor_credentials]]`. `gated-executor` is an addition to `saas-connector`,
+not a replacement: only a `saas-connector` may declare a `[connector_policy]`,
+and the `gate_*` tables name operations of that policy. `gate_schema = 1` names
+the revision.
+
+```toml
+name = "acme-billing"
+version = "1.0.0"
+categories = ["saas-connector", "gated-executor"]
+gate_schema = 1
+
+[[credentials]]
+name = "acme-read-key"
+service = "acme"
+kind = "api_key"
+scopes = ["read"]
+inject_as = { env = "ACME_API_KEY" }
+auth = "bearer"                 # bearer | basic | header:<name>
+
+[[executor_credentials]]
+name = "acme-write-key"
+service = "acme"
+kind = "api_key"
+scopes = ["write"]
+inject_as = { env = "ACME_API_KEY" }
+auth = "bearer"
+
+[connector_policy]
+allowed_egress_hosts = ["api.acme.example"]
+department = "finance"
+read_only_tools = [
+  { tool = "acme.invoices.list", capability = "payments.read" },
+  { tool = "acme.invoices.get", capability = "payments.read" },
+]
+write_gated_tools = [
+  { tool = "acme.refunds.create", capability = "payments.refund", amount_field = "$.body.amount", amount = { unit = "minor", currency_field = "$.body.currency" }, artifact_dir = "departments/finance/outbox/refunds", idempotent = true },
+]
+forbidden_tools = ["acme.account.delete"]
+
+[[gate_routes]]
+host = "api.acme.example"
+method = "GET"
+path = "/v1/invoices"
+operation = "acme.invoices.list"
+
+[[gate_routes]]
+host = "api.acme.example"
+method = "GET"
+path = "/v1/invoices/{id}"
+operation = "acme.invoices.get"
+
+[[gate_routes]]
+host = "api.acme.example"
+method = "POST"
+path = "/v1/refunds"
+body_format = "json"
+operation = "acme.refunds.create"
+idempotency = { header = "Idempotency-Key", value = "{proposal_id}" }
+pending = { content_type = "application/json", body = '{"error":{"message":"{message}"}}' }
+
+[[gate_routes]]
+host = "api.acme.example"
+method = "DELETE"
+path = "/v1/account"
+operation = "acme.account.delete"      # forbidden: refused with the refusal id
+```
+
+A route, command or tool entry carries no tier, no amount, no credential and no
+capability of its own (its `action` and `resource` say what the request is, not what
+is allowed): every one of those is the operation's, in
+`[connector_policy]`, the capability registry and the org policy. A map can only
+say which operation a request is. The `amount` member of a `write_gated_tools` rule (unit, currency or currency field,
+optional minor exponent) is the operation's, as decision DI6 settles it.
+
+**Validation** (added to [Manifest Validation Rules](#manifest-validation-rules);
+`ah-extensions` refuses the manifest, and a Marketplace upload, with the entry
+named):
+
+1. `gate_schema` is present and supported, the Extension's `categories` include
+   both `saas-connector` and `gated-executor` (so the existing rule that only a
+   `saas-connector` declares `[connector_policy]` holds), and an unknown key in a
+   `gate_*` table is refused.
+2. Every `operation` of a map is listed in exactly one tier of
+   `[connector_policy]` (a map entry for an unlisted operation is an error at
+   load, as it would be a refusal at run time). An operation with no entry on a
+   surface is simply unreachable there.
+3. Every route `host` is a member of `allowed_egress_hosts` and an exact host (the shared
+   [egress host rule](#extension-manifest-schema-connector_policy--trigger_adapters)); no
+   wildcard.
+4. Routes of equal specificity that can match one request are refused; a route
+   that maps a non-safe method to a `read_only` operation needs `read_via_post`;
+   a `multipart` route names no operation that declares an `amount_field`.
+5. A gate route, command or tool never names an amount: the operation's rule
+   does (`amount_field`, and the optional `amount`), over
+   the normalized arguments, and the capability registry's limit fields depend
+   on it ([The connector entries of the registry](#the-connector-entries-of-the-registry)).
+6. The credentials a surface uses are declared (`[[credentials]]` for
+   reads and `[[executor_credentials]]` for held writes), each with `auth`; a
+   `placeholder_shape` has exactly one `{ref}`; a mode-S `[[gate_clis]]` entry
+   declares `no_local_credentials = true`.
+7. Counts: at most 2,000 routes, 500 commands and 500 tool entries, so an
+   Extension cannot make the matching cost a denial of service.
+8. **Risk tags agree with tiers.** On a service that takes Path B every route, command
+   and tool entry has a `risk` tag from the seven of the standard; an unknown or missing
+   tag is refused. An operation listed `read_only` has the tag `read` on every entry
+   that reaches it, and an operation of any other tier never has `read`; an operation
+   with an `amount_field` has `money`. A tag is part of the `gate.operations` envelope, so
+   retagging an operation is a change that asks again, and a tag can be tightened by an
+   operator and never loosened below the map's.
+9. **A `resource` template never reads a `multipart` body**, because the gate and the
+   vendor can disagree on the parts. A route whose resource lives there cannot take
+   Path B and stays on the per-call hold, where the whole request is what is approved.
+
+The rules in [Manifest Validation Rules](#manifest-validation-rules) that bind
+categories to tables ("Categories travel with their tables") gain the pair
+`gated-executor` and `gate_*`.
+
+**Capability requests.** The part adapters derive, in the envelope of
+[Extensions](Extensions.md#capability-bearing-parts-and-grants):
+`network.connect` (the routes' and the connector's hosts), `secret.use` (the
+declared credentials by name), `process.execute` (a shim or an
+Extension-shipped CLI or MCP server, by digest) and one new name,
+`gate.operations`, whose scope is the canonical set of
+`(operation, tier, capability, read_via_post, action, risk, resource)` the maps reach. A wrapped
+`[[mcp_servers]]` entry is already a capability-bearing part. A route-only
+Extension has no code-bearing part, which the Marketplace shows as such, though
+it still requests credentials and egress. _(`gate.operations` is a name added
+to the request registry of Extensions.md, approved 2026-12-01 by ZK (drop-in package).)_
+
+### Distributing gated executors as Extensions
+
+Today the connector set is compiled into `ah-mcp-connector`, so a new service
+needs a new release of Agent Harbor. A route-only Extension needs none: surface 1
+is data. A third party ships a gated executor for a service as an Extension in the
+Marketplace ([Extensions Marketplace](Extensions.md#extensions-marketplace)):
+signed, versioned and content-addressed, with these additions:
+
+- **The maps are the audit surface.** The listing and the install dialog render
+  the routes, commands and tools as three lists (reads, held writes,
+  forbidden), with the hosts, the credentials, the `read_via_post` and
+  `process.execute` marks, and for each operation the capability it names and the
+  effect that capability has under each preset (a hostile map cannot hide behind
+  a permissive capability), computed from the manifest and not from the
+  publisher's text.
+- **A widening update asks again.** Routes and tiers are in the capability
+  envelope, through `gate.operations`, so the existing per-plugin update
+  authorization ([Extensions](Extensions.md#per-plugin-update-authorization))
+  decides: a new host, a route moved to a more permissive tier, a new
+  `read_via_post`, a new credential scope or a new binary digest changes the
+  envelope, and `auto-update-only-with-the-same-capabilities` reviews it, as it
+  reviews a narrowing. This section adds no update policy of its own.
+- **The org ceiling applies.** An organization denies an Extension, a host or a
+  capability as for any Extension, and the capability model's presets, effects and
+  limits apply to a third party's operations because the operations are registry
+  entries ([The connector entries of the registry](#the-connector-entries-of-the-registry)).
+- **Names.** An operation's first segment is its family. A built-in family
+  (`stripe`, `quickbooks`, ...) is reserved to the built-in Extension of that
+  name; a family another Extension has declared is reserved to that Extension's
+  publisher identity. Any other Extension uses a family it declares and no one
+  else has declared, and an install that would collide is refused (decision
+  DI5; _Approved 2026-12-01 by ZK (DI5)._).
+- **Built-in connectors may adopt maps.** A built-in connector keeps its custom
+  MCP tools and gains route and command maps beside them (Stripe first), so the same
+  operations are reachable by the agent's SDK, its CLI and its MCP tool, and the
+  built-in maps are the first test of the format.
+- **Credentials and OAuth** use the existing `ah credentials add --service` flows
+  and the vault; the Extension declares the service and a sign-in profile
+  only where the service is among the seven with a built-in profile, or ships
+  its own `oauth` profile as data (issuer endpoints, scopes), which an owner
+  reviews like a host.
+
+### Threats the design must answer
+
+| Threat                                                       | Answer                                                                                         |
+| ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
+| A request no route matches                                   | refused; the default for any host the connector binds                                          |
+| Smuggling, dot segments, method override, double framing     | refused before matching (rules 2 and 3)                                                        |
+| An agent edits an approved request to run another            | the fingerprint covers every byte; the executor runs the recorded bytes, not the agent's retry |
+| A hostile map calls a write a read                           | rule 4, the audit view, update authorization, and the org's effect settings                    |
+| A hostile Extension names a built-in family                  | the namespace rule                                                                             |
+| A held write's response lets the agent claim success         | `428`, never a `2xx`; the replay carries a header the agent's runtime can print                |
+| A gate bypassed with another client                          | no credential in the session; the vendor rejects the placeholder                               |
+| A redirect or a URL that carries the credential off the host | unchanged: the destination lock                                                                |
+| An approved replay sends the credential to a redirected host | the executor's broker follows no redirect and applies the same rules                           |
+| One request classified, another sent                         | duplicates refused; the canonical re-serialization is what is sent                             |
+| The pending or replay answer used to read another's result   | lookup by session and fingerprint; the fingerprint covers headers that change the effect       |
+| The shim made to read a file the agent cannot                | the shim reads it in the agent's own view; the gate service opens no agent-named path          |
+| A gate used from a third-party session                       | no gate listener, no placeholder and no proxy there                                            |
+
+### Credential strategy and dynamic gating
+
+The operator's direction (2026-12-01) is that the lightest design is to have each
+service offer granular credentials, to let a **broker** that holds the full
+credential **narrow** it for a session, and to let the agent use the **stock** CLI,
+SDK or API with the narrowed credential and no per-call gate. As long as a service
+does not offer that, **our broker implements it on the service's behalf**. The
+open standard that states this is [Negotiated Access Standard](Negotiated-Access-Standard.md);
+the vendor facts and each connector's path are in the
+[Connector Credential Matrix](Connector-Credential-Matrix.md#distance-to-the-standard).
+This section says how Agent Harbor's gate becomes that broker.
+
+**Two paths, one experience for the agent.**
+
+| Path                   | When                                                                        | The stock tool presents                                         | Enforcement                                                                                                                                                                 |
+| ---------------------- | --------------------------------------------------------------------------- | --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **V**, vendor-narrowed | The vendor can mint a narrower credential by API (the standard's level N3). | A narrowed **vendor** credential, minted per session.           | The vendor.                                                                                                                                                                 |
+| **B**, broker-issued   | Every other vendor.                                                         | A **broker-issued** credential with action and resource scopes. | The broker's gate: it maps each request to a verb and a resource, checks it against the credential's scope entries, and calls the vendor with the full credential it holds. |
+
+**The route maps become the broker's enforcement engine.** A route (and a shim's
+command, and a wrapped server's tool) already names an operation. It also gets an
+`action` (the service's own name), a required `risk` tag and a `resource` template, so the gate can reduce a request to
+"this action on this resource" and compare it with the credential's scope entries:
+
+```toml
+[[gate_routes]]
+host = "api.acme.example"
+method = "POST"
+path = "/v1/customers/{customer}/refunds"
+operation = "acme.refunds.create"
+action = "refunds.create"            # the service's own action name
+risk = "money"                       # the required risk tag: read, write, money, send, publish, delete, admin
+resource = "customer:{customer}"      # a template over the captures, the query and the body
+```
+
+A request inside a scope entry in mode `allow` runs with no per-call gate (the broker
+makes the call with the vendor credential, [below](#credential-strategy-and-dynamic-gating)); inside an entry in mode `hold` it is **held**
+for approval (the `428` exchange above); inside **no** entry it is refused with
+`403` and an `insufficient_scope` challenge naming the missing action and resource and
+how to ask for it. Operations stay what the capability model, the proposals and the
+policies key on. The scope entries are the **session's** grant. Each is derived from a capability and its
+setting, never from the agent's request alone: a capability whose effect for the session
+is `unattended` becomes an `allow` entry; one whose approval setting is **per scope**
+becomes an `allow` entry once an access request for it is approved; one whose setting is
+**per call** (every existing `approval` setting, and the default for `money`, `send`,
+`publish` and `delete`) becomes a `hold` entry, and an access request cannot turn it
+into `allow`: approving the request makes its calls reachable, each still held. A
+request carries no `mode`; the broker sets it from the capability. An entry that would
+cover actions of different tags (a `customers.*` family, a `risks` list) is split per
+action by each action's own default, and the operator sees the split. The approver may
+tighten per scope to per call, never loosen.
+
+**The session grant and the access request are the sudo broker's.** At launch the
+broker narrows each service's credential to the session's pre-approved scope (the
+capabilities that are `unattended` for the session, or named on the launch line). When
+the agent needs more, it asks (`ah agent request-access`, or the standard's request
+endpoint) and **waits, to a bound, for an operator to approve** (then answers `held` and the
+agent asks again), as `ah agent request-sudo` waits for a privileged command ([Sudo Broker](Sandboxing/Sudo-Broker.md)); on approval
+the broker re-issues the session's credential with the wider scope (Path B, a new attenuable token) or mints a wider vendor
+credential (Path V), and the agent **retries the stock command**. The approval uses the
+proposal store, the approver chain and the approval bus; the request shows the actions and their risk tags,
+the resources, the limits and the lifetime in structured form, and the agent's reason
+as its claim.
+
+**Approval has two granularities and a standing answer.** Today an `approval` effect means a person decides
+**each call**, and every existing setting keeps that meaning. **Per scope** is a new,
+explicit value (decision DI7, approved by the operator; text in [Capabilities and Grant Bundles](#capabilities-and-grant-bundles-for-connector-tool-calls)), whose default for a new setting follows the action's risk tag: per scope for `read` and `write`,
+per call for `money`, `send`, `publish` and `delete` (and, agent-proposed, `admin`). The default of a new setting is the more restrictive of its tag's and its capability class's default (per scope for the classes `read`, `local`, `draft` and `record`; per call for `outward`, `spend` and `binding`). The approver may choose a different scope on the screen, within the entry's ceiling ([The approver chooses the scope](#the-approver-chooses-the-scope)). **Per scope is the `approvalScope = "grant"` value of [Approval per scope](#approval-per-scope)**: approving an access request for such a capability issues the session capability grant and, on Path B, the `allow` entries derived from it, with the cancel window of the grant (the capability's by default); a capability set to `"call"` yields `hold` entries. The approver of an access request must hold the right to
+decide every operation the requested scope reaches:
+
+- **per scope**: the operator approves an access request, and the agent then uses the
+  stock tool inside the approved scope until it expires. Suited to reads and ordinary
+  writes the operator is content to enable for a time.
+- **per call**: every request in the scope is held for approval on demand, as now.
+  Suited to money, sends, publishes and deletions, where no scope can say "this one".
+
+**What a credential can and cannot say.** The research behind the matrix found that a
+vendor credential limits **what kind of thing** an agent may touch, almost never
+**whether this particular action may happen now** or up to what amount. That is why
+the per-call hold remains the centre for the actions that move money or cannot be
+undone, and why a broker-issued credential, which can carry a resource and a limit the
+vendor cannot, is the standard's answer for the rest.
+
+**Where the vendors are.** The matrix measures each service against the standard's
+levels (N0 coarse scopes, N1 verb scopes by resource type, N2 pinned to instances below
+the tenant by a person, N3 narrowed by API at run time). Of the 17 services researched,
+**3** are at N3 and take Path V (GitHub, AWS and, provisionally, Google Workspace);
+**5** are at N2 (including GCP, whose narrowing covers one service) and **5** at N1 (the
+vendors have the scopes but not the runtime narrowing); **4** are at N0 (QuickBooks
+Online, WordPress.com, DocuSign, PandaDoc). Of the **14** services of the built-in
+connectors, **1** (provisionally) takes Path V and **13** take Path B. Every service has
+a path: Path B needs nothing from the vendor. These are judgments from the matrix's
+rows, which still hold "not verified" cells, and they are re-derived in M16.
+
+**What Path V costs.** A narrowed vendor credential in the workspace is a real
+credential, so a prompt-injected agent can send it anywhere it can reach. The
+mitigations, all required where they exist: the narrowest actions and resources the
+vendor can express; the shortest lifetime (at most an hour, refreshed by the broker,
+never a refresh credential in the workspace); an egress allowlist to the vendor's
+hosts in a restricted sandbox; the vendor's own network restriction where it has one;
+and, at the end of the session, revocation of what the vendor lets the broker revoke (a
+token; a role, which ends every session of that role) with the lifetime, set to the
+vendor's minimum, as the only bound where it cannot. Path V needs a delivery that can
+be replaced in a running tool (a file or a helper), because an environment variable
+cannot be refreshed. In a trusted-local session
+with an open network the egress mitigation is absent and the operator is told at
+launch. Where the stock tool can be proxied, **Path B is the safer choice** (the
+vendor's credential never enters the sandbox) and Path V is used where it cannot (a
+request-signing scheme such as AWS Signature Version 4, a gRPC client, a certificate
+pinning client).
+
+**Neither path in a third-party session.** A `third_party_no_store` session holds no
+connector credential at all, so neither path is available in it: a broker-issued token is
+under the same refusal as a placeholder, and the session's gated calls are held as
+before.
+
+**An in-scope call follows the capability model's effect.** The scope check is a fast
+pre-check: the scope entries follow the capability policy live (a change that makes a
+capability `denied`, or removes `per scope`, removes its entries at once), and the
+policy is evaluated again on each call, so a token never grants more than the policy
+grants now. A request inside an `allow` entry is settled as
+[What each effect does](#what-each-effect-does-to-a-connector-call) says for an
+`unattended` capability, with the corrections of the owner of that section
+(2026-12-01):
+
+- **A read is forwarded and logged.** It runs with the session `[[credentials]]` and
+  the call goes to the audit log; nothing waits.
+- **A write keeps its cancel window.** It is recorded as a proposal settled by policy,
+  announced, and answered with `428` and `runs_at` (the _scheduled_ row of the table
+  above; the body says the call is scheduled by policy and needs no decision, so an agent
+  does not wait for a person) for the capability's window (APR-AREQ9: `0` for `read` and `local`, `600`
+  seconds otherwise); the identical re-send after `runs_at` collects the result. It runs
+  with the connector's `[[executor_credentials]]`, never in the session. A window of
+  zero runs it at once and the answer is the vendor's response (`proposal_executed`).
+- **Policy is checked again when the window ends.** Limits, `escalate` conditions, the
+  capability's effect and the organization cap are evaluated at `runs_at`; a call the
+  policy no longer settles goes to a person, and one it denies is rejected.
+- **Whether windows are used is a setting** (`connectors.cancel_windows`,
+  [Configuration knobs](#configuration-knobs)).
+
+The tier rule is unchanged. A write never runs in the session: the broker makes the call. A `max_amount` limit is per call;
+a cumulative cap is the capability model's limit. An `allow` write has the same request
+fingerprint as a held one: an identical request of the same session while its record is
+kept (as for a held call, 24 hours after it settles) returns the recorded result and does
+not run again, and the vendor's idempotency key is derived from the fingerprint, so an
+SDK retry after a timeout cannot cause a second effect. To repeat a write on purpose
+the agent changes something the vendor treats as a new request.
+
+**Declaring it.** A connector declares, per capability, what each path needs:
+
+```toml
+[[credential_tiers]]
+capability = "repo.read"
+path = ["V", "B"]                 # strongest-first; the vendor's level and the effect choose
+minter = "github-app"             # Path V: a named minter (built in, or an Extension's, by digest)
+mint = { permissions = { contents = "read" }, resource = "repository", ttl_seconds = 3600 }
+env = { GH_TOKEN = "{credential}" }
+```
+
+A `minter` is a program with a fixed interface (it receives a scope and a lifetime and
+returns a credential and its expiry); it is code, so a third party's minter is a
+`process.execute` capability by digest, like a shim. Path B needs no minter and no
+`[[credential_tiers]]` entry: the route map and `[connector_policy]` are enough.
+
+### Configuration knobs
+
+Three settings of the capability model's configuration layers, each pinnable by the
+organization layer (a workspace layer cannot set a value the organization pinned;
+`400`). They are agent-proposed within the operator's instruction of 2026-12-01 and
+approved with the package.
+
+| Key                               | Values              | Default | Meaning                                                                                                                                                                                                                                                                                                                                                                                                   |
+| --------------------------------- | ------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `connectors.cancel_windows`       | `on`, `off`         | `on`    | `on`: a write the policy settles waits its capability's cancel window and is announced. `off`: every window is treated as zero on the gate and the MCP surface, and a settled write runs at once. The policy check, the limits and the audit are unchanged by it, and a minimum cancel window the organization cap states (APR-AREQ9) still applies. It governs every surface (gate, MCP, shims, Path B). |
+| `connectors.currency_conversion`  | `off`, `on`         | `off`   | `off`: no conversion between currencies (APR-AREQ9). `on`: a step in another currency is converted for the comparison with limits, grants, caps and spend envelopes ([Amounts in minor units and other currencies](#amounts-in-minor-units-and-other-currencies)). Requires the rate source below.                                                                                                        |
+| `connectors.currency_rate_source` | a named rate source | none    | The organization's declared source of exchange rates (a configured provider or a table the organization maintains), with `max_age_seconds`; settable only in the organization layer, never by a workspace. It is part of the trust base, so an Extension and an agent cannot name or supply one. An unavailable or stale rate leaves the step unconverted, so it goes to a person.                        |
+
+### Decisions (drop-in)
+
+The operator ruled on DI1 to DI8 on 2026-12-01; the section as a whole, and
+milestones M9 to M16, are approved as a whole. _Approved 2026-12-01 by ZK (drop-in package)._ Every decision DI1 to DI8 is settled.
+
+- **DI1: what an HTTP client gets while its write waits.** An immediate `428`
+  with the proposal id; the identical re-send collects the result; exactly-once
+  replay; an optional bounded wait of up to 25 seconds. (Rejected: blocking
+  until decided, which times out SDKs and fills the gate with duplicates; a
+  synthetic `202`, which reports success for an effect that has not happened.)
+  _Approved 2026-12-01 by ZK (DI1)._
+- **DI2: how the agent reaches the gate.** Proxy settings on trusted-local
+  sessions, and DNS steering with the in-netns relay on restricted Linux
+  sessions. _Approved 2026-12-01 by ZK (DI2)._ The relay design under "Resolver
+  steering" is approved with the package.
+- **DI3: which surface is built first.** The manifest and the wrapped upstream
+  MCP server, then the HTTP gate. _Approved 2026-12-01 by ZK (DI3)._
+- **DI4: how CLIs are dropped in.** The real CLI runs under the HTTP gate;
+  same-named shims only where a tool cannot be proxied. _Approved 2026-12-01 by
+  ZK (DI4)._
+- **DI5: who may declare a service's family name.** Only the built-in Extension
+  of that name, or the namespace's existing publisher. _Approved 2026-12-01 by
+  ZK (DI5)._
+- **DI7: the granularity of `approval`.** The new explicit **per scope** value is
+  added (an access request widens the session's credential for a time). Its default
+  for a new setting is per scope for actions tagged `read` and `write`, and per call
+  for `money`, `send`, `publish` and `delete`; existing `approval` settings keep their
+  per-call meaning. _Approved 2026-12-01 by ZK (DI7)._ The default for `admin` (per
+  call) is agent-proposed within this ruling.
+- **DI8: the action vocabulary of the maps.** A route, command or tool entry names the
+  service's own action and carries one required risk tag; there is no shared verb set.
+  This is decision NS4 of the standard. _Approved 2026-12-01 by ZK (NS4)._
+- **DI9: who chooses the scope of an approval.** The approver chooses on the screen:
+  **Approve** (this call), **Approve during session**, and an **Always** dropdown
+  that edits the execution profile or the workspace policy and may need the
+  policy-edit right. Policy sets the default and the ceiling (`approvalScope`,
+  `approvalCeiling`); the approver may choose wider within the ceiling. Text:
+  [The approver chooses the scope](#the-approver-chooses-the-scope). The ceiling key,
+  the exclusion of **Always** for the high-risk tags and `hold` entries, and
+  ceiling widening as an `org.change` edit were proposed by the agent and are
+  approved; the new setting's ceiling default and the `standing-approvals`
+  profile field are agent-proposed within this ruling.
+  _Approved 2026-12-01 by ZK (DI9)._ The operator approved the three proposals named in
+  the ruling (the key `approvalCeiling`; no **Always** for `money`, `send`, `publish`,
+  `delete`, `admin` or `hold` entries; widening a ceiling is an `org.change` edit). The
+  Execution Profiles amendment for `standing-approvals` is approved (_Approved 2026-12-01 by ZK (standing approvals, without expiry)._).
+- **DI6: money.** A rule states a vendor's amount as `amount = { unit, currency |
+currency_field, minor_exponent }`; the step's amount is ISO 4217 minor units; limits,
+  grants and caps apply in their own currency, and a call in another currency goes to
+  the last level of its chain; an administrator may switch on conversion with a named
+  rate source (`connectors.currency_conversion`, off by default). Text:
+  [Amounts in minor units and other currencies](#amounts-in-minor-units-and-other-currencies),
+  written by the owner of the capability section, with the conversion setting added
+  here. _Approved 2026-12-01 by ZK (drop-in package)._
+
+### Cost and plan
+
+Estimates are engineer-weeks for a developer who knows the broker, gateway and
+executor code, and exclude review and landing. They are estimates, not commitments.
+
+| Surface or piece                                                                                                                                                                   | Estimate     | Cheapest reuse                                                                        |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ | ------------------------------------------------------------------------------------- |
+| Manifest tables, validation, capability requests (no runtime)                                                                                                                      | 1.5 to 2     | the `[connector_policy]` schema and its validator                                     |
+| Wrapped stdio MCP: tool map, hiding unmapped tools, digest pin, proxy `env`                                                                                                        | 1 to 1.5     | the gateway, the unclassified-tool rule, the M7e executor                             |
+| HTTP gate, REST routes: agent access to the broker, matching, hold and replay, `http-replay`, Basic substitution, Stripe proof                                                     | 5 to 7       | the broker, the destination lock, the proposal store, the effect log                  |
+| GraphQL and batch classification                                                                                                                                                   | 2 to 3       | the HTTP gate's hold and replay                                                       |
+| Resolver steering: filtering-resolver answers, `ah-gate-relay`, its secret handling, tests in a restricted netns                                                                   | 2.5 to 3.5   | the netns resolver and ruleset of Extensions § Network egress                         |
+| CLI mode P (declaration, environment, CA variables), per-CLI conformance                                                                                                           | 1 + 0.5 each | the HTTP gate                                                                         |
+| CLI mode S: shim, gate service, command map, file copies, runners, installation                                                                                                    | 4 to 5       | the M7e sandbox and call broker                                                       |
+| Remote `http` and `sse` upstream MCP bridge and replay dispatch                                                                                                                    | 2 to 3       | the registered-integration-action path                                                |
+| Marketplace audit view, update authorization, namespace rule                                                                                                                       | 2 to 3       | the Extensions Marketplace and per-plugin update authorization                        |
+| Path B, broker-issued scoped credentials: scope entries, the attenuable token, `action`, `risk` and `resource` on maps, the scope check, session grant, `request-access`, ceilings | 6 to 8       | the gate, the proposal store, the Sudo Broker's policy engine, approval bus and audit |
+| Path V, vendor-narrowed credentials: `[[credential_tiers]]`, the minter interface, minters for GitHub, AWS and Google, lineage revocation                                          | 3 to 4       | the vendors' own minting APIs                                                         |
+
+The sum is 30 to 41 engineer-weeks if all of it is built; the first two rows and
+the HTTP gate give the largest part of the benefit for about 7.5 to 10.5 (10 to 14
+with steering).
+
+**Phasing**, cheapest high-value surface first (the milestones are in the plan
+file; decision DI3):
+
+1. **M9: the manifest and wrapped stdio MCP.** The schema, validation and capability
+   requests, and the wrapped-server rules, proven on the vendor's own MCP server of one
+   built-in service.
+2. **M10: the HTTP gate for REST.** The broker's gate stage, the agent's access
+   to it (proxy settings, and resolver steering with the relay), hold, `428` and replay, `http-replay`, Basic and bearer substitution.
+   Proof: a real Stripe SDK call and `curl`, held, approved and collected.
+3. **M11: GraphQL and batch.**
+4. **M12: CLI drop-ins.** Mode P with a conformance table of CLIs, then mode S.
+5. **M13: remote upstream MCP.**
+6. **M14: distribution.** The Marketplace audit view, update authorization,
+   namespace rule and a third-party route-only Extension installed end to end.
+7. **M15: broker-issued scoped credentials and access requests (Path B).** The
+   scope entry, the attenuable token, `action`, `risk` and `resource` on the maps, the scope check,
+   the session grant and `ah agent request-access`, built on the Sudo Broker's
+   machinery. It serves every service, so it comes before Path V.
+8. **M16: vendor-narrowed credentials (Path V).** The minter interface and minters for
+   the services at the standard's level N3 (GitHub, AWS and Google first), and the
+   re-verification of the matrix cells they depend on.
+
+### What this section changes in the rest of this specification
+
+Each is marked at its place as _(Amended by Drop-In Gated Executors,
+approved 2026-12-01 by ZK (drop-in package))_ and takes effect only when this section is approved:
+
+- [The connector server](#the-connector-server-ah-mcp-connector) and the
+  introduction: the connector set need not be compiled in once a service ships as
+  an Extension with maps.
+- [Delivered by M2](#delivered-by-m2-and-what-is-not), item 2: the broker, which
+  serves connector servers only and is "not a general relay", also serves the agent's
+  own traffic through the gate stage, and blind-tunnels unbound hosts only in an
+  open posture.
+- [The interceptor](#the-interceptor): a wrapped connector may declare `http`
+  or `sse` servers.
+- [Extension Manifest Schema](#extension-manifest-schema-connector_policy--trigger_adapters)
+  and [Manifest Validation Rules](#manifest-validation-rules): the `gate_*` tables,
+  `auth` and `placeholder_shape` on credentials, `amount` on a write rule, and the `gated-executor` category.
+- [Approval Proposals](#approval-proposals), "Execution": an approval whose
+  operation a route, command or tool map reaches needs no registered action or
+  stdio server; the receipt of an HTTP call has its own shape; `http-replay` and
+  `cli-exec` are the fourth and fifth dispatches.
+- [Extensions](Extensions.md#capability-bearing-parts-and-grants): the request
+  name `gate.operations`; and
+  [Network egress](Extensions.md#network-egress-for-third-party-extensions): a
+  gated host's name resolves to the netns loopback and the in-netns relay carries
+  the connection to the broker (the tier-3 hop of that section, for gated hosts).
+
+- [What each effect does to a connector call](#what-each-effect-does-to-a-connector-call):
+  the effect also selects the credential tier of
+  [Credential strategy and dynamic gating](#credential-strategy-and-dynamic-gating);
+  no effect or limit changes.
+
+It adds to [Capabilities and Grant Bundles](#capabilities-and-grant-bundles-for-connector-tool-calls)
+one approval value (decision DI7: `per scope`, with a default by risk tag) and the
+`gate.operations` request; operations of a map are registry entries by the existing
+rules. It changes no existing effect, the proposal store's states, or the executor
+credential rule, and an existing `approval` setting keeps its meaning (a person decides
+each call, or the session grant of that section where one exists): it becomes a `hold`
+entry.
+
 ## Catalog of Built-In Department SaaS Connectors
 
 ### 1. Finance & Billing Connectors (`--with finance-suite`)
@@ -4873,8 +6794,13 @@ and O, is in the table of
 [Capabilities and Grant Bundles for Connector Tool Calls](#capabilities-and-grant-bundles-for-connector-tool-calls)
 (approved 2026-11-28 by operator (relayed by fm-mgr)). The legal group's write tools are specified in
 § Legal and knowledge connector handlers, "Write tools" (M6,
-agent-proposed, pending); `gdocs.suggestions.create` waits there on an
-operator question.
+agent-proposed, pending); `gdocs.suggestions.create` waited there on an
+operator question, whose answer adds the direct edit `gdocs.documents.edit`
+under `docs.edit` beside the suggestion (_Approved 2026-12-01 by ZK
+(gdocs.suggestions.create)._; both specified by M6 S0c, agent-proposed,
+`approval: pending`). The Google Docs row's write column, "Propose
+tracked-change replies/suggestions", therefore also covers a direct edit
+where the operator's policy allows one.
 
 ### Department Preset Bundles
 
@@ -4914,8 +6840,10 @@ cannot avoid that, since a preset whose member was removed is refused
 (§ `--with` Selection item 3). The same holds for `legal-suite` since
 Notion's write tier is built (§ Legal and knowledge connector handlers,
 "The write-gated mode"; M6 S1, agent-proposed, pending): one credentialed
-write-gated member is enough to refuse the stack, and the other two join
-it as their write tiers are built.
+write-gated member is enough to refuse the stack. `docusign-pandadoc-legal`
+joins it with its PandaDoc write tier (M6 S2; its DocuSign writes since
+M6 S3a), and `google-workspace-docs`
+once its write tier is built.
 
 ## CLI, REST, and WebUI Surface
 
@@ -5035,7 +6963,7 @@ the built-in of the same name.
 
 ✓ Read-only parts of both, built in M6 (agent-proposed, pending human
 approval). The Marketplace route (`webui/app/src/routes/(app)/marketplace.tsx`)
-has a **Department Connectors** tab beside its Extras tab. It reads the
+has a **Department Connectors** tab beside its Extensions tab. It reads the
 connector and preset catalogs (`GET /api/v1/extensions?category=saas-connector`
 and `?category=department-preset`, [REST: Extensions](REST-Service/API.md#extensions))
 and groups them:
@@ -5230,11 +7158,11 @@ and M6, and the department presets; the triggers are later):
 - OAuth sign-in, the sealed bundle and the broker hand-off: [`crates/ah-cli/src/credentials/service_oauth.rs`](../crates/ah-cli/src/credentials/service_oauth.rs), [`crates/ah-cli/src/credentials/service_credentials.rs`](../crates/ah-cli/src/credentials/service_credentials.rs)
 - Destination lock: [`crates/ah-credential-broker/src/destination.rs`](../crates/ah-credential-broker/src/destination.rs); placeholder substitution and refresh: [`crates/ah-credential-broker/src/relay.rs`](../crates/ah-credential-broker/src/relay.rs)
 - The per-session egress broker (M7c, decision F): [`crates/llm-api-proxy/src/connector_broker.rs`](../crates/llm-api-proxy/src/connector_broker.rs) (`ConnectorEgressBroker`), reusing the CA, leaf certificate and `CONNECT` decision of [`crates/llm-api-proxy/src/mitm.rs`](../crates/llm-api-proxy/src/mitm.rs) (`generate_ca`, `single_ca_server_config`, `decide_connect_with`); its bindings loaded from the vault under each connector credential's declared `service` (decision H) by `broker_bridge::load_connector_bindings` in [`crates/ah-cli/src/credentials/service_credentials.rs`](../crates/ah-cli/src/credentials/service_credentials.rs)
-- The brokered launch (M7d, decisions F and G): the broker's start, CA file and stop in [`crates/ah-cli/src/agent/connector_broker_launch.rs`](../crates/ah-cli/src/agent/connector_broker_launch.rs) (`start_session_connector_broker`); the refusals, the placeholders in each inject target, the proxy and CA in the connectors' server environment and the REST hand-over in [`crates/ah-cli/src/agent/extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs) (`refuse_connectors_before_launch`, `inject_credentials_with`, `give_connector_servers_broker_access`, `apply_handed_off_connectors`); the launch order and the sandbox's port exception in [`crates/ah-cli/src/agent/start.rs`](../crates/ah-cli/src/agent/start.rs) (`start_connector_broker`); the listener's proxy secret in [`crates/llm-api-proxy/src/connector_broker.rs`](../crates/llm-api-proxy/src/connector_broker.rs) (`ProxySecret`); the server's hand-over in [`crates/ah-rest-server/src/extras_consume.rs`](../crates/ah-rest-server/src/extras_consume.rs) (`ConsumedExtras::brokered_connectors`) and [`crates/ah-rest-server/src/executor.rs`](../crates/ah-rest-server/src/executor.rs)
+- The brokered launch (M7d, decisions F and G): the broker's start, CA file and stop in [`crates/ah-cli/src/agent/connector_broker_launch.rs`](../crates/ah-cli/src/agent/connector_broker_launch.rs) (`start_session_connector_broker`); the refusals, the placeholders in each inject target, the proxy and CA in the connectors' server environment and the REST hand-over in [`crates/ah-cli/src/agent/extensions_launch.rs`](../crates/ah-cli/src/agent/extensions_launch.rs) (`refuse_connectors_before_launch`, `inject_credentials_with`, `give_connector_servers_broker_access`, `apply_handed_off_connectors`); the launch order and the sandbox's port exception in [`crates/ah-cli/src/agent/start.rs`](../crates/ah-cli/src/agent/start.rs) (`start_connector_broker`); the listener's proxy secret in [`crates/llm-api-proxy/src/connector_broker.rs`](../crates/llm-api-proxy/src/connector_broker.rs) (`ProxySecret`); the server's hand-over in [`crates/ah-rest-server/src/extensions_consume.rs`](../crates/ah-rest-server/src/extensions_consume.rs) (`ConsumedExtensions::brokered_connectors`) and [`crates/ah-rest-server/src/executor.rs`](../crates/ah-rest-server/src/executor.rs)
 - The stdio executor of approved calls (M7e, decision I) and the executor's write credential: the plan in [`crates/ah-extensions/src/approved_call.rs`](../crates/ah-extensions/src/approved_call.rs) (`plan_approved_call`, `tool_call_request`) and the `[[executor_credentials]]` table and its rules in [`crates/ah-extensions/src/schema.rs`](../crates/ah-extensions/src/schema.rs) (`ExtraManifest::executor_credentials`, `validate_executor_credentials`); the target choice, the session's profile and the outcome rules in [`crates/ah-rest-server/src/handlers/proposals.rs`](../crates/ah-rest-server/src/handlers/proposals.rs) (`execution_target`, `stdio_target`, `perform_stdio`); the MCP exchange and its classification in [`crates/ah-rest-server/src/operation_effects.rs`](../crates/ah-rest-server/src/operation_effects.rs) (`call_stdio_connector`); the sandbox and the call's broker in [`crates/ah-cli/src/extras/connector_call.rs`](../crates/ah-cli/src/extras/connector_call.rs) (`ah extensions connector-call`), over the broker core shared with the session's in [`crates/ah-cli/src/agent/connector_broker_launch.rs`](../crates/ah-cli/src/agent/connector_broker_launch.rs) (`start_connector_broker`)
 - Approved execution by a built-in connector (M4/M5): the approved call and its claim in [`crates/ah-mcp-connector/src/approved.rs`](../crates/ah-mcp-connector/src/approved.rs) (`ApprovedCall`, read from `AH_CONNECTOR_APPROVED_CALL` by `cli::approved_call_from_env`), the marking of the one call in [`crates/ah-mcp-connector/src/server.rs`](../crates/ah-mcp-connector/src/server.rs) (`ToolCall::approved_execution`), each handler's dispatch to its write functions (`write` in each connector module); the plan's key (`ApprovedCallPlan::idempotency_key`, `APPROVED_CALL_ENV`) in [`crates/ah-extensions/src/approved_call.rs`](../crates/ah-extensions/src/approved_call.rs) and the variable set in [`crates/ah-cli/src/extras/connector_call.rs`](../crates/ah-cli/src/extras/connector_call.rs) (`server_environment`); the manifest refusal in [`crates/ah-extensions/src/schema.rs`](../crates/ah-extensions/src/schema.rs); the gateway's removal of the variable from a session's connector server in [`crates/ah-cli/src/extras/gateway.rs`](../crates/ah-cli/src/extras/gateway.rs) (`server_command`)
 - Shield registry and tokenizer: [`crates/ah-active-proxy/src/shield/`](../crates/ah-active-proxy/src/shield/)
-- Live shielding in the session's LLM proxy (M7f): the department walk in [`crates/llm-api-proxy/src/request_shield.rs`](../crates/llm-api-proxy/src/request_shield.rs) (`RequestShieldRuntime::with_department_patterns`), the components built from the launch flags in [`crates/llm-api-proxy/src/shielding_launch.rs`](../crates/llm-api-proxy/src/shielding_launch.rs); the launch's union and refusals in [`crates/ah-cli/src/agent/extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs) (`department_shield_for_launch`) and the wrapper's flags in [`crates/ah-cli/src/agent_launchers.rs`](../crates/ah-cli/src/agent_launchers.rs) (`secret_shielding_launch_args`)
+- Live shielding in the session's LLM proxy (M7f): the department walk in [`crates/llm-api-proxy/src/request_shield.rs`](../crates/llm-api-proxy/src/request_shield.rs) (`RequestShieldRuntime::with_department_patterns`), the components built from the launch flags in [`crates/llm-api-proxy/src/shielding_launch.rs`](../crates/llm-api-proxy/src/shielding_launch.rs); the shared resolution in [`crates/ah-extensions/src/gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs) (`connector_shield_patterns`, `is_handed_off_connector`); the launch's union and refusals in [`crates/ah-cli/src/agent/extensions_launch.rs`](../crates/ah-cli/src/agent/extensions_launch.rs) (`department_shield_for_launch`, `apply_handed_off_connectors`); the REST server's checks and hand-over in [`crates/ah-rest-server/src/extensions_consume.rs`](../crates/ah-rest-server/src/extensions_consume.rs) (`refuse_connector_set_on_server_launch`, `ServerLaunchRoute`) and the wrapper's flags in [`crates/ah-cli/src/agent_launchers.rs`](../crates/ah-cli/src/agent_launchers.rs) (`secret_shielding_launch_args`)
 - Tool-tier decision: [`crates/ah-extensions/src/capability.rs`](../crates/ah-extensions/src/capability.rs) (`evaluate_connector_tool`)
 - Proposals (artifact, approver credential directory, routing, authority, state machine): [`crates/ah-extensions/src/proposal/`](../crates/ah-extensions/src/proposal/); escalation levels: [`crates/ah-org-context/src/lib.rs`](../crates/ah-org-context/src/lib.rs) (`OrgContext::escalation_levels`)
 - The proposal store (both database backends): the tables and their compare-and-swap writes in [`crates/ah-local-db/src/connector_proposals.rs`](../crates/ah-local-db/src/connector_proposals.rs) and migration `20261113000900_connector_proposals`, the state machine over them in [`crates/ah-rest-server/src/proposal_store.rs`](../crates/ah-rest-server/src/proposal_store.rs); the hosted floor in `UNSERVED_TENANT_TABLES` ([`crates/ah-migrate/src/lib.rs`](../crates/ah-migrate/src/lib.rs)) and its boot check ([`crates/ah-rest-server/src/dependencies.rs`](../crates/ah-rest-server/src/dependencies.rs))
@@ -5242,7 +7170,7 @@ and M6, and the department presets; the triggers are later):
 - The connector server framework (M4): [`crates/ah-mcp-connector/`](../crates/ah-mcp-connector/) (`server.rs` the stdio MCP server, `handler.rs` the handler trait, `http.rs` the proxy-aware client, `cli.rs` the command line; `test_support.rs`, built only with `test-hooks`, holds the fixture-replay server and the intercepting proxy fixture)
 - The finance connectors (M4): [`crates/ah-mcp-connector/src/connectors/`](../crates/ah-mcp-connector/src/connectors/) (one module per connector; `normalize.rs` the record shapes); the packages: [`ah-lib/extensions/stripe-finance/`](../ah-lib/extensions/stripe-finance/), [`quickbooks-accounting/`](../ah-lib/extensions/quickbooks-accounting/), [`xero-accounting/`](../ah-lib/extensions/xero-accounting/), [`mercury-brex-treasury/`](../ah-lib/extensions/mercury-brex-treasury/)
 - The marketing and CRM connectors (M5): `hubspot.rs`, `salesforce.rs` (bounded SOQL), `google_analytics.rs` (CTR anomaly detection) and `cms_social.rs` (local preview) in the same directory, with the shared JSON client `JsonApi` in `support.rs`; the packages: [`ah-lib/extensions/hubspot-crm/`](../ah-lib/extensions/hubspot-crm/), [`salesforce-crm/`](../ah-lib/extensions/salesforce-crm/), [`google-analytics-search-console/`](../ah-lib/extensions/google-analytics-search-console/), [`cms-social-publisher/`](../ah-lib/extensions/cms-social-publisher/)
-- The legal and knowledge connectors (M6): `google_workspace.rs` (Docs as Markdown), `notion.rs` (the Markdown mirror, and since M6 S1 the two write functions), `docusign_pandadoc.rs` and `contract_clauses.rs` (the clause diff), with the Markdown rendering in `markdown.rs`; the packages: [`ah-lib/extensions/google-workspace-docs/`](../ah-lib/extensions/google-workspace-docs/), [`notion-knowledge/`](../ah-lib/extensions/notion-knowledge/), [`docusign-pandadoc-legal/`](../ah-lib/extensions/docusign-pandadoc-legal/), and the preset [`legal-suite/`](../ah-lib/extensions/legal-suite/). Built for Notion (M6 S1): its write-gated mode, `notion-write-token` and the write functions `update_page_properties` and `create_database_row` of § Legal and knowledge connector handlers, "Write tools" (agent-proposed, pending). Not built: those of the Google Workspace and PandaDoc/DocuSign tools, which go in the same modules and manifests
+- The legal and knowledge connectors (M6): `google_workspace.rs` (Docs as Markdown), `notion.rs` (the Markdown mirror, and since M6 S1 the two write functions), `docusign_pandadoc.rs` (since M6 S2 also the two PandaDoc write functions, and since M6 S3a the two DocuSign ones) and `contract_clauses.rs` (the clause diff), with the Markdown rendering in `markdown.rs`; the packages: [`ah-lib/extensions/google-workspace-docs/`](../ah-lib/extensions/google-workspace-docs/), [`notion-knowledge/`](../ah-lib/extensions/notion-knowledge/), [`docusign-pandadoc-legal/`](../ah-lib/extensions/docusign-pandadoc-legal/), and the preset [`legal-suite/`](../ah-lib/extensions/legal-suite/). Built for Notion (M6 S1): its write-gated mode, `notion-write-token` and the write functions `update_page_properties` and `create_database_row` of § Legal and knowledge connector handlers, "Write tools" (agent-proposed, pending). Built for PandaDoc (M6 S2): `docusign-pandadoc-legal`'s write-gated mode, `pandadoc-write-oauth` and the write functions `create_document_from_template` and `send_document` in `docusign_pandadoc.rs`. Built for DocuSign (M6 S3a): the two rules and the write functions `create_draft_envelope` and `send_envelope` (`draft_envelope_request` and `envelope_path` check the arguments), reachable only over a DocuSign client a test constructs. Not built: those of the Google Workspace tool, which go in the same module and manifest, and `docusign-write-oauth` with DocuSign's move to no session credential (M6 S3b)
 - The finance and marketing presets and their practices (decision K): [`ah-lib/extensions/finance-suite/`](../ah-lib/extensions/finance-suite/), [`marketing-suite/`](../ah-lib/extensions/marketing-suite/), [`accounting-operations/`](../ah-lib/extensions/accounting-operations/) and [`marketing-operations/`](../ah-lib/extensions/marketing-operations/); each practice's skill is a copy of its `ah-lib/skills/` file with the links re-rooted
 - The Department Connector catalog (M6): [`crates/ah-rest-server/src/handlers/connector_catalog.rs`](../crates/ah-rest-server/src/handlers/connector_catalog.rs) (served by `list_extensions` in `workspace_templates.rs`), its wire types in [`crates/ah-rest-api-contract/src/connector_catalog.rs`](../crates/ah-rest-api-contract/src/connector_catalog.rs); the WebUI tab in [`webui/app/src/components/marketplace/DepartmentConnectors.tsx`](../webui/app/src/components/marketplace/DepartmentConnectors.tsx) and `ConnectorProposalCard.tsx`, over the view-models `department-connectors-vm.ts` and `connector-proposal-card-vm.ts` in `webui/app/src/viewmodel/`
 - The credential status (M6, decision R): [`crates/ah-rest-server/src/handlers/connector_credentials.rs`](../crates/ah-rest-server/src/handlers/connector_credentials.rs) (the projection of the session and the executor credentials, each with its `role`, in `credential_status`, and the handler), the secret-free vault read and its cache in [`crates/ah-rest-server/src/service_credential_status.rs`](../crates/ah-rest-server/src/service_credential_status.rs), the release rule it shares with the broker binding in [`crates/ah-domain-types/src/egress_host.rs`](../crates/ah-domain-types/src/egress_host.rs) (`credential_release_hosts`); the badges in `connector-credential-health-vm.ts` and the role spend envelope in `connector-proposal-card-vm.ts` (`spendEnvelope`)
@@ -5257,18 +7185,20 @@ and M6, and the department presets; the triggers are later):
 - [`connector_egress_broker.rs`](../crates/llm-api-proxy/tests/connector_egress_broker.rs) `e2e_connector_broker_releases_the_secret_only_to_an_allowlisted_host_over_tls`, `a_placeholder_outside_header_values_is_refused_by_the_running_broker`, `the_broker_does_not_carry_the_credential_through_an_off_host_redirect`, `the_broker_verifies_the_upstream_certificate`, `a_connect_to_a_host_no_connector_allows_is_refused`, `a_tunnel_carries_requests_to_its_connect_host_only`: the real broker in front of loopback HTTPS servers, driven by a client given only the proxy, the per-session CA and the placeholder. The allowlisted host receives the sealed secret and nothing else does; placeholders outside header values, SNI/`Host` disagreement and a trailing-dot `Host` are refused locally with the lock's id; an off-host redirect (sibling, protocol-relative, unrelated, the same host on another port) is withheld while a same-host one passes; inside a tunnel every request, with or without a placeholder and on every request of a kept-alive connection, must name the `CONNECT` host in its SNI, its one `Host` and any absolute-form target, and the upstream receives the broker's own framing (`Content-Length`, never the client's `Transfer-Encoding`); an upstream certificate from an untrusted root or from the per-session CA is refused before any request; a `CONNECT` to an unlisted host, an IP literal or another port is refused without dialling
 - [`connector_broker_vault.rs`](../crates/ah-cli/tests/connector_broker_vault.rs) `the_broker_refreshes_an_expired_oauth_token_and_reseals_it` (M7c, decision H): the built-in `xero-accounting` session credential (`quickbooks-accounting`'s until QuickBooks stopped declaring one under operator option 4), sealed in a real temporary vault with an expired access token, is bound under its declared service (not a same-named entry sealed under the Extension's name) and served by the running broker; the first request makes one refresh to a loopback mock issuer, the API receives the new access token, the rotated grant is re-sealed before the request is released, a second request makes no second refresh, and no token reaches the client
 - [`connector_broker_launch.rs`](../crates/ah-cli/tests/connector_broker_launch.rs) `e2e_brokered_connector_session_holds_only_placeholders`, `the_sandbox_calling_the_saas_host_directly_gets_only_the_placeholder` (M7d): `ah claude` in the real sandbox with a write-gated connector whose static key and OAuth bundle are sealed in a real vault launches; the agent's environment, the connector server's `/proc/self/environ`, the injected file, the session keychain and the MCP configuration hold placeholders and no secret in any encoding of the leak oracle; the connector's read-only call reaches a loopback mock SaaS with the real secrets through the broker, and a direct call from the sandbox carries only the placeholder
-- [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs) `test_write_gated_connector_with_brokered_credential_is_launched`, `a_brokered_credential_that_cannot_be_bound_is_refused_at_launch`, `handed_off_connectors_are_brokered_by_the_launch`, `test_write_gated_connector_with_cleartext_credential_is_refused_at_launch`, and [`task_create_extras_consume.rs`](../crates/ah-rest-server/tests/task_create_extras_consume.rs) `a_write_gated_connector_with_a_brokered_credential_is_materialized_at_task_launch`, `a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_launch` (M7d, decision C lifted): placeholders in the env, file and keychain targets and the broker's proxy and CA on the connector's server; a credential missing from the vault, an empty host intersection and a broker that cannot start each refuse the launch naming the connector and credential; a launch without a broker, and a REST role set, still refuse the cleartext credential
+- [`extensions_launch.rs`](../crates/ah-cli/src/agent/extensions_launch.rs) `test_write_gated_connector_with_brokered_credential_is_launched`, `a_brokered_credential_that_cannot_be_bound_is_refused_at_launch`, `handed_off_connectors_are_brokered_by_the_launch`, `test_write_gated_connector_with_cleartext_credential_is_refused_at_launch`, and [`task_create_extensions_consume.rs`](../crates/ah-rest-server/tests/task_create_extensions_consume.rs) `a_write_gated_connector_with_a_brokered_credential_is_materialized_at_task_launch`, `a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_launch` (M7d, decision C lifted): placeholders in the env, file and keychain targets and the broker's proxy and CA on the connector's server; a credential missing from the vault, an empty host intersection and a broker that cannot start each refuse the launch naming the connector and credential; a launch without a broker, and a REST role set, still refuse the cleartext credential
 - [`connector_proposals.rs`](../crates/ah-rest-server/tests/connector_proposals.rs) `approving_a_proposal_for_a_stdio_connector_runs_the_call_once`, `a_stdio_connector_that_dies_after_the_call_is_ambiguous_and_never_resent`, `an_approval_with_no_action_and_no_stdio_server_is_refused_unclaimed` (M7e): with no integration action registered, an approval starts the store's command (never the workspace's copy) through the server's `ah extensions connector-call` with a plan carrying the session's sandbox profile, sends one `tools/call` keyed by the proposal id, and refuses a replay; a concurrent double approval runs once; a server that reads the call and exits is `ambiguous` and never started again, unless the tool is declared `idempotent` (three sends); one that never answers `initialize` is `dispatch_failed` and retried by approving again; an `http`-only connector is refused unclaimed
 - [`connector_approved_call.rs`](../crates/ah-cli/tests/connector_approved_call.rs) `the_stdio_executor_starts_only_the_store_declared_command_with_brokered_credentials`, `an_approved_write_uses_the_executor_write_credential`, and [`connector_broker_launch.rs`](../crates/ah-cli/tests/connector_broker_launch.rs) `the_session_never_sees_the_executor_write_credential` (M7e): the real `ah` runs the approved call's server in a new sandbox (the approver credential hidden, the host's processes invisible, a private home) with only the executor credential's placeholder and the call's broker, and the loopback mock SaaS receives the write key; the session's broker substitutes the read key and refuses the executor credential's placeholder; a real brokered session launch carries the executor credential nowhere
-- [`connector_builtin_approved_call.rs`](../crates/ah-cli/tests/connector_builtin_approved_call.rs) (M4/M5): approving a call held for the built-in `stripe-finance`, `quickbooks-accounting`, `xero-accounting`, `hubspot-crm` or `cms-social-publisher` runs it through the real executor and the production `ah-mcp-connector` beside `ah`: the loopback mock SaaS receives the write once with the executor credential, Stripe's refund and Xero's draft bill with the proposal id as their `Idempotency-Key` and QuickBooks' journal entry with it as `requestid`; `approving_a_held_quickbooks_read_runs_it_once_and_returns_the_records` (M4, operator option 4): an approved QuickBooks read reaches Intuit once, as one `GET` with the executor's `qbo-write-oauth`, and its normalised records are in the REST `Proposal`'s receipt and the artifact's `## Execution receipt` in the session's workspace, with no token in either; [`finance_gateway_policy.rs`](../crates/ah-mcp-connector/tests/finance_gateway_policy.rs) `the_packaged_quickbooks_policy_holds_every_read_and_sends_nothing`: through the production gateway with the packaged policy, a session's QuickBooks reads are held as pending `spend.approve` proposals with nothing sent to Intuit; `the_builtin_quickbooks_connector_launches_with_no_credential` in [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs): a launch with the built-in `quickbooks-accounting` binds, materializes and injects no QuickBooks credential and starts no broker; `a_session_side_quickbooks_read_is_not_executed` and `the_executors_keyed_quickbooks_read_runs_once` in [`approved_execution.rs`](../crates/ah-mcp-connector/tests/approved_execution.rs); `approving_a_held_wordpress_queue_read_runs_it_once_and_returns_the_posts` (M5, operator option 2; pending with its Spec Changes entry): an approved `wordpress.posts.list` of the scheduled queue reaches WordPress.com once, as one `GET` with the executor's `wordpress-com-write-oauth` and no other executor token, and its normalised posts are in the REST `Proposal`'s receipt and the artifact's `## Execution receipt` under `departments/marketing/inbox/wordpress/reads/`, with no token in either; `the_builtin_cms_social_connector_launches_with_no_wordpress_credential` in [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs): a launch with the built-in `cms-social-publisher` binds only the Webflow, X and LinkedIn session credentials and materializes no WordPress.com variable, placeholder or credential name; `a_session_side_wordpress_read_is_not_executed` and `the_executors_keyed_wordpress_read_runs_once` in [`approved_execution.rs`](../crates/ah-mcp-connector/tests/approved_execution.rs); [`connector_gateway_cli.rs`](../crates/ah-cli/tests/connector_gateway_cli.rs) `the_gateway_never_passes_the_approved_call_variable_to_the_server`: a gateway whose own environment carries `AH_CONNECTOR_APPROVED_CALL` starts the connector's server without it; [`approved_execution.rs`](../crates/ah-mcp-connector/tests/approved_execution.rs): the binary runs a write only in a process started with `AH_CONNECTOR_APPROVED_CALL`, for the one call carrying that key in `params._meta`, so a session-side call carrying the key is refused and sends nothing; `each_finance_handler_runs_a_write_only_as_an_approved_execution` and `each_marketing_handler_runs_a_write_only_as_an_approved_execution` in [`finance_write_functions.rs`](../crates/ah-mcp-connector/tests/finance_write_functions.rs) and [`marketing_write_functions.rs`](../crates/ah-mcp-connector/tests/marketing_write_functions.rs)
+- [`connector_builtin_approved_call.rs`](../crates/ah-cli/tests/connector_builtin_approved_call.rs) (M4/M5): approving a call held for the built-in `stripe-finance`, `quickbooks-accounting`, `xero-accounting`, `hubspot-crm` or `cms-social-publisher` runs it through the real executor and the production `ah-mcp-connector` beside `ah`: the loopback mock SaaS receives the write once with the executor credential, Stripe's refund and Xero's draft bill with the proposal id as their `Idempotency-Key` and QuickBooks' journal entry with it as `requestid`; `approving_a_held_quickbooks_read_runs_it_once_and_returns_the_records` (M4, operator option 4): an approved QuickBooks read reaches Intuit once, as one `GET` with the executor's `qbo-write-oauth`, and its normalised records are in the REST `Proposal`'s receipt and the artifact's `## Execution receipt` in the session's workspace, with no token in either; [`finance_gateway_policy.rs`](../crates/ah-mcp-connector/tests/finance_gateway_policy.rs) `the_packaged_quickbooks_policy_holds_every_read_and_sends_nothing`: through the production gateway with the packaged policy, a session's QuickBooks reads are held as pending `spend.approve` proposals with nothing sent to Intuit; `the_builtin_quickbooks_connector_launches_with_no_credential` in [`extensions_launch.rs`](../crates/ah-cli/src/agent/extensions_launch.rs): a launch with the built-in `quickbooks-accounting` binds, materializes and injects no QuickBooks credential and starts no broker; `a_session_side_quickbooks_read_is_not_executed` and `the_executors_keyed_quickbooks_read_runs_once` in [`approved_execution.rs`](../crates/ah-mcp-connector/tests/approved_execution.rs); `approving_a_held_wordpress_queue_read_runs_it_once_and_returns_the_posts` (M5, operator option 2; pending with its Spec Changes entry): an approved `wordpress.posts.list` of the scheduled queue reaches WordPress.com once, as one `GET` with the executor's `wordpress-com-write-oauth` and no other executor token, and its normalised posts are in the REST `Proposal`'s receipt and the artifact's `## Execution receipt` under `departments/marketing/inbox/wordpress/reads/`, with no token in either; `the_builtin_cms_social_connector_launches_with_no_wordpress_credential` in [`extensions_launch.rs`](../crates/ah-cli/src/agent/extensions_launch.rs): a launch with the built-in `cms-social-publisher` binds only the Webflow, X and LinkedIn session credentials and materializes no WordPress.com variable, placeholder or credential name; `a_session_side_wordpress_read_is_not_executed` and `the_executors_keyed_wordpress_read_runs_once` in [`approved_execution.rs`](../crates/ah-mcp-connector/tests/approved_execution.rs); [`connector_gateway_cli.rs`](../crates/ah-cli/tests/connector_gateway_cli.rs) `the_gateway_never_passes_the_approved_call_variable_to_the_server`: a gateway whose own environment carries `AH_CONNECTOR_APPROVED_CALL` starts the connector's server without it; [`approved_execution.rs`](../crates/ah-mcp-connector/tests/approved_execution.rs): the binary runs a write only in a process started with `AH_CONNECTOR_APPROVED_CALL`, for the one call carrying that key in `params._meta`, so a session-side call carrying the key is refused and sends nothing; `each_finance_handler_runs_a_write_only_as_an_approved_execution` and `each_marketing_handler_runs_a_write_only_as_an_approved_execution` in [`finance_write_functions.rs`](../crates/ah-mcp-connector/tests/finance_write_functions.rs) and [`marketing_write_functions.rs`](../crates/ah-mcp-connector/tests/marketing_write_functions.rs)
 - [`connector_gateway_cli.rs`](../crates/ah-cli/tests/connector_gateway_cli.rs) `e2e_proposals_approve_executes_against_a_stdio_connector` (M7e): the gateway holds a refund and `ah proposals approve` runs it once against the stdio connector the server starts in a fresh sandbox, with the receipt appended to the artifact
 - [`connector_egress_broker.rs`](../crates/llm-api-proxy/tests/connector_egress_broker.rs) `the_broker_admits_only_a_client_holding_the_session_proxy_secret` (M7d): without the session's proxy secret every `CONNECT`, to an allowed host or not, is answered `407` and nothing is dialled
 - [`escape.rs`](../crates/ah-credential-broker/src/escape.rs) `test_department_shield_patterns_tokenize_iban_ein_and_crm_pii`: department data is tokenized before the outbound LLM request and cannot be rehydrated in a `third_party_no_store` session
 - [`department_shield_live.rs`](../crates/llm-api-proxy/tests/department_shield_live.rs) `e2e_connector_tool_results_are_tokenized_before_the_provider_sees_them`: the real `raw-tls-mitm-launch` process, given the shipped finance connectors' patterns as `--shield-department-pattern`, between a stand-in agent and a recording provider. A tool result carrying an IBAN, a routing number, an EIN and a contact email reaches the provider as four distinct tokens and in no encoding of any value, and in a trusted-local session the provider's answer naming them reaches the agent with the values; `department_and_secret_tokens_share_one_rehydrator`: a declared secret and an IBAN in one request are restored by the one rehydrator in a trusted-local session, and a `third_party_no_store` session has none
-- [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs) `the_launch_passes_the_union_of_connector_shield_patterns_to_the_proxy`, `a_connector_with_shield_patterns_is_refused_without_a_shielding_proxy`: two connectors' overlapping patterns become one deduplicated `--shield-department-pattern` list on the proxy's command line, an unknown name refuses the launch before anything is materialized, and a launch whose traffic bypasses the proxy is refused only when a connector declares patterns
-- [`task_create_extras_consume.rs`](../crates/ah-rest-server/tests/task_create_extras_consume.rs) `a_rest_task_with_a_shield_pattern_connector_is_refused_at_launch`, `a_rest_task_without_shield_patterns_is_not_refused_at_launch`, `an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector`: the production task executor refuses a REST task whose connector declares patterns before its workspace is touched, failing the session with the refusal in its event record; the server's resolution and its consumption refuse such a connector as task set and as role set, and allow and materialize one declaring none; an Extension of the set that does not load does not hide the connector from the check
-- [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs) `a_third_party_no_store_session_follows_the_decided_broker_rule`, [`task_create_extras_consume.rs`](../crates/ah-rest-server/tests/task_create_extras_consume.rs) `a_third_party_task_with_a_credentialed_connector_is_refused_at_launch`, [`connector_shield_remote_executor.rs`](../crates/ah-cli/tests/connector_shield_remote_executor.rs) `a_remote_executor_launch_of_a_credentialed_connector_is_refused_in_a_third_party_session` (decision F3): under a third-party grant a read-only connector declaring a credential is refused by the local launch with nothing materialized or injected, by the REST server before provisioning (task set and role set) and at consumption, and on both remote executor kinds before argument validation; a connector without a credential under the grant, and the credentialed one in a trusted-local session, launch
-- [`gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs) `an_executor_only_connector_is_refused_in_a_third_party_session`, [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs) `an_executor_only_connector_is_refused_in_a_third_party_no_store_session`, [`task_create_extras_consume.rs`](../crates/ah-rest-server/tests/task_create_extras_consume.rs) `a_third_party_task_with_an_executor_only_connector_is_refused_at_launch`, [`connector_shield_remote_executor.rs`](../crates/ah-cli/tests/connector_shield_remote_executor.rs) `a_remote_executor_launch_of_quickbooks_is_refused_in_a_third_party_session` (M8 slice A): under a third-party grant a connector declaring only `[[executor_credentials]]`, and the built-in `quickbooks-accounting`, are refused like any credentialed connector: by the shared function, by the local launch with nothing materialized or injected, by the REST server before provisioning (task set and role set) and at consumption, and on both remote executor kinds; without the grant the executor-only connector launches with no executor credential bound into the session, and a connector with no credential of either kind launches under the grant
+- [`extensions_launch.rs`](../crates/ah-cli/src/agent/extensions_launch.rs) `the_launch_passes_the_union_of_connector_shield_patterns_to_the_proxy`, `a_connector_with_shield_patterns_is_refused_without_a_shielding_proxy`: two connectors' overlapping patterns become one deduplicated `--shield-department-pattern` list on the proxy's command line, an unknown name refuses the launch before anything is materialized, and a launch whose traffic bypasses the proxy is refused only when a connector declares patterns
+- [`task_create_extensions_consume.rs`](../crates/ah-rest-server/tests/task_create_extensions_consume.rs) `a_rest_task_hands_its_shield_pattern_connector_to_the_launcher`, `a_rest_task_set_hands_over_shield_pattern_connectors_and_a_role_set_refuses_them`, `an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector`: the production task executor starts a REST task whose connector declares patterns, materializes it and hands its Extension directory to the launcher it spawns; the server's resolution and its consumption allow and hand over such a connector in the task's set on a launch the server runs itself, refuse it before provisioning when the task may be handed off, refuse it in a role's set, refuse an unknown pattern name before anything is materialized, and hand over nothing for a connector declaring neither credential nor pattern; an Extension of the set that does not load does not hide the connector from the check
+- [`connector_shield_handed_off_launch.rs`](../crates/ah-cli/tests/connector_shield_handed_off_launch.rs) `a_handed_off_connectors_patterns_shield_the_rest_launched_session`, `a_handed_off_connector_with_patterns_is_refused_without_the_shielding_proxy`: the real `ah claude` started as the REST server starts its launcher, handed a connector declaring `iban` and `routing_number`, wraps the agent in the real `llm-api-proxy` with one `--shield-department-pattern` each, and a tool result carrying an IBAN and a routing number reaches a recording provider as tokens only; with request capture off the same launch is refused, naming the patterns, before the agent starts
+- [`gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs) `connector_shield_patterns_are_the_resolved_union_and_refuse_unknown_names`, `handed_off_connectors_are_the_credentialed_and_the_pattern_declaring_ones`, and [`extensions_launch.rs`](../crates/ah-cli/src/agent/extensions_launch.rs) `handed_off_connectors_add_their_shield_patterns_to_the_proxy`: the one shared resolution, what a REST server's task launch hands over, and the launcher adding the handed-over patterns to its own on the proxy's command line
+- [`extensions_launch.rs`](../crates/ah-cli/src/agent/extensions_launch.rs) `a_third_party_no_store_session_follows_the_decided_broker_rule`, [`task_create_extensions_consume.rs`](../crates/ah-rest-server/tests/task_create_extensions_consume.rs) `a_third_party_task_with_a_credentialed_connector_is_refused_at_launch`, [`connector_shield_remote_executor.rs`](../crates/ah-cli/tests/connector_shield_remote_executor.rs) `a_remote_executor_launch_of_a_credentialed_connector_is_refused_in_a_third_party_session` (decision F3): under a third-party grant a read-only connector declaring a credential is refused by the local launch with nothing materialized or injected, by the REST server before provisioning (task set and role set) and at consumption, and on both remote executor kinds before argument validation; a connector without a credential under the grant, and the credentialed one in a trusted-local session, launch
+- [`gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs) `an_executor_only_connector_is_refused_in_a_third_party_session`, [`extensions_launch.rs`](../crates/ah-cli/src/agent/extensions_launch.rs) `an_executor_only_connector_is_refused_in_a_third_party_no_store_session`, [`task_create_extensions_consume.rs`](../crates/ah-rest-server/tests/task_create_extensions_consume.rs) `a_third_party_task_with_an_executor_only_connector_is_refused_at_launch`, [`connector_shield_remote_executor.rs`](../crates/ah-cli/tests/connector_shield_remote_executor.rs) `a_remote_executor_launch_of_quickbooks_is_refused_in_a_third_party_session` (M8 slice A): under a third-party grant a connector declaring only `[[executor_credentials]]`, and the built-in `quickbooks-accounting`, are refused like any credentialed connector: by the shared function, by the local launch with nothing materialized or injected, by the REST server before provisioning (task set and role set) and at consumption, and on both remote executor kinds; without the grant the executor-only connector launches with no executor credential bound into the session, and a connector with no credential of either kind launches under the grant
 - [`connector_shield_remote_executor.rs`](../crates/ah-cli/tests/connector_shield_remote_executor.rs) `a_remote_executor_launch_with_a_shield_pattern_connector_is_refused`: the `ah` binary refuses a pattern-declaring connector on `--sandbox-type vm` and `devcontainer` before argument validation, and lets one declaring none past the check
 - [`gateway.rs`](../crates/ah-cli/src/extras/gateway.rs) `a_tokenized_argument_is_refused_in_a_third_party_no_store_session`: in a `third_party_no_store` session a read-only or write-gated call carrying a token reaches neither the connector nor the proposal store; in a trusted-local session it is forwarded or held
 - [`gateway.rs`](../crates/ah-cli/src/extras/gateway.rs) `test_connector_gateway_allows_read_only_and_rejects_forbidden_tools`: drives the production stdio proxy (`run_proxy`, which decides on `evaluate_connector_tool`) in front of a recording stdio connector. Read-only tools reach the connector and its answers (an error included) reach the agent unchanged; forbidden tools (Stripe payouts, transfers, account deletion, a treasury connector's catch-all) and unclassified names are refused and never reach it; a write-gated tool is held, not forwarded
@@ -5294,10 +7224,10 @@ and M6, and the department presets; the triggers are later):
 - [`marketing_gateway_policy.rs`](../crates/ah-mcp-connector/tests/marketing_gateway_policy.rs): the production gateway proxy with the packaged `cms-social-publisher` policy in front of the binary passes an X read, refuses a deletion and an unclassified staging draft, and holds a publication and a WordPress.com scheduled-queue read (operator option 2; this clause pending) as `publication.approve` proposals on a real server, with nothing sent to WordPress.com
 - [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `marketing_connector_tests`: the four packages validate, the analytics connector is read-only at the floor, write tools route to `publication.approve`, staging drafts are in no tier, egress hosts are the fixed hosts, shield patterns resolve, `--with` expands each, and a launch path that cannot broker refuses each credentialed write-gated one (decision C; M7d brokers the local and REST launches); `test_marketing_operations_practice_wraps_the_skill` and `test_with_marketing_suite_expands_to_the_practice_and_its_connectors`: the same for `Marketing-Operations.md` and `--with marketing-suite` (three connectors and the practice)
 - [`legal_connectors.rs`](../crates/ah-mcp-connector/tests/legal_connectors.rs): each legal and knowledge connector, through the built binary and an intercepting proxy replaying hand-authored fixtures, lists exactly its manifest's tiers in each mode; Google Docs come back as Markdown with suggestions and comment threads, Notion pages as a Markdown mirror, PandaDoc documents as contract records; the clause diff and DocuSign send nothing; the decision-O tools not yet built are listed in no mode and never run; a missing credential sends nothing
-- [`legal_docusign_in_process.rs`](../crates/ah-mcp-connector/tests/legal_docusign_in_process.rs): the DocuSign listing sends exactly the documented request and pages by position, refusals send nothing, and a handler given a DocuSign client lists and runs no write tool
-- [`legal_gateway_policy.rs`](../crates/ah-mcp-connector/tests/legal_gateway_policy.rs): the production gateway proxy with the packaged `docusign-pandadoc-legal` policy in front of the binary passes a read, refuses a deletion, and refuses an unclassified draft and send with no proposal held on a real server
-- [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `legal_connector_tests`: the three packages and `legal-suite` validate, no connector forbids the catch-all, the two without a write tier are read-only with a fixed mode and decision C lets each launch, the decision-O tools not yet built are unclassified, egress hosts are the fixed hosts, shield patterns resolve, and `--with` expands each and the preset
-- ✓ for Notion (M6 S1), ☐ for the Google Workspace and PandaDoc/DocuSign tools, which extend the same tests (M6, agent-proposed, pending; the names are M6's Verification entries): `legal_connector_tiers_capabilities_and_modes` in [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) (each manifest's rules, capabilities, `escalate`, `artifact_dir`s, `idempotent` flags, `access_mode` option, executor credentials and scopes, `gdocs.suggestions.create` still unclassified, and decision C refusing each connector and `legal-suite` only where nothing brokers); `legal_write_functions.rs` in `crates/ah-mcp-connector/tests/` (through the binary and the intercepting proxy, each write function sends exactly the specified request, a malformed argument and a folder mismatch send no write, and only an approved execution runs one); `legal_docusign_in_process.rs` (the DocuSign write functions' requests, and the production build sending nothing); `connector_builtin_approved_call.rs` (an approved legal write runs once with its executor credential and no session credential); and `legal_gateway_policy.rs` (the packaged policies hold each of the seven writes under its capability, and still refuse `gdocs.suggestions.create` as unclassified)
+- [`legal_docusign_in_process.rs`](../crates/ah-mcp-connector/tests/legal_docusign_in_process.rs): the DocuSign listing sends exactly the documented request and pages by position, refusals send nothing, and a handler given a DocuSign client runs a write (PandaDoc or, since M6 S3a, DocuSign) only as an approved execution
+- [`legal_gateway_policy.rs`](../crates/ah-mcp-connector/tests/legal_gateway_policy.rs): the production gateway proxy with the packaged `docusign-pandadoc-legal` policy in front of the binary passes a read, refuses a deletion and an unclassified tool with no proposal held for either on a real server, and (since M6 S3a) holds the DocuSign draft and send
+- [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `legal_connector_tests`: the three packages and `legal-suite` validate, no connector forbids the catch-all, the one without a write tier is read-only with a fixed mode and decision C lets it launch, the decision-O tools not yet built are unclassified, egress hosts are the fixed hosts, shield patterns resolve, and `--with` expands each and the preset
+- ✓ for Notion (M6 S1), PandaDoc (M6 S2) and the DocuSign writes (M6 S3a), ☐ for the Google Workspace tools, which extend the same tests (M6, agent-proposed, pending; the names are M6's Verification entries, and `gdocs.suggestions.create` and `gdocs.documents.edit` add the planned M6 S0c entries there, also pending): `legal_connector_tiers_capabilities_and_modes` in [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) (each manifest's rules, capabilities, `escalate`, `artifact_dir`s, `idempotent` flags, `access_mode` option, executor credentials and scopes, `gdocs.suggestions.create` still unclassified, and decision C refusing each connector and `legal-suite` only where nothing brokers); `legal_write_functions.rs` in `crates/ah-mcp-connector/tests/` (through the binary and the intercepting proxy, each write function sends exactly the specified request, a malformed argument and a folder mismatch send no write, and only an approved execution runs one); `legal_docusign_in_process.rs` (the DocuSign write functions' requests, and the production build sending nothing); `connector_builtin_approved_call.rs` (an approved legal write runs once with its executor credential and no session credential); and `legal_gateway_policy.rs` (the packaged policies hold each of the seven writes under its capability, and still refuse `gdocs.suggestions.create` as unclassified)
 - [`connector_catalog.rs`](../crates/ah-rest-server/tests/connector_catalog.rs): over a real server and the real `ah-rest-client`, the connector catalog lists every built-in connector with its manifest's policy, access mode and declared session and executor credentials (each with the `ah credentials add` command the `ah workspace init --with` hint prints; QuickBooks with only its executor sign-in), the preset catalog lists `legal-suite` with its members, the template listing keeps its shape, and an unserved category is `400`
 - [`connector_credentials.rs`](../crates/ah-rest-server/tests/connector_credentials.rs) `test_credential_status_reports_sealed_credentials_without_any_secret`: over a real server and a real vault holding an OAuth bundle and a static key sealed with known secrets, the credential status reports each declared credential as sealed or missing, the OAuth expiry and refresh-token presence, and the hosts both the sealed list and the manifest name, and no sealed secret, token or client secret appears in any response body; `test_credential_status_refusals_and_a_locked_vault`: a vault the daemon cannot unlock leaves every credential unknown, an unknown Extension is `404`, a malformed name `400`, and a server with no device vault `404`; `test_credential_status_reports_executor_credentials_with_their_role` (the operator's ruling of 2026-11-23 on M4's QuickBooks credential-card question): read through `ah-rest-client`, `stripe-finance` with its session key sealed and its write key not sealed lists `stripe-restricted-key` (`session`, `sealed`) and then `stripe-write-key` (`executor`, `missing`), which makes the card _Needs Setup_, and `quickbooks-accounting` lists only `qbo-write-oauth` (`executor`, `missing`), not an empty list; `test_credential_status_reports_a_sealed_executor_credential`: `stripe-write-key` sealed under `stripe` as `ah credentials add` seals it is `sealed`, `executor`, with the hosts the approved-call executor's broker releases it to, and its secret appears in no body; `test_credential_status_locked_vault_leaves_both_roles_unknown`: a vault the daemon cannot unlock leaves the session and the executor credentials `unknown`, each with its role. The contract test `credential_status_wire_shape_round_trips` pins `role` on the wire and reads an entry without it as `session`
 - [`marketplace-connectors.test.tsx`](<../webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx>): the Marketplace route's Department Connectors tab groups the catalog by department with each card's mode, hosts, tiers and vault credential health badge (`Connected`, `Token Expired`, `Needs Setup`, or none with the reason), and renders held proposals read-only (parameters, authority, role spend envelope, route, decision, receipt) with no decision control; each card's Configure Credentials wizard lists the session and the executor-only credentials with their commands and their reported states, copies a command, and re-checks the status, refreshing the badge; a missing executor credential makes the card _Needs Setup_, QuickBooks included, whose only credential is the executor's; with [`connector-credential-health-vm.test.ts`](../webui/app/src/viewmodel/__tests__/connector-credential-health-vm.test.ts) and [`configure-credentials-vm.test.ts`](../webui/app/src/viewmodel/__tests__/configure-credentials-vm.test.ts), which also read an entry without `role` (an older server) as a session credential

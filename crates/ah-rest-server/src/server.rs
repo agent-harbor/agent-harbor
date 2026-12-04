@@ -93,6 +93,8 @@ mod task_names {
     pub(super) const OPERATION_ORPHAN_SWEEPER: &str = "operation orphan sweeper";
     pub(super) const WORKSPACE_FEED_COMMIT_SWEEP: &str = "workspace feed commit sweep";
     pub(super) const REPOSITORY_FETCHER: &str = "repository state fetcher";
+    pub(super) const PLUGIN_REPOSITORY_INTERESTS: &str = "plugin repository interest renewal";
+    pub(super) const PLUGIN_REPOSITORY_NOTICES: &str = "plugin repository change notices";
     pub(super) const BADGE_PERIODIC_MERGE_DETECTOR: &str = "badge periodic merge detector";
     pub(super) const VCS_ACTIVITY_CONSUMER: &str = "VCS activity metrics consumer";
     pub(super) const OPERATION_PROGRESS_DRIVER: &str = "operation progress driver";
@@ -115,6 +117,7 @@ mod task_names {
     pub(super) const CONVERSATION_SUMMARY_SWEEPER: &str = "conversation summary sweeper";
     pub(super) const BUDGET_PAUSE_COORDINATOR: &str = "budget-pause coordinator";
     pub(super) const PAUSED_PROCESS_RETIRER: &str = "paused-process retirer";
+    pub(super) const TRIP_ESCALATOR: &str = "workspace breaker trip escalator";
     pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
     pub(super) const USAGE_BINDING_WRITER: &str = "remote-proxy usage binding writer";
 }
@@ -123,7 +126,9 @@ mod task_names {
 /// Circuit-Breakers M5): the coordinator, which moves a session whose recorder
 /// reports a tripped budget to `paused_by_budget` and pages its approver, and
 /// the paused-process retirer (round G1), which retires the idle agent process
-/// of such a session once its grace period runs out.
+/// of such a session once its grace period runs out, and the workspace breaker
+/// trip escalator (M7, round H1), which pages the next person of the
+/// `spend.approve` chain when nobody acknowledges a trip page in time.
 ///
 /// A separate, never-inlined function: `Server::with_state` is a very large
 /// async fn whose poll frame is laid out on the caller's stack, which in a
@@ -139,6 +144,8 @@ fn start_budget_pause_workers(state: &AppState, dependency_tasks: &mut Dependenc
     );
     let retirer = crate::budget_pause::start_paused_process_retirer(state);
     dependency_tasks.push(task_names::PAUSED_PROCESS_RETIRER, retirer.abort_handle());
+    let escalator = crate::workspace_breaker_escalation::start_trip_escalator(state);
+    dependency_tasks.push(task_names::TRIP_ESCALATOR, escalator.abort_handle());
 }
 
 /// Prefix used when announcing the server's listening port.
@@ -634,6 +641,28 @@ impl Server {
             crate::repository_fetcher::start_repository_fetcher(&state)
         {
             dependency_tasks.push(task_names::REPOSITORY_FETCHER, fetcher.abort_handle());
+            // RSF-M3: the plugin host's `repositories/query` lines (protocol
+            // 1.7, `repositories.read`) are answered from this fetcher's
+            // model, per tenant, and its `repositories/register` lines hold
+            // interests in it for the repositories a plugin's options name,
+            // renewed while they name them (`crate::plugin_repositories`).
+            // Registered weakly; without it every granted request answers
+            // `unavailable`.
+            crate::plugin_repositories::register_plugin_repositories_service(&service);
+            let renewal = crate::plugin_repositories::spawn_interest_renewal();
+            dependency_tasks.push(
+                task_names::PLUGIN_REPOSITORY_INTERESTS,
+                renewal.abort_handle(),
+            );
+            // RSF-M4: each change of the model reaches the plugins holding
+            // interest in that repository for that tenant, as a
+            // `repositories/changed` notice (protocol 1.8), through the
+            // running plugin host.
+            let notices = crate::plugin_repositories::spawn_change_notices(service.fetcher());
+            dependency_tasks.push(
+                task_names::PLUGIN_REPOSITORY_NOTICES,
+                notices.abort_handle(),
+            );
             // Enabled-Practices EP17, RSF-M2: the workspace feed's commit
             // producer, a consumer of the fetcher. A startup pass, then one
             // whenever the fetcher reports a change to an enrolled
@@ -996,6 +1025,10 @@ impl Server {
             crate::hosted_share_backends::install_share_backends(&mut state, &cell.share_backends);
         }
         let state = state;
+
+        // The `any` path of a plugin intent reaches a session's origin daemon
+        // through this state (`plugin_intents::answer_session`).
+        crate::plugin_intents::register_intent_state(state.clone());
 
         let acp_gateway = match AcpGateway::bind(config.acp.clone(), state.clone()).await {
             // A real-hosted deployment re-verifies ACP callers' live org
@@ -1386,6 +1419,21 @@ impl Server {
                 "/voice/always-on/:stream_id",
                 delete(handlers::voice::finalize_always_on),
             )
+            // Rough-note drafts (specs/Communication-Channels.md § Rough Notes).
+            .route(
+                "/voice/notes",
+                post(handlers::voice_notes::upload_note)
+                    .get(handlers::voice_notes::list_notes)
+                    .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+            )
+            .route(
+                "/voice/notes/:note_id/audio",
+                get(handlers::voice_notes::get_note_audio),
+            )
+            .route(
+                "/voice/notes/:note_id",
+                delete(handlers::voice_notes::delete_note),
+            )
             .route("/voice/calls", post(handlers::voice::start_voice_call))
             .route(
                 "/voice/calls/:call_id/context",
@@ -1475,11 +1523,14 @@ impl Server {
             // under `/tasks/:id`. See `handlers::sdk::ask`.
             .route("/ask", post(handlers::sdk::ask))
             // Task management
-            // Workspace Template catalog (Workspace-Templates M6): the one
-            // category of `GET /extensions` that exists today.
+            // The Extensions: `GET /extensions` lists the offered Extensions
+            // and their enablement, or with `?category=` one category's
+            // catalog (the Workspace Templates, the Department Connectors);
+            // `POST /extensions` adds one from a local directory.
             .route(
                 "/extensions",
-                get(handlers::workspace_templates::list_extensions),
+                get(handlers::workspace_templates::list_extensions)
+                    .post(handlers::extensions::add_extra),
             )
             // Department SaaS Connectors M6, operator decision R: each declared
             // credential's state in the device vault, never a secret.
@@ -1515,31 +1566,31 @@ impl Server {
                 "/extensions/:name/grants/revoke",
                 post(handlers::extension_install::revoke_grant),
             )
-            // Extras management (EX5) — list/info/add/remove/publish
+            // Extension management (EX5): info, remove, publish.
             .route(
-                "/extras",
-                get(handlers::extras::list_extras).post(handlers::extras::add_extra),
+                "/extensions/:name",
+                get(handlers::extensions::get_extra).delete(handlers::extensions::remove_extra),
             )
             .route(
-                "/extras/:name",
-                get(handlers::extras::get_extra).delete(handlers::extras::remove_extra),
+                "/extensions/publish",
+                post(handlers::extensions::publish_extra),
             )
-            .route("/extras/publish", post(handlers::extras::publish_extra))
-            // Per-scope Extras-default editors (EX17) — read/write a scope's
-            // enabled Extra set + option overrides in the EX11 `extras` config
-            // fragment. Backs the WebUI defaults editors + the launch dialog's
-            // offered-extras fetch. GET is read-open; PUT is admin-gated.
+            // Per-scope Extension-default editors (EX17): read/write a scope's
+            // enabled Extension set + option overrides in the EX11 `extensions`
+            // config fragment. Backs the WebUI defaults editors + the launch
+            // dialog's offered-extensions fetch. GET is read-open; PUT is
+            // admin-gated.
             .route(
-                "/extras/defaults",
-                get(handlers::extras_defaults::get_extra_defaults)
-                    .put(handlers::extras_defaults::set_extra_defaults),
+                "/extensions/defaults",
+                get(handlers::extensions_defaults::get_extra_defaults)
+                    .put(handlers::extensions_defaults::set_extra_defaults),
             )
             // Plugin Framework (EXPERIMENTAL): the signature-verified inbound
             // webhook route for the `webhook` capability. Inert unless
             // `experimental.plugins` is enabled; delegates HMAC verification to
             // the fast ah-plugin-protocol crate (see plugin_webhook.rs).
             .route(
-                "/extras/:plugin/webhook",
+                "/extensions/:plugin/webhook",
                 post(crate::plugin_webhook::handle_plugin_webhook),
             )
             // Plugin Framework (EXPERIMENTAL): the browser-facing panel frame
@@ -1555,11 +1606,19 @@ impl Server {
             // enabled for tenant A streams for A only. Both 404 unless
             // `experimental.plugins` is enabled. See plugin_tenancy.rs.
             .merge(crate::plugin_tenancy::routes())
-            // Marketplace catalog browse (D10) — enumerate a registry's
-            // published Extras + their declared-capability audit surface.
+            // Marketplace catalog browse (D10): enumerate a registry's
+            // published Extensions + their declared-capability audit surface.
+            .route(
+                "/marketplace/extensions",
+                get(handlers::extensions::browse_marketplace),
+            )
+            // The old name of the browse route, kept only for the deployed
+            // agent-harbor.com website, which calls it until it is redeployed
+            // (REST-Service/API.md § Extensions; issues/2026-11-28-drop-the-
+            // marketplace-extras-alias-once-the-website-calls-the-extensions-route.org).
             .route(
                 "/marketplace/extras",
-                get(handlers::extras::browse_marketplace),
+                get(handlers::extensions::browse_marketplace),
             )
             // Local credentials REST API (Credential-Automation M12) — the
             // vault-holding daemon surfaces per-executor credential
@@ -2254,7 +2313,7 @@ impl Server {
             // POST /sessions - create a new session within a task
             .route("/sessions", post(handlers::sessions::create_session))
             // GET /sessions - list sessions
-            .route("/sessions", get(handlers::sessions::list_sessions))
+            .route("/sessions", get(handlers::sessions::list_sessions_route))
             // GET /inbox - the waiting items in the next-item selector's order
             // (specs/Inbox-Prioritization.md § "Next-Item Selector")
             .route("/inbox", get(handlers::inbox::get_inbox))
@@ -2332,6 +2391,17 @@ impl Server {
             .route(
                 "/proposals/:id/reject",
                 post(handlers::proposals::reject_proposal),
+            )
+            // POST /inbox/cursors/:name/next|prev - the caller's walk through
+            // the inbox, shared by every front-end (FES-M13;
+            // specs/REST-Service/API.md § Inbox cursors).
+            .route(
+                "/inbox/cursors/:name/next",
+                post(handlers::inbox::post_inbox_cursor_next),
+            )
+            .route(
+                "/inbox/cursors/:name/prev",
+                post(handlers::inbox::post_inbox_cursor_prev),
             )
             // POST/DELETE /inbox/items/:itemId/claim - a Manager's claim on
             // a waiting item (specs/REST-Service/API.md § Claim an inbox item)
@@ -2548,6 +2618,12 @@ impl Server {
                 "/sessions/:id/permissions/:req_id",
                 post(crate::manager_consent::guarded::post_respond_permission),
             )
+            // A turn's interrupt ("Esc to interrupt"): specs/REST-Service/API.md
+            // § Interrupt the Current Turn.
+            .route(
+                "/sessions/:id/interrupt",
+                post(crate::manager_consent::guarded::post_interrupt),
+            )
             // AQA-AREQ1: a person's answer to a question the session is held
             // on, a feedback request or a question its recorder parked.
             .route(
@@ -2685,6 +2761,12 @@ impl Server {
             .route(
                 "/sessions/import",
                 post(handlers::session_import::import_session),
+            )
+            // Fleet-Session-Archive §3 "Which of a host's sessions the server
+            // holds" (HSS1) — read-only, bounded per request.
+            .route(
+                "/sessions/import/held",
+                post(handlers::session_import::held_sessions),
             )
             // Fleet-Session-Archive FSA7 — register the continuation of a
             // session resumed from its archived recording; the recording
@@ -6268,6 +6350,8 @@ mod tests {
         let mut expected = names.to_vec();
         expected.push(task_names::WORKSPACE_FEED_COMMIT_SWEEP);
         expected.push(task_names::REPOSITORY_FETCHER);
+        expected.push(task_names::PLUGIN_REPOSITORY_INTERESTS);
+        expected.push(task_names::PLUGIN_REPOSITORY_NOTICES);
         expected.push(task_names::BADGE_PERIODIC_MERGE_DETECTOR);
         expected.sort_unstable();
         expected
@@ -6316,6 +6400,7 @@ mod tests {
                 task_names::PRACTICE_RESOURCES_RECONCILER,
                 task_names::BUDGET_PAUSE_COORDINATOR,
                 task_names::PAUSED_PROCESS_RETIRER,
+                task_names::TRIP_ESCALATOR,
                 task_names::AREQ_LEDGER_REFRESHER,
                 task_names::USAGE_BINDING_WRITER,
             ]),
@@ -6480,6 +6565,7 @@ mod tests {
                 task_names::BRANCH_MAINTENANCE,
                 task_names::BUDGET_PAUSE_COORDINATOR,
                 task_names::PAUSED_PROCESS_RETIRER,
+                task_names::TRIP_ESCALATOR,
                 task_names::AREQ_LEDGER_REFRESHER,
                 task_names::USAGE_BINDING_WRITER,
             ]),

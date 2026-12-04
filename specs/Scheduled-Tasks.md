@@ -339,9 +339,18 @@ include or omit a leading `RRULE:` prefix.
 - `INTERVAL` (integer, default 1).
 - `BYDAY` (e.g. `MO,TU,WE,TH,FR` or `1MO` for "first Monday").
 - `BYHOUR`, `BYMINUTE`, `BYMONTH`, `BYMONTHDAY`.
-- `UNTIL` (inclusive end) or `COUNT` (number of fires). Once the
-  rule is exhausted, `next_fire_at` becomes `NULL` and the task stops
-  firing; its `status` is unchanged.
+- `UNTIL` (inclusive end) or `COUNT` (number of occurrences). Once
+  the rule is exhausted, `next_fire_at` becomes `NULL` and the task
+  stops firing; its `status` is unchanged.
+- **Anchor.** A rule carries no `DTSTART`. Its anchor is the task's
+  `created_at` rounded up to the next whole minute, and an edit of
+  `schedule` keeps it. `COUNT` and `INTERVAL` count from the anchor,
+  and time-of-day fields the rule leaves unset are taken from it, read
+  in `timezone`. `COUNT` counts the rule's occurrences, not runs: an
+  occurrence skipped by the concurrency or misfire policy, or passed
+  while the task is held, uses one up like a fire. What remains of a
+  rule follows from the rule, its anchor and the time, never from run
+  history.
 - `BYSECOND` is **rejected**.
 
 ### Timezone semantics
@@ -513,10 +522,11 @@ add a third variant, which does not exist in the code yet:
 ```rust
     /// `"kind": "workflow"` (planned). The fire creates one workflow task that
     /// runs `workflow_ref` on the Generalized Workflow Engine in a
-    /// server-managed working copy of `repository` in `workspace_id`, with
+    /// working copy of `repository` in `workspace_id` (placed as in §5), with
     /// `input_json` (owner key, scope and resolved options) as its input.
     Workflow {
         workflow_ref: String,          // ah-lib reference, resolved at materialization
+        workflow_digest: String,       // sha256 of the resolved content, pinned at materialization
         workspace_id: WorkspaceId,
         repository: Option<String>,    // canonical repository; None for workspace scope
         input_json: serde_json::Value,
@@ -1190,10 +1200,13 @@ operator-facing property.
 
 ### Timezone + jitter
 
-10. A cron schedule `0 9 * * *` with timezone `Europe/Berlin` fires
-    at 09:00 Berlin local time across DST transitions: spring-forward
-    fires at 10:00 (first valid wall-clock match after the gap);
-    fall-back fires once at the first 09:00 match.
+10. A time inside a spring-forward gap fires once, at the first valid
+    wall-clock time after the gap (`30 2 * * *` in `Europe/Berlin` on
+    2026-03-29 fires at 01:00Z); a time repeated at fall-back fires
+    once, at its first instant (`30 1 * * *` in `America/New_York` on
+    2026-11-01 fires at 05:30Z); a time outside both keeps its wall
+    clock (`0 9 * * *` in `Europe/Berlin` fires at 07:00Z on
+    2026-03-29 and at 08:00Z on 2026-10-25).
 11. `jitter_secs` produces a deterministic offset per
     (task_id, base-time) pair; same seed → same offset.
 
@@ -1337,13 +1350,17 @@ unchanged.
    labelled with the workflow and the owner key, that runs the workflow on the
    Generalized Workflow Engine `ah exec` uses — a
    [workflow task](Task-Orchestration-SDK.md#the-tasks-launch-envelope) with no
-   session of its own — in a server-managed working copy of the scope's
-   repository. No server-side workflow runner exists today: `ah exec` runs the
-   engine only on the client, against the caller's checkout in place, so this
-   addition includes a server-side runner. The workflow receives the owner key,
-   the scope and the resolved options as JSON input. The reference resolves through the ah-lib overlay chain when the
-   schedule is materialized; an unresolvable reference fails reconciliation for
-   that part with a visible error and creates no row.
+   session of its own — in a working copy of the scope's repository. The server
+   orchestrates the task and its execution is placed like a `workflow`
+   operation's: on the server's own executor, and on a hosted deployment on one
+   of the organization's executors, never on the server
+   ([Graph Workflows → Shared operation API](Graph-Workflows.md#shared-operation-api)).
+   The workflow receives the owner key, the scope and the resolved options as
+   JSON input. The reference resolves through the ah-lib overlay chain when the
+   schedule is materialized, and the row pins the content digest it resolved
+   to; every fire runs that pin until the next materialization. An
+   unresolvable reference fails reconciliation for that part with a visible
+   error and creates no row.
 6. **Execution principal.** An owned task fires as its Extension's execution
    principal (see
    [Server-Initiated Workflows → Rules](Server-Initiated-Workflows.md#rules-for-server-initiated-work)),
@@ -1366,9 +1383,14 @@ same execution editor as webhook, persistent-agent, and conversation bindings.
 
 ## Planned Changes: Visually Defined Graph Workflows and Executive / CEO Trajectory Reviews
 
-☐ A Scheduled Task's `workflow` target (§5 above) can point to a **visually defined
-[Graph Workflow](Graph-Workflows.md)** authored in the WebUI or checked into the
-workspace repository (`.ah/workflows/<name>.workflow.toml`). Because Graph Workflows
+☐ A Scheduled Task's `workflow` target (§5 above) can point to a registered revision
+of a **visually defined [Graph Workflow](Graph-Workflows.md)**, authored in the WebUI or
+exported to the repository and registered
+([Graph authoring lifecycle](Graph-Workflows.md#graph-authoring-lifecycle)); a
+repository file alone does not authorize execution. The schedule pins the revision when
+it is created or edited, as a trigger binding does
+([Trigger Bindings → Authority, revisions, and replay](Trigger-Bindings.md#authority-revisions-and-replay)),
+and every occurrence runs that pin. Because Graph Workflows
 compose `session`, `script`, `integration`, `workflow`, and `wait` operations over the
 shared durable operation API, a scheduled run can execute a multi-stage pipeline with
 **arbitrary gates** — including human approval gates, CI/verification script gates

@@ -24,7 +24,7 @@ use ah_rest_api_contract::org::RequestCategory;
 use ah_rest_api_contract::{CapabilityRegistry, LimitField, RegistryEntry};
 use serde::{Deserialize, Serialize};
 
-use crate::schema::{ExtraManifest, HTTP_WEBHOOK_SOURCE};
+use crate::schema::{ExtensionManifest, HTTP_WEBHOOK_SOURCE};
 
 /// Whether an operation of `class` may run in the read tier
 /// (`read_only_tools`): only `read` and `local` (§ "The tier attribute", the
@@ -126,6 +126,9 @@ impl ConnectorCapability {
             limit_fields: self.limit_fields.to_vec(),
             tiers: tiers.iter().map(|tier| tier.token().to_string()).collect(),
             has_trigger_operation,
+            level: None,
+            member_of: None,
+            members: Vec::new(),
         }
     }
 }
@@ -259,7 +262,7 @@ pub const CONNECTOR_CAPABILITIES: &[ConnectorCapability] = &[
 /// caller loads the manifests (the server from the same layered store as the
 /// connector catalog).
 pub fn connector_registry_entries<'m>(
-    connectors: impl IntoIterator<Item = &'m ExtraManifest>,
+    connectors: impl IntoIterator<Item = &'m ExtensionManifest>,
 ) -> Vec<RegistryEntry> {
     let mut tiers: BTreeMap<&str, BTreeSet<ConnectorTier>> = BTreeMap::new();
     let mut triggered: BTreeSet<&str> = BTreeSet::new();
@@ -312,9 +315,45 @@ pub fn connector_registry_entries<'m>(
 /// a bundle, a tier or a refinement the generic layer refuses), which is a
 /// defect to fix, never a state to run in.
 pub fn connector_capability_registry<'m>(
-    connectors: impl IntoIterator<Item = &'m ExtraManifest>,
+    connectors: impl IntoIterator<Item = &'m ExtensionManifest>,
 ) -> Result<CapabilityRegistry, String> {
     CapabilityRegistry::steps().with(connector_registry_entries(connectors))
+}
+
+/// The registry entries of a server whose connectors are `connectors`, with
+/// the capability sets (§ "Capability sets: families, connectors and
+/// tools"): every top-level connector capability as
+/// [`connector_registry_entries`] gives it, with `level = top` and its
+/// `members` (its connector capabilities) filled from the derivation, and
+/// every derived connector and tool capability
+/// ([`crate::capability_set::CapabilitySets::registry_entries`]), with its
+/// level, its `member_of`, its members and its member-mapped `refines`.
+pub fn capability_set_registry_entries<'m>(
+    connectors: impl IntoIterator<Item = &'m ExtensionManifest>,
+) -> Vec<RegistryEntry> {
+    let connectors: Vec<&ExtensionManifest> = connectors.into_iter().collect();
+    let sets = crate::capability_set::derive_capability_sets(connectors.iter().copied());
+    let mut entries = connector_registry_entries(connectors.iter().copied());
+    for entry in &mut entries {
+        // Every top-level capability is a set, with members only while a
+        // connector that names it is installed.
+        entry.level = Some(ah_rest_api_contract::CapabilityLevel::Top);
+        if let Some(record) = sets.get(&entry.name) {
+            entry.members = record.members.iter().cloned().collect();
+        }
+    }
+    entries.extend(sets.registry_entries());
+    entries
+}
+
+/// The capability registry of a server whose connectors are `connectors`,
+/// with the capability sets: the step capabilities of APR-AREQ4 with
+/// [`capability_set_registry_entries`] added. As for
+/// [`connector_capability_registry`], an error is a defect to fix.
+pub fn capability_set_registry<'m>(
+    connectors: impl IntoIterator<Item = &'m ExtensionManifest>,
+) -> Result<CapabilityRegistry, String> {
+    CapabilityRegistry::steps().with(capability_set_registry_entries(connectors))
 }
 
 /// The registered connector capability named `name`, compared whole.
@@ -689,7 +728,7 @@ mod tests {
         }
     }
 
-    fn manifest(text: &str) -> ExtraManifest {
+    fn manifest(text: &str) -> ExtensionManifest {
         toml::from_str(text).expect("the fixture manifest parses")
     }
 

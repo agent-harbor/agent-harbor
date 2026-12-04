@@ -10,7 +10,7 @@
 //! by a precedence rule (`ah_config_types::extensions::select_manifest_filename`).
 //!
 //! Every test writes real Extension trees to a temporary directory and drives
-//! the public loader (`load_extra`), store (`DirExtensionStore`) and registry
+//! the public loader (`load_extension`), store (`DirExtensionStore`) and registry
 //! (`Registry::publish` / `verify` / `fetch_verified`) against them. Nothing is
 //! mocked; signing uses a deterministic seed so the registry round trip is real
 //! Ed25519 verification.
@@ -22,7 +22,7 @@ use std::io::Write;
 use std::path::Path;
 
 use ah_extensions::{
-    DirExtensionStore, ExtensionStore, ExtraError, PublisherIdentity, Registry, load_extra,
+    DirExtensionStore, ExtensionError, ExtensionStore, PublisherIdentity, Registry, load_extension,
 };
 
 const EXTENSION_TOML: &str = "extension.toml";
@@ -56,7 +56,7 @@ fn verify_payload_loader_reads_extension_toml() {
         write_tree(&canonical, EXTENSION_TOML, "discovery")?;
         write_tree(&legacy, EXTRA_TOML, "discovery")?;
 
-        let from_canonical = load_extra(&canonical)?;
+        let from_canonical = load_extension(&canonical)?;
         writeln!(
             log,
             "extension.toml address: {}",
@@ -66,7 +66,7 @@ fn verify_payload_loader_reads_extension_toml() {
         assert_eq!(from_canonical.manifest.skills.len(), 1);
         assert_eq!(from_canonical.raw_manifest(), manifest("discovery"));
 
-        let from_legacy = load_extra(&legacy)?;
+        let from_legacy = load_extension(&legacy)?;
         writeln!(log, "extra.toml address: {}", from_legacy.content_address())?;
         assert_eq!(
             from_canonical.version_identity(),
@@ -78,7 +78,7 @@ fn verify_payload_loader_reads_extension_toml() {
         // different skill body changes the address.
         fs::write(canonical.join("skills/help.md"), b"# Changed skill\n")?;
         assert_ne!(
-            load_extra(&canonical)?.content_address(),
+            load_extension(&canonical)?.content_address(),
             from_legacy.content_address()
         );
         Ok(())
@@ -95,9 +95,9 @@ fn verify_payload_loader_refuses_both_manifests() {
         write_tree(&root, EXTENSION_TOML, "both")?;
         fs::write(root.join(EXTRA_TOML), manifest("both"))?;
 
-        let error = load_extra(&root).unwrap_err();
+        let error = load_extension(&root).unwrap_err();
         writeln!(log, "both files: {error:#}")?;
-        let ExtraError::Validation(message) = &error else {
+        let ExtensionError::Validation(message) = &error else {
             panic!("expected a validation error, got {error:?}");
         };
         assert!(
@@ -109,13 +109,13 @@ fn verify_payload_loader_refuses_both_manifests() {
         // be used to make the canonical manifest look unambiguous, or vice versa.
         fs::remove_file(root.join(EXTRA_TOML))?;
         fs::create_dir(root.join(EXTRA_TOML))?;
-        let error = load_extra(&root).unwrap_err();
+        let error = load_extension(&root).unwrap_err();
         writeln!(log, "legacy directory: {error:#}")?;
-        assert!(matches!(error, ExtraError::Validation(ref m) if m.contains("ambiguous")));
+        assert!(matches!(error, ExtensionError::Validation(ref m) if m.contains("ambiguous")));
 
         // Removing the stray entry makes the tree load again.
         fs::remove_dir(root.join(EXTRA_TOML))?;
-        assert_eq!(load_extra(&root)?.manifest.name, "both");
+        assert_eq!(load_extension(&root)?.manifest.name, "both");
         Ok(())
     });
 }
@@ -127,9 +127,9 @@ fn verify_payload_loader_reports_missing_extension_toml() {
     support::logged("manifest_discovery_missing", |log| {
         let temporary = tempfile::tempdir()?;
         fs::create_dir_all(temporary.path().join("skills"))?;
-        let error = load_extra(temporary.path()).unwrap_err();
+        let error = load_extension(temporary.path()).unwrap_err();
         writeln!(log, "missing manifest: {error:#}")?;
-        assert!(matches!(error, ExtraError::Io { .. }), "got {error:?}");
+        assert!(matches!(error, ExtensionError::Io { .. }), "got {error:?}");
         assert!(error.to_string().contains(EXTENSION_TOML), "{error}");
         Ok(())
     });
@@ -149,21 +149,21 @@ fn verify_symlinked_extension_toml_is_not_followed() {
         fs::write(root.join("skills/help.md"), b"# skill\n")?;
         std::os::unix::fs::symlink(&outside, root.join(EXTENSION_TOML))?;
 
-        let error = load_extra(&root).unwrap_err();
+        let error = load_extension(&root).unwrap_err();
         writeln!(log, "symlinked manifest: {error:#}")?;
         // The no-follow open fails (ELOOP) and surfaces as the typed I/O
         // error on the manifest, never as a parse of the link's target.
         assert!(
-            matches!(error, ExtraError::Io { ref path, .. } if path.ends_with(EXTENSION_TOML)),
+            matches!(error, ExtensionError::Io { ref path, .. } if path.ends_with(EXTENSION_TOML)),
             "a symlinked manifest must fail its no-follow read, got {error:?}"
         );
 
         // The symlink still counts as an extension.toml entry, so a legacy
         // manifest beside it is ambiguous rather than silently chosen.
         fs::write(root.join(EXTRA_TOML), manifest("linked"))?;
-        let error = load_extra(&root).unwrap_err();
+        let error = load_extension(&root).unwrap_err();
         writeln!(log, "symlink + legacy: {error:#}")?;
-        assert!(matches!(error, ExtraError::Validation(ref m) if m.contains("ambiguous")));
+        assert!(matches!(error, ExtensionError::Validation(ref m) if m.contains("ambiguous")));
         Ok(())
     });
 }
@@ -185,7 +185,7 @@ fn verify_manifest_filenames_are_reserved_payload_paths() {
                      [[skills]]\npath = '{shadow}'\n"
                 ),
             )?;
-            let error = load_extra(&root).unwrap_err();
+            let error = load_extension(&root).unwrap_err();
             writeln!(log, "{manifest_file} declaring {shadow}: {error:#}")?;
             assert!(
                 format!("{error:#}").contains("reserved payload destination"),
@@ -211,10 +211,10 @@ fn verify_store_locates_extension_toml_only_extension() {
         let store = DirExtensionStore::new(vec![primary.clone(), legacy_root.clone()]);
         let modern = store.extension_dir("modern").expect("extension.toml dir is found");
         assert_eq!(modern, primary.join("modern"));
-        assert_eq!(load_extra(&modern)?.manifest.name, "modern");
+        assert_eq!(load_extension(&modern)?.manifest.name, "modern");
 
         let older = ExtensionStore::extension_dir(&store, "older").expect("legacy dir is found");
-        assert_eq!(load_extra(&older)?.manifest.name, "older");
+        assert_eq!(load_extension(&older)?.manifest.name, "older");
 
         assert!(
             store.extension_dir("empty").is_none(),
@@ -246,14 +246,15 @@ fn verify_marketplace_round_trip_preserves_extension_toml() {
         let modern_source = temporary.path().join("modern-src");
         write_tree(&modern_source, EXTENSION_TOML, "modern")?;
         let published =
-            registry.publish(&load_extra(&modern_source)?, &modern_source, &publisher)?;
+            registry.publish(&load_extension(&modern_source)?, &modern_source, &publisher)?;
         writeln!(log, "published {}", published.artifact_dir.display())?;
         assert!(published.artifact_dir.join(EXTENSION_TOML).is_file());
         assert!(!published.artifact_dir.join(EXTRA_TOML).exists());
 
         let legacy_source = temporary.path().join("legacy-src");
         write_tree(&legacy_source, EXTRA_TOML, "older")?;
-        let legacy = registry.publish(&load_extra(&legacy_source)?, &legacy_source, &publisher)?;
+        let legacy =
+            registry.publish(&load_extension(&legacy_source)?, &legacy_source, &publisher)?;
         assert!(legacy.artifact_dir.join(EXTRA_TOML).is_file());
         assert!(!legacy.artifact_dir.join(EXTENSION_TOML).exists());
 
@@ -268,7 +269,10 @@ fn verify_marketplace_round_trip_preserves_extension_toml() {
         assert_eq!(verified.identity(), &published.identity);
         assert!(fetched.join(EXTENSION_TOML).is_file());
         assert!(!fetched.join(EXTRA_TOML).exists());
-        assert_eq!(load_extra(&fetched)?.version_identity(), published.identity);
+        assert_eq!(
+            load_extension(&fetched)?.version_identity(),
+            published.identity
+        );
 
         // A second manifest planted in a published artifact makes the version
         // incomplete instead of letting either file win.

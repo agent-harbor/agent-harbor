@@ -75,7 +75,7 @@ use ah_local_db::{
     TaskLaunchParamsRecord, TaskLaunchParamsStore, TaskStore, TeamId, TenantContext, TenantId,
     UpdateTaskParams,
 };
-use ah_rest_api_contract::{ExtrasRequest, SessionEvent, SessionLogLevel, SessionStatus};
+use ah_rest_api_contract::{ExtensionsRequest, SessionEvent, SessionLogLevel, SessionStatus};
 
 /// How a deployment runs a session that any path creates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -900,7 +900,7 @@ pub struct PlacedSession {
     /// `without`, per-task options and per-role selections), which shapes the
     /// session's assembled prompt. Only `POST /api/v1/tasks` has one; it is
     /// consumed here, at placement, and kept nowhere in memory.
-    pub extras_request: Option<ExtrasRequest>,
+    pub extensions_request: Option<ExtensionsRequest>,
     /// The catalog workspace (WA1) the session runs for, when its creator
     /// knows it before the session's row exists (`POST /api/v1/tasks` records
     /// it after placing its sessions); otherwise its task's, read here.
@@ -943,7 +943,7 @@ pub async fn place_session(
         team,
         executor_id,
         request,
-        extras_request,
+        extensions_request,
         workspace_uid,
     } = placed;
     // Whatever built the request, the persisted request and the job carry no
@@ -965,7 +965,7 @@ pub async fn place_session(
             task_id: task_id.as_deref(),
             repo_id: record.repo_id,
             workspace_uid,
-            extras_request: extras_request.as_ref(),
+            extensions_request: extensions_request.as_ref(),
         },
     )
     .await?;
@@ -1475,7 +1475,7 @@ struct PromptPlacement<'a> {
     task_id: Option<&'a str>,
     repo_id: Option<i64>,
     workspace_uid: Option<String>,
-    extras_request: Option<&'a ExtrasRequest>,
+    extensions_request: Option<&'a ExtensionsRequest>,
 }
 
 /// The prompt snapshot a session about to be placed is recorded with
@@ -1537,14 +1537,15 @@ async fn placement_prompt(
                 workspace_uid,
                 repo_key: placement.repo_id.map(|id| id.to_string()),
             };
-            let entitlement = crate::extras_entitlement::platform_entitlement_source(&state.config);
+            let entitlement =
+                crate::extensions_entitlement::platform_entitlement_source(&state.config);
             crate::session_prompt::placement_prompt_snapshot(
                 state.db.as_ref(),
                 &org_id,
                 session_id,
                 placement.session,
                 scope,
-                placement.extras_request,
+                placement.extensions_request,
                 &entitlement,
             )
             .await

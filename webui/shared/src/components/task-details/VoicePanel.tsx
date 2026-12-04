@@ -391,7 +391,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
               {mode => (
                 <button
                   type="button"
-                  class={`min-h-10 rounded-md border px-2 py-2 text-left text-xs transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary ${
+                  class={`min-h-10 rounded-md border px-2 py-2 text-left text-xs transition-colors focus-ring ${
                     audioMode() === mode
                       ? 'border-brand-primary bg-brand-primary/10 text-primary'
                       : 'border-bdr-interactive bg-surface-input text-primary hover:border-brand-primary/50'
@@ -623,7 +623,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
               {mode => (
                 <button
                   type="button"
-                  class={`rounded-md border px-2 py-1.5 text-xs focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary ${
+                  class={`rounded-md border px-2 py-1.5 text-xs focus-ring ${
                     screenContextMode() === mode
                       ? 'border-brand-primary bg-brand-primary/10 text-primary'
                       : 'border-bdr-interactive bg-surface-input text-primary hover:border-brand-primary/50'

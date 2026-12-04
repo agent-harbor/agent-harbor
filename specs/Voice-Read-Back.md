@@ -47,7 +47,26 @@ memo, a channel message), the action and the text are spoken or sent as a messag
 use the TTS content adaptation ([Voice Backend System](Voice-Backend-System.md)): identifiers are
 spelled or pronounced from the vocabulary, code is never read aloud.
 
-_Approved 2026-11-26 by ZK (S-1, G1; relayed by voice-mgr)._
+_Approved 2026-11-26 by ZK (S-1, G1)._
+
+**A call's verdict** ([Voice-Channel.md → The Prepared Call](Voice-Channel.md#the-prepared-call))
+is read back on a surface with no screen, and on a large screen
+([Voice-Channel.md → The verdict, by surface](Voice-Channel.md#the-verdict-by-surface)). What is
+spoken is short: the question in a few words, the decision, then each condition and open item in
+one sentence each. A low confidence is said first ("I'm not sure I understood this one"). It ends
+with "Confirm, change, or discard?". The answer is parsed as any read-back answer
+([Answering a Read-Back](#answering-a-read-back)):
+
+- confirm words confirm it;
+- a correction ("change it to Friday", "not Alice, Bob") amends the verdict, and the amended
+  verdict is read back again;
+- "discard" or "drop it", alone, discards it: the record is kept and nothing is relayed;
+- "later" leaves it to confirm, as an inbox item.
+
+Doubt never confirms and never discards. A confirm or a discard is followed by "Done. Say undo to
+take it back", and "undo" within 10 s reverses it.
+
+_The call's verdict: approved 2026-11-30 by ZK (call-surfaces q4)._
 
 ## When the Read-Back Comes
 
@@ -180,7 +199,7 @@ by that word, and is asked about. A word that is not in `confirm_words`, such as
 confirmation: the answer goes to the model. _(The VUC-R3 parser's choices; approved 2026-11-23 by ZK.)_ The answer's ASR prompt is the read-back text plus the original prompt. The keyboard can
 edit the read-back at any time; voice is never the only way.
 
-_Approved 2026-11-26 by ZK (S-1, G5, G6, G7; relayed by voice-mgr)._
+_Approved 2026-11-26 by ZK (S-1, G5, G6, G7)._
 
 ## Committing
 
@@ -217,7 +236,7 @@ The whole `CorrectionResult` is recorded with the commit (§ Committing).
 `Anchor` is specified in
 [Voice Dictation Intents → Anchoring Feedback](Voice-Dictation-Intents.md#anchoring-feedback).
 
-_Approved 2026-11-26 by ZK (S-1, G3, G4; relayed by voice-mgr)._
+_Approved 2026-11-26 by ZK (S-1, G3, G4)._
 
 ## Measurements
 
@@ -237,7 +256,7 @@ the [Voice Backend System](Voice-Backend-System.md) benchmark harness:
   context's end rule is (a key release, a closing phrase, a turn end or a silence); the wait for
   the end of input itself is measured separately (VUC-R2, VUC-R6). VUC-R1 (an Apple M1 Pro laptop, synthetic
   speech, 2026-11-26): shown 1.29 s median (p90 1.47 s) and first audio 1.48 s (p90 1.72 s)
-  after a 0.6 s turn end. _Approved 2026-11-26 by ZK (R1-1)._ _Approved 2026-11-26 by ZK (S-1, G2; relayed by voice-mgr)._
+  after a 0.6 s turn end. _Approved 2026-11-26 by ZK (R1-1)._ _Approved 2026-11-26 by ZK (S-1, G2)._
 - the share of read-backs confirmed with no correction;
 - the rounds to OK.
 

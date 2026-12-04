@@ -210,6 +210,7 @@
     - [ ] Let practice Extensions declare trigger bindings alongside their schedules; reconcile them through the Enabled-Practices EP5 ownership model.
     - [ ] Provide inbound/outbound IFTTT/n8n bridges using generic HTTP adapters, with declared delivery guarantees.
     - [ ] Pin accepted revisions, correlate buffered waits, and support disable/re-enable and explicit replay.
+    - [ ] Let a scheduled task's =workflow= target name a registered graph revision, pinned when the schedule is created or edited, so every occurrence runs that pin and a repository edit between scheduling and firing changes nothing ([[file:../specs/Scheduled-Tasks.md][Scheduled-Tasks.md]] § "Visually Defined Graph Workflows").
     - [ ] Address each trigger delivery to (organization, binding revision, source event, run, subscription) after checking the publisher's authority; a wait consumes only deliveries addressed to its run and subscription; each fan-out subscription has its own delivery record and outcome (consumed, cancelled, expired, replayed, buffer full).
 
 *** Verification
@@ -352,4 +353,23 @@
 *** Verification
     - test_name: test_workflows_literal_external_text_is_not_expanded
       description: A task whose prompt holds an external segment with a line =/front-end-task= (an allowlisted command with a script in =.agents/workflows/=) renders the line verbatim and runs no script; a symbolic link =.agents/workflows/x= pointing outside the directory is refused. Control: the same line written by the author runs the script.
+      status: pending
+
+** GW17: An execution's token mutates only its own lineage
+   :PROPERTIES:
+   :status: planned
+   :depends_on: GW13
+   :complexity: medium
+   :END:
+
+   =specs/Graph-Workflows.md= § Workflow runs ("what an execution's token can do"; operator decision 2026-11-30, question Q-950). An execution's SDK token creates operations and starts runs as before, but cancels, resumes, reconciles and delivers wait events only to operations and runs whose recorded path passes through its operation, unless the run's definition declares a =crossRun= capability for that target; every reconcile receipt names the execution and its evidence. Today the token's mutating routes (=handlers/operations.rs=, =require_mutating_role=; =handlers/workflow_runs.rs= =cancel_workflow_run=; the SDK allowlist in =handlers/sdk.rs=) check the role and the task only, so a registered command can reconcile a sibling node's ambiguous effect as =performed= or cancel a sibling run.
+
+*** Deliverables
+    - [ ] The run definition schema gains =crossRun= (the targets a node's execution may act on outside its lineage), validated at admission and pinned on the run; both SDKs' typed constructors carry it.
+    - [ ] Cancel, resume, reconcile and wait-event delivery from an execution's token check that the target's recorded path passes through the token's operation, or that a declared =crossRun= names it; otherwise =403=. Callers holding no execution's token are unchanged.
+    - [ ] A reconcile receipt records the acting execution (its operation id) and the evidence submitted with the reconcile.
+
+*** Verification
+    - test_name: test_gw_execution_token_cannot_reconcile_a_sibling
+      description: A run with two =workflow= nodes; node A's token reconciles node B's =effect_ambiguous= operation as =performed= and cancels a run B started: both are refused =403=. Control: A's token reconciles an operation it created and cancels a run it started; with =crossRun= declared for B, A's reconcile of B's operation is admitted and its receipt names A's execution and evidence.
       status: pending

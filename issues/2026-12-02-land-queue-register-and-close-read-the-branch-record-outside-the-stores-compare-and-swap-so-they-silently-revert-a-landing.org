@@ -1,0 +1,140 @@
+#+TITLE: =land_queue.py= =register= and =close= read the branch record outside the store's compare-and-swap, so either silently reverts the queue's record of a landing: closing =halt-discovery= reverted =last_landed_*= from the landing three minutes earlier
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: agent-harbor @ origin/agents 4c6ff7739db0; record store agent-harbor-manifests @ a9f8d910
+  :area: scripts/land_queue.py (=register=, =close=, =Store.put_registration=, =Store.write=)
+  :END:
+
+* Observed
+
+  =scripts/land_queue.py close --branch halt-discovery= set =state = "closed"=
+  and, in the same commit, reverted the three fields the queue had just
+  written for that branch's landing. The store's own history shows both
+  commits, three minutes apart:
+
+  #+begin_example
+  a9f8d910 landing: close agent-harbor halt-discovery
+  608115fb landing: agent-harbor landed session-archive@e4aeef3439d4, halt-discovery@b9036175c6ad as 4c6ff7739db0
+  #+end_example
+
+  =git show a9f8d910= on =landing/agent-harbor/branches/halt-discovery.toml=:
+
+  #+begin_example
+  -state = "active"
+  +state = "closed"
+   registered_at = "2026-11-25T00:32:21Z"
+   registered_by = "zahary@gpu-server-001"
+   manager = ""
+  -last_landed_snapshot = "b9036175c6addcdfc37c18f0897607dfbcdb41ab"
+  -last_landed_merge = "4c6ff7739db0d79101570b449b5d31e090ad567d"
+  -last_landed_at = "2026-12-01T22:44:10Z"
+  +last_landed_snapshot = "99a1bb999ed6d100fe0f3cf263e23bd91c16c78c"
+  +last_landed_merge = "eff3ff4252c0fa0cf16946f458412d2cf3967ed8"
+  +last_landed_at = "2026-11-29T23:09:31Z"
+  #+end_example
+
+  The record now names the 2026-11-29 landing as the branch's last, and the
+  2026-12-02 one -- which is on =agents= as =4c6ff7739db0= -- is absent from
+  the queue's memory of it. No error was printed; =close= exited =0=.
+
+  This was triggered from an ordinary session, by the documented command, with
+  no concurrency on the operator's side: the queue landed the branch and the
+  close followed it. I ran it, which is how it was found.
+
+* Expected
+
+  A session-side write of one field of a branch record leaves every other
+  field as the queue last wrote it. =register='s docstring states this
+  intent -- "Registers =branch= (or re-activates it), keeping the queue's
+  =last_landed= fields" -- and =close= needs the same guarantee for the
+  converse reason: a branch is closed exactly when its last landing has just
+  happened, so the close is maximally likely to race it.
+
+* Evidence
+
+  The read happens before the synchronisation that would make it current.
+
+  - =close= (=scripts/land_queue.py:661=) and =register= (=:648=) both read
+    the record, mutate the object, and hand *that object* to
+    =Store.put_registration=:
+
+    #+begin_example
+    reg = store.registration(branch)          # read, from the local checkout
+    reg.state = "closed"
+    store.put_registration(reg, ...)
+    #+end_example
+
+  - =Store.put_registration= (=:633=) closes over the already-materialised
+    =reg= and its =apply()= writes =reg.to_toml()=. It never re-reads.
+
+  - =Store.write= (=:609=) synchronises *inside* itself, after that read has
+    already happened: =with self.locked(): for attempt ...: self._sync(branch);
+    paths = apply()=. So =_sync= pulls the queue's newer record and =apply()=
+    then overwrites the file with the stale copy.
+
+  - The compare-and-swap is on the ref, not the fields: the push succeeds
+    because our commit sits on top of the queue's, so the retry path never
+    runs and nothing detects the reverted values.
+
+  - =record_landed= (=:2163=) is the same module's correct pattern, and its
+    comment says why: its =apply()= re-reads each registration *inside* the
+    closure, "re-run on every retry", precisely so a concurrent write is not
+    lost. =register= and =close= are the two callers that do not.
+
+* Impact
+
+  Low for the branch I closed and higher in two other paths, so worth fixing
+  rather than noting.
+
+  For a branch that stays closed the fields are inert -- the queue skips it,
+  so a stale =last_landed_*= changes nothing.
+
+  Re-registration is where it bites. =register= keeps these fields by design,
+  so a later =register= of this branch resurrects the 2026-11-29 values, and
+  the R2 check (=:1704=) then requires a push to contain =eff3ff4252c0= rather
+  than =4c6ff7739db0=. That is a *weaker* test than intended: it would admit a
+  branch that does not contain its own most recent landing, which is the exact
+  condition R2 exists to refuse.
+
+  Two further consumers read the same fields: the branch interval (=:1621=)
+  dates the next eligible landing from =last_landed_at=, and duplicate
+  suppression (=:1598=) compares =last_landed_snapshot=. A =register= racing a
+  landing -- same code path, on an *active* branch -- would hit both with the
+  branch still in the queue.
+
+  =just land-status= without =--branch= also reports the fleet's last landing
+  as the maximum =last_landed_at= over all registrations (=:3170=), so a
+  clobbered record can make the queue look staler than it is.
+
+* Suggested direction
+
+  Move the read inside the closure, as =record_landed= already does: have
+  =put_registration= take the branch and a mutator rather than a built
+  =Registration=, re-read under =_sync= on each attempt, apply the mutation,
+  and write that. =register= becomes "set session/state/manager/registered_*",
+  =close= becomes "set state", and both then preserve whatever the queue wrote
+  in between.
+
+  Worth deciding at the same time: whether a session-side writer should touch
+  =last_landed_*= at all. They are documented as "written by the queue only"
+  (=:286=), so a narrower fix is for =put_registration= to refuse to change
+  them -- which would have turned this silent revert into an error.
+
+  A test for it is cheap and belongs with the fix: write a registration, have
+  a second writer update =last_landed_*= behind it, then =close= the branch
+  and assert the landing fields survive. =just test-land-queue= is the suite.
+
+* Related
+
+  - [[file:2026-11-27-the-landing-queues-memory-cap-oom-kills-every-gate-so-nothing-lands.org][2026-11-27 the landing queue's memory cap OOM-kills every gate]] -- the
+    other open queue record from this campaign. Unrelated mechanism: that one
+    is the gate's memory, this one is the record store's write path.
+  - The landing this reverted is =b9036175c6ad= as =4c6ff7739db0=
+    (2026-12-02), which is on =agents= and verified there; only the queue's
+    record of it was lost. The repair is three fields in
+    =landing/agent-harbor/branches/halt-discovery.toml=, deliberately left to
+    the queue's owner rather than hand-edited from a session, since editing
+    the store by hand is the same unsynchronised write that caused this.

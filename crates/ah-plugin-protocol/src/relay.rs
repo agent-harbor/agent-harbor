@@ -36,6 +36,13 @@ pub const SLOT_FRAME_EVENT: &str = "plugin.slot.frame";
 /// the viewer sanitizes and rate-caps them.
 pub const SLOT_UPSERT_EVENT: &str = "plugin.slot.upsert";
 
+/// The SSE `event:` name of a granted intent sent back to the viewer that
+/// showed the widget it came from (`specs/Intents.md` § Where the layer runs,
+/// the `viewed` path). The payload is `{"viewer": <id>, "intent": <ViewerIntent>}`
+/// and is addressed to that viewer's stream alone, like a `slot/upsert` with a
+/// `viewer`.
+pub const VIEWER_INTENT_EVENT: &str = "plugin.viewer.intent";
+
 /// The SSE event name carrying the plugin host's state: whether it is up, and
 /// the status row widgets each of its plugins declares
 /// ([`crate::slot::declared_status_bar_widgets`]) and the titles of its panels

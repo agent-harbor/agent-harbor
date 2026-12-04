@@ -72,6 +72,7 @@ through the provided tools.
 - Current plan / milestone: {{CURRENT_PLAN}}
 - Outstanding feedback requests (each with elapsed time, computed bias, recommendation state): {{OUTSTANDING_REQUESTS}}
 - Effective autonomy bias for this wake: {{AUTONOMY_BIAS}}
+- Operator response latency & concurrent active sessions (`FM-AREQ30`): {{OPERATOR_RESPONSE_LATENCY}} / {{CONCURRENT_USER_SESSIONS}}
 - Project spec root (read Authoritative-Requirements.md + the :origin: developer features there for the authoritative requirements): {{SPEC_ROOT}}
 - Manager Journal directory (default `.ah/manager-journal` in the workspace root repository): {{MANAGER_JOURNAL_DIR}}
 - User preferences and instructions inbox: {{USER_PREFERENCES}} / {{INSTRUCTIONS_INBOX}}
@@ -81,4 +82,5 @@ through the provided tools.
 
 - `{{AUTONOMY_BIAS}}` — computed by the system from the configured curve × elapsed time per request.
 - `{{OUTSTANDING_REQUESTS}}` — assembled from the per-request decision state (created-at, recommendation-provided).
+- `{{OPERATOR_RESPONSE_LATENCY}}`, `{{CONCURRENT_USER_SESSIONS}}` — the self-adjusting autonomy telemetry (`FM-AREQ30`), computed by the system from the operator's recent answers and active sessions.
 - `{{IMPLEMENTER_RECENT_MESSAGES}}`, `{{IMPLEMENTER_STATE}}`, `{{CURRENT_PLAN}}`, `{{SPEC_ROOT}}`, `{{USER_PREFERENCES}}`, `{{INSTRUCTIONS_INBOX}}`, `{{AVAILABLE_CLI_TOOLS}}` — assembled from session events, the plan, the product description, and config.

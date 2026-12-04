@@ -229,7 +229,7 @@ describe('M6: SSR Content Validation', () => {
       interaction: () => ({}),
       submit: vi.fn(),
       removeDraft: vi.fn(),
-      launchExtras: () => [],
+      launchExtensions: () => [],
       // No fleet servers and no account choices in the launch dialog.
       launchFleet: () => undefined,
       launchAccounts: () => undefined,

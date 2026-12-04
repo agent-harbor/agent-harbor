@@ -358,6 +358,16 @@
       status: passing
       file: crates/ah-scheduled-tasks-parser/src/next_fire.rs
 
+    - test_name: cron_time_outside_a_dst_transition_keeps_its_wall_clock
+      description: cron "0 9 * * *" with timezone "Europe/Berlin" fires at 07:00 UTC on the spring-forward day (2026-03-29) and at 08:00 UTC on the fall-back day (2026-10-25): an hour no transition touches keeps its wall-clock time.  (Spec verification point 10.)
+      status: pending
+      file: crates/ah-scheduled-tasks-parser/src/next_fire.rs
+
+    - test_name: rrule_count_counts_occurrences_from_the_anchor
+      description: "FREQ=DAILY;COUNT=3" on a task created at 2026-06-11T12:00:30Z, held by =pause= across its second occurrence, fires on 2026-06-11T12:01Z and 2026-06-13T12:01Z and then never again: the held occurrence uses up the count, and an edit of =schedule= keeps the anchor.  (Spec "RRULE syntax (subset)", Anchor.)
+      status: pending
+      file: crates/ah-scheduled-tasks-runtime/tests/runner_integration.rs
+
     - test_name: jitter_is_deterministic_per_seed
       description: =apply_jitter(scheduled_task_id, base, 600)= returns the same offset on two calls; different =scheduled_task_id= with same base returns a different offset; =jitter_secs=0= returns base unchanged.  (Spec verification point 11.)  Realised as =jitter::tests::same_inputs_same_offset= + =jitter::tests::different_ids_different_offsets= + =jitter::tests::zero_jitter_returns_base= + =jitter::tests::offset_within_bounds=.
       status: passing

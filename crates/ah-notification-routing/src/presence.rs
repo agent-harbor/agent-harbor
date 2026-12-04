@@ -65,6 +65,12 @@ pub struct ClientAttention {
     pub locked: Option<bool>,
     /// When the report stops holding.
     pub lease_until: DateTime<Utc>,
+    /// The OS login session ah-background handed the client, when it is
+    /// linked (A.12; spec § Whereabouts, "Lock and idle from ah-background").
+    pub os_session_id: Option<String>,
+    /// ah-background's own report (`surface: "background"`): never a screen;
+    /// its lock and input apply to the clients of its session.
+    pub background: bool,
 }
 
 /// (org_id, user_id) → client_id → that client's latest attention.
@@ -102,6 +108,12 @@ impl InMemoryScreens {
     /// device is at the screen when one of its clients is visible, holds a
     /// live lease and is not known to be locked, and the device's most
     /// recent input is within `idle_limit`.
+    ///
+    /// ah-background's reports are never screens. Each applies only to the
+    /// clients reporting its `os_session_id`: its `locked: true` makes them
+    /// locked whatever they report, and its `last_input_at` (input anywhere
+    /// in that login session) counts as their input too. A client outside
+    /// the session, such as a TUI over SSH, keeps its own signals.
     pub fn present_at(
         &self,
         org_id: &str,
@@ -115,16 +127,46 @@ impl InMemoryScreens {
         };
         let live: Vec<&ClientAttention> =
             clients.values().filter(|c| c.lease_until > now).collect();
+        // Per OS login session, from ah-background: locked or not, and the
+        // session's last input.
+        let mut session_locked: HashMap<&str, bool> = HashMap::new();
+        let mut session_input: HashMap<&str, DateTime<Utc>> = HashMap::new();
+        for c in live.iter().filter(|c| c.background) {
+            let Some(session) = c.os_session_id.as_deref() else {
+                continue;
+            };
+            if c.locked == Some(true) {
+                session_locked.insert(session, true);
+            }
+            let e = session_input.entry(session).or_insert(c.last_input_at);
+            if c.last_input_at > *e {
+                *e = c.last_input_at;
+            }
+        }
+        let input_of = |c: &ClientAttention| match c
+            .os_session_id
+            .as_deref()
+            .and_then(|s| session_input.get(s))
+        {
+            Some(t) => c.last_input_at.max(*t),
+            None => c.last_input_at,
+        };
+        let locked_of = |c: &ClientAttention| {
+            c.locked == Some(true)
+                || c.os_session_id.as_deref().is_some_and(|s| session_locked.contains_key(s))
+        };
+        let live: Vec<&ClientAttention> = live.into_iter().filter(|c| !c.background).collect();
         // A device's last input is the latest among its live clients; a
         // locked report on any of them makes the device away.
         let mut device_input: HashMap<&str, DateTime<Utc>> = HashMap::new();
         let mut device_locked: HashMap<&str, bool> = HashMap::new();
         for c in &live {
-            let e = device_input.entry(c.device_id.as_str()).or_insert(c.last_input_at);
-            if c.last_input_at > *e {
-                *e = c.last_input_at;
+            let input = input_of(c);
+            let e = device_input.entry(c.device_id.as_str()).or_insert(input);
+            if input > *e {
+                *e = input;
             }
-            if c.locked == Some(true) {
+            if locked_of(c) {
                 device_locked.insert(c.device_id.as_str(), true);
             }
         }
@@ -137,7 +179,7 @@ impl InMemoryScreens {
             .map(|c| ScreenTarget {
                 client_id: c.client_id.clone(),
                 device_id: c.device_id.clone(),
-                last_input_at: c.last_input_at,
+                last_input_at: input_of(c),
             })
             .collect();
         out.sort_by(|a, b| {
@@ -231,7 +273,105 @@ mod tests {
             last_input_at: now - chrono::Duration::seconds(input_secs_ago),
             locked,
             lease_until: now + chrono::Duration::seconds(60),
+            os_session_id: None,
+            background: false,
         }
+    }
+
+    /// A client linked to an OS login session.
+    fn linked(
+        client: &str,
+        device: &str,
+        session: &str,
+        input_secs_ago: i64,
+        now: DateTime<Utc>,
+    ) -> ClientAttention {
+        ClientAttention {
+            os_session_id: Some(session.to_string()),
+            ..report(client, device, true, input_secs_ago, None, now)
+        }
+    }
+
+    /// ah-background's report for a session.
+    fn background(
+        session: &str,
+        locked: Option<bool>,
+        idle_secs: i64,
+        now: DateTime<Utc>,
+    ) -> ClientAttention {
+        ClientAttention {
+            os_session_id: Some(session.to_string()),
+            background: true,
+            ..report(
+                &format!("bg-{session}"),
+                &format!("bg-device-{session}"),
+                false,
+                idle_secs,
+                locked,
+                now,
+            )
+        }
+    }
+
+    fn ids(targets: Vec<ScreenTarget>) -> Vec<String> {
+        let mut v: Vec<String> = targets.into_iter().map(|t| t.client_id).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_background_lock_makes_only_its_sessions_clients_away() {
+        let s = InMemoryScreens::new();
+        let now = Utc::now();
+        s.report("o", "u", linked("tab", "browser", "s1", 5, now));
+        s.report("o", "u", report("tui-ssh", "tui", true, 5, None, now));
+        s.report(
+            "o",
+            "u",
+            linked("other-session-tab", "browser-2", "s2", 5, now),
+        );
+        s.report("o", "u", background("s1", Some(true), 5, now));
+        assert_eq!(
+            ids(s.present_at("o", "u", Duration::from_secs(120), now)),
+            vec!["other-session-tab".to_string(), "tui-ssh".to_string()]
+        );
+        // Unknown (`null`) and unlocked lock nobody.
+        s.report("o", "u", background("s1", None, 5, now));
+        assert_eq!(
+            ids(s.present_at("o", "u", Duration::from_secs(120), now)).len(),
+            3
+        );
+    }
+
+    #[test]
+    fn input_anywhere_in_the_session_keeps_its_clients_present() {
+        let s = InMemoryScreens::new();
+        let now = Utc::now();
+        s.report("o", "u", linked("tab", "browser", "s1", 600, now));
+        s.report("o", "u", report("tui-ssh", "tui", true, 600, None, now));
+        s.report("o", "u", background("s1", Some(false), 5, now));
+        let present = s.present_at("o", "u", Duration::from_secs(120), now);
+        assert_eq!(ids(present.clone()), vec!["tab".to_string()]);
+        assert_eq!(
+            present[0].last_input_at,
+            now - chrono::Duration::seconds(5),
+            "the session's input is the client's"
+        );
+        // The background report is never a screen, and an expired one applies to nobody.
+        let expired = ClientAttention {
+            lease_until: now - chrono::Duration::seconds(1),
+            ..background("s1", Some(true), 5, now)
+        };
+        s.report("o", "u", expired);
+        assert!(
+            ids(s.present_at("o", "u", Duration::from_secs(700), now))
+                .iter()
+                .all(|c| !c.starts_with("bg-"))
+        );
+        assert_eq!(
+            ids(s.present_at("o", "u", Duration::from_secs(700), now)).len(),
+            2
+        );
     }
 
     #[test]

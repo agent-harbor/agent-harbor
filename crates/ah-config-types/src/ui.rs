@@ -131,8 +131,10 @@ pub struct StatusBarConfig {
     /// 0 to 4.
     pub gutter: Option<crate::status_bar_gutter::StatusBarGutter>,
     /// The widgets the status row shows, in order, in every view: widget
-    /// names in braces separated by spaces; up to two `{spacer}`s split
-    /// it into the left, centre and right groups (SVSB-AREQ8, SVSB-AREQ14).
+    /// names in braces separated by spaces, each optionally with its
+    /// priority after a colon (`{cost:80}`, 0 to 99, a higher priority kept
+    /// longer); up to two `{spacer}`s split it into the left, centre and
+    /// right groups (SVSB-AREQ8, SVSB-AREQ14, SVSB-AREQ15).
     /// Unset: each view's default template.
     pub template: Option<String>,
     /// The native live recorder's template; wins over `template`.
@@ -141,21 +143,7 @@ pub struct StatusBarConfig {
     pub template_post_record: Option<String>,
     /// The Agent Activity view's template; wins over `template`.
     pub template_activity: Option<String>,
-    /// The order in which widgets give up their space on a narrow row,
-    /// replacing steps 7 to 12 of "When the row is too narrow"; a widget it
-    /// does not list drops before every listed one.
-    pub drop_order: Option<Vec<String>>,
-    /// A shortcut widget's tier, overriding its default (SVSB-AREQ14):
-    /// `{ tools = 2 }`. Tier 3 widgets drop first, tier 1 last; a
-    /// contributed widget given a tier is a shortcut. `drop-order` wins for
-    /// the widgets it lists.
-    pub tiers: Option<std::collections::BTreeMap<String, ShortcutTier>>,
 }
-
-/// A shortcut widget's tier in `tui.status-bar.tiers`: 1 (dropped last) to
-/// 3 (dropped first).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ShortcutTier(#[schemars(range(min = 1, max = 3))] pub u8);
 
 /// `tui.status-bar.cost`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

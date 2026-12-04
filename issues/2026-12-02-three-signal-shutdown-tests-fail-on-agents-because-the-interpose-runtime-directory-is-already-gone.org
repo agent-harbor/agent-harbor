@@ -1,0 +1,40 @@
+#+TITLE: Three signal_shutdown tests of ah-fs-snapshots-daemon fail on agents: the interpose-runtime directory is gone before the test reads it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: agents c0f7e52609 (clean checkout) on nixos-ci-bare-002, `just test-rust-package-focused ah-fs-snapshots-daemon -E 'binary(signal_shutdown)'`; the same three fail on two unrelated branches (rq-ahsbx/fix-daemon-mount-uid-authz, rq-ahsbx/fix-snapshot-daemon-helpers), and on nixos-ci-bare-001
+  :area: crates/ah-fs-snapshots-daemon/tests/signal_shutdown.rs (~1021), the daemon's interpose shutdown cleanup
+  :END:
+
+* Observed
+
+  ~sighup_survives_and_sigterm_cleans_managed_transports~,
+  ~sigint_cleans_managed_transports_with_idle_client~ and
+  ~stdin_sighup_survives_and_sigterm_cleans_managed_transports~ fail (0/3) on a
+  clean ~agents~ checkout:
+
+  #+begin_example
+  panicked at crates/ah-fs-snapshots-daemon/tests/signal_shutdown.rs:1021:9:
+  read directory .../ah-daemon-signal-XXXXXX/interpose-runtime: No such file or directory (os error 2)
+  #+end_example
+
+  The FUSE and interpose mounts of each test succeed; the failure is in the
+  post-shutdown check, which reads the interpose runtime directory that the
+  daemon's shutdown has already removed (or never kept at that path).
+
+* Expected
+
+  The tests are part of the package suite run for every daemon change
+  (AGENTS.md "Which tests to run while developing"), so they must pass on
+  ~agents~. Either the daemon's shutdown keeps what the test inspects, or the
+  test asserts the cleanup that now happens (the runtime directory removed);
+  which is right follows the daemon's shutdown contract in
+  ~specs/FS-Snapshots/FS-Snapshots-Overview.md~ (managed transports cleaned
+  on SIGTERM/SIGINT, surviving SIGHUP).
+
+* Notes
+
+  Full output of one run: nixos-ci-bare-002
+  ~/rq-ahsbx/base-c0f7/target/test-logs/ah-fs-snapshots-daemon/sighup-survives-and-sigterm-cleans-managed-transports-*.log.

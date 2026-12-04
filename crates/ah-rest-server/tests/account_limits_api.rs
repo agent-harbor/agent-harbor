@@ -1584,6 +1584,76 @@ async fn e2e_account_removed_from_the_registry_leaves_the_dashboard() {
     assert!(ids.contains(&"codex:work-b"), "{ids:?}");
 }
 
+/// Every stream of an organization shares one read of the store per change
+/// (`SharedStoreReads`): before, each open stream re-read the whole store on
+/// every change notice, so a write cost as many reads as there were streams
+/// (a daemon holds one per foreground wrapper). Here several streams see one
+/// write, and the store is read at most once per notice that write sent,
+/// never once per stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_account_limits_streams_share_one_store_read_per_change() {
+    use ah_rest_server::handlers::account_limits::SharedStoreReads;
+    const STREAMS: usize = 6;
+    let server = start_server(None).await;
+    let mut log = FailureLog::new("account_limits_api", "sse_shared_read");
+    let http = client();
+    let auth = format!("AhUiToken {}", server.gui_token());
+    let mut streams = Vec::new();
+    for _ in 0..STREAMS {
+        let mut events = SseReader::open(&http, &server.url("/events"), &auth).await;
+        let snapshot = events.next_event(Duration::from_secs(5)).await.expect("the snapshot");
+        assert_eq!(snapshot.event.as_deref(), Some("snapshot"));
+        streams.push(events);
+    }
+    let reads = SharedStoreReads::of(&server.server_db);
+    let changes = server.server_db.account_limit_changes();
+    let (reads_before, notices_before) = (reads.store_reads(), changes.generation());
+
+    let observed = now_ms();
+    record(
+        &server.server_db,
+        WindowSpec {
+            account_id: "codex:work-b",
+            agent: "codex",
+            provider: LimitProvider::OpenAiChatgpt,
+            kind: WindowKind::Rolling5h,
+            status: WindowStatus::Warning,
+            used_percent: Some(61.0),
+            reset_at_ms: Some(observed + 4 * HOUR_MS),
+            observed_at_ms: observed,
+        },
+    )
+    .await;
+    for (index, events) in streams.iter_mut().enumerate() {
+        let update = events
+            .next_event(Duration::from_secs(5))
+            .await
+            .unwrap_or_else(|| panic!("stream {index}: window_updated"));
+        assert_eq!(
+            update.event.as_deref(),
+            Some("window_updated"),
+            "{}",
+            update.raw
+        );
+        assert_eq!(frame_json(&update)["window"]["used_percent"], 61.0);
+    }
+
+    let store_reads = reads.store_reads() - reads_before;
+    let notices = changes.generation() - notices_before;
+    log.record(format_args!(
+        "streams={STREAMS} notices={notices} store_reads={store_reads}"
+    ));
+    assert!(store_reads >= 1, "the change was read");
+    assert!(
+        store_reads <= notices,
+        "at most one read per notice: {store_reads} reads for {notices} notices"
+    );
+    assert!(
+        (store_reads as usize) < STREAMS,
+        "the streams share their reads: {store_reads} reads for {STREAMS} streams"
+    );
+}
+
 /// The first SSE frame is the snapshot. A window the daemon records (what the
 /// proxy's ingest does since RA-M1b: the daemon commits and announces it)
 /// arrives as `window_updated` within 3 s, and changed credential facts as
@@ -2276,7 +2346,7 @@ fn sample_task_request() -> CreateTaskRequest {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),

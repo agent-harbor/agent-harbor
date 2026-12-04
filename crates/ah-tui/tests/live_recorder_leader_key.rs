@@ -471,7 +471,7 @@ fn lrk_native_view_routes_bare_keys_to_the_agent_and_followers_to_ah() {
 // LRK-AREQ5: the status row names the leader
 // ---------------------------------------------------------------------------
 
-/// The native row ends with `Ctrl+6 then key`, after the switch affordance
+/// The native row starts with `Ctrl+6 then key` (SVSB-AREQ14), with no switch affordance
 /// named by its post-leader key (`Tab Switch to AH TUI`: both views of the live
 /// recorder show the same row, `specs/Session-Viewer-Status-Bar.md`
 /// SVSB-AREQ1); leader mode lists the followers in order, the switch among
@@ -486,8 +486,8 @@ fn lrk_status_row_names_the_leader_and_lists_followers_in_leader_mode() {
     let idle = footer(&mut session);
     log.line(format!("idle: {idle:?}"));
     assert!(
-        idle.ends_with("Ctrl+6 then key"),
-        "the native row ends with the leader caption: {idle:?}"
+        idle.trim_start().starts_with("Ctrl+6 then key"),
+        "the native row starts with the leader caption (SVSB-AREQ14): {idle:?}"
     );
     // No switch in the row (SVSB-AREQ4); the leader-mode row names it.
     assert!(!idle.contains("Switch to AH TUI"), "{idle:?}");
@@ -516,7 +516,7 @@ fn lrk_status_row_names_the_leader_and_lists_followers_in_leader_mode() {
 
     press(&mut log, &mut session, &mut sw, key(KeyCode::Esc));
     let back = footer(&mut session);
-    assert!(back.ends_with("Ctrl+6 then key"), "{back:?}");
+    assert!(back.trim_start().starts_with("Ctrl+6 then key"), "{back:?}");
     assert!(!back.contains("h All commands"), "{back:?}");
 }
 
@@ -540,7 +540,7 @@ fn lrk_status_row_follows_a_leader_override() {
 
     let idle = footer(&mut session);
     log.line(format!("idle: {idle:?}"));
-    assert!(idle.ends_with("F12 then key"), "{idle:?}");
+    assert!(idle.trim_start().starts_with("F12 then key"), "{idle:?}");
     assert!(!idle.contains("Ctrl+6"), "{idle:?}");
 
     let outcome = press(&mut log, &mut session, &mut sw, leader());
@@ -734,7 +734,7 @@ fn lrk_inbox_keys_are_the_agents_without_an_inbox_source() {
         "{row:?}"
     );
     // The leader caption is there even so.
-    assert!(row.ends_with("Ctrl+6 then key"), "{row:?}");
+    assert!(row.trim_start().starts_with("Ctrl+6 then key"), "{row:?}");
 
     press(&mut log, &mut session, &mut sw, leader());
     press(&mut log, &mut session, &mut sw, key(KeyCode::Char('?')));
@@ -1054,7 +1054,10 @@ fn lrk_status_row_keeps_every_indicator_at_160_columns() {
     let row = footer_at(&mut session, 160);
     log.line(format!("160: {row:?}"));
     assert!(shows_indicators(&row), "160: {row:?}");
-    assert!(row.ends_with("Ctrl+6 then key"), "160: {row:?}");
+    assert!(
+        row.trim_start().starts_with("Ctrl+6 then key"),
+        "160: {row:?}"
+    );
 
     let mut saw_short_caption = false;
     let mut caption_gone = false;
@@ -1064,8 +1067,8 @@ fn lrk_status_row_keeps_every_indicator_at_160_columns() {
         for gone in ["\u{2195}", "/300"] {
             assert!(!row.contains(gone), "{width}: `{gone}` in {row:?}");
         }
-        let full_caption = row.ends_with("Ctrl+6 then key");
-        let short_caption = row.ends_with("Ctrl+6 \u{2026}");
+        let full_caption = row.trim_start().starts_with("Ctrl+6 then key");
+        let short_caption = row.trim_start().starts_with("Ctrl+6 \u{2026}");
         if full_caption {
             assert!(
                 shows_indicators(&row) && !saw_short_caption,
@@ -1501,7 +1504,7 @@ fn lrk_caption_names_the_hosts_leader_form() {
         let idle = footer(&mut session);
         log.line(format!("{term_program:?} {os}: {idle:?}"));
         assert!(
-            idle.ends_with(caption),
+            idle.trim_start().starts_with(caption),
             "{term_program:?} on {os}: {idle:?}"
         );
         let shifted = KeyEvent::new(

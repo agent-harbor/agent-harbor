@@ -236,8 +236,8 @@ pub struct ViewerContextBreakdown {
     /// agent's screen, or set (`specs/Session-Viewer-Status-Bar.md`
     /// SVSB-AREQ5).
     gutter: crate::view::status_bar::GutterSetting,
-    /// `tui.status-bar.template`, the native views' templates and
-    /// `drop-order` (SVSB-AREQ8).
+    /// `tui.status-bar.template` and the native views' templates
+    /// (SVSB-AREQ8, SVSB-AREQ15).
     layout: crate::view::status_bar::StatusBarLayout,
     /// The status row widgets Extensions contribute, whose panels open as
     /// status-row popups (SVSB-AREQ9).

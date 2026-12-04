@@ -350,7 +350,7 @@ at 1280, 652 px at 1600, 812 px at 1920. Strip of two rows: 69 px.
   px (current 20×20 — fails); Retry ≥ 24 px high; lightbox arrows 40×40;
   Close ≥ 32×32.
 - **FB-48** Row hover: one fill step; open: selected style (FB-5); focus
-  visible: 2 px ring at 3:1, offset so it is not hidden by the next row.
+  visible: the focus ring (3 px `--focus-ring-width`) at 3:1, offset so it is not hidden by the next row.
 - **FB-49** Keyboard: Tab reaches each row; Enter/Space toggles; `Escape`
   closes the open form and returns focus to its row; with the `All N` list
   open, `Escape` closes the list first; ↑/↓ move in the list, Enter opens.
@@ -443,6 +443,16 @@ agent adds them; names proposed):
   `…--question-disclaimer-refused` — FB-12.
 - `pages-taskdetails-questions--question-annotated` — three marks with
   comments — FB-14.
+- The Manager's questions (TDP-AREQ26,
+  [Agent-Feedback.md → Related options](../../Agent-Feedback.md#related-options); names
+  proposed): `pages-taskdetails-questions--reframed-blocking-question`,
+  `…--reframed-async-request`, `…--passed-on-with-proposal`, `…--manager-composing`,
+  `…--related-options-tree`, `…--related-options-matrix`,
+  `…--related-options-cleared-undo`, `…--related-options-phone-width` (at 390 px), and
+  `…--reframed-question-session-view-{gui,tui,llm}` for the embedded session view (the TUI
+  story reuses the TaskDetails TUI stories' recorded terminal stand-in, with no live socket),
+  and `…--reframed-async-request-history`, the embedded view showing the history from the
+  request's creation.
 - `pages-taskdetails-questions--question-withdrawn-while-open` — FB-15.
 - `pages-taskdetails--feedback-answered-in-feed` — the "You" row of an
   answered question in the feed — FB-20/21.

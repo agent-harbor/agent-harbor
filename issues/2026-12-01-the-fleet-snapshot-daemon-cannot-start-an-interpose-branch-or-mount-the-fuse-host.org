@@ -1,0 +1,150 @@
+#+TITLE: The fleet snapshot daemon cannot start an interpose branch (no agentharborfs-daemon, resolved by bare name) or mount the FUSE host (no fusermount3 on its PATH), and both surface only as a readiness timeout
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-12-01
+  :resolved: 2026-12-02
+  :observed_in: nixos-ci-bare-001, ah 0.6.17-dev (channel release), system ah-fs-snapshots-daemon from /nix/store/py7ia9whh32l709008bmsh0xgahraxz6-agent-harbor-daemon-0.1.0 (infra agent-harbor-fleet-server); code read at agents 89fd6433c2 (rq-ahsbx, RQE-M25 layer run)
+  :area: crates/ah-fs-snapshots-daemon/src/interpose_manager.rs (DEFAULT_DAEMON_BIN, daemon_bin_from_env, the supervisor's spawn retry), crates/agentharborfs-fuse-host/src/main.rs (the main spawn_mount2, ~305), nix/packages.nix (ah-fs-snapshot-daemon-binary)
+  :END:
+
+* Observed
+
+  1. Interpose. ~ah branch create --fs-snapshots agentharborfs-interpose
+     --working-copy cow-overlay~ fails with "daemon did not become ready
+     within 5s". The daemon's journal shows the real cause every second:
+     "failed to spawn agentharborfs-daemon: No such file or directory". The
+     interpose manager spawns ~agentharborfs-daemon~ by bare name
+     (~AGENTHARBORFS_INTERPOSE_DAEMON_BIN~ or ~PATH~); the deployed daemon
+     package ships ~ah-fs-snapshots-daemon~ and ~agentharborfs-fuse-host~ but
+     no ~agentharborfs-daemon~, and the unit's PATH has none either. The
+     supervisor retries the ~ENOENT~ with backoff, so the client sees only the
+     timeout.
+  2. FUSE. ~ah sandbox --fs-snapshots agentharborfs-fuse~ fails with "mount
+     did not become ready within 15s" (journal: ~fuse_mount_startup_failed~).
+     The host runs as the user (uid 1004), so its mount needs the setuid
+     ~fusermount3~ (~/run/wrappers/bin~ on NixOS). The unit's PATH holds zfs,
+     btrfs, util-linux, coreutils, findutils, grep, sed and systemd only.
+     ~branch_view.rs~ calls ~ensure_fusermount_on_path()~ before its
+     ~spawn_mount2~ for exactly this reason; the host's main mount in
+     ~main.rs~ does not.
+
+* Expected
+
+  ~specs/FS-Snapshots/FS-Snapshots-Overview.md~ "How the daemon resolves the
+  FUSE host binary" (added by the fix of
+  ~2026-11-17-ah-branch-create-agentharborfs-fuse-on-linux-never-launches-the-host-…~):
+  the daemon resolves its helper beside itself (then ~libexec~), never the
+  ambient PATH, ships it in its own derivation, and fails fast with the real
+  cause. The interpose daemon is the same kind of helper of the same daemon
+  and needs the same rule; and the FUSE host's own mount must find
+  ~fusermount3~ the way its branch-view mount already does.
+
+* Fix and tests
+
+  - Interpose: resolve ~agentharborfs-daemon~ with the FUSE host's resolver
+    (env override, beside ~current_exe()~, ~../libexec~), resolve up front in
+    the mount request so an unresolvable binary fails at once with the
+    searched candidates; ship it in ~ah-fs-snapshot-daemon-binary~; extend
+    the spec subsection to both helpers. Tests: ~daemon_bin_candidates_*~
+    (search order), and a mount request with no binary anywhere returns the
+    resolution error immediately (today: 5 s timeout).
+  - FUSE: call ~ensure_fusermount_on_path()~ (shared, not duplicated) before
+    the main ~spawn_mount2~. Test: the host started with ~PATH~ lacking
+    ~fusermount3~ mounts as an unprivileged user (today: never ready).
+  - End to end, as the 2026-11-17 fix did: the daemon from a packaged
+    ~bin/~ layout with a scrubbed PATH serves both
+    ~--fs-snapshots agentharborfs-interpose~ and ~agentharborfs-fuse~.
+
+* Resolution
+
+  Fixed on branch ~rq-ahsbx/fix-snapshot-daemon-helpers~ (base ~agents~
+  ~5d0fd92151~).
+
+  - Spec: ~specs/FS-Snapshots/FS-Snapshots-Overview.md~ § "How the daemon
+    resolves its helper binaries" (was "... the FUSE host binary") now
+    covers both helpers, ~agentharborfs-fuse-host~
+    (~$AGENTHARBORFS_FUSE_HOST_BIN~) and ~agentharborfs-daemon~
+    (~$AGENTHARBORFS_INTERPOSE_DAEMON_BIN~). They share one resolution order
+    (override, beside ~current_exe()~, ~../libexec/~,
+    ~../libexec/agent-harbor/~, the cargo profile directory for a ~deps/~
+    test binary; never ~PATH~) and one packaging rule: ship them beside the
+    daemon. The daemon resolves up front and fails at once, naming the
+    searched candidates. Added: a spawn that fails with ~ENOENT~ or ~EACCES~
+    is terminal for both supervisors and is not retried, and every
+    unprivileged FUSE mount (the host's main mount and the branch view) finds
+    ~fusermount3~ through one shared function.
+  - ~crates/ah-fs-snapshots-daemon/src/helper_bin.rs~ (new): the shared
+    resolver, ~HelperBinary { name, env_var, build_hint }~ with
+    ~locate~ / ~locate_from~ / ~candidates~, and ~is_terminal_spawn_error~.
+    ~fuse_manager.rs~ drops its private ~locate_host_bin~ /
+    ~host_bin_candidates~ and uses ~FUSE_HOST~. ~interpose_manager.rs~ drops
+    ~DEFAULT_DAEMON_BIN~ / ~daemon_bin_from_env~ and resolves
+    ~INTERPOSE_DAEMON~ in ~mount~ before provisioning any runtime state. The
+    supervisor spawns that path. A missing or unexecutable binary ends the
+    session ~Failed~ with the cause (~InterposeError::HelperUnavailable~, and
+    ~FuseError::HelperUnavailable~ on the FUSE side) instead of backing off.
+  - ~crates/agentharborfs-fuse-host/src/fusermount.rs~ (new):
+    ~path_with_fusermount~ (pure) and ~ensure_fusermount_on_path~. The branch
+    view uses it instead of its private copy, and ~main.rs~ now calls it
+    before the main mount.
+  - ~nix/packages.nix~: the Linux ~postInstall~ of
+    ~ah-fs-snapshot-daemon-binary~ also installs ~agentharborfs-daemon~ (from
+    ~agentharborfs-daemon-binary~: ~--package agentharborfs-daemon --bin
+    agentharborfs-daemon~) into the daemon derivation's own ~bin/~, beside
+    ~agentharborfs-fuse-host~.
+
+** Tests
+
+  Before the fix (nixos-ci-bare-001, the tests added first against the old
+  code):
+  - ~just test-rust-package-focused ah-fs-snapshots-daemon -E
+    'test(daemon_bin_candidates) | test(at_once)'~: 0 passed, 10 failed
+    (5 tests, lib and bin targets). All three ~daemon_bin_candidates_*~
+    failed. ~mount_fails_at_once_when_the_daemon_binary_is_absent_everywhere~
+    took 5.03 s and ~a_daemon_binary_that_cannot_execute_fails_the_mount_at_once~
+    took 5.04 s, both ending in "daemon did not become ready within 5s".
+  - ~just test-rust-package-focused agentharborfs-fuse-host --features fuse
+    --test main_mount_finds_fusermount~: failed with "host exited (exit
+    status: 1) before mounting with a PATH lacking fusermount3: Error: No
+    such file or directory (os error 2)". The test makes a real unprivileged
+    ~/dev/fuse~ mount; nothing is mocked.
+  - Written together with the fix, so never run against the old code:
+    ~a_host_that_cannot_execute_fails_the_mount_at_once~ (~fuse_manager~),
+    the ~helper_bin~ unit tests and the ~fusermount~ unit tests.
+
+  After the fix (nixos-ci-bare-002, ~CARGO_BUILD_JOBS=2~, the patch on
+  ~5d0fd92151~):
+  - ~just test-rust-package-focused ah-fs-snapshots-daemon~: 341 run, 338
+    passed. Every new test passed. Three failed, all in ~signal_shutdown~:
+    ~sighup_survives_and_sigterm_cleans_managed_transports~,
+    ~sigint_cleans_managed_transports_with_idle_client~ and
+    ~stdin_sighup_survives_and_sigterm_cleans_managed_transports~. The same
+    three fail on an unrelated branch and on a clean ~agents~ checkout
+    (c0f7e52609), so they predate this change; recorded as
+    ~issues/2026-12-02-three-signal-shutdown-tests-fail-on-agents-because-the-interpose-runtime-directory-is-already-gone.org~.
+  - ~just test-rust-package-focused agentharborfs-fuse-host --features fuse~:
+    44/44 passed, including ~main_mount_finds_fusermount~ (a real
+    unprivileged mount).
+  - ~cargo clippy --locked -p ah-fs-snapshots-daemon -p
+    agentharborfs-fuse-host --all-targets --features
+    agentharborfs-fuse-host/fuse -- -D warnings~: clean.
+
+** Not verified
+
+  - The packaged-layout end-to-end check: the daemon run from a ~bin/~
+    layout with a scrubbed ~PATH~, serving ~--fs-snapshots
+    agentharborfs-interpose~ and ~agentharborfs-fuse~. It was not run: the
+    test host's system daemon is root-owned and was left alone, and Rust
+    builds were restricted on bare-001.
+  - The Nix change was not built. Not checked: that ~nix build
+    .#ah-fs-snapshot-daemon-binary~ places ~bin/agentharborfs-daemon~, and
+    how bundles that now get ~bin/agentharborfs-daemon~ from both the daemon
+    and ~agent-harbor-fs~ behave (the unified package's ~ln -sf~ loop, the
+    devcontainer image contents). Both copies are the same binary and
+    ~symlinkJoin~ ignores collisions, but a ~buildEnv~ consumer would refuse
+    them.
+  - macOS: the interpose daemon is resolved the same way there, but the
+    macOS packaging was neither changed nor checked to ship
+    ~agentharborfs-daemon~ beside the daemon. Windows does not use this path.

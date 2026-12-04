@@ -1,6 +1,6 @@
 # MiniCPM-o TTS decode integration study: results
 
-<!-- cspell:ignore prereg cudagraph minicpm -->
+<!-- cspell:ignore prereg cudagraph minicpm integ fittin -->
 
 Pre-registration: `PoC/voice-mode/talker/integ/prereg.json` at commit `ab3d3ffbadf` (sha256 `3065812d8b944971`). Run 2026-11-27T14:45:22Z to 2026-11-27T14:51:46Z, client m4, talker host gpu-server-002, GPU 0 (RTX 3090, 25 298 141 184 bytes by cudaMemGetInfo).
 

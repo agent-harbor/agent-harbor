@@ -1,0 +1,38 @@
+#+TITLE: An idle Claude Code session's Activity view repeats checkpoint thought cards saying a turn is running
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: live experiment by the status-row campaign manager on nixos-ci-bare-001 (ai --ah-lite claude 2.1.322, ah 0.6.17-dev)
+  :area: crates/ah-agent-activity (checkpoint publisher), crates/ah-tui (Agent Activity view)
+  :END:
+
+* Observed
+
+  In an idle =ai --ah-lite= Claude Code session (no turn running), the Agent
+  Activity view showed the thought card
+  =session.activity.checkpoint {safe:false, blockers:[turn_running, …]}=
+  again and again.
+
+* Expected
+
+  Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture: the
+  checkpoint reports what is true of the session; an idle session at its
+  prompt is not blocked by a running turn, and an unchanged checkpoint is not
+  a new event for the operator to read.
+
+* Evidence
+
+  Not root-caused. The blocker comes from =checkpoint.rs= (=Turn::Running= →
+  =Blocker::TurnRunning=), driven by the =ActivityTracker= signals; the
+  publisher is =checkpoint_publisher.rs=. Two questions: why the tracker still
+  holds the turn as running in an idle session (a missed =Parked(TurnEnded)=
+  with this Claude Code version?), and why an unchanged checkpoint is shown
+  again as a new card.
+
+* Related
+
+  - Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture.
+  - Found during the status-row campaign's New conversation experiment
+    (2026-12-02); unrelated to that campaign's work.

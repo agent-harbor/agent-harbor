@@ -1,0 +1,98 @@
+#+TITLE: The snapshot daemon runs FUSE and interpose hosts as whatever uid the request names, root included
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-12-01
+  :resolved: 2026-12-01
+  :observed_in: agent-harbor agents (rq-ahsbx, read from the source while drafting per-principal dataset scoping); not exercised
+  :area: crates/ah-fs-snapshots-daemon/src/server.rs (dispatch of MountAgentHarborFsFuse ~2210, MountAgentHarborFsInterpose[WithHints]), crates/ah-fs-snapshots-daemon/src/fuse_manager.rs (privilege drop ~1389-1400, chown ~330/635, ensure_mountpoint ~1018), interpose_manager.rs (configure_owned_process)
+  :severity: high (privilege escalation from the daemon's access group to root on a host running the privileged daemon)
+  :END:
+
+* Observed
+
+  The privileged ~ah-fs-snapshots-daemon~ authorises a requested identity
+  against the peer's socket credentials for two requests only:
+  ~LaunchAgentHarborFsSandbox~ (~authorize_sandbox_launch~) and
+  ~RegisterDecisionToken~ (~authorize_token_registration~). A non-root peer
+  may request only its own uid there.
+
+  ~MountAgentHarborFsFuse~ and ~MountAgentHarborFsInterpose~ /
+  ~...WithHints~ carry ~uid~ and ~gid~ in the request, and the daemon uses
+  them without that check: it chowns the runtime tmpfs and mount point to
+  them, and spawns the FUSE host or the interpose daemon under that
+  identity. On Linux the FUSE host drops privileges only
+  ~if current_euid == 0 && request.uid != 0~, so a request naming uid 0
+  runs the host as root. Any member of the daemon's access group can
+  therefore have root run a filesystem host over a lower directory and
+  mount point it chooses, or run an interpose daemon as another user.
+
+* Expected
+
+  The rule the daemon already applies to sandbox launches
+  (~authorize_sandbox_launch~'s documentation: "Any other peer may only
+  request its own uid ... including the common attack pattern of asking for
+  uid 0 when the daemon itself runs as root"), and
+  ~specs/Sandboxing/Privileged-Daemon.md~'s premise that the daemon performs
+  privileged operations on the caller's behalf, not with a caller-chosen
+  identity.
+
+* Fix and test
+
+  Authorise every request that names an identity through one function
+  (generalise ~authorize_sandbox_launch~), applied to the FUSE and
+  interpose mounts; prefer the peer's identity over the request's where the
+  request field is redundant. Tests (fail today): a non-root peer requesting
+  ~uid: 0~ or another user's uid for a FUSE mount and for an interpose mount
+  gets an error and no host process; a peer requesting its own uid still
+  mounts.
+
+* Resolution
+
+  Resolved on branch ~rq-ahsbx/fix-daemon-mount-uid-authz~ (the commit that
+  adds this section).
+
+  - ~authorize_sandbox_launch~ and ~authorize_token_registration~ are
+    replaced by one function, ~authorize_requested_identity(request_name,
+    uid, gid, peer_cred)~ in ~crates/ah-fs-snapshots-daemon/src/server.rs~.
+    A root peer may name any identity; any other peer only its own uid and a
+    gid it holds (primary, or a supplementary group the kernel reported); an
+    unverifiable peer only the daemon's own euid and a gid the daemon holds.
+    The dispatcher calls it for ~LaunchAgentHarborFsSandbox~,
+    ~RegisterDecisionToken~ (now checking ~run_as_gid~ too),
+    ~MountAgentHarborFsFuse~, ~MountAgentHarborFsInterpose~ and
+    ~MountAgentHarborFsInterposeWithHints~, before the handler runs, so a
+    refused request creates no runtime directory or mount point and spawns
+    nothing. The FUSE and interpose managers are unchanged.
+  - On Linux the daemon now also captures the peer's supplementary groups
+    (~SO_PEERGROUPS~) into ~PeerCred~; on macOS only the primary gid from
+    ~getpeereid(2)~ is known.
+  - The AgentHarborFS client (~crates/ah-fs-snapshots/src/agentharborfs.rs~,
+    FUSE branch-create and the interpose harness) used to send the workspace
+    directory's owner and group. A non-root client now sends its own euid,
+    and the directory's group only when it holds it
+    (~daemon_mount_identity~); a root client still sends the owner. The
+    other callers (CLI sandbox launch, FUSE helpers, daemonctl defaults,
+    sudo broker) already sent the caller's identity.
+  - Spec: ~specs/Sandboxing/Privileged-Daemon.md~ § "Requested identities are
+    authorised against the peer" states the rule and the requests it covers;
+    § "Client authentication" no longer claims the peer credentials are
+    unused.
+
+  Tests:
+  - ~server::security_regression_tests::fuse_mount_refuses_identity_the_peer_does_not_hold~
+    and ~interpose_mount_refuses_identity_the_peer_does_not_hold~ (dispatch
+    level; a fabricated unprivileged peer names uid 0, another uid, or its
+    own uid with gid 0): failed before the fix (the FUSE request reached
+    host-binary resolution; the interpose request spawned the daemon and
+    waited for it), pass after it.
+  - Unit tests of ~authorize_requested_identity~ (root, self, other uid,
+    uid 0 from non-root, foreign gid, supplementary gid, unverifiable peer),
+    ~PeerGroups~ truncation, and ~SO_PEERGROUPS~ against ~getgroups(2)~ on a
+    socketpair; ~daemon_mount_identity_tests~ in ~ah-fs-snapshots~.
+
+  Not verified: macOS (the macOS-only sandbox-launch test module, the
+  ~getpeereid~ capture and the interpose path were not compiled or run
+  there), and a real root daemon serving a second, unprivileged user (the
+  dispatch tests fabricate the peer credentials).

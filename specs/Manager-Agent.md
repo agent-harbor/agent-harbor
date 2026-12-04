@@ -4,7 +4,7 @@ status: Draft
 last_updated: 2026-11-26
 ---
 
-<!-- cspell:ignore jornal makese overriden principes reivewed shoudl -->
+<!-- cspell:ignore jornal makese overriden principes reivewed shoudl usuing aksing -->
 
 # Manager Agent
 
@@ -933,13 +933,18 @@ that AREQ overrides the approval. A person outranks the approver when their
 role holds `requirements.change` for the AREQ's project and the approver's did
 not, or when both hold it and the expertise profile
 ([Agent-Memory.md → Expertise](Agent-Memory.md#expertise-expertisemd)) shows
-them more expert in the AREQ's domain. The distilling agent writes the
+them more expert in the AREQ's domain. A policy approver holds no role, so a
+person whose role holds `requirements.change` for the AREQ's project outranks
+`policy:<value>`. An override is the overriding person's act, which the
+distilling agent writes for them, so it applies whatever the card's origin: the
+change rules' "never changed by an agent" governs what an agent changes of its
+own accord. The distilling agent writes the
 override as an edit of the card: the new text, `[approved-by:<person>/<role>]`
 of the overriding person, and an `Overridden:` line naming who overrode whom,
 when, and the message, so the card keeps its history. The line reads
-`Overridden: <person>/<role> over <person>/<role>, <YYYY-MM-DD>: <message>`
+`Overridden: <person>/<role> over <approver>, <YYYY-MM-DD>: <message>`
 (the overriding person first, then the approver overridden, both spelled as in
-`[approved-by:…]`); a card overridden more than once has one such line per
+`[approved-by:…]`, so `<approver>` is `<person>/<role>` or `policy:<value>`); a card overridden more than once has one such line per
 override, oldest first. A reader that finds another form shows the text after
 `Overridden:` as the message alone. An override by someone
 who does not outrank the approver is not applied: it becomes a proposed change
@@ -1159,14 +1164,17 @@ server enforces the target session's consent for every caller whose token carrie
 ordinary routes that act on a session (prompt, typed input, a question's answer, a permission
 decision including the sudo and domain gates; [REST-Service/API.md](REST-Service/API.md) "A Manager's credential and the session's
 consent"): the target's `manager` block (`--auto-answer`, FM-AREQ8) must cover the act, and a
-session with none takes no Manager act, not even `continue`. So the consent boundary no longer
+session with no block, or whose set is empty or `none`, takes no Manager act, not even `continue`. So the consent boundary no longer
 holds only on the Manager's own side. The token is owner-scoped in its tenant, but a Manager token may
 call only an explicit allowlist of routes and every other route answers `403` (proposed by the
 driver and told to fm-mgr, **approval pending**: B38 is "A now, C later", and this is the interim,
 Manager-only application of C, keyed on the signed claim): the reads `ah session list`,
 `ah agent status`, `ah task list` and `ah inbox` use, `POST /tasks` and `POST /sessions`, the
 Manager's own conversation routes, the consent-guarded acts above, and `POST /sessions/{id}/messages`
-to any session of its tenant; no secret-bearing read, no terminal, no stop or delete. General scoped
+to any session of its tenant; ☐ creating a feedback request (`POST /tasks/{id}/feedback` and its
+content upload), whose `reframes` the server stamps from the item the Manager evaluates
+(approved 2026-11-27 by ZK (ah-manager-questions q2): "The manager should be able to create
+feedback requests", FM-AREQ55); no secret-bearing read, no terminal, no stop or delete. General scoped
 JWTs for any credential stay the later issue
 (`issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org`); the
 configured sandbox profile (B39) is what keeps other processes from reading the token.
@@ -1278,6 +1286,50 @@ answering a gate "Allow once" needs it too.
 
 Standing line: the Manager's token is owner-wide in the tenant, narrowed to the allowlist; the
 configured sandbox profile (B39) is what keeps other processes from reading it.
+
+### FM-AREQ55: The Manager answers, reframes or passes on a sub-agent's question, as the answering modes allow
+
+☐ Approved 2026-11-27 by ZK (ah-manager-questions q2); not built. A waiting item (a blocking question, a permission gate, an
+ended turn that asks, an async feedback request) reaches the Manager only when its category is
+in `auto-answer` or in `auto-draft`
+([Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline)).
+The harness detects the wait and the timeline decides when the Manager is spawned. The
+Manager's event fork (FM-AREQ25) reads the governing specs (FM-AREQ26), researches online
+when the answer turns on facts outside the workspace, and at each step the timeline gives it
+takes one action:
+
+| Mode                                                                    | Manager step                                                                                           | What the fork may do                                                                                                                                    |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Auto-answer: the item's category is in `auto-answer`                    | the answer step (`time-to-answer`, the acting point or the cache deadline, per `--auto-answer-timing`) | **answer** it through `Session::deliver`, quoting the specs and citing its sources; **reframe** it; or **pass it on**                                   |
+| Auto-drafting: the category is in `auto-draft` and not in `auto-answer` | the draft step (`time-to-prepare-draft`)                                                               | write a **proposal** (the draft answer, shown with **Send draft**, never delivered by the Manager); **reframe** it; or **pass it on** with its proposal |
+| Both                                                                    | the draft step, then the answer step                                                                   | the draft step writes the proposal and may reframe or pass on; the answer step follows, and a pass-on at the draft step does not end it                 |
+| Neither                                                                 | —                                                                                                      | the Manager is not spawned; the item is the sub-agent's own                                                                                             |
+
+- **Reframe.** The specs leave a gap only the operator can close, and the question as
+  asked does not put that gap plainly. The Manager asks a reframed question
+  ([A sub-agent's question](#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55))
+  and owns the original until either is answered. The operator's answer to it becomes the
+  Manager's answer to the original in auto-answer mode, and a proposal with **Send draft**
+  in auto-drafting mode.
+- **Pass on.** Reframing would add nothing: the question is already in the specs' terms;
+  it is about the asking session's own context (a file it means, a screen it shows, a step
+  it is debugging); or the operator interacted with the session within
+  `familiarity-window`
+  ([Inbox-Prioritization.md → The Operator's Memory of a Session](Inbox-Prioritization.md#the-operators-memory-of-a-session)).
+  The item stays in the inbox as the sub-agent's own, with the Manager's note (spec links,
+  citations, implications) when it wrote one and its proposal with **Send draft** when the
+  draft step wrote one.
+
+The operator's words (2026-11-27): "When you encounter a question in a session that you
+manage, you should act as the agent harbor manager - fork yourself to try to read relevant
+specs and try to answer the question yourself or potential reframe the question only in
+terms of the gaps in the specs and usuing the spec vocabulary." The Manager also researches
+online (operator, 2026-11-27). "The automatic answering and
+reframing happens when the auto answer modes are enabled. The auto-drafting mode is a
+different thing that's relevant when auto-answer is not enabled. I think in auto-drafting
+mode, the manager comes up with a proposal instead of automatic answer while re-framing is
+still valid and can be presented through it's standard UI (where I can see both what manager
+is asking and what the original agent is aksing)."
 
 ## Manager Roles
 
@@ -2100,9 +2152,10 @@ agent (`manager.acp-command`).
   Otherwise it is the Manager model's ACP stdio command, which is how a normal
   session picks it.
 - agy's in-process fork needs a running agy instance, so it runs on that host
-  in this mode. ☐ Its `ForkConversation` agent is not built: an agy Manager in
-  this mode is refused at install, and the refusal is logged and shown by the
-  Manager status.
+  in this mode, as `AgyForkAgent` (`manager_acp_launch.rs`). Its process is
+  started with `--log-file` in the host's log directory, added to
+  `manager.acp-command` when that names none, because the fork reads the
+  language server's port from that log.
 - The selection is `manager_mode` in
   `crates/ah-rest-server/src/manager_fresh_spawn.rs`. The server reads the
   style as `ServerConfig::manager_agent_ui_style`; the daemon reads it from
@@ -2128,8 +2181,8 @@ operator can change it; the questions it raises for the operator are in
 (`crates/ah-rest-server/src/manager_acp_host.rs`, `LongLivedAcpHost`; ◐ its
 lifecycle is built and tested against doubles of the agent, the session
 recorder, the proxy's registry and the answer ledger. Their production
-implementations are `AhAgentStartStarter`, `AcpForkHostAgent` and
-`StateDirRegistry` (`manager_acp_launch.rs`), `StoreRecorder`
+implementations are `AhAgentStartStarter`, `AcpForkHostAgent` (claude-code-acp),
+`AgyForkAgent` (agy) and `StateDirRegistry` (`manager_acp_launch.rs`), `StoreRecorder`
 (`manager_acp_recorder.rs`) and `CaptureDirLedger::acp()`. The install
 wiring is in `manager_fresh_spawn::install`, for the ACP mode above. ☐ None
 of this has run against a live claude-code-acp yet) starts the agent process,
@@ -2161,6 +2214,16 @@ already drive against both agents' mocks.
   `_meta.claudeCode.options.strictMcpConfig = true`; agy's equivalent is ☐ to be
   found, and until it is, agy runs with no user-level MCP configuration in its
   isolated home (`FM-AREQ38`).
+- **Where.** The long-lived host is placed like any session of its tenant. On
+  a server with one tenant it runs on the server as described above. On a
+  hosted or multi-tenant server it runs on one of the tenant's own executors
+  ([Hosted-Tenant-Isolation.md § Hosted session
+  placement](Hosted-Tenant-Isolation.md#hosted-session-placement)), started
+  there by `ah agent start` in its executor-side long-lived ACP mode, and the
+  server relays its ACP stdio over the executor's connection; the server
+  remains its only ACP client. A multi-tenant server never starts a Manager
+  ACP host itself. ☐ Not built: the executor-side mode and the relay (M18 in
+  [Inbox-Prioritization](../milestones/2026-10-14-Inbox-Prioritization.milestones.org)).
 - **One baseline per conversation.** The baseline is one ACP session of that
   process. Its first `session/prompt` is the seed's start, and each journal item
   is a later `session/prompt` on it, as the proxy-fed baseline host feeds Claude
@@ -2301,7 +2364,9 @@ which we should have suitable UI."
   and whose relation to its parent is `fork`, the relation an imported fork
   carries ([Fleet-Session-Archive.md §3](Fleet-Session-Archive.md#3-import-flow),
   "Sub-agents and forks"). Its events are its own turn only: the evaluation's
-  prompt, the agent's updates and its turn end. The history it inherits is the
+  prompt, the agent's tool calls and their results (its ACP `tool_call` and
+  `tool_call_update` updates, converted as the server's ACP bridge converts
+  any agent's), its reply as one line, and its turn end. The history it inherits is the
   parent's, not replayed into it, so its reply is read from its events as any
   spawn's is (`ManagerSessionHost::events`), and the inbox and the activity
   state read it as any sub-session ([Session-Activity-States.md](Session-Activity-States.md)).
@@ -2590,7 +2655,10 @@ which is the `manager-event-forking-ttl = 0` case. With a TTL above zero:
        (`<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org`) so single directories never
        accumulate thousands of files over long-running workspace lifetimes, and use
        Org-mode with a required `:PROPERTIES:` drawer (`:SCOPE:`, `:CAMPAIGN:`,
-       `:REPOS:`, `:REFS:`) validated by `ah lint`.
+       `:REPOS:`, `:REFS:`) validated by `ah lint`. An entry never replaces another: when
+       its file name is taken (two entries with one slug in one second), the new entry
+       is created with a numeric suffix (`-2`, `-3`, …), and created exclusively, so a
+       concurrent writer gets the next suffix.
      - **Short and coalesced**: 2–6 lines of body text per entry (enforced by `ah lint`).
        One investigation or wake cycle produces at most 1–2 entries coalescing what
        happened and what was decided.
@@ -2646,7 +2714,7 @@ Harbor solves this by evaluating **every developer/operator message** against a 
 #### Dual Mechanism: System Prompt Guidance + Post-Message `Fork-to-Distill` (`FM-AREQ28`)
 
 Agent Harbor supports capturing operator statements through two complementary mechanisms
-(configurable via `[manager_agent.distillation] mode = "spawn" | "inline" | "both"`,
+(configurable via `[manager_agent.distillation] mode = "spawn" | "inline" | "both" | "off"`,
 default `"both"`; `"spawn"` was `"fork"` until the operator decision of 2026-11-13):
 
 1. **In-prompt guidance in the Manager's system instructions**: The Manager Agent's
@@ -2664,7 +2732,10 @@ default `"both"`; `"spawn"` was `"fork"` until the operator decision of 2026-11-
    - If the message states a durable requirement, behavior rule, or host constraint not
      yet recorded, the session edits the target `AREQ` spec section, Manager behavior
      file, or `.ah/host-memory/<hostname>.md` file and records a 2-line Manager Journal
-     entry pointing to the diff. The next spawned Manager session's seed carries both
+     entry pointing to the diff. Distillation sessions can run concurrently, so each
+     edit is its own commit made on the head the session read; when the file has
+     changed since, the session re-reads it and redoes the edit, never overwriting a
+     newer version. Undo reverts that commit alone. The next spawned Manager session's seed carries both
      (a behavior-file edit as a delta; [The seed](#the-seed-fixed-order-append-only)).
 
 #### Post-Hoc Review, At-a-Glance Visibility, and 1-Click Undo (`FM-AREQ29`)
@@ -2692,7 +2763,12 @@ AREQ card, this key decides only whether the edit lands now; whether it lands
      provides an immediate **[Undo / Revert]** button (which cleanly reverts that hunk
      or commit in Git and posts a Manager Journal notice so the Manager knows the
      operator rejected it) and a **[Request Changes]** button (which spawns a Manager
-     session with the operator's correction to refine the wording).
+     session with the operator's correction to refine the wording). The Manager
+     session that the notice reaches also undoes what was built on the change: it
+     looks up the sessions and milestones tracked against the AREQ
+     (`ah agent areq show <ID>`) and redirects each one to the restored text, and
+     tells the developer about any it cannot redirect and any landed work that
+     still implements the reverted text.
 
 <a id="the-areq-ledger"></a>
 
@@ -2829,9 +2905,9 @@ development lines in the Manager Journal and milestones plans are progressing, s
 or diverging from product goals).
 
 1. **Scheduled Graph Workflows for Executive / CEO Reviews**:
-   - Configured as a [Scheduled Task](Scheduled-Tasks.md) bound to a visually defined
-     [Graph Workflow](Graph-Workflows.md) (e.g.,
-     `.ah/workflows/ceo-trajectory-review.workflow.toml`), which can include arbitrary
+   - Configured as a [Scheduled Task](Scheduled-Tasks.md) bound to a registered revision
+     of a visually defined [Graph Workflow](Graph-Workflows.md) (e.g.,
+     `ceo-trajectory-review`), which can include arbitrary
      human, metric, or CI gates (`gate:human_approval`, `gate:metric_threshold`).
    - When triggered (on schedule or by an external webhook batch), the workflow spawns
      a fleet Manager session from the journal with the
@@ -3295,6 +3371,69 @@ A `continue`, an async-feedback steer or a product decision chosen for it is not
 delivered, and the question stays open for the operator
 ([Agent-Question-Automation.md → Delivering to a held question](Agent-Question-Automation.md#delivering-to-a-held-question)).
 
+### A sub-agent's question: answer, reframe or pass on (`FM-AREQ55`)
+
+☐ Approved 2026-11-27 by ZK (ah-manager-questions q2); not built.
+
+**The reframed question** is a feedback request the Manager's event fork creates
+([Agent-Feedback.md](Agent-Feedback.md); a Manager may create feedback requests, § The
+consent boundary). It is written as any question is: questions and options with
+descriptions, and the one optional way to relate options, `requires`
+([Agent-Feedback.md → Related options](Agent-Feedback.md#related-options)). It carries:
+
+1. **Only the gaps.** Each point the specs leave open, named in their vocabulary (their
+   terms, AREQ keys and section names). A point the specs settle is stated as settled, with
+   its quote.
+2. **Each option's implications** in its description: what it commits the product to, which
+   specs it changes, what it makes harder later, whether it is reversible; and the
+   recommended option with its reason when the Manager has one.
+3. **Links** to specs, milestones and issues as `path#heading` or `path:line`; a click
+   opens the file read-only at that line in the files sidebar
+   ([WebUI-Terminal-Links.md → TLINK-AREQ3](WebUI-Terminal-Links.md); operator, 2026-11-27).
+4. **Citations**: the URLs of the online sources that informed the options without
+   settling them, each with what it showed.
+5. **`reframes`**: the original item, its session and its request. The server stamps it
+   from the item the scheduler spawned the fork for, and refuses a `reframes` that names any
+   other item, so a fork links only the item it was given and routes nothing to another
+   session.
+
+**Ownership.** While a reframed question is open, the Manager **owns** the original item.
+Ownership is not a claim: the claim keeps its rules (§ Its claim) and is released when the
+evaluation ends.
+
+- **In the inbox,** the reframed question takes the original's place, with the original's
+  priority and entry time; the original is not listed. Its session shows it waiting "with
+  the Manager", and the reframed question offers **Ask the agent's question instead**, which
+  ends the ownership and lists the original again.
+- **An item the operator has open is never taken away.** When the Manager reframes an item
+  the operator is viewing, the reframed question appears on that page, and the original
+  leaves the list when the operator navigates away.
+- **The scheduler skips an owned item.** Its timer keeps counting, and applies again when
+  the ownership ends.
+- **The operator always sees the Manager at work and can act first.** While a fork
+  composes a reframed question, the original item shows "Manager composing" with a stop
+  button (B35), and the operator may answer the original question at any time, in its
+  session or through **Ask the agent's question instead**.
+- **Ownership ends** when either question is answered, when the original question
+  disappears (the agent moved on or its session ended), or through **Ask the agent's
+  question instead**. A reframed question whose original was answered or disappeared first
+  is `withdrawn` with the reason `superseded`
+  ([Agent-Feedback.md → Status enum](Agent-Feedback.md#status-enum)).
+- **The Manager never evaluates its own reframed question.** It is the Manager's own wait
+  (§ The Manager's own waits), and only the operator answers it.
+
+**What the operator sees on the item.** "Answered by the Manager", "Reframed by the
+Manager", "Passed on by the Manager" or "Proposal by the Manager", and, for an original the
+operator answered in the agent's own session while it was owned, "Answered in the agent's
+terminal".
+
+**The audit.** Each action is recorded on the item as `managerDisposition` (`answered`,
+`reframed`, `passed_on`, `proposed`, with the time, the fork's session id, a one-line
+reason, the spec references, the sources and, for `reframed`, the reframed request's id;
+[REST-Service/API.md → Inbox](REST-Service/API.md#inbox)). The Manager may also record it in
+the journal, as the journal's guidelines say; the flow requires no entry. Progress and stalls
+stay with `ah agent monitor`.
+
 ### Autonomy bias
 
 How freely the Manager acts is governed by a configurable **autonomy bias**, anchored to the
@@ -3355,7 +3494,7 @@ signals measured by the server and injected into every spawned Manager decision 
 2. **Concurrent Session Count (`concurrent_user_sessions` — scale signal)**:
    - The server injects the count of concurrent active and stalled sessions launched by
      the operator across the workspace/fleet.
-   - **1–3 concurrent sessions**: Hands-on collaborative posture — the operator has the
+   - **3 or fewer concurrent sessions**: Hands-on collaborative posture — the operator has the
      attention bandwidth to steer individual implementation choices.
    - **4–19 concurrent sessions**: Balanced delegation — the Manager autonomously
      settles spec-covered questions and routine blockers, escalating genuine product
@@ -3395,8 +3534,10 @@ answering a permission gate needs that one, answering a question the first
 operator decision, 2026-11-11).
 
 The **user-facing surface** for this boundary is the single `--auto-answer` knob (a set of
-category values: `questions`, `permissions`, `feedback`, `product-decisions`, plus `all` /
-`none`). Its **default is engine-derived** (`all` for the `agent-harbor` / `manager-harness`
+category values: `questions`, `permissions`, `feedback`, `product-decisions`, `continue`, plus
+`all` / `none`;
+[Agent-Question-Automation.md § Mapping onto `ConsentBoundary`](Agent-Question-Automation.md#mapping-onto-consentboundary)
+maps them onto these flags). Its **default is engine-derived** (`all` for the `agent-harbor` / `manager-harness`
 engines, `none` for `native`), applied after configuration is merged. The knob carries one
 further value, `safety-prompts`, that is **not** part of this boundary at all: it permits
 answering a third-party agent's own destructive-command confirmation rather than any of the four
@@ -3436,9 +3577,9 @@ based on **heavy web research**. Recommendation timing is configurable:
 ☐ A recommendation is shown to the operator as a **draft answer** that they can send
 with one click. Drafts are prepared on the
 [answering timeline](Agent-Question-Automation.md#the-answering-timeline) at
-`time-to-prepare-draft`, by the agent `drafter` selects. The heavy web research
-below is the drafter's tool when the question needs it, not a requirement of every
-draft.
+`time-to-prepare-draft`, by the Manager's event fork (FM-AREQ25), which takes the
+campaign's context from the journal and the specs. The heavy web research below is
+its tool when the question needs it, not a requirement of every draft.
 
 If the Manager has already produced a recommendation and later (per the autonomy curve)
 decides to **act**, it follows **its own recommendation** while the recommendation still
@@ -4053,10 +4194,10 @@ These points the decisions above leave to the implementation:
   any other's.
 - **Which boundary.** A task's Manager settings (`CreateTaskRequest.manager`:
   its `--auto-answer` set and `--auto-answer-timing`) are stored with its
-  session, so they apply after a restart too. A session with no stored set
-  takes no Manager act, not even `continue` (FM-AREQ52), so the scheduler
-  does not evaluate its items. That covers a direct session and a task that
-  named no set. The engine-derived default of `all` is not applied: the
+  session, so they apply after a restart too. A session with no stored set,
+  or whose set is empty or `none`, takes no Manager act, not even
+  `continue` (FM-AREQ52), so the scheduler does not evaluate its items. That
+  covers a direct session and a task that named no set. The engine-derived default of `all` is not applied: the
   server does not know the engine a session ran under. A session with no stored timing mode is
   evaluated as `elapsed`. ☐ Proposed, approval pending (FM25): for another
   server's item, the stored settings are the item's `manager`, as the owner
@@ -4091,18 +4232,20 @@ These points the decisions above leave to the implementation:
   retries the item as an evaluation that does not decide (above), so a stalled
   session neither holds the item past its claim nor delivers a decision after
   the claim lapsed.
-- **An evaluation that asks the operator** (operator decision, 2026-11-12,
-  approving this proposal). The evaluation prompt lets the Manager reframe the question for the
+- **An evaluation that asks the operator** (operator decisions, 2026-11-12 and
+  2026-11-27). The evaluation prompt lets the Manager reframe the question for the
   operator or ask further questions, and then answer the original session
   with the operator's input
   ([Manager-Agent-Invocations.md → The evaluation prompt](Manager-Agent-Invocations.md#the-evaluation-prompt)).
   The session does not wait for those answers: it raises its questions, which
-  go to the operator's inbox as the Manager's own questions (§ The
-  Manager's own waits), and ends the evaluation as one that defers. The
-  original item stays in the inbox and keeps its schedule. When the operator
-  answers the last of those questions, the original item is planned again
-  at once and evaluated in a new session spawned from the journal, whose prompt carries
-  the operator's answers.
+  reach the operator's inbox as the Manager's own (§ The Manager's own waits),
+  and ends the evaluation as one that defers, releasing its claim. A reframed
+  question takes the original item's place in the inbox and the Manager owns
+  the original until either is answered; the scheduler skips an owned item,
+  whose timer keeps counting (§ A sub-agent's question: answer, reframe or pass
+  on). When the operator answers the last of those questions, the original
+  item is planned again at once and evaluated in a new session spawned from the
+  journal, whose prompt carries the operator's answers.
 - **Its claim.** The scheduler claims an item just before it evaluates it,
   as `evaluation-scheduler`, and releases the claim when the evaluation ends, whatever its
   outcome. The claim comes before the Manager session is spawned, so no

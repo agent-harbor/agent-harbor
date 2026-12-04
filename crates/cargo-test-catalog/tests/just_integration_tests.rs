@@ -377,9 +377,9 @@ fn rust_test_binary_env_respects_cargo_target_dir() -> anyhow::Result<()> {
             "{}{exe_suffix}",
             normalize(expected_debug.join("mock-agent"))
         );
-        let expected_extras_fixture_mcp = format!(
+        let expected_extensions_fixture_mcp = format!(
             "{}{exe_suffix}",
-            normalize(expected_debug.join("extras_fixture_mcp"))
+            normalize(expected_debug.join("extensions_fixture_mcp"))
         );
         let expected_llm_api_proxy = format!(
             "{}{exe_suffix}",
@@ -391,8 +391,8 @@ fn rust_test_binary_env_respects_cargo_target_dir() -> anyhow::Result<()> {
             ("CARGO_BIN_EXE_ah", expected_ah.as_str()),
             ("CARGO_BIN_EXE_mock-agent", expected_mock_agent.as_str()),
             (
-                "CARGO_BIN_EXE_extras_fixture_mcp",
-                expected_extras_fixture_mcp.as_str(),
+                "CARGO_BIN_EXE_extensions_fixture_mcp",
+                expected_extensions_fixture_mcp.as_str(),
             ),
             ("LLM_API_PROXY_BIN", expected_llm_api_proxy.as_str()),
             (

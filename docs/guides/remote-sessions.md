@@ -59,10 +59,12 @@ A remote session's server backend is pluggable (SSH-Remote-Sessions §1.1):
   directory unless `--remote-workdir` is given). The daemon's per-session
   scratch directory holds only its sockets, binary and logs, and is the only
   thing teardown removes.
-- The `ah-remote-session-daemon` binary available locally (it is deployed to the
-  remote automatically and checksum-verified). Set
-  `AH_REMOTE_SESSION_DAEMON_BIN` to point at it explicitly if it is not next to
-  the `ah` binary or in the workspace `target/` directory.
+- An `ah-remote-session-daemon` binary for the remote's OS and architecture,
+  available locally (it is deployed to the remote automatically and
+  checksum-verified). A packaged `ah` probes the remote (`uname -sm`) and
+  deploys the daemon it bundles for that platform. Otherwise set
+  `AH_REMOTE_SESSION_DAEMON_BIN` to a binary built for the remote, if it is not
+  next to the `ah` binary or in the workspace `target/` directory.
 - The AgentHarborFS interpose shim built locally (required: in remote mode there is no
   local mount to fall back to). `ah ssh` / `ah task --remote` error clearly if it
   is missing.
@@ -87,8 +89,8 @@ ah ssh user@build-box:2222 --agent-auth --agent codex -- "..."
 Password (read from the environment, never the command line):
 
 ```bash
-AH_REMOTE_PASSWORD='…' ah ssh user@legacy-vm --password \
-        --agent claude -- "..."
+read -rs AH_REMOTE_PASSWORD && export AH_REMOTE_PASSWORD
+ah ssh user@legacy-vm --password --agent claude -- "..."
 ```
 
 AgentHarborFS overlay backend (isolation / snapshots on the remote):
@@ -120,8 +122,9 @@ Auth precedence (highest first):
 3. A key file if one is available (flag or `[remote] key`).
 4. The SSH agent (`SSH_AUTH_SOCK`).
 
-Passwords are always read from `AH_REMOTE_PASSWORD` so they never appear in the
-process argv or shell history.
+Passwords are always read from `AH_REMOTE_PASSWORD`, so they never appear in
+the process argv. Set it with a prompt that does not echo (`read -rs`), as in
+the quick start, so it stays out of your shell history too.
 
 ## Config defaults (non-interactive use)
 

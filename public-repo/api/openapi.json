@@ -17,7 +17,535 @@
       "description": "Local Agent Harbor server (`ah server`)"
     }
   ],
-  "paths": {},
+  "paths": {
+    "/api/v1/inbox": {
+      "get": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Every item waiting for the operator, in the next-item selector's order.",
+        "operationId": "get_inbox",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "query",
+            "description": "Only this organization's sessions",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "description": "Only this project's sessions",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The waiting items, in order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/session-lifecycle/events": {
+      "get": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "Every lifecycle change of the sessions the caller may list (SSE), from\nthe cursor a client names, then live.",
+        "operationId": "stream_session_lifecycle",
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Resume after this cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A `text/event-stream` of lifecycle frames",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionLifecycleEvent"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sessions": {
+      "get": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "The sessions the caller may list, newest first, one page at a time.",
+        "operationId": "list_sessions",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "description": "One status, or several separated by commas",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "projectId",
+            "in": "query",
+            "description": "Only the sessions of this project",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "The page, from 1",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "perPage",
+            "in": "query",
+            "description": "Sessions per page",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of sessions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "An unknown status or a malformed parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sessions/{id}": {
+      "get": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "One session: its status, workspace summary, recent events and change\nstatistics.",
+        "operationId": "get_session",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The session id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such session for the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sessions/{id}/events": {
+      "get": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "The session's event stream (SSE): its timeline from the start, or after\nthe id a client names (`?after=` or `Last-Event-ID`), then live. Each\ntimeline frame carries an id.",
+        "operationId": "stream_session_events",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The session id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Resume after this frame id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "description": "Resume after this frame id",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A `text/event-stream` of the session's events",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionEvent"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such session for the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sessions/{id}/events/history": {
+      "get": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "A page of the session's past events, newest first.",
+        "operationId": "get_session_events_history",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The session id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Events per page",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Only events before this time, in Unix milliseconds",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`{\"events\": [SessionEvent], \"has_more\", \"oldest_timestamp\", \"total_count\"}`"
+          },
+          "404": {
+            "description": "No such session for the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sessions/{id}/feedback/{request}/respond": {
+      "post": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "Answer a question or permission gate the session is held on (a\nfeedback request, or a question its recorder parked).",
+        "operationId": "respond_to_session_question",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The session id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "request",
+            "in": "path",
+            "description": "The request the session is held on",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RespondToFeedbackRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The answer was delivered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RespondToFeedbackResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such session or request for the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The request was already answered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sessions/{id}/prompt": {
+      "post": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "Send a prompt to a session. It is committed to the session's delivery\ninbox and delivered whether the session runs or not (a session that is\nnot running is resumed).",
+        "operationId": "prompt_session",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The session id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionPromptRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The durable delivery outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionPromptResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such session for the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sessions/{id}/stop": {
+      "post": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "Ask the session's agent to wrap up and stop.",
+        "operationId": "stop_session",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The session id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The stop was requested"
+          },
+          "404": {
+            "description": "No such session for the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tasks": {
+      "post": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "Create a task: one session per agent the request names.",
+        "operationId": "create_task",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateTaskRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The task and its sessions were created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateTaskResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Fleet requirements cannot be satisfied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
   "components": {
     "schemas": {
       "AccountAvailability": {
@@ -3503,9 +4031,9 @@
         },
         "additionalProperties": false
       },
-      "AddExtraRequest": {
+      "AddExtensionRequest": {
         "type": "object",
-        "description": "Request for `POST /api/v1/extras` (add).",
+        "description": "Request for `POST /api/v1/extensions` (add).",
         "required": [
           "name"
         ],
@@ -3522,7 +4050,7 @@
               "string",
               "null"
             ],
-            "description": "A signed registry root to fetch+verify from (an outward Marketplace\nmirror or a `.ah/org/extras` directory). Used by `install`: the artifact\nis signature-verified before it reduces to the add-from-file primitive."
+            "description": "A signed registry root to fetch+verify from (an outward Marketplace\nmirror or a `.ah/org/extensions` directory). Used by `install`: the artifact\nis signature-verified before it reduces to the add-from-file primitive."
           },
           "name": {
             "type": "string",
@@ -7088,6 +7616,15 @@
           }
         }
       },
+      "CapabilityLevel": {
+        "type": "string",
+        "description": "The level of a connector capability in its capability sets\n(`specs/Department-SaaS-Connectors.md` § \"Capability sets: families,\nconnectors and tools\", \"The three levels\").",
+        "enum": [
+          "top",
+          "connector",
+          "tool"
+        ]
+      },
       "CapabilityLimits": {
         "type": "object",
         "description": "The limits of a grant, and, in a policy's ceiling, the bounds a grant's\nlimits must stay within. An empty list or an absent cap is \"no limit of that\nkind\" in a ceiling and \"unrestricted by this grant\" in a grant, except that\na grant for [`Capability::MessageApproved`] must name its counterparties.",
@@ -7827,6 +8364,20 @@
                   "$ref": "#/components/schemas/OperationEffect"
                 },
                 "description": "Its effects under the named workspace's policy, one per operation."
+              },
+              "exclude": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "With `?workspace=`, for a capability set whose workspace entry\nexcludes members: those members (`specs/Department-SaaS-Connectors.md`\n§ \"Connector records and surfaces\": \"a set's entry gives its\n`exclude`\")."
+              },
+              "notAdmitted": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "With `?workspace=`, for a capability set with a workspace entry: the\noperations' capabilities of the set the entry neither admits nor\nexcludes ([`not_admitted`]), which its effect can only make stricter."
               }
             }
           }
@@ -10260,9 +10811,6 @@
       "CreateFeedbackRequest": {
         "type": "object",
         "description": "Request body for creating a new feedback request.\n\nPOST /api/v1/tasks/{id}/feedback",
-        "required": [
-          "question"
-        ],
         "properties": {
           "attachments": {
             "type": [
@@ -10299,7 +10847,7 @@
             "items": {
               "$ref": "#/components/schemas/FeedbackOption"
             },
-            "description": "Options for multiple choice (required when type is \"options\")"
+            "description": "Options for multiple choice (an \"options\" request carries these or\n`questions`, not both)"
           },
           "origin": {
             "oneOf": [
@@ -10314,7 +10862,17 @@
           },
           "question": {
             "type": "string",
-            "description": "The question or message to present to the user"
+            "description": "The question or message to present to the user. Required except on a\nrelated-options request (`questions`), whose own questions carry the\ntext; there it defaults to the first question's text\n([`Self::display_question`])."
+          },
+          "questions": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/FeedbackQuestion"
+            },
+            "description": "Up to four related questions asked together, whose options may\nrequire choices in other questions (`specs/Agent-Feedback.md`\n§ \"Related options\"). Only on an \"options\" request, instead of\n`options`; answered with `{ \"answers\": { \"<header>\": [...] } }`."
           },
           "sessionId": {
             "type": [
@@ -10953,14 +11511,14 @@
               }
             ]
           },
-          "extras": {
+          "extensions": {
             "oneOf": [
               {
                 "type": "null"
               },
               {
-                "$ref": "#/components/schemas/ExtrasRequest",
-                "description": "Per-task Extra overrides (`--with` / `--without`).\n\nThe REST surface of the launch-time Extra overrides. Carries `with` /\n`without` reference lists, resolved on the executor after the layered\n`[extensions] default` merges under the monotonic policy floor. Omitting it\n(serde default) falls through to the layered defaults. See\n`specs/Extras.md`.\n\nExample:\n```json\n{\n  \"extras\": { \"with\": [\"figma-wireframing\"], \"without\": [\"spec-review\"] }\n}\n```"
+                "$ref": "#/components/schemas/ExtensionsRequest",
+                "description": "Per-task Extension overrides (`--with` / `--without`).\n\nThe REST surface of the launch-time Extension overrides. Carries `with` /\n`without` reference lists, resolved on the executor after the layered\n`[extensions] default` merges under the monotonic policy floor. Omitting it\n(serde default) falls through to the layered defaults. See\n`specs/Extensions.md`. The key was `extras` before the Extensions\nrebrand; a request that still sends it is refused, naming this one, and\nstored requests were rewritten by the\n`20261128000300_task_request_extensions_key` migration.\n\nExample:\n```json\n{\n  \"extensions\": { \"with\": [\"figma-wireframing\"], \"without\": [\"spec-review\"] }\n}\n```"
               }
             ]
           },
@@ -13785,9 +14343,45 @@
           {
             "$ref": "#/components/schemas/ConnectorCatalogResponse",
             "description": "`category=saas-connector` or `category=department-preset`."
+          },
+          {
+            "$ref": "#/components/schemas/ExtensionsListResponse",
+            "description": "No `category`: every offered Extension and its enablement."
           }
         ],
-        "description": "The answer of `GET /api/v1/extensions?category=…`: its shape is the\nrequested category's. Serialized without a tag, so the document is exactly\nthe category's own response; a client knows which category it asked for\nand reads that type ([`WorkspaceTemplateCatalogResponse`] or\n[`ConnectorCatalogResponse`]), so this enum is not deserialized."
+        "description": "The answer of `GET /api/v1/extensions`: with `?category=…` its shape is the\nrequested category's, and without one it is the listing of every offered\nExtension. Serialized without a tag, so the document is exactly\nthe category's own response; a client knows which category it asked for\nand reads that type ([`WorkspaceTemplateCatalogResponse`] or\n[`ConnectorCatalogResponse`]), so this enum is not deserialized."
+      },
+      "ExtensionCredentialInfo": {
+        "type": "object",
+        "description": "A single credential an Extra requires, summarized for `ExtensionInfo`.",
+        "required": [
+          "name",
+          "kind"
+        ],
+        "properties": {
+          "injectAs": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the resolved secret is injected (`env:FIGMA_API_KEY`, `file:…`,\n`keychain:…`)."
+          },
+          "kind": {
+            "type": "string",
+            "description": "The credential kind (e.g. `bearer_token`, `api_key`)."
+          },
+          "name": {
+            "type": "string",
+            "description": "The credential name (the vault key it is looked up under)."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The declared capability scopes the credential is limited to — part of the\ncapability-audit surface presented before install."
+          }
+        }
       },
       "ExtensionCredentialStatusResponse": {
         "type": "object",
@@ -13822,41 +14416,9 @@
           }
         }
       },
-      "ExtraCredentialInfo": {
+      "ExtensionDefaultsResponse": {
         "type": "object",
-        "description": "A single credential an Extra requires, summarized for `ExtraInfo`.",
-        "required": [
-          "name",
-          "kind"
-        ],
-        "properties": {
-          "injectAs": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Where the resolved secret is injected (`env:FIGMA_API_KEY`, `file:…`,\n`keychain:…`)."
-          },
-          "kind": {
-            "type": "string",
-            "description": "The credential kind (e.g. `bearer_token`, `api_key`)."
-          },
-          "name": {
-            "type": "string",
-            "description": "The credential name (the vault key it is looked up under)."
-          },
-          "scopes": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "The declared capability scopes the credential is limited to — part of the\ncapability-audit surface presented before install."
-          }
-        }
-      },
-      "ExtraDefaultsResponse": {
-        "type": "object",
-        "description": "Response for `GET /api/v1/extras/defaults?scope=…` — a scope's enabled set\n(each entry carrying its `state` + option overrides) plus the computed\neffective UNION(org, team, workspace, repo). Mirrors the TS\n`ExtraDefaultsResponse`.",
+        "description": "Response for `GET /api/v1/extensions/defaults?scope=…` — a scope's enabled set\n(each entry carrying its `state` + option overrides) plus the computed\neffective UNION(org, team, workspace, repo). Mirrors the TS\n`ExtensionDefaultsResponse`.",
         "required": [
           "scope",
           "enabled"
@@ -13868,14 +14430,14 @@
               "null"
             ],
             "items": {
-              "$ref": "#/components/schemas/ExtraEnablementEntry"
+              "$ref": "#/components/schemas/ExtensionEnablementEntry"
             },
             "description": "The computed effective UNION set across org/team/workspace/repo."
           },
           "enabled": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ExtraEnablementEntry"
+              "$ref": "#/components/schemas/ExtensionEnablementEntry"
             },
             "description": "The Extras enabled AT this scope (with per-scope option overrides + state)."
           },
@@ -13888,7 +14450,7 @@
             "description": "The repo id, when the scope is `repo`."
           },
           "scope": {
-            "$ref": "#/components/schemas/ExtraOptionsScope",
+            "$ref": "#/components/schemas/ExtensionOptionsScope",
             "description": "The scope that was read."
           },
           "workspaceId": {
@@ -13900,9 +14462,9 @@
           }
         }
       },
-      "ExtraEnablementEntry": {
+      "ExtensionEnablementEntry": {
         "type": "object",
-        "description": "One entry of a per-scope enabled set (or the effective UNION): the effective\nstate of an offered Extra, carrying its per-scope option overrides and — when\ndisabled (EX16) — the remediation the WebUI/TUI render as a disabled card.\nMirrors the TS `ExtraEnablementEntry` (camelCase serde).",
+        "description": "One entry of a per-scope enabled set (or the effective UNION): the effective\nstate of an offered Extra, carrying its per-scope option overrides and — when\ndisabled (EX16) — the remediation the WebUI/TUI render as a disabled card.\nMirrors the TS `ExtensionEnablementEntry` (camelCase serde).",
         "required": [
           "name",
           "state"
@@ -13961,7 +14523,7 @@
             "description": "The pre-rendered remediation markdown (`extensions.<name>.disabled-md`), when\nthe server resolved it."
           },
           "state": {
-            "$ref": "#/components/schemas/ExtraEnablementState",
+            "$ref": "#/components/schemas/ExtensionEnablementState",
             "description": "`enabled` or `disabled`."
           },
           "title": {
@@ -13973,7 +14535,7 @@
           }
         }
       },
-      "ExtraEnablementState": {
+      "ExtensionEnablementState": {
         "type": "string",
         "description": "An Extra's enablement state on a per-scope defaults surface. A `disabled`\nentry is the EX16 admin removal → disabled fail-safe, carrying remediation.",
         "enum": [
@@ -13981,9 +14543,9 @@
           "disabled"
         ]
       },
-      "ExtraInfo": {
+      "ExtensionInfo": {
         "type": "object",
-        "description": "An Extra's parsed manifest summary — the payload of `GET /api/v1/extras/{name}`.",
+        "description": "An Extra's parsed manifest summary — the payload of `GET /api/v1/extensions/{name}`.",
         "required": [
           "name",
           "version",
@@ -14010,7 +14572,7 @@
           "credentials": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ExtraCredentialInfo"
+              "$ref": "#/components/schemas/ExtensionCredentialInfo"
             },
             "description": "Credentials the Extra requires from the vault."
           },
@@ -14021,7 +14583,7 @@
           "mcpServers": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ExtraMcpServerInfo"
+              "$ref": "#/components/schemas/ExtensionMcpServerInfo"
             },
             "description": "MCP servers contributed by the Extra."
           },
@@ -14060,9 +14622,84 @@
           }
         }
       },
-      "ExtraMcpServerInfo": {
+      "ExtensionListing": {
         "type": "object",
-        "description": "A single MCP server contributed by an Extra, summarized for `ExtraInfo`.",
+        "description": "One offered Extension in `GET /api/v1/extensions` and its enablement for\nthe caller's organization (REST-Service/API.md § Extensions).",
+        "required": [
+          "name",
+          "state"
+        ],
+        "properties": {
+          "affectsSessions": {
+            "type": "boolean",
+            "description": "The derived `affects_sessions` classification."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its description, from the manifest."
+          },
+          "disabledReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it was disabled."
+          },
+          "name": {
+            "type": "string",
+            "description": "The Extension's name (the `extensions.<name>` key segment)."
+          },
+          "options": {
+            "type": "object",
+            "description": "Its effective options."
+          },
+          "remediation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The inline remediation message."
+          },
+          "remediationFile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The remediation file reference."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The scopes whose `extensions` fragment enables it (`tenant`, `team`),\nand `host` when the server's own configuration does."
+          },
+          "state": {
+            "type": "string",
+            "description": "`enabled`, `disabled` (an administrator removed it; the reason and the\nremediation say why and what to do), or `available` (offered, enabled\nnowhere)."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its title, from the manifest."
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its version, from the manifest."
+          }
+        }
+      },
+      "ExtensionMcpServerInfo": {
+        "type": "object",
+        "description": "A single MCP server contributed by an Extra, summarized for `ExtensionInfo`.",
         "required": [
           "name",
           "transport"
@@ -14092,9 +14729,9 @@
           }
         }
       },
-      "ExtraOptionsScope": {
+      "ExtensionOptionsScope": {
         "type": "string",
-        "description": "The scope an Extras-defaults edit lands in — the EX11 database fragment tiers\n(`org` | `team` | `workspace` | `repo`). Mirrors the TS `ExtraOptionsScope`.",
+        "description": "The scope an Extras-defaults edit lands in — the EX11 database fragment tiers\n(`org` | `team` | `workspace` | `repo`). Mirrors the TS `ExtensionOptionsScope`.",
         "enum": [
           "org",
           "team",
@@ -14102,9 +14739,9 @@
           "repo"
         ]
       },
-      "ExtrasListResponse": {
+      "ExtensionsListResponse": {
         "type": "object",
-        "description": "Response for `GET /api/v1/extras`: the effective default set + installed store.",
+        "description": "Response for `GET /api/v1/extensions` (no `category`): each offered\nExtension with its enablement, plus the server's effective default set and\ninstalled store.",
         "required": [
           "default",
           "installed"
@@ -14124,6 +14761,13 @@
             },
             "description": "The effective layered default set (after the monotonic policy floor)."
           },
+          "extensions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExtensionListing"
+            },
+            "description": "Each offered Extension (installed or built in), and each one the\norganization's configuration names, with its enablement."
+          },
           "installed": {
             "type": "array",
             "items": {
@@ -14133,7 +14777,7 @@
           }
         }
       },
-      "ExtrasMutationResponse": {
+      "ExtensionsMutationResponse": {
         "type": "object",
         "description": "Response for a management mutation (`add` / `remove` / `install`).",
         "required": [
@@ -14166,7 +14810,7 @@
           }
         }
       },
-      "ExtrasRequest": {
+      "ExtensionsRequest": {
         "type": "object",
         "description": "Per-task Extra overrides — the REST surface of the `--with` / `--without`\nlaunch flags (`specs/Extras.md` §\"Layering, Defaults & Per-Task\nOverrides\").\n\nCarried on `CreateTaskRequest.extras`. Resolved on the executor **after** the\nlayered `[extensions] default` merges (and passes through the monotonic policy\nfloor): `effective = (layered_default ∪ with) \\ without`. Omitting the field\n(serde default) falls through to the layered defaults, exactly as\n`manager.autoAnswer` is carried and defaulted.\n\n## Example JSON\n```json\n{\n  \"with\": [\n    \"figma-wireframing\",\n    { \"name\": \"repo-stats\", \"version\": \"1.2.0\", \"options\": { \"window\": \"30d\" } }\n  ],\n  \"without\": [\"spec-review\"]\n}\n```\n\nEach `with` entry is either a bare `name[@version]` string (the shorthand,\npreserved for backward compatibility) or a structured selector carrying an\nexplicit `name`, an optional `version`, and an optional per-task `options`\nmap (EX13). The per-task option map layers OVER the resolved scope options\nfor that one task (EX12 override layering).",
         "properties": {
@@ -14174,7 +14818,7 @@
             "type": "object",
             "description": "**EX14** — per-role Extra selections, keyed by role name (a session-loop\nsub-agent `planning` / `implementation` / `reviewer` / … or a review role).\nEach role's effective set is `UNION(task session-affecting set, role set)`\nminus the role's `without`; only `affects_sessions = true` Extras are\neligible per-role. Omitted (serde default → empty) means no per-role\nselection on this surface.",
             "additionalProperties": {
-              "$ref": "#/components/schemas/RoleExtrasRequest"
+              "$ref": "#/components/schemas/RoleExtensionsRequest"
             },
             "propertyNames": {
               "type": "string"
@@ -14183,9 +14827,9 @@
           "with": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ExtrasWithEntry"
+              "$ref": "#/components/schemas/ExtensionsWithEntry"
             },
-            "description": "Extras to add to the effective set for this task. Each entry is a bare\n`name[@version]` string or a structured `{name, version?, options?}`\nselector (see [`ExtrasWithEntry`])."
+            "description": "Extras to add to the effective set for this task. Each entry is a bare\n`name[@version]` string or a structured `{name, version?, options?}`\nselector (see [`ExtensionsWithEntry`])."
           },
           "without": {
             "type": "array",
@@ -14196,9 +14840,9 @@
           }
         }
       },
-      "ExtrasWithEntry": {
+      "ExtensionsWithEntry": {
         "type": "object",
-        "description": "One `with` selector on an [`ExtrasRequest`] (EX13): the Extra `name`, an\noptional pinned `version`, and an optional per-task `options` override map.\n\n**Wire shorthand.** A selector with neither a `version` nor `options`\nserializes as (and deserializes from) a bare `name[@version]` **string**, so\nexisting bare-name callers keep working unchanged and the golden stays\ncompact. A selector that carries a `version` or `options` serializes as an\nobject `{ \"name\": …, \"version\"?: …, \"options\"?: { … } }`.\n\nThe `options` map is `key → value` where `value` is the option's stringified\nform (a `bool`/`int` is carried as its string, an `enum` as the chosen\ntoken, a `secret-ref` as the vault credential reference — never a plaintext\nsecret). The server resolves and validates it against the Extra's\n`[[options]]` schema, layering it over the resolved scope options for the\ntask.",
+        "description": "One `with` selector on an [`ExtensionsRequest`] (EX13): the Extra `name`, an\noptional pinned `version`, and an optional per-task `options` override map.\n\n**Wire shorthand.** A selector with neither a `version` nor `options`\nserializes as (and deserializes from) a bare `name[@version]` **string**, so\nexisting bare-name callers keep working unchanged and the golden stays\ncompact. A selector that carries a `version` or `options` serializes as an\nobject `{ \"name\": …, \"version\"?: …, \"options\"?: { … } }`.\n\nThe `options` map is `key → value` where `value` is the option's stringified\nform (a `bool`/`int` is carried as its string, an `enum` as the chosen\ntoken, a `secret-ref` as the vault credential reference — never a plaintext\nsecret). The server resolves and validates it against the Extra's\n`[[options]]` schema, layering it over the resolved scope options for the\ntask.",
         "required": [
           "name"
         ],
@@ -14909,6 +15553,83 @@
           }
         }
       },
+      "FeedbackQuestion": {
+        "type": "object",
+        "description": "One question of a related-options request.",
+        "required": [
+          "header",
+          "question",
+          "options"
+        ],
+        "properties": {
+          "header": {
+            "type": "string",
+            "description": "A short name for the question, unique in the request; `requires`\nreferences and the response's `answers` name the question by it."
+          },
+          "multiSelect": {
+            "type": "boolean",
+            "description": "Whether more than one option may be chosen."
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FeedbackQuestionOption"
+            },
+            "description": "The options offered, in the order they are shown."
+          },
+          "question": {
+            "type": "string",
+            "description": "The question text."
+          }
+        }
+      },
+      "FeedbackQuestionOption": {
+        "type": "object",
+        "description": "One option of a [`FeedbackQuestion`].",
+        "required": [
+          "label"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What choosing it implies."
+          },
+          "label": {
+            "type": "string",
+            "description": "The option's label, unique within its question."
+          },
+          "requires": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FeedbackRequires",
+                "description": "The choices this option needs: one `\"<header>: <label>\"`, or a list of\nthem of which any one will do."
+              }
+            ]
+          }
+        }
+      },
+      "FeedbackRequires": {
+        "oneOf": [
+          {
+            "type": "string",
+            "description": "A single required choice, `\"<header>: <label>\"`."
+          },
+          {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Several choices, any one of which satisfies the requirement."
+          }
+        ],
+        "description": "The `requires` of an option: one reference, or a list of which any one will do."
+      },
       "FeedbackResponse": {
         "type": "object",
         "description": "Feedback request details response.\n\nGET /api/v1/tasks/{id}/feedback/{fid} response",
@@ -15029,6 +15750,16 @@
           "question": {
             "type": "string",
             "description": "The question or message presented to the user"
+          },
+          "questions": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/FeedbackQuestion"
+            },
+            "description": "The related questions of a related-options request\n(`specs/Agent-Feedback.md` § \"Related options\")."
           },
           "respondedBy": {
             "type": [
@@ -16129,6 +16860,133 @@
           }
         }
       },
+      "InboxCursorAhead": {
+        "type": "object",
+        "description": "The targets of the next presses, if nothing changes in between (proposed,\n§ \"Fast Next and Prev\").",
+        "required": [
+          "next",
+          "prev",
+          "basedOn"
+        ],
+        "properties": {
+          "basedOn": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The `cursorVersion` these were computed at.",
+            "minimum": 0
+          },
+          "next": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The item ids the next presses of Next land on, at most\n[`INBOX_CURSOR_AHEAD`]; fewer when the walk has nowhere further to go."
+          },
+          "prev": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The same for Prev."
+          }
+        }
+      },
+      "InboxCursorMoveRequest": {
+        "type": "object",
+        "description": "The optional body of a cursor move (proposed, § \"Fast Next and Prev\").\nAn empty body is a move by the server's rules alone.",
+        "properties": {
+          "expectedVersion": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The `cursorVersion` the press was made against. In a burst of presses\nfrom one `ahead`, press *k* sends `ahead.basedOn + k - 1`, the version\nthe earlier presses leave.",
+            "minimum": 0
+          },
+          "landedOn": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The item id the front-end already switched to. When `expectedVersion`\nis current and the item is listed, the cursor lands on it, so the\nserver agrees with what the operator sees."
+          }
+        },
+        "additionalProperties": false
+      },
+      "InboxCursorMoveResponse": {
+        "type": "object",
+        "description": "The answer to `POST /api/v1/inbox/cursors/{name}/next` and `…/prev`.",
+        "required": [
+          "visitedDepth",
+          "cursorVersion",
+          "ahead"
+        ],
+        "properties": {
+          "ahead": {
+            "$ref": "#/components/schemas/InboxCursorAhead"
+          },
+          "cursorVersion": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "item": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxItem",
+                "description": "The item landed on, as `GET /api/v1/inbox` lists it; `null` when there\nwas nowhere to move, and then the cursor is unchanged."
+              }
+            ]
+          },
+          "visitedDepth": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "InboxCursorPosition": {
+        "type": "object",
+        "description": "Where a cursor is: on `GET /api/v1/inbox?cursor=<name>` and in a `changed`\nframe's `cursors`.",
+        "required": [
+          "name",
+          "visitedDepth",
+          "cursorVersion",
+          "ahead"
+        ],
+        "properties": {
+          "ahead": {
+            "$ref": "#/components/schemas/InboxCursorAhead"
+          },
+          "cursorVersion": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many moves it has made.",
+            "minimum": 0
+          },
+          "itemId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The item it is on, `null` when on none (never moved, or its item left\nthe inbox)."
+          },
+          "name": {
+            "type": "string",
+            "description": "The cursor's name."
+          },
+          "visitedDepth": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many items its visited stack holds.",
+            "minimum": 0
+          }
+        }
+      },
       "InboxDegradedServer": {
         "type": "object",
         "description": "A connected server missing from a merged inbox, and why.",
@@ -16297,6 +17155,17 @@
               {
                 "$ref": "#/components/schemas/InboxBackfill",
                 "description": "How far the server has come building the persisted wait state of the\nsessions it had before it kept one (`specs/REST-Service/API.md`\n§ Inbox, `specs/Session-Activity-States.md` § The wait state is kept\nper session): absent once every session has a complete row, and on a\nserver that keeps none. While present, the items list only the\nsessions whose wait is known."
+              }
+            ]
+          },
+          "cursor": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxCursorPosition",
+                "description": "The cursor named by `?cursor=<name>`, where it is and where the next\npresses go (`specs/REST-Service/API.md` § \"Inbox cursors\"). Absent\nwithout the parameter."
               }
             ]
           },
@@ -18367,17 +19236,24 @@
       },
       "MarketplaceBrowseResponse": {
         "type": "object",
-        "description": "Response for `GET /api/v1/marketplace/extras`: the registry that was browsed\nplus the published-Extra catalog (already filtered by any `q` search term).",
+        "description": "Response for `GET /api/v1/marketplace/extensions`: the registry that was browsed\nplus the published-Extension catalog (already filtered by any `q` search term).",
         "required": [
           "registry"
         ],
         "properties": {
+          "extensions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MarketplaceExtensionSummary"
+            },
+            "description": "The published Extensions, sorted by name (matching `q` when provided)."
+          },
           "extras": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/MarketplaceExtraSummary"
+              "$ref": "#/components/schemas/MarketplaceExtensionSummary"
             },
-            "description": "The published Extras, sorted by name (matching `q` when provided)."
+            "description": "Deprecated: the same catalog under its old name, sent for clients that\nstill read it and removed once they have moved. Read `extensions`."
           },
           "registry": {
             "type": "string",
@@ -18385,7 +19261,7 @@
           }
         }
       },
-      "MarketplaceExtraSummary": {
+      "MarketplaceExtensionSummary": {
         "type": "object",
         "description": "A single published Extra in a Marketplace registry, summarized for the\nbrowse/catalog surface: its name, available versions, the publisher id that\nsigned the latest version, and the capability-audit summary (MCP hosts,\ncredential scopes, plugins) parsed from the latest version's manifest — the\naudit surface a reviewer inspects before install.",
         "required": [
@@ -18415,7 +19291,7 @@
           "credentials": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ExtraCredentialInfo"
+              "$ref": "#/components/schemas/ExtensionCredentialInfo"
             },
             "description": "Credentials the Extra requires, with their declared capability scopes —\nthe secret-access audit surface."
           },
@@ -18430,7 +19306,7 @@
           "mcpServers": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ExtraMcpServerInfo"
+              "$ref": "#/components/schemas/ExtensionMcpServerInfo"
             },
             "description": "MCP servers the Extra contributes — the network-egress audit surface."
           },
@@ -20133,6 +21009,16 @@
           {
             "type": "object",
             "properties": {
+              "admitted": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "string"
+                },
+                "description": "For an entry keyed by a capability set: the operations' capabilities\nof the set a person has accepted for the entry. The entry's effect\ndecides alone only for these; for any other member it can only make\nthe effect stricter (§ \"Capability sets\", \"Admitted members\", \"How a\nset's entry applies\" step 3). Absent admits nothing."
+              },
               "cancelWindowSeconds": {
                 "type": [
                   "integer",
@@ -20141,6 +21027,16 @@
                 "format": "int64",
                 "description": "Seconds a step the policy settles waits, announced, before it runs.",
                 "minimum": 0
+              },
+              "exclude": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "string"
+                },
+                "description": "For an entry keyed by a capability set: the direct members it excludes\n(connector capabilities of a top-level capability, tool capabilities\nof a connector capability). Neither this entry nor an entry of a set\nabove it applies to an excluded member\n(`specs/Department-SaaS-Connectors.md` § \"Capability sets\",\n\"Excluding members\")."
               },
               "limits": {
                 "oneOf": [
@@ -21147,9 +22043,9 @@
         },
         "additionalProperties": false
       },
-      "PublishExtraRequest": {
+      "PublishExtensionRequest": {
         "type": "object",
-        "description": "Request for `POST /api/v1/extras/publish` — sign + version + content-address\nan Extra and write it to a registry. Outward publish is gated by the\n`publication.approve` grant; `org_internal` targets the workspace's\n`.ah/org/extras` set without it.",
+        "description": "Request for `POST /api/v1/extensions/publish` — sign + version + content-address\nan Extra and write it to a registry. Outward publish is gated by the\n`publication.approve` grant; `org_internal` targets the workspace's\n`.ah/org/extensions` set without it.",
         "required": [
           "path",
           "requester"
@@ -21164,7 +22060,7 @@
           },
           "orgInternal": {
             "type": "boolean",
-            "description": "Publish to the workspace's org-internal `.ah/org/extras` set (ungated)\ninstead of an outward Marketplace registry."
+            "description": "Publish to the workspace's org-internal `.ah/org/extensions` set (ungated)\ninstead of an outward Marketplace registry."
           },
           "path": {
             "type": "string",
@@ -21176,9 +22072,9 @@
           }
         }
       },
-      "PublishExtraResponse": {
+      "PublishExtensionResponse": {
         "type": "object",
-        "description": "Response for `POST /api/v1/extras/publish`.",
+        "description": "Response for `POST /api/v1/extensions/publish`.",
         "required": [
           "target",
           "versionIdentity",
@@ -21831,12 +22727,37 @@
             "type": "boolean",
             "description": "Whether it has a trigger operation; a `trigger` value has no effect on\none that has none."
           },
+          "level": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CapabilityLevel",
+                "description": "Its level when it is a connector capability of a capability set\n(`specs/Department-SaaS-Connectors.md` § \"Capability sets\": `top`,\n`connector` or `tool`). Absent for a step capability of APR-AREQ4,\nwhich has no levels, and for an entry built without the set structure."
+              }
+            ]
+          },
           "limitFields": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/LimitField"
             },
             "description": "The limit fields that can apply to its step."
+          },
+          "memberOf": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The set it is a direct member of: the top-level capability for a\nconnector capability, the connector capability for a tool capability\n(the spec's `member_of`, serialised `memberOf` as every field here)."
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "For a capability set (a top-level or connector capability), its direct\nmembers, by name."
           },
           "name": {
             "type": "string",
@@ -22437,16 +23358,16 @@
           "approval_required"
         ]
       },
-      "RoleExtrasRequest": {
+      "RoleExtensionsRequest": {
         "type": "object",
-        "description": "A per-role Extra selection on [`ExtrasRequest::roles`] (EX14): the `with` /\n`without` a single role contributes on top of the task's session-affecting\nset.\n\nThe role's effective set is `UNION(task session-affecting set, role set)` minus\nthe role's `without`. Each `with` entry is a structured [`ExtrasWithEntry`]\n(`{name, version?, options?}`, or the bare `name[@version]` string shorthand);\n`without` entries are bare names and always win over a simultaneous `with`.\nOnly `affects_sessions = true` Extras are eligible per-role — a\n`[[ui_plugins]]`-only Extra named for a role is a reported error server-side.\n\n## Example JSON\n```json\n{ \"with\": [{ \"name\": \"spec-review\" }], \"without\": [] }\n```",
+        "description": "A per-role Extra selection on [`ExtensionsRequest::roles`] (EX14): the `with` /\n`without` a single role contributes on top of the task's session-affecting\nset.\n\nThe role's effective set is `UNION(task session-affecting set, role set)` minus\nthe role's `without`. Each `with` entry is a structured [`ExtensionsWithEntry`]\n(`{name, version?, options?}`, or the bare `name[@version]` string shorthand);\n`without` entries are bare names and always win over a simultaneous `with`.\nOnly `affects_sessions = true` Extras are eligible per-role — a\n`[[ui_plugins]]`-only Extra named for a role is a reported error server-side.\n\n## Example JSON\n```json\n{ \"with\": [{ \"name\": \"spec-review\" }], \"without\": [] }\n```",
         "properties": {
           "with": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ExtrasWithEntry"
+              "$ref": "#/components/schemas/ExtensionsWithEntry"
             },
-            "description": "Extras to add to this role's set (unioned onto the task's session-affecting\nset). Each entry is a bare `name[@version]` string or a structured\n`{name, version?, options?}` selector (see [`ExtrasWithEntry`])."
+            "description": "Extras to add to this role's set (unioned onto the task's session-affecting\nset). Each entry is a bare `name[@version]` string or a structured\n`{name, version?, options?}` selector (see [`ExtensionsWithEntry`])."
           },
           "without": {
             "type": "array",
@@ -26735,6 +27656,29 @@
               }
             ],
             "description": "The session host's **publication** of the session's prevented-halts\ncount (`specs/Prevented-Halts-Metric.md` PHM-AREQ1): derived state the\ndisplay layers hold and render, never a source event and never stored.\nAppended last so every earlier SSZ union index is unchanged; a reader\nthat does not know it drops it and shows no count."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionRunnerReportEvent",
+                "description": "A session runner's report to its local daemon: a heartbeat or the end\nrecord of its execution. A carrier of the runner's control\nconnection, never a stored, uploaded or served event: it travels in a\nframe of sequence number 0, which a reader that does not know it\ndrops. Appended last so every earlier SSZ union index is unchanged."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "runner_report"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "A session runner's report to its local daemon: a heartbeat or the end\nrecord of its execution. A carrier of the runner's control\nconnection, never a stored, uploaded or served event: it travels in a\nframe of sequence number 0, which a reader that does not know it\ndrops. Appended last so every earlier SSZ union index is unchanged."
           }
         ]
       },
@@ -27785,6 +28729,145 @@
           }
         }
       },
+      "SessionLifecycleEvent": {
+        "type": "object",
+        "description": "One lifecycle change of one session: the session's coarse state after it.",
+        "required": [
+          "kind",
+          "sessionId",
+          "status",
+          "at"
+        ],
+        "properties": {
+          "agent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The agent software (`claude`, `codex`, ...)."
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the server recorded the change."
+          },
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session's branch, as `vcs.branch` names it."
+          },
+          "createdAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "endedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "executor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The enrolled executor the server routes the session to, when it runs\non one (absent for a server-resident session, and while a session is\nnot placed yet). Not recorded in the journal: the feed fills it in when\nit sends the frame, exactly as `GET /api/v1/sessions/{id}/info` reports\nits `executorId` (the session's executor route, else the executor its\nplacement assigned it to), so a replayed\nchange names where the session runs now. Lets a federated daemon show\na session's origin (server and executor) from the coarse feed alone\n(Self-Hosted-Fleet.md §3.8)."
+          },
+          "handle": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionHandleView"
+              }
+            ]
+          },
+          "host": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The machine the session runs on ([`crate::Session`]'s\n`workspace.host`), when known: what a direct registration names, or\nthe daemon's own device name for a session it runs. Lets a federated\ndaemon show where a fleet session runs, not only which server lists\nit (FES-AREQ10; `specs/Session-Lifecycle.md` § Every Session on the\nLifecycle Feed, \"Through the local daemon\")."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SessionLifecycleKind"
+          },
+          "originFrontEnd": {
+            "type": "string",
+            "description": "The front-end the session was started from\n([`crate::Session::origin_front_end`], FES-AREQ10). On every frame,\n`session_removed` included; a frame from an older server that omits\nit reads `unknown`.",
+            "example": "cli"
+          },
+          "previousStatus": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionStatus",
+                "description": "The status before the change; absent for a new session."
+              }
+            ]
+          },
+          "repo": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The repository URL, without credentials."
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/SessionStatus",
+            "description": "The status after the change (for a removal, the last one known)."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What a front-end shows a session as, so a federated daemon lists a\nfleet session as its server does, not as a host and an id\n(FES-AREQ9; `specs/REST-Service/API.md` § Session Lifecycle Feed).\nThe title is the prompt's first line, at most\n[`SESSION_TITLE_MAX_CHARS`] characters; absent when the prompt is\nwithheld or empty."
+          },
+          "updatedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "withheld": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The fields the session's machine withholds ([`crate::Session`]'s\n`withheld`), so a reader can tell \"withheld\" from \"not known\"."
+          }
+        }
+      },
+      "SessionLifecycleKind": {
+        "type": "string",
+        "description": "What happened to a session.",
+        "enum": [
+          "session_created",
+          "session_status_changed",
+          "session_completed",
+          "session_removed"
+        ]
+      },
       "SessionLinkSpansEvent": {
         "type": "object",
         "description": "The link-span session event payload.\n\nCarries a batch of spans that share a `source` (activity text or terminal\ngrid). Persisted as an AHR `RecAgentEvent` (event-kind tag\n`EVENT_TAG_LINK_SPANS`) and streamed over the existing session-event stream.",
@@ -28152,147 +29235,155 @@
         }
       },
       "SessionLlmUsageEvent": {
-        "type": "object",
-        "description": "One usage record: the provider's usage of exactly one LLM request a\nsession made (`specs/LLM-Request-Capture.md` LRC-AREQ1, § \"Live Usage,\nSession Cost and Context Occupancy\").\n\nIt carries no request or response body, so the remote proxy can emit it\nto the hub for a session whose plaintext it alone holds. Consumers (the\nsession viewer's cost and context figures, the account-limits\ncalibration) read it through `ah_llm_cost::live_usage`, which\nde-duplicates records by [`Self::request_id`].\n\nAppended to [`SessionEvent`] as its own variant rather than as fields of\n[`SessionLlmRequestEvent`]: a field added to a shipped variant would\nbreak the SSZ wire compatibility with the previous fleet pin\n(`specs/Live-Upgrades.md` LU-AREQ7), while a new last variant is dropped\nby an older reader.",
-        "required": [
-          "requestId",
-          "role",
-          "model",
-          "estimated",
-          "source",
-          "startedAtMs",
-          "completedAtMs",
-          "timestamp"
-        ],
-        "properties": {
-          "account": {
-            "type": [
-              "array",
-              "null"
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/UsageRecordNumber",
+            "description": "The record's number within the remote proxy's capture session it was\nproduced under (`seq` and `captureSessionId` in JSON), so a reader\ntells a lost record from one that never existed\n(`specs/LLM-Request-Capture.md` LRC-AREQ1, \"Record numbers\"). Set by\nthe hub from the post's item; `None` on every other record and from a\nproxy that predates it.\n\n**JSON only**, as [`Self::context_window_tokens`]: the hub's stream,\nwhere a reader of record numbers takes it, is JSON, and the recorder\nturns what the numbers say into ordinary records and `gap` markers\nbefore anything is written over SSZ. Boxed, so the variant does not\nsize every `SessionEvent`."
+          },
+          {
+            "type": "object",
+            "required": [
+              "requestId",
+              "role",
+              "model",
+              "estimated",
+              "source",
+              "startedAtMs",
+              "completedAtMs",
+              "timestamp"
             ],
-            "items": {
-              "type": "integer",
-              "format": "int32",
-              "minimum": 0
-            },
-            "description": "The credentials account that served the request, when known. UTF-8."
-          },
-          "completedAtMs": {
-            "type": "integer",
-            "format": "int64",
-            "description": "When its response completed (or was cut), Unix milliseconds.",
-            "minimum": 0
-          },
-          "contextWindowTokens": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "description": "The context window the request ran with, in tokens, as the component\nthat held the request decided (`specs/LLM-Request-Capture.md`\nLRC-AREQ1, \"The effective context window\"); `None` when it did not say.\n\n**JSON only.** This variant's SSZ layout is frozen (`specs/Session-Events.md`\n§ Wire compatibility of the SSZ union, rule 2), so the field is left\nout of the SSZ encoding and decodes as `None` there. Its JSON form is an\noptional key, which a reader of an older build ignores.",
-            "minimum": 0
-          },
-          "estimated": {
-            "type": "boolean",
-            "description": "Whether [`Self::usage`] is partly estimated: a stream cut before its\nfinal usage event, counted from its first one (Anthropic\n`message_start`) plus output estimated from the streamed text."
-          },
-          "firstUsageAtMs": {
-            "type": "integer",
-            "format": "int64",
-            "description": "When the response's first usage event arrived (Anthropic\n`message_start`; the first streamed piece of usage), Unix\nmilliseconds; 0 when unknown (a transcript record, a response the\nproxy did not see streaming, a producer that predates the field).\nThe spending rate spreads the request's cost from here to\n[`Self::completed_at_ms`] (`specs/LLM-Request-Capture.md` LRC-AREQ2\n\"Spending rate\").\n\n**JSON only.** This variant shipped (fleet pin 48a07b0ca carries its\n13-field layout, the `LlmUsage` line of\n`tests/fixtures/session_event_ssz_golden.txt`), and a shipped\nvariant's SSZ layout is frozen (`specs/Session-Events.md` § Wire\ncompatibility of the SSZ union, rule 2), so the field is left out of\nthe SSZ encoding and decodes as 0 there. Its JSON form is an optional\nkey, which a reader of an older build ignores (this struct does not\ndeny unknown keys): it reaches the viewer on every path that carries\nthe record as JSON — the remote proxy's post and the hub's stream, a\nrecording's `AgentEvent` payloads — and in process. On a runner's\ntask-manager connection (SSZ) it travels in a\n[`SessionEvent::LlmUsageTiming`] carrier just before the record, which\nthe daemon's or the REST executor's reader folds back in\n([`UsageTimingFold`]).",
-            "minimum": 0
-          },
-          "model": {
-            "type": "array",
-            "items": {
-              "type": "integer",
-              "format": "int32",
-              "minimum": 0
-            },
-            "description": "The model the request named (the response's when the request named\nnone). UTF-8."
-          },
-          "providerHost": {
-            "type": [
-              "array",
-              "null"
-            ],
-            "items": {
-              "type": "integer",
-              "format": "int32",
-              "minimum": 0
-            },
-            "description": "The provider host that served it (`api.anthropic.com`). UTF-8."
-          },
-          "requestId": {
-            "type": "array",
-            "items": {
-              "type": "integer",
-              "format": "int32",
-              "minimum": 0
-            },
-            "description": "The provider's id of the request (Anthropic's `request-id` response\nheader, which Claude Code's transcript records as `requestId`;\nOpenAI's `x-request-id`), else the response's message id. The\nde-duplication key: a held, replayed or retried request, and a\nrequest seen by two feeds, is counted once. Empty when neither is\nknown; such a record is never de-duplicated. UTF-8."
-          },
-          "role": {
-            "type": "array",
-            "items": {
-              "type": "integer",
-              "format": "int32",
-              "minimum": 0
-            },
-            "description": "Who made the request: [`LLM_USAGE_ROLE_MAIN`],\n[`LLM_USAGE_ROLE_SUBAGENT`], [`LLM_USAGE_ROLE_COMPACTION`] or\n[`LLM_USAGE_ROLE_AUXILIARY`]. UTF-8; a reader treats any other value\nas auxiliary."
-          },
-          "sessionId": {
-            "type": [
-              "array",
-              "null"
-            ],
-            "items": {
-              "type": "integer",
-              "format": "int32",
-              "minimum": 0
-            },
-            "description": "The Agent Harbor session that made the request. UTF-8."
-          },
-          "source": {
-            "type": "array",
-            "items": {
-              "type": "integer",
-              "format": "int32",
-              "minimum": 0
-            },
-            "description": "Where the record came from: [`LLM_USAGE_SOURCE_LOCAL_PROXY`],\n[`LLM_USAGE_SOURCE_REMOTE_PROXY`] or [`LLM_USAGE_SOURCE_TRANSCRIPT`].\nUTF-8."
-          },
-          "startedAtMs": {
-            "type": "integer",
-            "format": "int64",
-            "description": "When the request was sent, Unix milliseconds; 0 when unknown.",
-            "minimum": 0
-          },
-          "timestamp": {
-            "type": "integer",
-            "format": "int64",
-            "description": "Unix timestamp (seconds) of [`Self::completed_at_ms`].",
-            "minimum": 0
-          },
-          "usage": {
-            "oneOf": [
-              {
-                "type": "null"
+            "properties": {
+              "account": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "The credentials account that served the request, when known. UTF-8."
               },
-              {
-                "$ref": "#/components/schemas/TokenUsage",
-                "description": "The provider's usage, every category typed (EP14's normaliser);\n`None` when the response reported none and nothing could be\nestimated. Behind an `Arc`, like [`SessionLlmRequestEvent::usage`],\nso this variant does not size every `SessionEvent`."
+              "completedAtMs": {
+                "type": "integer",
+                "format": "int64",
+                "description": "When its response completed (or was cut), Unix milliseconds.",
+                "minimum": 0
+              },
+              "contextWindowTokens": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "description": "The context window the request ran with, in tokens, as the component\nthat held the request decided (`specs/LLM-Request-Capture.md`\nLRC-AREQ1, \"The effective context window\"); `None` when it did not say.\n\n**JSON only.** This variant's SSZ layout is frozen (`specs/Session-Events.md`\n§ Wire compatibility of the SSZ union, rule 2), so the field is left\nout of the SSZ encoding and decodes as `None` there. Its JSON form is an\noptional key, which a reader of an older build ignores.",
+                "minimum": 0
+              },
+              "estimated": {
+                "type": "boolean",
+                "description": "Whether [`Self::usage`] is partly estimated: a stream cut before its\nfinal usage event, counted from its first one (Anthropic\n`message_start`) plus output estimated from the streamed text."
+              },
+              "firstUsageAtMs": {
+                "type": "integer",
+                "format": "int64",
+                "description": "When the response's first usage event arrived (Anthropic\n`message_start`; the first streamed piece of usage), Unix\nmilliseconds; 0 when unknown (a transcript record, a response the\nproxy did not see streaming, a producer that predates the field).\nThe spending rate spreads the request's cost from here to\n[`Self::completed_at_ms`] (`specs/LLM-Request-Capture.md` LRC-AREQ2\n\"Spending rate\").\n\n**JSON only.** This variant shipped (fleet pin 48a07b0ca carries its\n13-field layout, the `LlmUsage` line of\n`tests/fixtures/session_event_ssz_golden.txt`), and a shipped\nvariant's SSZ layout is frozen (`specs/Session-Events.md` § Wire\ncompatibility of the SSZ union, rule 2), so the field is left out of\nthe SSZ encoding and decodes as 0 there. Its JSON form is an optional\nkey, which a reader of an older build ignores (this struct does not\ndeny unknown keys): it reaches the viewer on every path that carries\nthe record as JSON — the remote proxy's post and the hub's stream, a\nrecording's `AgentEvent` payloads — and in process. On a runner's\ntask-manager connection (SSZ) it travels in a\n[`SessionEvent::LlmUsageTiming`] carrier just before the record, which\nthe daemon's or the REST executor's reader folds back in\n([`UsageTimingFold`]).",
+                "minimum": 0
+              },
+              "model": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "The model the request named (the response's when the request named\nnone). UTF-8."
+              },
+              "providerHost": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "The provider host that served it (`api.anthropic.com`). UTF-8."
+              },
+              "requestId": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "The provider's id of the request (Anthropic's `request-id` response\nheader, which Claude Code's transcript records as `requestId`;\nOpenAI's `x-request-id`), else the response's message id. The\nde-duplication key: a held, replayed or retried request, and a\nrequest seen by two feeds, is counted once. Empty when neither is\nknown; such a record is never de-duplicated. UTF-8."
+              },
+              "role": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Who made the request: [`LLM_USAGE_ROLE_MAIN`],\n[`LLM_USAGE_ROLE_SUBAGENT`], [`LLM_USAGE_ROLE_COMPACTION`] or\n[`LLM_USAGE_ROLE_AUXILIARY`]. UTF-8; a reader treats any other value\nas auxiliary."
+              },
+              "sessionId": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "The Agent Harbor session that made the request. UTF-8."
+              },
+              "source": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Where the record came from: [`LLM_USAGE_SOURCE_LOCAL_PROXY`],\n[`LLM_USAGE_SOURCE_REMOTE_PROXY`] or [`LLM_USAGE_SOURCE_TRANSCRIPT`].\nUTF-8."
+              },
+              "startedAtMs": {
+                "type": "integer",
+                "format": "int64",
+                "description": "When the request was sent, Unix milliseconds; 0 when unknown.",
+                "minimum": 0
+              },
+              "timestamp": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Unix timestamp (seconds) of [`Self::completed_at_ms`].",
+                "minimum": 0
+              },
+              "usage": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/TokenUsage",
+                    "description": "The provider's usage, every category typed (EP14's normaliser);\n`None` when the response reported none and nothing could be\nestimated. Behind an `Arc`, like [`SessionLlmRequestEvent::usage`],\nso this variant does not size every `SessionEvent`."
+                  }
+                ]
+              },
+              "windowHeaders": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "description": "The provider's usage-window headers of the response\n(`anthropic-ratelimit-unified-*`, `x-codex-*`), as a JSON object of\nlower-case name to value; `None` when the response had none."
               }
-            ]
-          },
-          "windowHeaders": {
-            "type": [
-              "object",
-              "null"
-            ],
-            "description": "The provider's usage-window headers of the response\n(`anthropic-ratelimit-unified-*`, `x-codex-*`), as a JSON object of\nlower-case name to value; `None` when the response had none."
+            }
           }
-        }
+        ],
+        "description": "One usage record: the provider's usage of exactly one LLM request a\nsession made (`specs/LLM-Request-Capture.md` LRC-AREQ1, § \"Live Usage,\nSession Cost and Context Occupancy\").\n\nIt carries no request or response body, so the remote proxy can emit it\nto the hub for a session whose plaintext it alone holds. Consumers (the\nsession viewer's cost and context figures, the account-limits\ncalibration) read it through `ah_llm_cost::live_usage`, which\nde-duplicates records by [`Self::request_id`].\n\nAppended to [`SessionEvent`] as its own variant rather than as fields of\n[`SessionLlmRequestEvent`]: a field added to a shipped variant would\nbreak the SSZ wire compatibility with the previous fleet pin\n(`specs/Live-Upgrades.md` LU-AREQ7), while a new last variant is dropped\nby an older reader."
       },
       "SessionLlmUsageTimingEvent": {
         "type": "object",
@@ -29699,6 +30790,31 @@
               "$ref": "#/components/schemas/RosterEntry"
             },
             "description": "Participants in stable first-appearance order."
+          }
+        }
+      },
+      "SessionRunnerReportEvent": {
+        "type": "object",
+        "description": "See [`SessionEvent::RunnerReport`].",
+        "required": [
+          "reportJson",
+          "timestamp"
+        ],
+        "properties": {
+          "reportJson": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The report, as JSON. UTF-8."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp (milliseconds) at which the runner made the report.",
+            "minimum": 0
           }
         }
       },
@@ -31160,9 +32276,9 @@
           }
         }
       },
-      "SetExtraDefaultsRequest": {
+      "SetExtensionDefaultsRequest": {
         "type": "object",
-        "description": "Request body for `PUT /api/v1/extras/defaults` — add/remove Extras from a\nscope's enabled set (removals win). Each `add` entry is the structured\n[`ExtrasWithEntry`] (`{ name, version?, options? }`), so an add can carry the\nper-scope `extensions.<name>.options.<key>` overrides in one write. Mirrors the\nTS `SetExtraDefaultsRequest`.",
+        "description": "Request body for `PUT /api/v1/extensions/defaults` — add/remove Extras from a\nscope's enabled set (removals win). Each `add` entry is the structured\n[`ExtensionsWithEntry`] (`{ name, version?, options? }`), so an add can carry the\nper-scope `extensions.<name>.options.<key>` overrides in one write. Mirrors the\nTS `SetExtensionDefaultsRequest`.",
         "required": [
           "scope"
         ],
@@ -31170,7 +32286,7 @@
           "add": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ExtrasWithEntry"
+              "$ref": "#/components/schemas/ExtensionsWithEntry"
             },
             "description": "Extras to add to (or update in) the scope's enabled set."
           },
@@ -31190,7 +32306,7 @@
             "description": "The repo id, when the scope is `repo`."
           },
           "scope": {
-            "$ref": "#/components/schemas/ExtraOptionsScope",
+            "$ref": "#/components/schemas/ExtensionOptionsScope",
             "description": "The scope the edit lands in."
           },
           "workspaceId": {
@@ -33967,8 +35083,15 @@
       },
       "UpdateSessionRequest": {
         "type": "object",
-        "description": "Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may\nchange. Today that is only the priority.\n\nUnknown fields are refused rather than ignored, so a client that believes\nit changed something the server does not support is told so.",
+        "description": "Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may\nchange, its priority and its name.\n\nUnknown fields are refused rather than ignored, so a client that believes\nit changed something the server does not support is told so.",
         "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session's new name (`specs/Session-Handles.md` SH-AREQ8), a slug\nunder SH-AREQ2's grammar, which the server checks and never rewrites.\nIt is taken in the scope of the session's handle, and refused (`409`,\nnaming the holder) when a live session of that scope holds it. The\nold name stays in the session's handle history."
+          },
           "priority": {
             "oneOf": [
               {
@@ -33993,6 +35116,22 @@
               "null"
             ],
             "description": "What was asked (at most [`MAX_THREAD_ASKED_CHARS`] characters)."
+          }
+        }
+      },
+      "UsageRecordNumber": {
+        "type": "object",
+        "description": "A usage record's number within its capture session\n([`SessionLlmUsageEvent::number`]). Its two keys are flattened into the\nrecord's JSON, where they are optional and present together.",
+        "properties": {
+          "captureSessionId": {
+            "type": "string",
+            "description": "The remote proxy's capture session the record was produced under:\nthe scope of [`Self::seq`]. UTF-8."
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The record's number within the capture session, from 1, stamped by\nthe remote proxy when it produced the record and kept across a\nre-post.",
+            "minimum": 0
           }
         }
       },

@@ -16,13 +16,15 @@ use std::collections::BTreeMap;
 use ah_extensions::enablement::{
     FinalStepFailure, active_provider, check_final_step, describe_enablement_origin,
 };
-use ah_extensions::schema::{ExtraManifest, OptionType};
-use ah_extensions::{Extra, interpolate_options};
+use ah_extensions::schema::{ExtensionManifest, OptionType};
+use ah_extensions::{Extension, interpolate_options};
 use serde_json::json;
 
-fn manifest(name: &str, body: &str) -> Result<ExtraManifest, String> {
+fn manifest(name: &str, body: &str) -> Result<ExtensionManifest, String> {
     let text = format!("name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"d\"\n{body}");
-    Extra::from_str(&text).map(|extra| extra.manifest).map_err(|e| e.to_string())
+    Extension::from_str(&text)
+        .map(|extra| extra.manifest)
+        .map_err(|e| e.to_string())
 }
 
 const CONTRACT: &str = "[[options]]\nkey = \"landing-branch\"\ntype = \"string\"\n\
@@ -151,7 +153,7 @@ fn test_duration_option_default_value_and_interpolation() {
 }
 
 /// A registry of test manifests by name, for the final step.
-fn registry(entries: &[(&str, &str)]) -> BTreeMap<String, ExtraManifest> {
+fn registry(entries: &[(&str, &str)]) -> BTreeMap<String, ExtensionManifest> {
     entries
         .iter()
         .map(|(name, body)| (name.to_string(), manifest(name, body).expect(name)))

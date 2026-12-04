@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: A.10a, A.10b and A.10d are completed (A.10a's WebUI shell call waits for ux-home); A.10c lacks only its real-browser test (it needs the PWA's service worker); A.12 follows A.10a; A.12 follows A.10a. A.11 waits for the native-shell plan. Separately: implement planned A.8 first, then A.9 after Plugin Framework X10 exposes the injected PluginHealthSink contract. A.8 unblocks Extras EX19 generation/suppression; A.9 owns the aggregate attention and PluginHost-health source/API consumed by EX20 and the desktop campaign. A.1-A.7 remain complete and are also consumed by downstream initiatives (Delegated-Agent-Layer, AH-Browser M11 requestHumanAttention bridge).
-  :campaign_update: 2026-11-27 adds A.10a-A.10d (whereabouts, the PresenceAware sink with failover execution and the CommunicationChannel sink, the Web Push sink, and the reach order that rings one target at a time) and planned A.11 (APNs/FCM), approved by Zahary Karadjov in notif-routing question 1. 2026-08-25 adds planned A.8 for generic Inbox categories, level-triggered generations, and exact-generation suppression required by Extras updates, followed by A.9 for the single aggregate attention projection and persistent PluginHost crash conditions. Ported onto this file on 2026-09-21 without altering the completed A.1-A.7 records.
+  :next_steps: A.10a, A.10b and A.10d are completed (A.10a's WebUI shell call waits for ux-home); A.10c is completed (its vendor push-service test runs with PHN-M6's real devices); A.12 follows A.10a; A.13 (camera presence) follows A.10a and A.12. A.11 waits for the native-shell plan. Separately: implement planned A.8 first, then A.9 after Plugin Framework X10 exposes the injected PluginHealthSink contract. A.8 unblocks Extras EX19 generation/suppression; A.9 owns the aggregate attention and PluginHost-health source/API consumed by EX20 and the desktop campaign. A.1-A.7 remain complete and are also consumed by downstream initiatives (Delegated-Agent-Layer, AH-Browser M11 requestHumanAttention bridge).
+  :campaign_update: 2026-11-27 adds A.10a-A.10d (whereabouts, the PresenceAware sink with failover execution and the CommunicationChannel sink, the Web Push sink, and the reach order that rings one target at a time) and planned A.11 (APNs/FCM), approved by ZK in notif-routing question 1. 2026-08-25 adds planned A.8 for generic Inbox categories, level-triggered generations, and exact-generation suppression required by Extras updates, followed by A.9 for the single aggregate attention projection and persistent PluginHost crash conditions. Ported onto this file on 2026-09-21 without altering the completed A.1-A.7 records.
   :last_updated: 2026-11-27
   :current_milestone: A.10c
   :executive_summary: Implementation plan for [[file:../specs/Notification-Routing.md][Notification-Routing.md]]. Phase A delivers the foundational notification model (routes, deliveries, response state machine), the WebUI-inbox sink, the chat-session sink (manager-agent injection), the email sink (reusing the email channel), and webhook / SMS sinks. Each phase A milestone ships a vertical end-to-end slice with at least one integration test that exercises the public REST surface. The crate =ah-notification-routing= is the load-bearing new artifact; existing crates (ah-rest-server, ah-core) gain integration code.
@@ -722,8 +722,8 @@
 
 ** A.10c: Push sink: Web Push (VAPID) and the subscription store
    :PROPERTIES:
-   :status: in_progress
-   :next_steps: only browser_service_worker_receives_a_real_push remains; it needs the PWA's service worker (mobile-pwa@voice-mgr).
+   :status: completed
+   :next_steps: done. browser_service_worker_receives_a_real_push runs with Agent-Harbor-Phone PHN-M6's real-device runs (approved 2026-12-02 by ZK, notif-routing q9c): every Playwright-driven Chromium refuses the push subscription ("Registration failed - permission denied").
    :depends_on: A.6
    :complexity: medium
    :END:
@@ -753,9 +753,14 @@
       file: crates/ah-rest-server/tests/notification_push_sink.rs
       description: Re-posting an endpoint returns the same id; another user can neither list nor delete it.
       status: passing
+    - test_name: hub_push_is_shown_by_the_worker
+      file: webui/e2e-tests/phone-pwa/test_notification_routing_push.spec.ts
+      description: A real hub with a VAPID key sends its device test push and an UrgentCall to a local RFC 8030 endpoint; each body, decrypted as a browser does (RFC 8291), is delivered to the real service worker through CDP, which shows the test notification with its title and the call kept on screen with Answer and Decline.
+      status: passing
+      allowed_mocks: the push service, as a local RFC 8030 endpoint and CDP delivery, because a test cannot receive a vendor push (as Agent-Harbor-Phone PHN-M2 allows)
     - test_name: browser_service_worker_receives_a_real_push
-      file: webui/e2e-tests/push.spec.ts
-      description: Chromium with a real service worker subscribes against the hub and shows the pushed notification; skipped with a printed reason where the browser's push service is unreachable.
+      file: webui/e2e-tests/phone-pwa/test_notification_routing_push.spec.ts
+      description: Chromium with a real service worker subscribes against the hub through its own push service and shows the hub's test push; skipped with a printed reason where the browser cannot subscribe or the hub cannot reach the push service. Deferred to Agent-Harbor-Phone PHN-M6's real-device runs (approved 2026-12-02 by ZK, notif-routing q9c): every Playwright-driven Chromium refuses the subscription.
       status: pending
 
 ** A.10d: The reach order for calls: ringing across devices
@@ -813,7 +818,8 @@
 
 ** A.12: OS lock and idle from ah-background
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
+   :next_steps: the tracker rule is done (2026-12-01). ah-background's reporting and the ah-os-attention crate wait for the ah-background owner's agreement (BPP); a Wayland report must send an old last_input_at when idle is unknown, so it never counts as input.
    :depends_on: A.10a
    :external_prereqs: the ah-background owner's agreement (Slint Tray and Launcher plan; Auto-Daemonization.md § Tier 1), sought by voice-mgr
    :complexity: medium
@@ -822,19 +828,19 @@
    ah-background reports the OS login session's lock state and idle time,
    applied only to clients proven to be in the same session
    (Notification-Routing.md § Whereabouts, "Lock and idle from
-   ah-background"). Approved 2026-11-27 by Zahary Karadjov (notif-routing
+   ah-background"). Approved 2026-11-27 by ZK (notif-routing
    question 2).
 
 *** Deliverables
     - [ ] =crates/ah-os-attention=: an =OsAttention= trait (lock state, idle seconds, a change stream) with back-ends for logind (=LockedHint=, =IdleHint=, =IdleSinceHint=) and =org.freedesktop.ScreenSaver=, macOS (=com.apple.screenIsLocked= notifications, =CGEventSourceSecondsSinceLastEventType=) and Windows (=WTSRegisterSessionNotification=, =GetLastInputInfo=); Wayland idle reported as unknown
     - [ ] ah-background reports =surface: background= on every change and every 20 s, and hands its OS session id to the desktop app, to a local (non-SSH) TUI and to the WebUI served by the local daemon
-    - [ ] The tracker applies a background report's lock and idle only to clients reporting the same =os_session_id=
+    - [X] The tracker applies a background report's lock and idle only to clients reporting the same =os_session_id=
 
 *** Verification
     - test_name: background_lock_applies_only_to_same_session_clients
       file: crates/ah-rest-server/tests/notification_whereabouts.rs
       description: A linked WebUI client becomes away on a locked background report and returns on unlock; an unlinked client on the same device (an SSH TUI) is unaffected.
-      status: pending
+      status: passing
     - test_name: logind_locked_hint_is_reported
       file: crates/ah-os-attention/tests/logind.rs
       description: Against a private dbus-daemon session bus with a test login1 service (CI cannot lock a real logind session), LockedHint and IdleSinceHint changes produce reports within 1 s, and a Wayland session's idle is reported as unknown.
@@ -859,7 +865,7 @@
    per device (ah-background on desktops) serves camera presence and webcam
    gaze alike (UI-Introspection-and-Steering-Broker.md § Client Attention
    Reports, § Camera Owner; Notification-Routing.md § Whereabouts). Approved
-   2026-11-30 by Zahary Karadjov (notif-routing question 6, revised).
+   2026-11-30 by ZK (notif-routing question 6, revised).
 
 *** Deliverables
     - [ ] The =camera_presence= report field (=mode=, =seen_at=): REST contract, broker validation, and the tracker rule that =seen_at= stands in for input without overriding a locked session or a hidden client, also for ah-background's report applied to linked clients

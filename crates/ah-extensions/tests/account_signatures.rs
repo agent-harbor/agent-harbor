@@ -11,7 +11,7 @@ use std::io::Write;
 use std::path::Path;
 
 use ah_extensions::{
-    PublisherDesignation, PublisherIdentity, Registry, VersionIdentity, load_extra,
+    PublisherDesignation, PublisherIdentity, Registry, VersionIdentity, load_extension,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -39,7 +39,7 @@ fn write_anchor(root: &Path, publishers: Vec<PublisherDesignation>) -> TestResul
 fn legacy_artifact(root: &Path, publisher: &PublisherIdentity) -> TestResult<VersionIdentity> {
     let artifact = root.join("account-fixture/1.0.0");
     fixture(&artifact, "1.0.0")?;
-    let identity = load_extra(&artifact)?.version_identity();
+    let identity = load_extension(&artifact)?.version_identity();
     write_anchor(root, vec![publisher.designation()])?;
     fs::write(
         artifact.join("publisher.toml"),
@@ -72,9 +72,9 @@ fn test_account_signature_rejects_same_key_relabel_and_accepts_both_real_publish
             b.designation().ed25519_public
         );
         fixture(&source, "1.0.0")?;
-        let first = registry.publish(&load_extra(&source)?, &source, &a)?;
+        let first = registry.publish(&load_extension(&source)?, &source, &a)?;
         fixture(&source, "1.1.0")?;
-        registry.publish(&load_extra(&source)?, &source, &b)?;
+        registry.publish(&load_extension(&source)?, &source, &b)?;
         for (version, account) in [("1.0.0", "publisher-a"), ("1.1.0", "publisher-b")] {
             let verified = registry.verify("account-fixture", version)?;
             assert_eq!(verified.authenticated_publisher_id(), Some(account));
@@ -125,7 +125,7 @@ fn test_account_signature_selector_rejects_unknown_duplicate_missing_and_downgra
         fixture(&source, "1.0.0")?;
         let registry = Registry::new(temporary.path().join("market"));
         let publisher = PublisherIdentity::from_seed("publisher-a", [0x12; 32]);
-        let artifact = registry.publish(&load_extra(&source)?, &source, &publisher)?;
+        let artifact = registry.publish(&load_extension(&source)?, &source, &publisher)?;
         let path = artifact.artifact_dir.join("publisher.toml");
         let original = fs::read_to_string(&path)?;
         let selector = "signature_scheme = \"AH/extra/publish/v2\"\n";
@@ -208,7 +208,7 @@ fn test_account_signature_v2_advisory_tuple_must_match_captured_identity() {
         fixture(&source, "1.0.0")?;
         let registry = Registry::new(temporary.path().join("market"));
         let publisher = PublisherIdentity::from_seed("publisher-a", [0x13; 32]);
-        let artifact = registry.publish(&load_extra(&source)?, &source, &publisher)?;
+        let artifact = registry.publish(&load_extension(&source)?, &source, &publisher)?;
         let path = artifact.artifact_dir.join("publisher.toml");
         let original = fs::read_to_string(&path)?;
         for field in ["name", "version", "content_hash"] {
@@ -227,7 +227,7 @@ fn test_account_signature_v2_advisory_tuple_must_match_captured_identity() {
         // Replacing both sidecar hash and payload still needs the publisher's
         // signature: advisory agreement never substitutes for byte authority.
         fs::write(artifact.artifact_dir.join("skills/help.md"), "# Tampered\n")?;
-        let changed = load_extra(&artifact.artifact_dir)?.version_identity();
+        let changed = load_extension(&artifact.artifact_dir)?.version_identity();
         let mut sidecar: toml::Value = toml::from_str(&fs::read_to_string(&path)?)?;
         sidecar["content_hash"] = toml::Value::String(changed.content_hash);
         fs::write(path, toml::to_string(&sidecar)?)?;
@@ -267,7 +267,7 @@ fn test_account_signature_legacy_wire_is_readable_but_never_account_evidence() {
         let stage = temporary.path().join("stage");
         let verified = registry.fetch_verified("account-fixture", "1.0.0", &stage)?;
         assert_eq!(verified.identity(), &identity);
-        assert_eq!(load_extra(&stage)?.version_identity(), identity);
+        assert_eq!(load_extension(&stage)?.version_identity(), identity);
         assert_eq!(verified.authenticated_publisher_id(), None);
         // A supported shared key lets legacy metadata select another account;
         // the immutable result explicitly refuses to authenticate that label.
@@ -303,7 +303,7 @@ fn test_account_signature_verified_evidence_and_staging_remain_immutable() {
         let root = temporary.path().join("market");
         let registry = Registry::new(&root);
         let publisher = PublisherIdentity::from_seed("publisher-a", [0x15; 32]);
-        let artifact = registry.publish(&load_extra(&source)?, &source, &publisher)?;
+        let artifact = registry.publish(&load_extension(&source)?, &source, &publisher)?;
         let verified = registry.verify("account-fixture", "1.0.0")?;
         let clone = verified.clone();
         fs::write(artifact.artifact_dir.join("skills/help.md"), "# Replaced\n")?;
@@ -320,7 +320,7 @@ fn test_account_signature_verified_evidence_and_staging_remain_immutable() {
                 publisher.designation().ed25519_public
             );
             assert_eq!(
-                load_extra(&destination)?.version_identity(),
+                load_extension(&destination)?.version_identity(),
                 artifact.identity
             );
             assert_eq!(
@@ -360,7 +360,7 @@ fn test_account_signature_registry_rejects_weak_key_forgery_in_legacy_and_v2() {
             } else {
                 let source = temporary.path().join("source");
                 fixture(&source, "1.0.0")?;
-                registry.publish(&load_extra(&source)?, &source, &publisher)?;
+                registry.publish(&load_extension(&source)?, &source, &publisher)?;
             }
             let genuine = registry.verify("account-fixture", "1.0.0")?;
             assert_eq!(

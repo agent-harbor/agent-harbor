@@ -13,6 +13,7 @@
  *   scrollIntoView(el, { block: 'start' })             smooth only when on
  *   setTimeout(done, motionDuration(120))              0 when off, scaled by the speed
  *   if (motionEnabled()) startTween()                  a requestAnimationFrame tween
+ *   animateHeightChanges(panel, content)               a box follows its content's height
  *
  * Every accessor is a Solid signal read, so it is reactive inside a tracking
  * scope (JSX, createEffect) and a plain value outside one. The state is the
@@ -72,6 +73,16 @@ export function motionEnabled(): boolean {
 export function motionScale(): number {
   return motionEnabled() ? motionFactor(speed()) : 0;
 }
+
+/**
+ * The base durations of app.css's `--motion-duration-*` tokens, in ms, for
+ * script-driven motion (`motionDuration(MOTION_MS.base)`); the motion token
+ * test keeps them equal to the CSS.
+ */
+export const MOTION_MS = { fast: 120, base: 200, slow: 300 } as const;
+
+/** app.css's `--motion-ease-out`, for script-driven motion (the motion token test keeps it equal). */
+export const MOTION_EASE_OUT = 'cubic-bezier(0, 0, 0.2, 1)';
 
 /** A duration in ms for script-driven motion: scaled by the speed, 0 when off. */
 export function motionDuration(ms: number): number {
@@ -163,4 +174,149 @@ export function startMotion(): () => void {
   };
   query.addEventListener('change', onChange);
   return () => query!.removeEventListener('change', onChange);
+}
+
+/** A box whose height `animateHeightChanges` animates. */
+interface SizeState {
+  running: Animation | undefined;
+  waiters: (() => void)[];
+}
+
+const sizing = new WeakMap<Element, SizeState>();
+
+function heightOf(el: HTMLElement): number {
+  return el.getBoundingClientRect().height;
+}
+
+export interface HeightChangeOptions {
+  /**
+   * The scroll container between `target` and `content` (a dialog's body):
+   * its vertical overflow is hidden while the box grows, so no scrollbar
+   * comes and goes mid-way and the content does not reflow.
+   */
+  clip?: HTMLElement | undefined;
+  /**
+   * Called whenever the box shows a size it may animate away from: when a
+   * change has settled, and mid-way just before a change interrupts it. A
+   * layout that pins one edge re-pins it here, where it is on screen, so
+   * the next change moves only the other edge.
+   */
+  holdEdge?: (() => void) | undefined;
+}
+
+/**
+ * Animates `target`'s height whenever `content` (inside it) changes size, so
+ * a box that follows its content (a dialog whose details open and close)
+ * resizes smoothly instead of jumping (Design-System.md, "Motion" → Size
+ * changes). A FLIP-style measure: a ResizeObserver hears the content's new
+ * size after layout and before paint; the box's height animates from the
+ * height it showed to its new natural height (its own max-height
+ * included), over the base token at the ease-out curve. The content is laid
+ * out at its final size from the first frame: only the box's edge moves.
+ *
+ * Interruptible: a change mid-way starts from the height on screen, so a
+ * second click reverses without a jump. Instant when motion is off
+ * (`ui.motion`, the OS's reduced motion) or where there is no Web Animations
+ * API or ResizeObserver. Which edge stays put is the layout's business (a
+ * box pinned at its top grows downward). Returns the function that stops it.
+ */
+export function animateHeightChanges(
+  target: HTMLElement,
+  content: HTMLElement,
+  options: HeightChangeOptions = {},
+): () => void {
+  if (typeof ResizeObserver === 'undefined') return () => {};
+  const state: SizeState = { running: undefined, waiters: [] };
+  sizing.set(target, state);
+  let shown = heightOf(target);
+  let clipped: string | undefined;
+  const unclip = () => {
+    if (clipped === undefined || !options.clip) return;
+    options.clip.style.overflowY = clipped;
+    clipped = undefined;
+  };
+  const settle = () => {
+    state.running = undefined;
+    unclip();
+    options.holdEdge?.();
+    shown = heightOf(target);
+    const waiters = state.waiters.splice(0);
+    for (const fn of waiters) fn();
+  };
+  // The observer's first report is the sizes it starts from, not a change.
+  let primed = false;
+  const onResize = (entries: ResizeObserverEntry[]) => {
+    if (!primed) {
+      primed = true;
+      if (!state.running) shown = heightOf(target);
+      return;
+    }
+    if (!entries.some(entry => entry.target === content)) {
+      // The box alone changed (the viewport, its max-height): follow it.
+      if (!state.running) shown = heightOf(target);
+      return;
+    }
+    const from = state.running ? heightOf(target) : shown;
+    const previous = state.running;
+    state.running = undefined;
+    if (previous) {
+      options.holdEdge?.();
+      previous.onfinish = null;
+      previous.cancel();
+    }
+    const to = heightOf(target);
+    if (!motionEnabled() || typeof target.animate !== 'function' || Math.abs(to - from) < 1) {
+      settle();
+      return;
+    }
+    if (options.clip && to > from && clipped === undefined) {
+      clipped = options.clip.style.overflowY;
+      options.clip.style.overflowY = 'hidden';
+    } else if (to <= from) unclip();
+    const animation = target.animate([{ height: `${from}px` }, { height: `${to}px` }], {
+      duration: motionDuration(MOTION_MS.base),
+      easing: MOTION_EASE_OUT,
+    });
+    state.running = animation;
+    animation.onfinish = () => {
+      if (state.running === animation) settle();
+    };
+  };
+  const observer = new ResizeObserver(onResize);
+  observer.observe(content);
+  observer.observe(target);
+  return () => {
+    observer.disconnect();
+    state.running?.cancel();
+    state.running = undefined;
+    unclip();
+    sizing.delete(target);
+    const waiters = state.waiters.splice(0);
+    for (const fn of waiters) fn();
+  };
+}
+
+/**
+ * Runs `fn` once the box around `el` has settled after a change made just
+ * now: two frames later (the change is laid out and its size animation, if
+ * any, has started), or when that animation ends. For what reads the final
+ * geometry: a scroll that brings an opened area into view.
+ */
+export function afterSizeSettles(el: Element | null | undefined, fn: () => void): void {
+  const run = () => {
+    for (let p = el; p; p = p.parentElement) {
+      const state = sizing.get(p);
+      if (state?.running) {
+        state.waiters.push(fn);
+        return;
+      }
+    }
+    fn();
+  };
+  const frame = globalThis.requestAnimationFrame;
+  if (typeof frame !== 'function') {
+    queueMicrotask(run);
+    return;
+  }
+  frame(() => frame(run));
 }

@@ -121,17 +121,27 @@ pub trait AccountLimitSink: Send + Sync + fmt::Debug {
     }
 }
 
-/// The counters of an [`IngestBufferSink`] at one instant.
+/// The counters of an [`IngestBufferSink`], or of the remote proxy's
+/// limit-observation outbox (`crate::remote::limit_outbox`), at one instant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct IngestSnapshot {
     /// Observations waiting for the receiver.
     pub buffered: usize,
     /// The most observations the buffer holds.
     pub capacity: usize,
-    /// Observations dropped because the buffer was full.
+    /// Observations dropped because the buffer was full: the sum of
+    /// [`Self::dropped_plain`] and [`Self::dropped_transition`].
     pub dropped: u64,
     /// Observations the receiver refused for good.
     pub rejected: u64,
+    /// Of `dropped`, the plain readings: ones a newer reading of the same
+    /// window instance would have replaced (`reason="full_plain"`). Sink (b)'s
+    /// buffer does not tell its readings apart and counts every drop here.
+    pub dropped_plain: u64,
+    /// Of `dropped`, the readings the loss detector needs: an instance's
+    /// first, its newest before a reset change, a limited flip
+    /// (`reason="full_transition"`, AL17 sink (c), "Bound and drops").
+    pub dropped_transition: u64,
 }
 
 /// Sink (a): a direct write to the daemon database the session binding
@@ -289,7 +299,7 @@ const INGEST_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often one flush renumbers its buffer after a `409 local_seq_conflict`
 /// before it gives up until the next flush: once is enough against a
 /// receiver that answers as specified (every new number is above its own).
-const MAX_RENUMBERS_PER_FLUSH: usize = 2;
+pub(crate) const MAX_RENUMBERS_PER_FLUSH: usize = 2;
 
 /// How the receiver of an ingest batch answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -444,7 +454,7 @@ pub struct IngestBufferSink {
 /// flushes on every response that carries limit headers, and only this
 /// process writes the file.
 #[derive(Debug)]
-struct BindingOutbox {
+pub(crate) struct BindingOutbox {
     credentials_dir: PathBuf,
     state: std::sync::Mutex<BindingOutboxState>,
 }
@@ -461,7 +471,7 @@ struct BindingOutboxState {
 }
 
 impl BindingOutbox {
-    fn new(credentials_dir: PathBuf) -> Self {
+    pub(crate) fn new(credentials_dir: PathBuf) -> Self {
         Self {
             credentials_dir,
             state: std::sync::Mutex::new(BindingOutboxState {
@@ -478,14 +488,14 @@ impl BindingOutbox {
     }
 
     /// The store file changed: read it before the next batch.
-    fn mark_stale(&self) -> anyhow::Result<()> {
+    pub(crate) fn mark_stale(&self) -> anyhow::Result<()> {
         self.lock()?.stale = true;
         Ok(())
     }
 
     /// At most `limit` pending records, one per account, in account order,
     /// leaving out the accounts of `sent` (those this flush already sent).
-    fn pending(
+    pub(crate) fn pending(
         &self,
         limit: usize,
         sent: &std::collections::HashSet<String>,
@@ -521,7 +531,10 @@ impl BindingOutbox {
     }
 
     /// Never send `sent` again: the hub stored them, or refused them for good.
-    fn settle(&self, sent: &[ah_rest_api_contract::AccountBindingUpload]) -> anyhow::Result<()> {
+    pub(crate) fn settle(
+        &self,
+        sent: &[ah_rest_api_contract::AccountBindingUpload],
+    ) -> anyhow::Result<()> {
         let mut state = self.lock()?;
         for upload in sent {
             let acked = state.acknowledged.entry(upload.account_id.clone()).or_insert(upload.at_ms);
@@ -629,6 +642,9 @@ impl IngestBufferSink {
             capacity: self.capacity,
             dropped: self.dropped(),
             rejected: self.rejected(),
+            // Sink (b) does not classify its readings (LSM8-D14).
+            dropped_plain: self.dropped(),
+            dropped_transition: 0,
         }
     }
 
@@ -864,7 +880,7 @@ impl IngestBufferSink {
 /// except `408 Request Timeout` and `429 Too Many Requests`, which say
 /// "later" (RFC 9110 § 15.5.9, RFC 6585 § 4). A `409` reaches here only
 /// without the `local_seq_conflict` body ([`read_ingest_answer`]).
-fn is_permanent_refusal(status: u16) -> bool {
+pub(crate) fn is_permanent_refusal(status: u16) -> bool {
     (400..500).contains(&status) && status != 408 && status != 429
 }
 
@@ -1355,7 +1371,7 @@ pub fn decode_usage_body<'a>(
     crate::content_coding::decode_content_coding(content_encoding, body, MAX_USAGE_BODY_BYTES)
 }
 
-fn unix_now_ms() -> i64 {
+pub(crate) fn unix_now_ms() -> i64 {
     i64::try_from(crate::rate_limit_wait::unix_now_ms()).unwrap_or(i64::MAX)
 }
 

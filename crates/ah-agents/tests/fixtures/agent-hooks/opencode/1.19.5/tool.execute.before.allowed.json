@@ -1,0 +1,12 @@
+{
+  "input": {
+    "tool": "bash",
+    "sessionID": "ses_dc14a5bdfffeIU7WRcXPfXznuy",
+    "callID": "call_a404ede3d08a48ab94b70822"
+  },
+  "output": {
+    "args": {
+      "command": "echo hi"
+    }
+  }
+}

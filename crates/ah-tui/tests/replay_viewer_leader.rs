@@ -192,8 +192,8 @@ impl Fixture {
         assert!(
             [CAPTION, "Ctrl+6 \u{2026}"]
                 .iter()
-                .any(|caption| row.trim_end().ends_with(caption)),
-            "the ordinary row ends in the caption: {row:?}"
+                .any(|caption| row.trim_start().starts_with(caption)),
+            "the ordinary row starts with the caption (SVSB-AREQ14): {row:?}"
         );
     }
 }
@@ -382,7 +382,7 @@ async fn esc_and_other_keys_leave_leader_mode() {
         !fx.viewer.view_model().exit_confirmation_armed,
         "Esc after the leader armed the exit confirmation"
     );
-    assert!(fx.status_row(120).trim_end().ends_with(CAPTION));
+    assert!(fx.status_row(120).trim_start().starts_with(CAPTION));
 
     let discarded = [
         leader(),
@@ -417,11 +417,11 @@ async fn esc_and_other_keys_leave_leader_mode() {
         assert!(!vm.task_entry_visible, "{other:?} opened the overlay");
         assert_eq!(vm.scroll_offset, offset, "{other:?} scrolled the view");
         assert!(!vm.exit_confirmation_armed);
-        assert!(fx.status_row(120).trim_end().ends_with(CAPTION));
+        assert!(fx.status_row(120).trim_start().starts_with(CAPTION));
     }
 }
 
-/// The ordinary row ends in the caption naming the leader, in its narrow
+/// The ordinary row starts with the caption naming the leader (SVSB-AREQ14), in its narrow
 /// forms on a narrow row and as `Ctrl+Shift+6` where the host takes
 /// `Ctrl+6`; a click on it enters leader mode, and a click on the version
 /// item of the leader-mode row ends leader mode and opens the version popup.
@@ -430,14 +430,14 @@ async fn the_caption_names_the_leader_and_a_click_enters_leader_mode() {
     let mut log = TestLog::new("the_caption_names_the_leader_and_a_click_enters_leader_mode");
     let mut fx = Fixture::new(2).await;
     let row = fx.status_row(120);
-    assert!(row.ends_with(&format!("{CAPTION}  ")), "{row:?}");
+    assert!(row.starts_with(&format!("  {CAPTION}  ")), "{row:?}");
     // The narrow forms, as the row narrows.
     let mut forms = Vec::new();
     for width in (10..=120).rev() {
         let row = fx.status_row(width);
         let form = ["Ctrl+6 then key", "Ctrl+6 \u{2026}"]
             .into_iter()
-            .find(|form| row.trim_end().ends_with(form));
+            .find(|form| row.trim_start().starts_with(form));
         if let Some(form) = form {
             if forms.last() != Some(&form) {
                 log.line(format!("{width}: {row:?}"));
@@ -448,7 +448,10 @@ async fn the_caption_names_the_leader_and_a_click_enters_leader_mode() {
     assert_eq!(forms, ["Ctrl+6 then key", "Ctrl+6 \u{2026}"]);
     fx.viewer.set_leader_form(LeaderForm::Shifted);
     let shifted = fx.status_row(120);
-    assert!(shifted.ends_with("Ctrl+Shift+6 then key  "), "{shifted:?}");
+    assert!(
+        shifted.starts_with("  Ctrl+Shift+6 then key  "),
+        "{shifted:?}"
+    );
     fx.viewer.set_leader_form(LeaderForm::Plain);
 
     // A click on the caption enters leader mode.
@@ -684,8 +687,10 @@ async fn the_tools_chips_carry_no_keys_and_a_click_opens_the_tool() {
     let row = fx.status_row(120);
     log.line(format!("terminal and editor: {row:?}"));
     assert!(
-        row.ends_with(&format!("Shell  Editor  {CAPTION}  ")),
-        "the chips, keyless, before the caption: {row:?}"
+        row.starts_with(&format!(
+            "  {CAPTION}  ? All shortcuts \u{2022} Shell  Editor "
+        )),
+        "the chips, keyless, after the caption and All shortcuts (SVSB-AREQ14): {row:?}"
     );
     assert!(
         !row.contains("t Shell") && !row.contains("e Editor"),

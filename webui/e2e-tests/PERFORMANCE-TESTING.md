@@ -160,21 +160,37 @@ Bundle size is measured using the Performance Resource Timing API:
 
 ```typescript
 const resources = await page.evaluate(() => {
-  const perfResources = performance.getEntriesByType('resource');
+  const perfResources = performance.getEntriesByType('resource') as PerformanceResourceTiming[];
   let totalJS = 0;
   let totalCSS = 0;
+  const unmeasured: string[] = [];
 
-  perfResources.forEach(resource => {
-    if (resource.name.endsWith('.js')) {
-      totalJS += resource.transferSize || 0;
-    } else if (resource.name.endsWith('.css')) {
-      totalCSS += resource.transferSize || 0;
+  for (const resource of perfResources) {
+    const path = new URL(resource.name).pathname;
+    const isScript = resource.initiatorType === 'script' || /\.(m?js|jsx|tsx?)$/.test(path);
+    const isStyle = !isScript && path.endsWith('.css');
+    if (!isScript && !isStyle) continue;
+    // encodedBodySize is the body as sent, whether or not it came from the cache.
+    // 0 means the browser withheld the size (cross-origin without Timing-Allow-Origin).
+    if (resource.encodedBodySize === 0) {
+      unmeasured.push(resource.name);
+      continue;
     }
-  });
+    if (isScript) totalJS += resource.encodedBodySize;
+    else totalCSS += resource.encodedBodySize;
+  }
 
-  return { totalJS, totalCSS };
+  return { totalJS, totalCSS, unmeasured };
 });
 ```
+
+A resource is classified by its URL pathname, never by the end of the full URL, so a query
+string (`app.js?v=123`) or a module source the dev server serves (`.tsx`, `.ts`) still counts
+as JavaScript. The budget is in encoded body bytes. A script or stylesheet whose size the
+browser does not report fails the test as unmeasured (`expect(unmeasured).toEqual([])`); it is
+never counted as zero bytes. The test's fixtures include a script served with a query string
+and one served with a non-`.js` extension that together exceed the budget, and the test must
+fail on them.
 
 ### Memory Profiling
 
@@ -182,37 +198,45 @@ Memory usage is monitored using Chrome's `performance.memory` API:
 
 ```typescript
 const metrics = await page.evaluate(() => {
-  const memory = performance.memory;
+  const memory = (performance as any).memory;
+  if (!memory) return null;
   return {
-    usedJSHeapSize: memory?.usedJSHeapSize || 0,
-    totalJSHeapSize: memory?.totalJSHeapSize || 0,
-    jsHeapSizeLimit: memory?.jsHeapSizeLimit || 0,
+    usedJSHeapSize: memory.usedJSHeapSize,
+    totalJSHeapSize: memory.totalJSHeapSize,
+    jsHeapSizeLimit: memory.jsHeapSizeLimit,
   };
 });
 ```
 
+Only Chromium provides `performance.memory`. The memory tests run in Chromium and are reported
+as skipped, with that reason, in any other browser; they never pass there. In Chromium, a
+missing sample (`null`) or a value that is not a finite positive number fails the test. A
+missing measurement is never read as zero memory.
+
+`test_perf_memory_usage_sse_streaming` measures memory across a stated workload: between the
+two samples it starts a task whose mock scenario streams a known number of events, and it
+asserts that the timeline rendered all of them before the second sample. A run in which the
+events did not arrive fails, whatever the memory figures say.
+
 ### SSE Latency Measurement
 
-SSE latency is measured by observing DOM mutations after SSE events:
+SSE latency is the time from the server sending one identified event to the page showing
+that event:
 
-```typescript
-const latency = await page.evaluate(() => {
-  return new Promise(resolve => {
-    const startTime = performance.now();
+1. The test starts a session whose mock scenario emits, after the page has loaded and
+   subscribed, a log event carrying a marker unique to the run (for example
+   `perf-sse-<uuid>`). The mock server records the wall-clock time at which it wrote that
+   event's frame to the stream.
+2. In the page, a `MutationObserver` on the task feed stops the clock when an element whose
+   text contains the marker is in the DOM, taking `Date.now()`. Mutations that do not add
+   the marker (a draft row, a status tick) do not stop it.
+3. The latency is the page time minus the server's send time. Both clocks are the same
+   host's.
 
-    const observer = new MutationObserver(() => {
-      const endTime = performance.now();
-      observer.disconnect();
-      resolve(endTime - startTime);
-    });
-
-    const taskFeed = document.querySelector('[data-testid="task-feed"]');
-    if (taskFeed) {
-      observer.observe(taskFeed, { childList: true, subtree: true });
-    }
-  });
-});
-```
+The test fails when the marked event is not rendered within its deadline (2 s), when the
+latency is 300 ms or more, or when no session could be started. It never skips: a run that
+measured nothing is a failure, not a pass. The marker, both timestamps and the latency are
+logged as the test's evidence.
 
 ## Running Performance Tests
 

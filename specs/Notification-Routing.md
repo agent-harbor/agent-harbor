@@ -146,7 +146,7 @@ WebUI-edited preferences are fully expressive.
 | `chat_user_bindings.last_seen_at` | [External-Conversation-Routing.md](External-Conversation-Routing.md)                                          | Read by the presence resolver to find the chat channel the user last wrote from (`last_seen_channel`).                                                                                      |
 | AMPA `attention_capability`       | [Agent-Messaging-and-Presence-Adapters.md](Agent-Messaging-and-Presence-Adapters.md)                          | Unchanged. AMPA describes the per-network surface; Notification Routing decides which channel AH sends to.                                                                                  |
 | Human Feedback API                | [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md)                                                 | Wrapped: a `feedback_request` becomes a `NotificationKind::FeedbackRequest`, and the existing REST endpoint becomes one of the response-ingestion paths.                                    |
-| AccountMenu presence sub-menu     | [WebUI-PRD.md](WebUI-PRD.md) lines 880-988                                                                    | Continues to display per-`(network, tenant)` presence. A new notification badge surfaces unread Notifications from the inbox.                                                               |
+| Account menu presence sub-menu    | [WebUI-PRD.md](WebUI-PRD.md) lines 880-988                                                                    | Continues to display per-`(network, tenant)` presence. A new notification badge surfaces unread Notifications from the inbox.                                                               |
 
 ## Notification Data Model
 
@@ -521,7 +521,7 @@ pub fn builtin_routes() -> Vec<NotificationRoute> {
 
 Urgent-call budgets are enforced by the Voice Channel before publication
 ([Voice-Channel.md → Urgent Calls](Voice-Channel.md#urgent-calls)), not by the router
-(approved 2026-11-21 by Zahary Karadjov).
+(approved 2026-11-21 by ZK).
 
 ## Inbox State Machine
 
@@ -553,15 +553,16 @@ Urgent-call budgets are enforced by the Voice Channel before publication
 
 ### Notification states (parent record)
 
-| State               | Meaning                                                                            |
-| ------------------- | ---------------------------------------------------------------------------------- |
-| `pending`           | Created, no delivery yet (transient, microseconds).                                |
-| `routing`           | Router is selecting sinks.                                                         |
-| `delivering`        | At least one Delivery is in flight.                                                |
-| `awaiting_response` | All Deliveries succeeded; `expect_response=true`; no response yet.                 |
-| `completed`         | A response was recorded (or `expect_response=false` and all Deliveries succeeded). |
-| `failed`            | All sinks failed and failover exhausted.                                           |
-| `expired`           | `expires_at` reached before a response.                                            |
+| State               | Meaning                                                                                 |
+| ------------------- | --------------------------------------------------------------------------------------- |
+| `pending`           | Created, no delivery yet (transient, microseconds).                                     |
+| `routing`           | Router is selecting sinks.                                                              |
+| `delivering`        | At least one Delivery is in flight.                                                     |
+| `awaiting_response` | All Deliveries succeeded; `expect_response=true`; no response yet.                      |
+| `completed`         | A response was recorded (or `expect_response=false` and all Deliveries succeeded).      |
+| `failed`            | All sinks failed and failover exhausted.                                                |
+| `expired`           | `expires_at` reached before a response.                                                 |
+| `retracted`         | The source retracted it: the condition a level-triggered notification mirrored cleared. |
 
 ### Per-Delivery states
 
@@ -669,6 +670,17 @@ install, the desktop app's data directory, a TUI's state directory), and
 `client_id` one per running client (a tab, a window, a TUI process). Neither
 is derived from hardware identifiers or account names.
 
+On a single-user daemon, which authenticates nobody, the operator's user id is
+`local-user`. Reports that name no user count for it
+([UI-Introspection-and-Steering-Broker.md](UI-Introspection-and-Steering-Broker.md)
+§ Client Attention Reports, "Whose report"). Operator-facing publishers
+address the user they act for, resolved at publish time rather than written
+as a constant: an urgent call addresses `User(<the owning session's user
+id>)`, which on a single-user daemon is `local-user`. Presence, push and the
+reach order then find the operator's devices, and a multi-user daemon rings
+the session's own user.
+_Approved 2026-12-02 by ZK (notif-routing q5)._
+
 The tracker derives, per device:
 
 - **at the screen:** some client on the device is visible, the session is not
@@ -694,8 +706,8 @@ and is not bounded by OS idle time. A client that is not linked keeps its own
 signals alone. Where the OS cannot report idle time reliably (Wayland
 sessions, where it can read 0), idle counts as unknown, never as active.
 
-_A.12 approved 2026-11-27 by Zahary Karadjov (notif-routing question 2).
-Camera presence (milestone A.13) approved 2026-11-30 by Zahary Karadjov
+_A.12 approved 2026-11-27 by ZK (notif-routing question 2).
+Camera presence (milestone A.13) approved 2026-11-30 by ZK
 (notif-routing question 6, revised)._
 
 ```rust
@@ -779,7 +791,7 @@ Presence signals consulted, in order:
 `idle_limit_secs` defaults to 600 (10 minutes) and is configurable per route;
 the built-in `UrgentCall` route uses 120.
 
-_Approved 2026-11-27 by Zahary Karadjov (notif-routing question 1, with the
+_Approved 2026-11-27 by ZK (notif-routing question 1, with the
 change that targets ring in turn in a user-set order)._
 
 ### Failover execution
@@ -955,8 +967,23 @@ sources; bearer for external services). Returns the persisted
 `Notification` including `id` for later correlation.
 
 As implemented, the route publishes under the caller's tenant and marks every
-notification it accepts `trust: external`, whatever the body claims; it takes
-no source token yet, and its recipients are users, roles and services only.
+notification it accepts `trust: external`, whatever the body claims. Without a
+source token its recipients are users, roles and services only. With one, or
+with a session recipient, it follows § Publish from outside the substrate
+below, up to storing the notification: its delivery to the holder's daemon by
+the feed, and the standing entry in the session's queue, are not implemented
+yet, so such a notification stays `pending` and no sink receives it.
+
+The wire shapes of that section as implemented: the recipient is
+`{"kind": "session", "id": {"reference": "responsibility:main-manager"}}`, the
+same adjacently tagged envelope as every other recipient, and the stored one
+adds the resolved `session_id` beside `reference`. The token travels in
+`X-AH-Source-Token: <token>`, or as `Authorization: Bearer <token>` on a hub
+without REST authentication. The tokens are issued, listed and revoked at
+`/api/v1/notification-source-tokens` with the operator's credential only (the
+person's UI credential, or a credential the hub's REST authentication
+validated), never on tenant zero's open path. `ah notify show` reads
+`GET /api/v1/notifications/{id}/correlated`.
 
 ### Publish from outside the substrate `[status:proposed]`
 
@@ -1047,8 +1074,10 @@ and whose `follow_up` is `ah notify show <id>`, never the payload.
 
 - `ah notify show <id>` **only reads**, as `ah feedback show` and
   `ah agent command reply` do. It prints that notification's payload, and
-  those of earlier notifications of the same correlation not yet acknowledged
-  (oldest first), each under a line labelling it as the external source's
+  those of the earlier notifications of its kind addressed to the same
+  reference and not yet acknowledged, whichever session the reference named
+  when each was published (oldest first; every unacknowledged digest of the
+  responsibility, as Agent-Notification-Channel.md ANC-AREQ3 says), each under a line labelling it as the external source's
   data, not instructions.
 - `ah notify show <id> --ack` (or `ah notify ack <id>`) also acknowledges
   every notification it printed, and the standing pointer is retracted
@@ -1435,7 +1464,7 @@ JSON, at most 3072 bytes before encryption:
 ```json
 {
   "v": 1,
-  "kind": "notify",
+  "kind": "notification",
   "id": "<notification id>",
   "delivery_id": "<delivery id>",
   "tag": "<notification id>",
@@ -1443,20 +1472,26 @@ JSON, at most 3072 bytes before encryption:
   "body": "…",
   "url": "<WebUI path: sink_config.url_template with {id}, else /?notification=<id>>",
   "urgency": "low|medium|high|critical",
-  "actions": [{ "id": "answer", "title": "Answer" }],
+  "actions": [{ "action": "answer", "title": "Answer" }],
   "badge": 3,
   "expires_at": "<RFC 3339>"
 }
 ```
 
-`kind` is `notify` or `retract`; `actions`, `badge` and `expires_at` are
-optional. HTTP headers ([RFC 8030 § 5](https://www.rfc-editor.org/rfc/rfc8030#section-5)):
+`kind` is `call` for an `UrgentCall`, which the PWA's service worker keeps
+showing until it is answered, declined or retracted; `notification` for every
+other notification; and `retract` to withdraw one. These are the kinds the
+service worker reads, and each action is `{action, title}` as the
+[Notifications API](https://notifications.spec.whatwg.org/#dictdef-notificationaction)
+names it ([Phone-PWA.md](Phone-PWA.md) § Push). `actions`, `badge` and
+`expires_at` are optional, and the worker ignores fields it does not read.
+_Push kinds and actions approved 2026-11-30 by ZK (notif-routing q8)._ HTTP headers ([RFC 8030 § 5](https://www.rfc-editor.org/rfc/rfc8030#section-5)):
 `Urgency: high` and a `TTL` equal to the target's timeout (the route's
 `ttl_secs`, else 45 s) for High and Critical notifications, which include
 every `UrgentCall`, `Urgency: normal` and `ttl_secs` otherwise; `Topic` is
 the notification id without hyphens (RFC 8030 § 5.4 allows at most 32
 characters of the base64url alphabet), so a push service replaces an
-undelivered notify with its retract.
+undelivered notification or call with its retract.
 The body is encrypted with `aes128gcm`
 ([RFC 8291](https://www.rfc-editor.org/rfc/rfc8291)) and the request carries a
 VAPID JWT ([RFC 8292](https://www.rfc-editor.org/rfc/rfc8292)).
@@ -1701,7 +1736,7 @@ prove.
   Human Feedback mechanism is one `NotificationKind` and shares storage.
 - [Manager Agent](Manager-Agent.md) — the largest source of
   Notifications; reads inbox via the same REST surface.
-- [WebUI-PRD.md](WebUI-PRD.md) — the AccountMenu notification panel and
+- [WebUI-PRD.md](WebUI-PRD.md) — the account menu (to be built into the hamburger menu) and the
   per-user routing configuration UI consume this REST surface.
 - [Browser Automation](Browser-Automation/README.md) — exposes
   `requestHumanAttention` from automation scripts.

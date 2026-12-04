@@ -220,12 +220,10 @@ const result = await sdk.waitOperation(operation);
   `[operations.integration-actions]` configured: per-organization actions need
   organization-scoped credentials released through the credential system
   ([Trigger Bindings](Trigger-Bindings.md#authority-revisions-and-replay):
-  "Resolve source credentials through the credential system"), and the
-  execution-profile `credential-refs` that release them are owned by
-  [Execution Profiles](Execution-Profiles.md) and delivered by milestones WA4
-  and WA5 of
-  [Workspace and Execution Profiles](../milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org),
-  which have not landed. The hosted vault cannot stand in for them: it is
+  "Resolve source credentials through the credential system") by the
+  execution-profile `credential-refs` of
+  [Execution Profiles](Execution-Profiles.md), and the operator's registry
+  carries none. The hosted vault cannot stand in for them: it is
   zero-knowledge ([Platform Login and Credential Sync](Platform-Login-and-Credential-Sync.md)),
   so the server cannot read an organization's secrets to send them.
   [status:implemented]
@@ -960,9 +958,16 @@ of these:
   than whoever started the work. Within that role it reaches what a node's
   program needs: it reads the task (its record, sessions, graph, loop state,
   budget, operations, events and runs, memory, context files, milestones),
-  creates, cancels, resumes and reconciles operations, delivers wait events,
-  and starts and cancels runs — each of which inherits its path (above) — and
-  it uses the task's data routes as any token of its role does. Nothing
+  creates operations and starts runs, each of which inherits its path
+  (above), and cancels, resumes, reconciles and delivers wait events only to
+  operations and runs within its own lineage (those whose recorded path
+  passes through its operation); acting on another lineage needs a
+  `crossRun` capability the run's definition declares for that target, and
+  every reconcile receipt names the execution and the evidence that
+  resolved it. Any other target answers `403`. It uses the task's data
+  routes as any token of its role does. ☐ Not built: today the token acts
+  task-wide within its role (GW17 in the
+  [milestones](../milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org)). Nothing
   else: spawning or branching a session directly, a session's lifecycle
   (`pause`, `resume`, `stop`, delete) and `submitResult`, `putGraph` and
   `writeLoopState` are refused to it (`403`, in the SDK route allowlist

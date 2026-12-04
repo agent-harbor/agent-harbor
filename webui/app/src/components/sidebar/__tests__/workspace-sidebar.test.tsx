@@ -20,6 +20,7 @@ import {
 } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 import {
   createStandInCardServices,
+  createStandInLifecycle,
   createStandInWorkspaceSidebarServices,
   type StandInSidebarOptions,
 } from '../../../stand-ins/sidebar';
@@ -522,6 +523,84 @@ describe('the left sidebar', () => {
     expect(error.textContent).toContain("Couldn't load conversations");
     expect(screen.getByTestId('sidebar-error-summary').textContent).toBe('Server error 500');
     await waitFor(() => expect(screen.queryAllByTestId('home-tree-loading')).toHaveLength(0));
+  });
+});
+
+describe('the sessions on the lifecycle feed (OBS-M16)', () => {
+  it('shows a session appear, change status and end as the frames arrive, then go when removed', async () => {
+    const lifecycle = createStandInLifecycle(createFixtureHomeApi());
+    const { sidebar, row, loaded } = setup({ kind: 'new' }, { lifecycle });
+    await loaded();
+    const active = () => sidebar.querySelector<HTMLElement>('[data-group="initiatives"]')!;
+
+    lifecycle.start({
+      id: 'sess-live-sse',
+      title: 'Follow the lifecycle feed',
+      status: 'queued',
+      inbox: 0,
+      branch: 'sidebar-sse',
+      repo: 'https://github.com/agent-harbor/agent-harbor.git',
+    });
+    // Its row appears once the session is read (the frame has no parent or plan).
+    await waitFor(() =>
+      expect(active().querySelector('[data-id="sess-live-sse"]')?.getAttribute('data-status')).toBe(
+        'queued',
+      ),
+    );
+    const live = row('sess-live-sse', 'session')!;
+
+    lifecycle.setStatus('sess-live-sse', 'running');
+    await waitFor(() => expect(live.getAttribute('data-status')).toBe('running'));
+    // The same row, updated in place.
+    expect(row('sess-live-sse', 'session')).toBe(live);
+
+    lifecycle.setStatus('sess-live-sse', 'completed');
+    await waitFor(() => expect(active().querySelector('[data-id="sess-live-sse"]')).toBeNull());
+    fireEvent.click(screen.getByTestId('sidebar-history-toggle'));
+    await waitFor(() =>
+      expect(row('sess-live-sse', 'session')?.getAttribute('data-status')).toBe('completed'),
+    );
+
+    lifecycle.remove('sess-live-sse');
+    await waitFor(() => expect(row('sess-live-sse', 'session')).toBeNull());
+  });
+
+  // SH-AREQ8, WSID-AREQ1 (ux-home and agent-upgrades, 2026-12-03): a rename is
+  // a frame with the status unchanged and the new handle; the row takes its
+  // name from the frame, without reading the session again, and a frame
+  // without a handle keeps the one the row has.
+  it('sh_areq8_renames_a_row_from_the_frame_without_a_read', async () => {
+    const lifecycle = createStandInLifecycle(createFixtureHomeApi());
+    const { sidebar, row, loaded } = setup({ kind: 'new' }, { lifecycle });
+    await loaded();
+    const title = () =>
+      sidebar.querySelector<HTMLElement>('[data-id="sess-named"] [data-row-title]')?.textContent;
+
+    lifecycle.start({
+      id: 'sess-named',
+      title: 'Fix the parser',
+      status: 'running',
+      inbox: 0,
+      handle: {
+        text: 'build-07:fix-parser@mgr',
+        name: 'fix-parser@mgr',
+        qualifier: 'build-07',
+        superseded: false,
+      },
+    });
+    await waitFor(() => expect(title()).toBe('fix-parser@mgr'));
+    const named = row('sess-named', 'session')!;
+
+    lifecycle.rename('sess-named', 'build-07:fix-lexer@mgr');
+    await waitFor(() => expect(title()).toBe('fix-lexer@mgr'));
+    expect(named.getAttribute('data-handle')).toBe('build-07:fix-lexer@mgr');
+    // The same row, updated in place.
+    expect(row('sess-named', 'session')).toBe(named);
+
+    // A status frame carries no handle here: the row keeps the new name.
+    lifecycle.setStatus('sess-named', 'paused');
+    await waitFor(() => expect(named.getAttribute('data-status')).toBe('paused'));
+    expect(title()).toBe('fix-lexer@mgr');
   });
 });
 

@@ -926,6 +926,7 @@ async fn rest_feedback_rejection_keeps_response_and_history_pending_atomically()
         .expect("bind session to feedback task");
     let feedback = FeedbackRequestStore::new(&pool, &tenant)
         .create(&CreateFeedbackRequestParams {
+            questions: None,
             task_id: task_id.clone(),
             feedback_type: FeedbackType::Question,
             question: "Should delivery remain atomic?".to_string(),
@@ -1034,6 +1035,7 @@ async fn concurrent_exact_feedback_response_reports_the_in_flight_operation() {
         .expect("bind session to feedback task");
     let feedback = FeedbackRequestStore::new(&pool, &tenant)
         .create(&CreateFeedbackRequestParams {
+            questions: None,
             task_id: task_id.clone(),
             feedback_type: FeedbackType::Question,
             question: "Can exact responders share a claim?".to_string(),
