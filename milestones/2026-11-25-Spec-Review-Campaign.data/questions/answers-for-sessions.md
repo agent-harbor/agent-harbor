@@ -2853,3 +2853,18 @@ Invalidation.md` (a loss-class row for a set in-flight word), the shim, the fina
   lease; a zero counter is allowed per provider where a probe shows the relying party accepts it.
 - Applies to: agent-harbor `specs/Passkey-Credential-Importer.md` § Use: unattended sign-in (Counter), the hub's
   lease API, and a two-device counter test.
+
+### Q-1023 — no secrets on argv, in any profile (2026-12-04)
+
+- Decision: typed delivery (environment from a file, stdin, a file descriptor); the runner profile moves to
+  `ACTIONS_RUNNER_INPUT_TOKEN`; `@FILE:` only for non-secrets. Closes the argv case in every profile, not only
+  `hardened` (a deliberate exception to Q-503's split).
+- Applies to: the reprobuild-pm specs and records named in `Q-1023.md` (inbox `ed032/N-503a`), every profile that
+  passes secrets today, and the runner profile.
+
+### Q-1024 — provisioned secrets use authenticated HPKE (2026-12-04)
+
+- Decision (the broker's pick, accepted): HPKE `auth`/`auth_psk` with the sender key pinned in the measured
+  configuration.
+- Applies to: reprobuild-pm `spec/ReproOS-Remote-Attestation.md` §8, §8.1, §11 (MITM row), and the record
+  `issues/2026-11-29-the-attestation-agent-installs-any-secret-encrypted-to-its-public-ephemeral-key-so-a-relay-can-substitute-one.md`.

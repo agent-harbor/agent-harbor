@@ -10,7 +10,10 @@
  * shortcut, goes offline, records a note and stops: the page says "Noted" and
  * the note waits in IndexedDB. Back online, the note is uploaded, the hub keeps
  * it as an unreviewed draft with a redacted transcript, and the phone's copy is
- * gone. The note's files on the hub are private and hold no secret.
+ * gone. The note's files on the hub are private and hold no secret. The
+ * Notes page (PHN-M5, specs/WebUI-PRD.md WNOTES-AREQ1) lists it with its
+ * redacted transcript, and its Delete, once confirmed, removes the note's
+ * files on the hub.
  *
  * Real: the workstation daemon (`ah server start`, its own data directory),
  * the CSR WebUI it serves, Chromium's microphone (its fake capture device,
@@ -231,11 +234,26 @@ test('phn_m4_note_capture_e2e', async ({ browserName }) => {
     }
     expect(fs.statSync(path.dirname(files[0]!)).mode & 0o777).toBe(0o700);
 
-    // Deleting the note deletes its files.
-    const deleted = await page.request.delete(`${base}/api/v1/voice/notes/${stored.id}`, {
-      headers: { 'X-AH-Requested-With': 'webui' },
-    });
-    expect(deleted.status()).toBe(204);
+    // The Notes page lists it (WebUI-PRD.md WNOTES-AREQ1): the redacted
+    // transcript, the secret removed, the audio; Delete, once confirmed,
+    // deletes the note and its files on the hub.
+    await page.goto(`${base}/notes`, { waitUntil: 'domcontentloaded' });
+    const item = page.getByTestId('notes-item');
+    await expect(item).toHaveCount(1, { timeout: 120_000 });
+    await expect(item.getByTestId('notes-item-transcript')).toContainText(
+      'remind me to rotate [REDACTED:',
+    );
+    await expect(item.getByTestId('notes-item-transcript')).not.toContainText(FIXTURE_SECRET);
+    await expect(item.getByTestId('notes-item-redactions')).toHaveText('1 secret removed');
+    await expect(item.getByTestId('notes-item-surface')).toHaveText('phone-shortcut');
+    await expect(item.getByTestId('notes-item-audio')).toHaveAttribute(
+      'src',
+      `/api/v1/voice/notes/${stored.id}/audio`,
+    );
+    await item.getByTestId('notes-item-delete').click();
+    expect(filesUnder(dataHome)).toHaveLength(2);
+    await item.getByTestId('notes-item-delete-confirm').click();
+    await expect(page.getByTestId('notes-empty')).toHaveText('No unreviewed notes');
     expect(filesUnder(dataHome)).toEqual([]);
     await context.close();
   } finally {

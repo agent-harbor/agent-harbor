@@ -2314,14 +2314,15 @@ relays every trace notification to it, so no bridge shadows another.
   is configured". Each conclusion's `StallDelivery` is the `[anti_halting.process_timeouts]`
   delivery resolved for its command (§ "Process Timeout Delivery and Periodic Backoff"); an
   in-band one is published on the queue until the takeover (M11 phase 2) exists.
-- **Recovery.** Each conclusion opens a `StallIncident` for the session. The first qualifying
-  recovery attributable to it (`StallIncident::try_confirm`) — the stalled command itself
-  exiting 0, a command the agent started after the conclusion exiting 0, or a file written —
-  closes it with one `AntiHaltingResumeConfirmed` session event, recorded with the session (the
-  recording's AHR, the daemon or the REST task-manager socket) where the prevented-halts metric
-  counts it. A command that was already running when the stall was concluded finishing
-  normally is not the intervention working; a command that fails, is killed, or vanished without
-  a reported exit code resumes nothing.
+- **Recovery.** Each conclusion opens a `StallIncident` for the session. The incident is
+  **confirmed** by the stalled command exiting 0, or by a command the agent started after the
+  conclusion with the same executable and arguments exiting 0. Any other recovery, such as a
+  different command exiting 0 or a file written, leaves the incident open and is not a
+  prevented halt. Confirmation (`StallIncident::try_confirm`) closes the incident with one
+  `AntiHaltingResumeConfirmed` session event, recorded with the session (the recording's AHR,
+  the daemon or the REST task-manager socket) where the prevented-halts metric counts it. A
+  command that fails, is killed, or vanished without a reported exit code confirms nothing.
+  ☐ Not implemented: [any successful command or file write confirms an incident](../issues/2026-12-04-a-stall-incident-is-confirmed-by-any-successful-command-or-file-write-not-by-the-stalled-command-succeeding.org).
 - **Configuration.** The `[anti_halting]` table (§ "Configuration", resolved through the standard
   chain). `enabled = false`, or `--no-monitoring`, starts no monitor (the bridge still traces). A
   relative evidence directory (`.ah/diagnostics`) is placed in the session's working tree

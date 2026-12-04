@@ -5121,6 +5121,12 @@ test-install-script-windows-served *ARGS:
 test-windows-release-publishing:
     @"{{root-dir}}/tests/windows-release-publishing-test"
 
+# The channel 3 upload of the Linux portable tarballs and their signed
+# SHA256SUMS (specs/Packaging.md § Linux portable tarball authentication),
+# with a fake rclone and a throwaway gpg key. No network.
+test-linux-portable-release-publishing:
+    @python3 -I "{{root-dir}}/tests/linux_portable_release_publishing_test.py"
+
 # The Windows updater's build and publication (BPP-M2u): the publication rule
 # of the channel 3 upload against a local rclone tree, the osslsigncode
 # signature check, the probe's Windows checks (--prefix), and the contracts of
@@ -5365,6 +5371,12 @@ test-verify-electron-linux-staging:
 # (release dry run 45768959783: an unshipped binary failed to link on arm64).
 test-release-cli-build-bins:
     @python3 -I "{{root-dir}}/tests/release_cli_build_bins_test.py"
+
+# A commit hash is never a package version, even one made only of digits: nFPM
+# rewrites such a version but not the relations that cite it (release dry run
+# 46298029534: agent-harbor could not be installed).
+test-package-version-hash:
+    @python3 -I "{{root-dir}}/tests/package_version_hash_test.py"
 
 # ah-cli names no Unix-only ah-server module unguarded: that breaks the Windows
 # build only after hours of compiling (release dry run 45768959783).

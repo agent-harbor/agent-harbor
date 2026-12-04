@@ -69,6 +69,10 @@ Kimi).
 
 ## Native forms
 
+This table is the design and a dated snapshot of the
+[configuration facet](README.md#capability-facets-and-the-launch-report) of
+the Agent Capability Model, which holds the per-version record.
+
 | Agent           | User-level instructions                                                   | Scoped rules (`apply` values supported)                                                                                             |
 | --------------- | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
 | Claude Code     | `CLAUDE.md` in the session home's `.claude/`, or `--append-system-prompt` | `.claude/rules/<name>.md` with `paths:` (`always`, `paths`)                                                                         |

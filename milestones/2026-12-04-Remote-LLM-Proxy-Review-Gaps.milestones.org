@@ -7,7 +7,7 @@
   :PROPERTIES:
   :next_steps: Nothing is started. Each milestone brings the remote proxy, the device relay or the daemon in line with a Remote-LLM-Proxy or Remote-Mode spec section; take them in any order, each beginning with its failing test.
   :last_updated: 2026-12-04
-  :executive_summary: Planned: gaps between the remote LLM proxy and remote-mode specs and the code (RLPG-M1).
+  :executive_summary: Planned: gaps between the remote LLM proxy and remote-mode specs and the code (RLPG-M1 to RLPG-M6).
   :current_milestone: RLPG-M1
   :END:
 
@@ -91,6 +91,23 @@
 *** Outstanding Tasks
     - [ ] Write the test above first; it fails on today's code.
 
+** RLPG-M7: Every agent's TLS verifier is shown to enforce the CA's name constraints
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =remote_proxy_ca_out_of_scope_leaf_rejected_by_agent_tls_stacks= covers every verifier an agent checks the proxy CA with: Bun (Claude Code), Go on Linux, and Go on macOS through the system trust settings the launch installs the CA into (=agy=), beside rustls, curl and Node.js ([[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] § Key Integration Tests; [[file:../specs/Remote-LLM-Proxy-Trust.md][Remote-LLM-Proxy-Trust.md]] decision Q30, Rationale).
+
+*** Verification
+    - test_name: remote_proxy_ca_out_of_scope_leaf_rejected_by_agent_tls_stacks
+      description: For each verifier, a leaf for a host outside the permitted subtrees, signed by the name-constrained proxy CA, is refused; the macOS case runs a Go client after the CA is installed in the user's admin trust settings as the launch does. Control: a leaf for a permitted proxy name is accepted by the same verifier.
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] Extend the test first; today it covers rustls, curl and Node.js only, and the macOS system-trust path is unverified (Remote-LLM-Proxy-Trust decision Q11: "macOS verification pending").
+
 ** RLPG-M4: A provider-restricting policy serves the Goose and Qwen Code accounts it permits
    :PROPERTIES:
    :status: planned
@@ -110,3 +127,48 @@
 
 *** Outstanding Tasks
     - [ ] Write the test above first; it fails on today's code.
+
+** RLPG-M5: A replayed handover is refused after its account was removed or moved
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =push= puts a random =handover_id= inside the UMK-sealed envelope of every handover object, and =pull= on the proxy host records the =handover_id= of every handover it takes or refuses in its store, apart from the entries and kept through =ah credentials remove=, a transfer and a restore; a handover whose id is recorded is replaced by a tombstone and reported, before any credential is written or the provider contacted ([[file:../specs/Remote-LLM-Proxy-Held-Login-Custody.md][Remote-LLM-Proxy-Held-Login-Custody.md]] § How a login reaches the proxy host).
+
+*** Verification
+    - test_name: a_replayed_handover_is_refused_after_the_account_is_removed
+      description: A proxy host takes a handover, the account is removed with ah credentials remove, and the relay serves the same handover object again under a higher version; pull refuses it, writes no credential and makes no provider request. Today it is taken again. Control: a new handover of the same account, pushed after the removal, is taken.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-cli/src/credentials/sync.rs - =apply_pulled_objects=, =take_handovers=.
+    - crates/ah-vault-sync-client/src/client.rs - =pull=, =pull_decision=.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's code.
+
+** RLPG-M6: The Cloud Code API is an allowlist of the methods agy calls
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =CLOUD_CODE= in =llm_api_proxy::remote::path_policy= names the =/v1internal:<method>= methods agy 1.4.5 is observed to call, with that version, in place of the =/v1internal:*= namespace less =CLOUD_CODE_DENIED= ([[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]] § Remote proxy service, "Path allowlist"; [[file:../specs/Remote-LLM-Proxy-Held-Logins.md][Remote-LLM-Proxy-Held-Logins.md]] § Decisions, Q42).
+
+*** Verification
+    - test_name: an_unlisted_cloud_code_method_is_refused
+      description: A request to a Cloud Code host for /v1internal:someNewMethod, a method agy 1.4.5 does not call and the denylist does not name, is refused with remote_proxy_path_refused before any credential is looked up. Today it is forwarded. Control: /v1internal:streamGenerateContent is forwarded.
+      status: pending
+    - test_name: agy 1.4.5 real-binary session through the proxy
+      description: A real agy 1.4.5 session through the remote proxy completes a turn with no remote_proxy_path_refused, which shows the list covers what the release calls.
+      status: pending
+
+*** Key Source Files
+    - crates/llm-api-proxy/src/remote/path_policy.rs - =CLOUD_CODE=, =CLOUD_CODE_DENIED=.
+
+*** Outstanding Tasks
+    - [ ] Write the first test above; it fails on today's code.
+    - [ ] Observe the methods agy 1.4.5 calls (its bundle and a captured session) and write the list.

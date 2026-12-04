@@ -1303,3 +1303,27 @@
     - test_name: test_two_server_processes_admit_one_session_against_a_ceiling_with_room_for_one
       description: Two ah-rest-server instances over one PostgreSQL database receive a spawnSession for the same task at once (released by a barrier) against a ceiling with room for exactly one reservation; one admits and the other answers 429 with reserved and available; the same with two tasks of one organization under an organization cap. Control: a ceiling with room for two admits both.
       status: pending
+** M10: The task's own ceiling is a turn-gate scope
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4
+   :END:
+
+   =specs/Task-Orchestration-SDK.md= § Spend budget ("Admitted work stays under
+   the ceiling") and =specs/Spend-Circuit-Breakers.md= § Boundary 1, item 1: the
+   proxies' turn gate counts the task's =budget.total= as one of a request's
+   scopes. Today the task ceiling (=TaskBudget=, =crates/ah-rest-server/src/budget.rs=)
+   is checked only at =spawnSession= and =ask= admission against per-role
+   estimates; =SpendScopeKind= (=crates/ah-domain-types/src/spend.rs=) has no
+   task-ceiling scope and the turn gate reads configured caps only, so an
+   admitted session can spend past the ceiling.
+
+*** Deliverables
+    - [ ] =check_turn_admission= includes the task's =budget= (tokens or USD) among the request's scopes, against the task's committed spend, and refuses the request with =budget_exhausted= naming that scope once the committed spend reaches =total=.
+    - [ ] The refused session parks in =PausedByBudget= after its current turn, and resumes when the task's ceiling is raised.
+
+*** Verification
+    - test_name: test_admitted_session_parks_when_the_task_ceiling_is_spent
+      description: A task with a token ceiling admits one sub-session whose role estimate is far below the ceiling; a scripted upstream answers each turn with usage that reaches the ceiling on the third turn. The fourth request is not forwarded upstream, the proxy answers 429 budget_exhausted with the task scope, and the session is PausedByBudget. Control: the same session under a ceiling above the scripted total completes all its turns.
+      status: pending
+
