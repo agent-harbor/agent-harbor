@@ -116,6 +116,19 @@ export async function deliverSessionIntent(
   }
 }
 
+/**
+ * A value as `ah config get` prints it: a string JSON-encoded (`"open"`),
+ * anything else as printed.
+ */
+function configValue(printed: string): string {
+  try {
+    const value: unknown = JSON.parse(printed);
+    return typeof value === 'string' ? value : printed;
+  } catch {
+    return printed;
+  }
+}
+
 /** The link-policy key (`specs/Intents.md` § Open a session popup). */
 const SESSION_POPUP_KEY = 'intents.from-links.session-popup';
 
@@ -135,7 +148,7 @@ export async function readSessionPopupPolicy(run: AhRunner): Promise<'open' | 'a
   try {
     const result = await run(['config', 'get', SESSION_POPUP_KEY]);
     const answer = result.stdout.trim();
-    if (result.exitCode === 0) return answer === 'open' ? 'open' : 'ask';
+    if (result.exitCode === 0) return configValue(answer) === 'open' ? 'open' : 'ask';
     return result.exitCode === 1 && answer === UNSET_ANSWER ? 'open' : 'ask';
   } catch {
     return 'ask';

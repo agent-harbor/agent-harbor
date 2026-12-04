@@ -185,6 +185,13 @@ test.describe('the popup policy of links', () => {
 
   // Intents.md § Open a session popup: the key's default is `open`. With no
   // layer setting it, `ah config get` answers that the key is not found.
+  // `ah config get` prints a string value JSON-encoded: `"open"`, `"ask"`.
+  test('a quoted value reads as the value', async () => {
+    expect(await readSessionPopupPolicy(policy(run('"open"\n')))).toBe('open');
+    expect(await readSessionPopupPolicy(policy(run('"ask"\n')))).toBe('ask');
+    expect(await readSessionPopupPolicy(policy(run('"garbage"\n')))).toBe('ask');
+  });
+
   test('an unset key is the default, open', async () => {
     const unset = run("Configuration key 'intents.from-links.session-popup' not found\n", 1);
     expect(await readSessionPopupPolicy(policy(unset))).toBe('open');
