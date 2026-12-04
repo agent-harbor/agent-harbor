@@ -1029,7 +1029,26 @@ Starting points are evicted using LRU (Least Recently Used) when cache limits ar
 1. Track last-used timestamp for each starting point
 2. When total cache size exceeds `eviction-threshold`, identify candidates
 3. Evict least-recently-used starting points until under threshold
-4. Never evict starting points currently in use by active sessions
+4. Never evict a starting point that a session holds (see "A starting point in use is never deleted" below)
+
+#### A starting point in use is never deleted
+
+A session holds its starting point from the moment the session is recorded
+until its resources are given back (`reclaimed`): while it is queued,
+provisioning, running, paused, stopping, dormant (`stopped`, `interrupted`,
+`paused_by_budget`) or `finished`, it references the starting point by
+record id and, for an image, by artifact identity. A launch records its
+session, naming the starting point it selected, before it prepares the
+workspace, so the reference exists before anything is read from the
+snapshot.
+
+Deletion, by eviction, `ah gc` or `delete`, first claims the starting point
+with one conditional transition from `active` to `tombstone`, refused while
+any session of the tenant holds it. The claim and a launch's session insert
+are serialized by the database, so exactly one of them proceeds: a claimed
+starting point is never prepared (preparing reads only an `active` record),
+and a held one is never claimed. Provider deletion happens only after a
+successful claim; a deletion that fails restores the claim it made.
 
 ### Database Self-Healing
 
