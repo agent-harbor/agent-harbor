@@ -635,10 +635,10 @@ Q-1328	agent-harbor, platform	inbox/d119.md Q5	At termination, does a Resold Par
 Q-1329	agent-harbor, platform	inbox/d120.md d120-Q1	does "shortly" in BI-AREQ1 accept a first report up to about 70 minutes after the first breakage?	answered	needs-operator	2026-12-04	2026-12-04
 Q-1330	agent-harbor, platform	inbox/d120.md d120-Q2	what may a shared office IP cost its users at sign-in?	open	needs-operator	2026-12-04	
 Q-1331	agent-harbor, platform	inbox/d120.md d120-Q3	is the source posture (D6) already decided as AGPL-3.0-only?	answered	needs-operator	2026-12-04	2026-12-04
-Q-1332	agent-harbor, platform	inbox/d120.md d120-Q4	is the $15 Enterprise tier bought self-serve, or through sales?	open	needs-operator		
-Q-1333	agent-harbor, platform	inbox/d120.md d120-Q5	what does an explicitly requested team the caller no longer belongs to resolve to?	open	needs-operator		
-Q-1334	agent-harbor, platform	inbox/d120.md d120-Q6	must a security-relevant vault audit row commit with the vault write?	open	needs-operator		
-Q-1335	agent-harbor, platform	inbox/d120.md d120-Q7	how does a newly provisioned single-owner enterprise reach the owners SSO enforcement needs?	open	needs-operator		
+Q-1332	agent-harbor, platform	inbox/d120.md d120-Q4	is the $15 Enterprise tier bought self-serve, or through sales?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1333	agent-harbor, platform	inbox/d120.md d120-Q5	what does an explicitly requested team the caller no longer belongs to resolve to?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1334	agent-harbor, platform	inbox/d120.md d120-Q6	must a security-relevant vault audit row commit with the vault write?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1335	agent-harbor, platform	inbox/d120.md d120-Q7	how does a newly provisioned single-owner enterprise reach the owners SSO enforcement needs?	open	needs-operator	2026-12-04	
 Q-1336	agent-harbor, platform	inbox/d121.md Q-d121-1	What must a `background_allowed` third-party grant name so that a background session can actually run in v0?	open	needs-operator		
 Q-1337	agent-harbor	inbox/d122.md Q-d122-2	How long does a session's notification queue keep its events, and what does a reader's cursor mean after a restore?	open	needs-operator		
 Q-1338	agent-harbor	inbox/d122.md Q-d122-3	May a design review that could not render the artifact end the refinement loop?	open	needs-operator		
