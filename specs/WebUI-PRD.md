@@ -1714,7 +1714,7 @@ in this section differs from them, they win.
 | Navigating between items stays in the page                          | Each item loads on click                                                     | Decision 1        |
 
 - **Header**: Task ID, status, repository, agent, timestamps, duration
-- ☐ **Inbox context** (when the page was reached through **Next**, or a session of the task waits for the operator): a strip under the header with the selector's explanation line and position ("2 of 5"); for a session the operator is [unfamiliar](Inbox-Prioritization.md#the-operators-memory-of-a-session) with, the executive summary above the timeline; and the waiting item's question card — with the manager's draft when there is one — docked above the Instructions Card, so it is answered in place
+- ☐ **Inbox context** (when the page was reached through **Next**, or a session of the task waits for the operator): the selector's explanation line and position ("2 of 5") in the status bar ([status-bar.md → STAT-22](Design-System/WebUI/status-bar.md#26-inbox-item-explanation-strip)); for a session the operator is [unfamiliar](Inbox-Prioritization.md#the-operators-memory-of-a-session) with, the executive summary above the timeline; and the waiting item's question card — with the manager's draft when there is one — docked above the Instructions Card, so it is answered in place
 - **Layout**: Header plus a three-column design with collapsible sidebars
   - **Header**: Contains sidebar toggle buttons and session breadcrumbs
     - **Left Toggle**: VS Code-style sidebar icon (left edge of header bar), toggles task list panel
