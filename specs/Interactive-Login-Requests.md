@@ -1007,6 +1007,90 @@ revision it was based on; a write based on an older revision is refused with
   during it. Department-SaaS-Connectors.md adds the connector-specific columns
   and badges.
 
+### APR-AREQ12: An operator-trusted front-end decides approval requests itself `[status:proposed]`
+
+<!-- cspell:ignore pkttyagent (polkit's text authentication agent) -->
+
+> OPERATOR DIRECTION (2026-12-01, relayed by the manager in Note 769): an
+> operator-trusted front-end decides approval requests itself. It holds a
+> person credential and shows the operating system's confirmation itself.
+> The operator's verbatim words are recorded in
+> `issues/2026-12-02-an-operator-trusted-front-end-cannot-decide-approval-requests.org`.
+
+_Proposed 2026-12-02 by the FES-M2 driver, awaiting the operator's
+approval._ Until now only Agent Harbor's own desktop app and WebUI hold the
+person credential APR-AREQ6 requires, so a person working in another
+front-end has to switch to one of them to decide a request. This requirement
+lets a front-end the operator trusts decide requests itself, and keeps every
+guarantee of APR-AREQ6: an agent can still neither decide a request nor
+present a confirmation it did not get from the person.
+
+**Enrolment.** The operator enrols a front-end once, in a front-end that
+already holds the person credential: `ah approvals front-ends enrol <name>`,
+or the WebUI's settings. Enrolling needs the APR-AREQ6 confirmation itself.
+The front-end creates a **decision key** that its platform releases only
+after confirming the person, and the server stores its public half under the
+front-end's name:
+
+- macOS: a Secure Enclave key whose access control requires user presence
+  (Touch ID or the login password). A terminal front-end gets the same
+  prompt.
+- Windows: a Windows Hello key (`KeyCredentialManager`), which prompts for
+  Windows Hello, from a desktop or a console front-end alike.
+- Linux, for a desktop or terminal front-end: a TPM-resident key. Agent
+  Harbor's decision helper signs with it only after polkit has
+  authenticated the person for the action
+  `dev.agentharbor.approvals.decide`. The action is `auth_self`, and no
+  authorization is retained, so every decision prompts again. This matches
+  APR-AREQ6's polkit confirmation. A desktop session shows its polkit agent's
+  dialog; a terminal front-end gets polkit's text agent (`pkttyagent`) on
+  its own terminal. The key never leaves the TPM, and the helper refuses to
+  sign for a process that polkit did not authenticate.
+- A host with no TPM, or with no polkit authentication agent the front-end
+  can reach, cannot hold a decision key. Its enrolment is refused with a
+  reason that names what is missing (`no TPM`, `no polkit agent`). A person
+  on such a host decides requests in Agent Harbor's own front-ends.
+- A browser front-end, and any front-end of a hosted server: a WebAuthn
+  platform passkey with user verification, as APR-AREQ6 already allows a
+  hosted deployment.
+
+The private half never leaves the platform's key store, which an agent's
+sandbox cannot reach. The operator can list and revoke enrolled front-ends.
+A revoked front-end's decisions are refused from then on.
+
+**Deciding.** To decide a request, the front-end does three things:
+
+1. It reads the request with a fresh **decision challenge**: a single-use
+   value the server binds to the request id and the decision's fields,
+   valid for five minutes.
+2. It shows the request and asks the platform to sign the challenge with
+   the decision key. The platform shows its own confirmation (Touch ID,
+   Windows Hello, the passkey's prompt), and refuses to sign without it.
+3. It posts the decision with the signature and its front-end name to the
+   request's decision route.
+
+The server verifies the signature against the enrolled public key, the
+challenge's binding to this request and decision, and that the challenge was
+not used before. It then decides the request, as if the person had decided
+it in Agent Harbor's own app. The decision is recorded with the front-end's
+name beside the person's identity.
+
+**What stays refused.**
+
+- A decision without a valid signature: a front-end that is not enrolled, a
+  revoked key, a reused or expired challenge, or a challenge for another
+  request or another decision.
+- A request's surface (its remote view, APR-AREQ6) is still opened only from
+  Agent Harbor's own front-ends. This requirement covers deciding, not
+  driving the surface.
+- The policy (APR-AREQ10) is still changed only through Agent Harbor's own
+  front-ends.
+
+**Observed:** an enrolled front-end decides a request after a Touch ID (or
+Windows Hello, or passkey) prompt of its own, and the request's record names
+that front-end. The same decision sent without the prompt's signature, or
+with a challenge from another request, is refused with `403`.
+
 ## Cross-References
 
 - [Session-Lifecycle](Session-Lifecycle.md) — the `Session` park/resume seam and

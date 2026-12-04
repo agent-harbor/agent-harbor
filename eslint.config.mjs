@@ -120,6 +120,11 @@ export default defineConfig(
             // promotion-monitor) are plain ESM loaded by a worker with no build
             // step, so no tsconfig includes them: same parse error, same remedy.
             'js-libs/plugin-host/plugins/*/*.mjs',
+            // Recorded agent hook registrations: the capture plugins OpenCode
+            // and Amp loaded (from their own config dirs, with no build step)
+            // while their native hook payloads were recorded. They belong to
+            // no tsconfig: same parse error, same remedy.
+            'crates/ah-agents/tests/fixtures/agent-hooks/*/*/registration.plugin.ts',
           ],
         },
       },

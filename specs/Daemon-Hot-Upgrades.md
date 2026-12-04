@@ -851,10 +851,15 @@ Otherwise the phases are ordered around that step:
    daemon process is terminated, never a process group: runners started
    outside the daemon (terminal launches) survive and reconnect to the
    successor. Sessions the predecessor launched itself through its REST
-   executor are bound to its lifetime (`ah agent record` with
-   `--task-manager-socket` stops its tree when its parent exits) and end with
-   it, as they do on a graceful exit; carrying them across a hand-over needs
-   runner adoption by the successor, which is not implemented. A predecessor
+   executor are bound to its lifetime while their runner is its child
+   (`ah agent record` with `--task-manager-socket` stops its tree when its
+   parent exits) and end with it, as they do on a graceful exit. A runner the
+   predecessor started as a transient user unit of its own (Linux with a user
+   manager, [Live-Upgrades.md § Who starts the runner](Live-Upgrades.md#who-starts-the-runner))
+   has the user manager as its parent and survives; carrying either kind
+   across a hand-over as the successor's own needs runner adoption by the
+   successor, which is not implemented. _Amendment (Agent Session Supervision
+   M4, 2026-12-03)._ A predecessor
    that released everything but lingers is force-terminated at the same
    deadline in the background. Progress is logged and written to the record every 5 s.
 4. **Start.** The successor takes the instance lock the predecessor released

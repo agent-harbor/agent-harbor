@@ -149,6 +149,18 @@ pub fn org_of_tenant(tenant: &str) -> &str {
     }
 }
 
+/// The plugin tenant of an organization, the inverse of [`org_of_tenant`]:
+/// the organization itself, except tenant zero, which is the single-tenant
+/// default tenant `t1`. A core-initiated line (a `repositories/changed`
+/// notice) is tagged with it.
+pub fn tenant_of_org(org: &str) -> &str {
+    if org == ah_local_db::DEFAULT_TENANT_ID {
+        DEFAULT_TENANT
+    } else {
+        org
+    }
+}
+
 /// The plugins of a tenant's `hello` whose manifest's `capabilities` grant
 /// what `declares` asks for ([`CapabilityGrants::from_manifest`]): the plugins
 /// that tenant has enabled and that declared the capability. A plugin absent

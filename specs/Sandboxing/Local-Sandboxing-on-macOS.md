@@ -339,6 +339,12 @@ root is created.
 
 ## 1) Scope & goals (macOS‑specific)
 
+- Follow the approved sandbox principles, tool neutrality and "the sandbox
+  never blocks development progress"
+  ([Agent Harbor Sandboxing Strategies § Principles](Agent-Harbor-Sandboxing-Strategies.md#principles)).
+  Where this document conflicts with them, the principles win, and this
+  document changes.
+
 - Provide a developer‑illusion environment on macOS: familiar paths, tools, and configs; host build caches usable in place.
 
 - Maintain a hardened posture with no publicly known escape paths (defense‑in‑depth across AgentHarborFS, chroot, Seatbelt, and Endpoint Security).

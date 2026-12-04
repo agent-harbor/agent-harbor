@@ -336,6 +336,14 @@ fn handle_sts(state: &StsState, req: &CapturedRequest) -> CannedResponse {
             }
             let n = state.counter.fetch_add(1, Ordering::SeqCst) + 1;
             let key_id = format!("ASIAFAKESESSION{n:05}");
+            // The session's principal, as STS reports it in
+            // `AssumedRoleUser/Arn`: the role's name (its path dropped) and
+            // the session name.
+            let role_name = role.rsplit('/').next().unwrap_or_default();
+            let principal = format!(
+                "arn:aws:sts::{}:assumed-role/{role_name}/{name}",
+                state.account
+            );
             let secret = format!("fake-session-secret-{n:05}-{}", "x".repeat(10));
             let token = format!("fake-session-token-{n:05}");
             state.keys.lock().unwrap().insert(
@@ -343,7 +351,7 @@ fn handle_sts(state: &StsState, req: &CapturedRequest) -> CannedResponse {
                 KeyRecord {
                     secret: secret.clone(),
                     token: Some(token.clone()),
-                    arn: format!("arn:aws:sts::{}:assumed-role/session/{name}", state.account),
+                    arn: principal.clone(),
                 },
             );
             state.issued.lock().unwrap().push(IssuedSession {
@@ -360,7 +368,9 @@ fn handle_sts(state: &StsState, req: &CapturedRequest) -> CannedResponse {
                     "<{action}Response xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\">\
                      <{action}Result><Credentials><AccessKeyId>{key_id}</AccessKeyId>\
                      <SecretAccessKey>{secret}</SecretAccessKey><SessionToken>{token}</SessionToken>\
-                     <Expiration>{expiration}</Expiration></Credentials></{action}Result>\
+                     <Expiration>{expiration}</Expiration></Credentials>\
+                     <AssumedRoleUser><AssumedRoleId>AROAFAKEROLE:{name}</AssumedRoleId>\
+                     <Arn>{principal}</Arn></AssumedRoleUser></{action}Result>\
                      </{action}Response>"
                 ),
             )
@@ -563,7 +573,8 @@ fn handle_iam(state: &IamState, req: &CapturedRequest) -> CannedResponse {
 
 /// The fake EC2: records every request and verifies its signature against the
 /// shared key store. Answers `DescribeInstances` with no instances,
-/// `DescribeImages` with one image and `RunInstances` with one instance.
+/// `DescribeImages` with one image, `RunInstances` with one instance and
+/// `CreateImage` with one image id.
 pub struct Ec2Fake {
     /// The endpoint.
     pub server: MockServer,
@@ -598,6 +609,10 @@ impl Ec2Fake {
                      <instancesSet><item><instanceId>i-0awp1launched</instanceId>\
                      <instanceState><code>0</code><name>pending</name></instanceState></item>\
                      </instancesSet></RunInstancesResponse>",
+                ),
+                "CreateImage" => CannedResponse::ok_xml(
+                    "<CreateImageResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
+                     <imageId>ami-0awp2created</imageId></CreateImageResponse>",
                 ),
                 _ => CannedResponse::ok_xml(
                     "<DescribeInstancesResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\

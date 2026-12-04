@@ -36,6 +36,7 @@ fn make_sample_task_card() -> TaskExecutionViewModel {
         activity: Vec::new(),
         delivery_status: Vec::new(),
         working_dir: None,
+        handle: None,
     };
 
     let metadata = TaskMetadataViewModel {

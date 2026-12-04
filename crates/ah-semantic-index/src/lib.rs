@@ -15,6 +15,7 @@ mod onnx_runtime;
 pub mod scanner;
 pub mod settings;
 mod sqlite_backend;
+pub mod workspace;
 
 pub use chunking::{ChunkConfig, Section};
 #[cfg(feature = "fastembed")]

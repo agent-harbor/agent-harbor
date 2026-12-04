@@ -332,6 +332,19 @@ pub struct SchemaRoot {
     #[schemars(with = "ah_config_types::intents::IntentsConfig")]
     pub intents: Option<ah_config_types::intents::IntentsConfig>,
 
+    /// Shared Agent Configuration (`[agent-config]`): slash commands,
+    /// instructions and rules, skills, MCP servers, subagents, hooks,
+    /// permissions and session settings, declared once and translated into
+    /// each launched agent's native form. See
+    /// `specs/Shared-Agent-Configuration/README.md`. Every key is task-scoped,
+    /// and the section is read only through
+    /// `ah_config_types::agent_config::resolve_agent_config`, which applies
+    /// its merge, monotonic and consent rules over every layer. The section's
+    /// own schema, so a misspelled key is reported by name.
+    #[serde(default, rename = "agent-config")]
+    #[schemars(with = "ah_config_types::agent_config::AgentConfigSection")]
+    pub agent_config: Option<ah_config_types::agent_config::AgentConfigSection>,
+
     /// Experimental, off-by-default feature gates.
     /// `experimental.plugins` is the master gate for the Plugin Framework.
     /// See `specs/Plugin-Framework.md`.

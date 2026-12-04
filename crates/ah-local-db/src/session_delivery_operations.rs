@@ -2909,6 +2909,7 @@ mod tests {
             .expect("create suggestion source");
         let feedback = FeedbackRequestStore::new(pool, &tenant)
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id,
                 feedback_type: FeedbackType::Question,
                 question: "Proceed?".to_string(),
@@ -3330,6 +3331,7 @@ mod tests {
         seed_session(pool, &feedback_session, "running").await;
         let feedback = FeedbackRequestStore::new(pool, &tenant)
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: task_id.clone(),
                 feedback_type: FeedbackType::Question,
                 question: "Project this delivery state?".to_string(),
@@ -4101,6 +4103,7 @@ mod tests {
             .expect("create DB-failure feedback task");
         let feedback = FeedbackRequestStore::new(db.pool(), &tenant)
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id,
                 feedback_type: FeedbackType::Question,
                 question: "Proceed after restart?".to_string(),
