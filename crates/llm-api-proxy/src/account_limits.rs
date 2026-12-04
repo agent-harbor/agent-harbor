@@ -152,6 +152,8 @@ pub struct DaemonDatabaseSink {
     path: PathBuf,
     org_id: String,
     database: tokio::sync::OnceCell<Database>,
+    /// Why the file is refused on a hub, asked once ([`Self::refused_on_hub`]).
+    hub: std::sync::OnceLock<Option<String>>,
 }
 
 impl DaemonDatabaseSink {
@@ -162,6 +164,7 @@ impl DaemonDatabaseSink {
             path,
             org_id,
             database: tokio::sync::OnceCell::new(),
+            hub: std::sync::OnceLock::new(),
         }
     }
 
@@ -181,9 +184,42 @@ impl DaemonDatabaseSink {
     }
 }
 
+impl DaemonDatabaseSink {
+    /// Why this sink must not open its file: a hub whose state is in
+    /// PostgreSQL, or a marker it cannot use (FHA-M4;
+    /// `specs/Auto-Daemonization.md` § "Work that runs once per host"). The
+    /// sink then records nothing and reads no cached windows, says so once per
+    /// process, and never fails or delays the proxy's request. Asked once.
+    fn refused_on_hub(&self) -> Option<&str> {
+        self.hub
+            .get_or_init(|| {
+                let why = ah_notification_routing::queue_location::writer_hub_reason(
+                    &self.path,
+                    |name| std::env::var(name).ok(),
+                )?;
+                static SAID: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!(
+                        "account limits: the launch gave no daemon ingest, and {why}; this \
+                         session's limit observations are not recorded and its cached windows \
+                         not read, rather than written to {} (an open issue: \
+                         issues/2026-12-04-on-a-postgresql-hub-the-proxys-direct-account-limit-sink-and-cached-windows-reach-no-store.org)",
+                        self.path.display()
+                    );
+                }
+                Some(why)
+            })
+            .as_deref()
+    }
+}
+
 impl AccountLimitSink for DaemonDatabaseSink {
     fn record(&self, observations: Vec<WindowObservation>) -> BoxFuture<'_, anyhow::Result<()>> {
         Box::pin(async move {
+            if self.refused_on_hub().is_some() {
+                return Ok(());
+            }
             let database = self.database().await?;
             let store = AccountLimitStore::new(database.pool());
             for observation in &observations {
@@ -206,6 +242,9 @@ impl AccountLimitSink for DaemonDatabaseSink {
         account_id: &'a str,
     ) -> BoxFuture<'a, anyhow::Result<Vec<WindowValues>>> {
         Box::pin(async move {
+            if self.refused_on_hub().is_some() {
+                return Ok(Vec::new());
+            }
             let database = self.database().await?;
             let rows = AccountLimitStore::new(database.pool())
                 .latest_windows(&self.org_id, Some(account_id))
@@ -1378,6 +1417,25 @@ pub(crate) fn unix_now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FHA-M4: on a hub whose state is in PostgreSQL, the direct sink (a
+    /// launch with no daemon ingest) records nothing and reads nothing, never
+    /// fails the proxy's request, and never creates `daemon.sqlite`.
+    #[tokio::test]
+    async fn on_a_hub_the_direct_sink_writes_and_reads_no_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon.sqlite");
+        ah_notification_routing::queue_location::write_postgres(&path, "hub-test")
+            .expect("the hub's marker");
+        let sink =
+            DaemonDatabaseSink::new(path.clone(), ah_local_db::DEFAULT_TENANT_ID.to_string());
+        sink.record(Vec::new()).await.expect("never fails the request");
+        assert!(
+            sink.latest_windows("work-hub").await.expect("never fails").is_empty(),
+            "no cached windows"
+        );
+        assert!(!path.exists(), "the sink made {}", path.display());
+    }
     use ah_account_limits::{CredentialAuth, CredentialFamily, LimitProvider, WindowKind};
 
     /// Test-only sink: it records into memory so the pure attribution logic

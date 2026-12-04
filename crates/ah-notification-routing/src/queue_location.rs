@@ -136,6 +136,61 @@ pub fn read(database: &Path) -> Result<QueueLocation, MarkerUnreadable> {
     }
 }
 
+/// Why a **writer** that finds no daemon must not create or write the daemon
+/// database at `database`, or `None` when it may, as RA-M1b lets it
+/// (`specs/Auto-Daemonization.md` § "Work that runs once per host"; FHA-M4).
+/// `lookup` is the writer's environment.
+///
+/// - Its environment selects a PostgreSQL hub
+///   (`ah_domain_types::hub_mode::selects_single_owner_postgres`, the
+///   daemon's own predicate): never the file, whatever the directory holds.
+/// - The state directory does not exist at all: a host that never ran a
+///   daemon, whose first writer creates the directory and the file as before.
+///   That is said once per process, at info, naming the path, so a writer
+///   that resolved another state directory than its daemon's is visible.
+/// - Otherwise as a reader concludes ([`read`]): a clean "no marker" is the
+///   file; a marker that says PostgreSQL, or one that cannot be used (garbage,
+///   a permission error), is never the file.
+pub fn writer_hub_reason(
+    database: &Path,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if ah_domain_types::hub_mode::selects_single_owner_postgres(lookup) {
+        return Some(format!(
+            "this process's environment selects a PostgreSQL hub ({})",
+            ah_domain_types::hub_mode::HUB_POSTGRES_URL_ENV
+        ));
+    }
+    let directory = database
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if matches!(std::fs::symlink_metadata(directory), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(
+                component = "ah-notification-routing",
+                operation = "queue_location",
+                database = %database.display(),
+                "no state directory and no sign of a PostgreSQL hub: a host that never ran a \
+                 daemon; this writer creates the daemon database"
+            );
+        }
+        return None;
+    }
+    match read(database) {
+        Ok(QueueLocation::DaemonFile) => None,
+        Ok(QueueLocation::Postgres { .. }) => {
+            Some("this hub keeps its state in PostgreSQL, not in daemon.sqlite".to_string())
+        }
+        Err(unreadable) => Some(format!(
+            "it cannot tell where this host keeps its state ({})",
+            unreadable.reason
+        )),
+    }
+}
+
 /// Record, beside the daemon database at `database`, that this daemon's queue
 /// is in PostgreSQL for the deployment `deployment_id`. Written atomically: a
 /// temporary file in the same directory, renamed over the marker, so a reader
@@ -356,6 +411,40 @@ mod tests {
         assert!(!target.exists(), "the write followed a planted link");
         let mode = std::fs::metadata(marker_path(&db)).expect("stat").permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    }
+
+    /// FHA-M4: what a writer with no daemon concludes (hub-ha's guards on the
+    /// missing state directory).
+    #[test]
+    fn a_writer_creates_the_file_only_on_a_plain_host() {
+        let plain = |_: &str| None;
+        let hub = |name: &str| {
+            (name == ah_domain_types::hub_mode::HUB_POSTGRES_URL_ENV)
+                .then(|| "postgresql:///hub".to_string())
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        // No state directory, plain host: the file, as before.
+        let fresh = dir.path().join("never-started").join("daemon.sqlite");
+        assert_eq!(writer_hub_reason(&fresh, plain), None);
+        // No state directory, the hub's selector set: never the file.
+        assert!(writer_hub_reason(&fresh, hub).is_some_and(|why| why.contains("selects")));
+        assert!(
+            !fresh.parent().expect("parent").exists(),
+            "nothing was created"
+        );
+        // An existing directory: no marker is the file; a hub's marker or a
+        // garbage one is not.
+        let db = database(&dir);
+        assert_eq!(writer_hub_reason(&db, plain), None);
+        assert!(
+            writer_hub_reason(&db, hub).is_some(),
+            "the selector wins over no marker"
+        );
+        write_postgres(&db, "hub-1").expect("write");
+        assert!(writer_hub_reason(&db, plain).is_some_and(|why| why.contains("PostgreSQL")));
+        std::fs::write(marker_path(&db), "garbage").expect("write");
+        assert!(writer_hub_reason(&db, plain).is_some_and(|why| why.contains("cannot tell")));
+        assert!(!db.exists(), "nothing was created");
     }
 
     #[test]

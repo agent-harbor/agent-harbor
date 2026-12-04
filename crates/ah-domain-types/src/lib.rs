@@ -42,6 +42,7 @@ pub mod extra_capability;
 pub mod fs_snapshots;
 pub mod history_index_features;
 pub mod history_key_storage;
+pub mod hub_mode;
 pub mod launch_account;
 pub mod login_surface;
 pub mod manager_feed;

@@ -76,6 +76,82 @@ use ah_notification_routing::{
 };
 use tracing::{debug, warn};
 
+/// How long a writer on a hub whose state is in PostgreSQL retries a write no
+/// daemon performs before it reports the write failed: the session write's own
+/// deadline.
+const HUB_WRITE_DEADLINE: Duration = crate::session_write::SESSION_WRITE_DEADLINE;
+/// The first and the longest pause between those retries.
+const HUB_RETRY_FIRST: Duration = Duration::from_secs(1);
+const HUB_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// Why a writer of the registry in `database` must not write the file when
+/// no daemon performs its write, by this process's environment and the
+/// queue-location marker beside it
+/// ([`ah_notification_routing::queue_location::writer_hub_reason`];
+/// `specs/Auto-Daemonization.md` § "Work that runs once per host"). `None`
+/// when it may: a host whose registry is the file, or one that never ran a
+/// daemon.
+pub(crate) fn hub_reason(database: &Path) -> Option<String> {
+    ah_notification_routing::queue_location::writer_hub_reason(database, |name| {
+        std::env::var(name).ok()
+    })
+}
+
+/// A registry handle on a hub ([`hub_reason`]): a write no daemon performs is
+/// retried, with backoff from [`HUB_RETRY_FIRST`] to [`HUB_RETRY_MAX`], until
+/// `deadline`, and then reported failed. It never opens `daemon.sqlite`.
+#[derive(Debug, Clone)]
+struct OnHub {
+    why: String,
+    deadline: Duration,
+}
+
+/// Whether this process has said why it waits for the daemon (once per
+/// process, not once per write).
+static HUB_WAIT_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl OnHub {
+    async fn retry(
+        &self,
+        route: &SessionWriteRoute,
+        run_id: &str,
+        reviewers: &[String],
+        wait: Option<u64>,
+        op: SessionOp,
+    ) -> SessionWriteReply {
+        if !HUB_WAIT_SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            warn!(
+                component = "ah-cli",
+                operation = "run_sessions",
+                "no daemon performs the session registry's writes, and {}; retrying for up to \
+                 {:?} rather than writing daemon.sqlite",
+                self.why,
+                self.deadline
+            );
+        }
+        let started = std::time::Instant::now();
+        let mut pause = HUB_RETRY_FIRST;
+        loop {
+            let left = self.deadline.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return SessionWriteReply::Failed {
+                    message: format!(
+                        "no daemon performed the write within {:?}, and {}, so it is not \
+                         written to daemon.sqlite",
+                        self.deadline, self.why
+                    ),
+                };
+            }
+            tokio::time::sleep(pause.min(left)).await;
+            pause = (pause * 2).min(HUB_RETRY_MAX);
+            match route.call(run_id, reviewers, wait, op.clone()).await {
+                Ok(SessionWriteReply::Unsupported { .. }) | Err(_) => {}
+                Ok(reply) => return reply,
+            }
+        }
+    }
+}
+
 /// The status a run's session row carries while it is going.
 const STATUS_RUNNING: &str = "running";
 
@@ -150,6 +226,10 @@ pub struct RunSessions {
     /// it. Set only by a launch that also ends its session through this
     /// handle ([`Self::wait_for_launch_baselines_at_most`]).
     launch_baseline_wait: Option<Duration>,
+    /// Set on a hub whose state is in PostgreSQL, or where the queue-location
+    /// marker cannot be used: no daemon answering never sends this handle to
+    /// `daemon.sqlite`. It retries the daemon instead ([`OnHub`]).
+    on_hub: Option<OnHub>,
 }
 
 /// What a run's session row records about the work the run is.
@@ -395,6 +475,11 @@ impl RunSessions {
                 "no daemon performs session writes ({reason}); writing the registry directly"
             ),
         }
+        // FHA-M4: on a hub whose state is in PostgreSQL the file holds none of
+        // the registry; this handle waits for the daemon instead.
+        if let Some(why) = hub_reason(&path) {
+            return Some(Self::with_parts(None, &path, run_id, Some(route)).on_hub(why));
+        }
         if let Some(parent) = path.parent() {
             if let Err(error) = std::fs::create_dir_all(parent) {
                 Self::complain(format_args!(
@@ -437,6 +522,9 @@ impl RunSessions {
         let route = SessionWriteRoute::for_database(path);
         if route.probe(run_id).await.is_ok() {
             return Some(Self::with_parts(None, path, run_id, Some(route)));
+        }
+        if let Some(why) = hub_reason(path) {
+            return Some(Self::with_parts(None, path, run_id, Some(route)).on_hub(why));
         }
         match DatabaseManager::with_path_and_migration_lock_wait(
             &url,
@@ -562,10 +650,66 @@ impl RunSessions {
         let op = SessionOp::TryRegisterLaunch {
             descriptor: LaunchWire::from(descriptor),
         };
+        if let (Some(on_hub), Some(route)) = (&self.on_hub, &self.route) {
+            return self.register_launch_on_hub(on_hub, route, op, descriptor).await;
+        }
         match self.routed(op).await {
             Some(reply) => Self::settle_result(reply),
             None => self.try_register_launch_direct(descriptor).await,
         }
+    }
+
+    /// [`Self::try_register_launch`] on a hub: one request to the daemon, and
+    /// when none answers, the retry runs in the background so the launch does
+    /// not wait for it (`specs/Auto-Daemonization.md` § "Work that runs once
+    /// per host"). The row arrives when the daemon does, within the retry's
+    /// deadline, or not at all, with a warning; a `--name` is then not
+    /// checked, and the launch is told so. In a process that exits first (a
+    /// `--detach` launcher), the retry ends with it.
+    async fn register_launch_on_hub(
+        &self,
+        on_hub: &OnHub,
+        route: &SessionWriteRoute,
+        op: SessionOp,
+        descriptor: &LaunchRunDescriptor<'_>,
+    ) -> anyhow::Result<()> {
+        let reviewers = self.reviewers.lock().map(|known| (*known).clone()).unwrap_or_default();
+        let wait = self
+            .launch_baseline_wait
+            .map(|wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+        match route.call(&self.run_id, &reviewers, wait, op.clone()).await {
+            Ok(SessionWriteReply::Unsupported { .. }) | Err(_) => {}
+            Ok(reply) => return Self::settle_result(reply),
+        }
+        warn!(
+            component = "ah-cli",
+            operation = "run_sessions",
+            session_id = %self.run_id,
+            "no daemon answers, and {}; the launch goes on, and its session row is recorded \
+             when the daemon answers (within {:?}){}",
+            on_hub.why,
+            on_hub.deadline,
+            descriptor
+                .name
+                .map(|requested| format!(
+                    "; its name {} is not checked or held until then",
+                    requested.name
+                ))
+                .unwrap_or_default()
+        );
+        let (on_hub, route, run_id) = (on_hub.clone(), route.clone(), self.run_id.clone());
+        tokio::spawn(async move {
+            let reply = on_hub.retry(&route, &run_id, &reviewers, wait, op).await;
+            if let Err(error) = Self::settle_result(reply) {
+                warn!(
+                    component = "ah-cli",
+                    operation = "run_sessions",
+                    session_id = %run_id,
+                    "the launch's session row was not recorded: {error:#}"
+                );
+            }
+        });
+        Ok(())
     }
 
     /// [`Self::register_launch`] for a launch that must not start when its
@@ -2476,7 +2620,26 @@ impl RunSessions {
             lock_timed_out_at: std::sync::Mutex::new(None),
             pending_baselines: std::sync::Mutex::default(),
             launch_baseline_wait: None,
+            on_hub: None,
         }
+    }
+
+    /// This handle on a hub: see [`OnHub`].
+    fn on_hub(mut self, why: String) -> Self {
+        self.on_hub = Some(OnHub {
+            why,
+            deadline: HUB_WRITE_DEADLINE,
+        });
+        self
+    }
+
+    /// How long this handle retries a write on a hub (tests: shorter).
+    #[cfg(test)]
+    pub(crate) fn with_hub_deadline(mut self, deadline: Duration) -> Self {
+        if let Some(on_hub) = self.on_hub.as_mut() {
+            on_hub.deadline = deadline;
+        }
+        self
     }
 
     /// The daemon's own copy of a run: `db` is the daemon's pool and nothing
@@ -2512,7 +2675,16 @@ impl RunSessions {
             let wait = self
                 .launch_baseline_wait
                 .map(|wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
-            match route.call(&self.run_id, &reviewers, wait, op).await {
+            let first = route.call(&self.run_id, &reviewers, wait, op.clone()).await;
+            if let Some(on_hub) = &self.on_hub {
+                return Some(match first {
+                    Ok(SessionWriteReply::Unsupported { .. }) | Err(_) => {
+                        on_hub.retry(route, &self.run_id, &reviewers, wait, op).await
+                    }
+                    Ok(reply) => reply,
+                });
+            }
+            match first {
                 Ok(SessionWriteReply::Unsupported { message }) => debug!(
                     component = "ah-cli",
                     operation = "run_sessions",
@@ -3966,6 +4138,93 @@ mod tests {
             idioms,
             "a reviewer that reported keeps its verdict"
         );
+    }
+
+    /// FHA-M4: a registry handle on a hub whose state is in PostgreSQL, with
+    /// no daemon performing its writes, retries the daemon until its deadline
+    /// and then fails the write, and no write or read makes `daemon.sqlite`
+    /// (`specs/Auto-Daemonization.md` § "Work that runs once per host").
+    #[tokio::test]
+    async fn on_a_hub_with_no_daemon_a_write_is_retried_then_fails_and_makes_no_file() {
+        let dir = tempfile::tempdir().expect("state directory");
+        let path = dir.path().join("daemon.sqlite");
+        ah_notification_routing::queue_location::write_postgres(&path, "hub-test")
+            .expect("the hub's marker");
+        let deadline = Duration::from_secs(3);
+        let runs = RunSessions::with_database_path(&path, "run-hub")
+            .await
+            .expect("a handle, which opens nothing")
+            .with_hub_deadline(deadline);
+        let started = std::time::Instant::now();
+        assert_eq!(
+            runs.run_status().await,
+            None,
+            "no daemon performed the read"
+        );
+        assert!(
+            started.elapsed() >= deadline,
+            "the write was retried until its deadline: {:?}",
+            started.elapsed()
+        );
+        runs.record_owner_pid(std::process::id()).await;
+        assert!(!path.exists(), "a write on a hub made {}", path.display());
+        assert_eq!(
+            std::fs::read_dir(dir.path()).expect("list").count(),
+            1,
+            "only the marker"
+        );
+    }
+
+    /// FHA-M4: a launch on a hub with no daemon answering does not wait for
+    /// its session row: the retry runs off the launch path, and the launch
+    /// returns long before its deadline, without making `daemon.sqlite`.
+    #[tokio::test]
+    async fn a_launch_on_a_hub_with_no_daemon_returns_before_the_retry_deadline() {
+        let dir = tempfile::tempdir().expect("state directory");
+        let path = dir.path().join("daemon.sqlite");
+        ah_notification_routing::queue_location::write_postgres(&path, "hub-test")
+            .expect("the hub's marker");
+        let deadline = Duration::from_secs(30);
+        let runs = RunSessions::with_database_path(&path, "run-hub-launch")
+            .await
+            .expect("a handle")
+            .with_hub_deadline(deadline);
+        let requested = requested_name("hub-launch", false);
+        let started = std::time::Instant::now();
+        runs.try_register_launch(&named_launch(dir.path(), &requested))
+            .await
+            .expect("the launch goes on");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the launch waited {:?} for a daemon that is not there",
+            started.elapsed()
+        );
+        assert!(!path.exists(), "the launch made {}", path.display());
+    }
+
+    /// FHA-M4: what a registry writer with no daemon makes of the marker: the
+    /// file on a host with none (or with no state directory yet), and never the
+    /// file on a hub or with a marker it cannot use.
+    #[test]
+    fn a_registry_writer_reads_the_hub_from_the_marker() {
+        let dir = tempfile::tempdir().expect("state directory");
+        let path = dir.path().join("daemon.sqlite");
+        assert_eq!(hub_reason(&path), None, "no marker: the file");
+        ah_notification_routing::queue_location::write_postgres(&path, "hub-test").expect("marker");
+        assert!(hub_reason(&path).is_some_and(|why| why.contains("PostgreSQL")));
+        std::fs::write(
+            ah_notification_routing::queue_location::marker_path(&path),
+            "garbage",
+        )
+        .expect("write");
+        assert!(
+            hub_reason(&path).is_some_and(|why| why.contains("cannot tell")),
+            "a marker it cannot use fails closed"
+        );
+        // A host that never ran a daemon: its first writer makes the
+        // directory and the file, as before.
+        let fresh = dir.path().join("never-started").join("daemon.sqlite");
+        assert_eq!(hub_reason(&fresh), None);
     }
 
     /// A launch descriptor for `requested` in `workspace`, as

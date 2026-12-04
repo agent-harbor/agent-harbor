@@ -26,6 +26,16 @@
 //! It tolerates a pinned wrapper that still writes the file directly: that
 //! wrapper's writes and this module's are ordinary SQLite writers of one WAL
 //! file, serialised by SQLite's lock with the busy handler both pools carry.
+//!
+//! **On a hub whose state is in PostgreSQL** (FHA-M4,
+//! `specs/Auto-Daemonization.md` § "Work that runs once per host"), the
+//! writer is [`DaemonSessionWriter::for_hub`]: every write, the registry's,
+//! the limit observations and the proxy's ledger, is performed on the hub's
+//! database, where the REST server keeps the same tables, and `daemon.sqlite`
+//! is never opened. There a decline a writer would take as "write it
+//! yourself" (another database, another protocol version, a request it
+//! cannot decode) is answered as a failure, logged at warn, so no writer
+//! falls back to the file.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -62,6 +72,9 @@ pub struct DaemonSessionWriter {
     /// The one pool every run's copy writes on, opened on first use.
     manager: OnceCell<DatabaseManager>,
     runs: tokio::sync::Mutex<HashMap<String, Entry>>,
+    /// The daemon of a hub whose state is in PostgreSQL ([`Self::for_hub`]):
+    /// its declines are failures.
+    hub: bool,
 }
 
 impl DaemonSessionWriter {
@@ -72,7 +85,53 @@ impl DaemonSessionWriter {
             database: std::path::absolute(database).unwrap_or_else(|_| database.to_path_buf()),
             manager: OnceCell::new(),
             runs: tokio::sync::Mutex::new(HashMap::new()),
+            hub: false,
         })
+    }
+
+    /// The writer of a hub whose state is in PostgreSQL: it performs every
+    /// write on `hub`, the database the REST server opened, and never opens
+    /// the file at `database`, which wrappers still name in their requests.
+    #[must_use]
+    pub fn for_hub(database: &Path, hub: ah_local_db::Database) -> Arc<Self> {
+        Arc::new(Self {
+            database: std::path::absolute(database).unwrap_or_else(|_| database.to_path_buf()),
+            manager: OnceCell::new_with(Some(DatabaseManager::with_database(hub))),
+            runs: tokio::sync::Mutex::new(HashMap::new()),
+            hub: true,
+        })
+    }
+
+    /// The writer of a hub whose daemon runs without its REST server, so
+    /// without the hub's database: every write that needs it fails, and the
+    /// file is never opened in its place.
+    #[must_use]
+    pub fn for_hub_without_database(database: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            database: std::path::absolute(database).unwrap_or_else(|_| database.to_path_buf()),
+            manager: OnceCell::new(),
+            runs: tokio::sync::Mutex::new(HashMap::new()),
+            hub: true,
+        })
+    }
+
+    /// A decline: on a hub a failure, logged, so the writer does not write
+    /// the file; elsewhere "write it yourself".
+    fn declined(&self, what: &str, message: String) -> Result<String, String> {
+        if self.hub {
+            warn!(
+                component = "ah-cli",
+                operation = "session_writer",
+                "declined a {what} on a hub whose state is in PostgreSQL; answering it as a \
+                 failure so the writer does not write daemon.sqlite: {message}"
+            );
+            Err(format!(
+                "this hub keeps its state in PostgreSQL and its daemon declined the {what}: \
+                 {message}"
+            ))
+        } else {
+            Ok(message)
+        }
     }
 
     /// The closure the control socket carries: JSON request in, JSON
@@ -110,7 +169,10 @@ impl DaemonSessionWriter {
         use crate::limit_write::{
             LIMIT_WRITE_PROTOCOL_VERSION, LimitWriteReply, LimitWriteRequest, perform,
         };
-        let unsupported = |message: String| LimitWriteReply::Unsupported { message };
+        let unsupported = |message: String| match self.declined("limit write", message) {
+            Ok(message) => LimitWriteReply::Unsupported { message },
+            Err(message) => LimitWriteReply::Failed { message },
+        };
         let request: LimitWriteRequest = match serde_json::from_slice(payload) {
             Ok(request) => request,
             Err(error) => {
@@ -149,23 +211,27 @@ impl DaemonSessionWriter {
         use llm_api_proxy::session_ledger_wire::{
             LEDGER_PROTOCOL_VERSION, LedgerReply, LedgerRequest, perform,
         };
+        let unsupported = |message: String| match self.declined("ledger write", message) {
+            Ok(message) => LedgerReply::Unsupported(message),
+            Err(message) => LedgerReply::Failed { message },
+        };
         let request: LedgerRequest = match serde_json::from_slice(payload) {
             Ok(request) => request,
             Err(error) => {
-                return LedgerReply::Unsupported(format!(
+                return unsupported(format!(
                     "this daemon cannot decode the ledger write: {error}"
                 ));
             }
         };
         if request.ledger_version != LEDGER_PROTOCOL_VERSION {
-            return LedgerReply::Unsupported(format!(
+            return unsupported(format!(
                 "this daemon speaks ledger protocol {LEDGER_PROTOCOL_VERSION}, the request is \
                  version {}",
                 request.ledger_version
             ));
         }
         if !same_file(&request.database, &self.database) {
-            return LedgerReply::Unsupported(format!(
+            return unsupported(format!(
                 "this daemon owns {}, not {}",
                 self.database.display(),
                 request.database.display()
@@ -179,14 +245,17 @@ impl DaemonSessionWriter {
         }
         let manager = match self.manager().await {
             Ok(manager) => manager,
-            Err(message) => return LedgerReply::Unsupported(message),
+            Err(message) => return unsupported(message),
         };
         perform(&request, manager.database()).await
     }
 
     /// Perform the write `payload` carries.
     pub async fn perform(&self, payload: &[u8]) -> SessionWriteReply {
-        let unsupported = |message: String| SessionWriteReply::Unsupported { message };
+        let unsupported = |message: String| match self.declined("session write", message) {
+            Ok(message) => SessionWriteReply::Unsupported { message },
+            Err(message) => SessionWriteReply::Failed { message },
+        };
         let request: SessionWriteRequest = match serde_json::from_slice(payload) {
             Ok(request) => request,
             Err(error) => {
@@ -232,6 +301,15 @@ impl DaemonSessionWriter {
 
     /// The daemon's pool, opened on first use.
     async fn manager(&self) -> Result<DatabaseManager, String> {
+        // A hub's writer has its database from the start, or none: it never
+        // opens the file.
+        if self.hub {
+            return self.manager.get().cloned().ok_or_else(|| {
+                "this hub's daemon runs without its REST server, so it holds no database to \
+                 write on"
+                    .to_string()
+            });
+        }
         self.manager
             .get_or_try_init(|| async {
                 let url = format!("sqlite:{}", self.database.display());
@@ -509,6 +587,224 @@ mod tests {
             op,
         })
         .expect("encode a request")
+    }
+
+    /// FHA-M4: on a hub whose state is in PostgreSQL, the registry's writes,
+    /// a command's limit observations and the proxy's ledger are performed on
+    /// the hub's database, and no kind of write makes `daemon.sqlite`: the
+    /// file is checked after each (`specs/Auto-Daemonization.md` § "Work that
+    /// runs once per host"). A fresh writer over the same database reads the
+    /// run's end back, so it was not held in the first writer's memory.
+    /// Real PostgreSQL (`DATABASE_URL`, the cluster
+    /// `scripts/with-ephemeral-postgres.sh` starts).
+    #[tokio::test]
+    async fn on_a_postgres_hub_every_write_lands_in_postgres_and_no_file_is_made() {
+        use crate::limit_write::{
+            LIMIT_WRITE_PROTOCOL_VERSION, LimitWriteReply, LimitWriteRequest,
+        };
+        use llm_api_proxy::session_ledger_wire::{
+            LEDGER_PROTOCOL_VERSION, LedgerOp, LedgerReply, LedgerRequest,
+        };
+        let url = crate::daemon::queue_writer::test_support::postgres_hub_with_session(
+            "ses_unrelated",
+            "running",
+        )
+        .await;
+        let open_hub = || async {
+            ah_local_db::Database::open_single_owner_postgres(
+                &url,
+                &ah_local_db::PoolConfig::default(),
+            )
+            .await
+            .expect("the hub's database")
+        };
+        let hub = open_hub().await;
+        let dir = tempfile::tempdir().expect("state directory");
+        let database = dir.path().join("daemon.sqlite");
+        let writer = DaemonSessionWriter::for_hub(&database, hub.clone());
+        let no_file = |after: &str| {
+            assert!(!database.exists(), "{after} made {}", database.display());
+            assert_eq!(
+                std::fs::read_dir(dir.path()).expect("list").count(),
+                0,
+                "{after} wrote into the state directory"
+            );
+        };
+
+        // The registry.
+        let registered = writer
+            .perform(&request(
+                &database,
+                "run-pg",
+                SessionOp::RegisterRun {
+                    summary: "hub writer test".to_string(),
+                    repo_root: dir.path().to_path_buf(),
+                    agent: AgentSoftware::Acp,
+                    reviewers: Vec::new(),
+                },
+            ))
+            .await;
+        assert_eq!(registered, SessionWriteReply::Done);
+        no_file("a registry write");
+
+        // A command's limit observations.
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let windows = ah_account_limits::parse_limit_headers(
+            ah_account_limits::LimitProvider::AnthropicApi,
+            [
+                ("anthropic-ratelimit-requests-limit", "100"),
+                ("anthropic-ratelimit-requests-remaining", "42"),
+            ],
+            now_ms,
+        );
+        let account = ah_credentials::Account::new(
+            "work-hub".to_string(),
+            ah_domain_types::AgentSoftware::Claude,
+        );
+        let limit = serde_json::to_vec(&LimitWriteRequest {
+            limit_write_version: LIMIT_WRITE_PROTOCOL_VERSION,
+            database: database.clone(),
+            org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+            observations: ah_credentials::account_limits::probe_observations(
+                &account, &windows, "d", now_ms,
+            ),
+        })
+        .expect("encode");
+        assert_eq!(
+            writer.perform_limit_write(&limit).await,
+            LimitWriteReply::Done
+        );
+        no_file("a limit write");
+        let rows = ah_local_db::AccountLimitStore::for_database(&hub)
+            .latest_windows(ah_local_db::DEFAULT_TENANT_ID, None)
+            .await
+            .expect("read the windows from PostgreSQL");
+        assert!(!rows.is_empty(), "the observations are in PostgreSQL");
+
+        // The proxy's ledger, on the run's session.
+        let ledger = serde_json::to_vec(&LedgerRequest {
+            ledger_version: LEDGER_PROTOCOL_VERSION,
+            database: database.clone(),
+            session_id: "run-pg".to_string(),
+            org_id: None,
+            op: LedgerOp::GoverningDataSources,
+        })
+        .expect("encode");
+        assert_eq!(
+            writer.perform_ledger(&ledger).await,
+            LedgerReply::Sources(Vec::new())
+        );
+        no_file("a ledger write");
+
+        // The run's end, read back by another writer over the same database.
+        let ended = writer
+            .perform(&request(
+                &database,
+                "run-pg",
+                SessionOp::EndRunDormant {
+                    end: crate::run_sessions::DormantEnd::Stopped,
+                },
+            ))
+            .await;
+        assert_eq!(ended, SessionWriteReply::Done);
+        let fresh = DaemonSessionWriter::for_hub(&database, open_hub().await);
+        assert_eq!(
+            fresh.perform(&request(&database, "run-pg", SessionOp::RunStatus)).await,
+            SessionWriteReply::Status {
+                value: Some("stopped".to_string())
+            },
+            "the run's end is in PostgreSQL"
+        );
+        no_file("the whole flow, reads included");
+    }
+
+    /// FHA-M4: on a hub, every decline a writer would take as "write it
+    /// yourself" is a failure, for each kind of write, so no writer falls back
+    /// to `daemon.sqlite`. The hub's database is irrelevant to the mapping; a
+    /// SQLite one stands in for it.
+    #[tokio::test]
+    async fn on_a_postgres_hub_a_decline_is_a_failure() {
+        use crate::limit_write::{
+            LIMIT_WRITE_PROTOCOL_VERSION, LimitWriteReply, LimitWriteRequest,
+        };
+        use llm_api_proxy::session_ledger_wire::{
+            LEDGER_PROTOCOL_VERSION, LedgerOp, LedgerReply, LedgerRequest,
+        };
+        let dir = tempfile::tempdir().expect("temp dir");
+        let stand_in = ah_local_db::Database::open_sqlite_path(
+            &dir.path().join("hub-stand-in.sqlite"),
+            &ah_local_db::PoolConfig::default(),
+        )
+        .await
+        .expect("a database");
+        let database = dir.path().join("daemon.sqlite");
+        let other = dir.path().join("other.sqlite");
+        let writer = DaemonSessionWriter::for_hub(&database, stand_in);
+
+        // The registry: another database, another version, not a request.
+        for payload in [
+            request(&other, "run-x", SessionOp::RunStatus),
+            serde_json::to_vec(&SessionWriteRequest {
+                version: SESSION_WRITE_PROTOCOL_VERSION + 1,
+                ..serde_json::from_slice(&request(&database, "run-x", SessionOp::RunStatus))
+                    .expect("decode")
+            })
+            .expect("encode"),
+            b"not a request".to_vec(),
+        ] {
+            let reply = writer.perform(&payload).await;
+            assert!(
+                matches!(reply, SessionWriteReply::Failed { .. }),
+                "{reply:?}"
+            );
+        }
+        // A limit write and a ledger write naming another database.
+        let limit = serde_json::to_vec(&LimitWriteRequest {
+            limit_write_version: LIMIT_WRITE_PROTOCOL_VERSION,
+            database: other.clone(),
+            org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+            observations: Vec::new(),
+        })
+        .expect("encode");
+        let reply = writer.perform_limit_write(&limit).await;
+        assert!(matches!(reply, LimitWriteReply::Failed { .. }), "{reply:?}");
+        for (target, version) in [
+            (&other, LEDGER_PROTOCOL_VERSION),
+            (&database, LEDGER_PROTOCOL_VERSION + 1),
+        ] {
+            let ledger = serde_json::to_vec(&LedgerRequest {
+                ledger_version: version,
+                database: target.clone(),
+                session_id: "run-x".to_string(),
+                org_id: None,
+                op: LedgerOp::Hello,
+            })
+            .expect("encode");
+            let reply = writer.perform_ledger(&ledger).await;
+            assert!(matches!(reply, LedgerReply::Failed { .. }), "{reply:?}");
+        }
+        assert!(!database.exists(), "no decline made the file");
+    }
+
+    /// FHA-M4: a hub daemon running without its REST server holds no
+    /// database; it fails a write that needs one and still never opens the
+    /// file in its place.
+    #[tokio::test]
+    async fn a_hub_daemon_without_its_database_fails_writes_and_makes_no_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let database = dir.path().join("daemon.sqlite");
+        let writer = DaemonSessionWriter::for_hub_without_database(&database);
+        assert_eq!(
+            writer.perform(&request(&database, "run-y", SessionOp::Hello)).await,
+            SessionWriteReply::Done,
+            "the probe needs no database"
+        );
+        let reply = writer.perform(&request(&database, "run-y", SessionOp::RunStatus)).await;
+        assert!(
+            matches!(reply, SessionWriteReply::Failed { .. }),
+            "{reply:?}"
+        );
+        assert!(!database.exists());
     }
 
     /// A wrapper asks first whether the daemon performs session writes; the

@@ -1,0 +1,47 @@
+#+TITLE: On a PostgreSQL hub the proxy's direct account-limit sink and its cached windows reach no store
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :area: crates/llm-api-proxy/src/account_limits.rs (DaemonDatabaseSink, DaemonIngestSink)
+  :found_by: hub-ha-state (FHA-M4, SessionWrite step)
+  :owner: FHA-M4's G6 store for the account registry the account-limits view reads (hub-ha to assign)
+  :END:
+
+* Observed
+
+  On a hub whose state is in PostgreSQL (single-owner PostgreSQL mode), the
+  account-limit tables are in the hub's database, but the proxy reaches them
+  only through =daemon.sqlite=:
+
+  - With the launch's daemon-ingest coordinates (=DaemonIngestSink=), the daemon
+    commits the observations, which on a hub land in PostgreSQL. The proxy
+    reads its cached limit windows through one read-only connection to
+    =daemon.sqlite=, which holds none on a hub, so its cached windows are
+    always empty there. The read-only open creates no file.
+  - Without them (no daemon answered at launch, =DaemonDatabaseSink=, sink (a)),
+    the proxy wrote and read =daemon.sqlite= directly, creating it.
+
+* What FHA-M4 does now
+
+  The SessionWrite step (=specs/Auto-Daemonization.md= § "Work that runs once
+  per host") makes sink (a) refuse on a hub. It records nothing, reads no
+  cached windows, says why once per process at warn, and never fails or
+  delays the proxy's request. It creates no file. The limit writes that come
+  through the daemon (=limit_write=, the session-write request) are
+  performed on the hub's database.
+
+* Expected
+
+  On a hub, the proxy's cached windows come from the hub's database, through
+  the daemon like its writes, and sink (a)'s observations are kept rather
+  than dropped, for example by queueing them until the daemon answers.
+
+* Fix options
+
+  - A forwarded read of the latest windows on the control socket, as the
+    queue's forwarded =read= does for the notification queue.
+  - The proxy reads the hub database's account-limit store directly on a
+    hub. It would need the hub's database URL, which the proxy does not
+    otherwise hold.

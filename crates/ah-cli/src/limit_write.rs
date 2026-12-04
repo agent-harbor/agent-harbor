@@ -122,6 +122,25 @@ pub async fn record_observations_via(
     org_id: &str,
     observations: &[WindowObservation],
 ) -> Result<()> {
+    record_observations_within(
+        route,
+        database,
+        org_id,
+        observations,
+        HUB_LIMIT_WRITE_DEADLINE,
+    )
+    .await
+}
+
+/// [`record_observations_via`] with the retry deadline on a hub given (tests:
+/// shorter).
+async fn record_observations_within(
+    route: &SessionWriteRoute,
+    database: &Path,
+    org_id: &str,
+    observations: &[WindowObservation],
+    hub_deadline: std::time::Duration,
+) -> Result<()> {
     if observations.is_empty() {
         return Ok(());
     }
@@ -132,6 +151,13 @@ pub async fn record_observations_via(
         observations: observations.to_vec(),
     })
     .context("encode the limit observations")?;
+    // FHA-M4: on a hub whose state is in PostgreSQL (or where the marker
+    // cannot be used) the file holds none of the observations: the daemon is
+    // retried, and the file is never written (`specs/Auto-Daemonization.md`
+    // § "Work that runs once per host").
+    if let Some(why) = crate::run_sessions::hub_reason(database) {
+        return record_on_hub(route, payload, &why, hub_deadline).await;
+    }
     match route.exchange(payload, Some(LIMIT_WRITE_DEADLINE)).await {
         Ok(value) => match serde_json::from_value::<LimitWriteReply>(value) {
             Ok(LimitWriteReply::Done) => return Ok(()),
@@ -163,6 +189,57 @@ pub async fn record_observations_via(
         ),
     }
     record_directly(database, org_id, observations).await
+}
+
+/// How long a limit write on a hub retries a daemon that does not perform it.
+const HUB_LIMIT_WRITE_DEADLINE: std::time::Duration = crate::session_write::SESSION_WRITE_DEADLINE;
+
+/// [`record_observations_via`] on a hub: the daemon, retried with backoff
+/// (1 s doubling to 30 s) until `deadline`, and never the file.
+async fn record_on_hub(
+    route: &SessionWriteRoute,
+    payload: Vec<u8>,
+    why: &str,
+    deadline: std::time::Duration,
+) -> Result<()> {
+    let started = std::time::Instant::now();
+    let mut pause = std::time::Duration::from_secs(1);
+    let mut said = false;
+    loop {
+        match route.exchange(payload.clone(), Some(LIMIT_WRITE_DEADLINE)).await {
+            Ok(value) => match serde_json::from_value::<LimitWriteReply>(value) {
+                Ok(LimitWriteReply::Done) => return Ok(()),
+                Ok(LimitWriteReply::Failed { message }) => return Err(anyhow!(message)),
+                Ok(LimitWriteReply::Unsupported { .. }) | Err(_) => {}
+            },
+            Err(Exchange::TimedOut(bound)) => {
+                return Err(anyhow!(
+                    "the daemon did not record the limit observations within {}s; not retried \
+                     from this process",
+                    bound.as_secs()
+                ));
+            }
+            Err(Exchange::Unavailable(_)) => {}
+        }
+        if !said {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "limit_write",
+                "no daemon records the limit observations, and {why}; retrying for up to \
+                 {deadline:?} rather than writing daemon.sqlite"
+            );
+            said = true;
+        }
+        let left = deadline.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Err(anyhow!(
+                "no daemon recorded the limit observations within {deadline:?}, and {why}, so \
+                 they are not written to daemon.sqlite"
+            ));
+        }
+        tokio::time::sleep(pause.min(left)).await;
+        pause = (pause * 2).min(std::time::Duration::from_secs(30));
+    }
 }
 
 /// Record the observations in this process (opening, and migrating, the
@@ -235,6 +312,31 @@ mod tests {
         assert_eq!(decoded.observations.len(), 1);
         assert!(!is_limit_write_payload(br#"{"version":1,"run_id":"r"}"#));
         assert!(!is_limit_write_payload(br#"{"ledger_version":1}"#));
+    }
+
+    /// FHA-M4: on a hub whose state is in PostgreSQL, with no daemon, the
+    /// command retries until its deadline and fails, and never writes the
+    /// file (`specs/Auto-Daemonization.md` § "Work that runs once per host").
+    #[tokio::test]
+    async fn on_a_hub_with_no_daemon_the_command_never_writes_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon.sqlite");
+        ah_notification_routing::queue_location::write_postgres(&path, "hub-test")
+            .expect("the hub's marker");
+        let route = SessionWriteRoute::new(&path, dir.path().join("server.pid"));
+        let deadline = std::time::Duration::from_secs(2);
+        let started = std::time::Instant::now();
+        let outcome = record_observations_within(
+            &route,
+            &path,
+            ah_local_db::DEFAULT_TENANT_ID,
+            &[observation()],
+            deadline,
+        )
+        .await;
+        assert!(outcome.is_err(), "no daemon recorded them: {outcome:?}");
+        assert!(started.elapsed() >= deadline, "retried until the deadline");
+        assert!(!path.exists(), "the command wrote {}", path.display());
     }
 
     /// With no daemon the command writes the file itself, creating it.

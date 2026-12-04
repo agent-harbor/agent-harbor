@@ -267,6 +267,31 @@ impl LedgerDatabase {
         match self {
             Self::Open(database) => Ok(database),
             Self::OnFirstUse { path, cell } => {
+                // FHA-M4: on a hub whose state is in PostgreSQL the file holds
+                // no session row; no daemon answering is a failure here, said
+                // once per process, and the file is never created
+                // (`specs/Auto-Daemonization.md` § "Work that runs once per
+                // host"). Not retried: the proxy's requests must not wait.
+                if let Some(why) =
+                    ah_notification_routing::queue_location::writer_hub_reason(path, |name| {
+                        std::env::var(name).ok()
+                    })
+                {
+                    static SAID: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        tracing::warn!(
+                            "no daemon performs the session-account ledger's writes, and {why}; \
+                             they fail rather than write {}",
+                            path.display()
+                        );
+                    }
+                    anyhow::bail!(
+                        "no daemon performs the session-account ledger's write, and {why}, so it \
+                         is not written to {}",
+                        path.display()
+                    );
+                }
                 cell.get_or_try_init(|| async {
                     // At most two connections, none kept while idle: the
                     // proxy runs for hours and writes here a few times.
@@ -585,6 +610,33 @@ pub fn unix_now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FHA-M4: on a hub whose state is in PostgreSQL, with no daemon
+    /// performing the ledger's writes, a ledger operation fails at once and
+    /// never creates `daemon.sqlite`.
+    #[tokio::test]
+    async fn on_a_hub_with_no_daemon_the_ledger_fails_and_makes_no_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon.sqlite");
+        ah_notification_routing::queue_location::write_postgres(&path, "hub-test")
+            .expect("the hub's marker");
+        let ledger = SessionAccountLedger::open(&SessionAccountBinding {
+            session_id: Some("ses-hub".to_string()),
+            database: Some(path.clone()),
+            ..SessionAccountBinding::default()
+        })
+        .await
+        .expect("open")
+        .expect("a ledger");
+        let started = std::time::Instant::now();
+        assert!(ledger.governing_data_sources().await.is_err());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "the ledger did not wait: {:?}",
+            started.elapsed()
+        );
+        assert!(!path.exists(), "the ledger made {}", path.display());
+    }
 
     #[test]
     fn hold_limits_follow_the_calibration() {

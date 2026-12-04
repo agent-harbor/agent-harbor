@@ -29,7 +29,7 @@ use ah_local_db::{Database, PoolConfig};
 /// PostgreSQL URL of the hub's own database, for example
 /// `postgresql:///ah?host=/run/postgresql&user=ah` (the local socket with peer
 /// authentication, which the NixOS appliance uses).
-pub const HUB_POSTGRES_URL_ENV: &str = "AH_HUB_POSTGRES_URL";
+pub use ah_domain_types::hub_mode::HUB_POSTGRES_URL_ENV;
 
 /// A refusal to resolve the hub's database. Always fatal at startup: a hub that
 /// was asked for PostgreSQL must never come up on SQLite instead.
@@ -67,6 +67,11 @@ impl HubDatabase {
         lookup: impl Fn(&str) -> Option<String>,
         sqlite_path: PathBuf,
     ) -> Result<Self, HubDatabaseError> {
+        // The one predicate a writer with no daemon asks too
+        // (`ah_domain_types::hub_mode`), so the two cannot disagree.
+        if !ah_domain_types::hub_mode::selects_single_owner_postgres(&lookup) {
+            return Ok(Self::Sqlite { path: sqlite_path });
+        }
         match lookup(HUB_POSTGRES_URL_ENV) {
             None => Ok(Self::Sqlite { path: sqlite_path }),
             Some(raw) => {
