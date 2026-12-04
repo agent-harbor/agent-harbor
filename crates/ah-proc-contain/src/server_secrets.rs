@@ -96,6 +96,18 @@ pub const SERVER_SECRET_ENV_VARS: &[&str] = &[
     "WORDPRESS_COM_ACCESS_TOKEN",
     "XERO_ACCESS_TOKEN",
     "X_ACCESS_TOKEN",
+    // ah-cloud-vm's AWS credential chain (277a4fd006): the container
+    // credentials endpoint's token. The hub reads it through `var` and no
+    // child of it inherits it: the fleet hub does not run on ECS. An
+    // ECS-hosted hub whose `ah vm` children resolve container credentials
+    // would need this revisited.
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    // The semantic index's example embedding API key variable (5715a57e78).
+    "EMBEDDINGS_TOKEN",
+    // MiniMax Code's credentials (1f387830a4): its launches never inherit them
+    // (ah-agents `minimax_code` STRIPPED_ENV); the vault hands the key over.
+    "MAVIS_ACCESS_TOKEN",
+    "MCODE_PROVIDER_API_KEY",
 ];
 
 /// Names that look secret and are left to the child, each with the reason. For
@@ -260,9 +272,18 @@ pub const CHILD_NEEDS_ENV_VARS: &[(&str, &str)] = &[
         "ah vm reaches its harness with it",
     ),
     ("AWS_ACCESS_KEY_ID", "ah vm provisions with it"),
+    (
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        "ah vm provisions with it",
+    ),
+    (
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        "ah vm provisions with it",
+    ),
     ("AWS_SECRET_ACCESS_KEY", "ah vm provisions with it"),
     ("AWS_SESSION_TOKEN", "ah vm provisions with it"),
     ("AWS_SHARED_CREDENTIALS_FILE", "ah vm provisions with it"),
+    ("AWS_WEB_IDENTITY_TOKEN_FILE", "ah vm provisions with it"),
     ("AZURE_ACCESS_TOKEN", "ah vm provisions with it"),
     ("DIGITALOCEAN_TOKEN", "ah vm provisions with it"),
     ("DO_TOKEN", "ah vm provisions with it"),
@@ -742,6 +763,38 @@ mod tests {
     use ah_process_output::ReliableOutput as _;
     use std::collections::BTreeSet;
     use std::path::Path;
+
+    /// Outside a server (no snapshot taken: [`TAKEN`] is unset), [`var`] and
+    /// [`var_os`] read the process environment as [`std::env::var`] does. A
+    /// CLI run or an agent launch that reads a server secret through them
+    /// (MiniMax Code's key, the AWS credential chain, `ah credentials aws`)
+    /// sees what the operator exported.
+    #[test]
+    #[serial_test::serial(env)]
+    fn outside_a_server_var_reads_the_environment() {
+        let name = "MCODE_PROVIDER_API_KEY";
+        assert!(
+            TAKEN.get().is_none(),
+            "premise: this process took no snapshot"
+        );
+        assert!(is_server_secret(name), "premise: {name} is a server secret");
+        let previous = std::env::var_os(name);
+        // SAFETY: `serial(env)`; restored below.
+        unsafe { std::env::set_var(name, "exported-by-the-operator") };
+        let (read, read_os) = (var(name), var_os(name));
+        // SAFETY: as above.
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+        assert_eq!(read.as_deref(), Ok("exported-by-the-operator"));
+        assert_eq!(
+            read_os.as_deref(),
+            Some(std::ffi::OsStr::new("exported-by-the-operator"))
+        );
+    }
 
     /// [`allow_list_std`] removes a variable the allow-list refuses as its
     /// own removal, visible in the built command, and leaves an allowed one
