@@ -91,6 +91,19 @@
   the caller has not selected") are about binding and membership, not about
   where the organization comes from; none is a duplicate.
 
+  2026-12-04 (spec-review batch r16d002, cluster review-methodology-and-primers):
+  a second review read the same contradiction from the platform side, where
+  the commercial identity contract takes the opposite position to this
+  repository's ACP text. platform =specs/Enterprise-Control-Plane.md= § 1.2
+  "Epoch enforcement contract" at platform =065454c=: human session / API
+  tokens "embed =(principal_id, access_epoch)= and **never a =tenant_id=
+  claim**", and =specs/Platform-Threat-Model.md= AC-3: "the session/JWT
+  identifies the **user only**". An independent checker upheld it (kind
+  =contradiction=, severity =medium=). The same review's epoch concern is
+  settled by § 1.2's exact-match rule; the two summaries that restated it
+  differently now point to § 1.2 (platform =1adaefb=). Campaign question
+  Q-310 holds the decision.
+
 * Suggested direction
 
   The choice of rule is the owner's. If the index is kept, ACP and Bearer
