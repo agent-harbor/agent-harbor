@@ -80,9 +80,9 @@ fn answer_timeout(request: &DaemonChannelRequest) -> Duration {
         | DaemonChannelRequest::Files { .. }
         | DaemonChannelRequest::FileMetadata { .. }
         | DaemonChannelRequest::FileDiff { .. } => DAEMON_PANEL_ANSWER_TIMEOUT,
-        DaemonChannelRequest::ClaimItem { .. } | DaemonChannelRequest::ReleaseClaim { .. } => {
-            DAEMON_CLAIM_ANSWER_TIMEOUT
-        }
+        DaemonChannelRequest::ClaimItem { .. }
+        | DaemonChannelRequest::ReleaseClaim { .. }
+        | DaemonChannelRequest::StopManager { .. } => DAEMON_CLAIM_ANSWER_TIMEOUT,
         _ => DAEMON_ANSWER_TIMEOUT,
     }
 }
@@ -224,6 +224,18 @@ pub enum DaemonChannelRequest {
         item_id: String,
         claimant: String,
     },
+    /// The user stops the Manager's activity on the item `item_id` of the
+    /// session, answered by its origin as its own `POST
+    /// /api/v1/inbox/items/{itemId}/stop-manager` answers a local caller
+    /// (specs/REST-Service/API.md § Stop the Manager's activity on an
+    /// item): the origin, which holds the item's claims, ends the Manager's
+    /// claim and keeps the item for the operator, and never relays it
+    /// further. It gets the short [`DAEMON_CLAIM_ANSWER_TIMEOUT`].
+    StopManager {
+        id: String,
+        session_id: String,
+        item_id: String,
+    },
 }
 
 impl DaemonChannelRequest {
@@ -245,7 +257,8 @@ impl DaemonChannelRequest {
             | Self::ManagerDecision { session_id, .. }
             | Self::ViewerIntent { session_id, .. }
             | Self::ClaimItem { session_id, .. }
-            | Self::ReleaseClaim { session_id, .. } => Some(session_id),
+            | Self::ReleaseClaim { session_id, .. }
+            | Self::StopManager { session_id, .. } => Some(session_id),
             Self::AttachInput { .. } | Self::AttachClose { .. } => None,
         }
     }
@@ -676,6 +689,24 @@ impl DaemonChannels {
             session_id: session_id.to_string(),
             item_id: item_id.to_string(),
             claimant: claimant.to_string(),
+        })
+        .await
+    }
+
+    /// Ask `device_id` to stop the Manager's activity on the item `item_id`
+    /// of its session `session_id`, as its own `POST
+    /// /api/v1/inbox/items/{itemId}/stop-manager` would.
+    pub async fn request_stop_manager(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        item_id: &str,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::StopManager {
+            id,
+            session_id: session_id.to_string(),
+            item_id: item_id.to_string(),
         })
         .await
     }
@@ -1240,6 +1271,30 @@ mod tests {
                 request
             );
         }
+    }
+
+    /// FM25 S7: the `stopManager` request kind carries the session and the
+    /// item under the spec's field names, round-trips and gets the short
+    /// claim answer timeout.
+    #[test]
+    fn the_stop_manager_request_round_trips_with_the_spec_field_names() {
+        let request = DaemonChannelRequest::StopManager {
+            id: "r".into(),
+            session_id: "s".into(),
+            item_id: "s@1793826000000".into(),
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"kind": "stopManager", "id": "r", "sessionId": "s",
+                "itemId": "s@1793826000000"})
+        );
+        assert_eq!(request.session_id(), Some("s"));
+        assert_eq!(answer_timeout(&request), DAEMON_CLAIM_ANSWER_TIMEOUT);
+        assert_eq!(
+            serde_json::from_value::<DaemonChannelRequest>(json).unwrap(),
+            request
+        );
     }
 
     #[tokio::test]

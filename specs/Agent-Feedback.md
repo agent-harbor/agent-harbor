@@ -990,7 +990,8 @@ text) needs no fork.
 **Delivery on the originating channel.** Creation records the request's
 origin: the channel its task arrived on, copied from the task (or given
 explicitly as `origin`). A request with neither is refused, never defaulted.
-The server then delivers the request on that channel — in full when the
+When the request is published (at creation, or after its staged content is
+uploaded; §2 below) the server delivers it on that channel — in full when the
 channel has every capability the request needs, otherwise as an announcement
 that names what is missing and links to a surface that serves the request
 (the WebUI / Agent Harbor app task page) — and records the delivery on the
@@ -1190,6 +1191,18 @@ Content-Type: <mime>
 server creates parent directories as needed. `PUT` is idempotent and
 fully replaces the file.
 
+**Content is sealed when the request is published.** A request created with
+`"staged": true` is neither delivered nor answerable until
+`POST /api/v1/tasks/{tid}/feedback/{fid}/publish`; its content can be uploaded
+and deleted only while it is staged. A request created without it is published
+at creation. Publishing records a manifest of the content (each path with its
+SHA-256, and a digest over the manifest), then delivers the request. From then
+on `PUT` and `DELETE` of its content are refused with `409`
+`feedback_content_sealed`, and the server serves only files that match the
+manifest, so content changed on disk in filesystem-direct mode is refused, not
+shown. A response records the manifest digest it answered. To change what the
+person sees, the agent withdraws the request and creates a new one.
+
 ```
 GET    /api/v1/tasks/{tid}/feedback/{fid}/content/             # 200, lists files (JSON) when Accept: application/json; otherwise serves index.html
 GET    /api/v1/tasks/{tid}/feedback/{fid}/content/{path}        # 200, serves file with CSP
@@ -1334,11 +1347,13 @@ if 'sidebar' in result['selectedOptions']:
 
 ### Both SDKs share these behaviors
 
-1. They create the request via `POST .../feedback`, capturing the id.
+1. They create the request via `POST .../feedback`, capturing the id. If
+   `contentDir` is set, they create it staged (`"staged": true`).
 2. If `contentDir` is set, they walk the directory and upload each file
    via `PUT .../content/{rel_path}` in parallel (4-way concurrency by
-   default). Filesystem-direct mode is detected via a server capability
-   probe and skips the upload.
+   default), then publish the request (`POST .../feedback/{fid}/publish`).
+   Filesystem-direct mode is detected via a server capability probe and
+   skips the upload, not the publish.
 3. They wait for the response — SSE if the SDK has an event bus
    subscription, otherwise polling at 2 s intervals.
 4. They convert the JSON response to the language-native shape (e.g.
@@ -1387,7 +1402,7 @@ durable audit trail; the database row is the index.
 ** 2026-05-12T10:00:00Z  Request fb-01HVZ6...
    Type: options
    Question: Which dashboard layout should we implement?
-   Content: .ah/feedback/{tid}/fb-01HVZ6.../
+   Content: .ah/feedback/{tid}/fb-01HVZ6.../ (manifest sha256:4c1e…)
 ** 2026-05-12T10:05:00Z  Response by user@acme.dev
    selectedOptions: [sidebar]
    Comment: Looks good, ship it.

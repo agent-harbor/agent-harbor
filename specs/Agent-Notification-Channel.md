@@ -1971,10 +1971,11 @@ for the same reason `AH_TENANT_ID` has no flag.
 `AH_SUPERVISOR_SESSION_ID` used to answer two questions, and for a reviewer
 they have different answers:
 
-- _who launched me?_ — the **direct parent**: the session a blocker message is
-  addressed to and the first entry of the sub-session's `parent_session_ids`.
-  For a reviewer that is its review run's node (for example the
-  `m6-supervisor.security` run), not the agent that ran `ah review`.
+- _who launched me?_ — the **direct parent**: the first entry of the
+  sub-session's `parent_session_ids`. For a reviewer that is its review run's
+  node (for example the `m6-supervisor.security` run), not the agent that ran
+  `ah review`. A blocker message goes to the direct parent unless it is such a
+  node ([Sub-Session-Reporting.md § Which launches are sub-session launches](Sub-Session-Reporting.md#which-launches-are-sub-session-launches)).
 - _whose monitor is waiting for my events?_ — the **notification recipient**:
   the outermost session with an `ah agent monitor` attached. For a reviewer
   that is the agent that ran `ah review`, carried in the launch envelope.
@@ -1985,11 +1986,11 @@ monitor reads — and the two `launched_sub_session_notifications` reviewer cell
 failed. Exporting the notification recipient under the shared name instead
 would have broken the other meaning, so the variable is split:
 
-| Variable                   | Meaning                                                                 | Set by                                                                                                                                                  | Inherited by a further launch                                                     |
-| -------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| `AH_PARENT_SESSION_ID`     | the direct parent: blocker messages, the endpoint's message recipient   | sub-session reporting, per launch, from the resolved `parent_session_ids[0]`, through the agent's command environment so the sandbox allowlist keeps it | no — every sub-session launch sets its own                                        |
-| `AH_NOTIFY_SESSION_ID`     | the notification recipient (paired with `AH_SUPERVISOR_DAEMON_DB_PATH`) | the component that displaces `AH_SESSION_ID` (`supervisor_channel_env_for_children`) or declares it (`ah review`'s envelope)                            | yes, unchanged — the first exporter wins unless a launch explicitly re-targets it |
-| `AH_SUPERVISOR_SESSION_ID` | **deprecated alias of `AH_NOTIFY_SESSION_ID`**                          | exported beside it with the same value, for binaries that predate the split                                                                             | as `AH_NOTIFY_SESSION_ID`                                                         |
+| Variable                   | Meaning                                                                 | Set by                                                                                                                                                | Inherited by a further launch                                                     |
+| -------------------------- | ----------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `AH_PARENT_SESSION_ID`     | the blocker recipient: the endpoint's message recipient                 | sub-session reporting, per launch, by the rule of Sub-Session-Reporting.md, through the agent's command environment so the sandbox allowlist keeps it | no — every sub-session launch sets its own                                        |
+| `AH_NOTIFY_SESSION_ID`     | the notification recipient (paired with `AH_SUPERVISOR_DAEMON_DB_PATH`) | the component that displaces `AH_SESSION_ID` (`supervisor_channel_env_for_children`) or declares it (`ah review`'s envelope)                          | yes, unchanged — the first exporter wins unless a launch explicitly re-targets it |
+| `AH_SUPERVISOR_SESSION_ID` | **deprecated alias of `AH_NOTIFY_SESSION_ID`**                          | exported beside it with the same value, for binaries that predate the split                                                                           | as `AH_NOTIFY_SESSION_ID`                                                         |
 
 Readers resolve the recipient from `AH_NOTIFY_SESSION_ID`, then the alias, then
 `AH_SESSION_ID`, then the run's own registration. Nothing reads the alias as the
