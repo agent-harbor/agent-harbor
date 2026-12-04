@@ -403,3 +403,6 @@ turns the new files into review bundles afterwards.
 - 2026-12-04 — Q-1326: the Partner liability cap counts every commission earned, however settled.
 - 2026-12-04 — Q-1327: commission on a prepaid annual sale is earned a twelfth per month of service.
 - 2026-12-04 — Q-1328: at a Partner's exit customers migrate only by their own choice, via a per-customer token.
+- 2026-12-04 — Q-1322: away-work remedies are verified only by a real fall in the share; other clears are `inconclusive`.
+- 2026-12-04 — Q-1329: the first error of a new aggregation key in an hour is reported at once (after a short random delay).
+- 2026-12-04 — Q-1331: D6 (source posture) stays open; the source-posture pages stay held and `5f0cebc`'s Partner Program text is reverted.

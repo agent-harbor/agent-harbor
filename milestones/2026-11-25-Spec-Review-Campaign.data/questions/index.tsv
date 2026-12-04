@@ -625,16 +625,16 @@ Q-1318	nim-shm-gset, nim-shm-lease	inbox/d116.md Q-d116-1	must every park on the
 Q-1319	nim-shm-gset, nim-shm-lease	inbox/d116.md Q-d116-2	the ring's dead-producer ticket — the three points already open in the 2026-11-16 record	answered	needs-operator	2026-12-04	2026-12-04
 Q-1320	agent-harbor	inbox/d118.md Q-d118-1	On a workspace's index page opened by a counter link, which workspace does the breadcrumb show: the page's, or the selected one?	answered	needs-operator	2026-12-04	2026-12-04
 Q-1321	agent-harbor	inbox/d118.md Q-d118-2	Where does the inbox explanation strip go when the operator arrives through Next: the status bar from 1536 px, under the header, or nowhere in the bar?	answered	needs-operator	2026-12-04	2026-12-04
-Q-1322	agent-harbor	inbox/d118.md Q-d118-3	When is an away-work remedy verified: when the away condition clears, or only when the unused away capacity actually fell?	open	needs-operator	2026-12-04	
+Q-1322	agent-harbor	inbox/d118.md Q-d118-3	When is an away-work remedy verified: when the away condition clears, or only when the unused away capacity actually fell?	answered	needs-operator	2026-12-04	2026-12-04
 Q-1323	agent-harbor	inbox/d118.md Q-d118-4	With several people answering a workspace's items, does a person count toward operator supply for items they may not answer? (Fleet-Balance Open Question 5)	answered	needs-operator	2026-12-04	2026-12-04
 Q-1324	agent-harbor, platform	inbox/d119.md Q1	Do VCS activity metrics ignore the user's global Git attributes, so two machines always agree?	answered	needs-operator	2026-12-04	2026-12-04
 Q-1325	agent-harbor, platform	inbox/d119.md Q2	Which exchange rate tests the pricing floor of a non-USD Bundled Offering?	answered	needs-operator	2026-12-04	2026-12-04
 Q-1326	agent-harbor, platform	inbox/d119.md Q3	Does a Commission retained by netting count toward the liability cap?	answered	needs-operator	2026-12-04	2026-12-04
 Q-1327	agent-harbor, platform	inbox/d119.md Q4	In which billing period does a prepaid-year seat's Commission Base fall?	answered	needs-operator	2026-12-04	2026-12-04
 Q-1328	agent-harbor, platform	inbox/d119.md Q5	At termination, does a Resold Partner hand over its customer mapping, or does each customer choose?	answered	needs-operator	2026-12-04	2026-12-04
-Q-1329	agent-harbor, platform	inbox/d120.md d120-Q1	does "shortly" in BI-AREQ1 accept a first report up to about 70 minutes after the first breakage?	open	needs-operator		
-Q-1330	agent-harbor, platform	inbox/d120.md d120-Q2	what may a shared office IP cost its users at sign-in?	open	needs-operator		
-Q-1331	agent-harbor, platform	inbox/d120.md d120-Q3	is the source posture (D6) already decided as AGPL-3.0-only?	open	needs-operator		
+Q-1329	agent-harbor, platform	inbox/d120.md d120-Q1	does "shortly" in BI-AREQ1 accept a first report up to about 70 minutes after the first breakage?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1330	agent-harbor, platform	inbox/d120.md d120-Q2	what may a shared office IP cost its users at sign-in?	open	needs-operator	2026-12-04	
+Q-1331	agent-harbor, platform	inbox/d120.md d120-Q3	is the source posture (D6) already decided as AGPL-3.0-only?	answered	needs-operator	2026-12-04	2026-12-04
 Q-1332	agent-harbor, platform	inbox/d120.md d120-Q4	is the $15 Enterprise tier bought self-serve, or through sales?	open	needs-operator		
 Q-1333	agent-harbor, platform	inbox/d120.md d120-Q5	what does an explicitly requested team the caller no longer belongs to resolve to?	open	needs-operator		
 Q-1334	agent-harbor, platform	inbox/d120.md d120-Q6	must a security-relevant vault audit row commit with the vault write?	open	needs-operator		
