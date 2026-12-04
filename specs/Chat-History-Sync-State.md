@@ -80,8 +80,11 @@ The `chat_backfill_cursors` table (§3.3 of the domain spec) was designed
 as a cursor (`high_watermark_conv_id`, `oldest_backfilled_conv_id`). The
 CLI writes those columns after every chunk (`record_backfill_sweep_success`)
 but nothing reads them to choose what to fetch. §6.6 already explains why
-a position in the listing cannot be the resume state: the listing is
-ordered by last activity and reorders whenever the user chats.
+a position in the listing cannot be the resume state of the listing's
+front: the listing is ordered by last activity and reorders whenever the
+user chats. Conversations nobody touches keep their relative order, so a
+full listing cut by the provider's cap resumes its tail from where it
+stopped (§5.4).
 
 ## 2. Goals and Non-Goals
 
@@ -473,6 +476,9 @@ CREATE TABLE IF NOT EXISTS chat_sync_accounts (
     last_listing_completed_at   TEXT,          -- the last complete listing (§5.4)
     last_complete_listing_count INTEGER,       -- how many conversations it returned
     listing_trusted             INTEGER NOT NULL DEFAULT 1, -- 0 after an order violation (§5.3)
+    -- §5.4: a full listing stopped at the provider's cap, until a run reaches its end.
+    scan_generation_started_at  TEXT,          -- when its first run started; NULL when none is open
+    scan_continuation           TEXT,          -- where it stopped: Grok's page token, ChatGPT's listing (default or archived) and offset
     PRIMARY KEY (provider, account_key, account_context)
 ) WITHOUT ROWID;
 
@@ -841,12 +847,39 @@ A listing is **complete** when it reached the end of the account
 context's index without a throttle stop, a time-budget stop, a shift
 (§5.3) or a page listing:
 
-| Provider | The end                                                                                                                                                                                                                                     |
-| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| ChatGPT  | Both the default and the archived listing reached `offset >= total` (when `total` is given) or an empty page. A short page alone is not the end (the page size is the server's). Hitting the host's offset cap (5000 today) is not complete |
-| Claude   | Every organization's `chat_conversations` request answered with a list                                                                                                                                                                      |
-| Grok     | A page without `nextPageToken`. Hitting the host's page cap (25 today) is not complete                                                                                                                                                      |
-| Gemini   | `MaZiqc` answered and was followed to a page without a next token (or one that added nothing new). A sidebar-only listing is never complete                                                                                                 |
+| Provider | The end                                                                                                                                                                                                                                                                               |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ChatGPT  | Both the default and the archived listing reached `offset >= total` (when `total` is given) or an empty page. A short page alone is not the end (the page size is the server's). Hitting the host's offset cap (5000 today) is not the end: the scan generation resumes there (below) |
+| Claude   | Every organization's `chat_conversations` request answered with a list                                                                                                                                                                                                                |
+| Grok     | A page without `nextPageToken`. Hitting the host's page cap (25 today) is not the end: the scan generation resumes there (below)                                                                                                                                                      |
+| Gemini   | `MaZiqc` answered and was followed to a page without a next token (or one that added nothing new). A sidebar-only listing is never complete                                                                                                                                           |
+
+**A listing cut by the provider's cap.** A full listing that stops at the
+provider's cap keeps its continuation (Grok's page token, ChatGPT's
+offset) and its scan generation in `chat_sync_accounts`; the next run
+lists the front as usual and then resumes the generation where it
+stopped. The generation is complete only when it reaches a page that
+ends the listing; until then no conversation is inferred deleted and `W`
+does not move. A continuation the provider no longer accepts restarts
+the generation from the front. The continuation is committed with each
+page the generation lists, so a run that is killed, throttled or out of
+time resumes from its last committed page. Resuming is sound because
+conversations nobody touches keep their relative order: a conversation
+that moved meanwhile moved to the front, which every run lists, and a
+ChatGPT resumption checks the one-item overlap of §5.3 like any other
+page, a shift there restarting the generation from the front. A
+generation's complete listing is the union of its runs: it started when
+its first run started, and it listed what any of its runs listed, which
+is what the rules below read as "this listing".
+
+While a generation is open, a run's front listing stops by the early-stop
+rule of §5.2 with the earlier of `W` and the generation's start time `G`
+standing for `W` (`G` alone when `W` is NULL), whatever the due complete
+listing would otherwise require: by the argument of §5.2, every conversation changed
+since `G` is above the stop page, and every other one keeps its place
+behind the continuation. The run then resumes the generation, which
+gets the provider's cap of its own.
+☐ Not implemented: [a capped full listing restarts from the front every run](../issues/2026-12-04-a-full-listing-cut-by-the-providers-cap-restarts-from-the-front-so-the-tail-is-never-listed.org).
 
 Only a complete listing:
 
@@ -952,12 +985,12 @@ What the host does today (`backfill.ts`, `adapters/gemini/`), and what
 that means for the early stop. Rows marked "live check" are assumptions
 the code does not establish; HBR6 confirms them on real accounts (§10).
 
-| Provider | Listing request                                                                                                                                                | Pagination                                                                                                                                                                                                                       | Order                                                                                                     | Update time                                             | Created time                                     | Archived                                                                  | Read                                                                                                                                                          | Early stop                                                                |
-| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
-| ChatGPT  | `/backend-api/conversations?offset=&limit=100&order=updated` per account context (`ChatGPT-Account-Id`), then the same with `&is_archived=true`                | offset, one item back (§5.3); ends at an empty page, at `offset + n >= total`, or at a page holding only the overlap item; offset capped at 5000 per listing. `total` is the count only on the last page (live check 2026-10-22) | `update_time` descending, confirmed (live check 2026-10-22, §10 question 3)                               | `update_time` (epoch seconds)                           | `create_time`                                    | only by which listing returned it; the items carry no flag the host reads | `/backend-api/conversation/{id}` under the listing's context; one retry per other context on 404                                                              | yes, with the watermark (§5.2) and the shift check (§5.3)                 |
-| Claude   | `/api/bootstrap` (email), `/api/organizations`, then `/api/organizations/{org}/chat_conversations` once per organization                                       | none: one request per organization returns the whole list; that it is not capped is **not** confirmed (§10, question 4)                                                                                                          | not relied on                                                                                             | `updated_at`                                            | `created_at`                                     | none                                                                      | `…/chat_conversations/{id}?tree=True&rendering_mode=messages&render_all_tools=true`, then without the options if that fails                                   | no: every listing is complete and costs 2 + organizations requests        |
-| Grok     | `/rest/app-chat/conversations?pageSize=100[&pageToken=]`                                                                                                       | `nextPageToken`; at most 60 a page (the server's; `pageSize=100` is not honoured, live check 2026-10-22); capped at 25 pages, so at most 1500 conversations a listing; **today also stopped at the chunk limit** (§1, item 8)    | `modifyTime` descending, confirmed (live check 2026-10-22, §10 question 3); `createTime` is not monotonic | `modifyTime`                                            | `createTime`                                     | none                                                                      | `…/{id}/response-node?includeThreads=true`, then `POST …/{id}/load-responses`; a read is complete only when both answer; no response nodes is an `empty` read | yes, with the watermark; no shift check (token paging)                    |
-| Gemini   | the sidebar (scrolled, no times) merged with `MaZiqc` (`batchexecute`, 100 rows a page, filter `[0, null, 1]`); RPC-only rows are appended after the sidebar's | `MaZiqc` next-page token, at most 50 pages; **today also stopped at the chunk limit** (§1, item 8); the sidebar scroll is bounded                                                                                                | the merged list is the sidebar's order followed by RPC-only rows, so it is **not** sorted by time         | `MaZiqc` row index 5, when `MaZiqc` answered; else none | none in the listing (the read's oldest exchange) | none                                                                      | `hNvQHb` (`batchexecute`, paged), else the rendered page (no source capture); not retried or throttle-stopped by the paced queue, only spaced                 | no: every run lists in full; a listing without `MaZiqc` times uses §5.6.1 |
+| Provider | Listing request                                                                                                                                                | Pagination                                                                                                                                                                                                                                                                          | Order                                                                                                     | Update time                                             | Created time                                     | Archived                                                                  | Read                                                                                                                                                          | Early stop                                                                |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| ChatGPT  | `/backend-api/conversations?offset=&limit=100&order=updated` per account context (`ChatGPT-Account-Id`), then the same with `&is_archived=true`                | offset, one item back (§5.3); ends at an empty page, at `offset + n >= total`, or at a page holding only the overlap item; offset capped at 5000 per run, a capped full listing resuming in the next run (§5.4). `total` is the count only on the last page (live check 2026-10-22) | `update_time` descending, confirmed (live check 2026-10-22, §10 question 3)                               | `update_time` (epoch seconds)                           | `create_time`                                    | only by which listing returned it; the items carry no flag the host reads | `/backend-api/conversation/{id}` under the listing's context; one retry per other context on 404                                                              | yes, with the watermark (§5.2) and the shift check (§5.3)                 |
+| Claude   | `/api/bootstrap` (email), `/api/organizations`, then `/api/organizations/{org}/chat_conversations` once per organization                                       | none: one request per organization returns the whole list; that it is not capped is **not** confirmed (§10, question 4)                                                                                                                                                             | not relied on                                                                                             | `updated_at`                                            | `created_at`                                     | none                                                                      | `…/chat_conversations/{id}?tree=True&rendering_mode=messages&render_all_tools=true`, then without the options if that fails                                   | no: every listing is complete and costs 2 + organizations requests        |
+| Grok     | `/rest/app-chat/conversations?pageSize=100[&pageToken=]`                                                                                                       | `nextPageToken`; at most 60 a page (the server's; `pageSize=100` is not honoured, live check 2026-10-22); capped at 25 pages, so at most 1500 conversations a run, a capped full listing resuming in the next run (§5.4); **today also stopped at the chunk limit** (§1, item 8)    | `modifyTime` descending, confirmed (live check 2026-10-22, §10 question 3); `createTime` is not monotonic | `modifyTime`                                            | `createTime`                                     | none                                                                      | `…/{id}/response-node?includeThreads=true`, then `POST …/{id}/load-responses`; a read is complete only when both answer; no response nodes is an `empty` read | yes, with the watermark; no shift check (token paging)                    |
+| Gemini   | the sidebar (scrolled, no times) merged with `MaZiqc` (`batchexecute`, 100 rows a page, filter `[0, null, 1]`); RPC-only rows are appended after the sidebar's | `MaZiqc` next-page token, at most 50 pages; **today also stopped at the chunk limit** (§1, item 8); the sidebar scroll is bounded                                                                                                                                                   | the merged list is the sidebar's order followed by RPC-only rows, so it is **not** sorted by time         | `MaZiqc` row index 5, when `MaZiqc` answered; else none | none in the listing (the read's oldest exchange) | none                                                                      | `hNvQHb` (`batchexecute`, paged), else the rendered page (no source capture); not retried or throttle-stopped by the paced queue, only spaced                 | no: every run lists in full; a listing without `MaZiqc` times uses §5.6.1 |
 
 **Live checks (2026-10-22).** Read-only, on the executor's managed
 profiles (labelled P1 to P6; no 429, nothing written to any provider):
@@ -1486,23 +1519,24 @@ are removed; the columns stay in the table (§4.2).
 
 ## 8. Failure Analysis
 
-| Event                                | Effect                                                                                                                                                          |
-| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Killed during the listing            | Pages committed so far are kept; `W` does not move. The next run lists from the front and stops only at a page that matches and reaches below `W − δ` (§5.2)    |
-| Throttled during the listing         | As killed; the account's throttle window delays the next run of every profile of the account (§4.2)                                                             |
-| Killed between two reads             | Every completed read is committed with its state (one read per request, §5.5; invariant 4); the in-flight one stays in its old state                            |
-| Conversation changes during its read | `fetched_remote_updated_at` is the pre-read time (invariant 3); the next listing sees a newer time and marks it `stale`                                         |
-| Provider reorders the listing        | The order check fails, the listing runs to the end, `listing_trusted = 0` until a complete listing holds its order                                              |
-| Listing shifts under offset paging   | Detected by the one-item overlap (§5.3); the listing runs to the end, is not complete, does not move `W` and marks nothing gone                                 |
-| Account removed from a profile       | The profile's sweeps resolve another account (or none), so they never queue the old account's rows; another profile with the account still reads them           |
-| Two profiles list the same account   | One row per conversation (same `account_key`); reads go through either profile; a throttle seen through one profile stops the other's sweeps too                |
-| Two accounts share a profile name    | Different `account_key`s; no row, listing or completeness state is shared                                                                                       |
-| No valid account id (HBR8)           | The sweep is `error` (`account-id-unavailable`) and writes nothing but the profile's outcome (§4.1.1)                                                           |
-| Account changes during a sweep       | The result with the other id is not recorded; the sweep is `error` (`account-changed`); what it committed before stays (§4.1.1)                                 |
-| Email changes at the provider        | The label is updated in the first page's transaction; nothing else moves (§4.1.3)                                                                               |
-| Two accounts share one email         | Two account keys, two `status` entries told apart by their ids (§4.1.3)                                                                                         |
-| Profile signed in to another account | Its next sweep keys the other account; the old account's rows stay, and another profile signed in to it still reads them; new rows get account-keyed ids (§6.4) |
-| Store write fails                    | The sweep is `error` and stops, as in the domain spec §6.5; the row keeps its earlier state                                                                     |
+| Event                                | Effect                                                                                                                                                                          |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Killed during the listing            | Pages committed so far are kept; `W` does not move. The next run lists from the front and stops only at a page that matches and reaches below `W − δ` (§5.2)                    |
+| Full listing stopped at the cap      | The continuation and the scan generation are kept; the next run lists the front, then resumes the generation; nothing is marked gone and `W` does not move until it ends (§5.4) |
+| Throttled during the listing         | As killed; the account's throttle window delays the next run of every profile of the account (§4.2)                                                                             |
+| Killed between two reads             | Every completed read is committed with its state (one read per request, §5.5; invariant 4); the in-flight one stays in its old state                                            |
+| Conversation changes during its read | `fetched_remote_updated_at` is the pre-read time (invariant 3); the next listing sees a newer time and marks it `stale`                                                         |
+| Provider reorders the listing        | The order check fails, the listing runs to the end, `listing_trusted = 0` until a complete listing holds its order                                                              |
+| Listing shifts under offset paging   | Detected by the one-item overlap (§5.3); the listing runs to the end, is not complete, does not move `W` and marks nothing gone                                                 |
+| Account removed from a profile       | The profile's sweeps resolve another account (or none), so they never queue the old account's rows; another profile with the account still reads them                           |
+| Two profiles list the same account   | One row per conversation (same `account_key`); reads go through either profile; a throttle seen through one profile stops the other's sweeps too                                |
+| Two accounts share a profile name    | Different `account_key`s; no row, listing or completeness state is shared                                                                                                       |
+| No valid account id (HBR8)           | The sweep is `error` (`account-id-unavailable`) and writes nothing but the profile's outcome (§4.1.1)                                                                           |
+| Account changes during a sweep       | The result with the other id is not recorded; the sweep is `error` (`account-changed`); what it committed before stays (§4.1.1)                                                 |
+| Email changes at the provider        | The label is updated in the first page's transaction; nothing else moves (§4.1.3)                                                                                               |
+| Two accounts share one email         | Two account keys, two `status` entries told apart by their ids (§4.1.3)                                                                                                         |
+| Profile signed in to another account | Its next sweep keys the other account; the old account's rows stay, and another profile signed in to it still reads them; new rows get account-keyed ids (§6.4)                 |
+| Store write fails                    | The sweep is `error` and stops, as in the domain spec §6.5; the row keeps its earlier state                                                                                     |
 
 ## 9. Tests
 
@@ -1668,6 +1702,16 @@ CLI end-to-end tests (real `ah`, real store, scripted host):
     the migration made `stale`, and seals the right email into the
     repaired sessions. The test is removed when the procedure is retired.
 
+A capped full listing (§5.4), CLI end-to-end against the scripted host:
+
+33. A full listing of an account one page larger than the provider's cap
+    (Grok: 26 pages; ChatGPT: past offset 5000) lists the last
+    conversation on the second run, which completes the generation; the
+    first run marks nothing gone and does not move `W`. A conversation
+    continued between the two runs is listed by the second run's front. A
+    continuation the fixture refuses restarts the generation from the
+    front. Control: an account within the cap completes in one run.
+
 ## 10. Open Questions
 
 These need live accounts or an operator decision; HBR6 answers the first
@@ -1803,6 +1847,13 @@ decided question 5 on 2026-10-23. The account-id decision of 2026-10-25
     migration's checks D1 to D5 (Chat-History-Account-Key-Migration.md §5,
     §6) before its map is approved; the milestone records the decisions by
     class only.
+15. **How long a continuation lives.** A capped full listing resumes from
+    Grok's page token or ChatGPT's offset in a later run (§5.4). Whether
+    Grok accepts a page token hours or days after it was issued is not
+    checked; if it does not, every resumption restarts the generation and
+    the tail stays unreached. The live check: list one page of an account
+    with more than 60 conversations, wait a day, and request the next page
+    with the saved token.
 
 ## Review notes (2026-10-21)
 
