@@ -1244,6 +1244,13 @@ opened feedback request/question item."
 - **Inbox navigation.** When Next in inbox (or Alt+[ back) lands on a feedback
   request, the page shows it in the central column with its row opened, the
   strip paged to it.
+- ☐ **A request with no session** (operator, 2026-12-04, ah-manager-questions
+  q6: "the agent activity feed may be displayed empty, with no instructions
+  composer"). A request that names no session, such as a human-response wait's,
+  is a row of its task's page. The page opens for a task with no session: the
+  rows and the open form work as above, while the parts that need a session
+  are empty or absent. The activity feed is shown empty, and there is no
+  Instructions Card and no terminal.
 - **Rich agent-written content.** The form renders the request as
   [Agent-Feedback.md](Agent-Feedback.md) specifies: its type and options, and
   the agent-prepared HTML, images and videos from the request's content

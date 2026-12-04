@@ -602,9 +602,15 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
   the typical manager review and reframing as the standard blocking questions that the
   harnesses support. If the feedback requests ends up reaching the operator, the
   difference in the operator UI is that it is now pointless to display the agent session
-  as it's likely moved on to other things." Every feedback request names its session
-  (operator, 2026-11-27;
+  as it's likely moved on to other things." Every feedback request an agent sends names
+  its session (operator, 2026-11-27;
   [Agent-Feedback.md → Create the request](Agent-Feedback.md#1-create-the-request)).
+  ☐ A request the server raises may name none (a human-response wait's), and is still an
+  item (operator, 2026-12-04, q6). It has no `session`, names its task (`taskId`), and
+  its id is `feedback:<requestId>`, since no session can carry it. It ranks at the
+  default priority, as it has no session whose priority it could take. **Next** opens it
+  on its task's page, where the parts that need a session (the activity feed, the
+  instructions composer, the terminal) are empty or absent and its form works as usual.
   ☐ An item the Manager owns while its reframed question is open is not listed; the
   reframed question takes its place, with its priority and entry time
   ([Manager-Agent.md → A sub-agent's question](Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55)).
@@ -728,7 +734,8 @@ Alt+[ key, listed in the shortcut help
   or, for an async feedback request, its session's page with the request's row
   opened at the top of the central column, where its prepared content
   ([Agent-Feedback.md](Agent-Feedback.md)) is shown
-  ([TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
+  ([TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column));
+  ☐ or, for a request that names no session (q6), its task's page the same way.
 - **Prev** walks back through the items visited in this inbox session, as before.
 
 The notifications icon keeps its counter and the two urgency levels. Answering an

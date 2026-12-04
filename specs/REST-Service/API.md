@@ -2962,7 +2962,11 @@ Every item waiting for the operator, in the next-item selector's order
 ([Inbox-Prioritization.md](../Inbox-Prioritization.md#next-item-selector)), so
 the WebUI, the TUI and the CLI render one order instead of computing their own.
 The sessions are scoped as on `GET /api/v1/sessions`, including its `org_id`
-and `project_id` query filters.
+and `project_id` query filters. ☐ An `async_feedback` item whose request names
+no session (q6, operator 2026-12-04) has no `session`; it carries `taskId` and
+the task's title instead, its id is `feedback:<requestId>`, and its task is
+scoped as on `GET /api/v1/tasks`
+([Inbox-Prioritization.md → How the server serves it](../Inbox-Prioritization.md#how-the-server-serves-it)).
 
 ```json
 {

@@ -1101,7 +1101,13 @@ server.
   session stands for it, and the answer still reaches the agent through the relay.
 - A human-response wait's request ([Graph-Workflows.md](Graph-Workflows.md)) names no
   session, because whoever starts a wait may run in none (a workflow node, an `ah exec`
-  script). It is not an inbox item of any session.
+  script). So may any other request the server raises outside a session.
+
+☐ A request that names no session is still an inbox item (operator, 2026-12-04, q6:
+"They need to reach the inbox"). It is listed and answered like any other, and opens on
+its task's page. There the parts that need a session (the agent activity feed, the
+instructions composer, the terminal) are empty or absent, and the request's form works
+as usual ([Inbox-Prioritization.md → How the server serves it](Inbox-Prioritization.md#how-the-server-serves-it)).
 
 ### 2. Upload content files (optional, remote agents)
 
