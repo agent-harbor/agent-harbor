@@ -545,10 +545,19 @@ fn usage_event(completed: u64) -> SessionEvent {
 
 /// A live recorder session reading its account data, sending its switch and
 /// asking its context breakdown as the production wiring does, with a fixed
-/// gutter of 2 at both ends (a Claude Code session's).
+/// gutter of 2 at both ends (a Claude Code session's). Its template names the
+/// runway, which no default template does since SVSB-AREQ17 (M16): the
+/// default row's widgets with `{runway}` after the spending rate.
 fn live_session(addr: SocketAddr, breakdown: &Arc<StubBreakdown>) -> SwitchableSession {
     let settings = Settings {
-        status_bar_layout: StatusBarLayout::default(),
+        status_bar_layout: StatusBarLayout {
+            template: Some(
+                "{leader} {new} {help} {tools} {switch} {acp} {spacer} {model} {cost} \
+                 {cost-rate} {runway} {context} {halts} {changes}"
+                    .to_string(),
+            ),
+            ..StatusBarLayout::default()
+        },
         status_bar_gutter: Some(GutterSetting::Fixed(Gutter::both(2))),
         ..Settings::default()
     };

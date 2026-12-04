@@ -279,8 +279,11 @@ pub struct DirectSessionRegistration {
     /// claims it in the registration's host scope; when a live session there
     /// holds it and [`Self::replace`] is not set, it gives the session a
     /// generated name instead and answers with that one (SH-AREQ5). Only the
-    /// first registration claims a name: a re-registration never changes the
-    /// handle the server gave.
+    /// first registration claims a name. A re-registration carrying another
+    /// name than the one the session holds on the server says the session
+    /// was renamed on its machine (SH-AREQ8): the server moves the session's
+    /// handle to it when no live session of the scope holds it, and otherwise
+    /// keeps the name it gave. A superseded session's name is never moved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// The launch passed `--replace`: take the name over from the live
@@ -446,6 +449,7 @@ impl DirectSessionRegistration {
             model: self.model.clone(),
             host: self.host.clone(),
             description: self.description.clone(),
+            name: self.name.clone(),
             daemon: self.daemon.clone(),
         }
     }
@@ -459,6 +463,9 @@ pub struct DirectSessionIdentity {
     pub model: Option<String>,
     pub host: Option<String>,
     pub description: Option<String>,
+    /// The session's name on its machine: a rename there registers the
+    /// session again, which moves its name on the server (SH-AREQ8).
+    pub name: Option<String>,
     pub daemon: DirectSessionDaemon,
 }
 

@@ -1938,10 +1938,7 @@ pub fn render_agent_session(
             theme,
             AgentSessionMouseAction::ContributedWidget,
         ));
-        let layout = vm.status_template().layout();
-        let row = StatusRow::from_template(DEFAULT_STATUS_ROW_INSET, &template, available)
-            .with_drop_order(layout.drop_order().as_deref())
-            .with_tiers(layout.tiers.as_ref());
+        let row = StatusRow::from_template(DEFAULT_STATUS_ROW_INSET, &template, available);
         let hits_drawn = render_status_row(frame, footer_area, theme, &row);
         if let Some(h) = hits.as_deref_mut() {
             for (action, rect) in hits_drawn {

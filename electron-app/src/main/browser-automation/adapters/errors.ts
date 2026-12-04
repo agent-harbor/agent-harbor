@@ -9,7 +9,7 @@
  * @see ChatServiceAdapter.status.md for the full design specification
  */
 
-import { ChatFeature } from './types.js';
+import { ChatFeature, type CapabilityNotice } from './types.js';
 import type { AutomationBrowserRuntime, BrowserMajorRange } from './runtime.js';
 import { buildUnsupportedBrowserVersionMessage, formatBrowserMajorRange } from './runtime.js';
 
@@ -44,7 +44,13 @@ export type ChatErrorCode =
   /** JavaScript error occurred on the page */
   | 'PageError'
   /** Generic service error from the chat provider */
-  | 'ServiceError';
+  | 'ServiceError'
+  /**
+   * The account cannot use a requested capability (plan, quota, usage limit),
+   * and there is nothing to fall back to. `details` carries a
+   * {@link CapabilityNotice}-shaped `notice`.
+   */
+  | 'CapabilityUnavailable';
 
 /**
  * Structured error class for chat service adapter errors.
@@ -169,6 +175,17 @@ export class ChatError extends Error {
       ? `Element not found: ${description} (${selector})`
       : `Element not found: ${selector}`;
     return new ChatError('ElementNotFound', message, { selector, description, ...extraDetails });
+  }
+
+  /**
+   * Create an error for a capability the account cannot use, with nothing to
+   * fall back to (e.g. Claude's "Usage limit reached").
+   *
+   * @param notice - What was unavailable and why
+   * @returns A ChatError with code 'CapabilityUnavailable'
+   */
+  static capabilityUnavailable(notice: CapabilityNotice): ChatError {
+    return new ChatError('CapabilityUnavailable', notice.message, { notice });
   }
 
   /**

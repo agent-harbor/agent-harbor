@@ -580,10 +580,12 @@ How these are built (_amendment, M4 P3b, 2026-11-26_):
   review, 2026-11-26):_ the request must name exactly one agent launched
   once, because the reply names one session; a fan-out is refused
   (`invalid-request`) before the task is created, where it was answered
-  for its first session after all of them had started. The runner is the
-  daemon's child, in the daemon's unit (the shape §5 "Implementation"
-  describes for a daemon-forked runner); starting it as a transient unit of
-  its own, as rule 3 asks where there is a user manager, is not built yet.
+  for its first session after all of them had started. Where there is a
+  user manager the runner is a transient unit of its own, as rule 3 asks
+  (built in M4, 2026-12-03, as
+  [Live-Upgrades.md § Who starts the runner](Live-Upgrades.md#who-starts-the-runner)
+  describes); without one it is the daemon's child, in the daemon's unit (the
+  shape §5 "Implementation" describes for a daemon-forked runner).
 - **Idempotency.** While the daemon runs, a request under a known
   `control_command_id` with the same hash gets the first request's answer (a
   retry during the launch waits for it), and one with another hash is
@@ -1159,12 +1161,25 @@ in the recovery decision, which starts nothing.
 and `waits_for_operator`; `decide_recovery` keeps it dormant awaiting input.
 The request and the reason are `ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST` and
 `ZERO_EXIT_WITHOUT_PROOF_REASON` in
-`crates/ah-domain-types/src/session_supervision/recovery_evidence.rs`. Every
-path that settles an execution's end publishes the wait and `interrupted` for a
-supervised session: the REST server's ACP bridge (`classify_acp_execution_end`,
-`waits_for_manager`), the recorder's terminal status, the REST executor's
-settlement of a recorder's status and of the launcher's exit, and a launch's
-own settlement.
+`crates/ah-domain-types/src/session_supervision/recovery_evidence.rs`, and
+`SessionEvent::zero_exit_without_proof_wait` builds the wait's events (the
+reason as the error, then the awaiting-input pair), which precede the
+`interrupted` status. Every path that settles an execution's end publishes the
+wait and `interrupted` for a supervised session: the REST server's ACP bridge
+(`classify_acp_execution_end`, `waits_for_manager`); the recorder's terminal
+status (`settle_terminal_status`, `crates/ah-tui/src/record/terminal_status.rs`),
+when its launch handed it an execution epoch (§3.3), which only a supervised
+launch does; and the REST executor's settlement of the launcher's exit
+(`cleanup_completed_tasks`), which reads the obligation
+(`SessionObligationStore::supervises`). The REST executor's publication of a
+recorder's status and a launch's own settlement (`LaunchSettlement`) publish
+the status that recorder sent, so the session row and the event stream agree.
+A runner given no epoch cannot tell that its session is supervised: on macOS
+and Windows a managed launch withholds the epoch until milestones M4m and M4w,
+and there a supervised session's exit 0 is still published `completed`
+(Outstanding Tasks of milestone M3). _Amendment (M3 P5, 2026-12-02): the
+paragraph named the recorder and the executor's publication of its status
+without saying how they know the session is supervised._
 
 ### SS-12: A recovery instruction is persisted before delivery and consumed at most once per generation
 

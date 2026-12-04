@@ -103,18 +103,23 @@ pub(crate) fn start(state: &crate::state::AppState, scope: usize) {
     if state.db.backend() != DatabaseBackend::Sqlite {
         return;
     }
-    let Some(url) = read_only_url(&state.db.pool().connect_options().database_url) else {
+    // The database's own side connection: keyed like its pools (an encrypted
+    // `daemon.sqlite`, SDS3), statement logging off. Built from the URL
+    // alone it opened the file unkeyed, every poll failed with "file is not
+    // a database", and the facts ended at once with no ended card cached
+    // (production 0.6.18 HF9).
+    let Some(connection) = state.db.side_read_connection() else {
         return;
     };
-    start_at(state, scope, url);
+    start_at(state, scope, connection);
 }
 
-/// [`start`] on the read-only `url` (tests pass one that cannot open). The
+/// [`start`] on `connection` (tests pass one that cannot open). The
 /// watcher's task, or `None` when one already watches the database.
 pub(crate) fn start_at(
     state: &crate::state::AppState,
     scope: usize,
-    url: String,
+    connection: sqlx::AnyPool,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let id = {
         let mut running = running();
@@ -128,26 +133,12 @@ pub(crate) fn start_at(
         running.insert(scope, (id, Arc::downgrade(&state.db)));
         id
     };
-    Some(tokio::spawn(run(Arc::downgrade(&state.db), url, scope, id)))
-}
-
-/// The URL of the database's file, opened read-only; `None` for an
-/// in-memory database.
-pub(crate) fn read_only_url(url: &url::Url) -> Option<String> {
-    let text = url.as_str();
-    if text.contains(":memory:")
-        || url.query_pairs().any(|(key, value)| key == "mode" && value == "memory")
-    {
-        return None;
-    }
-    let mut url = url.clone();
-    let pairs = url
-        .query_pairs()
-        .filter(|(key, _)| key != "mode")
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect::<Vec<_>>();
-    url.query_pairs_mut().clear().extend_pairs(pairs).append_pair("mode", "ro");
-    Some(url.to_string())
+    Some(tokio::spawn(run(
+        Arc::downgrade(&state.db),
+        connection,
+        scope,
+        id,
+    )))
 }
 
 /// Counts the running watchers on the gauge while it lives.
@@ -193,61 +184,17 @@ fn failed(scope: usize, id: u64, what: &str, error: &dyn std::fmt::Display) {
     crate::ended_cards::set_watched(scope, false);
 }
 
-async fn run(db: Weak<Database>, url: String, scope: usize, id: u64) {
-    // Its statements are not logged: a poll every WATCH_INTERVAL would fill
-    // the statement log (and keep a server whose tests wait for a quiet log
-    // from ever being quiet).
-    let options = match <sqlx::any::AnyConnectOptions as std::str::FromStr>::from_str(&url) {
-        Ok(options) => sqlx::ConnectOptions::disable_statement_logging(options),
-        Err(error) => {
-            failed(scope, id, "parse the database URL", &error);
-            unregister(scope, id);
-            return;
-        }
-    };
-    // SDS3: `daemon.sqlite` may be encrypted under the daemon key (Linux
-    // release builds since 2026-11-30). The watcher's own connection is keyed
-    // as every opener's is (`ah_local_db::daemon_db_key::key_for_open_async`:
-    // the key this process holds or loads for the file, none for a plaintext
-    // one); unkeyed, its first read failed with "file is not a database" and
-    // the wait facts ended at once.
-    let key = match ah_local_db::connection::sqlite_file_of_url(&url) {
-        Some(path) => match ah_local_db::daemon_db_key::key_for_open_async(&path).await {
-            Ok(key) => key,
-            Err(error) => {
-                failed(scope, id, "load the daemon key", &error);
-                unregister(scope, id);
-                return;
-            }
-        },
-        None => None,
-    };
-    let connection = sqlx::any::AnyPoolOptions::new()
-        .max_connections(1)
-        .min_connections(1)
-        .idle_timeout(None)
-        .max_lifetime(None)
-        .acquire_timeout(Duration::from_secs(5))
-        .after_connect(move |conn, _meta| {
-            let key = key.clone();
-            Box::pin(async move {
-                // `PRAGMA key` must be the first statement on the file.
-                if let Some(key) = &key {
-                    ah_local_db::sqlcipher::key_daemon_connection(conn, key).await?;
-                }
-                Ok(())
-            })
-        })
-        .connect_with(options)
-        .await;
-    let connection = match connection {
-        Ok(connection) => connection,
-        Err(error) => {
-            failed(scope, id, "open the database read-only", &error);
-            unregister(scope, id);
-            return;
-        }
-    };
+async fn run(db: Weak<Database>, connection: sqlx::AnyPool, scope: usize, id: u64) {
+    // Its statements are not logged ([`Database::side_read_connection`]): a
+    // poll every WATCH_INTERVAL would fill the statement log (and keep a
+    // server whose tests wait for a quiet log from ever being quiet). The
+    // connection opens lazily: one read now tells it opened (keyed).
+    if let Err(error) = sqlx::query("PRAGMA data_version").execute(&connection).await {
+        failed(scope, id, "open the database read-only", &error);
+        unregister(scope, id);
+        connection.close().await;
+        return;
+    }
     if !is_current(scope, id) {
         connection.close().await;
         return;
@@ -363,21 +310,4 @@ async fn run(db: Weak<Database>, url: String, scope: usize, id: u64) {
         crate::ended_cards::set_watched(scope, false);
     }
     connection.close().await;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_url_is_opened_read_only_and_memory_is_not_watched() {
-        let file = url::Url::parse("sqlite:///var/lib/hub/daemon.sqlite?mode=rwc").expect("url");
-        let read_only = read_only_url(&file).expect("a file");
-        assert!(read_only.ends_with("?mode=ro"), "{read_only}");
-        assert!(read_only_url(&url::Url::parse("sqlite::memory:").expect("url")).is_none());
-        assert!(
-            read_only_url(&url::Url::parse("sqlite://hub?mode=memory&cache=shared").expect("url"))
-                .is_none()
-        );
-    }
 }

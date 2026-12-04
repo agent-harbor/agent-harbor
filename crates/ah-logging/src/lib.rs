@@ -18,6 +18,7 @@ use tracing_subscriber::{EnvFilter, Layer as _, layer::SubscriberExt, util::Subs
 
 pub use file_logging::{
     DEFAULT_MAX_LOG_FILE_SIZE_BYTES, DEFAULT_RETAINED_LOG_FILES, FileLoggingConfig,
+    MAX_FILE_SIZE_ENV, RETAINED_FILES_ENV,
 };
 pub use redacting_writer::{RedactingMakeWriter, RedactingWriter};
 
@@ -841,7 +842,9 @@ pub fn init_plaintext(component: &str, default_level: Level) -> anyhow::Result<(
     init(component, default_level, LogFormat::Plaintext)
 }
 
-/// Initialize bounded logging to a private file using the default policy.
+/// Initialize bounded logging to a private file using the default policy,
+/// with [`MAX_FILE_SIZE_ENV`] and [`RETAINED_FILES_ENV`] applied
+/// ([`FileLoggingConfig::from_env`]).
 ///
 /// # Arguments
 /// * `component` - The component name (e.g., "ah-cli", "ah-core")
@@ -876,7 +879,7 @@ pub fn init_to_file(
         default_level,
         format,
         log_path,
-        FileLoggingConfig::default(),
+        FileLoggingConfig::from_env(),
     )
 }
 

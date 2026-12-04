@@ -11,6 +11,10 @@
  */
 
 import {
+  SEARCH_BOX_SHORTCUTS,
+  searchShortcutKeysBothPlatforms,
+} from '@agent-harbor/webui-shared/lib/search-shortcuts';
+import {
   createContext,
   createEffect,
   createMemo,
@@ -1042,6 +1046,12 @@ function KeyboardSettings() {
     { action: 'Previous Field', keys: 'Shift+Tab' },
     { action: 'Open Settings', keys: '⌘+,' },
     { action: 'Search', keys: 'Ctrl+F' },
+    // The top bar search box's global shortcuts, from their one registry
+    // (specs/Hub-Synced-Session-Search.md, HSS-AREQ9).
+    ...SEARCH_BOX_SHORTCUTS.map(shortcut => ({
+      action: shortcut.label,
+      keys: searchShortcutKeysBothPlatforms(shortcut),
+    })),
     { action: 'Close/Cancel', keys: 'Esc' },
   ];
 

@@ -1659,10 +1659,13 @@ async fn take_usage_batch(
             ah_rest_api_contract::LLM_PROXY_USAGE_BATCH_MAX
         )));
     }
-    // Validate every item before forwarding any.
-    for item in &batch.items {
-        crate::proxy_usage::validate(item)
-            .map_err(|error| ServerError::BadRequest(error.to_string()))?;
+    // Validate every item before forwarding any. A malformed item refuses the
+    // batch with its index and the field it breaks, never its content.
+    for (index, item) in batch.items.iter().enumerate() {
+        crate::proxy_usage::validate(item).map_err(|error| ServerError::UsageItemInvalid {
+            index,
+            reason: error.to_string(),
+        })?;
     }
     // Each item's owner: the user and device of the device token its capture
     // session is bound to, which must be a device token of the proxy's own

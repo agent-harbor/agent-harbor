@@ -76,6 +76,9 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::RegisterNativeWatchSubscriber(_) => "RegisterNativeWatchSubscriber",
         TaskManagerMessage::NativeWatchVerdict(_) => "NativeWatchVerdict",
         TaskManagerMessage::NativeFilesChanged(_) => "NativeFilesChanged",
+        TaskManagerMessage::EventsAcknowledged(_) => "EventsAcknowledged",
+        TaskManagerMessage::InterruptTurn(_) => "InterruptTurn",
+        TaskManagerMessage::RegisterTurnControl(_) => "RegisterTurnControl",
     }
 }
 
@@ -3058,7 +3061,10 @@ impl GenericLocalTaskManager {
                     | TaskManagerMessage::SessionControlAck(_)
                     | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
                     | TaskManagerMessage::NativeWatchVerdict(_)
-                    | TaskManagerMessage::NativeFilesChanged(_),
+                    | TaskManagerMessage::NativeFilesChanged(_)
+                    | TaskManagerMessage::EventsAcknowledged(_)
+                    | TaskManagerMessage::InterruptTurn(_)
+                    | TaskManagerMessage::RegisterTurnControl(_),
                 ) => {
                     // Acknowledgements of session-socket commands travel
                     // between a recorder and its followers only.
@@ -3748,6 +3754,7 @@ impl TaskManager for GenericLocalTaskManager {
                     activity: Vec::new(),
                     delivery_status: Vec::new(),
                     working_dir: None,
+                    handle: None,
                 })
                 .collect()
         };

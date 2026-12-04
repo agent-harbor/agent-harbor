@@ -605,6 +605,9 @@ ah-scheduled-tasks-runtime = { workspace = true }
 # SDS15: `ah desktop snapshot`, `detect-changes` and `detect-windows` are thin
 # CLIs over the capture building blocks (specs/Screen-Activity-Archive.md).
 ah-screen-activity = { workspace = true }
+# HSS3: `ah search --sessions` parses its query with the session-search
+# language's one parser before it asks the hub.
+ah-search-query = { workspace = true }
 # CRED-AREQ11: every prompt that reads a secret (no echo on a terminal).
 ah-secret-prompt = { workspace = true }
 ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
