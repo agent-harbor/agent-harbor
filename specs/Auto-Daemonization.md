@@ -2270,8 +2270,12 @@ queued.
    drops, so a newer server sees no gaps from it.
 6. A daemon under a third-party grant keeps no spool: the uploaded records
    carry the session's events in full, which its recording keeps only as
-   digests. Its queue stays in memory, unbounded, and a restart during an
-   outage loses its unacknowledged tail.
+   digests. Its queue stays in memory under the same bound (4096 records or
+   16 MiB per session), and past it the newest records are dropped as in
+   rule 5, with the same `warn` and `error` for each run of drops, the
+   `<events.ahr>.upload-dropped` marker and gap-free batches. It logs no
+   `error` about an unwritable spool, since it has none by design. A restart
+   during an outage loses its unacknowledged tail.
 
 **Logged events of the daemon's startup and connections.** Why a server
 lists fewer sessions than its machines run must be answerable from the

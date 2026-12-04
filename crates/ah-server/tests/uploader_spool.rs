@@ -14,7 +14,8 @@
 //!   within the bound, and no batch spans the gap;
 //! * a torn last spool entry (a crash during its write) is dropped, and the
 //!   entries before it are sent;
-//! * a session under a third-party grant puts none of its frames on disk.
+//! * a session under a third-party grant puts none of its frames on disk,
+//!   and its queue, which has no spool behind it, keeps the same bound.
 //!
 //! Only the hub is a stand-in: an in-process `recording/append` that answers
 //! `503` while "stopped" (as a hub behind its proxy does during a cutover),
@@ -635,4 +636,93 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// A session under a third-party grant has no spool, but its queue keeps
+/// the same bound: in an outage longer than the bound, the newest frames are
+/// dropped, visibly (a warn when the run begins, one error with its count
+/// when it ends, the `.upload-dropped` marker), and no batch spans the gap.
+/// No error about an unwritable spool: having none is by design.
+#[tokio::test(flavor = "current_thread")]
+async fn a_third_party_session_s_queue_stays_bounded_in_an_outage() {
+    let log = TestLog::new("third-party-bounded");
+    // SAFETY: this test's own process, before any thread reads it.
+    unsafe {
+        std::env::set_var(ah_config_types::session_trust::THIRD_PARTY_GRANT_ENV, "1");
+    }
+    let recordings = tempfile::tempdir().expect("tempdir");
+    let (url, hub) = spawn_hub().await;
+    hub.stopped.store(true, Ordering::SeqCst);
+    let session = "spool-granted-bounded";
+    let bound = 8;
+    let client = RestClient::from_url(&url, AuthConfig::default()).expect("a REST client");
+    // The default spool choice (none, under the grant), with a small bound.
+    let up = AhrUploader::with_client(client, recordings.path().to_path_buf())
+        .with_queue_bound(bound, usize::MAX);
+    let mut most = 0;
+    for seq in 1..=50 {
+        up.enqueue(session, frame(seq));
+        if seq % 10 == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            most = most.max(up.pending_len_for_tests(session).await);
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    most = most.max(up.pending_len_for_tests(session).await);
+    assert!(
+        most <= bound,
+        "at most {bound} frames in memory; saw {most}"
+    );
+    assert!(
+        spool_files(recordings.path(), session).is_empty(),
+        "still no spool"
+    );
+    let dropped = upload_dropped(recordings.path(), session).expect("the drops are recorded");
+    assert_eq!(
+        dropped.ranges[0][0],
+        bound as u64 + 1,
+        "the queued frames are kept"
+    );
+
+    hub.stopped.store(false, Ordering::SeqCst);
+    let h = hub.clone();
+    wait_until(
+        "the kept frames reaching the hub",
+        Duration::from_secs(60),
+        || h.received(session).len() >= bound,
+    )
+    .await;
+    for seq in 51..=55 {
+        up.enqueue(session, frame(seq));
+    }
+    let h = hub.clone();
+    wait_until(
+        "the frames after the gap reaching the hub",
+        Duration::from_secs(60),
+        || h.received(session).last() == Some(&55),
+    )
+    .await;
+    let expected: Vec<u64> = (1..=bound as u64).chain(51..=55).collect();
+    assert_eq!(
+        hub.received(session),
+        expected,
+        "each kept frame once, in order"
+    );
+    for batch in hub.batches(session) {
+        assert!(
+            batch.windows(2).all(|w| w[1] == w[0] + 1),
+            "a batch spans the gap: {batch:?}"
+        );
+    }
+    let dropped = upload_dropped(recordings.path(), session).expect("the marker");
+    assert_eq!(dropped.dropped_frames, 50 - bound as u64);
+    assert_eq!(dropped.ranges, vec![[bound as u64 + 1, 50]]);
+    assert_eq!(log.lines_with("dropping the newest frames"), 1);
+    assert_eq!(log.lines_with("frames were dropped"), 1);
+    assert_eq!(
+        log.lines_with("upload spool cannot be written"),
+        0,
+        "no spool, by design"
+    );
+    up.stop().await;
 }

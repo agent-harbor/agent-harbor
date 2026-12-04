@@ -42,7 +42,9 @@
 //! are all acknowledged is deleted. A stopped upload keeps its spool, and the
 //! upload-stopped marker names it. A session under a third-party grant has no
 //! spool: its frames carry its events in full, which that session may not keep
-//! on disk, so its queue stays in memory and is not bounded. When a spool
+//! on disk, so its queue stays in memory, under the same bound, and past it
+//! the newest frames are dropped as below (with no `error` about a spool,
+//! since it has none by design). When a spool
 //! cannot be written (a full disk, [`SpoolConfig::max_spool_bytes`]) the
 //! session's upload goes on from memory, logged at `error` once, and nothing
 //! is lost while the daemon runs, but a restart before the hub acknowledges
@@ -144,6 +146,10 @@ struct SessionUploadState {
     /// The current run of drops: its first and last sequence numbers and its
     /// count.
     drop_run: Option<(u64, u64, u64)>,
+    /// The frames, and bytes, of the append in flight: out of `pending` while
+    /// it is sent, back in it if the hub does not take them, so they count
+    /// against the bound.
+    in_flight: (usize, usize),
     acknowledged_seq: u64,
     backoff_step: usize,
     aborted: bool,
@@ -275,6 +281,11 @@ struct UploaderInner {
     /// How sessions are spooled; `None`: not at all (a session under a
     /// third-party grant; see the module documentation).
     spool: Option<SpoolConfig>,
+    /// The most frames, and bytes, a session's queue holds in memory: from
+    /// the spool's configuration, and the same when there is no spool (a
+    /// session under a third-party grant), so no outage grows a queue without
+    /// limit.
+    queue_bound: (usize, usize),
     /// Each session's open spool.
     spools: std::sync::Mutex<HashMap<String, SessionSpool>>,
     /// Set by [`AhrUploader::stop`]: nothing more is queued or sent.
@@ -334,6 +345,10 @@ impl AhrUploader {
                 state: AsyncMutex::new(HashMap::new()),
                 senders: std::sync::Mutex::new(HashMap::new()),
                 spool: default_spool(),
+                queue_bound: {
+                    let config = SpoolConfig::default();
+                    (config.max_pending_frames, config.max_pending_bytes)
+                },
                 spools: std::sync::Mutex::new(HashMap::new()),
                 stopped: std::sync::atomic::AtomicBool::new(false),
                 batch_size: DEFAULT_BATCH_SIZE,
@@ -358,7 +373,20 @@ impl AhrUploader {
     /// third-party grant (the default is chosen by [`default_spool`]).
     pub fn with_spool(mut self, spool: Option<SpoolConfig>) -> Self {
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            if let Some(config) = &spool {
+                inner.queue_bound = (config.max_pending_frames, config.max_pending_bytes);
+            }
             inner.spool = spool;
+        }
+        self
+    }
+
+    /// The most frames and bytes a session's queue holds in memory, whether
+    /// or not the session is spooled ([`SpoolConfig::max_pending_frames`],
+    /// [`SpoolConfig::max_pending_bytes`] by default).
+    pub fn with_queue_bound(mut self, frames: usize, bytes: usize) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.queue_bound = (frames, bytes);
         }
         self
     }
@@ -520,6 +548,7 @@ impl AhrUploader {
             observed_through: spool_last.unwrap_or(acked).max(acked),
             dropped: upload_dropped(&self.inner.recordings_dir, session_id).unwrap_or_default(),
             drop_run: None,
+            in_flight: (0, 0),
             acknowledged_seq: acked,
             backoff_step: 0,
             aborted: false,
@@ -533,10 +562,9 @@ impl AhrUploader {
 
     /// Whether the session's queue is at its memory bound.
     fn at_bound(&self, entry: &SessionUploadState) -> bool {
-        self.inner.spool.as_ref().is_some_and(|config| {
-            entry.pending.len() >= config.max_pending_frames
-                || frames_bytes(&entry.pending) >= config.max_pending_bytes
-        })
+        let (max_frames, max_bytes) = self.inner.queue_bound;
+        entry.pending.len() + entry.in_flight.0 >= max_frames
+            || frames_bytes(&entry.pending) + entry.in_flight.1 >= max_bytes
     }
 
     /// Read spilled frames back from the spool into the queue, up to the
@@ -545,21 +573,16 @@ impl AhrUploader {
         let Some(from) = entry.spilled_from else {
             return;
         };
-        let (max_frames, max_bytes) = match &self.inner.spool {
-            Some(config) => {
-                let bytes = frames_bytes(&entry.pending);
-                if entry.pending.len() * 2 > config.max_pending_frames
-                    || bytes * 2 > config.max_pending_bytes
-                {
-                    return;
-                }
-                (
-                    config.max_pending_frames - entry.pending.len(),
-                    config.max_pending_bytes - bytes,
-                )
-            }
-            None => (usize::MAX, usize::MAX),
-        };
+        let (bound_frames, bound_bytes) = self.inner.queue_bound;
+        let frames = entry.pending.len() + entry.in_flight.0;
+        let bytes = frames_bytes(&entry.pending) + entry.in_flight.1;
+        if frames * 2 > bound_frames || bytes * 2 > bound_bytes {
+            return;
+        }
+        let (max_frames, max_bytes) = (
+            bound_frames.saturating_sub(frames),
+            bound_bytes.saturating_sub(bytes),
+        );
         let read = self.with_session_spool(session_id, |spool, _| {
             spool.read_from(from, max_frames, max_bytes)
         });
@@ -796,10 +819,11 @@ impl AhrUploader {
                     }
                     entry.observed_through = frame.seq;
                     let full = entry.spilled_from.is_some() || this.at_bound(entry);
-                    if !spooled && this.inner.spool.is_some() && full {
-                        // Neither the spool nor the queue can take it, and it
-                        // may not go ahead of the frames waiting in the spool:
-                        // the newest frame is dropped, visibly.
+                    if !spooled && full {
+                        // Neither the spool (full, or none: a third-party
+                        // session) nor the queue can take it, and it may not
+                        // go ahead of the frames waiting in the spool: the
+                        // newest frame is dropped, visibly.
                         this.drop_frame(&session_id, entry, frame.seq);
                     } else if spooled && full {
                         // Past the bound: it waits in the spool, behind the
@@ -852,6 +876,10 @@ impl AhrUploader {
                 take_n = entry.pending.len();
             }
             let batch = take_batch(&mut entry.pending, take_n);
+            entry.in_flight = (
+                batch.len(),
+                batch.iter().map(|frame| frame.record_bytes.len()).sum(),
+            );
             (Some(batch), Some(sleep_ms))
         };
 
@@ -876,6 +904,7 @@ impl AhrUploader {
             Ok(RecordingAppendResponse { acknowledged_seq }) => {
                 let mut guard = self.inner.state.lock().await;
                 if let Some(entry) = guard.get_mut(session_id) {
+                    entry.in_flight = (0, 0);
                     entry.acknowledged_seq = entry.acknowledged_seq.max(acknowledged_seq);
                     entry.backoff_step = 0;
                     if entry.refusal.accepted() {
@@ -918,6 +947,7 @@ impl AhrUploader {
                 let failure = classify_failure(&err);
                 let mut guard = self.inner.state.lock().await;
                 if let Some(entry) = guard.get_mut(session_id) {
+                    entry.in_flight = (0, 0);
                     // Push the batch back to the front in original order.
                     for frame in batch.into_iter().rev() {
                         entry.pending.push_front(frame);
@@ -1171,7 +1201,12 @@ impl AhrUploader {
             } else {
                 self.inner.batch_size.min(entry.pending.len())
             };
-            take_batch(&mut entry.pending, take_n)
+            let batch = take_batch(&mut entry.pending, take_n);
+            entry.in_flight = (
+                batch.len(),
+                batch.iter().map(|frame| frame.record_bytes.len()).sum(),
+            );
+            batch
         };
 
         let last_seq = batch.last().map(|f| f.seq).unwrap_or(0);
@@ -1182,6 +1217,7 @@ impl AhrUploader {
         let Some(entry) = guard.get_mut(session_id) else {
             return Ok(true);
         };
+        entry.in_flight = (0, 0);
         match result {
             Ok(RecordingAppendResponse { acknowledged_seq }) => {
                 entry.acknowledged_seq = entry.acknowledged_seq.max(acknowledged_seq);
