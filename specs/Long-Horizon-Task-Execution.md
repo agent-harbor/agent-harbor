@@ -1257,6 +1257,11 @@ stopped. The probe, not the exit status, decides.
   later run resumes from it.
 - **Operator stop.** An exit the operator caused (the campaign was cancelled, or
   `ah` itself was interrupted) is not relaunched.
+- **Waiting on a person.** An exit while the campaign's task holds a pending
+  [feedback request](Agent-Feedback.md) the supervisor raised is a wait, not a
+  crash. The watchdog relaunches the supervisor when that request leaves
+  `pending` (answered, expired or withdrawn), and that relaunch does not count
+  against `max_relaunches`. The ledger records the wait with the request's id.
 - **Exits only.** The watchdog acts when the supervisor exits. While the
   supervisor runs, it is governed by process liveness; there is no wall-clock
   deadline on it (see `--timeout` in [CLI/ai-workflow.md](CLI/ai-workflow.md)).
