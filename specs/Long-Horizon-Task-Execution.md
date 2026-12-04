@@ -2908,8 +2908,10 @@ See [../milestones/Long-Horizon-Loop-Driver.plan.org](../milestones/Long-Horizon
 
 - **Research agent isolation**: External research queries are sanitized to avoid leaking sensitive code.
 - **Review agent sandboxing**: Concurrent review agents should work in separate
-  isolated writable workspaces when an isolation provider is available. Cleanup
-  tokens must be retained and consumed when a session reaches a terminal state.
+  isolated writable workspaces when an isolation provider is available. A
+  reviewer's cleanup token is retained until its report and patch are archived,
+  and consumed then; a terminal status alone does not release the workspace
+  (`finished` still holds it).
 - **Credential protection**: Research browser profiles use isolated credential stores.
 - **Audit logging**: All supervisor decisions and interventions are logged for compliance.
 
