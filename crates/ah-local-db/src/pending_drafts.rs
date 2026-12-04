@@ -235,19 +235,24 @@ impl<'a> DelegatedAgentsStore<'a> {
         let attachments = serde_json::to_vec(&draft.attachments)?;
 
         sqlx::query(
-            r#"
+            &crate::dialect::portable(
+                self.pool(),
+                r#"
             INSERT INTO delegated_agent_pending_drafts (
                 id, delegated_agent_id, session_id, scope_key,
                 target_install_id, target_reference, kind, body, body_format,
                 rendering_hints, attachments,
-                created_at, expires_at, correlated_notification_id
+                created_at, expires_at, correlated_notification_id, org_id
             ) VALUES (
                 ?, ?, ?, ?,
                 ?, ?, ?, ?, ?,
                 ?, ?,
-                ?, ?, ?
+                ?, ?, ?,
+                COALESCE((SELECT org_id FROM delegated_agents WHERE id = ?), '')
             )
             "#,
+            )
+            .await?,
         )
         .bind(&id)
         .bind(&draft.delegated_agent_id)
@@ -263,6 +268,7 @@ impl<'a> DelegatedAgentsStore<'a> {
         .bind(draft.created_at.to_rfc3339())
         .bind(draft.expires_at.to_rfc3339())
         .bind(&draft.correlated_notification_id)
+        .bind(&draft.delegated_agent_id)
         .execute(self.pool())
         .await?;
 
@@ -290,7 +296,10 @@ impl<'a> DelegatedAgentsStore<'a> {
     /// Tenant-unchecked read -- used internally + by the expirer.
     /// Public callers should use [`Self::get_draft`].
     async fn get_draft_unchecked(&self, id: &str) -> Result<Option<PendingDraft>> {
-        let row = sqlx::query(SELECT_DRAFT_SQL).bind(id).fetch_optional(self.pool()).await?;
+        let row = sqlx::query(&crate::dialect::portable(self.pool(), SELECT_DRAFT_SQL).await?)
+            .bind(id)
+            .fetch_optional(self.pool())
+            .await?;
         match row {
             Some(r) => Ok(Some(map_draft_row(&r)?)),
             None => Ok(None),
@@ -333,7 +342,7 @@ impl<'a> DelegatedAgentsStore<'a> {
         }
         sql.push_str(" ORDER BY d.created_at ASC, d.id ASC LIMIT ?");
 
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(&crate::dialect::portable(self.pool(), &sql).await?)
             .bind(&filter.delegated_agent_id)
             .bind(&filter.org_id)
             .bind(limit as i64)
@@ -386,7 +395,9 @@ impl<'a> DelegatedAgentsStore<'a> {
         // (e.g. an approve with a comment); the REST layer enforces the
         // contract.
         let result = sqlx::query(
-            r#"
+            &crate::dialect::portable(
+                self.pool(),
+                r#"
             UPDATE delegated_agent_pending_drafts
             SET decision = ?,
                 decision_by = ?,
@@ -396,6 +407,8 @@ impl<'a> DelegatedAgentsStore<'a> {
             WHERE id = ?
               AND decision IS NULL
             "#,
+            )
+            .await?,
         )
         .bind(decision.as_db_str())
         .bind(decision_by)
@@ -456,13 +469,17 @@ impl<'a> DelegatedAgentsStore<'a> {
         };
         let adapter_extras_bytes = serde_json::to_vec(adapter_extras)?;
         let result = sqlx::query(
-            r#"
+            &crate::dialect::portable(
+                self.pool(),
+                r#"
             UPDATE delegated_agent_pending_drafts
             SET sent_at = ?,
                 platform_message_id = ?,
                 adapter_extras = ?
             WHERE id = ?
             "#,
+            )
+            .await?,
         )
         .bind(sent_at.to_rfc3339())
         .bind(platform_message_id)
@@ -486,13 +503,17 @@ impl<'a> DelegatedAgentsStore<'a> {
     /// `Expired` sentinel.  Returns the number of rows transitioned.
     pub async fn expire_drafts_past_deadline(&self, now: DateTime<Utc>) -> Result<u32> {
         let result = sqlx::query(
-            r#"
+            &crate::dialect::portable(
+                self.pool(),
+                r#"
             UPDATE delegated_agent_pending_drafts
             SET decision = 'expired',
                 decision_at = ?
             WHERE decision IS NULL
               AND expires_at < ?
             "#,
+            )
+            .await?,
         )
         .bind(now.to_rfc3339())
         .bind(now.to_rfc3339())

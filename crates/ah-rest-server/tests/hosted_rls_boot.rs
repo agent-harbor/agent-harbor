@@ -6640,3 +6640,219 @@ async fn hosted_github_channel_tables_are_unserved() {
     }
     assert_eq!(restored_error, None, "the reverted catalog must boot");
 }
+
+/// The Delegated Agent Layer's relations a single-owner hub keeps on
+/// PostgreSQL (FHA-M4, migration `20261204000200_delegated_agent_postgres_stores`)
+/// are served by no hosted path. ah-migrate puts all seven under the forced
+/// tenant floor on `org_id` with no serving authority
+/// (`UNSERVED_TENANT_TABLES`); the sessions, the audit log and the pending
+/// drafts carry their agent's organization for that floor.
+///
+/// Proved here, on the three child relations, with two organizations' audit
+/// rows seeded:
+///
+/// * the request login, signed or not, is refused a SELECT, INSERT, UPDATE
+///   and DELETE on each ("permission denied"), even after the shared-schema
+///   platform grant that production has (granted here, then migrated away);
+/// * the floor is real, not only the missing grant: with a transient request
+///   grant inside a rolled-back transaction, a request signed for B sees only
+///   B's audit row, cannot write one for A, and an unsigned one sees nothing;
+/// * the real hosted boot refuses, naming the relation, a request grant on a
+///   child relation; the reverted catalog boots again.
+#[tokio::test]
+async fn hosted_delegated_agent_tables_are_unserved_and_tenant_floored() {
+    let mut log = FailureLog::new("delegated-agent-tables-unserved");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_delegated_agents_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+    let children = [
+        "delegated_agent_sessions",
+        "delegated_agent_audit_log",
+        "delegated_agent_pending_drafts",
+    ];
+
+    // Production's shared-schema platform grant; the next migration's
+    // convergence must take it back.
+    let admin = admin_pool(&db_url).await;
+    sqlx::raw_sql(&format!(
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {} TO {request}",
+        children.map(|table| format!("public.{table}")).join(", "),
+        request = names.request
+    ))
+    .execute(&admin)
+    .await
+    .expect("grant the request role DML, as the shared-schema platform pass does");
+    run_migration(MigrationConfig {
+        migration_database_url: db_url.clone(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("migrate again: convergence takes the grant back");
+
+    // One audit row per organization, written as the database owner would.
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    for org in [&org_a, &org_b] {
+        sqlx::query(
+            "INSERT INTO public.delegated_agent_audit_log \
+               (delegated_agent_id, ts, kind, payload, org_id) \
+             VALUES ($1, '2026-12-03T00:00:00Z', 'inbound', $2, $3)",
+        )
+        .bind(format!("agent-{org}"))
+        .bind(b"{}".to_vec())
+        .bind(org)
+        .execute(&admin)
+        .await
+        .expect("seed an audit row");
+    }
+
+    let signer = test_support::org_context_signer_for_names(&names);
+    ensure_drivers();
+    let request = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&serving_url)
+        .await
+        .expect("request login");
+    let mut reached = Vec::new();
+    for table in children {
+        for statement in [
+            format!("SELECT count(*) FROM public.{table}"),
+            format!("UPDATE public.{table} SET org_id = org_id"),
+            format!("DELETE FROM public.{table}"),
+        ] {
+            for signed in [true, false] {
+                let mut transaction = request.begin().await.expect("begin request probe");
+                if signed {
+                    ah_platform_api::security::set_org_context(&mut transaction, &signer, &org_b)
+                        .await
+                        .expect("sign for organization B");
+                }
+                let outcome = sqlx::query(&statement).execute(&mut *transaction).await;
+                transaction.rollback().await.expect("rollback");
+                log.record(format!(
+                    "{table} signed={signed} `{statement}` -> {outcome:?}"
+                ));
+                match outcome {
+                    Err(error) if error.to_string().contains("permission denied") => {}
+                    other => {
+                        reached.push(format!("{table} signed={signed} `{statement}`: {other:?}"))
+                    }
+                }
+            }
+        }
+    }
+    request.close().await;
+
+    // The floor beneath the missing grant, on the audit log.
+    let mut floor = Vec::new();
+    for (name, signed, statement) in [
+        (
+            "signed-b select",
+            true,
+            "SELECT delegated_agent_id FROM public.delegated_agent_audit_log",
+        ),
+        (
+            "unsigned select",
+            false,
+            "SELECT delegated_agent_id FROM public.delegated_agent_audit_log",
+        ),
+    ] {
+        let mut transaction = admin.begin().await.expect("begin floor probe");
+        sqlx::raw_sql(&format!(
+            "GRANT SELECT, INSERT ON TABLE public.delegated_agent_audit_log TO {request}; \
+             GRANT USAGE ON SEQUENCE public.delegated_agent_audit_log_id_seq TO {request}; \
+             SET LOCAL ROLE {request}",
+            request = names.request
+        ))
+        .execute(&mut *transaction)
+        .await
+        .expect("transient request grant");
+        if signed {
+            ah_platform_api::security::set_org_context(&mut transaction, &signer, &org_b)
+                .await
+                .expect("sign the probe for organization B");
+        }
+        let seen: Vec<String> = sqlx::query_scalar(statement)
+            .fetch_all(&mut *transaction)
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let forged = if signed {
+            let insert = sqlx::query(
+                "INSERT INTO public.delegated_agent_audit_log \
+                   (delegated_agent_id, ts, kind, payload, org_id) \
+                 VALUES ('forged', '0', 'inbound', '\\x7b7d', $1)",
+            )
+            .bind(&org_a)
+            .execute(&mut *transaction)
+            .await;
+            Some(insert.is_err())
+        } else {
+            None
+        };
+        transaction.rollback().await.expect("rollback floor probe");
+        floor.push((name, seen, forged));
+    }
+    admin.close().await;
+    log.record(format!("floor={floor:?}"));
+
+    let config = || hosted_config(&serving_url, &worker_url, &maintenance_url, &names);
+    let clean = Server::new(config()).await;
+    let clean_error = clean.as_ref().err().map(ToString::to_string);
+    drop(clean);
+    let drift = format!(
+        "GRANT SELECT ON TABLE public.delegated_agent_audit_log TO {}",
+        names.request
+    );
+    let revert = format!(
+        "REVOKE SELECT ON TABLE public.delegated_agent_audit_log FROM {}",
+        names.request
+    );
+    let admin = admin_pool(&db_url).await;
+    sqlx::raw_sql(&drift).execute(&admin).await.expect("seed the drift");
+    let drifted = Server::new(config()).await;
+    let drift_error = drifted.as_ref().err().map(ToString::to_string);
+    drop(drifted);
+    sqlx::raw_sql(&revert).execute(&admin).await.expect("revert the drift");
+    admin.close().await;
+    let restored = Server::new(config()).await;
+    let restored_error = restored.as_ref().err().map(ToString::to_string);
+    drop(restored);
+    log.record(format!(
+        "clean={clean_error:?} drift={drift_error:?} restored={restored_error:?}"
+    ));
+    fixture.release().await;
+
+    assert!(
+        reached.is_empty(),
+        "the request login reached a child relation: {reached:#?}"
+    );
+    let b_label = format!("agent-{org_b}");
+    assert_eq!(
+        floor[0].1,
+        vec![b_label],
+        "signed for B, the floor shows B's row only"
+    );
+    assert_eq!(
+        floor[0].2,
+        Some(true),
+        "signed for B, a row for A is refused"
+    );
+    assert!(floor[1].1.is_empty(), "unsigned, the floor shows nothing");
+    assert_eq!(clean_error, None, "the converged posture must boot");
+    let drift_error =
+        drift_error.expect("a request grant on the audit log must refuse hosted startup");
+    assert!(
+        drift_error.contains("no-request-access tenant relation `delegated_agent_audit_log`"),
+        "the refusal names the relation: {drift_error}"
+    );
+    assert_eq!(restored_error, None, "the reverted catalog must boot");
+}

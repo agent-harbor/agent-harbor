@@ -724,8 +724,14 @@ present by default.
 7. **Audit trail** — Every inbound, tool call, outbound, draft,
    approval, policy violation, and sandbox event appends to
    `delegated_agent_audit_log` with retention controlled by
-   `audit_retention_days`. The log is host-owned and append-only;
-   neither the agent nor the operator can rewrite past entries.
+   `audit_retention_days`. The log is host-owned and append-only
+   except for retention: past `audit_retention_days` a row is deleted,
+   or, at the Summary level, its payload is replaced by the redaction
+   marker `{"redacted":true}` while its id, time, kind and session stay
+   as the fingerprint that the event happened. The store refuses any
+   other change on both backends (a trigger, migration
+   `20261204000200_delegated_agent_postgres_stores`), so neither the
+   agent nor the operator can rewrite past entries.
 8. **Quota + cost gates** — `rate_outbound_per_*`,
    `rate_inbound_per_hour`, and `cost_budget_per_month_usd` fail
    closed. A compromised or runaway agent cannot escalate into a

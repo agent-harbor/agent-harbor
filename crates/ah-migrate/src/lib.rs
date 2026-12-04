@@ -901,6 +901,18 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `chat_project_bindings`: each forge project's binding to an
 ///   organization's workspace.
 ///
+/// The Delegated Agent Layer's relations (Delegated-Agent-Layer.md "Database
+/// schema"; migration `20261204000200_delegated_agent_postgres_stores`,
+/// FHA-M4), which a single-owner server on PostgreSQL reads and writes on its
+/// main database. No hosted path serves delegated agents yet, so none reads
+/// or writes them. The sessions, the audit log and the pending drafts carry
+/// their agent's `org_id` (the same migration), so each takes the floor too:
+///
+/// * `delegated_agents`, `delegated_agent_workspace_templates`,
+///   `delegated_agent_sessions`, `delegated_agent_audit_log`,
+///   `delegated_agent_cost_ledger`, `delegated_agent_outbound_counters` and
+///   `delegated_agent_pending_drafts`.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -908,7 +920,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 56] = [
+const UNSERVED_TENANT_TABLES: [&str; 63] = [
     "agents",
     "runtimes",
     "operations",
@@ -965,6 +977,13 @@ const UNSERVED_TENANT_TABLES: [&str; 56] = [
     "extension_owner_grants",
     "inbox_cursors",
     "chat_project_bindings",
+    "delegated_agents",
+    "delegated_agent_workspace_templates",
+    "delegated_agent_sessions",
+    "delegated_agent_audit_log",
+    "delegated_agent_cost_ledger",
+    "delegated_agent_outbound_counters",
+    "delegated_agent_pending_drafts",
 ];
 
 /// Product relations with no tenant column that no hosted serving path reads
@@ -1069,11 +1088,14 @@ const REPOSITORY_FETCHER_PRIVILEGES: [(&str, &str); 5] = [
 /// id, migration `20261107000300_session_handles`) is one of them: without it
 /// the request role kept USAGE on `session_handles_id_seq` and the hosted
 /// boot check refused every hosted server.
-const UNSERVED_TENANT_ID_SEQUENCE_TABLES: [&str; 4] = [
+const UNSERVED_TENANT_ID_SEQUENCE_TABLES: [&str; 7] = [
     "agents",
     "runtimes",
     "session_handles",
     "chat_project_bindings",
+    "delegated_agent_audit_log",
+    "delegated_agent_cost_ledger",
+    "delegated_agent_outbound_counters",
 ];
 
 /// Request-role privileges on `share_grants` (Session-Sharing permalink

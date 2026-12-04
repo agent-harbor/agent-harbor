@@ -425,8 +425,7 @@ impl<'a> DelegatedAgentsStore<'a> {
         let filters = json_encode(&new_agent.output_filters)?;
         let cannot_impersonate = json_encode(&new_agent.cannot_impersonate)?;
 
-        sqlx::query(
-            r#"
+        sqlx::query(&crate::dialect::portable(self.pool, r#"
             INSERT INTO delegated_agents (
                 id, org_id, workspace_id, name, purpose,
                 created_by_ah_user_id, created_at, updated_at, status,
@@ -458,8 +457,7 @@ impl<'a> DelegatedAgentsStore<'a> {
                 ?, ?,
                 ?, ?
             )
-            "#,
-        )
+            "#).await?)
         .bind(&id)
         .bind(&new_agent.org_id)
         .bind(&new_agent.workspace_id)
@@ -518,7 +516,7 @@ impl<'a> DelegatedAgentsStore<'a> {
     /// `list_agents` filter.
     pub async fn get_agent(&self, id: &str, org_id: &str) -> Result<Option<DelegatedAgent>> {
         validate_tenant_id(org_id)?;
-        let row = sqlx::query(SELECT_AGENT_SQL)
+        let row = sqlx::query(&crate::dialect::portable(self.pool, SELECT_AGENT_SQL).await?)
             .bind(id)
             .bind(org_id)
             .fetch_optional(self.pool)
@@ -572,7 +570,9 @@ impl<'a> DelegatedAgentsStore<'a> {
         }
         sql.push_str(" ORDER BY created_at ASC, id ASC");
 
-        let mut query = sqlx::query(&sql).bind(&filter.org_id);
+        let portable_sql = crate::dialect::portable(self.pool, &sql).await?;
+
+        let mut query = sqlx::query(&portable_sql).bind(&filter.org_id);
         if let Some(status) = filter.status {
             query = query.bind(status.as_db_str());
         }
@@ -724,7 +724,9 @@ impl<'a> DelegatedAgentsStore<'a> {
         let cannot_impersonate = json_encode(&current.cannot_impersonate)?;
 
         sqlx::query(
-            r#"
+            &crate::dialect::portable(
+                self.pool,
+                r#"
             UPDATE delegated_agents SET
                 workspace_id = ?,
                 name = ?,
@@ -765,6 +767,8 @@ impl<'a> DelegatedAgentsStore<'a> {
                 allow_wildcard_egress = ?
             WHERE id = ? AND org_id = ?
             "#,
+            )
+            .await?,
         )
         .bind(&current.workspace_id)
         .bind(&current.name)
@@ -822,11 +826,15 @@ impl<'a> DelegatedAgentsStore<'a> {
         validate_tenant_id(org_id)?;
         let now = Utc::now();
         let result = sqlx::query(
-            r#"
+            &crate::dialect::portable(
+                self.pool,
+                r#"
             UPDATE delegated_agents
             SET status = 'revoked', updated_at = ?
             WHERE id = ? AND org_id = ?
             "#,
+            )
+            .await?,
         )
         .bind(now.to_rfc3339())
         .bind(id)
@@ -858,12 +866,16 @@ impl<'a> DelegatedAgentsStore<'a> {
         let ephemeral = json_encode(&new_template.ephemeral_dirs)?;
 
         sqlx::query(
-            r#"
+            &crate::dialect::portable(
+                self.pool,
+                r#"
             INSERT INTO delegated_agent_workspace_templates (
                 id, org_id, name, description, components, ephemeral_dirs,
                 created_by_ah_user_id, created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
+            )
+            .await?,
         )
         .bind(&id)
         .bind(&new_template.org_id)
@@ -885,12 +897,16 @@ impl<'a> DelegatedAgentsStore<'a> {
     pub async fn get_template(&self, id: &str, org_id: &str) -> Result<Option<WorkspaceTemplate>> {
         validate_tenant_id(org_id)?;
         let row = sqlx::query(
-            r#"
+            &crate::dialect::portable(
+                self.pool,
+                r#"
             SELECT id, org_id, name, description, components, ephemeral_dirs,
                    created_by_ah_user_id, created_at, updated_at
             FROM delegated_agent_workspace_templates
             WHERE id = ? AND org_id = ?
             "#,
+            )
+            .await?,
         )
         .bind(id)
         .bind(org_id)
@@ -905,13 +921,17 @@ impl<'a> DelegatedAgentsStore<'a> {
     pub async fn list_templates(&self, org_id: &str) -> Result<Vec<WorkspaceTemplate>> {
         validate_tenant_id(org_id)?;
         let rows = sqlx::query(
-            r#"
+            &crate::dialect::portable(
+                self.pool,
+                r#"
             SELECT id, org_id, name, description, components, ephemeral_dirs,
                    created_by_ah_user_id, created_at, updated_at
             FROM delegated_agent_workspace_templates
             WHERE org_id = ?
             ORDER BY created_at ASC, id ASC
             "#,
+            )
+            .await?,
         )
         .bind(org_id)
         .fetch_all(self.pool)
@@ -950,7 +970,9 @@ impl<'a> DelegatedAgentsStore<'a> {
         let ephemeral = json_encode(&current.ephemeral_dirs)?;
 
         sqlx::query(
-            r#"
+            &crate::dialect::portable(
+                self.pool,
+                r#"
             UPDATE delegated_agent_workspace_templates SET
                 name = ?,
                 description = ?,
@@ -959,6 +981,8 @@ impl<'a> DelegatedAgentsStore<'a> {
                 updated_at = ?
             WHERE id = ? AND org_id = ?
             "#,
+            )
+            .await?,
         )
         .bind(&current.name)
         .bind(current.description.as_deref())
@@ -985,10 +1009,14 @@ impl<'a> DelegatedAgentsStore<'a> {
     pub async fn delete_template(&self, id: &str, org_id: &str) -> Result<()> {
         validate_tenant_id(org_id)?;
         let result = sqlx::query(
-            r#"
+            &crate::dialect::portable(
+                self.pool,
+                r#"
             DELETE FROM delegated_agent_workspace_templates
             WHERE id = ? AND org_id = ?
             "#,
+            )
+            .await?,
         )
         .bind(id)
         .bind(org_id)
@@ -1019,13 +1047,18 @@ impl<'a> DelegatedAgentsStore<'a> {
         let state_payload = encode_state_payload(&new_session.state)?;
 
         sqlx::query(
-            r#"
+            &crate::dialect::portable(
+                self.pool,
+                r#"
             INSERT INTO delegated_agent_sessions (
                 id, delegated_agent_id, scope_key, sandbox_handle, workspace_path,
                 executor_id, started_at, last_activity_at, expires_at,
-                message_count, state, state_payload
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                message_count, state, state_payload, org_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                      COALESCE((SELECT org_id FROM delegated_agents WHERE id = ?), ''))
             "#,
+            )
+            .await?,
         )
         .bind(&id)
         .bind(&new_session.delegated_agent_id)
@@ -1039,6 +1072,7 @@ impl<'a> DelegatedAgentsStore<'a> {
         .bind(new_session.message_count as i64)
         .bind(state_tag)
         .bind(state_payload)
+        .bind(&new_session.delegated_agent_id)
         .execute(self.pool)
         .await?;
 
@@ -1049,7 +1083,10 @@ impl<'a> DelegatedAgentsStore<'a> {
 
     /// Look up a session by id.
     pub async fn get_session(&self, id: &str) -> Result<Option<DelegatedAgentSession>> {
-        let row = sqlx::query(SELECT_SESSION_SQL).bind(id).fetch_optional(self.pool).await?;
+        let row = sqlx::query(&crate::dialect::portable(self.pool, SELECT_SESSION_SQL).await?)
+            .bind(id)
+            .fetch_optional(self.pool)
+            .await?;
         match row {
             Some(r) => Ok(Some(map_session_row(&r)?)),
             None => Ok(None),
@@ -1066,7 +1103,9 @@ impl<'a> DelegatedAgentsStore<'a> {
         scope_key: &str,
     ) -> Result<Option<DelegatedAgentSession>> {
         let row = sqlx::query(
-            r#"
+            &crate::dialect::portable(
+                self.pool,
+                r#"
             SELECT id, delegated_agent_id, scope_key, sandbox_handle, workspace_path,
                    executor_id, started_at, last_activity_at, expires_at,
                    message_count, state, state_payload
@@ -1077,6 +1116,8 @@ impl<'a> DelegatedAgentsStore<'a> {
             ORDER BY started_at DESC
             LIMIT 1
             "#,
+            )
+            .await?,
         )
         .bind(delegated_agent_id)
         .bind(scope_key)
@@ -1104,7 +1145,9 @@ impl<'a> DelegatedAgentsStore<'a> {
         scope_key: &str,
     ) -> Result<Option<DelegatedAgentSession>> {
         let row = sqlx::query(
-            r#"
+            &crate::dialect::portable(
+                self.pool,
+                r#"
             SELECT id, delegated_agent_id, scope_key, sandbox_handle, workspace_path,
                    executor_id, started_at, last_activity_at, expires_at,
                    message_count, state, state_payload
@@ -1114,6 +1157,8 @@ impl<'a> DelegatedAgentsStore<'a> {
             ORDER BY started_at DESC, id DESC
             LIMIT 1
             "#,
+            )
+            .await?,
         )
         .bind(delegated_agent_id)
         .bind(scope_key)
@@ -1134,12 +1179,16 @@ impl<'a> DelegatedAgentsStore<'a> {
         scope_key: &str,
     ) -> Result<u32> {
         let row = sqlx::query(
-            r#"
+            &crate::dialect::portable(
+                self.pool,
+                r#"
             SELECT COUNT(*) AS n
             FROM delegated_agent_sessions
             WHERE delegated_agent_id = ?
               AND scope_key = ?
             "#,
+            )
+            .await?,
         )
         .bind(delegated_agent_id)
         .bind(scope_key)
@@ -1155,7 +1204,9 @@ impl<'a> DelegatedAgentsStore<'a> {
         delegated_agent_id: &str,
     ) -> Result<Vec<DelegatedAgentSession>> {
         let rows = sqlx::query(
-            r#"
+            &crate::dialect::portable(
+                self.pool,
+                r#"
             SELECT id, delegated_agent_id, scope_key, sandbox_handle, workspace_path,
                    executor_id, started_at, last_activity_at, expires_at,
                    message_count, state, state_payload
@@ -1164,6 +1215,8 @@ impl<'a> DelegatedAgentsStore<'a> {
               AND state NOT IN ('expired', 'terminated', 'failed')
             ORDER BY started_at ASC
             "#,
+            )
+            .await?,
         )
         .bind(delegated_agent_id)
         .fetch_all(self.pool)
@@ -1175,12 +1228,16 @@ impl<'a> DelegatedAgentsStore<'a> {
     /// `session_max_concurrent`.
     pub async fn count_active_sessions(&self, delegated_agent_id: &str) -> Result<u32> {
         let row = sqlx::query(
-            r#"
+            &crate::dialect::portable(
+                self.pool,
+                r#"
             SELECT COUNT(*) AS n
             FROM delegated_agent_sessions
             WHERE delegated_agent_id = ?
               AND state NOT IN ('expired', 'terminated', 'failed')
             "#,
+            )
+            .await?,
         )
         .bind(delegated_agent_id)
         .fetch_one(self.pool)
@@ -1195,11 +1252,15 @@ impl<'a> DelegatedAgentsStore<'a> {
         let state_tag = new_state.as_db_tag();
         let state_payload = encode_state_payload(new_state)?;
         let result = sqlx::query(
-            r#"
+            &crate::dialect::portable(
+                self.pool,
+                r#"
             UPDATE delegated_agent_sessions
             SET state = ?, state_payload = ?
             WHERE id = ?
             "#,
+            )
+            .await?,
         )
         .bind(state_tag)
         .bind(state_payload)
@@ -1224,11 +1285,15 @@ impl<'a> DelegatedAgentsStore<'a> {
         expires_at: DateTime<Utc>,
     ) -> Result<()> {
         let result = sqlx::query(
-            r#"
+            &crate::dialect::portable(
+                self.pool,
+                r#"
             UPDATE delegated_agent_sessions
             SET last_activity_at = ?, expires_at = ?, message_count = message_count + 1
             WHERE id = ?
             "#,
+            )
+            .await?,
         )
         .bind(last_activity_at.to_rfc3339())
         .bind(expires_at.to_rfc3339())
@@ -1252,7 +1317,9 @@ impl<'a> DelegatedAgentsStore<'a> {
         now: DateTime<Utc>,
     ) -> Result<Vec<DelegatedAgentSession>> {
         let rows = sqlx::query(
-            r#"
+            &crate::dialect::portable(
+                self.pool,
+                r#"
             SELECT id, delegated_agent_id, scope_key, sandbox_handle, workspace_path,
                    executor_id, started_at, last_activity_at, expires_at,
                    message_count, state, state_payload
@@ -1261,6 +1328,8 @@ impl<'a> DelegatedAgentsStore<'a> {
               AND state IN ('provisioning', 'active')
             ORDER BY expires_at ASC
             "#,
+            )
+            .await?,
         )
         .bind(now.to_rfc3339())
         .fetch_all(self.pool)
@@ -1299,12 +1368,17 @@ impl<'a> DelegatedAgentsStore<'a> {
         // and `FeedbackRequestStore::create` in models.rs, which does the same.
         let mut transaction = self.pool.begin().await?;
         let id: i64 = sqlx::query_scalar(
-            r#"
+            &crate::dialect::portable(
+                self.pool,
+                r#"
             INSERT INTO delegated_agent_audit_log (
-                delegated_agent_id, session_id, ts, kind, payload, redactions_applied
-            ) VALUES (?, ?, ?, ?, ?, ?)
+                delegated_agent_id, session_id, ts, kind, payload, redactions_applied, org_id
+            ) VALUES (?, ?, ?, ?, ?, ?,
+                      COALESCE((SELECT org_id FROM delegated_agents WHERE id = ?), ''))
             RETURNING id
             "#,
+            )
+            .await?,
         )
         .bind(&entry.delegated_agent_id)
         .bind(entry.session_id.as_deref())
@@ -1312,6 +1386,7 @@ impl<'a> DelegatedAgentsStore<'a> {
         .bind(&entry.kind)
         .bind(&payload)
         .bind(redactions.as_deref())
+        .bind(&entry.delegated_agent_id)
         .fetch_one(&mut *transaction)
         .await?;
         transaction.commit().await?;
@@ -1375,7 +1450,9 @@ impl<'a> DelegatedAgentsStore<'a> {
         }
         sql.push_str(" ORDER BY ts ASC, id ASC LIMIT ?");
 
-        let mut query = sqlx::query(&sql).bind(&filter.delegated_agent_id);
+        let portable_sql = crate::dialect::portable(self.pool, &sql).await?;
+
+        let mut query = sqlx::query(&portable_sql).bind(&filter.delegated_agent_id);
         if let Some(s) = &session_id {
             query = query.bind(s);
         }
@@ -1464,7 +1541,9 @@ impl<'a> DelegatedAgentsStore<'a> {
         match scope {
             SelfReflectionScope::OwnActivity => {
                 let rows = sqlx::query(
-                    r#"
+                    &crate::dialect::portable(
+                        self.pool,
+                        r#"
                     SELECT al.id, al.delegated_agent_id, al.session_id, al.ts,
                            al.kind, al.payload, al.redactions_applied
                     FROM delegated_agent_audit_log al
@@ -1474,6 +1553,8 @@ impl<'a> DelegatedAgentsStore<'a> {
                     ORDER BY al.ts DESC, al.id DESC
                     LIMIT ?
                     "#,
+                    )
+                    .await?,
                 )
                 .bind(org_id)
                 .bind(agent_id)
@@ -1493,7 +1574,9 @@ impl<'a> DelegatedAgentsStore<'a> {
                     return Ok(Vec::new());
                 };
                 let rows = sqlx::query(
-                    r#"
+                    &crate::dialect::portable(
+                        self.pool,
+                        r#"
                     SELECT al.id, al.delegated_agent_id, al.session_id, al.ts,
                            al.kind, al.payload, al.redactions_applied
                     FROM delegated_agent_audit_log al
@@ -1504,6 +1587,8 @@ impl<'a> DelegatedAgentsStore<'a> {
                     ORDER BY al.ts DESC, al.id DESC
                     LIMIT ?
                     "#,
+                    )
+                    .await?,
                 )
                 .bind(org_id)
                 .bind(agent_id)
@@ -1515,7 +1600,9 @@ impl<'a> DelegatedAgentsStore<'a> {
             }
             SelfReflectionScope::OwnTenantHistory => {
                 let rows = sqlx::query(
-                    r#"
+                    &crate::dialect::portable(
+                        self.pool,
+                        r#"
                     SELECT al.id, al.delegated_agent_id, al.session_id, al.ts,
                            al.kind, al.payload, al.redactions_applied
                     FROM delegated_agent_audit_log al
@@ -1524,6 +1611,8 @@ impl<'a> DelegatedAgentsStore<'a> {
                     ORDER BY al.ts DESC, al.id DESC
                     LIMIT ?
                     "#,
+                    )
+                    .await?,
                 )
                 .bind(org_id)
                 .bind(limit as i64)
@@ -1589,13 +1678,17 @@ impl<'a> DelegatedAgentsStore<'a> {
                 // for one of the agent's own past threads), require the
                 // thread to belong to one of the agent's sessions.
                 let exists: Option<i64> = sqlx::query_scalar(
-                    r#"
+                    &crate::dialect::portable(
+                        self.pool,
+                        r#"
                     SELECT 1
                     FROM delegated_agent_sessions
                     WHERE delegated_agent_id = ?
                       AND scope_key = ?
                     LIMIT 1
                     "#,
+                    )
+                    .await?,
                 )
                 .bind(agent_id)
                 .bind(target_scope_key)
@@ -1615,7 +1708,9 @@ impl<'a> DelegatedAgentsStore<'a> {
         let rows = match scope {
             SelfReflectionScope::OwnTenantHistory => {
                 sqlx::query(
-                    r#"
+                    &crate::dialect::portable(
+                        self.pool,
+                        r#"
                     SELECT al.id, al.delegated_agent_id, al.session_id, al.ts,
                            al.kind, al.payload, al.redactions_applied
                     FROM delegated_agent_audit_log al
@@ -1626,6 +1721,8 @@ impl<'a> DelegatedAgentsStore<'a> {
                     ORDER BY al.ts DESC, al.id DESC
                     LIMIT ?
                     "#,
+                    )
+                    .await?,
                 )
                 .bind(org_id)
                 .bind(target_scope_key)
@@ -1635,7 +1732,9 @@ impl<'a> DelegatedAgentsStore<'a> {
             }
             SelfReflectionScope::OwnActivity | SelfReflectionScope::OwnThreadsOnly => {
                 sqlx::query(
-                    r#"
+                    &crate::dialect::portable(
+                        self.pool,
+                        r#"
                     SELECT al.id, al.delegated_agent_id, al.session_id, al.ts,
                            al.kind, al.payload, al.redactions_applied
                     FROM delegated_agent_audit_log al
@@ -1647,6 +1746,8 @@ impl<'a> DelegatedAgentsStore<'a> {
                     ORDER BY al.ts DESC, al.id DESC
                     LIMIT ?
                     "#,
+                    )
+                    .await?,
                 )
                 .bind(org_id)
                 .bind(agent_id)
@@ -1680,48 +1781,34 @@ impl<'a> DelegatedAgentsStore<'a> {
     ) -> Result<u64> {
         validate_tenant_id(org_id)?;
         let now_str = now.to_rfc3339();
-        sqlx::query(
+        // One statement takes the increment and reads it back, so two
+        // writers of the same bucket never both read the same count (the
+        // read-then-write form let them on PostgreSQL). It runs in a
+        // transaction committed before returning: SQLite's executor can
+        // return the RETURNING row before the statement is stepped to DONE
+        // (see `record_audit_log`).
+        let portable_sql = crate::dialect::portable(
+            self.pool,
             r#"
             INSERT INTO delegated_agent_outbound_counters (
                 org_id, agent_id, bucket_kind, bucket_key, count, created_at
-            ) VALUES (?, ?, ?, ?, 0, ?)
-            ON CONFLICT (org_id, agent_id, bucket_kind, bucket_key) DO NOTHING
+            ) VALUES (?, ?, ?, ?, 1, ?)
+            ON CONFLICT (org_id, agent_id, bucket_kind, bucket_key)
+            DO UPDATE SET count = delegated_agent_outbound_counters.count + 1
+            RETURNING count
             "#,
         )
-        .bind(org_id)
-        .bind(agent_id)
-        .bind(bucket_kind)
-        .bind(bucket_key)
-        .bind(&now_str)
-        .execute(self.pool)
         .await?;
-        sqlx::query(
-            r#"
-            UPDATE delegated_agent_outbound_counters
-            SET count = count + 1
-            WHERE org_id = ? AND agent_id = ?
-              AND bucket_kind = ? AND bucket_key = ?
-            "#,
-        )
-        .bind(org_id)
-        .bind(agent_id)
-        .bind(bucket_kind)
-        .bind(bucket_key)
-        .execute(self.pool)
-        .await?;
-        let new_count: i64 = sqlx::query_scalar(
-            r#"
-            SELECT count FROM delegated_agent_outbound_counters
-            WHERE org_id = ? AND agent_id = ?
-              AND bucket_kind = ? AND bucket_key = ?
-            "#,
-        )
-        .bind(org_id)
-        .bind(agent_id)
-        .bind(bucket_kind)
-        .bind(bucket_key)
-        .fetch_one(self.pool)
-        .await?;
+        let mut transaction = self.pool.begin().await?;
+        let new_count: i64 = sqlx::query_scalar(&portable_sql)
+            .bind(org_id)
+            .bind(agent_id)
+            .bind(bucket_kind)
+            .bind(bucket_key)
+            .bind(&now_str)
+            .fetch_one(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
         if new_count < 0 {
             return Err(Error::generic(format!(
                 "negative count read back for ({org_id}, {agent_id}, {bucket_kind}, {bucket_key}): {new_count}"
@@ -1741,11 +1828,15 @@ impl<'a> DelegatedAgentsStore<'a> {
     ) -> Result<u64> {
         validate_tenant_id(org_id)?;
         let row: Option<i64> = sqlx::query_scalar(
-            r#"
+            &crate::dialect::portable(
+                self.pool,
+                r#"
             SELECT count FROM delegated_agent_outbound_counters
             WHERE org_id = ? AND agent_id = ?
               AND bucket_kind = ? AND bucket_key = ?
             "#,
+            )
+            .await?,
         )
         .bind(org_id)
         .bind(agent_id)
@@ -1775,54 +1866,36 @@ impl<'a> DelegatedAgentsStore<'a> {
         now: DateTime<Utc>,
     ) -> Result<i64> {
         validate_tenant_id(org_id)?;
-        // sqlx-Any has been seen to mis-handle ON CONFLICT DO UPDATE
-        // RETURNING under SQLite (the RETURNING value comes back but
-        // the row is not persisted on the conflict branch).  Use a
-        // two-step pattern: INSERT-OR-IGNORE first, then UPDATE to
-        // accumulate, then SELECT the final value.  All three
-        // statements run on the same pool; on SQLite the pool
-        // serializes them so the math is consistent.
+        // One statement adds and reads the month's total back, so two
+        // writers never lose an addition or both read the same total. It
+        // runs in a transaction committed before returning: SQLite's
+        // executor can return the RETURNING row before the statement is
+        // stepped to DONE, which made the row look unpersisted on the
+        // conflict branch (see `record_audit_log`).
         let now_str = now.to_rfc3339();
-        sqlx::query(
+        let portable_sql = crate::dialect::portable(
+            self.pool,
             r#"
             INSERT INTO delegated_agent_cost_ledger (
                 org_id, agent_id, period_month, cost_cents, last_event_at
-            ) VALUES (?, ?, ?, 0, ?)
-            ON CONFLICT (org_id, agent_id, period_month) DO NOTHING
+            ) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (org_id, agent_id, period_month)
+            DO UPDATE SET cost_cents = delegated_agent_cost_ledger.cost_cents + excluded.cost_cents,
+                          last_event_at = excluded.last_event_at
+            RETURNING cost_cents
             "#,
         )
-        .bind(org_id)
-        .bind(agent_id)
-        .bind(period_month)
-        .bind(&now_str)
-        .execute(self.pool)
         .await?;
-        sqlx::query(
-            r#"
-            UPDATE delegated_agent_cost_ledger
-            SET cost_cents = cost_cents + ?,
-                last_event_at = ?
-            WHERE org_id = ? AND agent_id = ? AND period_month = ?
-            "#,
-        )
-        .bind(cents)
-        .bind(&now_str)
-        .bind(org_id)
-        .bind(agent_id)
-        .bind(period_month)
-        .execute(self.pool)
-        .await?;
-        let new_total: i64 = sqlx::query_scalar(
-            r#"
-            SELECT cost_cents FROM delegated_agent_cost_ledger
-            WHERE org_id = ? AND agent_id = ? AND period_month = ?
-            "#,
-        )
-        .bind(org_id)
-        .bind(agent_id)
-        .bind(period_month)
-        .fetch_one(self.pool)
-        .await?;
+        let mut transaction = self.pool.begin().await?;
+        let new_total: i64 = sqlx::query_scalar(&portable_sql)
+            .bind(org_id)
+            .bind(agent_id)
+            .bind(period_month)
+            .bind(cents)
+            .bind(&now_str)
+            .fetch_one(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
         Ok(new_total)
     }
 
@@ -1912,10 +1985,14 @@ impl<'a> DelegatedAgentsStore<'a> {
     ) -> Result<i64> {
         validate_tenant_id(org_id)?;
         let row: Option<i64> = sqlx::query_scalar(
-            r#"
+            &crate::dialect::portable(
+                self.pool,
+                r#"
             SELECT cost_cents FROM delegated_agent_cost_ledger
             WHERE org_id = ? AND agent_id = ? AND period_month = ?
             "#,
+            )
+            .await?,
         )
         .bind(org_id)
         .bind(agent_id)
@@ -1941,11 +2018,15 @@ impl<'a> DelegatedAgentsStore<'a> {
         validate_tenant_id(org_id)?;
         let now = Utc::now();
         let result = sqlx::query(
-            r#"
+            &crate::dialect::portable(
+                self.pool,
+                r#"
             UPDATE delegated_agents
             SET paused_due_to_cost_budget = ?, updated_at = ?
             WHERE id = ? AND org_id = ?
             "#,
+            )
+            .await?,
         )
         .bind(i64::from(paused))
         .bind(now.to_rfc3339())
@@ -1993,10 +2074,14 @@ impl<'a> DelegatedAgentsStore<'a> {
                 // the window we still drop the row -- retention is a
                 // hard cap.
                 let result = sqlx::query(
-                    r#"
+                    &crate::dialect::portable(
+                        self.pool,
+                        r#"
                     DELETE FROM delegated_agent_audit_log
                     WHERE delegated_agent_id = ? AND ts < ?
                     "#,
+                    )
+                    .await?,
                 )
                 .bind(agent_id)
                 .bind(&cutoff_str)
@@ -2009,10 +2094,14 @@ impl<'a> DelegatedAgentsStore<'a> {
                 // rows outside the window (same as FullTrace at the
                 // boundary; richer payload while live).
                 let result = sqlx::query(
-                    r#"
+                    &crate::dialect::portable(
+                        self.pool,
+                        r#"
                     DELETE FROM delegated_agent_audit_log
                     WHERE delegated_agent_id = ? AND ts < ?
                     "#,
+                    )
+                    .await?,
                 )
                 .bind(agent_id)
                 .bind(&cutoff_str)
@@ -2025,20 +2114,23 @@ impl<'a> DelegatedAgentsStore<'a> {
                 // (id, ts, kind, session_id) but replaces the payload
                 // with a redaction marker so operators can confirm the
                 // event happened without keeping the body around.
-                let redacted = serde_json::json!({"redacted": true});
-                let payload_bytes = serde_json::to_vec(&redacted)?;
+                let payload_bytes = AUDIT_REDACTION_MARKER.as_bytes();
                 let result = sqlx::query(
-                    r#"
+                    &crate::dialect::portable(
+                        self.pool,
+                        r#"
                     UPDATE delegated_agent_audit_log
                     SET payload = ?
                     WHERE delegated_agent_id = ? AND ts < ?
                       AND payload != ?
                     "#,
+                    )
+                    .await?,
                 )
-                .bind(&payload_bytes)
+                .bind(payload_bytes)
                 .bind(agent_id)
                 .bind(&cutoff_str)
-                .bind(&payload_bytes)
+                .bind(payload_bytes)
                 .execute(self.pool)
                 .await?;
                 Ok((0, result.rows_affected()))
@@ -2046,6 +2138,18 @@ impl<'a> DelegatedAgentsStore<'a> {
         }
     }
 }
+
+/// The payload the retention reaper writes over an audit-log row past
+/// `audit_retention_days` at the Summary level
+/// ([`DelegatedAgentsStore::prune_audit_log_for_retention`]): the row keeps its
+/// id, time, kind and session as the fingerprint that the event happened.
+///
+/// It is the only UPDATE the audit log admits. The append-only triggers of
+/// migration `20261204000200_delegated_agent_postgres_stores` compare a new
+/// payload with exactly this text (as bytes on SQLite, as JSON on PostgreSQL)
+/// and refuse any other change; a test checks that the SQLite trigger names
+/// this text.
+pub const AUDIT_REDACTION_MARKER: &str = r#"{"redacted":true}"#;
 
 // ---------------------------------------------------------------------
 // Row decoding

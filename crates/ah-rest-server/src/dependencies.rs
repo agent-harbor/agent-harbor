@@ -252,7 +252,7 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 56] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 63] = [
     "agents",
     "runtimes",
     "operations",
@@ -309,6 +309,13 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 56] = [
     "extension_owner_grants",
     "inbox_cursors",
     "chat_project_bindings",
+    "delegated_agents",
+    "delegated_agent_workspace_templates",
+    "delegated_agent_sessions",
+    "delegated_agent_audit_log",
+    "delegated_agent_cost_ledger",
+    "delegated_agent_outbound_counters",
+    "delegated_agent_pending_drafts",
 ];
 
 /// Product relations with no tenant column that no hosted serving path reads
