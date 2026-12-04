@@ -428,12 +428,12 @@ surface, and an admin credential never launches or carries a session:
 `--admin-auth <MODE>` (on `proxy` also the `admin` section of the proxy
 configuration, `admin: { mode: token-hashes, path: ... }`) selects the mode:
 
-| Mode                  | Meaning                                                                                                                                                                                  |
-| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `disabled` (default)  | The status and metrics routes answer `404` `admin_surface_disabled` everywhere (fail closed). Liveness stays public.                                                                     |
-| `token-file:<PATH>`   | One bearer token in a file owned by this user with no group or other permission bit, as the server service token (a `0644` file is a start failure). Alias: `--admin-token-file <PATH>`. |
-| `token-hashes:<PATH>` | `<sha256-hex> <label>` per line — the device token file's format, read into a separate table — so the host holds no usable admin token.                                                  |
-| `none`                | No authentication. Only when asked for by name; meant for a loopback `--admin-listen` scraped by a local collector. A warning is logged on a non-loopback listener.                      |
+| Mode                  | Meaning                                                                                                                                                                                                  |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `disabled` (default)  | The status and metrics routes answer `404` `admin_surface_disabled` everywhere (fail closed). Liveness stays public.                                                                                     |
+| `token-file:<PATH>`   | One bearer token in a file owned by this user with no group or other permission bit, as the server service token (a `0644` file is a start failure). Alias: `--admin-token-file <PATH>`.                 |
+| `token-hashes:<PATH>` | `<sha256-hex> <label>` per line — the device token file's format, read into a separate table — so the host holds no usable admin token.                                                                  |
+| `none`                | No authentication, on the `--admin-listen` socket only. Only when asked for by name, and only with `--admin-listen` (without it, a start failure). A warning is logged on a non-loopback admin listener. |
 
 The token is presented as `Authorization: Bearer <token>`, or as
 `Proxy-Authorization: Bearer <token>` on the proxy port. Two credential
@@ -450,9 +450,11 @@ status documents and the metrics still carry neither.
 `--admin-listen <ADDR:PORT>` (`server.admin_listen` in the proxy
 configuration) adds a plain-HTTP socket serving the admin routes, in both
 spellings, and nothing else (`404` for every other path). It needs an enabled
-mode: `--admin-listen` with the surface disabled is a start failure. The
-routes are served on the main listener too whenever the mode is not
-`disabled`.
+mode: `--admin-listen` with the surface disabled is a start failure. Under a
+token mode the routes are served on the main listener too; under `none` they
+are served on the `--admin-listen` socket only, and the main listener answers
+them `404` `admin_surface_disabled`, so an unauthenticated scrape target never
+opens the device-facing listener.
 
 `--admin-listen` with `--admin-auth none` is the unauthenticated scrape
 target that a Prometheus server scraping plain HTTP without credentials
@@ -1008,7 +1010,7 @@ separate network namespaces, decision Q16):
   admin token reads a status and an exposition that report the capture
   session, its live load, the exchange, the account's health and the
   provider's limit window; `--admin-auth none --admin-listen` serves only the
-  admin routes on its socket; `--admin-listen` without a mode and a
+  admin routes on its socket, and the main listener answers them `404`; `--admin-listen` without a mode and a
   group-readable admin token file refuse to start. A session switched off a
   limited account, through the real device relay's shim link and without a
   shim, is counted in `switching.switches` and `switching.shim_outcomes` and
