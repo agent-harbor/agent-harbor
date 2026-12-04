@@ -20,6 +20,12 @@
 
 ## 1) Scope & goals (Linux‑specific)
 
+- Follow the approved sandbox principles, tool neutrality and "the sandbox
+  never blocks development progress"
+  ([Agent Harbor Sandboxing Strategies § Principles](Agent-Harbor-Sandboxing-Strategies.md#principles)).
+  Where this document conflicts with them, the principles win, and this
+  document changes.
+
 - Provide a **developer‑illusion** environment: paths, tools, and configs appear in their familiar locations; host build caches are immediately usable under the same paths.
 
 - Maintain a **hardened posture** with **no publicly known escape paths** (defense‑in‑depth across namespaces, mount policy, seccomp, cgroups). Kernel 0‑days are out of scope but we require a current, patched LTS.
