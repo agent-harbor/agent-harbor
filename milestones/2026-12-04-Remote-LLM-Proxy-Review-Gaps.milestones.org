@@ -1,0 +1,157 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: Remote LLM Proxy Review Gaps Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Nothing is started. Each milestone brings the remote proxy, the device relay or the daemon in line with a Remote-LLM-Proxy or Remote-Mode spec section; take them in any order, each beginning with its failing test.
+  :last_updated: 2026-12-04
+  :executive_summary: Planned: gaps between the remote LLM proxy and remote-mode specs and the code (RLPG-M1 to RLPG-M6).
+  :current_milestone: RLPG-M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make the remote proxy, the device relay and the daemon meet what the Remote-LLM-Proxy and Remote-Mode specs state, where the two are apart.
+  :related_specs: [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]], [[file:../specs/Remote-Mode.md][Remote-Mode.md]]
+  :END:
+  Each milestone names the spec section that defines the behaviour; the
+  milestone says only what is built and how it is verified.
+
+* Milestones
+
+** RLPG-M1: A Goose or Qwen Code session moves only to an account the running agent can use
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Every move of a Goose or Qwen Code session to another account (runtime switch, =401= detour, operator-initiated switch, move off a removed account) considers only accounts of the session's Goose provider, or of its Qwen Code base URL; with none, the session is treated as having no permitted alternate ([[file:../specs/Remote-LLM-Proxy-Goose-Qwen-Copilot.md][Remote-LLM-Proxy-Goose-Qwen-Copilot.md]] § Selection and rollover, "An alternate fits the running agent").
+
+*** Verification
+    - test_name: a_qwen_session_switches_only_to_an_account_of_its_base_url
+      description: A Qwen Code session bound to a dashscope.aliyuncs.com account meets a 429; the pool holds a coding-intl.dashscope.aliyuncs.com account and a second dashscope.aliyuncs.com account. The session moves to the second dashscope account. Without it, the session waits out instead of moving to the coding-intl account. Control: two accounts of one endpoint switch as today.
+      status: pending
+    - test_name: a_goose_session_switches_only_to_an_account_of_its_provider
+      description: A Goose session launched on an OpenAI key meets a 429 with only an Anthropic Goose key as the other account; it is not moved to it. Control: a second OpenAI key is chosen.
+      status: pending
+
+*** Key Source Files
+    - crates/llm-api-proxy/src/remote/selection.rs - the alternate selection (=alternates_only=); nothing compares provider or endpoint today.
+    - crates/llm-api-proxy/src/remote/injection.rs - =endpoint_key_credential=, which presents each key on its own host only.
+
+*** Outstanding Tasks
+    - [ ] Write the two tests above first; both fail on today's code, which picks any active permitted account of the agent.
+
+** RLPG-M2: Every relay on this host's loopback requires its session's access key
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] A device relay that listens on this host's loopback (a =--no-sandbox= launch, an ACP adapter, a daemon task outside the namespace sandbox) generates an access key and answers every request without it =407=, as a guest relay does; the host agent receives the key as the credentials of its =HTTPS_PROXY= ([[file:../specs/Remote-LLM-Proxy-Launch.md][Remote-LLM-Proxy-Launch.md]] § Devcontainer and VM guests, "The key is not a guest's alone").
+    - [ ] The local capture listener that replaces the relay ([[file:../specs/Unified-Capture-Path.md][Unified-Capture-Path.md]]) keeps the same property when it lands.
+
+*** Verification
+    - test_name: a_host_relay_refuses_a_connection_without_its_sessions_key
+      description: Beside the guest-relay tests of crates/llm-api-proxy/tests/guest_relay.rs, a host session's relay on this host's loopback refuses a request with no key and with another session's key (407) and serves its own agent, whose HTTPS_PROXY carries the key. Control: a guest relay behaves the same today.
+      status: pending
+    - test_name: a_host_network_guest_cannot_use_a_no_sandbox_sessions_relay
+      description: In crates/ah-cli/tests/remote_llm_proxy_e2e.rs, a --no-sandbox remote-mode session runs beside a --network host devcontainer session; the container's process connects to the host session's relay port and is refused 407. Today it is served under the host session's account and policy. Control: it is served through its own guest relay.
+      status: pending
+
+*** Key Source Files
+    - crates/llm-api-proxy/src/remote/relay.rs - the =407= check runs only when =guest_access= is set.
+    - crates/ah-cli/src/agent/remote_llm_proxy.rs - the relay's start and the agent's =HTTPS_PROXY=.
+
+*** Outstanding Tasks
+    - [ ] Write the two tests above first; the second fails on today's code, which checks a key on guest relays only.
+
+** RLPG-M3: A session id two servers claim is refused as ambiguous, not routed to the first
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =SessionRoutingTable= answers =ambiguous= (with the servers that claim the id) for a request without a server name when =RemoteSessionIndex= or the discovery finds the id on more than one server, and sends nothing to any of them; the control socket's =SessionRouteReply= and the CLI's brokered commands and attach report it ([[file:../specs/Remote-Mode.md][Remote-Mode.md]] § 3.5 Transparent CLI Brokering, routing table and control socket).
+
+*** Verification
+    - test_name: an_unqualified_session_id_two_servers_claim_is_ambiguous
+      description: Two test servers in the catalog both list session id X; an unqualified GetSession, SendSessionPrompt, StopSession and AttachSessionTerminal for X answer ambiguous naming both, and neither server receives the prompt or the stop. Today the server whose name sorts first receives them. Control: the same requests with a server name reach that server; an id only one server lists is routed as today.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-server/src/session_index.rs - =server_of= returns the first server by name that lists the id.
+    - crates/ah-server/src/session_router.rs - =SessionRoutingTable=, the discovery on every online server.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's code.
+
+** RLPG-M4: A provider-restricting policy serves the Goose and Qwen Code accounts it permits
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] The portable policy's provider check reads a Goose account's provider from its descriptor (=provider=) and a Qwen Code account's from the provider its base URL serves, instead of from the agent (=routing::provider_for_agent=), at selection and on every switch, so RLP-AREQ6 holds for these agents ([[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] § RLP-AREQ6; [[file:../specs/Remote-LLM-Proxy-Goose-Qwen-Copilot.md][Remote-LLM-Proxy-Goose-Qwen-Copilot.md]] § Not served). The ⚠ of RLP-AREQ6 and the "Not served" bullet go when it lands.
+
+*** Verification
+    - test_name: a_provider_policy_serves_a_goose_account_of_a_permitted_provider
+      description: A repository policy allowing only openai, and a proxy host holding a Goose OpenAI key and a Goose Anthropic key; a Goose session is bound to the OpenAI key, and refused only when the OpenAI key is removed. Today it is refused with both present. Control: a policy restricting accounts only serves the OpenAI key today.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-credentials/src/routing.rs - =provider_for_agent=, per agent.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's code.
+
+** RLPG-M5: A replayed handover is refused after its account was removed or moved
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =push= puts a random =handover_id= inside the UMK-sealed envelope of every handover object, and =pull= on the proxy host records the =handover_id= of every handover it takes or refuses in its store, apart from the entries and kept through =ah credentials remove=, a transfer and a restore; a handover whose id is recorded is replaced by a tombstone and reported, before any credential is written or the provider contacted ([[file:../specs/Remote-LLM-Proxy-Held-Login-Custody.md][Remote-LLM-Proxy-Held-Login-Custody.md]] § How a login reaches the proxy host).
+
+*** Verification
+    - test_name: a_replayed_handover_is_refused_after_the_account_is_removed
+      description: A proxy host takes a handover, the account is removed with ah credentials remove, and the relay serves the same handover object again under a higher version; pull refuses it, writes no credential and makes no provider request. Today it is taken again. Control: a new handover of the same account, pushed after the removal, is taken.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-cli/src/credentials/sync.rs - =apply_pulled_objects=, =take_handovers=.
+    - crates/ah-vault-sync-client/src/client.rs - =pull=, =pull_decision=.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's code.
+
+** RLPG-M6: The Cloud Code API is an allowlist of the methods agy calls
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =CLOUD_CODE= in =llm_api_proxy::remote::path_policy= names the =/v1internal:<method>= methods agy 1.4.5 is observed to call, with that version, in place of the =/v1internal:*= namespace less =CLOUD_CODE_DENIED= ([[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]] § Remote proxy service, "Path allowlist"; [[file:../specs/Remote-LLM-Proxy-Held-Logins.md][Remote-LLM-Proxy-Held-Logins.md]] § Decisions, Q42).
+
+*** Verification
+    - test_name: an_unlisted_cloud_code_method_is_refused
+      description: A request to a Cloud Code host for /v1internal:someNewMethod, a method agy 1.4.5 does not call and the denylist does not name, is refused with remote_proxy_path_refused before any credential is looked up. Today it is forwarded. Control: /v1internal:streamGenerateContent is forwarded.
+      status: pending
+    - test_name: agy 1.4.5 real-binary session through the proxy
+      description: A real agy 1.4.5 session through the remote proxy completes a turn with no remote_proxy_path_refused, which shows the list covers what the release calls.
+      status: pending
+
+*** Key Source Files
+    - crates/llm-api-proxy/src/remote/path_policy.rs - =CLOUD_CODE=, =CLOUD_CODE_DENIED=.
+
+*** Outstanding Tasks
+    - [ ] Write the first test above; it fails on today's code.
+    - [ ] Observe the methods agy 1.4.5 calls (its bundle and a captured session) and write the list.

@@ -704,7 +704,9 @@ bounds their `last_input_at`. ah-background's camera presence applies to the
 same linked clients. Like their own camera presence, it stands in for input
 and is not bounded by OS idle time. A client that is not linked keeps its own
 signals alone. Where the OS cannot report idle time reliably (Wayland
-sessions, where it can read 0), idle counts as unknown, never as active.
+sessions, where it can read 0), idle counts as unknown, never as active: the
+background report carries `last_input_at: null`, which gives no linked client
+any input (approved 2026-12-04 by ZK, the ah-background owner's request).
 Where it exposes no lock state (Linux without logind's `LockedHint`), the
 lock counts as unknown, never as unlocked (approved 2026-12-04 by ZK, the
 ah-background owner's A.12 condition).

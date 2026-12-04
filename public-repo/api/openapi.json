@@ -17083,6 +17083,17 @@
               }
             ]
           },
+          "managerComposing": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxManagerComposing",
+                "description": "A Manager composing an answer for the item now: the live claim a\nManager holds on it on the server that owns it\n(`specs/Inbox-Prioritization.md` § \"Manager composing\"). Absent while\nno Manager holds it, and while the operator holds it\n([`INBOX_OPERATOR_CLAIMANT`]). It never stops the user from answering:\nthe user's send wins, and ends it."
+              }
+            ]
+          },
           "managerRole": {
             "type": [
               "string",
@@ -17138,6 +17149,31 @@
           "async_feedback",
           "budget_approval_required"
         ]
+      },
+      "InboxManagerComposing": {
+        "type": "object",
+        "description": "An inbox item's `managerComposing`: which Manager is composing an answer\nfor it, since when, and when its claim lapses unless renewed.",
+        "required": [
+          "claimant",
+          "since",
+          "expiresAt"
+        ],
+        "properties": {
+          "claimant": {
+            "type": "string",
+            "description": "The claim's claimant: a scheduler's `evaluation-scheduler:<id>`, or a\nManager session's id."
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the claim lapses unless renewed."
+          },
+          "since": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the claimant took the claim (a renewal by the same claimant\nkeeps it)."
+          }
+        }
       },
       "InboxResponse": {
         "type": "object",

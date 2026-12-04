@@ -52,6 +52,7 @@ import {
 } from '../../stand-ins/calls';
 import { recordedTaskDetailsFixture } from '../../stand-ins/recorded-task-details';
 import { RecordedScenario, scenarioPicker, type ScenarioArgs } from './scenario-picker';
+import { phoneStory, withKeyboardUp } from '../phone-frame';
 import {
   CLAUDE_CODE_ALL_EVENTS,
   CODEX_ALL_EVENTS,
@@ -1374,3 +1375,39 @@ export const RingAnsweredCallPanel: Story = {
     await expect(screen.getByTestId('task-details-review-sidebar')).toBeVisible();
   },
 };
+
+/**
+ * A live call on a 360 px phone with the on-screen keyboard up
+ * (specs/WebUI-PRD.md WUI-PHONE-AREQ1, WCALL-AREQ4): the rest of the bottom
+ * band steps aside and the call bar stays, with its microphone state and
+ * Hang up in reach. The keyboard is simulated (phone-frame.tsx).
+ */
+export const PhoneKeyboardLiveCall: Story = {
+  ...RingAnsweredCallPanel,
+  ...phoneStory('phone360'),
+  beforeEach: withKeyboardUp,
+  // Not RingAnsweredCallPanel's play: below the narrow breakpoint the panel
+  // is the call page's full-size layout, not the right sidebar's place
+  // (WCALL-AREQ7), so only the answer and the collapse are shared.
+  play: async () => {
+    const toast = await screen.findByTestId('call-ring-toast', {}, SLOW);
+    await userEvent.click(within(toast).getByRole('button', { name: /^Answer/ }));
+    await expect(await screen.findByTestId('active-call-panel', {}, SLOW)).toBeVisible();
+    await userEvent.click(screen.getByTestId('call-collapse'));
+    await expect(await screen.findByTestId('call-bar', {}, SLOW)).toBeVisible();
+    await expect(
+      within(screen.getByTestId('call-bar')).getByRole('button', { name: /Hang up/ }),
+    ).toBeVisible();
+    await expect(screen.getByTestId('app-footer')).not.toBeVisible();
+  },
+};
+
+/**
+ * The task page on an iPhone 13, installed (specs/WebUI-PRD.md
+ * WUI-PHONE-AREQ1): the sidebars collapse to their toggles, and the top and
+ * bottom bands pad by the notch and the home indicator.
+ */
+export const DefaultIPhone: RecordedStory = { ...Default, ...phoneStory('iphone13') };
+
+/** The same on a Pixel 7. */
+export const DefaultPixel: RecordedStory = { ...Default, ...phoneStory('pixel7') };

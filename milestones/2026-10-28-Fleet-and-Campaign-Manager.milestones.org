@@ -2288,14 +2288,14 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       approval: approved 2026-11-24 by operator (relayed by agent-upgrades)
     - spec: specs/Active-Proxy.md
       sections: Journal-feed turns (The seed script (the seeded start): its rules)
-      summary: Proposed, beyond the 2026-11-24 decision: the script only on role baseline, a launch failing on an invalid script or one over 64 KiB; the step read from the request (positional ids =toolu_ahseed_<step>_<call>=, a retry gets the same turn, a request offering no tools gets the fixed reply); a failure on an error, a missing result, a tool not offered or an interrupted turn, answered once and then refused with =400=; the hand-off and failure kept in =state_dir=, an unreadable state counting as failed; the fed blocks set at the hand-off; the ledger records =manager_seed_turn=, =manager_seed_handoff=, =manager_seed_failed=; seed turns never warmed; =watches= refused.
+      summary: Beyond the 2026-11-24 decision: the script only on role baseline, a launch failing on an invalid script or one over 64 KiB; the step read from the request (positional ids =toolu_ahseed_<step>_<call>=, a retry gets the same turn, a request offering no tools gets the fixed reply); a failure on an error, a missing result, a tool not offered or an interrupted turn, answered once and then refused with =400=; the hand-off and failure kept in =state_dir=, an unreadable state counting as failed; the fed blocks set at the hand-off; the ledger records =manager_seed_turn=, =manager_seed_handoff=, =manager_seed_failed=; seed turns never warmed; =watches= refused.
       commits: 85c20fb079 e2edbd5286
-      approval: pending
+      approval: _Approved 2026-12-04 by ZK (FM20 seed-script rules)._
     - spec: specs/Manager-Agent.md
       sections: The seed script (Which request gets which step; Failure; What the launcher reads)
-      summary: Proposed, beyond the 2026-11-24 decision: the proxy's step and failure rules as the launcher sees them (the step read from the request, a failed S refused with =400= and never fed or forked, S forked only after =manager_seed_handoff=). Written by FM21 (mgr-seed-launch), which FM20 implements; FM20 made no commit to this spec.
+      summary: Beyond the 2026-11-24 decision: the proxy's step and failure rules as the launcher sees them (the step read from the request, a failed S refused with =400= and never fed or forked, S forked only after =manager_seed_handoff=). Written by FM21 (mgr-seed-launch), which FM20 implements; FM20 made no commit to this spec.
       commits: 3d8f72959e
-      approval: pending
+      approval: _Approved 2026-12-04 by ZK (FM20 seed-script rules)._
 
 *** Deliverables
     - [X] The feed spec carries the seed script inline (fleet mode included); a spec with a script that does not parse or validate fails the launch. Shown in local mode; fleet mode is a follow-up (Follow-ups 1).
@@ -2850,6 +2850,26 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    it. Each step is one commit, written test-first (the test is recorded red
    before the fix), landed through the queue.
 
+   Operator decisions of 2026-11-26 (/Approved 2026-11-26 by ZK (B34, B35, B36)./):
+   - B34, consent gates evaluation: consent means the session's
+     =--auto-answer= configuration. A session not configured with
+     auto-answering gets no automated Manager action, not even =continue=;
+     its items go to the inbox, for the operator. The scheduler checks the
+     session's auto-answer categories against the item's kind before it
+     spawns or asks the Manager, and before it claims; the narrowest boundary
+     of a session with no =manager= block is nothing (=allow_continue=
+     false). This changes approved behaviour (a session with no stored set
+     was continued). The owner's refusal when a decision arrives stays, as a
+     race guard (=200= =outcome: deferred=, =not_consented=). Step S6.
+   - B35: the user's send wins over a composing Manager; "Manager composing"
+     is visible; a stop action ends the Manager's composition. Server side in
+     this milestone; the inbox view's UI is filed for the inbox owner. Step
+     S7.
+   - B36, who may claim and deliver on another server: option (a) of
+     =specs/REST-Service/API.md= § Claim an inbox item, "Who may claim". The
+     interim rule: any user REST credential that can see the item; agent
+     credentials are refused.
+
 *** Spec Changes
     - =specs/Manager-Agent.md= (approval: pending): FM-AREQ2 "Wherever the
       sessions run" and § The evaluation scheduler, "Sessions on other
@@ -2883,6 +2903,24 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       decision gains "Who may call", the relay's caller identity and "Two
       schedulers, one answer"; the =managerDecision=, =claimItem= and
       =releaseClaim= kinds say whom the origin answers them for.
+      B36 (/Approved 2026-11-26 by ZK (B36)./): the open
+      choice is decided, option (a).
+    - =specs/Manager-Agent.md= (S6; /Approved 2026-11-26 by ZK (B34)./, not approval-pending): § The evaluation scheduler,
+      "Which boundary" and "Sessions on other servers", "Consent": a session with no stored set gets no evaluation (not
+      =continue=); the scheduler checks the session's auto-answer categories
+      against the item's kind before it evaluates (no Manager spawn, no
+      claim) and leaves non-permitted items to the operator; the owner's
+      re-check stays as a race guard.
+    - S7 (/Approved 2026-11-26 by ZK (B35)./; the
+      details ☐ Proposed, approval pending (FM25, 2026-11-28)):
+      =specs/Manager-Agent.md= § The evaluation scheduler, "The user's send
+      wins" (and "Re-planning and cancelling"); =specs/Inbox-Prioritization.md=
+      § Manager Composing (new); =specs/REST-Service/API.md= § Inbox
+      (=managerComposing=), § Claim an inbox item, "The user's send wins",
+      § Stop the Manager's activity on an item (new), § The inbox stream
+      (=claims=), daemon-channel kind =stopManager=;
+      =specs/Agent-Question-Automation.md= § The answering timeline, "The
+      operator's answer ends the timeline".
 
 *** Deliverables
     - [X] S1 Spec changes above, approval pending; fm-mgr told.
@@ -2936,6 +2974,21 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - [ ] S5 The hub variant: the Manager on the hub answers B's directly
       started, streamed-up session, as a process e2e (the claim relay it
       needs is S3b).
+    - [X] S6 (B34) Consent gates evaluation: the scheduler reads the
+      session's consent (its own row, or for another server's item the
+      item's =manager= or the owner's session) before it claims the item
+      or asks the Manager, and evaluates only an item whose kind a permitted
+      category covers: an ended turn any Manager category, a question
+      =questions=, a permission gate =permissions=. A session with no
+      =manager= block, or a set naming no Manager category, gets nothing,
+      not even =continue=; its items stay for the operator. A gated item
+      is neither claimed nor retried a minute later: its point is used up
+      as a deferral's. The owner's consent check on delivery stays as a
+      race guard, and refuses a =continue= to a session with no block.
+    - [X] S7 (B35) The user's send wins over a composing Manager; "Manager
+      composing" is visible; a stop action (server side; the inbox view's
+      UI filed for the inbox owner,
+      =issues/2026-11-28-the-inbox-views-show-no-manager-composing-badge-and-no-stop-button.org=).
 
 *** Verification
     - test_name: e2e_a_daemons_scheduler_claims_a_hub_item_on_the_hub
@@ -3016,6 +3069,98 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       file: crates/ah-rest-server/src/daemon_channel.rs
       description: S3b. The claimItem and releaseClaim request kinds serialize with the spec's field names, round-trip, name their session and get the short claim answer timeout.
       status: passing
+    - test_name: a_direct_session_with_no_manager_block_gets_no_continue
+      file: crates/ah-rest-server/tests/evaluation_scheduler_rest.rs
+      description: S6 (B34). The ended turn of a session with no manager block is never evaluated: over hours of simulated time past its acting point (well over the one-minute retry) the scripted Manager is never asked about it, nothing is delivered, no Manager holds its item, and it stays in the inbox; a consenting session parked at the same moment is continued once at the acting point.
+      status: passing
+      allowed_mocks: ScriptedManagerLlm for the Manager's LLM; TestTaskController for the recorder; ManualWarmthClock
+      negative_control: the red run on 038ab129b9 delivered the Manager's continue to the session with no block
+    - test_name: a_session_whose_categories_do_not_cover_a_question_is_not_evaluated
+      file: crates/ah-rest-server/tests/evaluation_scheduler_rest.rs
+      description: S6 (B34). A session consenting to permissions and feedback, held on a native-TUI question, is not evaluated: the Manager is never asked and nothing reaches the recorder; its twin under questions is answered, and over later hours only that one evaluation happens.
+      status: passing
+      allowed_mocks: ScriptedManagerLlm; TestTaskController for the recorder; ManualWarmthClock
+      negative_control: the red run on 038ab129b9 asked the Manager about the uncovered question
+    - test_name: a_remote_item_without_consent_is_never_handed_to_the_manager
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S6 (B34). A daemon's scheduler reads a hub session's consent before claiming: the hub session with no manager block is never claimed on the hub nor handed to the daemon's Manager, nothing reaches it and it stays in the hub's inbox, over hours of simulated time; the consenting hub session parked at the same moment is answered once.
+      status: passing
+      allowed_mocks: ScriptedManagerLlm behind a gate; TestTaskController for the hub's recorder; in-process RestHarness servers; ManualWarmthClock
+      negative_control: the red run on 038ab129b9 claimed the silent item on the hub while the Manager decided
+    - test_name: the_owner_defers_a_continue_to_a_session_with_no_manager_block
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S6 (B34), the owner's race guard. A continue for the ended turn of a session with no manager block, its claim held, is answered 200 deferred (not_consented) and nothing reaches the session; the same continue for a consenting twin's ended turn is delivered.
+      status: passing
+      allowed_mocks: TestTaskController for the recorder; in-process RestHarness server; ManualWarmthClock
+      negative_control: green on the scheduler's own gate alone is not enough: the owner on the pre-B34 rule (consent_boundary_from_categories, continue always allowed) turns it red (review mutation d2)
+    - test_name: the_users_answer_wins_over_a_composing_manager_and_cancels_its_evaluation
+      file: crates/ah-rest-server/tests/evaluation_scheduler_rest.rs
+      description: S7 (B35). The scheduler's Manager is composing a continuation for an ended turn, holding the item's claim; the user's prompt is accepted (200) and delivered, ends the Manager's claim and cancels the evaluation (the gated Manager never replies once the gate opens); nothing of the Manager's is delivered, then or at the retry.
+      status: passing
+      negative_control: the red run on 868916cc2b: the gated Manager replied after the user's send (its evaluation was not cancelled)
+      allowed_mocks: ScriptedManagerLlm behind a gate; TestTaskController for the recorder; ManualWarmthClock
+    - test_name: the_inbox_shows_the_manager_composing_an_item
+      file: crates/ah-rest-server/tests/evaluation_scheduler_rest.rs
+      description: S7 (B35). While the scheduler's Manager composes, GET /api/v1/inbox serves the item's managerComposing (the claimant, since the claim, its lapse); an item no Manager composes for carries none; the inbox stream sends a changed frame listing the item under claims when the Manager starts.
+      status: passing
+      negative_control: the red run on 868916cc2b: no changed frame came within 10 s (the scheduler's claim did not wake the stream), and the item carried no managerComposing
+      allowed_mocks: ScriptedManagerLlm behind a gate; TestTaskController; ManualWarmthClock
+    - test_name: the_stop_action_ends_the_managers_activity_and_keeps_the_item_with_the_operator
+      file: crates/ah-rest-server/tests/evaluation_scheduler_rest.rs
+      description: S7 (B35). POST /api/v1/inbox/items/{itemId}/stop-manager while the Manager composes answers 200 naming the claim it ended; the item stays listed without managerComposing; the evaluation is cancelled and nothing is delivered; over hours of simulated time the Manager is not asked again and another Manager's claim is refused 409 naming the operator; the user still answers it; an item not waiting is 404.
+      status: passing
+      negative_control: the red run on 868916cc2b: the route answered 404
+      allowed_mocks: ScriptedManagerLlm behind a gate; TestTaskController; ManualWarmthClock
+    - test_name: the_stop_route_refuses_agent_credentials_and_admits_the_users
+      file: crates/ah-rest-server/tests/evaluation_scheduler_rest.rs
+      description: S7 (B35). A session capability token and an SDK token are refused 403 on the stop route and the Manager keeps its claim; an AhUiToken and the WebUI's cookie are admitted (200).
+      status: passing
+      negative_control: the red run on 868916cc2b: the route answered 404
+      allowed_mocks: ScriptedManagerLlm behind a gate; TestTaskController; ManualWarmthClock
+    - test_name: a_users_answer_to_a_fleet_item_wins_over_a_remote_manager
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S7 (B35). A daemon's Manager composes for the hub's ended turn, its claim on the hub; the hub's and the daemon's inboxes show managerComposing naming it; the user's prompt on the daemon reaches the hub's session, ends the daemon's claim on the hub and cancels the daemon's evaluation; nothing of the Manager's reaches the session, then or at the retry.
+      status: passing
+      negative_control: the red run on 868916cc2b: the hub's inbox served no managerComposing
+      allowed_mocks: ScriptedManagerLlm behind a gate; TestTaskController for both servers; in-process RestHarness servers; ManualWarmthClock
+    - test_name: a_stop_on_a_daemon_reaches_the_owner_of_a_fleet_item
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S7 (B35). The stop route on a daemon for a hub item is relayed to the hub (FleetUpstream::stop_manager, the rest client's stop_inbox_item_manager), which ends the daemon's claim and keeps the item for the operator; the daemon's evaluation is cancelled and the Manager is not run again for it; nothing is delivered.
+      status: passing
+      negative_control: red at compile level only (its FleetUpstream stand-in needs the new stop_manager method)
+      allowed_mocks: ScriptedManagerLlm behind a gate; TestTaskController; in-process RestHarness servers; the test's FleetUpstream stand-in
+    - test_name: the_users_send_ends_the_managers_claims_and_holds_the_items_for_a_lifetime
+      file: crates/ah-rest-server/src/inbox_claims_tests.rs
+      description: S7 (B35), unit. operator_answers ends the Manager's claims on the session's items (a session's own hold stands), signals the session's evaluations, refuses claims naming the operator for one lifetime, and a failed send gives the items back; a_stop_keeps_the_item_for_the_operator_until_its_wait_ends covers stop_manager; the_stop_manager_request_round_trips_with_the_spec_field_names (daemon_channel.rs) the stopManager kind.
+      status: passing
+    - test_name: an_agents_send_does_not_take_the_item_from_a_composing_manager
+      file: crates/ah-rest-server/tests/evaluation_scheduler_rest.rs
+      description: S7 review. A prompt presenting a session capability token or an SDK (Manager) token leaves the composing Manager its claim. In this harness both are refused 403 before the handler, so this pins the end-to-end outcome, not users().
+      status: passing
+      negative_control: none at the handler: users() without the agent-credential check survives it (review mutation m8); only_the_users_send_is_the_users pins that
+      allowed_mocks: ScriptedManagerLlm behind a gate; TestTaskController; ManualWarmthClock
+    - test_name: only_the_users_send_is_the_users
+      file: crates/ah-rest-server/src/manager_consent.rs
+      description: S7 review, unit. guarded::users(): no credential and a UI token are the user's; a session capability token, an SDK token and a Manager's token naming its session are not.
+      status: passing
+      negative_control: review mutation m8, users() without the agent-credential check
+    - test_name: an_evaluation_of_an_item_that_leaves_the_inbox_is_cancelled
+      file: crates/ah-rest-server/tests/evaluation_scheduler_rest.rs
+      description: S7 review. The session resumes (the user answered in the terminal) while the Manager composes; the item leaves the inbox and the Manager never replies once the gate opens.
+      status: passing
+      negative_control: review mutation, the run loop not cancelling an evaluation whose item left
+      allowed_mocks: ScriptedManagerLlm behind a gate; TestTaskController; ManualWarmthClock
+    - test_name: a_users_send_that_fails_gives_the_items_back
+      file: crates/ah-rest-server/tests/evaluation_scheduler_rest.rs
+      description: S7 review. The user's empty prompt is refused 400; it ended the Manager's claim and cancelled its evaluation (the Manager never replies once the gate opens), but the operator does not keep the item, and another Manager's claim is admitted.
+      status: passing
+      negative_control: review mutations, sent() not calling operator_withdraws (m12), and operator_answers not broadcasting the cancellation (m1)
+      allowed_mocks: ScriptedManagerLlm behind a gate; TestTaskController; ManualWarmthClock
+    - test_name: delivering_here_ends_the_managers_claim_as_the_users_send
+      file: crates/ah-rest-server/tests/direct_session_prompt_relay.rs
+      description: S7 review. The origin's side of a relayed prompt (prompt_session_here) ends the Manager's claim on the session's item there and cancels the session's evaluations.
+      status: passing
+      negative_control: review mutation, prompt_session_here not calling the_user_answers
     - test_name: a_manager_on_one_daemon_answers_a_native_question_on_another_through_the_hub
       file: crates/ah-cli/tests/fleet_manager_substrate_fm25.rs
       description: S4. Real ah server hub, daemons A and B; B's consenting direct session asks a question in its TUI; A's Manager answers; B's agent receives the answer keystrokes.
@@ -3222,6 +3367,182 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       claimant's claim (route and scheduler), consent or history from the
       local row, no renewal, evaluating a degraded server's item, delivering
       a remote decision locally.
+    - S6 (2026-11-27, mgr-substrate; B34): =ManagerItemEvaluator::consent=
+      reads the session's =manager= block first, before =remote_site=, the
+      claim and the Manager: this server's row (=get_session=, whose history
+      the evaluation then reuses), or for another server's item the item's
+      =manager=, else the owner's =GET /api/v1/sessions/{id}= (reused as the
+      evaluation's session, so the owner is not read twice).
+      =session_boundary= compiles it with =consent_boundary_from_categories=
+      and turns =allow_continue= off when the set names no gated category (no
+      block, =none=, =safety-prompts= alone). =boundary_covers= is the
+      category-to-kind mapping, taken from =deadline_step= and
+      =ConsentBoundary::for_gate=: an ended turn is covered when any action
+      is allowed (any of =questions=, =permissions=, =feedback=,
+      =product-decisions=, =all=); a question (=question_gate= =Question=)
+      by =questions= (or =all=); a permission gate, or a pending question no
+      question event explains, by =permissions= (or =all=); a login,
+      approval, budget approval or async feedback by none. An uncovered item
+      ends as =EvaluationOutcome::Deferred= ("not_consented"): its point is
+      used up and it is planned at its next one, so it is never claimed and
+      never retried a minute later; consent is read again at each point.
+      =handlers::manager_decision= uses the same =session_boundary=, so the
+      owner refuses a =continue= for a session with no block (=200 deferred
+      not_consented=). Tests changed for B34 (none weakened): the
+      =evaluation_scheduler_rest= fixture's =parked_turn=/=held_on_question=
+      sessions, and the =ScriptedSpawnHost='s spawned sessions, consent with
+      =questions=; =e2e_scheduler_continues_before_a_warm_cache_expires=
+      names =questions= instead of an empty set;
+      =e2e_scheduler_never_answers_a_permission_gate_under_questions_alone=
+      now asserts the Manager is never asked (it was asked and deferred);
+      =e2e_a_manager_sessions_ended_turn_is_evaluated_like_any_other= and
+      =e2e_the_managers_own_question_is_not_evaluated= give their sessions
+      =questions=, so the latter still fails only by the own-wait rule; the
+      daemon's own session of
+      =e2e_a_daemons_scheduler_passes_over_an_item_the_hub_holds_claimed=
+      consents. Red: the three S6 tests on 038ab129b9 (behavioural).
+      Review additions: =the_owner_defers_a_continue_to_a_session_with_no_manager_block=
+      covers the owner's race guard for a =continue= (no test caught the
+      owner on the pre-B34 rule), and
+      =a_remote_item_without_consent_is_never_handed_to_the_manager= also
+      asserts the daemon sent the hub one claim release, the consenting
+      item's, so a gate placed after the claim is caught.
+      =inbox_read_independent_of_history= flakes on the foreign-queue
+      watcher's =pragma data_version= in its statement capture; that is
+      pre-existing and fixed upstream by 8deb120b7b (hub-perf-roster), not
+      here.
+    - S7 (2026-11-28, mgr-substrate; /Approved 2026-11-26 by ZK (B35)./). The user's send wins:
+      - =manager_consent::guarded='s session-answering routes (=prompt=,
+        =input=, =permissions/{reqId}=, =feedback/{request}/respond=, the
+        sudo and domain approval decisions, and a task feedback answer
+        naming a session) call =handlers::inbox::the_user_answers= before
+        they deliver, for a caller that is neither a Manager
+        (=ManagerCaller= naming a session) nor an agent
+        (=data_auth::presents_agent_credential=).
+      - That calls =InboxClaims::operator_answers=. It ends every claim on
+        the session's items; a Manager session's hold of its own session
+        stands. It holds the session's items for the operator for one
+        =manager.claim-lifetime=: =claim= refuses with claimant =operator=
+        (=INBOX_OPERATOR_CLAIMANT=), and =holder= reports it.
+      - It also broadcasts the session id on =InboxClaims::cancellations=
+        and wakes the inbox stream. A send that fails calls
+        =operator_withdraws=.
+      - =prompt_session_here=, the origin's side of a relayed prompt, does
+        the same: neither the fleet connection nor the reverse stream says
+        who sent a message, so a relayed prompt counts as the user's.
+      - The scheduler's run loop gives each evaluation a
+        =CancellationToken=. It cancels the token on a broadcast for the
+        item's session (on =Lagged=, for any item the operator holds) and
+        when the item leaves the inbox. =evaluate= races =try_evaluate=
+        against the token: the Manager's future is dropped (an LLM request
+        ends, a spawned session is ended), the outcome is =NotEvaluated=
+        and the claim is released.
+      - A claim refused by =operator=, here or on the owning server, ends
+        the evaluation as =Deferred= ("the operator holds the item"), so
+        the point is used up and the item is not retried a minute later.
+        A remote scheduler's evaluation learns of the send at its next
+        renewal, at its re-claim before delivery, or when it reads the item
+        gone; the owner refuses its decision meanwhile (=claim_not_held=).
+    - "Manager composing" is visible:
+      - =InboxClaim= gained =taken_at_ms= (a renewal keeps it).
+      - =InboxClaims::composing= returns the live claim on the item's own
+        key, and nothing while the operator holds the item.
+      - =inbox::inbox_for= fills the wire item's =managerComposing=
+        (=InboxManagerComposing {claimant, since, expiresAt}=) from it. It
+        reads memory only, so no DB read is added to the polled path.
+      - The scheduler's own claim and release now wake the inbox stream
+        (=change_signal=); before, only the REST claim route did, so the
+        stream's =claims= frame for a scheduler's claim waited for its
+        30 s safety read.
+      - A fleet item on a daemon's merged inbox carries the owner's value.
+        The hub's copy of a direct session's item carries none, because the
+        claim is held at the origin (named in the spec).
+    - The stop action: =POST /api/v1/inbox/items/{itemId}/stop-manager=
+      (=handlers::inbox::stop_inbox_item_manager=, contract
+      =InboxManagerStopped {itemId, ended}=).
+      - It refuses with =403= an agent credential and a Manager's token,
+        and admits UI credentials.
+      - A local item: =InboxClaims::stop_manager= ends the claim, holds the
+        item for the operator until =InboxClaims::end= (the item left the
+        inbox; at most 4096 stops kept), and broadcasts the cancellation.
+      - A direct session's item on the hub is relayed down the reverse
+        stream (=DaemonChannelRequest::StopManager=,
+        =DaemonChannels::request_stop_manager=, the 4 s claim timeout). On
+        the origin, =LocalSessions::stop_manager= and
+        =AppStateLocalSessions= serve it through
+        =stop_inbox_item_manager_here=, only for a session sent there.
+      - A fleet item on a daemon goes through =FleetUpstream::stop_manager=,
+        implemented by =UpstreamBroker= (=fleet_stop_manager=) over the
+        rest client's new =stop_inbox_item_manager=.
+      - A relaying server cancels its own evaluations of the session after
+        the owner answered, so the release its cancelled evaluation sends
+        cannot free the claim before the owner names it in =ended=.
+    - UI: not built here. Filed for the inbox views' owner as
+      =issues/2026-11-28-the-inbox-views-show-no-manager-composing-badge-and-no-stop-button.org=.
+    - Red (behavioural, the S7 tests over 868916cc2b's sources): the
+      gated Manager replied after the user's send; no inbox-stream frame
+      came for the scheduler's claim; the stop route answered =404=; the
+      hub served no =managerComposing=. Green: the six S7 integration tests,
+      the inbox_claims and daemon-channel unit tests,
+      =evaluation_scheduler_rest= and the lib inbox, scheduler, decision and
+      claims tests, the fleet, merge, manager and stream binaries, and the
+      14 stack-margin tests on the default stack.
+    - A second stop keeps the first stop's =since=; the green run caught
+      that, through
+      =a_stop_keeps_the_item_for_the_operator_until_its_wait_ends=.
+    - Known red: the 5k-session inbox timing tests
+      (=test_restart_reads_rows_with_zero_replay_for_5k_sessions=,
+      =test_restart_with_status_drift_answers_in_100ms_for_5k_sessions=),
+      four =direct_upstream_m20= upload and registration timing tests,
+      and =inbox_read_is_independent_of_history=. The flake in the last one
+      is the pragma capture, fixed upstream by 8deb120b7b, which is not
+      merged here.
+    - All of them failed on 868916cc2b (S6) as well, in a back-to-back A/B
+      run in one unit, two runs per tree (=REMOTE_JOBS=2=, high-mem-server
+      at load 120 and above). Inbox reads took 0.8 to 3.0 s on S7 and 2.3
+      to 8.0 s on S6.
+    - =managerComposing= adds two in-memory map lookups per listed item,
+      and no database read.
+    - Review (2026-11-29, mgr-substrate). Fixed:
+      - The run loop was the only listener for the user's send and stop,
+        and it reads the merged inbox inline, so a cancellation waited for
+        that read (a fleet server's read under load). On high-mem-server
+        =a_users_answer_to_a_fleet_item_wins_over_a_remote_manager= went red
+        once: the daemon's Manager replied after the send. =evaluate= now
+        subscribes to =InboxClaims::cancellations= itself, before it claims,
+        and races it beside the token, so the turn ends at once. The run
+        loop still cancels for an item that left the inbox, and on =Lagged=.
+      - =InboxManagerComposing= was missing from the contract's
+        =openapi_schema()= components, though =InboxItem= now refers to it.
+        It is registered, and =public-repo/api/openapi.json= is regenerated
+        (=dump_openapi=), as =public_contract_tests= requires.
+      - Tests added for behaviour no test pinned. Each was proven by a
+        mutation that turned it red:
+        - =only_the_users_send_is_the_users= (=manager_consent.rs=, unit):
+          =users()= without the agent-credential check. The integration
+          tests do not catch that mutation, nor the stop route admitting an
+          agent's credential: the harness refuses both agent credentials on
+          the prompt and stop routes before the handlers
+          (=an_agents_send_does_not_take_the_item_from_a_composing_manager=,
+          =the_stop_route_refuses_agent_credentials_and_admits_the_users=
+          stay green). The stop route now asks =guarded::users= too, so the
+          one unit test pins both routes' rule.
+        - =an_evaluation_of_an_item_that_leaves_the_inbox_is_cancelled=: the
+          run loop not cancelling a left item.
+        - =a_users_send_that_fails_gives_the_items_back=: =sent= not calling
+          =operator_withdraws=. It also checks that the failed send's
+          cancellation stands, the one integration check of
+          =operator_answers='s own broadcast. In the other send tests the
+          item leaves the inbox too, which cancels the evaluation anyway.
+        - =delivering_here_ends_the_managers_claim_as_the_users_send=
+          (=direct_session_prompt_relay.rs=): =prompt_session_here= not
+          taking the items.
+      - Known limit, as the spec states: a Manager's or an agent's prompt
+        through a relaying server's prompt route counts as the user's at the
+        owner. That route is the hub's for a direct session and the daemon's
+        for a fleet session. A scheduler's own decision never takes that
+        route (=manager-decision= and =managerDecision=), so it cannot cancel
+        itself this way.
 
 ** FM26: The Conversation Router, "Send to … Instead" and the Start Page Setting
    :PROPERTIES:

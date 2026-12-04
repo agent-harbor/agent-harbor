@@ -256,6 +256,13 @@ The resolved set is compiled into a `ConsentBoundary` and fed into `DecisionFram
 takes no act on a `none` session, not even `continue`. `--auto-answer continue` sets only
 `allow_continue`: the Manager may urge the session on, and it answers no question, approves no
 gate, resolves no feedback and makes no product decision.
+The evaluation scheduler follows the same rule: a session whose set names no
+category of the Manager's boundary (no set, `none`, or `safety-prompts` alone)
+is not configured with auto-answering, and the scheduler gives it no
+automated Manager action at all, its items left to the operator
+(_Approved 2026-11-26 by ZK (B34)._
+[Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler),
+"Which boundary").
 
 `questions` and `permissions` are separate flags (operator decision, 2026-11-11). Both are
 synchronous, blocking waits released the same way (`Session::deliver`), and both are the
@@ -505,7 +512,11 @@ timeline, measured from the moment it entered the inbox:
   write every answer: `auto-draft = ["all"]`, `auto-answer = ["none"]`.
 - **The operator's answer ends the timeline.** Sending the draft, editing it, or
   answering directly cancels every later step. A draft that arrives after the
-  operator answered is discarded.
+  operator answered is discarded. A Manager composing an answer when the
+  operator sends theirs never delays or refuses it: the operator's send wins,
+  ends the Manager's claim and cancels its evaluation, and the inbox shows
+  the Manager composing with a button to stop it (_Approved 2026-11-26 by ZK (B35)._
+  [Manager-Agent.md → The user's send wins](Manager-Agent.md#the-users-send-wins)).
 - **An item on the operator's screen is not answered for them.** While the operator
   has the item open (its task-details page shows it), the `time-to-answer` timer is
   held; it resumes, with the time already elapsed, when they navigate away. Drafting

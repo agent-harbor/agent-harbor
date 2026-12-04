@@ -514,7 +514,9 @@ impl ViewerContextBreakdown {
             // The replay viewer has no hub, so no account popup to open.
             PopupAction::SwitchAccount
             | PopupAction::OpenInboxItem(_)
-            | PopupAction::OpenAccountPopup => {}
+            | PopupAction::OpenAccountPopup
+            | PopupAction::ConfirmLink
+            | PopupAction::CancelLink => {}
         }
     }
 

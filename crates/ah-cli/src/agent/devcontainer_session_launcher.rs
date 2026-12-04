@@ -555,6 +555,10 @@ impl VmSessionLauncher for RoutingVmSessionLauncher {
         }
     }
 
+    async fn max_instance_deadline(&self, spec: &VmLaunchSpec) -> Option<std::time::Duration> {
+        self.route(spec).ok()?.max_instance_deadline(spec).await
+    }
+
     async fn on_enrolled(
         &self,
         spec: &VmLaunchSpec,

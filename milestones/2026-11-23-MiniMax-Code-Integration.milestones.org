@@ -346,6 +346,7 @@
 *** Deliverables
     - [X] Stuck-command vector: =tests/agent-matrix/stuck-commands/tests/minimax_code_stuck_commands.rs= (=interactive_stdin=, strict: no skipped verification; a host without =mcode= records a tracked skip). It passes with =mcode= 0.7.6 present; like every agent's cell it runs the shared runner's scenario validation, which does not execute the agent (=tests/agent-matrix/stuck-commands/src/runner.rs=)
     - [ ] Resume-from-AHR vectors — the import registers the session under a new id, which needs the two =runtime-state.sqlite= rows the foreign-SQLite hardening refuses (=issues/2026-11-25-the-foreign-sqlite-hardening-refuses-minimax-codes-runtime-state-store.org=, parked)
+    - [ ] Automatic retry of a run that ended without its result follows spec § "Known issues and quirks": only a stream-json or ACP run whose stream ended before its first =turn.started= is retried; a json, basic-text or TUI run is recorded indeterminate and never replayed. Nothing retries a production run today (only the real-binary test retries the teardown abort). Test: a fake =mcode= that runs a =bash= append under =--output-format json= and aborts before its result is not run a second time; control: the same abort before =turn.started= under =stream-json= is retried
     - [ ] Fault-injection rows — the probe's MiniMax Code profile needs the built-in provider's model catalog (=agent.minimax.io=), whose responses are uncaptured: without them the provider refuses its model (spec § Measured behaviour); needs a live account (M18)
 
 *** Verification
@@ -428,6 +429,8 @@
 
 *** Deliverables
     - [ ] Every matrix listed in the guide § 16
+    - [ ] ACP question row (spec § Agent-Question Automation item 2): an =ask_user= questionnaire over =mcode acp= reaches Agent Harbor as =elicitation/create= (form) and is answered; the same session from a client without =elicitation.form= is measured and its outcome recorded; then the MiniMax Code descriptor adds =QuestionTransport::Acp= (today it claims =Native= only)
+    - [ ] A recorded =ah minimax-code= launch of =mcode= 0.7.6 is refused before =mcode= starts, naming the version and the recorder abort (spec § Agent-Question Automation item 7); today the launcher starts it and only the E2E harness treats 0.7.6 as unavailable (=AgentType::native_tui_host_unavailable_reason=). The =matrix_native_tui.rs= row on a 0.7.6 host asserts the refusal instead of recording a skip
 
 *** Verification
     - Matrix cells pass or are tracked skips
