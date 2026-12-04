@@ -15946,6 +15946,120 @@ fn sandboxed_sessions_reach_only_the_session_listener_with_their_token() {
     );
 }
 
+/// Necessary services (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §7):
+/// every capture route upstream and custom backend on the host's loopback is
+/// rewritten to the slirp host address and its port named, exactly those
+/// ports; a remote route, a route after the wrapper's `--` (the agent's own
+/// arguments) and every other argument are left alone, and without an
+/// uplink nothing is rewritten or opened.
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::parallel(env)]
+fn capture_route_upstreams_on_the_host_loopback_cross_the_sandbox_at_their_ports() {
+    let slirp = sandbox_core::SLIRP_HOST_ADDR;
+    let launch = || -> Vec<String> {
+        [
+            "/bin/llm-api-proxy",
+            "raw-tls-mitm-launch",
+            "--out-dir",
+            "/tmp/capture",
+            "--route",
+            "api.anthropic.com=http://127.0.0.1:41001",
+            "--route",
+            "127.0.0.1=http://127.0.0.1:41001",
+            "--route",
+            "api.openai.com=http://localhost:41002/v1,backend=http://127.0.0.1:41003",
+            "--route",
+            "chatgpt.com=https://chatgpt.com",
+            "--route",
+            "blackholed.example=http://127.0.0.1:9",
+            "--",
+            "/bin/agent",
+            "--route",
+            "api.example=http://127.0.0.1:41999",
+        ]
+        .map(str::to_string)
+        .to_vec()
+    };
+
+    let mut args = launch();
+    let ports = sandbox_capture_route_access(&mut args, true);
+    assert_eq!(ports, vec![41001, 41002, 41003, 9]);
+    let expected: Vec<String> = [
+        "/bin/llm-api-proxy".to_string(),
+        "raw-tls-mitm-launch".to_string(),
+        "--out-dir".to_string(),
+        "/tmp/capture".to_string(),
+        "--route".to_string(),
+        format!("api.anthropic.com=http://{slirp}:41001"),
+        "--route".to_string(),
+        // The source host is the agent's side and stays loopback.
+        format!("127.0.0.1=http://{slirp}:41001"),
+        "--route".to_string(),
+        format!("api.openai.com=http://{slirp}:41002/v1,backend=http://{slirp}:41003"),
+        "--route".to_string(),
+        "chatgpt.com=https://chatgpt.com".to_string(),
+        "--route".to_string(),
+        format!("blackholed.example=http://{slirp}:9"),
+        "--".to_string(),
+        "/bin/agent".to_string(),
+        "--route".to_string(),
+        "api.example=http://127.0.0.1:41999".to_string(),
+    ]
+    .to_vec();
+    assert_eq!(args, expected);
+
+    let mut without_uplink = launch();
+    assert!(sandbox_capture_route_access(&mut without_uplink, false).is_empty());
+    assert_eq!(without_uplink, launch());
+
+    let mut not_wrapped: Vec<String> = [
+        "/bin/agent",
+        "--route",
+        "api.example=http://127.0.0.1:41999",
+    ]
+    .map(str::to_string)
+    .to_vec();
+    assert!(sandbox_capture_route_access(&mut not_wrapped, true).is_empty());
+    assert_eq!(not_wrapped[2], "api.example=http://127.0.0.1:41999");
+}
+
+/// Necessary services (§7): the session's REST server is its session
+/// listener as the sandbox reaches it. A launch's `AH_SDK_BASE_URL` on the
+/// host's loopback (the main REST port) is replaced by it; one naming
+/// another server is left alone; with no reachable listener there is none.
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::parallel(env)]
+fn the_sdk_base_url_of_a_sandboxed_session_is_its_session_listener() {
+    let listener = format!("http://{}:41733/api/v1", sandbox_core::SLIRP_HOST_ADDR);
+    for main_port in [
+        "http://127.0.0.1:3001/api/v1",
+        "http://localhost:3001/api/v1",
+        "http://[::1]:3001/api/v1",
+    ] {
+        assert_eq!(
+            sandbox_sdk_base_url(Some(main_port), Some(&listener)).as_deref(),
+            Some(listener.as_str()),
+            "{main_port}"
+        );
+    }
+    assert_eq!(
+        sandbox_sdk_base_url(None, Some(&listener)).as_deref(),
+        Some(listener.as_str())
+    );
+    assert_eq!(
+        sandbox_sdk_base_url(Some("https://hub.example.test/api/v1"), Some(&listener)),
+        None,
+        "a remote server is not this host's REST server"
+    );
+    assert_eq!(
+        sandbox_sdk_base_url(Some("http://127.0.0.1:3001/api/v1"), None),
+        None,
+        "the main port is never the way in"
+    );
+}
+
 /// Account Limits Dashboard AL2c: a sandboxed capture wrapper's limit-ingest
 /// listener crosses the Linux sandbox only as `AH_DAEMON_SESSION_URL` does
 /// (SDS5): with a slirp uplink, a loopback `http` URL is rewritten to the

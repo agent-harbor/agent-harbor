@@ -1,0 +1,55 @@
+#+TITLE: A Linux-sandboxed capture wrapper's LLM spans never reach an OTLP collector on the host's loopback
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: agent-harbor sbp 8e5fff743b plus the uncommitted SBP-M3 necessary-services change, ah-rest-server::verification, Linux workstation
+  :area: crates/ah-cli/src/agent/start.rs (Linux sandbox arm), llm-api-proxy OTLP export, crates/ah-rest-server/tests/verification.rs
+  :END:
+
+* Observed
+
+  Since decision B of SBP-M3 (2026-12-01) a REST task that names no sandbox
+  runs its agents in the =local= sandbox. With the session's upstream LLM and
+  the REST server reachable from the sandbox (the necessary services of
+  =specs/Sandboxing/Local-Sandboxing-on-Linux.md= §7, decided 2026-12-04),
+  =e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_collector=
+  runs the whole campaign: the three sessions reach their scenario servers
+  through their capture routes, the Manager spawns both sub-sessions through
+  the session listener, and all three complete. It then fails at the trace:
+
+  #+begin_example
+  the trace never completed: ["ah.command_exec", "ah.command_exec", "ah.turn",
+  "ah.session", "ah.campaign", "ah.command_exec", "ah.turn", "ah.session",
+  "ah.command_exec", "ah.turn", "ah.session"] (expected 7 LLM spans)
+  #+end_example
+
+  Every span the recorders and the executor export (outside the sandbox)
+  arrives; none of the capture wrapper's (=chat …=, =responses …=,
+  =ah.proxy.rate_limit_wait=) does. The collector listens on the host's
+  =127.0.0.1=; the capture wrapper runs inside the sandbox, where that address
+  is the sandbox's own loopback, and the host's loopback is reachable only at
+  the ports a launch names. No telemetry status file of the wrapper was
+  written in the run's status directory, so the failure was not observed
+  inside the wrapper itself; the cause above is inferred from where each
+  process runs.
+
+* Expected
+
+  =specs/OpenTelemetry-Observability-Export.md= § "Exporter Lifecycle" hands
+  the telemetry configuration explicitly to the request-capture wrapper, an
+  exporting process, and the M5 verification asserts its LLM spans at the
+  collector. Nothing in the Linux sandbox spec makes a collector reachable
+  from inside the sandbox: the necessary services are only the upstream LLM
+  and the REST server, and a remote collector is not on the egress allowlist
+  either.
+
+* Notes
+
+  Needs a decision, not a workaround: either the configured OTLP collector is
+  a further necessary service of a sandboxed session (named per port on the
+  host's loopback, on the allowlist elsewhere), or the in-sandbox wrapper
+  hands its spans to the recorder outside the sandbox (over the sink it
+  already connects to) and the recorder exports them. Running the test with
+  =sandbox.profile = "disabled"= would hide the gap rather than close it.

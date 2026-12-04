@@ -3104,16 +3104,10 @@ pub fn sandbox_daemon_session_access(
     let Some(mut url) = session_url.and_then(|url| url::Url::parse(url.trim()).ok()) else {
         return access;
     };
-    let loopback = match url.host() {
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        Some(url::Host::Domain(domain)) => domain == "localhost",
-        None => false,
-    };
     let Some(port) = url.port() else {
         return access;
     };
-    if !loopback || url.scheme() != "http" {
+    if !url_names_loopback(&url) || url.scheme() != "http" {
         return access;
     }
     if url.set_host(Some(&sandbox_core::SLIRP_HOST_ADDR.to_string())).is_err() {
@@ -3123,6 +3117,13 @@ pub fn sandbox_daemon_session_access(
     access.host_loopback_port = Some(port);
     access
 }
+
+#[cfg(target_os = "linux")]
+use super::necessary_services::url_names_loopback;
+/// The necessary services of a sandboxed session (§7), kept in their own
+/// module; re-exported here beside [`sandbox_daemon_session_access`].
+#[cfg(target_os = "linux")]
+pub use super::necessary_services::{sandbox_capture_route_access, sandbox_sdk_base_url};
 
 /// How long a launch waits for the daemon to start its agent's browser
 /// session ([`AgentStartArgs::start_direct_browser_session`]), the daemon's
@@ -12229,8 +12230,41 @@ impl AgentStartArgs {
                     key != ah_rest_server::data_auth::SESSION_TOKEN_ENV
                         && key != ah_rest_server::data_auth::SESSION_URL_ENV
                 });
+                // Necessary services (§7): the REST server is the session's
+                // as its session listener, authenticated by the session's
+                // own token; the main REST port stays closed.
+                let sandbox_session_url = daemon_access
+                    .env
+                    .iter()
+                    .find(|(key, _)| key == ah_rest_server::data_auth::SESSION_URL_ENV)
+                    .map(|(_, value)| value.clone());
+                use ah_rest_server::operation_execution::SDK_BASE_URL_ENV;
+                let launch_sdk_base_url = env_vars
+                    .iter()
+                    .find(|(key, _)| key == SDK_BASE_URL_ENV)
+                    .map(|(_, value)| value.clone())
+                    .or_else(|| std::env::var(SDK_BASE_URL_ENV).ok());
+                if let Some(base_url) = sandbox_sdk_base_url(
+                    launch_sdk_base_url.as_deref(),
+                    sandbox_session_url.as_deref(),
+                ) {
+                    env_vars.retain(|(key, _)| key != SDK_BASE_URL_ENV);
+                    env_vars.push((SDK_BASE_URL_ENV.to_string(), base_url));
+                }
                 env_vars.extend(daemon_access.env);
                 if let Some(port) = daemon_access.host_loopback_port {
+                    if !host_loopback_ports.contains(&port) {
+                        host_loopback_ports.push(port);
+                    }
+                }
+                // Necessary services (§7): the session's upstream LLM, as
+                // the capture wrapper inside the sandbox dials its routes.
+                let capture_route_ports = if capture_wrapped {
+                    sandbox_capture_route_access(&mut full_cmd, egress_plan.allow_internet)
+                } else {
+                    Vec::new()
+                };
+                for port in capture_route_ports {
                     if !host_loopback_ports.contains(&port) {
                         host_loopback_ports.push(port);
                     }

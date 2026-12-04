@@ -450,6 +450,21 @@
       summary: ah.sandbox_type is the host's local sandbox unless the task asked for none (sandbox.profile = "disabled"), which is unrestricted; it was unrestricted for every task with no sandbox. Follows decision B (2026-12-01).
       commits: the commit that implements decisions A and B of SBP-M3
       approval: _Approved 2026-12-02 by ZK (SBP-M3 REST and OTel amendments)._
+    - spec: specs/Sandboxing/Local-Sandboxing-on-Linux.md
+      sections: 7) Networking requirements (Egress is not the host's loopback; Necessary services); Key Integration Tests
+      summary: A session's upstream LLM and the REST server are necessary services that every sandboxed session reaches, arranged by the sandbox with no per-launch opt-in. A capture route's upstream or custom backend on the host's loopback is rewritten to the slirp host address and its port named as a host-loopback exception; one elsewhere is ordinary egress. The REST server is reachable only as the daemon's token-only session listener, given to the session as AH_DAEMON_SESSION_URL and as its AH_SDK_BASE_URL (replacing a host-loopback one), so every call is authenticated as the session; the main REST port is never opened. Records that a launch's own AH_SDK_TOKEN does not cross the sandbox's environment allowlist yet. Made necessary by decision B's local default (the M5 campaign test's capture route and the Manager's SDK call failed in the sandbox).
+      commits: the commit that makes the upstream LLM and the REST server necessary services of a Linux sandboxed session
+      approval: pending (operator decision 2026-12-04, relayed by fm-mgr: the upstream LLM and the REST server are necessary services of a sandboxed session)
+    - spec: specs/Sandboxing/Local-Sandboxing-on-macOS.md
+      sections: MACSB-AREQ2 (Differences from Linux that Seatbelt leaves)
+      summary: States the same necessary services for macOS: the upstream LLM (already admitted, capture route upstreams among the model endpoints) and the REST server as the session listener's port alone, authenticated as the session; records that the profile does not admit the session listener yet.
+      commits: the commit that makes the upstream LLM and the REST server necessary services of a Linux sandboxed session
+      approval: pending (operator decision 2026-12-04, relayed by fm-mgr: the upstream LLM and the REST server are necessary services of a sandboxed session)
+    - spec: specs/Sandboxing/Local-Sandboxing-on-Windows.md
+      sections: 7.1 Baseline networking policy
+      summary: States the same necessary services for Windows, as per-session WFP permits for exactly their loopback ports; records that no Windows launch arranges them yet.
+      commits: the commit that makes the upstream LLM and the REST server necessary services of a Linux sandboxed session
+      approval: pending (operator decision 2026-12-04, relayed by fm-mgr: the upstream LLM and the REST server are necessary services of a sandboxed session)
 
 *** Verification
     - test_name: agent_start_takes_its_configured_limits
