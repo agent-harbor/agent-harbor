@@ -339,8 +339,37 @@ struct ResolvedView<'a> {
     provenance: &'a config_core::provenance::Provenance,
 }
 
+/// The value the policy floor leaves for `key` when it is a security-critical
+/// key some scope sets, as `ah config --explain` prints it; `None` for any other
+/// key, and for a security-critical key no scope sets or the floor refuses.
+fn floored_value(key: &str, provenance: &config_core::provenance::Provenance) -> Option<String> {
+    let security_key = ah_config_types::policy_floor::SecurityCriticalKey::from_dotted(key)?;
+    if security_key.dotted().contains('*') {
+        return None;
+    }
+    let report = crate::security_floor::evaluate(
+        provenance,
+        ah_config_types::policy_floor::SessionPolicy::from_env(),
+    );
+    crate::security_floor::explain_rows(&report)
+        .into_iter()
+        .find(|row| row.key == security_key.dotted())
+        .and_then(|row| row.effective)
+}
+
 async fn get_config_value(key: &str, repo: Option<&str>, config_file: Option<&str>) -> Result<()> {
     let (_, resolved) = resolve_here(repo, config_file)?;
+
+    // A security-critical key's value is the one the monotonic policy floor
+    // leaves, not the layered merge (`specs/Configuration.md` § Monotonic
+    // evaluation: "The constrained value reaches the consumers"): a repository
+    // may not relax it below a stricter scope above it. The desktop app reads
+    // `intents.from-links.session-popup` through this command. A key no scope
+    // sets keeps the answer below (not found, or its merged default).
+    if let Some(effective) = floored_value(key, &resolved.provenance) {
+        println!("{}", effective);
+        return Ok(());
+    }
 
     if let Some(value) = get_nested_value(&resolved.resolved_json, key) {
         println!("{}", value);
