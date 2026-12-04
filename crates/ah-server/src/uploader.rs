@@ -359,46 +359,64 @@ impl AhrUploader {
         }
     }
 
-    /// How long `401`, `403` and `404` answers are retried before a session's
-    /// upload stops (`[hub] cutover-buffer`; [`DEFAULT_CUTOVER_BUFFER`]).
-    pub fn with_cutover_buffer(mut self, window: Duration) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.cutover_buffer = window;
+    /// Apply one of the builder settings below. They belong to the
+    /// uploader's construction: once it is shared (a clone given to a caller,
+    /// a driver or an ingest task) they can no longer change, and a setting
+    /// given then is a bug, never silently ignored: it fails a debug build
+    /// and is logged at `warn` in a release one.
+    fn configure(mut self, setting: &'static str, apply: impl FnOnce(&mut UploaderInner)) -> Self {
+        match Arc::get_mut(&mut self.inner) {
+            Some(inner) => apply(inner),
+            None => {
+                debug_assert!(
+                    false,
+                    "AhrUploader::{setting} given after the uploader was shared"
+                );
+                warn!(
+                    setting,
+                    "uploader: a setting given after the uploader was shared is ignored"
+                );
+            }
         }
         self
     }
 
-    /// How sessions are spooled and bounded in memory; `None` keeps every
-    /// session's queue in memory only, unbounded, as for a session under a
-    /// third-party grant (the default is chosen by [`default_spool`]).
-    pub fn with_spool(mut self, spool: Option<SpoolConfig>) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+    /// How long `401`, `403` and `404` answers are retried before a session's
+    /// upload stops (`[hub] cutover-buffer`; [`DEFAULT_CUTOVER_BUFFER`]).
+    pub fn with_cutover_buffer(self, window: Duration) -> Self {
+        self.configure("with_cutover_buffer", |inner| inner.cutover_buffer = window)
+    }
+
+    /// How sessions are spooled, and (when `Some`) the queue's bound from the
+    /// same configuration. `None` keeps every session's queue in memory only,
+    /// as for a session under a third-party grant, still under the bound
+    /// ([`Self::with_queue_bound`]); the default is chosen by
+    /// [`default_spool`].
+    pub fn with_spool(self, spool: Option<SpoolConfig>) -> Self {
+        self.configure("with_spool", |inner| {
             if let Some(config) = &spool {
                 inner.queue_bound = (config.max_pending_frames, config.max_pending_bytes);
             }
             inner.spool = spool;
-        }
-        self
+        })
     }
 
     /// The most frames and bytes a session's queue holds in memory, whether
     /// or not the session is spooled ([`SpoolConfig::max_pending_frames`],
     /// [`SpoolConfig::max_pending_bytes`] by default).
-    pub fn with_queue_bound(mut self, frames: usize, bytes: usize) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.queue_bound = (frames, bytes);
-        }
-        self
+    pub fn with_queue_bound(self, frames: usize, bytes: usize) -> Self {
+        self.configure("with_queue_bound", |inner| {
+            inner.queue_bound = (frames, bytes)
+        })
     }
 
     /// Test/dev helper: override the batch knobs: at most `size` frames per
     /// append, and `interval` of linger before each flush (none by default).
-    pub fn with_batch_params(mut self, size: usize, interval: Duration) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+    pub fn with_batch_params(self, size: usize, interval: Duration) -> Self {
+        self.configure("with_batch_params", |inner| {
             inner.batch_size = size;
             inner.batch_interval = interval;
-        }
-        self
+        })
     }
 
     /// Enqueue an encoded frame for the given session.
@@ -1472,6 +1490,30 @@ mod tests {
         let len2 = u32::from_le_bytes(body.frames[after_first..after_first + 4].try_into().unwrap())
             as usize;
         assert_eq!(len2, f2.record_bytes.len());
+    }
+
+    /// hub-ha's review of 46d17d8bb207: a setting given once the uploader is
+    /// shared (here, cloned) is not silently ignored.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "AhrUploader::with_queue_bound given after the uploader was shared")]
+    fn a_setting_given_after_the_uploader_is_shared_is_not_silently_ignored() {
+        let client = RestClient::from_url("http://127.0.0.1:9", AuthConfig::default())
+            .expect("a REST client");
+        let tmp = tempfile::tempdir().unwrap();
+        let uploader = AhrUploader::with_client(client, tmp.path().to_path_buf());
+        let _shared = uploader.clone();
+        let _ = uploader.with_queue_bound(8, usize::MAX);
+    }
+
+    #[test]
+    fn a_setting_given_before_the_uploader_is_shared_applies() {
+        let client = RestClient::from_url("http://127.0.0.1:9", AuthConfig::default())
+            .expect("a REST client");
+        let tmp = tempfile::tempdir().unwrap();
+        let uploader =
+            AhrUploader::with_client(client, tmp.path().to_path_buf()).with_queue_bound(8, 1024);
+        assert_eq!(uploader.inner.queue_bound, (8, 1024));
     }
 
     #[test]
