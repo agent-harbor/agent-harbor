@@ -624,13 +624,18 @@ model configuration "minimax_api/MiniMax-M3" is unavailable`, so the
   select it.
 - Headless runs fail (interaction error) on a pending `ask_user` or permission
   request instead of waiting; AH automation must answer through the TUI or ACP.
-- A run's outcome comes from its events, not its exit status, because a run
-  can abort in teardown (§ Measured behaviour). A run that emitted
-  `exec.completed` (over ACP, a completed prompt) is complete whatever its
-  exit. A run that ended before its first `turn.started` failed before doing
-  anything and may be retried. A run that ended after `turn.started` without
-  a terminal event is indeterminate: AH records it so, with its `runId`,
-  `turnId` and last event, and never replays it automatically.
+- A run's outcome comes from its lifecycle events, not its exit status,
+  because a run can abort in teardown (§ Measured behaviour). Only
+  `exec --output-format stream-json` and ACP emit them; the json,
+  basic-text and TUI surfaces print a result or a screen and no lifecycle.
+  A run that emitted `exec.completed` (over ACP, a completed prompt) is
+  complete whatever its exit. A stream-json or ACP run whose stream ended
+  before its first `turn.started` ran no tool, because every tool call
+  belongs to a turn, and may be retried. Every other run that ended without
+  its result is indeterminate: one that passed `turn.started`, and any run on
+  the json, basic-text or TUI surface, whose stream shows nothing about where
+  it stopped. AH records it so, with its `runId`, `turnId` and last event
+  where it has them, and never replays it automatically.
 - Self-update stages new versions and waits for other `mcode` sessions to exit;
   this must be disabled or isolated under AH-pinned versions.
 - The desktop app shares `~/.minimax`; the synthetic data dir avoids
