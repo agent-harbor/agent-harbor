@@ -712,6 +712,7 @@ async fn insert_poisoned_task_session_with_branch(
             resources: None,
         },
         workspace: WorkspaceInfo {
+            branch_id: None,
             continuous_snapshots: None,
             transport: None,
             snapshot_provider: "in_place".to_string(),

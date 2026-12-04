@@ -191,6 +191,7 @@ pub fn session_from_fleet(entry: &FleetSession) -> Session {
             resources: None,
         },
         workspace: WorkspaceInfo {
+            branch_id: None,
             continuous_snapshots: None,
             transport: None,
             snapshot_provider: String::new(),

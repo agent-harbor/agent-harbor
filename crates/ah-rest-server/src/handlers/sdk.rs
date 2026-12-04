@@ -1604,6 +1604,7 @@ async fn admit_sub_session(
         agent,
         runtime: template.map(|session| session.runtime.clone()).unwrap_or_else(default_runtime),
         workspace: WorkspaceInfo {
+            branch_id: None,
             // The request's opt-in names a provider; a template's workspace opts in
             // only where the template did.
             continuous_snapshots: Some(
@@ -3767,6 +3768,7 @@ async fn record_ask_session(
         agent,
         runtime: template.map(|session| session.runtime.clone()).unwrap_or_else(default_runtime),
         workspace: WorkspaceInfo {
+            branch_id: None,
             // A copy of the template's workspace opts in only where the template did.
             continuous_snapshots: Some(match template {
                 Some(session) => crate::auto_snapshot::inherited_continuous_snapshots(

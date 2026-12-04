@@ -315,6 +315,7 @@ async fn insert_vm_session(
             resources: None,
         },
         workspace: WorkspaceInfo {
+            branch_id: None,
             continuous_snapshots: None,
             transport: None,
             snapshot_provider: workspace_provider.to_string(),

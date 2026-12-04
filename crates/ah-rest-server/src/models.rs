@@ -2129,6 +2129,7 @@ impl SessionStore for InMemorySessionStore {
                     agent: agent_config.clone(),
                     runtime: request.runtime.clone(),
                     workspace: WorkspaceInfo {
+                        branch_id: None,
                         // The request's opt-in to continuous snapshots: it names a provider
                         // (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous snapshots
                         // are opt-in").
@@ -3839,6 +3840,7 @@ impl DatabaseSessionStore {
         // explicitly, or the common explicit-in-place run would read as
         // `unrecorded`).
         let workspace = persisted.workspace.clone().unwrap_or_else(|| WorkspaceInfo {
+            branch_id: None,
             continuous_snapshots: None,
             transport: None,
             snapshot_provider: "in_place".to_string(),
@@ -5444,6 +5446,7 @@ impl DatabaseSessionStore {
                         agent: agent_config.clone(),
                         runtime: request.runtime.clone(),
                         workspace: WorkspaceInfo {
+                            branch_id: None,
                             // The request's opt-in to continuous snapshots: it names a provider
                             // (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous snapshots
                             // are opt-in").
@@ -10157,6 +10160,7 @@ mod tests {
                     resources: None,
                 },
                 workspace: WorkspaceInfo {
+                    branch_id: None,
                     continuous_snapshots: None,
                     transport: None,
                     snapshot_provider: "devcontainer".to_string(),

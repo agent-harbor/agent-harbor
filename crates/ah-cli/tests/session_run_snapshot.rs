@@ -633,11 +633,24 @@ fn e2e_session_run_in_an_agentharborfs_session_runs_in_its_path_preserving_view(
 
     let shown = fixture.ah_in(fixture.root.path(), &["session", "show", &session_id]);
     let text = combined(&shown);
+    // The branch is named by its id on the `Isolated:` line below; the
+    // branch directory is no longer printed (`specs/CLI/session.md`,
+    // operator 2026-12-04).
     assert!(
         shown.status.success()
-            && text.contains(&format!("{} (provider: agentharborfs)", repo.display()))
-            && text.contains(&branch_dir.display().to_string()),
-        "`ah session show` names the source path, the provider and the branch (see {}):\n{}",
+            && text.contains(&format!("{} (provider: agentharborfs)", repo.display())),
+        "`ah session show` names the source path and the provider (see {}):\n{}",
+        fixture.log_path.display(),
+        describe(&shown)
+    );
+    // The `Isolated:` line names the AgentHarborFS branch and its transport,
+    // and nothing more (`specs/CLI/session.md`, operator 2026-12-04); never a
+    // clone with an empty dataset.
+    let branch_id = workspace["branchId"].as_str().unwrap_or_default();
+    let expected = format!("Isolated:  agentharborfs branch {branch_id} (fuse)");
+    assert!(
+        text.lines().any(|line| line == expected) && !text.contains(" clone  at "),
+        "`ah session show` prints `{expected}` (see {}):\n{}",
         fixture.log_path.display(),
         describe(&shown)
     );
@@ -801,6 +814,17 @@ fn agentharborfs_session_runs_in_its_branch_directory(
                 branch_dir.display()
             )),
         "`ah session show` names the branch directory and the provider (see {}):\n{}",
+        fixture.log_path.display(),
+        describe(&shown)
+    );
+    // The `Isolated:` line names the AgentHarborFS branch and its transport
+    // even though nothing is bound over the workspace path
+    // (`specs/CLI/session.md`, operator 2026-12-04).
+    let branch_id = workspace["branchId"].as_str().unwrap_or_default();
+    let expected = format!("Isolated:  agentharborfs branch {branch_id} ({recorded_transport})");
+    assert!(
+        text.lines().any(|line| line == expected),
+        "`ah session show` prints `{expected}` (see {}):\n{}",
         fixture.log_path.display(),
         describe(&shown)
     );

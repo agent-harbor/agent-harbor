@@ -35595,6 +35595,13 @@
               }
             ]
           },
+          "branchId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For an AgentHarborFS workspace, the `ah branch` id of the branch the\nagent works in: the provider metadata a launch records beside\n[`Self::transport`] as the workspace record's `branchId`\n(`specs/CLI/README.md` § \"Session Workspace Recording\"). `ah session\nshow` names it on the session's `Isolated:` line. It only reads the\nrecord back; the session's own `agentharborfsBranchId`\n([`Session::agentharborfs_branch_id`]) is a separate field and keeps\nits meaning. `None` for every other provider and for a record that\npredates the key."
+          },
           "continuousSnapshots": {
             "oneOf": [
               {

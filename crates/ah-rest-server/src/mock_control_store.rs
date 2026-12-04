@@ -281,6 +281,7 @@ impl SessionStore for MockControlSessionStore {
                     agent: agent_config.clone(),
                     runtime: request.runtime.clone(),
                     workspace: ah_rest_api_contract::WorkspaceInfo {
+                        branch_id: None,
                         continuous_snapshots: Some(
                             crate::auto_snapshot::requested_continuous_snapshots("git"),
                         ),
@@ -827,6 +828,7 @@ mod tests {
                     resources: None,
                 },
                 workspace: ah_rest_api_contract::WorkspaceInfo {
+                    branch_id: None,
                     continuous_snapshots: None,
                     transport: None,
                     snapshot_provider: "git".to_string(),

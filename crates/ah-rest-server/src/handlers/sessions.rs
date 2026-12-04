@@ -3880,6 +3880,7 @@ fn legacy_internal_session_from_summary_and_recorders(
                 resources: None,
             },
             workspace: WorkspaceInfo {
+                branch_id: None,
                 continuous_snapshots: None,
                 transport: None,
                 snapshot_provider: summary
@@ -5383,6 +5384,7 @@ pub async fn create_session(
                 resources: None,
             },
             workspace: WorkspaceInfo {
+                branch_id: None,
                 continuous_snapshots: Some(ah_rest_api_contract::ContinuousSnapshots::Off),
                 transport: None,
                 snapshot_provider: "in_place".to_string(),
@@ -7372,6 +7374,7 @@ async fn create_hosted_session_branch(
         agent: child_agent,
         runtime: parent.session.runtime.clone(),
         workspace: WorkspaceInfo {
+            branch_id: None,
             continuous_snapshots: Some(crate::auto_snapshot::inherited_continuous_snapshots(
                 &parent.session.workspace,
                 &parent.session.workspace.snapshot_provider,
@@ -7924,6 +7927,7 @@ async fn create_session_branch_from_request(
         agent: child_agent,
         runtime: parent.session.runtime.clone(),
         workspace: WorkspaceInfo {
+            branch_id: None,
             continuous_snapshots: Some(crate::auto_snapshot::inherited_continuous_snapshots(
                 &parent.session.workspace,
                 &child_snapshot_provider,
@@ -19048,6 +19052,7 @@ mod tests {
                 resources: None,
             },
             workspace: WorkspaceInfo {
+                branch_id: None,
                 continuous_snapshots: None,
                 transport: None,
                 snapshot_provider: "vm".to_string(),

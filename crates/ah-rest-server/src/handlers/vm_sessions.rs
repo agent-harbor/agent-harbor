@@ -2474,6 +2474,7 @@ fn runtime_config_for_request(req: &VmSessionLaunchRequest) -> RuntimeConfig {
 
 fn workspace_info_for_request(req: &VmSessionLaunchRequest) -> WorkspaceInfo {
     WorkspaceInfo {
+        branch_id: None,
         continuous_snapshots: Some(ah_rest_api_contract::ContinuousSnapshots::Off),
         transport: None,
         snapshot_provider: if matches!(

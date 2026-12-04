@@ -4231,6 +4231,17 @@ pub struct WorkspaceInfo {
     /// the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
+    /// For an AgentHarborFS workspace, the `ah branch` id of the branch the
+    /// agent works in: the provider metadata a launch records beside
+    /// [`Self::transport`] as the workspace record's `branchId`
+    /// (`specs/CLI/README.md` § "Session Workspace Recording"). `ah session
+    /// show` names it on the session's `Isolated:` line. It only reads the
+    /// record back; the session's own `agentharborfsBranchId`
+    /// ([`Session::agentharborfs_branch_id`]) is a separate field and keeps
+    /// its meaning. `None` for every other provider and for a record that
+    /// predates the key.
+    #[serde(rename = "branchId", default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
 }
 
 impl WorkspaceInfo {

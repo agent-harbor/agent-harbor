@@ -869,6 +869,7 @@ fn continuation_session(
                 resources: None,
             },
             workspace: WorkspaceInfo {
+                branch_id: None,
                 continuous_snapshots: Some(ah_rest_api_contract::ContinuousSnapshots::Off),
                 transport: None,
                 snapshot_provider: "in_place".to_string(),

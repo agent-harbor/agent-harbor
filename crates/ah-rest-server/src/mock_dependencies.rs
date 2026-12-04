@@ -881,6 +881,7 @@ impl SessionStore for ScenarioSessionStore {
                     agent: agent_config.clone(),
                     runtime: request.runtime.clone(),
                     workspace: WorkspaceInfo {
+                        branch_id: None,
                         continuous_snapshots: Some(
                             crate::auto_snapshot::requested_continuous_snapshots("git"),
                         ),

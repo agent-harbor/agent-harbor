@@ -206,6 +206,7 @@ pub(crate) fn hosted_task_session(
             agent,
             runtime: request.runtime.clone(),
             workspace: WorkspaceInfo {
+                branch_id: None,
                 continuous_snapshots: Some(crate::auto_snapshot::requested_continuous_snapshots(
                     request.working_copy_mode.as_deref().unwrap_or("in_place"),
                 )),
@@ -639,6 +640,7 @@ async fn create_executor_startup_anchor_session(
             agent,
             runtime: request.runtime.clone(),
             workspace: WorkspaceInfo {
+                branch_id: None,
                 continuous_snapshots: Some(crate::auto_snapshot::requested_continuous_snapshots(
                     request.working_copy_mode.as_deref().unwrap_or("in_place"),
                 )),

@@ -1110,6 +1110,7 @@ impl ah_core::RestApiClient for MockRestClient {
                         resources: None,
                     },
                     workspace: ah_rest_api_contract::WorkspaceInfo {
+                        branch_id: None,
                         continuous_snapshots: None,
                         transport: None,
                         snapshot_provider: "none".to_string(),
