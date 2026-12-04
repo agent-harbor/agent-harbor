@@ -2718,3 +2718,26 @@ Invalidation.md` (a loss-class row for a set in-flight word), the shim, the fina
 
 - Decision: `check-attr` ignores global and system attributes, so only the commit's `.gitattributes` decide;
   VAM-AREQ2 holds. Applies to the VCS metrics spec's attributes amendment (drafted wording in `Q-1324.md`).
+
+### Q-1325 — prices are published in every currency; the floor uses them (2026-12-04)
+
+- Decision (operator: "We publish prices in all currencies. this is not different than the situation where agent
+  harbor's team own pricing moves"): a non-USD bundle's floor is the published price in its currency; no exchange-rate
+  rule; price changes reach Partners with the Q-1071 notice. Not the recommendation.
+- Applies to: platform contracts Schedule F §8 and form D13 (drafted wording in `Q-1325.md`), and Schedule A
+  (published per currency).
+
+### Q-1326 — the liability cap counts every commission earned (2026-12-04)
+
+- Decision: every Commission earned, however settled, counts toward the cap. Applies to the Partner Agreement's
+  liability clause (wording in `Q-1326.md`).
+
+### Q-1327 — prepaid commission is earned a twelfth a month (2026-12-04)
+
+- Decision: ratably, one twelfth per month of service. Applies to the commission schedule, Schedule B § 8 and
+  PA § 14.7(b).
+
+### Q-1328 — customers move at a Partner's exit only by their own choice (2026-12-04)
+
+- Decision: no bulk mapping; the D9 notice carries a per-customer migration token bound to the opaque ID. Applies to
+  the Partner exit provisions and form D9.
