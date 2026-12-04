@@ -471,6 +471,10 @@ transactions):
    Before opening or forwarding an upstream LLM request for `(session_id, task_id,
 role, team_id, org_id)`:
    - Look up the cached/shared `SpendSnapshot` for the session's hierarchy.
+     The task's own ceiling, the `budget` of
+     [Task-Orchestration-SDK.md §"Spend budget"](Task-Orchestration-SDK.md#spend-budget),
+     is one of the applicable scopes, with the task's committed spend in that
+     ceiling's unit.
    - If the session is already in `SessionStatus::PausedByBudget` or any applicable
      scope's `effective_spent >= effective_hard_limit`:
      - Do **not** forward the request upstream.
