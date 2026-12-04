@@ -383,3 +383,7 @@ turns the new files into review bundles afterwards.
 - 2026-12-03 — Q-1343: the captcha overcharge proposal (count, audit, suspend the provider until re-enabled) is approved by the operator.
 - 2026-12-03 — Q-1344: compute idleness alone suspends a hosted CodeTracer session; an open tab does not hold compute (narrows Q-1203).
 - 2026-12-03 — Q-1310: `--verify` reports replay fidelity: complete when the replayed exit equals the recorded exit.
+- 2026-12-04 — Q-1021: a lost sequence floor is recovered from the evidence sink's record, else a producer-signed nonce-bound response; A19 builds both.
+- 2026-12-04 — Q-1312: acceptance runs refuse an overridden `bb`; developer precedence is unchanged.
+- 2026-12-04 — Q-1313: every number a caption displays must agree with the data; positioned subjects get an exact census.
+- 2026-12-04 — Q-1314 (partial): divergence sampling takes final blocks only; whether anything is keyed on block height is being checked.
