@@ -9,6 +9,11 @@
 //!
 //! - `POST /api/v1/sessions/{id}/switch-os`
 //!   ← [`SwitchOsRequest`] → [`SwitchOsResponse`]
+//! - `GET /api/v1/sessions/{id}/account-handoff` → [`SwitchOsAccountHandoff`]:
+//!   the handoff the server builds from the session's record, the same one a
+//!   migration carries, read by a seed whose parent is on that server
+//!   (`specs/Persistent-Agents.md` § Seeding a session). It is authorized as
+//!   the session's AHR download is.
 //!
 //! The in-session agent invokes `ah agent command switch-os <os>`, which first
 //! force-drains its recorded history to the server and blocks until
@@ -227,9 +232,12 @@ impl SwitchOsAccountHandoff {
         }
     }
 
-    /// The handoff's policy as a [`SessionAccountAffinity`] (without lineage),
-    /// so its `permits` check is the one every other affinity path uses.
-    fn policy(&self) -> SessionAccountAffinity {
+    /// The handoff as a [`SessionAccountAffinity`] (without lineage): the
+    /// policy whose `permits` check is the one every other affinity path uses,
+    /// and the affinity a seed from a parent on another server inherits
+    /// (`specs/Persistent-Agents.md` § Seeding a session, "A seeded parent's
+    /// history exposure").
+    pub fn to_affinity(&self) -> SessionAccountAffinity {
         SessionAccountAffinity {
             associated_account: self.associated_account.clone(),
             associated_provider: self.associated_provider.clone(),
@@ -540,7 +548,7 @@ pub fn plan_switch_os_account(
         });
     }
 
-    let policy = recorded.policy();
+    let policy = recorded.to_affinity();
     let alternate = candidates.iter().find(|candidate| {
         candidate.account != account
             && candidate.healthy
@@ -679,7 +687,7 @@ mod tests {
             allowed_providers: None,
             allowed_accounts: Some(vec!["claude:corp-account-a".into()]),
         };
-        let mut affinity = corp_session_handoff().policy();
+        let mut affinity = corp_session_handoff().to_affinity();
         affinity.govern_data_source(source.clone()).expect("the session may read it");
         let handoff = SwitchOsAccountHandoff::from_affinity(&affinity);
 
@@ -695,7 +703,7 @@ mod tests {
             serde_json::from_value(wire).expect("deserialize handoff");
         assert_eq!(decoded.governing_data_sources, vec![source]);
         assert_eq!(
-            decoded.policy().governing_data_sources,
+            decoded.to_affinity().governing_data_sources,
             decoded.governing_data_sources
         );
 

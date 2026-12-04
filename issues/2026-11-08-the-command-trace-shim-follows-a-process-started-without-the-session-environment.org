@@ -107,3 +107,49 @@
     nothing reported it.
   - The =env -u LD_PRELOAD printenv LD_PRELOAD= and =env LD_PRELOAD="/a /b"
     printenv LD_PRELOAD= probes in the session print the shim.
+
+* Also observed 2026-12-04: a daemon spawn gets the session's trace socket back
+
+  Found by the adversarial review of the build-tool monitor blessing
+  (=REPRO_MONITOR_BLESSED_DAEMON=, specs/Command-Execution-Tracing.md
+  § "Build-tool monitors beside the shim"), and measured on
+  nixos-ci-bare-001 in an unarmed session under the fleet shim 0.6.19
+  (=/nix/store/rvvr2dd3…-agent-harbor-cli-0.6.19/lib/libah_command_trace_shim.so=):
+
+  #+begin_example
+  $ env -u AH_CMDTRACE_SOCKET sh -c 'echo ${AH_CMDTRACE_SOCKET-unset}; echo ${LD_PRELOAD-unset}'
+  /run/user/1004/ah/trace-…/cmdtrace.sock
+  /nix/store/rvvr2dd3…-agent-harbor-cli-0.6.19/lib/libah_command_trace_shim.so
+  $ env -i PATH=$PATH sh -c 'echo ${AH_CMDTRACE_SOCKET-unset}'
+  /run/user/1004/ah/trace-…/cmdtrace.sock
+  $ env AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1 env -u AH_CMDTRACE_SOCKET -u LD_PRELOAD \
+      sh -c 'echo ${AH_CMDTRACE_SOCKET-unset} / ${LD_PRELOAD-unset}'
+  unset / unset
+  #+end_example
+
+  =ah_core::session_shim_environment= says a daemon started from a session
+  must inherit none of the session's command-trace environment, "the
+  shim reports the daemon's own commands to the session", and
+  =remove_session_shim_environment= removes =AH_CMDTRACE_SOCKET= from the
+  daemon's command. specs/Command-Execution-Tracing.md § 8 makes
+  =AH_CMDTRACE_SOCKET= *overridable*: "A removed or emptied value is
+  restored". So an =ah= running under the session's shim that spawns a
+  daemon through libc gives it the shim (above) and the session's trace
+  socket too, and the daemon's own commands are reported into the session,
+  which is the first misroute that module lists. Live-Upgrades.md
+  § Running an older build requires the opposite.
+
+  The same rule would have restored the monitor blessing into the daemon.
+  That part is fixed on =rq-ahsbx/monitor-blessed-daemon-v2= (pending
+  landing): =remove_session_shim_environment= marks the blessing withheld
+  (=AH_CMDTRACE_MONITOR_BLESSING_WITHHELD=1=) and the shim does not
+  restore a blessing into a marked child. The socket and the shim are
+  still restored; the "Status" above still applies to them. The approved
+  blessing section now says so (amended 2026-12-04, Propagation).
+
+  Fix direction, as above: the daemon spawn and the activation hand-overs
+  set =AH_CMDTRACE_DISABLE_AUTO_PROPAGATION= in the child's environment
+  (honoured in an unarmed process), or start through the raw =execve=
+  system call as the viewers do. A test runs an =ah= under the real shim
+  that spawns a stand-in daemon, and checks that the daemon's environment
+  holds neither =LD_PRELOAD= nor =AH_CMDTRACE_SOCKET=.

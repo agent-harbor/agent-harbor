@@ -31,6 +31,7 @@ mod answer;
 pub mod capabilities;
 mod launch;
 pub mod modes;
+pub mod screen_facts;
 mod translation;
 pub mod tui;
 pub mod upkeep;
@@ -46,6 +47,10 @@ pub use launch::question_agent_from_software;
 pub use modes::{
     AgentModeDescriptor, ApprovalBehavior, FeatureResolution, MODES, ModeFacets, mode_descriptor,
     mode_offers_tool, modes_for, question_available_in_mode, resolve_feature,
+};
+pub use screen_facts::{
+    SCREEN_FACTS, ScreenFact, ScreenFactsEntry, recognize_screen_facts, screen_facts,
+    screen_facts_diff, screen_footer,
 };
 pub use translation::{ShapedOption, ShapedQuestion, ToolCall, build_tool_call};
 pub use upkeep::{

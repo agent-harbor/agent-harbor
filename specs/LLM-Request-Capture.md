@@ -2425,7 +2425,9 @@ the account, the window headers and the time. It reaches the live viewer, the
 Records are de-duplicated by provider request id, so a held, replayed or
 retried request is counted once. A stream cut before its final usage is
 counted from its first usage event (Anthropic `message_start`) plus output
-estimated from the streamed text, and marked estimated. _Why_: the cost and
+estimated from the streamed text, and marked estimated; a stream the agent
+cancels (it closes the connection, resets its HTTP/2 stream, or closes its
+WebSocket during a turn) is cut too, and still yields its record. _Why_: the cost and
 occupancy figures must not depend on the agent or on the proxy mode.
 _Observed_: a remote-proxy Claude Code session with one subagent call and one
 compaction delivers each record once, live.

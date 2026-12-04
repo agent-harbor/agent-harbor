@@ -834,6 +834,14 @@
    :external_prereqs: 2026-11-06-AgentHarborFS-Branch-Trial.milestones.org/M1 2026-11-06-AgentHarborFS-Branch-Trial.milestones.org/M2 2026-11-06-AgentHarborFS-Branch-Trial.milestones.org/M3 2026-11-06-AgentHarborFS-Branch-Trial.milestones.org/M4
    :END:
 
+   Status (2026-11-27, slice 10): on m3 all 9 F1 cells pass (twice, whole
+   binary) and the macOS interpose subset cell passes, after the shim fills
+   =d_namlen= in macOS =dirent=s. The FSKit subset cell fails on a provider
+   gap that needs a design decision (FSKit baselines: issue recorded). The
+   hosted FUSE subset cell is written; it, the ZFS, Btrfs and FUSE subset
+   cells and the NSP ZFS suites run on high-mem-server (home-pc has no
+   passwordless sudo for its test snapshots daemon) when its load allows.
+
    Status (2026-11-27, slice 9): session subsets compose the shared
    operations (baseline capture, fallback, instance, =finish-subset=,
    teardown; no provider code left in =ah-session-subset=), the builder
@@ -1233,15 +1241,15 @@
     - test_name: tree_nested_exec_moves_the_binding_down
       description: Linux and macOS interpose. Inside B, =ah branch exec C -- sh -c 'sh -c "echo x > g"'= writes =g= into C only. B, the baseline and the host do not see it.
       file: crates/ah-cli/tests/branch_exec_interpose.rs
-      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose --test branch_tree=, 2026-11-26); macOS not run; passing on macOS (m3, slice 9, the third m3 session, 2026-11-27, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 8 of 9)
+      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose --test branch_tree=, 2026-11-26); macOS not run; passing on macOS (m3, slice 9, the third m3 session, 2026-11-27, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 8 of 9); macOS 9 of 9 in two whole-binary runs (m3, slice 10, 2026-11-27)
     - test_name: f1_interpose_branch_outlives_its_creator
       description: macOS (no FSKit) and Linux. =ah branch create --fs-snapshots agentharborfs-interpose --json= exits. A later =ah branch exec <id> -- sh -c 'echo x > f'= and a third =ah branch exec <id> -- cat f= print =x=, and the source has no =f=.
       file: crates/ah-cli/tests/branch_exec_interpose.rs
-      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose --test branch_tree=, 2026-11-26); macOS not run. Red before: =exec= refused the branch, and its daemon session and socket went with the creating =ah=; passing on macOS (m3, slice 9, the third m3 session, 2026-11-27, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 8 of 9)
+      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose --test branch_tree=, 2026-11-26); macOS not run. Red before: =exec= refused the branch, and its daemon session and socket went with the creating =ah=; passing on macOS (m3, slice 9, the third m3 session, 2026-11-27, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 8 of 9); macOS 9 of 9 in two whole-binary runs (m3, slice 10, 2026-11-27)
     - test_name: f1_branch_exec_binds_cmd_and_its_descendants
       description: macOS (no FSKit) and Linux. A grandchild of =CMD= (=sh -c 'sh -c "mkdir d && echo y > d/g"'=) writes into the branch. Two concurrent =ah branch exec= of the same branch see each other's writes. The host source, and a branch made from the same snapshot, see neither.
       file: crates/ah-cli/tests/branch_exec_interpose.rs
-      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose --test branch_tree=, 2026-11-26); macOS not run; passing on macOS (m3, slice 9, the third m3 session, 2026-11-27, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 8 of 9)
+      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose --test branch_tree=, 2026-11-26); macOS not run; passing on macOS (m3, slice 9, the third m3 session, 2026-11-27, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 8 of 9); macOS 9 of 9 in two whole-binary runs (m3, slice 10, 2026-11-27)
       negative_control: A plain process at the source path does not see =d=.
     - test_name: f1_bound_tree_refuses_an_image_the_shim_cannot_load
       description: macOS: a bound =sh= starting =/bin/echo= (SIP-protected) fails with =EPERM=, naming the image, and =ah branch exec <id> -- /usr/bin/true= exits 126. Linux: the same with a statically linked test binary. Nothing is written to the source.
@@ -1259,11 +1267,11 @@
     - test_name: f1_from_snapshot_of_an_interpose_snapshot_in_a_fresh_process
       description: macOS (no FSKit) and Linux. A snapshot taken by one =ah= process is branched by =ah branch create --from-snapshot= in another, and the branch holds the snapshot's content.
       file: crates/ah-cli/tests/branch_exec_interpose.rs
-      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose --test branch_tree=, 2026-11-26); macOS not run; passing on macOS (m3, slice 9, the third m3 session, 2026-11-27, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 8 of 9)
+      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose --test branch_tree=, 2026-11-26); macOS not run; passing on macOS (m3, slice 9, the third m3 session, 2026-11-27, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 8 of 9); macOS 9 of 9 in two whole-binary runs (m3, slice 10, 2026-11-27)
     - test_name: f1_post_create_hook_runs_bound
       description: An interpose branch's =[branch] post-create= hook (=touch marker=) writes into the branch, not the source.
       file: crates/ah-cli/tests/branch_exec_interpose.rs
-      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose --test branch_tree=, 2026-11-26); passing on macOS (m3, slice 9, the third m3 session, 2026-11-27, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 8 of 9)
+      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose --test branch_tree=, 2026-11-26); passing on macOS (m3, slice 9, the third m3 session, 2026-11-27, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 8 of 9); macOS 9 of 9 in two whole-binary runs (m3, slice 10, 2026-11-27)
     - test_name: f1_nested_sandbox_keeps_the_binding
       description: =ah branch exec <id> -- ah sandbox --mode static -- sh -c 'echo z > n'= writes =n= into the branch, and the source has no =n=.
       file: crates/ah-cli/tests/branch_exec_interpose.rs
@@ -1291,11 +1299,11 @@
     - test_name: f1_interpose_branches_of_two_repositories_keep_their_sessions
       description: Linux interpose, as production creates them (no runtime hint, a short =XDG_RUNTIME_DIR=). Branches A (repository 1), B (repository 2) and A2 (repository 1 again) each stay enterable and keep their content after the later creates; deleting B leaves A and A2; once all are deleted no session runtime directory is left.
       file: crates/ah-cli/tests/branch_exec_interpose.rs
-      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 9/9, 2026-11-26). The supervisor-level red is =a_second_session_leaves_the_first_running=; this cell was not run against the slice-6 code; macOS: passing in the first m3 session (2026-11-26) and timed out in the third (2026-11-27), whose run left its two supervisors and four daemons behind (stopped by pid afterwards); not root-caused
+      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 9/9, 2026-11-26). The supervisor-level red is =a_second_session_leaves_the_first_running=; this cell was not run against the slice-6 code; macOS: passing in the first m3 session (2026-11-26) and timed out in the third (2026-11-27), whose run left its two supervisors and four daemons behind (stopped by pid afterwards); not root-caused; slice 10 (m3, 2026-11-27): 5 of 5 isolated runs pass (23.5-24.4 s; the first create starts the supervisor, about 17 s) and two runs of the whole binary pass 9 of 9 (57 s and 56 s), with a per-step trace (=StepTrace=). The slice-9 timeout, in a whole-binary run that took 3177 s for nine cells, is not reproduced; that run had the =readdir_r= fix and not the =d_namlen= one
     - test_name: a2_refusals_over_the_interpose_path_exit_1
       description: Linux interpose. A process bound to B whose =ah= context is stripped (=AH_BRANCH_*= unset, so =ah='s own subtree check cannot answer first) runs =ah branch delete B= (exit 1, the diagnostic names =own_branch_immutable= and B) and =ah branch exec <sibling> -- true= (exit 1, naming the sibling); both branches stay intact.
       file: crates/ah-cli/tests/branch_exec_interpose.rs
-      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose --test branch_tree=, 2026-11-26); passing on macOS (m3, slice 9, the third m3 session, 2026-11-27, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 8 of 9)
+      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose --test branch_tree=, 2026-11-26); passing on macOS (m3, slice 9, the third m3 session, 2026-11-27, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 8 of 9); macOS 9 of 9 in two whole-binary runs (m3, slice 10, 2026-11-27)
     - test_name: f1_macos_auto_without_fskit_resolves_interpose
       description: With FSKit reported unavailable, =auto= on macOS resolves AgentHarborFS to the interpose transport, and =ah branch create= records an interpose binding.
       file: crates/ah-fs-snapshots/src/agentharborfs.rs (the resolution, =macos_fskit::auto_mode=); the =ah branch create= half is =f1_macos_auto_without_fskit_records_an_interpose_binding= (=crates/ah-cli/tests/branch_exec_interpose.rs=). FSKit is reported unavailable through a debug-build test seam (=AGENTHARBORFS_TEST_FSKIT_UNAVAILABLE=), on the operator's direction not to disable the FSKit extension on m3
@@ -1343,11 +1351,11 @@
     - test_name: e2e_wa3b_two_subsets_on_agentharborfs_interpose_macos_without_fskit
       description: The interpose scenario on a macOS host where FSKit is unavailable, twice: once with =auto= (which resolves to interpose) and once with the provider named. Verification's =git= is =sandbox-tools=' and runs bound. Asserts as in the Linux interpose case.
       file: crates/ah-rest-server/tests/wa3b_session_subsets_per_provider_e2e.rs
-      status: failing (macOS, m3, 2026-11-27): the baseline is captured, the first =prepare= fails (=wa3b_session_subsets_per_provider_e2e.rs:270=); its message was overwritten in the JUnit report by later steps of the same session, and the brief allowed three m3 sessions, all used. Open
+      status: passing (macOS, m3, slice 10, 2026-11-27: =auto= with FSKit reported unavailable through the debug-build seam, and interpose named; 36 s). Red before (slice 9, kept by the case's own log since slice 10): "excluded repository tools is not parked": the shim filled macOS =dirent=s without =d_namlen=, which Rust reads a name's length from, so the parked entry came back unnamed (fixed in slice 10, =a_filled_dirent_carries_the_name_length=, macOS and Linux)
     - test_name: e2e_wa3b_two_subsets_on_agentharborfs_fskit_macos
       description: The same scenario through AgentHarborFS FSKit (FUSE-T where FSKit is unavailable and interpose is not named). Asserts =Clone { provider: "agentharborfs" }= and a branch-directory =branch_path=.
       file: crates/ah-rest-server/tests/wa3b_session_subsets_per_provider_e2e.rs
-      status: pending
+      status: failing (macOS, m3, slice 10, 2026-11-27): the baseline falls back, because =ah snapshot create= cannot capture a plain directory over FSKit; an owned FSKit mount cannot be handed off and an FSKit snapshot records no durable control endpoint (=issues/2026-11-27-ah-snapshot-create-cannot-capture-a-plain-directory-over-fskit.org=, a design decision for the FSKit transport)
     - test_name: e2e_wa3b_two_subsets_on_agentharborfs_winfsp_windows
       description: The same scenario through AgentHarborFS WinFsp, with the host binary located. =branch_path= is =<mount>\branches\<id>\<drive-relative baseline root>=. Parking and verification succeed there under =ah branch exec=.
       file: crates/ah-rest-server/tests/wa3b_session_subsets_per_provider_e2e.rs

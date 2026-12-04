@@ -5225,6 +5225,13 @@ approval-inputs = [
 
 Control Linux local sandboxing behavior and resource limits. These options apply to `ah sandbox` commands.
 
+Every sandbox setting follows the approved sandbox principles: tool
+neutrality, under which integrations that change behaviour (a resource
+governor, for example) are opt‑in, configured through generic settings with
+presets for well‑known systems; and the principle that the sandbox never
+blocks development progress
+([Agent Harbor Sandboxing Strategies § Principles](Sandboxing/Agent-Harbor-Sandboxing-Strategies.md#principles)).
+
 TOML keys (top-level section):
 
 ```toml
