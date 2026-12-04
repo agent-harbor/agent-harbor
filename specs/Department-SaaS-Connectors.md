@@ -5905,11 +5905,18 @@ matched on the validated `CONNECT` host, then:
 
 The most specific route wins (a literal beats `{name}`, which beats `*`, which
 beats `**`); two routes of the same specificity that can match one request are
-a manifest error, found at load, never at request time.
+a manifest error, found at load, never at request time. Two routes that can
+match one request and are more specific in different segments (`/{a}/x` and
+`/y/{b}`) have no winner and are the same error (agent-proposed). A route with a
+`body_match` declares a `body_format` of `json` or `form`: a `multipart` body is
+read differently by the gate and the vendor, and a route with no body has no
+member to match (agent-proposed).
 
 **Resource templates** (agent-proposed). In a `resource` template, `{name}` is a
 path capture, `{query.x}` is the query parameter `x` and `{body.x}` is the member
-`x` of the request body; a name that is none of these is a manifest error. A
+`x` of the request body; a name that is none of these is a manifest error on a
+route, and a template that is not well formed (an unclosed or empty `{}`) is a
+manifest error on every table. A
 `{body.x}` template on a `multipart` route is refused (rule 9).
 
 **Path B is entered by the map** (agent-proposed). A service takes Path B when any
@@ -5987,7 +5994,8 @@ array in field order) only when none of its operations declares an
 separately. A
 subscription, an unknown directive, an introspection field the table does not
 map, a batch array of operations and a persisted-query request whose hash the
-table does not list (`persisted = [{ sha256 = "...", operation = "..." }]`) are
+table does not list (`persisted = [{ sha256 = "...", operation = "..." }]`, which on a Path B
+service also carries `action` and `risk`, agent-proposed) are
 refused. The arguments are the field's arguments with the variables resolved
 and inline literals taken as written, so an `amount_field` reads the value the
 vendor will see. A `200` answer whose body has an `errors` member is a failed

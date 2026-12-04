@@ -554,3 +554,134 @@ operation = "acme.refunds.create"
     }
     assert!(refusal(&many).contains("500"), "{}", refusal(&many));
 }
+
+/// Findings of the independent review of the first M9 commit: each case below
+/// was accepted by that commit and must be refused (or, for the last two,
+/// accepted) now.
+#[test]
+fn test_gate_manifest_review_findings_are_refused() {
+    // Two routes that are more specific in different positions can both match
+    // `GET /y/x` with no defined winner: refused like equal specificity.
+    let incomparable = format!(
+        "{ACME}\n[[gate_routes]]\nhost = \"api.acme.example\"\nmethod = \"GET\"\npath = \"/{{a}}/x\"\noperation = \"acme.invoices.list\"\n\n[[gate_routes]]\nhost = \"api.acme.example\"\nmethod = \"GET\"\npath = \"/y/{{b}}\"\noperation = \"acme.invoices.get\"\n"
+    );
+    let error = refusal(&incomparable);
+    assert!(
+        error.contains("ambiguous") && error.contains("/y/{b}"),
+        "{error}"
+    );
+    // ... while a route that is at least as specific everywhere still wins.
+    let nested = format!(
+        "{ACME}\n[[gate_routes]]\nhost = \"api.acme.example\"\nmethod = \"GET\"\npath = \"/{{a}}/{{b}}\"\noperation = \"acme.invoices.list\"\n\n[[gate_routes]]\nhost = \"api.acme.example\"\nmethod = \"GET\"\npath = \"/y/x\"\noperation = \"acme.invoices.get\"\n"
+    );
+    Extension::from_str(&nested).expect("a route that is more specific everywhere wins");
+
+    // A multipart or body-less route cannot select among routes by its body.
+    let selector = "body_match = [{ pointer = \"/method\", equals = \"x\" }]\n";
+    for format in ["multipart", "none"] {
+        let text = change(
+            ACME,
+            "method = \"POST\"\npath = \"/v1/refunds\"\nbody_format = \"json\"\n",
+            &format!(
+                "method = \"POST\"\npath = \"/v1/refunds\"\nbody_format = \"{format}\"\n{selector}"
+            ),
+        );
+        let text = if format == "multipart" {
+            // The refund names an amount_field; a multipart route may not, so use a read route.
+            change(
+                &text,
+                "body_format = \"multipart\"\nbody_match",
+                "read_via_post = true\nbody_format = \"multipart\"\nbody_match",
+            )
+            .replacen(
+                "operation = \"acme.refunds.create\"",
+                "operation = \"acme.invoices.list\"",
+                1,
+            )
+        } else {
+            text
+        };
+        let error = refusal(&text);
+        assert!(
+            error.contains("body_match") && error.contains(format),
+            "{format}: {error}"
+        );
+    }
+
+    // A malformed resource template is refused on every table, not only routes.
+    for template in ["charge:{", "charge:{}", "charge:}x{"] {
+        let text = change(
+            ACME,
+            "path = \"/v1/invoices/{id}\"\noperation",
+            &format!("path = \"/v1/invoices/{{id}}\"\nresource = \"{template}\"\noperation"),
+        );
+        let error = refusal(&text);
+        assert!(error.contains("resource"), "{template}: {error}");
+    }
+    let command_template = format!(
+        r#"{ACME}
+[[gate_clis]]
+name = "acme"
+mode = "shim"
+no_local_credentials = true
+
+[[gate_commands]]
+cli = "acme"
+argv = ["refunds", "create"]
+operation = "acme.refunds.create"
+resource = "charge:{{charge"
+"#
+    );
+    let error = refusal(&command_template);
+    assert!(
+        error.contains("resource") && error.contains("gate_commands"),
+        "{error}"
+    );
+
+    // Paths of the GraphQL and batch tables obey the route path grammar (rule 3).
+    for table in ["gate_graphql", "gate_batches"] {
+        let body = if table == "gate_graphql" {
+            "fields = [{ type = \"query\", field = \"invoices\", operation = \"acme.invoices.list\" }]\n"
+        } else {
+            "items = \"$.requests\"\nmax_items = 5\n"
+        };
+        let text = format!(
+            "{ACME}\n[[{table}]]\nhost = \"api.acme.example\"\npath = \"/v1/../admin\"\n{body}"
+        );
+        let error = refusal(&text);
+        assert!(
+            error.contains(table) && error.contains(".."),
+            "{table}: {error}"
+        );
+    }
+
+    // A persisted query on a Path B service carries `action` and `risk` like
+    // every other entry, and is checked against its operation's tier.
+    let persisted = format!(
+        "{}\n[[gate_graphql]]\nhost = \"api.acme.example\"\npath = \"/graphql\"\nfields = []\npersisted = [{{ sha256 = \"{}\", operation = \"acme.invoices.list\" }}]\n",
+        acme_path_b(),
+        "a".repeat(64)
+    );
+    let error = refusal(&persisted);
+    assert!(
+        error.contains("persisted") && error.contains("risk"),
+        "{error}"
+    );
+    let tagged = persisted.replace(
+        "operation = \"acme.invoices.list\" }]",
+        "operation = \"acme.invoices.list\", action = \"invoices.list\", risk = \"read\" }]",
+    );
+    Extension::from_str(&tagged).expect("a tagged persisted query is accepted");
+    let mistagged = tagged.replace("risk = \"read\" }]", "risk = \"write\" }]");
+    assert!(
+        refusal(&mistagged).contains("read_only"),
+        "{}",
+        refusal(&mistagged)
+    );
+    let bad_hash = persisted.replace(&"a".repeat(64), "zz");
+    assert!(
+        refusal(&bad_hash).contains("sha256"),
+        "{}",
+        refusal(&bad_hash)
+    );
+}

@@ -287,6 +287,12 @@ pub struct PersistedQuery {
     pub sha256: String,
     /// The operation of `[connector_policy]` this entry is; the tier, amount, credential and capability are the operation's.
     pub operation: String,
+    /// The service's own name for the action (Path B).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    /// The required risk tag (Path B).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<RiskTag>,
 }
 
 /// One `[[gate_graphql]]` entry: a GraphQL endpoint and its root-field map.
@@ -461,18 +467,18 @@ pub struct GateMcpTool {
 /// How an operation is tiered in the connector's `[connector_policy]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tier {
-    /// The In `read_only_tools`.
+    /// Listed in `read_only_tools`.
     ReadOnly,
-    /// The In `write_gated_tools`; `has_amount` when the rule names an `amount_field`.
+    /// Listed in `write_gated_tools`; `has_amount` when the rule names an `amount_field`.
     WriteGated { has_amount: bool },
-    /// The In `forbidden_tools` (or forbidden by `"*"`).
+    /// Listed in `forbidden_tools`.
     Forbidden,
 }
 
 /// One map entry seen across all the tables, for the checks that do not care
 /// which surface it came from.
 struct Entry<'a> {
-    /// The How the entry is named in a refusal.
+    /// How the entry is named in a refusal.
     label: String,
     /// The operation of `[connector_policy]` this entry is; the tier, amount, credential and capability are the operation's.
     operation: &'a str,
@@ -480,6 +486,8 @@ struct Entry<'a> {
     action: Option<&'a str>,
     /// The required risk tag (Path B).
     risk: Option<RiskTag>,
+    /// The resource template, checked for syntax on every table.
+    resource: Option<&'a str>,
 }
 
 fn is_header_name(name: &str) -> bool {
@@ -487,7 +495,9 @@ fn is_header_name(name: &str) -> bool {
 }
 
 /// The tier of `operation` in `policy`, or `None` when no tier lists it. A
-/// `"*"` in `forbidden_tools` forbids every operation the read tier does not list.
+/// `"*"` in `forbidden_tools` forbids every operation the read tier does not
+/// list (the policy rules then allow no write tier), so under it a map entry
+/// for an unlisted operation is a deliberate refusal, not a typo.
 fn tier_of(policy: &ConnectorPolicy, operation: &str) -> Option<Tier> {
     if policy.read_only_tools.iter().any(|entry| entry.tool == operation) {
         return Some(Tier::ReadOnly);
@@ -613,13 +623,14 @@ impl ExtensionManifest {
                 operation: &route.operation,
                 action: route.action.as_deref(),
                 risk: route.risk,
+                resource: route.resource.as_deref(),
             });
         }
         for (i, graphql) in self.gate_graphql.iter().enumerate() {
             check_host("gate_graphql", i, &graphql.host)?;
-            if !graphql.path.starts_with('/') {
+            if let Err(reason) = parse_path(&graphql.path) {
                 return fail(format!(
-                    "gate_graphql[{i}] path '{}' must start with '/'",
+                    "gate_graphql[{i}] path '{}' {reason}",
                     graphql.path
                 ));
             }
@@ -629,14 +640,16 @@ impl ExtensionManifest {
                     operation: &field.operation,
                     action: field.action.as_deref(),
                     risk: field.risk,
+                    resource: field.resource.as_deref(),
                 });
             }
             for persisted in &graphql.persisted {
                 entries.push(Entry {
                     label: format!("gate_graphql[{i}] persisted query {}", persisted.sha256),
                     operation: &persisted.operation,
-                    action: None,
-                    risk: None,
+                    action: persisted.action.as_deref(),
+                    risk: persisted.risk,
+                    resource: None,
                 });
                 if persisted.sha256.len() != 64
                     || !persisted.sha256.bytes().all(|b| b.is_ascii_hexdigit())
@@ -650,6 +663,9 @@ impl ExtensionManifest {
         }
         for (i, batch) in self.gate_batches.iter().enumerate() {
             check_host("gate_batches", i, &batch.host)?;
+            if let Err(reason) = parse_path(&batch.path) {
+                return fail(format!("gate_batches[{i}] path '{}' {reason}", batch.path));
+            }
             if batch.max_items == 0 || batch.max_items > MAX_BATCH_ITEMS {
                 return fail(format!(
                     "gate_batches[{i}] max_items = {} must be between 1 and {MAX_BATCH_ITEMS}",
@@ -701,6 +717,7 @@ impl ExtensionManifest {
                 operation: &command.operation,
                 action: command.action.as_deref(),
                 risk: command.risk,
+                resource: command.resource.as_deref(),
             });
         }
         let servers: HashSet<&str> = self.mcp_servers.iter().map(|s| s.name.as_str()).collect();
@@ -716,6 +733,7 @@ impl ExtensionManifest {
                 operation: &tool.operation,
                 action: tool.action.as_deref(),
                 risk: tool.risk,
+                resource: tool.resource.as_deref(),
             });
         }
         let mut tiers: HashMap<&str, Tier> = HashMap::new();
@@ -729,6 +747,18 @@ impl ExtensionManifest {
                         "{} maps operation '{}', which no tier of [connector_policy] lists \
                          (read_only_tools, write_gated_tools or forbidden_tools)",
                         entry.label, entry.operation
+                    ));
+                }
+            }
+        }
+
+        // A resource template is well formed on every table.
+        for entry in &entries {
+            if let Some(template) = entry.resource {
+                if let Err(reason) = check_template_syntax(template) {
+                    return fail(format!(
+                        "{} resource template '{template}' {reason}",
+                        entry.label
                     ));
                 }
             }
@@ -910,6 +940,21 @@ impl ExtensionManifest {
                     route.operation
                 ));
             }
+            if !route.body_match.is_empty()
+                && matches!(route.body_format, BodyFormat::Multipart | BodyFormat::None)
+            {
+                return fail(format!(
+                    "gate_routes[{i}] ({}) selects by body_match but declares body_format {}: \
+                     the gate and the vendor can disagree on the parts of a multipart body, and \
+                     a route with no body has no member to read",
+                    route.path,
+                    if route.body_format == BodyFormat::None {
+                        "none"
+                    } else {
+                        "multipart"
+                    }
+                ));
+            }
             if route.body_format == BodyFormat::Multipart
                 && matches!(tier, Tier::WriteGated { has_amount: true })
             {
@@ -925,15 +970,17 @@ impl ExtensionManifest {
             for (j, b) in self.gate_routes.iter().enumerate().skip(i + 1) {
                 if a.host != b.host
                     || !a.method.methods().iter().any(|m| b.method.methods().contains(m))
-                    || specificity(&parsed[i]) != specificity(&parsed[j])
                     || !paths_overlap(&parsed[i], &parsed[j])
+                    || strictly_more_specific(&parsed[i], &parsed[j])
+                    || strictly_more_specific(&parsed[j], &parsed[i])
                     || !selectors_compatible(a, b)
                 {
                     continue;
                 }
                 return fail(format!(
-                    "gate_routes[{i}] ({}) and gate_routes[{j}] ({}) are ambiguous: they have \
-                     equal specificity and can match one request",
+                    "gate_routes[{i}] ({}) and gate_routes[{j}] ({}) are ambiguous: they can match \
+                     one request and neither is at least as specific in every segment and \
+                     more specific in one",
                     a.path, b.path
                 ));
             }
@@ -944,13 +991,13 @@ impl ExtensionManifest {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Segment {
-    /// The An exact segment.
+    /// An exact segment.
     Literal(String),
-    /// The `{name}`: one segment, captured.
+    /// `{name}`: one segment, captured.
     Capture(String),
-    /// The `*`: one segment.
+    /// `*`: one segment.
     Star,
-    /// The `**`: the rest of the path, last only.
+    /// `**`: the rest of the path, last only.
     Rest,
 }
 
@@ -997,17 +1044,33 @@ fn parse_path(path: &str) -> Result<Vec<Segment>, String> {
     Ok(segments)
 }
 
-/// A literal beats `{name}`, which beats `*`, which beats `**`.
-fn specificity(segments: &[Segment]) -> Vec<u8> {
-    segments
-        .iter()
-        .map(|segment| match segment {
-            Segment::Literal(_) => 3,
-            Segment::Capture(_) => 2,
-            Segment::Star => 1,
-            Segment::Rest => 0,
-        })
-        .collect()
+/// The rank of the segment at `index`: a literal beats `{name}`, which beats
+/// `*`, which beats `**`. Past the end of a pattern that ends in `**` the rank
+/// is that of `**`.
+fn rank_at(segments: &[Segment], index: usize) -> u8 {
+    match segments.get(index) {
+        Some(Segment::Literal(_)) => 3,
+        Some(Segment::Capture(_)) => 2,
+        Some(Segment::Star) => 1,
+        Some(Segment::Rest) | None => 0,
+    }
+}
+
+/// Whether `a` wins over `b` on every request both match: at least as specific
+/// in every segment and more specific in one. Two patterns that are equal, or
+/// more specific in different positions (`/{a}/x` and `/y/{b}`), have no
+/// defined winner and are ambiguous when they overlap.
+fn strictly_more_specific(a: &[Segment], b: &[Segment]) -> bool {
+    let len = a.len().max(b.len());
+    let mut more = false;
+    for index in 0..len {
+        let (x, y) = (rank_at(a, index), rank_at(b, index));
+        if x < y {
+            return false;
+        }
+        more |= x > y;
+    }
+    more
 }
 
 /// Whether some request path can match both patterns.
@@ -1071,4 +1134,26 @@ fn template_placeholders(template: &str) -> Vec<String> {
         rest = &after[end + 1..];
     }
     found
+}
+
+/// Whether `template` is well formed: every `{` closes with a non-empty name
+/// and no `}` stands alone. A template that is not is refused at load, so a
+/// typo cannot silently widen or empty the resource a scope entry compares.
+fn check_template_syntax(template: &str) -> Result<(), String> {
+    let mut rest = template;
+    while let Some(position) = rest.find(['{', '}']) {
+        if rest.as_bytes()[position] == b'}' {
+            return Err("has a '}' with no '{'".to_string());
+        }
+        let after = &rest[position + 1..];
+        let Some(end) = after.find('}') else {
+            return Err("has a '{' that is never closed".to_string());
+        };
+        let name = &after[..end];
+        if name.is_empty() || name.contains('{') {
+            return Err("has an empty or nested placeholder".to_string());
+        }
+        rest = &after[end + 1..];
+    }
+    Ok(())
 }
