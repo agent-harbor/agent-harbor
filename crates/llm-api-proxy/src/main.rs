@@ -6603,6 +6603,7 @@ data: [DONE]\n\n"
             provider_original: None,
             spend_signals: Vec::new(),
             rate_limit_absorbed: None,
+            overload_delivery: None,
         };
     }
 
@@ -6633,6 +6634,7 @@ data: [DONE]\n\n"
         provider_original: None,
         spend_signals: Vec::new(),
         rate_limit_absorbed: None,
+        overload_delivery: None,
     }
 }
 
@@ -9140,6 +9142,7 @@ async fn handle_antigravity_stream_generate_content(
             provider_original: None,
             spend_signals: Vec::new(),
             rate_limit_absorbed: None,
+            overload_delivery: None,
         });
     }
 
@@ -9259,6 +9262,7 @@ async fn handle_gemini_generate_content_inner(
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 });
             }
             return proxy_response_to_axum_response(ProxyResponse {
@@ -9270,6 +9274,7 @@ async fn handle_gemini_generate_content_inner(
                 provider_original: None,
                 spend_signals: Vec::new(),
                 rate_limit_absorbed: None,
+                overload_delivery: None,
             });
         }
     }
@@ -9310,6 +9315,7 @@ async fn handle_gemini_generate_content_inner(
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 })
             } else {
                 proxy_response_to_axum_response(ProxyResponse {
@@ -9321,6 +9327,7 @@ async fn handle_gemini_generate_content_inner(
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 })
             }
         }
@@ -10137,6 +10144,11 @@ async fn handle_openai_responses(
     }
     let request_id = format!("req-{}", uuid::Uuid::new_v4());
     let request_payload_for_events = body.clone();
+    // HD-AREQ6: whose turn this request is, for the held overload sequence.
+    let role_headers: Vec<(String, String)> = request_headers
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
     let proxy_request = llm_api_proxy::proxy::ProxyRequest {
         client_format: llm_api_proxy::converters::ApiFormat::OpenAIResponses,
         mode,
@@ -10147,7 +10159,12 @@ async fn handle_openai_responses(
     };
 
     // Process through the proxy and return the response (including SSE data)
-    match proxy_guard.proxy_request(proxy_request).await {
+    let result = proxy_guard.proxy_request(proxy_request).await;
+    // HD-AREQ6: what this answer delivers to the session's held overload
+    // sequence, reported once the handler has handed the answer over.
+    let delivered = rewriting_overload_delivery(&result);
+    let sequences = proxy_guard.overload_sequences().clone();
+    let response = match result {
         Ok(mut response) => {
             // HTTP Responses requests carry their tool catalog on every turn,
             // unlike the WebSocket transport where Codex sends it once in a
@@ -10236,6 +10253,35 @@ async fn handle_openai_responses(
                 )))
                 .unwrap()
         }
+    };
+    sequences.publish(
+        event_tx.as_deref(),
+        "",
+        &role_headers,
+        llm_api_proxy::notification_socket::overload_hold_transports::REWRITING_HTTP,
+        delivered,
+    );
+    response
+}
+
+/// What one Responses answer of the request-rewriting proxy delivers to the
+/// session's held overload sequence (`llm_api_proxy::overload_sequence`): the
+/// overload hand-off or a rewrite after output the proxy recorded, else an
+/// answer or a failure by its status. The proxy publishes no session id on
+/// this path: its notification socket belongs to the recorder that started
+/// it, as for its absorbed overloads.
+fn rewriting_overload_delivery(
+    result: &Result<llm_api_proxy::proxy::ProxyResponse, llm_api_proxy::error::Error>,
+) -> llm_api_proxy::overload_sequence::Delivered {
+    use llm_api_proxy::overload_sequence::Delivered;
+    match result {
+        Ok(response) => response.overload_delivery.unwrap_or(if response.status < 400 {
+            Delivered::Answered
+        } else {
+            Delivered::Failed
+        }),
+        Err(error) => llm_api_proxy::proxy::overload_handoff_of_error(error)
+            .map_or(Delivered::Failed, Delivered::HandOff),
     }
 }
 
@@ -10256,6 +10302,12 @@ async fn handle_openai_responses_websocket(
     // when the session keeps its LLM traffic in its AHR file, and watched for
     // silence when the session watches for it.
     let monitors = proxy.read().await.exchange_monitors().clone();
+    // HD-AREQ6: whose turns this socket carries (the upgrade's role
+    // headers hold for every turn), for the held overload sequence.
+    let role_headers: Vec<(String, String)> = upgrade_headers
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
     let mut socket = CapturingWebSocket {
         socket,
         monitors: (!monitors.is_empty()).then_some(monitors).zip(event_tx.clone()),
@@ -10432,10 +10484,23 @@ async fn handle_openai_responses_websocket(
                 request_id,
                 request_payload_for_events,
                 proxy_guard.proxy_request(proxy_request).await,
+                proxy_guard.overload_sequences().clone(),
             )
         };
 
-        let (request_id, request_payload_for_events, result) = result;
+        let (request_id, request_payload_for_events, result, sequences) = result;
+        // HD-AREQ6: reported to the session's held overload sequence once the
+        // answer has been sent on the socket.
+        let delivered = rewriting_overload_delivery(&result);
+        let publish_delivery = || {
+            sequences.publish(
+                event_tx.as_deref(),
+                "",
+                &role_headers,
+                llm_api_proxy::notification_socket::overload_hold_transports::REWRITING_WEBSOCKET,
+                delivered,
+            )
+        };
 
         match result {
             Ok(response) => {
@@ -10482,6 +10547,7 @@ async fn handle_openai_responses_websocket(
                         tracing::warn!("Failed to send WebSocket message: {}", e);
                         return;
                     }
+                    publish_delivery();
                     continue;
                 }
 
@@ -10561,6 +10627,7 @@ async fn handle_openai_responses_websocket(
             }
         }
 
+        publish_delivery();
         // After sending the response, continue listening for more requests.
         // Codex may send multiple turns on the same WebSocket connection.
     }

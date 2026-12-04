@@ -86,10 +86,21 @@ pub(crate) async fn wait_for_port(file: &Path, needle: &str) -> u16 {
 }
 
 pub(crate) fn spawn_logged(program: &Path, args: &[String], log: &Path) -> tokio::process::Child {
+    spawn_logged_with_env(program, args, &[], log)
+}
+
+/// [`spawn_logged`] with `env` set on the process.
+pub(crate) fn spawn_logged_with_env(
+    program: &Path,
+    args: &[String],
+    env: &[(&str, &std::ffi::OsStr)],
+    log: &Path,
+) -> tokio::process::Child {
     let out = std::fs::File::create(log).expect("create process log");
     let err = out.try_clone().expect("clone process log");
     Command::new(program)
         .args(args)
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err)
@@ -122,13 +133,14 @@ pub(crate) fn count_upstream_requests(request_log: &Path) -> usize {
 /// A Codex provider at `base_url` that speaks the Responses API over HTTP,
 /// or over the Responses WebSocket when `websockets` (a custom provider
 /// leaves WebSockets off unless it declares `supports_websockets`).
-fn provider_config(base_url: &str, websockets: bool) -> Vec<String> {
+fn provider_config(base_url: &str, websockets: bool, extra_fields: &[String]) -> Vec<String> {
+    let extra: String = extra_fields.iter().map(|field| format!(", {field}")).collect();
     vec![
         "-c".to_string(),
         format!(
             "model_providers.ah={{ name = \"ah\", base_url = \"{base_url}\", \
              env_key = \"OPENAI_API_KEY\", wire_api = \"responses\", \
-             supports_websockets = {websockets} }}"
+             supports_websockets = {websockets}{extra} }}"
         ),
         "-c".to_string(),
         "model_provider=\"ah\"".to_string(),
@@ -190,6 +202,26 @@ pub(crate) struct CodexRecordRun {
     /// Files written into Codex's working directory before the run, by name
     /// (`AGENTS.md`, which Codex sends to the model as instructions).
     pub(crate) work_files: Vec<(String, String)>,
+}
+
+/// How a run departs from the defaults [`record_codex_through_proxy`] uses.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CodexRecordOptions {
+    /// Record as `--agent-software codex` with the run's `CODEX_HOME`, which
+    /// starts the recorder's watch of Codex's session file and with it the
+    /// detection of the end of Codex's turn (its `task_complete`), as
+    /// `ah agent start codex` records a session.
+    pub(crate) watch_codex_session: bool,
+    /// Extra fields of Codex's provider table (`request_max_retries = 0`,
+    /// …). On [`ProxyPath::MitmWebSocket`] they replace the built-in
+    /// provider, whose settings Codex refuses to override, with a custom one
+    /// at the same URL that speaks the Responses WebSocket.
+    pub(crate) provider_fields: Vec<String>,
+    /// Keep the recorded command running this long after Codex exits, so
+    /// the recorder observes the end of Codex's turn (its `task_complete`)
+    /// while the session is still alive, as it does in an interactive
+    /// session that waits for its next prompt.
+    pub(crate) linger_after_codex: Option<Duration>,
 }
 
 /// What a run left behind. The directory is kept until the caller removes it
@@ -297,6 +329,14 @@ fn assert_curated_plugins_sync_never_ran(codex_home: &Path) {
 
 /// Run one Codex turn recorded by `ah agent record` through `run.path`.
 pub(crate) async fn record_codex_through_proxy(run: CodexRecordRun) -> CodexRecordOutcome {
+    record_codex_through_proxy_with(run, CodexRecordOptions::default()).await
+}
+
+/// [`record_codex_through_proxy`] with `options`.
+pub(crate) async fn record_codex_through_proxy_with(
+    run: CodexRecordRun,
+    options: CodexRecordOptions,
+) -> CodexRecordOutcome {
     let codex = codex_bin().expect("codex binary (checked by the caller)");
     let ah = ah_path();
     let proxy = llm_api_proxy_path();
@@ -365,7 +405,16 @@ pub(crate) async fn record_codex_through_proxy(run: CodexRecordRun) -> CodexReco
                 socket.display().to_string(),
             ];
             args.extend(run.proxy_args.iter().cloned());
-            forwarding_proxy = Some(spawn_logged(&proxy, &args, &proxy_log));
+            // The recorder reading this socket reads the overload notices
+            // (HD-AREQ6): it declares so to a capture it starts itself
+            // (`AH_NOTIFICATION_OVERLOAD_HOLD`), and this proxy is started
+            // here, outside it, so the declaration is made here.
+            forwarding_proxy = Some(spawn_logged_with_env(
+                &proxy,
+                &args,
+                &[("AH_NOTIFICATION_OVERLOAD_HOLD", socket.as_os_str())],
+                &proxy_log,
+            ));
             let proxy_port = wait_for_port(&proxy_log, "listening on port").await;
             let prepared = reqwest::Client::builder()
                 .no_proxy()
@@ -399,6 +448,7 @@ pub(crate) async fn record_codex_through_proxy(run: CodexRecordRun) -> CodexReco
                 &provider_config(
                     &format!("http://127.0.0.1:{proxy_port}/v1"),
                     run.path == ProxyPath::RewritingWebSocket,
+                    &options.provider_fields,
                 ),
                 &run.prompt,
             )
@@ -445,15 +495,33 @@ pub(crate) async fn record_codex_through_proxy(run: CodexRecordRun) -> CodexReco
             }
             args.push("--".to_string());
             let provider = if run.path == ProxyPath::MitmHttp {
-                provider_config("https://api.openai.com/v1", false)
-            } else {
+                provider_config("https://api.openai.com/v1", false, &options.provider_fields)
+            } else if options.provider_fields.is_empty() {
                 Vec::new()
+            } else {
+                provider_config("https://api.openai.com/v1", true, &options.provider_fields)
             };
             args.extend(codex_exec_args(&codex, &provider, &run.prompt));
             args
         }
     };
 
+    let child: Vec<String> = match options.linger_after_codex {
+        None => child,
+        Some(linger) => {
+            let mut wrapped = vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                format!(
+                    "\"$@\"; status=$?; sleep {}; exit $status",
+                    linger.as_secs_f64()
+                ),
+                "sh".to_string(),
+            ];
+            wrapped.extend(child);
+            wrapped
+        }
+    };
     let ahr = dir.join("session.ahr");
     let mut cmd = Command::new(&ah);
     crate::capture_ahr::clear_enclosing_session_env(&mut cmd);
@@ -461,6 +529,16 @@ pub(crate) async fn record_codex_through_proxy(run: CodexRecordRun) -> CodexReco
         .arg(&ahr)
         .arg("--notification-socket")
         .arg(&socket)
+        .args(if options.watch_codex_session {
+            vec![
+                "--agent-software".to_string(),
+                "codex".to_string(),
+                "--env".to_string(),
+                format!("CODEX_HOME={}", codex_home.display()),
+            ]
+        } else {
+            Vec::new()
+        })
         .args([
             "--session-id",
             &session_id,

@@ -472,27 +472,31 @@ fn traffic_source_event_from_wire(
     event
 }
 
-/// The declaration that this recorder reads the capture's
-/// `LlmUsageTiming` frames on its notification endpoints
-/// ([`ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV`]), for
-/// the environment of the command it records; `None` without an endpoint,
-/// and for a recorder nested in an enclosing capture. The capture may be
-/// another build than the recorder, so it sends the frame only where a
-/// reader declared it: here (`ExpectedEventsClient` folds the time into the
-/// call it precedes, for the spending rate of LRC-AREQ2). A nested
-/// recorder's command runs no capture of its own (the enclosing one records
-/// its traffic), and the enclosing recorder declared what it reads; a nested
-/// recorder that reads the enclosing one's socket declares nothing for it.
-/// An older nested recorder reading a newer enclosing recorder's socket would
-/// still be sent the frame, which it cannot decode; that pairing is not
-/// guarded (issues/2026-11-11-an-older-nested-recorder-loses-its-captured-llm-requests-to-a-newer-enclosing-recorders-usage-timing-frames.org).
-fn usage_timing_declaration(
+/// The declarations that this recorder reads the capture's frames that an
+/// older recorder cannot decode, on its notification endpoints, for the
+/// environment of the command it records: `LlmUsageTiming`
+/// ([`ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV`]) and
+/// `OverloadHold` (HD-AREQ6,
+/// [`ah_core::expected_events_client::NOTIFICATION_OVERLOAD_HOLD_ENV`]).
+/// Empty without an endpoint, and for a recorder nested in an enclosing
+/// capture. The capture may be another build than the recorder, so it sends
+/// each such frame only where a reader declared it: here
+/// (`ExpectedEventsClient` folds the time into the call it precedes, for the
+/// spending rate of LRC-AREQ2; the overload notices become
+/// `ProxyOverloadHold` events). A nested recorder's command runs no capture
+/// of its own (the enclosing one records its traffic), and the enclosing
+/// recorder declared what it reads; a nested recorder that reads the
+/// enclosing one's socket declares nothing for it. An older nested recorder
+/// reading a newer enclosing recorder's socket would still be sent the
+/// frames, which it cannot decode; that pairing is not guarded
+/// (issues/2026-11-11-an-older-nested-recorder-loses-its-captured-llm-requests-to-a-newer-enclosing-recorders-usage-timing-frames.org).
+fn notification_reads_declaration(
     socket: Option<&str>,
     sink: Option<&Path>,
     nested: bool,
-) -> Option<(String, String)> {
+) -> Vec<(String, String)> {
     if nested {
-        return None;
+        return Vec::new();
     }
     let endpoints: Vec<PathBuf> = socket
         .map(PathBuf::from)
@@ -500,46 +504,68 @@ fn usage_timing_declaration(
         .chain(sink.map(Path::to_path_buf))
         .collect();
     if endpoints.is_empty() {
-        return None;
+        return Vec::new();
     }
-    let declared = env::join_paths(&endpoints).ok()?;
-    Some((
-        ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV.to_string(),
-        declared.to_string_lossy().into_owned(),
-    ))
+    let Ok(declared) = env::join_paths(&endpoints) else {
+        return Vec::new();
+    };
+    let declared = declared.to_string_lossy().into_owned();
+    [
+        ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV,
+        ah_core::expected_events_client::NOTIFICATION_OVERLOAD_HOLD_ENV,
+    ]
+    .into_iter()
+    .map(|name| (name.to_string(), declared.clone()))
+    .collect()
 }
 
 /// What the recorder declares to the capture it records
-/// ([`usage_timing_declaration`]); no mocks, the function alone.
+/// ([`notification_reads_declaration`]); no mocks, the function alone.
 #[cfg(test)]
-mod usage_timing_declaration_tests {
+mod notification_reads_declaration_tests {
     use super::*;
+
+    /// Both declarations, naming the same endpoints.
+    fn declared(endpoints: &str) -> Vec<(String, String)> {
+        vec![
+            (
+                ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV.to_string(),
+                endpoints.to_string(),
+            ),
+            (
+                ah_core::expected_events_client::NOTIFICATION_OVERLOAD_HOLD_ENV.to_string(),
+                endpoints.to_string(),
+            ),
+        ]
+    }
 
     #[test]
     fn the_recorder_declares_the_endpoints_it_reads_and_a_nested_one_none() {
-        let name = ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV.to_string();
         let both = env::join_paths(["/run/notify/events.sock", "/run/notify/sink.sock"])
             .expect("a path list")
             .to_string_lossy()
             .into_owned();
         assert_eq!(
-            usage_timing_declaration(
+            notification_reads_declaration(
                 Some("/run/notify/events.sock"),
                 Some(Path::new("/run/notify/sink.sock")),
                 false,
             ),
-            Some((name.clone(), both))
+            declared(&both)
         );
         assert_eq!(
-            usage_timing_declaration(None, Some(Path::new("/run/notify/sink.sock")), false),
-            Some((name, "/run/notify/sink.sock".to_string()))
+            notification_reads_declaration(None, Some(Path::new("/run/notify/sink.sock")), false),
+            declared("/run/notify/sink.sock")
         );
-        assert_eq!(usage_timing_declaration(None, None, false), None);
+        assert_eq!(
+            notification_reads_declaration(None, None, false),
+            Vec::new()
+        );
         // A recorder nested in an enclosing capture reads that capture's
         // socket, which the enclosing recorder declared or not.
         assert_eq!(
-            usage_timing_declaration(Some("/run/notify/events.sock"), None, true),
-            None
+            notification_reads_declaration(Some("/run/notify/events.sock"), None, true),
+            Vec::new()
         );
     }
 }
@@ -910,6 +936,13 @@ async fn forward_captured_request(
         Ok(Request::RateLimitAbsorbed(data)) => (
             session_event_from_rate_limit_absorbed(&data),
             "an absorbed provider overload",
+        ),
+        // HD-AREQ6: a hand-off the proxy delivered, or the answer that ended
+        // its held sequence; `forward_passthrough_session_event` opens the
+        // overload-resume episode when the turn then ends.
+        Ok(Request::OverloadHold(data)) => (
+            session_event_from_overload_hold(&data),
+            "an overload hand-off",
         ),
         // Expected tool events and the rest belong to the snapshot
         // machinery, which the passthrough recorder does not run.
@@ -2661,7 +2694,16 @@ fn write_session_event_record(
         event_idx,
         event_kind_tag,
         payload,
-    )))
+    )))?;
+    // HD-AREQ6: a turn that ends after an overload hand-off opens an
+    // overload-resume episode, written right after the event that ended it
+    // (`ah_recorder::overload_resume`). The episode event opens nothing
+    // further, so this does not recurse past one level.
+    if let Some(episode) = session.overload_resume().observe(event) {
+        let tag = ah_recorder::format::session_event_kind_tag(&episode);
+        write_session_event_record(session, &episode, event_idx, tag)?;
+    }
+    Ok(())
 }
 
 /// Write one event of the notification listener (an `LlmRequest`, a body
@@ -3256,6 +3298,47 @@ fn session_event_from_rate_limit_absorbed(
         data.cumulative_wait_ms,
         data.received_at_ns / 1_000_000_000,
     )
+}
+
+/// The AHR `ProxyOverloadHold` event of one held-overload-sequence notice
+/// (HD-AREQ6, `specs/Halt-Discovery.md` § "Resuming after an overload the
+/// proxy could not absorb"). An unknown phase or outcome, from a newer
+/// proxy, is written as `unknown` rather than dropped. Its timestamp is the
+/// proxy's, in milliseconds.
+fn session_event_from_overload_hold(
+    data: &ah_core::expected_events_client::OverloadHoldData,
+) -> SessionEvent {
+    use ah_core::expected_events_client::{overload_hold_outcomes, overload_hold_phases};
+    let (phase, outcome) = match data.phase {
+        overload_hold_phases::HANDED_OFF => {
+            (ah_rest_api_contract::OVERLOAD_HOLD_PHASE_HANDED_OFF, "")
+        }
+        overload_hold_phases::ENDED => (
+            ah_rest_api_contract::OVERLOAD_HOLD_PHASE_ENDED,
+            match data.outcome {
+                overload_hold_outcomes::ANSWERED => {
+                    ah_rest_api_contract::OVERLOAD_HOLD_OUTCOME_ANSWERED
+                }
+                overload_hold_outcomes::FAILED => {
+                    ah_rest_api_contract::OVERLOAD_HOLD_OUTCOME_FAILED
+                }
+                _ => "unknown",
+            },
+        ),
+        _ => ("unknown", ""),
+    };
+    SessionEvent::ProxyOverloadHold(ah_rest_api_contract::SessionProxyOverloadHoldEvent {
+        sequence_id: data.sequence_id.clone(),
+        phase: phase.as_bytes().to_vec(),
+        outcome: outcome.as_bytes().to_vec(),
+        transport: data.transport_label().as_bytes().to_vec(),
+        attempts: data.attempts,
+        waited_ms: data.waited_ms,
+        retry_after_secs: data.retry_after_secs,
+        handoffs: data.handoffs,
+        held_ms: data.held_ms(),
+        timestamp: data.sent_at_ns / 1_000_000,
+    })
 }
 
 /// The AHR spend event of one spend signal
@@ -9114,6 +9197,11 @@ fn deep_research_event(
 struct PassthroughFeed {
     sender: mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
     telemetry: Option<ah_recorder::RecorderTelemetry>,
+    /// The recording's overload-resume rule (HD-AREQ6), shared by every
+    /// clone of the feed: [`forward_passthrough_session_event`] runs each
+    /// event through it, as `write_session_event_record` does on the
+    /// foreground path.
+    overload_resume: ah_recorder::overload_resume::OverloadResumeMonitor,
 }
 
 impl PassthroughFeed {
@@ -9121,7 +9209,11 @@ impl PassthroughFeed {
         sender: mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
         telemetry: Option<ah_recorder::RecorderTelemetry>,
     ) -> Self {
-        Self { sender, telemetry }
+        Self {
+            sender,
+            telemetry,
+            overload_resume: Default::default(),
+        }
     }
 }
 
@@ -9151,6 +9243,26 @@ async fn forward_passthrough_activity(
 /// Record `event` in the passthrough recording (under `event_kind_tag`) and
 /// send it to the session's event sink (the REST task-manager socket).
 async fn forward_passthrough_session_event(
+    feed: &PassthroughFeed,
+    events: Option<&mpsc::Sender<SessionEvent>>,
+    event: SessionEvent,
+    event_kind_tag: u8,
+) -> Result<()> {
+    // HD-AREQ6: a turn that ends after an overload hand-off opens an
+    // overload-resume episode, recorded right after the event that ended it
+    // (`ah_recorder::overload_resume`).
+    let episode = feed.overload_resume.observe(&event);
+    send_passthrough_session_event(feed, events, event, event_kind_tag).await?;
+    if let Some(episode) = episode {
+        let tag = ah_recorder::format::session_event_kind_tag(&episode);
+        send_passthrough_session_event(feed, events, episode, tag).await?;
+    }
+    Ok(())
+}
+
+/// [`forward_passthrough_session_event`]'s recording and sending of one
+/// event.
+async fn send_passthrough_session_event(
     feed: &PassthroughFeed,
     events: Option<&mpsc::Sender<SessionEvent>>,
     event: SessionEvent,
@@ -9313,7 +9425,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             capture_sink.path.to_string_lossy().into_owned(),
         ));
     }
-    env_vars.extend(usage_timing_declaration(
+    env_vars.extend(notification_reads_declaration(
         passthrough_notification_socket.as_deref(),
         passthrough_capture_sink.as_ref().map(|sink| sink.path.as_path()),
         passthrough_nested,
@@ -11440,7 +11552,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     if let Some(socket_path) = notification_socket_path.as_ref() {
         pty_config.env_vars.push(("AH_NOTIFICATION_SOCKET".into(), socket_path.clone()));
     }
-    pty_config.env_vars.extend(usage_timing_declaration(
+    pty_config.env_vars.extend(notification_reads_declaration(
         notification_socket_path.as_deref(),
         capture_notification_sink.as_ref().map(|sink| sink.path.as_path()),
         notification_nested,
@@ -12335,6 +12447,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::RateLimitAbsorbed(data)) => {
                             let _ = llm_request_event_tx
                                 .send(session_event_from_rate_limit_absorbed(&data));
+                        }
+                        // HD-AREQ6: a hand-off the proxy delivered, or the
+                        // answer that ended its held sequence. Written in
+                        // order with the LLM requests; the writer opens the
+                        // overload-resume episode when the turn then ends.
+                        Ok(ah_core::expected_events_client::ExpectedEventRequest::OverloadHold(data)) => {
+                            let _ = llm_request_event_tx.send(session_event_from_overload_hold(&data));
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::SpendSignal(data)) => {
                             if let Some(event) = session_event_from_spend_signal(&data)

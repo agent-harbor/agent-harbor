@@ -2727,6 +2727,12 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::RunnerReport(_) => {
                             "RunnerReport".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::ProxyOverloadHold(_) => {
+                            "ProxyOverloadHold".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::OverloadResume(_) => {
+                            "OverloadResume".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -4361,6 +4367,10 @@ fn convert_api_session_event(
         // A session-silence incident (HD-AREQ2) is an anti-halting fact the
         // AHR reader and the notification channel carry, not a timeline item.
         | ApiSessionEvent::ProxySilence(_)
+        // A held provider-overload sequence and its resume episodes
+        // (HD-AREQ6) travel the same way.
+        | ApiSessionEvent::ProxyOverloadHold(_)
+        | ApiSessionEvent::OverloadResume(_)
         // Its verdict (HD-AREQ3) travels the same way.
         | ApiSessionEvent::SessionAwaitingInputKind(_)
         | ApiSessionEvent::SessionActivityObservation(_)

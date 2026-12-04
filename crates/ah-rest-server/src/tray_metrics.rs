@@ -572,7 +572,10 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         // The derived prevented-halts level (PHM-AREQ1) is a published number,
         // not activity the tray counts.
         | SessionEvent::PreventedHalts(_)
-        | SessionEvent::RunnerReport(_) => 0,
+        | SessionEvent::RunnerReport(_)
+        // HD-AREQ6: a held overload sequence and its resume episodes.
+        | SessionEvent::ProxyOverloadHold(_)
+        | SessionEvent::OverloadResume(_) => 0,
     }
 }
 

@@ -161,6 +161,98 @@ pub enum ExpectedEventRequest {
     /// `SessionEvent::BudgetCircuitBreakerTripped` for a tripped breaker. Appended last
     /// so the SSZ union indices of the earlier variants are unchanged.
     SpendSignal(SpendSignalData),
+    /// A held provider-overload sequence of the session (HD-AREQ6,
+    /// `specs/Halt-Discovery.md` § "Resuming after an overload the proxy
+    /// could not absorb"): a hand-off the proxy delivered to the agent at
+    /// the end of its overload hold, or the answer that ended the sequence.
+    /// The recorder writes it as `SessionEvent::ProxyOverloadHold` and opens
+    /// an overload-resume episode when the agent's turn ends after a
+    /// hand-off. Sent only on a connection whose reader declared it reads it
+    /// ([`NOTIFICATION_OVERLOAD_HOLD_ENV`]), as
+    /// [`Self::LlmUsageTiming`] is, because a reader that predates it ends
+    /// its connection on a frame it cannot decode and would lose every
+    /// notification after the first hand-off. Appended last so the SSZ union
+    /// indices of the earlier variants are unchanged.
+    OverloadHold(OverloadHoldData),
+}
+
+/// One notice of a held provider-overload sequence
+/// ([`ExpectedEventRequest::OverloadHold`]).
+///
+/// A sequence is the overload hold of one agent turn across the requests the
+/// agent sends for it: it opens with the first overload of a request the
+/// proxy hands back to the agent, carries on through the agent's re-sends
+/// (each opens a fresh overload budget), and ends when an answer that is not
+/// a hand-off reaches the agent. Times are on the proxy's clock; the recorder
+/// uses only their differences.
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct OverloadHoldData {
+    /// Agent Harbor session identifier (UTF-8; empty when unknown).
+    pub session_id: Vec<u8>,
+    /// The sequence (UTF-8), shared by its hand-offs and its end.
+    pub sequence_id: Vec<u8>,
+    /// One of [`overload_hold_phases`].
+    pub phase: u8,
+    /// For [`overload_hold_phases::ENDED`], one of [`overload_hold_outcomes`];
+    /// 0 otherwise.
+    pub outcome: u8,
+    /// One of [`overload_hold_transports`].
+    pub transport: u8,
+    /// [`overload_hold_phases::HANDED_OFF`]: the overloads retried for this
+    /// request before the hand-off.
+    pub attempts: u32,
+    /// [`overload_hold_phases::HANDED_OFF`]: the backoff this request
+    /// waited, ms.
+    pub waited_ms: u64,
+    /// [`overload_hold_phases::HANDED_OFF`]: the retry delay handed to the
+    /// agent, seconds.
+    pub retry_after_secs: u64,
+    /// Hand-offs delivered in the sequence so far, this one included.
+    pub handoffs: u32,
+    /// When the sequence began: the first overload of its first handed-off
+    /// request (ns since the Unix epoch, the proxy's clock).
+    pub sequence_started_at_ns: u64,
+    /// When the proxy sent this notice (ns since the Unix epoch, the
+    /// proxy's clock). Minus [`Self::sequence_started_at_ns`], how long the
+    /// sequence has held the turn.
+    pub sent_at_ns: u64,
+}
+
+impl OverloadHoldData {
+    /// How long the sequence had held the turn when this notice was sent, ms.
+    pub fn held_ms(&self) -> u64 {
+        self.sent_at_ns.saturating_sub(self.sequence_started_at_ns) / 1_000_000
+    }
+}
+
+/// [`OverloadHoldData::phase`] values.
+pub mod overload_hold_phases {
+    /// The proxy handed an overload back to the agent and delivered it.
+    pub const HANDED_OFF: u8 = 0;
+    /// An answer that was not a hand-off reached the agent: the sequence is
+    /// over.
+    pub const ENDED: u8 = 1;
+}
+
+/// [`OverloadHoldData::outcome`] values of an ended sequence.
+pub mod overload_hold_outcomes {
+    /// A success: a 2xx answer, or on the Responses WebSocket a
+    /// `response.completed`.
+    pub const ANSWERED: u8 = 0;
+    /// An error other than the overload the proxy holds.
+    pub const FAILED: u8 = 1;
+}
+
+/// [`OverloadHoldData::transport`] values: the proxy path and the transport.
+pub mod overload_hold_transports {
+    /// The request-rewriting proxy, HTTP.
+    pub const REWRITING_HTTP: u8 = 0;
+    /// The request-rewriting proxy, the Responses WebSocket.
+    pub const REWRITING_WEBSOCKET: u8 = 1;
+    /// The TLS MITM, HTTP.
+    pub const MITM_HTTP: u8 = 2;
+    /// The TLS MITM, the Responses WebSocket.
+    pub const MITM_WEBSOCKET: u8 = 3;
 }
 
 /// One spend signal ([`ExpectedEventRequest::SpendSignal`]): a limit of one
@@ -214,18 +306,71 @@ pub struct LlmUsageTimingData {
 /// is the same name.
 pub const NOTIFICATION_USAGE_TIMING_ENV: &str = "AH_NOTIFICATION_USAGE_TIMING";
 
+/// The environment variable a recorder exports to the command it records to
+/// declare that it reads [`ExpectedEventRequest::OverloadHold`] (HD-AREQ6):
+/// the notification endpoints it reads, as a platform path list, with the
+/// semantics of [`NOTIFICATION_USAGE_TIMING_ENV`]. A recorder that declared
+/// usage timing may still predate the overload notices, so each frame a
+/// reader may not decode has its own declaration. The recorder's
+/// `ah_core::expected_events_client::NOTIFICATION_OVERLOAD_HOLD_ENV` is the
+/// same name.
+pub const NOTIFICATION_OVERLOAD_HOLD_ENV: &str = "AH_NOTIFICATION_OVERLOAD_HOLD";
+
 /// Whether the reader of `endpoint` declared, in `declared` (the value of
-/// [`NOTIFICATION_USAGE_TIMING_ENV`]), that it reads
-/// [`ExpectedEventRequest::LlmUsageTiming`].
-pub fn reads_usage_timing(declared: Option<&std::ffi::OsStr>, endpoint: &Path) -> bool {
+/// [`NOTIFICATION_USAGE_TIMING_ENV`] or [`NOTIFICATION_OVERLOAD_HOLD_ENV`]),
+/// that it reads the frame that variable stands for.
+pub fn reader_declared(declared: Option<&std::ffi::OsStr>, endpoint: &Path) -> bool {
     declared.is_some_and(|declared| std::env::split_paths(declared).any(|path| path == endpoint))
+}
+
+/// The declarations a server read when it was bound: for each frame an older
+/// reader cannot decode, the endpoints whose readers read it.
+#[derive(Debug, Clone, Default)]
+struct ReaderDeclarations {
+    /// [`NOTIFICATION_USAGE_TIMING_ENV`].
+    usage_timing: Option<std::ffi::OsString>,
+    /// [`NOTIFICATION_OVERLOAD_HOLD_ENV`].
+    overload_hold: Option<std::ffi::OsString>,
+}
+
+impl ReaderDeclarations {
+    /// The declarations in this process's environment.
+    fn from_env() -> Self {
+        Self {
+            usage_timing: std::env::var_os(NOTIFICATION_USAGE_TIMING_ENV),
+            overload_hold: std::env::var_os(NOTIFICATION_OVERLOAD_HOLD_ENV),
+        }
+    }
+
+    /// What the reader of `endpoint` declared it reads.
+    fn of(&self, endpoint: &Path) -> ReaderReads {
+        ReaderReads {
+            usage_timing: reader_declared(self.usage_timing.as_deref(), endpoint),
+            overload_hold: reader_declared(self.overload_hold.as_deref(), endpoint),
+        }
+    }
+}
+
+/// The frames one connection's reader declared it reads, beyond those every
+/// shipped reader decodes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ReaderReads {
+    /// [`ExpectedEventRequest::LlmUsageTiming`].
+    usage_timing: bool,
+    /// [`ExpectedEventRequest::OverloadHold`].
+    overload_hold: bool,
 }
 
 /// The frames that deliver `request` to a reader: the request alone, or,
 /// for a reader that reads [`ExpectedEventRequest::LlmUsageTiming`], an
-/// `LlmApiCall` whose response streamed usage preceded by its time.
-fn frames_for(request: ExpectedEventRequest, usage_timing: bool) -> Vec<ExpectedEventRequest> {
-    if usage_timing {
+/// `LlmApiCall` whose response streamed usage preceded by its time. An
+/// [`ExpectedEventRequest::OverloadHold`] reaches only a reader that declared
+/// it reads it; any other gets nothing for it.
+fn frames_for(request: ExpectedEventRequest, reads: ReaderReads) -> Vec<ExpectedEventRequest> {
+    if matches!(request, ExpectedEventRequest::OverloadHold(_)) && !reads.overload_hold {
+        return Vec::new();
+    }
+    if reads.usage_timing {
         if let ExpectedEventRequest::LlmApiCall(call) = &request {
             let facts = &call.usage_facts;
             if facts.first_usage_at_ns > 0 && !facts.request_id.is_empty() {
@@ -962,13 +1107,14 @@ pub struct NotificationSocketServer {
     /// bound.
     #[cfg(unix)]
     socket_path: Option<std::path::PathBuf>,
-    /// The endpoint this server binds, for [`reads_usage_timing`]; `None`
+    /// The endpoint this server binds, for [`reader_declared`]; `None`
     /// when nothing was bound.
     endpoint: Option<std::path::PathBuf>,
-    /// The value of [`NOTIFICATION_USAGE_TIMING_ENV`] when the server was
-    /// bound: the endpoints whose readers read
-    /// [`ExpectedEventRequest::LlmUsageTiming`].
-    usage_timing_readers: Option<std::ffi::OsString>,
+    /// The values of [`NOTIFICATION_USAGE_TIMING_ENV`] and
+    /// [`NOTIFICATION_OVERLOAD_HOLD_ENV`] when the server was bound: the
+    /// endpoints whose readers read [`ExpectedEventRequest::LlmUsageTiming`]
+    /// and [`ExpectedEventRequest::OverloadHold`].
+    readers: ReaderDeclarations,
 }
 
 impl NotificationSocketServer {
@@ -1040,7 +1186,7 @@ impl NotificationSocketServer {
             #[cfg(unix)]
             socket_path: socket_path.map(Path::to_path_buf),
             endpoint: socket_path.map(Path::to_path_buf),
-            usage_timing_readers: std::env::var_os(NOTIFICATION_USAGE_TIMING_ENV),
+            readers: ReaderDeclarations::from_env(),
         }
     }
 
@@ -1053,7 +1199,13 @@ impl NotificationSocketServer {
     /// Replace the declaration read from [`NOTIFICATION_USAGE_TIMING_ENV`]
     /// at bind time (tests, and an embedder that knows its reader).
     pub fn set_usage_timing_readers(&mut self, readers: Option<std::ffi::OsString>) {
-        self.usage_timing_readers = readers;
+        self.readers.usage_timing = readers;
+    }
+
+    /// Replace the declaration read from [`NOTIFICATION_OVERLOAD_HOLD_ENV`]
+    /// at bind time (tests, and an embedder that knows its reader).
+    pub fn set_overload_hold_readers(&mut self, readers: Option<std::ffi::OsString>) {
+        self.readers.overload_hold = readers;
     }
 
     /// Get a handle to the per-client task tracker so callers can drain
@@ -1132,11 +1284,10 @@ impl NotificationSocketServer {
         let greeting = self.greeting.clone();
         let shutdown = self.shutdown.clone();
         let turn = self.recorder_turn.clone();
-        let usage_timing = reads_usage_timing(self.usage_timing_readers.as_deref(), sink);
+        let reads = self.readers.of(sink);
         self.client_tracker.spawn(async move {
             if let Err(e) =
-                handle_client_connection(stream, greeting, event_rx, shutdown, turn, usage_timing)
-                    .await
+                handle_client_connection(stream, greeting, event_rx, shutdown, turn, reads).await
             {
                 if is_client_disconnect(&e) {
                     debug!("The notification sink disconnected: {}", e);
@@ -1194,13 +1345,12 @@ impl NotificationSocketServer {
                             let greeting = self.greeting.clone();
                             let shutdown = self.shutdown.clone();
                             let turn = self.recorder_turn.clone();
-                            let usage_timing = reads_usage_timing(
-                                self.usage_timing_readers.as_deref(),
-                                self.endpoint.as_deref().unwrap_or(Path::new("")),
-                            );
+                            let reads = self
+                                .readers
+                                .of(self.endpoint.as_deref().unwrap_or(Path::new("")));
 
                             self.client_tracker.spawn(async move {
-                                if let Err(e) = handle_client_connection(stream, greeting, event_rx, shutdown, turn, usage_timing).await {
+                                if let Err(e) = handle_client_connection(stream, greeting, event_rx, shutdown, turn, reads).await {
                                     if is_client_disconnect(&e) {
                                         debug!("Notification client disconnected: {}", e);
                                     } else {
@@ -1284,7 +1434,7 @@ async fn handle_client_connection(
     mut event_rx: broadcast::Receiver<ExpectedEventRequest>,
     shutdown: CancellationToken,
     turn: crate::otel::RecorderTurn,
-    usage_timing: bool,
+    reads: ReaderReads,
 ) -> io::Result<()> {
     let (read_half, write_half) = tokio::io::split(stream);
     let responses = tokio::spawn(read_client_responses(read_half, turn));
@@ -1296,8 +1446,9 @@ async fn handle_client_connection(
                               request: ExpectedEventRequest|
            -> io::Result<()> {
         // A call's usage time goes first, in its own frame, to a reader that
-        // declared it reads one (`frames_for`).
-        for frame in frames_for(request, usage_timing) {
+        // declared it reads one, and an overload notice only to a reader that
+        // declared it reads those (`frames_for`).
+        for frame in frames_for(request, reads) {
             let request_bytes = frame.as_ssz_bytes();
             let request_len = request_bytes.len() as u32;
             stream.write_all(&request_len.to_le_bytes()).await?;
@@ -1523,6 +1674,25 @@ pub fn send_rate_limit_absorbed_event(
 ) -> Result<(), ExpectedEventSendError> {
     let request = ExpectedEventRequest::RateLimitAbsorbed(event);
     match tx.send(request) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            if tx.receiver_count() == 0 {
+                Ok(())
+            } else {
+                Err(Box::new(e))
+            }
+        }
+    }
+}
+
+/// Send one held-overload-sequence notice
+/// ([`ExpectedEventRequest::OverloadHold`]) through the broadcast channel.
+/// No subscriber is success, as for every notification.
+pub fn send_overload_hold_event(
+    tx: &broadcast::Sender<ExpectedEventRequest>,
+    event: OverloadHoldData,
+) -> Result<(), ExpectedEventSendError> {
+    match tx.send(ExpectedEventRequest::OverloadHold(event)) {
         Ok(_) => Ok(()),
         Err(e) => {
             if tx.receiver_count() == 0 {
@@ -2641,6 +2811,33 @@ mod tests {
         assert_eq!(decoded, ExpectedEventRequest::LlmTraffic(data));
     }
 
+    /// SSZ round trip of `ExpectedEventRequest::OverloadHold`, pinned to
+    /// union selector 13: both enums append it after `SpendSignal`, and
+    /// ah-core's mirror test pins the same selector, so a hand-off notice
+    /// decodes in the recorder as itself.
+    #[test]
+    fn test_expected_event_request_overload_hold_roundtrip() {
+        let data = OverloadHoldData {
+            session_id: b"sess-hold".to_vec(),
+            sequence_id: b"seq-1".to_vec(),
+            phase: overload_hold_phases::HANDED_OFF,
+            outcome: 0,
+            transport: overload_hold_transports::MITM_WEBSOCKET,
+            attempts: 10,
+            waited_ms: 181_000,
+            retry_after_secs: 30,
+            handoffs: 2,
+            sequence_started_at_ns: 1_706_300_000_000_000_000,
+            sent_at_ns: 1_706_300_362_500_000_000,
+        };
+        assert_eq!(data.held_ms(), 362_500);
+        let request = ExpectedEventRequest::OverloadHold(data.clone());
+        let encoded = request.as_ssz_bytes();
+        assert_eq!(encoded[0], 13, "union selector of OverloadHold");
+        let decoded = ExpectedEventRequest::from_ssz_bytes(&encoded).expect("decode");
+        assert_eq!(decoded, ExpectedEventRequest::OverloadHold(data));
+    }
+
     /// SSZ round trip of `ExpectedEventRequest::RateLimitAbsorbed`, pinned to
     /// union selector 7: the recorder-side enum in ah-core appends the same variant last,
     /// and ah-core's mirror test pins the same selector, so an absorbed-overload
@@ -2871,15 +3068,34 @@ mod usage_timing_tests {
     /// (`{socket}` standing for the server's own socket) receives for one
     /// call whose usage streamed at 1 s.
     async fn frames_received(readers: Option<&[&str]>) -> Vec<Vec<u8>> {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let socket = dir.path().join("notify.sock");
-        let mut server = NotificationSocketServer::bind(&socket).await.expect("bind");
-        server.set_usage_timing_readers(readers.map(|readers| {
+        frames_received_with(
+            |server, socket| server.set_usage_timing_readers(declaration(readers, socket)),
+            vec![ExpectedEventRequest::LlmApiCall(call(1_000_000_000))],
+        )
+        .await
+    }
+
+    /// `readers` as a declaration's path list, `{socket}` standing for
+    /// `socket`.
+    fn declaration(readers: Option<&[&str]>, socket: &Path) -> Option<std::ffi::OsString> {
+        readers.map(|readers| {
             std::env::join_paths(readers.iter().map(|reader| {
                 std::path::PathBuf::from(reader.replace("{socket}", &socket.to_string_lossy()))
             }))
             .expect("a path list")
-        }));
+        })
+    }
+
+    /// The frames a client receives for `sent`, then the session's end, from
+    /// a server `configure` set up.
+    async fn frames_received_with(
+        configure: impl FnOnce(&mut NotificationSocketServer, &Path),
+        sent: Vec<ExpectedEventRequest>,
+    ) -> Vec<Vec<u8>> {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let socket = dir.path().join("notify.sock");
+        let mut server = NotificationSocketServer::bind(&socket).await.expect("bind");
+        configure(&mut server, &socket);
         let events = server.event_sender();
         let server = tokio::spawn(server.run());
         let mut client = ah_ipc::connect(&socket).await.expect("connect");
@@ -2887,9 +3103,9 @@ mod usage_timing_tests {
         while events.receiver_count() == 0 {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        events
-            .send(ExpectedEventRequest::LlmApiCall(call(1_000_000_000)))
-            .expect("send");
+        for request in sent {
+            events.send(request).expect("send");
+        }
         events.send(ExpectedEventRequest::SessionEnd(b"end".to_vec())).expect("send");
         let mut frames = Vec::new();
         loop {
@@ -2938,18 +3154,74 @@ mod usage_timing_tests {
         assert_eq!(hex(&frames[1]), SHIPPED_CALL_HEX);
     }
 
+    /// A reader that declared it reads usage timing, and nothing else.
+    const TIMING: ReaderReads = ReaderReads {
+        usage_timing: true,
+        overload_hold: false,
+    };
+
+    /// HD-AREQ6: an overload notice reaches only a reader that declared it
+    /// reads one on this endpoint. Any other reader (an older recorder,
+    /// which ends its connection on a frame it cannot decode, or one whose
+    /// declaration names another endpoint) is sent nothing for it and keeps
+    /// the frames after it.
+    #[tokio::test]
+    async fn an_overload_notice_reaches_only_a_reader_that_declared_it() {
+        let notice = OverloadHoldData {
+            session_id: b"ah-session-1".to_vec(),
+            sequence_id: b"seq-1".to_vec(),
+            handoffs: 1,
+            ..OverloadHoldData::default()
+        };
+        let sent = || {
+            vec![
+                ExpectedEventRequest::OverloadHold(notice.clone()),
+                ExpectedEventRequest::LlmApiCall(call(0)),
+            ]
+        };
+        for readers in [None, Some(&["/elsewhere/notify.sock"][..])] {
+            let frames = frames_received_with(
+                |server, socket| {
+                    // Usage timing declared here does not declare the notice.
+                    server.set_usage_timing_readers(declaration(Some(&["{socket}"]), socket));
+                    server.set_overload_hold_readers(declaration(readers, socket));
+                },
+                sent(),
+            )
+            .await;
+            assert_eq!(frames.len(), 2, "{readers:?}: the call and the end");
+            assert_eq!(hex(&frames[0]), SHIPPED_CALL_HEX, "{readers:?}");
+        }
+        let frames = frames_received_with(
+            |server, socket| {
+                server.set_overload_hold_readers(declaration(
+                    Some(&["/elsewhere/notify.sock", "{socket}"]),
+                    socket,
+                ));
+            },
+            sent(),
+        )
+        .await;
+        assert_eq!(frames.len(), 3, "the notice, the call and the end");
+        assert_eq!(
+            ExpectedEventRequest::from_ssz_bytes(&frames[0]).expect("decode"),
+            ExpectedEventRequest::OverloadHold(notice)
+        );
+        assert_eq!(hex(&frames[1]), SHIPPED_CALL_HEX);
+    }
+
     /// A call whose response streamed no usage, or that has no request id to
     /// match, sends no time.
     #[test]
     fn a_call_without_a_time_or_a_request_id_sends_none() {
         assert_eq!(
-            frames_for(ExpectedEventRequest::LlmApiCall(call(0)), true),
+            frames_for(ExpectedEventRequest::LlmApiCall(call(0)), TIMING),
             vec![ExpectedEventRequest::LlmApiCall(call(0))]
         );
         let mut anonymous = call(5);
         std::sync::Arc::make_mut(&mut anonymous.usage_facts).request_id.clear();
         assert_eq!(
-            frames_for(ExpectedEventRequest::LlmApiCall(anonymous.clone()), true).len(),
+            frames_for(ExpectedEventRequest::LlmApiCall(anonymous.clone()), TIMING).len(),
             1
         );
     }

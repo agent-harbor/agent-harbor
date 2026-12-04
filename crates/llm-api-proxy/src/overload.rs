@@ -172,6 +172,10 @@ pub struct OverloadRetry {
     /// When the agent's stream-idle timer for this request started, on a
     /// transport where one runs during the hold (see [`Self::with_agent_timer`]).
     agent_timer_started: Option<Instant>,
+    /// When the request's first overload arrived (its hold began), on the
+    /// wall clock: the start of a held sequence if the request is handed
+    /// back (`crate::overload_sequence`).
+    hold_started_at: Option<std::time::SystemTime>,
 }
 
 impl OverloadRetry {
@@ -185,6 +189,7 @@ impl OverloadRetry {
             attempts: 0,
             waited: Duration::ZERO,
             agent_timer_started: None,
+            hold_started_at: None,
         }
     }
 
@@ -212,6 +217,9 @@ impl OverloadRetry {
 
     /// [`Self::next_wait`], decided at `now`.
     pub fn next_wait_at(&mut self, now: Instant) -> Option<Duration> {
+        // Every overload of the request is decided here, the first one
+        // included, so its arrival is when the hold began.
+        self.hold_started_at.get_or_insert_with(std::time::SystemTime::now);
         let wait = self.policy.backoff(self.attempts);
         let total = self.waited.saturating_add(wait);
         if self.attempts >= self.policy.max_attempts
@@ -263,6 +271,7 @@ impl OverloadRetry {
     /// one of this tracker's retries: the attempt caps of the two holds stay
     /// their own.
     pub fn charge_hold(&mut self, wait: Duration) -> bool {
+        self.hold_started_at.get_or_insert_with(std::time::SystemTime::now);
         let total = self.waited.saturating_add(wait);
         if total > Duration::from_millis(self.policy.budget_ms) {
             return false;
@@ -279,6 +288,13 @@ impl OverloadRetry {
     /// Cumulative wait spent in retries so far.
     pub fn waited(&self) -> Duration {
         self.waited
+    }
+
+    /// When the request's hold began: the wall-clock time of its first
+    /// overload (or of the first capacity hold charged to it). `None` before
+    /// any.
+    pub fn hold_started_at(&self) -> Option<std::time::SystemTime> {
+        self.hold_started_at
     }
 }
 

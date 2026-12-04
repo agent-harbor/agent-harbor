@@ -445,6 +445,8 @@ pub fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
         SessionEvent::PreventedHalts(_) => "prevented_halts",
         SessionEvent::RunnerReport(_) => "runner_report",
+        SessionEvent::ProxyOverloadHold(_) => "proxy_overload_hold",
+        SessionEvent::OverloadResume(_) => "overload_resume",
     }
 }
 

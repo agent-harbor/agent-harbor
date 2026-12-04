@@ -66,7 +66,51 @@ const RATE_LIMIT_MAX_HOLDS_PER_REQUEST: u32 = 2;
 /// overload budget, so the credential-switching loop does not retry it
 /// again. Never sent to the agent: the error relay copies only the
 /// content type and `Retry-After`.
+///
+/// Its value is the hand-off itself ([`encode_overload_handoff`]), which the
+/// transport handler reads back ([`overload_handoff_of_error`]) to publish the
+/// held sequence's notice once it has relayed the error
+/// (`crate::overload_sequence`).
 const OVERLOAD_HANDOFF_MARKER: &str = "x-agent-harbor-overload-handoff";
+
+/// The [`OVERLOAD_HANDOFF_MARKER`] value of a hand-off:
+/// `attempts;waited_ms;retry_after_secs;hold_started_at_ns` (the last 0 when
+/// the hold began with the hand-off).
+fn encode_overload_handoff(handoff: &crate::overload_sequence::HandOff) -> String {
+    let hold_started_at_ns = handoff
+        .hold_started_at
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_nanos());
+    format!(
+        "{};{};{};{hold_started_at_ns}",
+        handoff.attempts,
+        handoff.waited.as_millis(),
+        handoff.retry_after_secs
+    )
+}
+
+/// The overload hand-off an [`Error::Provider`] carries, when
+/// `send_provider_request_absorbing_overload` handed it over at the end of
+/// its budget; `None` for every other error.
+pub fn overload_handoff_of_error(error: &Error) -> Option<crate::overload_sequence::HandOff> {
+    let Error::Provider { headers, .. } = error else {
+        return None;
+    };
+    let mut fields = headers.get(OVERLOAD_HANDOFF_MARKER)?.split(';');
+    let mut next = || fields.next().and_then(|field| field.parse::<u64>().ok());
+    let attempts = u32::try_from(next()?).ok()?;
+    let waited = Duration::from_millis(next()?);
+    let retry_after_secs = next()?;
+    let hold_started_at = next()
+        .filter(|ns| *ns > 0)
+        .map(|ns| std::time::UNIX_EPOCH + Duration::from_nanos(ns));
+    Some(crate::overload_sequence::HandOff {
+        attempts,
+        waited,
+        retry_after_secs,
+        hold_started_at,
+    })
+}
 
 /// The per-request overload state `send_provider_request_absorbing_overload`
 /// works with: the request's one overload budget (shared with the
@@ -2506,6 +2550,10 @@ pub struct LlmApiProxy {
     /// Provider overload absorption for OpenAI Responses traffic
     /// ([`crate::overload`]), fixed at construction from [`ProxyConfig::overload`].
     overload_policy: crate::overload::OverloadPolicy,
+    /// The held overload sequences of the sessions this proxy serves
+    /// (`crate::overload_sequence`), which the transport handlers report
+    /// each Responses answer to.
+    overload_sequences: crate::overload_sequence::OverloadHoldSequences,
     /// Decision Q95: when provider `401`s move a session to another account.
     account_health: Arc<LocalAccountHealth>,
     /// What observes every exchange this proxy serves: the session's full
@@ -2593,6 +2641,7 @@ impl LlmApiProxy {
             note_injectors: Arc::new(RwLock::new(HashMap::new())),
             spend_gates: Arc::new(RwLock::new(HashMap::new())),
             overload_policy,
+            overload_sequences: crate::overload_sequence::OverloadHoldSequences::default(),
             account_health: Arc::default(),
             monitors: crate::traffic_capture::ExchangeMonitors::default(),
             telemetry: None,
@@ -2616,6 +2665,12 @@ impl LlmApiProxy {
     /// What observes this proxy's exchanges.
     pub fn exchange_monitors(&self) -> &crate::traffic_capture::ExchangeMonitors {
         &self.monitors
+    }
+
+    /// The held overload sequences of the sessions this proxy serves
+    /// (`crate::overload_sequence`).
+    pub fn overload_sequences(&self) -> &crate::overload_sequence::OverloadHoldSequences {
+        &self.overload_sequences
     }
 
     /// Check if scenario mode is enabled
@@ -3423,6 +3478,7 @@ impl LlmApiProxy {
         final_response.serving_credential_account = serving_credential_account;
         final_response.rate_limit_absorbed =
             wait_timing.prevented_halts.rate_limit_absorbed.clone();
+        final_response.overload_delivery = wait_timing.overload_delivery;
 
         Ok(final_response)
     }
@@ -3943,7 +3999,14 @@ impl LlmApiProxy {
                                 .unwrap_or(Duration::from_secs(retry.handoff_retry_after_secs()));
                             let retry_after_secs = retry_after.as_secs().max(1);
                             headers.insert("retry-after".to_string(), retry_after_secs.to_string());
-                            headers.insert(OVERLOAD_HANDOFF_MARKER.to_string(), "1".to_string());
+                            let handoff =
+                                crate::overload_sequence::HandOff::of(retry, retry_after_secs);
+                            headers.insert(
+                                OVERLOAD_HANDOFF_MARKER.to_string(),
+                                encode_overload_handoff(&handoff),
+                            );
+                            timing.overload_delivery =
+                                Some(crate::overload_sequence::Delivered::HandOff(handoff));
                             // As a retryable server error, so the agent's own
                             // retries apply ([`crate::overload::RETRYABLE_HANDOFF_CODE`]).
                             let message = crate::overload::retryable_overload_error_body(
@@ -4013,6 +4076,13 @@ impl LlmApiProxy {
                                 // transparently until success",
                                 // `specs/Prevented-Halts-Metric.md`).
                                 timing.prevented_halts.rate_limit_absorbed = None;
+                                timing.overload_delivery =
+                                    Some(crate::overload_sequence::Delivered::HandOff(
+                                        crate::overload_sequence::HandOff::of(
+                                            retry,
+                                            retry_after_secs,
+                                        ),
+                                    ));
                             } else {
                                 warn!(
                                     provider = %provider.name,
@@ -4020,6 +4090,8 @@ impl LlmApiProxy {
                                     "Overload after output; rewrote response.failed with a retry delay so the agent re-sends"
                                 );
                                 timing.add_rate_limit_absorb_attempt(0);
+                                timing.overload_delivery =
+                                    Some(crate::overload_sequence::Delivered::RewrittenAfterOutput);
                             }
                         }
                         response.sse_data = Some(sse);
@@ -5427,6 +5499,12 @@ pub struct ProxyResponse {
     /// when there were none. The transport handler turns it into the
     /// prevented-halt notification the recorder writes to the AHR file.
     pub rate_limit_absorbed: Option<RateLimitAbsorbed>,
+    /// An overload of this request that reached the agent as a hand-off with
+    /// a retry delay or as a rewrite after output
+    /// (`RequestWaitTiming::overload_delivery`); `None` otherwise. The
+    /// transport handler reports the delivery to the session's held overload
+    /// sequence (`crate::overload_sequence`).
+    pub overload_delivery: Option<crate::overload_sequence::Delivered>,
     /// The spend signals of the turn this response settled
     /// (`specs/Spend-Circuit-Breakers.md` §"Boundary 1", item 3): a warning
     /// at the soft threshold, a breaker trip at the hard one. Empty when the
@@ -5465,6 +5543,7 @@ impl ProxyResponse {
             provider_original: None,
             spend_signals: Vec::new(),
             rate_limit_absorbed: None,
+            overload_delivery: None,
         }
     }
 
@@ -5549,6 +5628,11 @@ pub struct RequestWaitTiming {
     /// counts (Session-Analytics M1, see
     /// `specs/Prevented-Halts-Metric.md`).
     pub prevented_halts: PreventedHaltEvidence,
+    /// An overload of this Responses request that reached the agent as the
+    /// hand-off or as a rewrite after output (`crate::overload_sequence`):
+    /// the transport handler reports it to the session's held sequence once
+    /// the answer is relayed. `None` when neither happened.
+    pub overload_delivery: Option<crate::overload_sequence::Delivered>,
     /// Each wait above as a wall-clock interval, in the order it happened:
     /// the `ah.proxy.credential_wait` / `ah.proxy.rate_limit_wait` child
     /// spans of the request's LLM span (`specs/OpenTelemetry-Observability-Export.md`).

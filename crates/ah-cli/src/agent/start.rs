@@ -4831,6 +4831,10 @@ const SANDBOX_RUNTIME_PARENT_ENV_VARS: &[&str] = &[
     // frames (`ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV`):
     // the capture inside the sandbox sends them only where it is declared.
     "AH_NOTIFICATION_USAGE_TIMING",
+    // Its declaration that it reads the capture's overload notices
+    // (HD-AREQ6, `ah_core::expected_events_client::NOTIFICATION_OVERLOAD_HOLD_ENV`),
+    // carried the same way.
+    "AH_NOTIFICATION_OVERLOAD_HOLD",
     // The organization the session was bootstrapped for. Not a control-plane
     // secret — it names the session's own tenant — and the in-session readers
     // of the notification queue (`ah agent monitor`, the notification hook)

@@ -676,8 +676,24 @@
       answer. =proxy_deadline_hands_off_before_codex_idle_timeout_mitm_websocket=
       and =proxy_deadline_bounds_the_resend_in_flight_mitm_websocket=, red
       then green on 0.154.0 and 0.167.1.)
-    - [ ] The proxy publishes the delivered hand-off; the recorder opens an
+    - [X] The proxy publishes the delivered hand-off; the recorder opens an
       overload-resume episode when the turn then ends.
+      (Every delivered hand-off, on all three paths and both transports, is
+      a notice of the turn's held sequence, which ends with the next answer
+      that is not a hand-off; the recorder writes both as
+      =ProxyOverloadHold= and opens one =OverloadResume= episode when its
+      =TurnEnded= wait follows a hand-off with no answer since. Only the
+      main conversation's requests take part (a sub-agent's or side call's
+      answer does not end the sequence), and the notices go only to a
+      recorder that declared it reads them (=AH_NOTIFICATION_OVERLOAD_HOLD=),
+      so an older recorder keeps its connection. The held
+      sequence names how long it held the turn (the manager's call, pending
+      the operator's confirmation). =codex_overload_absorption.rs=
+      =overload_handoff_retry_after_*= and
+      =codex_overload_resume_episode.rs= on 0.154.0 and 0.167.1, red then
+      green; =ah_recorder::overload_resume=, =llm_api_proxy::overload_sequence=
+      and =an_overload_notice_reaches_only_a_reader_that_declared_it= unit
+      tests.)
     - [ ] The schedule (doubling from =first_interval= to =max_interval=), the
       provider probe before each prompt, the prompt typed as Agent Harbor
       input, and the four stop conditions.

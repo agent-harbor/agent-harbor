@@ -366,10 +366,93 @@ configured budget stands:
 ### The recorder resumes the session
 
 - **Trigger.** The proxy publishes, on its notification socket, that a
-  session's turn reached the agent as an overload: the budget ran out and the
-  hand-off was delivered. When the agent's turn then ends without further
-  successful LLM traffic, the recorder opens one overload-resume episode for
-  the session.
+  session's turn reached the agent as an overload: the hold ended (the
+  budget, the attempt cap or the agent's deadline) and the hand-off was
+  delivered. When the agent's turn then ends with no answer since, the
+  recorder opens one overload-resume episode for the session.
+  - **What the proxy publishes.** One notice per delivered hand-off, on
+    every path and transport: when, the path and transport, the overloads
+    it retried for that request, the backoff it waited, and the retry delay
+    it handed over. A hand-off is delivered once the MITM has written it to
+    the agent (the HTTP answer, or every frame of the WebSocket batch); the
+    request-rewriting proxy publishes it as its handler hands the answer to
+    its HTTP server, or after sending it on the WebSocket. The hand-offs of
+    one turn form a held sequence (below), and the proxy also publishes the
+    sequence's end. Neither is a prevented halt: the overload reached the
+    agent. Only the session's main conversation takes part: a request the
+    agent marks as a sub-agent's or a side call's (Codex's
+    `x-openai-subagent`, read as **How a request's role is decided** in
+    [LLM-Request-Capture.md](LLM-Request-Capture.md) reads it from the
+    headers; a compaction is the main conversation's) neither opens,
+    extends nor ends a sequence, because the turn whose end the recorder
+    reads is the main conversation's, and a sub-agent that answers while
+    that turn is handed back says nothing about it.
+  - **Who is sent the notices.** A recorder of an older build ends its
+    notification connection on a frame it cannot decode, so the proxy sends
+    the notices only on an endpoint whose reader declared that it reads them,
+    as it sends a call's usage timing: the recorder exports the endpoints it
+    reads as `AH_NOTIFICATION_OVERLOAD_HOLD` (a platform path list) to the
+    command it records, and a capture that command starts reads it. A
+    recorder that declared usage timing may still predate the notices, so
+    each has its own declaration.
+  - **What cancels it.** An answer of the session's main conversation that
+    is not a hand-off ends the held sequence, and the recorder disarms the trigger when it
+    reads that end. This is how "no further successful LLM traffic" is
+    observed: only the proxy can tell a hand-off from a success (a hand-off
+    inside a `200` stream is a `response.failed`), and the recorder's LLM
+    request records carry no status. An answer that is another error ends
+    the sequence too (`failed`): that turn was not stopped by the overload,
+    so it is not resumed as one. An overload rewritten after output (an
+    absorbed overload the agent re-sends itself) neither ends nor extends
+    the sequence, and Codex's WebSocket warm-up is not an answer.
+  - **What "the turn ends" is.** The recorder's `TurnEnded` wait, whatever
+    produced it: for Codex, its `task_complete` in its session file, which
+    the recorder reads when it records the session as a Codex session
+    (`--agent-software codex`, as `ah agent start codex` does); for other
+    agents, their hooks or the activity channel. A session whose agent
+    process exits has ended rather than stopped: the exit is not a turn end,
+    so it opens nothing, and an episode that its last turn end opened closes
+    with the session (**Stop**, below).
+  - **Once per stop.** The trigger is spent when the turn's end is read, so
+    a turn end reported twice opens one episode. While an episode is open, a
+    further stop belongs to it and opens nothing. The episode's id is its
+    held sequence's id and its ordinal in the recording
+    (`<sequence id>#<n>`).
+- **Held time is visible** (the manager's call, anti-halting-mgr,
+  2026-12-02, pending the operator's confirmation). No turn is bounded
+  beyond the per-request budget for now: each re-send of the agent's is a
+  free resume, and the session is not halted. One turn can still be held
+  for many budgets (about 90 minutes against Codex's 30 re-sends at the
+  default policy), so the proxy reports the turn's hold as a **held
+  sequence**: it begins with the first overload of the first request the
+  proxy hands back, goes on through the agent's re-sends, and ends when an
+  answer that is not a hand-off reaches the agent. Every hand-off notice and
+  the sequence's end name the sequence and how long it has held the turn,
+  measured on the proxy's clock from that first overload. A silence
+  incident raised while a sequence is open links to the sequence by its id
+  instead of raising a separate alarm (H6, last deliverable).
+- **The AHR record.** The recorder writes each notice as a
+  `ProxyOverloadHold` event and each episode transition as an
+  `OverloadResume` event:
+
+  | Event               | Field            | Meaning                                                                                                                             |
+  | ------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+  | `ProxyOverloadHold` | `sequenceId`     | the held sequence                                                                                                                   |
+  |                     | `phase`          | `handed_off` (one per delivered hand-off) or `ended` (an answer reached the agent)                                                  |
+  |                     | `outcome`        | `answered` or `failed` for `ended`; empty for `handed_off`                                                                          |
+  |                     | `transport`      | `rewriting-http`, `rewriting-websocket`, `mitm-http` or `mitm-websocket`                                                            |
+  |                     | `attempts`       | `handed_off`: the overloads retried for that request before it                                                                      |
+  |                     | `waitedMs`       | `handed_off`: the backoff that request waited                                                                                       |
+  |                     | `retryAfterSecs` | `handed_off`: the retry delay handed to the agent                                                                                   |
+  |                     | `handoffs`       | hand-offs in the sequence so far                                                                                                    |
+  |                     | `heldMs`         | how long the sequence has held the turn, to this event                                                                              |
+  | `OverloadResume`    | `episodeId`      | the episode                                                                                                                         |
+  |                     | `state`          | `opened` or `closed`                                                                                                                |
+  |                     | `reason`         | `turn_ended_after_handoff` when opened; `llm_traffic_succeeded`, `human_input`, `session_ended` or `attempts_exhausted` when closed |
+  |                     | `sequenceId`     | the held sequence whose hand-off stopped the turn                                                                                   |
+  |                     | `handoffs`       | the sequence's hand-offs when the turn ended                                                                                        |
+  |                     | `heldMs`         | how long the sequence had held the turn at its last hand-off                                                                        |
+
 - **Schedule.** The recorder waits `first_interval`, then doubles the wait
   after each attempt up to `max_interval`, and keeps retrying at
   `max_interval`. Every scheduled wake is one attempt; `max_attempts` bounds

@@ -136,6 +136,17 @@ pub fn session_event_to_notification(
         // A runner's report to its daemon, never stored or served (Agent
         // Session Supervision §3.3); one that reaches a client is only noted.
         ApiSessionEvent::RunnerReport(_) => agent_chunk("[runner_report]"),
+        ApiSessionEvent::ProxyOverloadHold(evt) => agent_chunk(&format!(
+            "[provider overload {}] {} hand-offs, held {} ms",
+            bytes_to_string(&evt.phase),
+            evt.handoffs,
+            evt.held_ms
+        )),
+        ApiSessionEvent::OverloadResume(evt) => agent_chunk(&format!(
+            "[overload resume {}] {}",
+            bytes_to_string(&evt.state),
+            bytes_to_string(&evt.reason)
+        )),
         ApiSessionEvent::LlmUsage(evt) => agent_chunk(&format!(
             "[llm_usage] {} {} ({})",
             bytes_to_string(&evt.model),
@@ -1367,6 +1378,23 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
         // a cgroup path) is not passed on.
         ApiSessionEvent::RunnerReport(evt) => json!({
             "type": "runner_report",
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::ProxyOverloadHold(evt) => json!({
+            "type": "proxy_overload_hold",
+            "sequenceId": bytes_to_string(&evt.sequence_id),
+            "phase": bytes_to_string(&evt.phase),
+            "outcome": bytes_to_string(&evt.outcome),
+            "handoffs": evt.handoffs,
+            "heldMs": evt.held_ms,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::OverloadResume(evt) => json!({
+            "type": "overload_resume",
+            "episodeId": bytes_to_string(&evt.episode_id),
+            "state": bytes_to_string(&evt.state),
+            "reason": bytes_to_string(&evt.reason),
+            "sequenceId": bytes_to_string(&evt.sequence_id),
             "timestamp": evt.timestamp,
         }),
         ApiSessionEvent::LlmUsage(evt) => json!({

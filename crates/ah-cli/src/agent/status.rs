@@ -758,6 +758,23 @@ impl AgentStatusArgs {
             // A runner's report to its daemon, never stored (Agent Session
             // Supervision §3.3).
             SessionEvent::RunnerReport(_) => {}
+            SessionEvent::ProxyOverloadHold(e) => {
+                println!(
+                    "[{}] PROVIDER_OVERLOAD {}: {} hand-offs, held {} ms",
+                    format_timestamp(e.timestamp / 1000),
+                    String::from_utf8_lossy(&e.phase),
+                    e.handoffs,
+                    e.held_ms
+                );
+            }
+            SessionEvent::OverloadResume(e) => {
+                println!(
+                    "[{}] OVERLOAD_RESUME {}: {}",
+                    format_timestamp(e.timestamp / 1000),
+                    String::from_utf8_lossy(&e.state),
+                    String::from_utf8_lossy(&e.reason)
+                );
+            }
             SessionEvent::AgentSessionReport(e) => {
                 let timestamp = format_timestamp(e.timestamp / 1000);
                 println!(

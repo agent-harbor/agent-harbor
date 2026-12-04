@@ -147,6 +147,83 @@ pub enum ExpectedEventRequest {
     /// Appended last so the SSZ union indices of the earlier variants are
     /// unchanged. The proxy's copy of this enum carries the same layout.
     SpendSignal(SpendSignalData),
+    /// A held provider-overload sequence of the session (HD-AREQ6,
+    /// `specs/Halt-Discovery.md` § "Resuming after an overload the proxy
+    /// could not absorb"): a hand-off the proxy delivered, or the answer that
+    /// ended the sequence. The recorder writes it as
+    /// `SessionEvent::ProxyOverloadHold`. Sent only to a recorder that
+    /// declared it reads it ([`NOTIFICATION_OVERLOAD_HOLD_ENV`]). Appended
+    /// last so the SSZ union indices of the earlier variants are unchanged;
+    /// the proxy's copy of this enum carries the same layout.
+    OverloadHold(OverloadHoldData),
+}
+
+/// See [`ExpectedEventRequest::OverloadHold`]; the layout is the proxy's
+/// `OverloadHoldData`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct OverloadHoldData {
+    /// Agent Harbor session identifier (UTF-8; empty when unknown).
+    pub session_id: Vec<u8>,
+    /// The sequence (UTF-8), shared by its hand-offs and its end.
+    pub sequence_id: Vec<u8>,
+    /// One of [`overload_hold_phases`].
+    pub phase: u8,
+    /// For an ended sequence, one of [`overload_hold_outcomes`].
+    pub outcome: u8,
+    /// The proxy path and transport (the proxy's
+    /// `overload_hold_transports`): 0 rewriting HTTP, 1 rewriting WebSocket,
+    /// 2 MITM HTTP, 3 MITM WebSocket.
+    pub transport: u8,
+    /// A hand-off: the overloads retried for this request before it.
+    pub attempts: u32,
+    /// A hand-off: the backoff this request waited, ms.
+    pub waited_ms: u64,
+    /// A hand-off: the retry delay handed to the agent, seconds.
+    pub retry_after_secs: u64,
+    /// Hand-offs delivered in the sequence so far, this one included.
+    pub handoffs: u32,
+    /// When the sequence began (ns since the Unix epoch, the proxy's clock).
+    pub sequence_started_at_ns: u64,
+    /// When the proxy sent this notice (ns since the Unix epoch, the proxy's
+    /// clock).
+    pub sent_at_ns: u64,
+}
+
+impl OverloadHoldData {
+    /// How long the sequence had held the turn when this notice was sent,
+    /// ms: a difference of two proxy-clock times, so it carries no offset
+    /// between the proxy's clock and the recorder's.
+    pub fn held_ms(&self) -> u64 {
+        self.sent_at_ns.saturating_sub(self.sequence_started_at_ns) / 1_000_000
+    }
+
+    /// The label the AHR event uses for [`Self::transport`].
+    pub fn transport_label(&self) -> &'static str {
+        match self.transport {
+            0 => "rewriting-http",
+            1 => "rewriting-websocket",
+            2 => "mitm-http",
+            3 => "mitm-websocket",
+            _ => "unknown",
+        }
+    }
+}
+
+/// [`OverloadHoldData::phase`] values; the proxy's `overload_hold_phases`.
+pub mod overload_hold_phases {
+    /// The proxy handed an overload back to the agent and delivered it.
+    pub const HANDED_OFF: u8 = 0;
+    /// An answer that was not a hand-off reached the agent.
+    pub const ENDED: u8 = 1;
+}
+
+/// [`OverloadHoldData::outcome`] values; the proxy's
+/// `overload_hold_outcomes`.
+pub mod overload_hold_outcomes {
+    /// A success.
+    pub const ANSWERED: u8 = 0;
+    /// An error other than the overload.
+    pub const FAILED: u8 = 1;
 }
 
 /// One spend signal ([`ExpectedEventRequest::SpendSignal`]); the layout is the
@@ -193,6 +270,14 @@ pub struct LlmUsageTimingData {
 /// cannot decode. The proxy's `NOTIFICATION_USAGE_TIMING_ENV` is the same
 /// name.
 pub const NOTIFICATION_USAGE_TIMING_ENV: &str = "AH_NOTIFICATION_USAGE_TIMING";
+
+/// The environment variable through which a recorder declares that it reads
+/// [`ExpectedEventRequest::OverloadHold`] (HD-AREQ6): the notification
+/// endpoints it reads, as for [`NOTIFICATION_USAGE_TIMING_ENV`]. A recorder
+/// that reads usage timing may still predate the overload notices, so each
+/// such frame has its own declaration. The proxy's
+/// `NOTIFICATION_OVERLOAD_HOLD_ENV` is the same name.
+pub const NOTIFICATION_OVERLOAD_HOLD_ENV: &str = "AH_NOTIFICATION_OVERLOAD_HOLD";
 
 /// One traffic-source record ([`ExpectedEventRequest::TrafficSourceRecords`]).
 ///
@@ -1162,6 +1247,34 @@ mod tests {
         assert_eq!(encoded[0], 9, "union selector of ProxySilence");
         let decoded = ExpectedEventRequest::from_ssz_bytes(&encoded).expect("decode");
         assert_eq!(decoded, ExpectedEventRequest::ProxySilence(data));
+    }
+
+    /// SSZ round trip of `ExpectedEventRequest::OverloadHold`, pinned to
+    /// union selector 13: both enums append it after `SpendSignal`, and the
+    /// proxy's own test pins the same selector and field layout.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_expected_event_request_overload_hold_roundtrip() {
+        let data = OverloadHoldData {
+            session_id: b"sess-hold".to_vec(),
+            sequence_id: b"seq-1".to_vec(),
+            phase: overload_hold_phases::ENDED,
+            outcome: overload_hold_outcomes::ANSWERED,
+            transport: 3,
+            attempts: 0,
+            waited_ms: 0,
+            retry_after_secs: 0,
+            handoffs: 2,
+            sequence_started_at_ns: 1_706_300_000_000_000_000,
+            sent_at_ns: 1_706_300_362_500_000_000,
+        };
+        assert_eq!(data.held_ms(), 362_500);
+        assert_eq!(data.transport_label(), "mitm-websocket");
+        let request = ExpectedEventRequest::OverloadHold(data.clone());
+        let encoded = request.as_ssz_bytes();
+        assert_eq!(encoded[0], 13, "union selector of OverloadHold");
+        let decoded = ExpectedEventRequest::from_ssz_bytes(&encoded).expect("decode");
+        assert_eq!(decoded, ExpectedEventRequest::OverloadHold(data));
     }
 
     /// SSZ round trip of `ExpectedEventRequest::LlmTraffic`, pinned to union

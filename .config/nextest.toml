@@ -373,11 +373,11 @@ filter = 'package(=ah-cli) & binary(=connector_builtin_approved_call)'
 setup = 'build-workspace-bin-ah-mcp-connector'
 
 [[profile.default.scripts]]
-filter = 'package(=ah-command-trace-e2e-tests) & (binary(=codex_overload_prevented_halt) | binary(=connect_redirect_mitm) | binary(=cost_accounting) | binary(=host_home_credential_capture) | binary(=launcher_reuses_loaded_shim) | binary(=llm_traffic_capture_ahr) | binary(=secret_shield_matrix) | binary(=transparent_capture_ahr))'
+filter = 'package(=ah-command-trace-e2e-tests) & (binary(=codex_overload_prevented_halt) | binary(=codex_overload_resume_episode) | binary(=connect_redirect_mitm) | binary(=cost_accounting) | binary(=host_home_credential_capture) | binary(=launcher_reuses_loaded_shim) | binary(=llm_traffic_capture_ahr) | binary(=secret_shield_matrix) | binary(=transparent_capture_ahr))'
 setup = 'build-workspace-bin-llm-api-proxy'
 
 [[profile.default.scripts]]
-filter = 'package(=ah-command-trace-e2e-tests) & (binary(=codex_overload_prevented_halt) | binary(=cost_accounting) | binary(=host_home_credential_capture) | binary(=llm_traffic_capture_ahr) | binary(=passthrough_follow_mode) | binary(=secret_shield_matrix) | binary(=transparent_capture_ahr))'
+filter = 'package(=ah-command-trace-e2e-tests) & (binary(=codex_overload_prevented_halt) | binary(=codex_overload_resume_episode) | binary(=cost_accounting) | binary(=host_home_credential_capture) | binary(=llm_traffic_capture_ahr) | binary(=passthrough_follow_mode) | binary(=secret_shield_matrix) | binary(=transparent_capture_ahr))'
 setup = 'build-workspace-bin-ah'
 
 [[profile.default.scripts]]

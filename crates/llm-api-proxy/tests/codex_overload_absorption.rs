@@ -52,7 +52,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
-use llm_api_proxy::notification_socket::{ExpectedEventRequest, RateLimitAbsorbedData};
+use llm_api_proxy::notification_socket::{
+    ExpectedEventRequest, NOTIFICATION_OVERLOAD_HOLD_ENV as OVERLOAD_HOLD_READERS_ENV,
+    OverloadHoldData, RateLimitAbsorbedData, overload_hold_outcomes, overload_hold_phases,
+    overload_hold_transports,
+};
 use serde_json::{Value, json};
 use ssz::Decode;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -115,6 +119,9 @@ struct Run {
     upstream_requests: usize,
     /// The absorbed-overload (prevented-halt) notifications the proxy published.
     absorbed: Vec<RateLimitAbsorbedData>,
+    /// The held-overload-sequence notices the proxy published (HD-AREQ6):
+    /// its delivered hand-offs and the end of the sequence.
+    holds: Vec<OverloadHoldData>,
     /// Where this run's logs are.
     log_dir: PathBuf,
 }
@@ -152,6 +159,11 @@ impl Run {
             .collect()
     }
 
+    /// The held-overload-sequence notices of `phase`.
+    fn holds_in(&self, phase: u8) -> Vec<&OverloadHoldData> {
+        self.holds.iter().filter(|hold| hold.phase == phase).collect()
+    }
+
     fn absorbed_attempts(&self) -> u32 {
         self.absorbed.iter().map(|event| event.attempts).sum()
     }
@@ -163,12 +175,16 @@ impl Run {
 
     fn context(&self) -> String {
         format!(
-            "path={} upstream_requests={} absorbed={:?} events={} logs={}",
+            "path={} upstream_requests={} absorbed={:?} holds={:?} events={} logs={}",
             self.path.label(),
             self.upstream_requests,
             self.absorbed
                 .iter()
                 .map(|event| (event.attempts, event.cumulative_wait_ms))
+                .collect::<Vec<_>>(),
+            self.holds
+                .iter()
+                .map(|hold| (hold.phase, hold.outcome, hold.handoffs, hold.attempts))
                 .collect::<Vec<_>>(),
             serde_json::to_string(&self.events).unwrap_or_default(),
             self.log_dir.display()
@@ -225,10 +241,20 @@ async fn wait_for_port(file: &Path, needle: &str) -> u16 {
 
 /// Spawn `llm-api-proxy <args>` with stdout and stderr in `log`.
 fn spawn_proxy_process(args: &[String], log: &Path) -> tokio::process::Child {
+    spawn_proxy_process_with_env(args, &[], log)
+}
+
+/// [`spawn_proxy_process`] with `env` set on the process.
+fn spawn_proxy_process_with_env(
+    args: &[String],
+    env: &[(&str, &std::ffi::OsStr)],
+    log: &Path,
+) -> tokio::process::Child {
     let out = std::fs::File::create(log).expect("create process log");
     let err = out.try_clone().expect("clone process log");
     Command::new(proxy_bin())
         .args(args)
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err)
@@ -251,16 +277,19 @@ fn count_upstream_requests(request_log: &Path) -> usize {
         .count()
 }
 
-/// Read absorbed-overload notifications from a proxy notification socket
-/// (length-prefixed SSZ `ExpectedEventRequest`s) until it closes or the
-/// returned handle is aborted.
+/// What [`collect_absorbed`] read: the absorbed-overload notifications and
+/// the held-overload-sequence notices.
+type Collected =
+    std::sync::Arc<std::sync::Mutex<(Vec<RateLimitAbsorbedData>, Vec<OverloadHoldData>)>>;
+
+/// Read absorbed-overload notifications and held-overload-sequence notices
+/// from a proxy notification socket (length-prefixed SSZ
+/// `ExpectedEventRequest`s) until it closes or the returned handle is
+/// aborted.
 fn collect_absorbed(
     mut stream: tokio::net::UnixStream,
-) -> (
-    tokio::task::JoinHandle<()>,
-    std::sync::Arc<std::sync::Mutex<Vec<RateLimitAbsorbedData>>>,
-) {
-    let absorbed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+) -> (tokio::task::JoinHandle<()>, Collected) {
+    let absorbed: Collected = Default::default();
     let sink = absorbed.clone();
     let handle = tokio::spawn(async move {
         loop {
@@ -272,10 +301,14 @@ fn collect_absorbed(
             if stream.read_exact(&mut frame).await.is_err() {
                 return;
             }
-            if let Ok(ExpectedEventRequest::RateLimitAbsorbed(data)) =
-                ExpectedEventRequest::from_ssz_bytes(&frame)
-            {
-                sink.lock().expect("absorbed lock").push(data);
+            match ExpectedEventRequest::from_ssz_bytes(&frame) {
+                Ok(ExpectedEventRequest::RateLimitAbsorbed(data)) => {
+                    sink.lock().expect("absorbed lock").0.push(data);
+                }
+                Ok(ExpectedEventRequest::OverloadHold(data)) => {
+                    sink.lock().expect("absorbed lock").1.push(data);
+                }
+                _ => {}
             }
         }
     });
@@ -465,7 +498,13 @@ async fn run_codex_with(
                     dir.join(PROXY_TRACE_LOG).display().to_string(),
                 ];
                 args.extend(policy.iter().cloned());
-                proxy = Some(spawn_proxy_process(&args, &proxy_log));
+                // This test reads the overload notices (HD-AREQ6), so it
+                // declares it does, as a recorder would.
+                proxy = Some(spawn_proxy_process_with_env(
+                    &args,
+                    &[(OVERLOAD_HOLD_READERS_ENV, socket.as_os_str())],
+                    &proxy_log,
+                ));
                 let proxy_port = wait_for_port(&proxy_log, "listening on port").await;
                 // Route the Codex session to the scenario mock.
                 let prepared = reqwest::Client::builder()
@@ -535,6 +574,9 @@ async fn run_codex_with(
                 .args(["--route", &route("chatgpt.com")])
                 .arg("--notification-socket")
                 .arg(&socket)
+                // This test reads the overload notices (HD-AREQ6), so it
+                // declares it does, as a recorder would.
+                .env(OVERLOAD_HOLD_READERS_ENV, &socket)
                 .args(["--log-level", "info", "--log-file"])
                 .arg(dir.join(PROXY_TRACE_LOG))
                 .args(&policy);
@@ -586,7 +628,7 @@ async fn run_codex_with(
         }
     };
 
-    let absorbed = match collector {
+    let (absorbed, holds) = match collector {
         Some((handle, absorbed)) => {
             // Notifications are published as each exchange finishes, before
             // the proxy exits; give the socket a moment to deliver them.
@@ -595,7 +637,7 @@ async fn run_codex_with(
             let absorbed = absorbed.lock().expect("absorbed lock").clone();
             absorbed
         }
-        None => Vec::new(),
+        None => Default::default(),
     };
     if let Some(mut proxy) = proxy {
         let _ = proxy.kill().await;
@@ -607,6 +649,7 @@ async fn run_codex_with(
         events: parse_events(&events_text),
         upstream_requests: count_upstream_requests(&request_log),
         absorbed,
+        holds,
         log_dir: dir,
     }
 }
@@ -770,6 +813,12 @@ async fn assert_503_overloads_absorbed(path: Transport) {
         run.context()
     );
     assert_eq!(run.absorbed_attempts(), 6, "{}", run.context());
+    // HD-AREQ6: nothing was handed back, so no held sequence is published.
+    assert!(
+        run.holds.is_empty(),
+        "no hand-off, no held sequence; {}",
+        run.context()
+    );
     discard(&run);
 }
 
@@ -835,6 +884,13 @@ async fn assert_failure_after_output_resent_by_codex(path: Transport) {
 /// 120 ms budget), so every hand-off follows a retry the proxy already made:
 /// a hand-off is not an absorbed overload, and no prevented halt is published
 /// for its request even so.
+///
+/// HD-AREQ6 (`specs/Halt-Discovery.md` § "Resuming after an overload the
+/// proxy could not absorb"): each of the three requests Codex sent before the
+/// answer was handed back, and the proxy publishes each delivered hand-off as
+/// one notice of a single held sequence (its retry, its wait, the delay it
+/// handed over), then one notice that the answer ended the sequence, naming
+/// how long it held the turn.
 async fn assert_budget_exhaustion_hands_off_retry_after(path: Transport) {
     let test = "handoff";
     let run = run_codex(
@@ -858,6 +914,61 @@ async fn assert_budget_exhaustion_hands_off_retry_after(path: Transport) {
     );
     assert_eq!(run.upstream_requests, 7, "{}", run.context());
     assert!(run.absorbed.is_empty(), "{}", run.context());
+
+    let transport = match path {
+        Transport::Rewriting => overload_hold_transports::REWRITING_HTTP,
+        Transport::MitmHttp => overload_hold_transports::MITM_HTTP,
+        Transport::MitmWebSocket => overload_hold_transports::MITM_WEBSOCKET,
+        Transport::Direct => unreachable!("the direct path has no proxy"),
+    };
+    let handed = run.holds_in(overload_hold_phases::HANDED_OFF);
+    assert_eq!(
+        handed.iter().map(|hold| hold.handoffs).collect::<Vec<_>>(),
+        vec![1, 2, 3],
+        "one notice per delivered hand-off, counted in the sequence; {}",
+        run.context()
+    );
+    let sequence = &handed[0].sequence_id;
+    for hold in &handed {
+        assert_eq!(
+            &hold.sequence_id,
+            sequence,
+            "one sequence; {}",
+            run.context()
+        );
+        assert_eq!(hold.transport, transport, "{}", run.context());
+        assert_eq!(
+            (hold.attempts, hold.waited_ms, hold.retry_after_secs),
+            (1, 50, 1),
+            "one 50 ms retry, then the hand-off with the next backoff (100 ms) \
+             rounded up to a second; {}",
+            run.context()
+        );
+        assert!(
+            hold.held_ms() >= 50 * u64::from(hold.handoffs),
+            "held at least every retry so far; {}",
+            run.context()
+        );
+    }
+    let ended = run.holds_in(overload_hold_phases::ENDED);
+    assert_eq!(
+        ended.len(),
+        1,
+        "the answer ends the sequence once; {}",
+        run.context()
+    );
+    assert_eq!(&ended[0].sequence_id, sequence, "{}", run.context());
+    assert_eq!(
+        (ended[0].outcome, ended[0].handoffs, ended[0].transport),
+        (overload_hold_outcomes::ANSWERED, 3, transport),
+        "{}",
+        run.context()
+    );
+    assert!(
+        ended[0].held_ms() >= handed[2].held_ms(),
+        "the end names the whole held time; {}",
+        run.context()
+    );
     discard(&run);
 }
 

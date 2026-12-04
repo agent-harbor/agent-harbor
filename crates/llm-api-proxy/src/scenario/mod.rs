@@ -3004,6 +3004,7 @@ fn remote_compaction_response(
         provider_original: None,
         spend_signals: Vec::new(),
         rate_limit_absorbed: None,
+        overload_delivery: None,
     };
     match (kind, streaming) {
         (RemoteCompaction::CompactEndpoint, _) => json_response(json!({"output": [item]})),
@@ -3054,6 +3055,7 @@ fn remote_compaction_response(
                 provider_original: None,
                 spend_signals: Vec::new(),
                 rate_limit_absorbed: None,
+                overload_delivery: None,
             }
         }
     }
@@ -5759,6 +5761,7 @@ impl ScenarioSession {
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 })
             }
             crate::converters::ApiFormat::OpenAI => {
@@ -5791,6 +5794,7 @@ impl ScenarioSession {
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 })
             }
             crate::converters::ApiFormat::OpenAIResponses => {
@@ -5823,6 +5827,7 @@ impl ScenarioSession {
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 })
             }
         }
@@ -5872,6 +5877,7 @@ impl ScenarioSession {
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 })
             }
             crate::converters::ApiFormat::OpenAI => {
@@ -5904,6 +5910,7 @@ impl ScenarioSession {
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 })
             }
             crate::converters::ApiFormat::OpenAIResponses => {
@@ -5936,6 +5943,7 @@ impl ScenarioSession {
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 })
             }
         }
@@ -6400,6 +6408,7 @@ impl ScenarioSession {
             provider_original: None,
             spend_signals: Vec::new(),
             rate_limit_absorbed: None,
+            overload_delivery: None,
         })
     }
 
@@ -6468,6 +6477,7 @@ impl ScenarioSession {
             provider_original: None,
             spend_signals: Vec::new(),
             rate_limit_absorbed: None,
+            overload_delivery: None,
         })
     }
 
@@ -6529,6 +6539,7 @@ impl ScenarioSession {
             provider_original: None,
             spend_signals: Vec::new(),
             rate_limit_absorbed: None,
+            overload_delivery: None,
         })
     }
 
@@ -6655,6 +6666,7 @@ impl ScenarioSession {
             provider_original: None,
             spend_signals: Vec::new(),
             rate_limit_absorbed: None,
+            overload_delivery: None,
         })
     }
 
@@ -7372,6 +7384,7 @@ impl ScenarioSession {
             provider_original: None,
             spend_signals: Vec::new(),
             rate_limit_absorbed: None,
+            overload_delivery: None,
         })
     }
 
