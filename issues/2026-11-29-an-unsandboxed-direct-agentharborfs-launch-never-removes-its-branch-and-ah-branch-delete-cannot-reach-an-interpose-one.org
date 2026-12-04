@@ -120,6 +120,16 @@
     branch's daemon from what was recorded, without depending on the caller's
     environment.
 
+* Evidence
+
+  Measured: the FUSE half, on nixos-ci-bare-003 with a debug =ah 0.6.17-dev=
+  built from =450d718cbb= and the host's =ah-fs-snapshots-daemon= (the
+  commands and their output are under Observed). The interpose error text
+  comes from a reproduction with a private daemon whose work directory is
+  gone. The causes under Observed were read from the code at =450d718cbb=,
+  not measured. The 2026-12-03 FUSE fix (Progress) is shown by the e2e test
+  named there.
+
 * Suggested direction
 
   1. Hand the prepared AgentHarborFS workspace to the spawn-and-wait path, as
@@ -147,7 +157,7 @@
      inspection first, or it logs a warning instead of inspecting the agent's
      work.
 
-* Cross-references
+* Related
   - =issues/2026-11-29-a-direct-agentharborfs-kernel-transport-launch-preloads-the-interpose-shim-unbound-so-the-agent-cannot-list-a-directory.org=
   - =issues/2026-11-29-a-direct-agentharborfs-interpose-launch-runs-its-agent-unbound-in-the-daemons-branch-view-instead-of-bound-at-the-source-path.org=
   - =issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org=
@@ -157,3 +167,31 @@
   - =issues/2026-10-18-zfs-branch-snapshots-with-no-branch-workspace-row-are-never-reaped.org=
     (the ZFS analogue of a session-owned branch that nothing records in the
     catalog)
+
+* Progress
+
+  2026-12-03, TUI Workspace Tools M2 option A (the operator's decision of
+  2026-11-30; commit "feat(cli): bind a direct AgentHarborFS FUSE launch over
+  the source path"): on Linux a direct launch whose AgentHarborFS branch was
+  made through the kernel transport (FUSE) is bound over the source path, as
+  a ZFS or Btrfs clone is. The launch re-runs itself in the path-preserving
+  view and, when the re-run ends, removes the branch through
+  =cleanup_prepared_workspace_after_session=, as it removes a clone. The e2e
+  test =e2e_session_run_in_an_agentharborfs_session_runs_in_its_path_preserving_view=
+  (=crates/ah-cli/tests/session_run_snapshot.rs=) asserts that the branch
+  directory is gone once the launch has ended, and fails when that removal is
+  reverted. The FUSE half of "The branch outlives the launch" is fixed for
+  Linux.
+
+  Still open, so the issue stays open:
+  - An interpose branch (=--fs-snapshots agentharborfs-interpose=) still runs
+    unbound in the daemon's branch view, on the unsandboxed standard path that
+    drops it, and is not removed. =ah branch delete= still cannot reach it from
+    a fresh process.
+  - Off Linux (FSKit, WinFsp, FUSE-T) every AgentHarborFS branch still runs
+    unbound in its branch directory and is not removed.
+  - The per-workspace on-demand FUSE host still outlives its last branch.
+  - Suggested direction 5 assumed that the end-of-session Git inspection reads
+    the branch directory. It reads the source checkout outside the view, so
+    for a bound launch it never sees the agent's work:
+    =issues/2026-12-03-the-git-inspection-of-a-session-bound-over-its-source-path-reads-the-source-checkout-so-the-agents-work-is-never-recorded.org=.

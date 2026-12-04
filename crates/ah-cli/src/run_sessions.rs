@@ -95,16 +95,19 @@ pub struct WorkspaceRecord {
     /// of what made it, never the session's opt-in to continuous snapshots
     /// (that is [`Self::continuous_snapshots`]).
     pub provider: String,
-    /// Where the agent sees its workspace (`mountPath`). For a clone bound
-    /// over the source path in the agent's mount namespace (a direct
-    /// launch's ZFS/Btrfs `cow-overlay` workspace) that is the source path;
-    /// for an AgentHarborFS branch, the host-visible branch directory the
-    /// agent works in (`specs/FS-Snapshots/FS-Snapshots-Overview.md`'s
-    /// `exec_path`, "path where agent processes should run").
+    /// Where the agent sees its workspace (`mountPath`), "where the agent's
+    /// processes run" (`specs/CLI/README.md` § "Session Workspace
+    /// Recording"). For a working copy bound over the source path in the
+    /// agent's mount namespace (a direct launch's ZFS/Btrfs `cow-overlay`
+    /// clone, and on Linux an AgentHarborFS branch made through the kernel
+    /// transport: [`agentharborfs_branch_is_bound_over_source`]) that is the
+    /// source path; for any other AgentHarborFS branch (interpose, or off
+    /// Linux), the host-visible branch directory the agent works in.
     pub mount_path: PathBuf,
-    /// The clone's own path and dataset, for a clone bound over
-    /// `mount_path` (`boundClone`): what `ah session run` binds over it
-    /// again (`crate::session_run`).
+    /// The working copy's own path and dataset, for a working copy bound
+    /// over `mount_path` (`boundClone`): what `ah session run` binds over it
+    /// again (`crate::session_run`). The dataset is empty for an
+    /// AgentHarborFS branch, whose cleanup token names none.
     pub bound_clone: Option<(PathBuf, String)>,
     /// The resolved working-copy mode (`WorkingCopyMode::as_str`), kept as
     /// `workingCopy`. Absent from a launcher that predates it.
@@ -2247,6 +2250,24 @@ pub(crate) fn agentharborfs_transport(
     }
 }
 
+/// Whether a launch binds an AgentHarborFS branch made through `transport`
+/// ([`agentharborfs_transport`]) over the source path, as it binds a ZFS or
+/// Btrfs clone, on `os` (`std::env::consts::OS`, injected so every
+/// platform's rule is unit-tested here).
+///
+/// Only on Linux, and only a branch of the kernel transport's mount (`fuse`):
+/// that branch is an ordinary directory at another path, which the
+/// path-preserving view binds over the repository
+/// (`specs/FS-Snapshots/FS-Snapshots-Overview.md`, "Adaptations vs the legacy
+/// plan"; `specs/CLI/snapshot.md` § `ah branch exec`, "Working directory and
+/// path preservation"). An interpose branch is already seen at the source
+/// path by the processes bound to it, and off Linux there is no mount
+/// namespace to bind in (FSKit, WinFsp, FUSE-T on macOS): the agent runs in
+/// the branch directory.
+pub(crate) fn agentharborfs_branch_is_bound_over_source(transport: &str, os: &str) -> bool {
+    os == "linux" && transport == "fuse"
+}
+
 /// The workspace record's key for the session's opt-in to continuous snapshots.
 const CONTINUOUS_SNAPSHOTS_KEY: &str = "continuousSnapshots";
 
@@ -3127,6 +3148,42 @@ mod tests {
                 "{selector:?} {token:?} on {os}"
             );
         }
+    }
+
+    /// On Linux a kernel-transport (FUSE) AgentHarborFS branch is bound over
+    /// the source path; an interpose branch, and every transport off Linux
+    /// (FUSE-T on macOS included), runs in its branch directory.
+    #[test]
+    fn only_a_linux_kernel_transport_agentharborfs_branch_is_bound_over_the_source() {
+        let cases = [
+            // (transport, os, bound)
+            ("fuse", "linux", true),
+            ("interpose", "linux", false),
+            ("fuse", "macos", false),
+            ("fskit", "macos", false),
+            ("interpose", "macos", false),
+            ("winfsp", "windows", false),
+            ("interpose", "windows", false),
+        ];
+        for (transport, os, bound) in cases {
+            assert_eq!(
+                agentharborfs_branch_is_bound_over_source(transport, os),
+                bound,
+                "{transport} on {os}"
+            );
+        }
+        // What a Linux launch derives from its branch's cleanup token.
+        use crate::tui::FsSnapshotsType::{AgentHarborFs, AgentHarborFsInterpose};
+        let fuse_token = "agentharborfs:fuse:53b996fc00000002:/run/user/1000/agentharborfs:dev";
+        let interpose_token = "agentharborfs:interpose:agentharborfs-session:abc";
+        assert!(agentharborfs_branch_is_bound_over_source(
+            agentharborfs_transport(AgentHarborFs, fuse_token, "linux"),
+            "linux"
+        ));
+        assert!(!agentharborfs_branch_is_bound_over_source(
+            agentharborfs_transport(AgentHarborFsInterpose, interpose_token, "linux"),
+            "linux"
+        ));
     }
 
     /// The opt-in already on a row's workspace record stands: a launcher's

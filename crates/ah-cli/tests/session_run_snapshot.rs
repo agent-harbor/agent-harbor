@@ -20,14 +20,20 @@
 //!   (`specs/CLI/session.md` § "ah session run"; `specs/TUI-PRD.md` § Task
 //!   Window and Workspace Tools, "Where the tool runs").
 //!
-//! A direct AgentHarborFS launch (`--fs-snapshots agentharborfs`, the kernel
-//! transport, FUSE on Linux; and `--fs-snapshots agentharborfs-interpose`)
-//! runs its agent in a host-visible branch directory (the transport's mount,
-//! or the interpose daemon's branch view). It records that directory as the
-//! session's workspace path, with the provider `agentharborfs` and the
-//! transport (`fuse`, `interpose`) in its provider metadata, and
-//! `ah session run` runs the command directly in it, in the caller's own
-//! namespaces.
+//! A direct AgentHarborFS kernel-transport launch (`--fs-snapshots
+//! agentharborfs`, FUSE on Linux) is bound the same way: its branch
+//! directory on the transport's mount is bound over the source path, the
+//! record names the source path as the workspace path and the branch
+//! directory as the bound clone (provider `agentharborfs`, transport `fuse`
+//! in its provider metadata, no dataset), and `ah session run` enters the
+//! same path-preserving view.
+//!
+//! A direct AgentHarborFS interpose launch (`--fs-snapshots
+//! agentharborfs-interpose`) runs its agent in a host-visible branch
+//! directory (the interpose daemon's branch view). It records that directory
+//! as the session's workspace path, with the provider `agentharborfs` and
+//! the transport `interpose` in its provider metadata, and `ah session run`
+//! runs the command directly in it, in the caller's own namespaces.
 //!
 //! Every launch records its opt-in to continuous snapshots
 //! (`continuousSnapshots`): `on` for a launch whose `--fs-snapshots` names a
@@ -36,8 +42,10 @@
 //! snapshots are opt-in").
 //!
 //! Milestone M2 of `milestones/2026-11-17-TUI-Workspace-Tools.milestones.org`
-//! (operator's decisions of 2026-11-29; for AgentHarborFS the manager's
-//! decision of 2026-11-29, option C).
+//! (operator's decisions of 2026-11-29; for an AgentHarborFS kernel-transport
+//! launch the operator's decision of 2026-11-30, option A; for an interpose
+//! launch the manager's decision of 2026-11-29, option C, which option A
+//! keeps for it).
 //!
 //! ## What runs
 //!
@@ -456,25 +464,192 @@ fn e2e_session_run_in_a_btrfs_snapshot_session_runs_in_its_path_preserving_view(
 }
 
 /// A direct AgentHarborFS kernel-transport launch (`--fs-snapshots
-/// agentharborfs`, FUSE on Linux) runs its agent in the host-visible branch
-/// directory of the transport's mount. It records that directory as the
-/// workspace path (provider `agentharborfs`, transport `fuse`, no bound
-/// clone, its branch id, opted in), and `ah session run` runs the command
-/// there, directly.
+/// agentharborfs`, FUSE on Linux) binds its branch directory over the source
+/// path, as a ZFS or Btrfs clone is bound (option A): the agent runs at the
+/// source path; the record names the source path as the workspace path and
+/// the branch directory as the bound clone (provider `agentharborfs`,
+/// transport `fuse`, no dataset, its branch id, opted in); `ah session run`
+/// runs the command in the same path-preserving view, at the source path,
+/// seeing the agent's file and writing into the branch; and the source
+/// checkout on the host, outside the view, never holds the agent's work.
 ///
 /// @tag tui-workspace-tools
 /// @tag e2e
 /// @tag agentharborfs
 /// @spec specs/CLI/session.md#ah-session-run
 /// @spec specs/CLI/README.md#session-workspace-recording
+/// @spec specs/CLI/snapshot.md
+/// @spec specs/FS-Snapshots/FS-Snapshots-Overview.md
 /// @spec specs/TUI-PRD.md#task-window-and-workspace-tools
 #[test]
 #[serial_test::file_serial(agentharborfs_fuse_session_run)]
-fn e2e_session_run_in_an_agentharborfs_session_runs_in_its_branch_directory() {
-    agentharborfs_session_runs_in_its_branch_directory(
-        "e2e_session_run_in_an_agentharborfs_session_runs_in_its_branch_directory",
+fn e2e_session_run_in_an_agentharborfs_session_runs_in_its_path_preserving_view() {
+    let mut fixture = Fixture::new(
+        "e2e_session_run_in_an_agentharborfs_session_runs_in_its_view",
         Provider::AgentHarborFs,
-        "fuse",
+    );
+    let session_id = fixture.launch_and_wait_for_the_agent();
+    let repo = fixture.repo.clone();
+    let agent_pwd = fixture.agent_pwd();
+    fixture.note_agentharborfs_mount(&agent_pwd);
+    assert_eq!(
+        agent_pwd,
+        repo,
+        "the agent runs at the source path, not in its branch directory (see {})",
+        fixture.log_path.display()
+    );
+
+    let workspace = fixture.recorded_workspace(&session_id);
+    // Whichever path the record names the branch at, its mount is noted for
+    // the clean-up before anything is asserted about it.
+    for recorded in [
+        &workspace["mountPath"],
+        &workspace["boundClone"]["clonePath"],
+    ] {
+        if let Some(path) = recorded.as_str() {
+            fixture.note_agentharborfs_mount(Path::new(path));
+        }
+    }
+    let branch_dir = workspace["boundClone"]["clonePath"]
+        .as_str()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            panic!(
+                "the branch directory is recorded as the bound clone (see {}): {workspace}",
+                fixture.log_path.display()
+            )
+        });
+    assert!(
+        branch_dir != repo
+            && branch_dir.to_string_lossy().contains("/branches/")
+            && std::fs::read_to_string(branch_dir.join(AGENT_FILE))
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                == Some(AGENT_FILE_CONTENT),
+        "the bound clone {} is the AgentHarborFS branch directory holding the agent's file \
+         (see {})",
+        branch_dir.display(),
+        fixture.log_path.display()
+    );
+    assert!(
+        !repo.join(AGENT_FILE).exists(),
+        "isolation: the source checkout on the host, outside the view, does not hold the \
+         agent's file (see {})",
+        fixture.log_path.display()
+    );
+    assert_eq!(
+        workspace["mountPath"].as_str().map(PathBuf::from),
+        Some(repo.clone()),
+        "the workspace path is the source path the agent works at (see {}): {workspace}",
+        fixture.log_path.display()
+    );
+    assert_eq!(
+        workspace["boundClone"]["dataset"],
+        "",
+        "an AgentHarborFS branch names no dataset (see {}): {workspace}",
+        fixture.log_path.display()
+    );
+    assert_eq!(
+        (&workspace["snapshotProvider"], &workspace["transport"]),
+        (
+            &serde_json::json!("agentharborfs"),
+            &serde_json::json!("fuse")
+        ),
+        "the provider is `agentharborfs`, and the transport its provider metadata (see {}): \
+         {workspace}",
+        fixture.log_path.display()
+    );
+    assert_eq!(
+        (&workspace["continuousSnapshots"], &workspace["workingCopy"]),
+        (&serde_json::json!("on"), &serde_json::json!("cow-overlay")),
+        "the launch's opt-in and the resolved working-copy mode are recorded (see {}): \
+         {workspace}",
+        fixture.log_path.display()
+    );
+    assert!(
+        workspace["branchId"].as_str().is_some_and(|id| !id.trim().is_empty()),
+        "the branch's id is recorded (see {}): {workspace}",
+        fixture.log_path.display()
+    );
+    // The opted-in agent's per-tool-call snapshot hook, run from inside the
+    // view, reaches the snapshot daemon and snapshots the branch.
+    let read_control =
+        |name: &str| std::fs::read_to_string(fixture.control.join(name)).unwrap_or_default();
+    let (snapshot_rc, snapshot_out) = (read_control("snapshot.rc"), read_control("snapshot.out"));
+    fixture.record(&format!("snapshot hook: rc {snapshot_rc}\n{snapshot_out}"));
+    assert!(
+        snapshot_rc.trim() == "0" && snapshot_out.lines().any(|line| line.starts_with("snapshot:")),
+        "`ah agent fs snapshot --fs-snapshots agentharborfs` inside the view took a snapshot \
+         (rc {snapshot_rc:?}; see {}):\n{snapshot_out}",
+        fixture.log_path.display()
+    );
+
+    let elsewhere = fixture.root.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("create the caller's directory");
+    let probe = format!("pwd; cat {AGENT_FILE}; echo from-session-run > from-session-run.txt");
+    let ran = fixture.ah_in(&elsewhere, &["session", "run", &session_id, "--", &probe]);
+    let stdout = String::from_utf8_lossy(&ran.stdout).to_string();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(
+        ran.status.success(),
+        "`ah session run {session_id}` succeeds (see {}):\n{}",
+        fixture.log_path.display(),
+        describe(&ran)
+    );
+    assert_eq!(
+        lines.first().map(PathBuf::from),
+        Some(repo.clone()),
+        "the command runs at the source path, where the agent works (see {}):\n{}",
+        fixture.log_path.display(),
+        describe(&ran)
+    );
+    assert_eq!(
+        lines.get(1).copied(),
+        Some(AGENT_FILE_CONTENT),
+        "the command sees the file the agent wrote, at the same path (see {}):\n{}",
+        fixture.log_path.display(),
+        describe(&ran)
+    );
+    assert!(
+        !repo.join("from-session-run.txt").exists(),
+        "the command's write did not reach the source checkout (see {})",
+        fixture.log_path.display()
+    );
+    assert_eq!(
+        std::fs::read_to_string(branch_dir.join("from-session-run.txt")).ok().as_deref(),
+        Some("from-session-run\n"),
+        "the command's write landed in the session's branch (see {})",
+        fixture.log_path.display()
+    );
+    let failed = fixture.ah_in(&elsewhere, &["session", "run", &session_id, "--", "exit 7"]);
+    assert_eq!(
+        failed.status.code(),
+        Some(7),
+        "a command that exits 7 makes `ah session run` exit 7 (see {}):\n{}",
+        fixture.log_path.display(),
+        describe(&failed)
+    );
+
+    let shown = fixture.ah_in(fixture.root.path(), &["session", "show", &session_id]);
+    let text = combined(&shown);
+    assert!(
+        shown.status.success()
+            && text.contains(&format!("{} (provider: agentharborfs)", repo.display()))
+            && text.contains(&branch_dir.display().to_string()),
+        "`ah session show` names the source path, the provider and the branch (see {}):\n{}",
+        fixture.log_path.display(),
+        describe(&shown)
+    );
+
+    fixture.release_and_wait_for_the_launch();
+    // The launch prepared the branch, so it removes it when the run ends, as
+    // it removes a clone.
+    assert!(
+        !branch_dir.exists(),
+        "the launch removed its branch {} when the run ended (see {})",
+        branch_dir.display(),
+        fixture.log_path.display()
     );
 }
 
@@ -499,9 +674,10 @@ fn e2e_session_run_in_an_agentharborfs_interpose_session_runs_in_its_branch_dire
     );
 }
 
-/// The AgentHarborFS cases: the record holds the agent's working directory,
-/// and `ah session run` prints it, sees the agent's file, runs in the
-/// caller's own user and mount namespaces, and forwards the exit status.
+/// The unbound AgentHarborFS case (interpose): the record holds the agent's
+/// working directory, and `ah session run` prints it, sees the agent's file,
+/// runs in the caller's own user and mount namespaces, and forwards the exit
+/// status.
 fn agentharborfs_session_runs_in_its_branch_directory(
     name: &str,
     provider: Provider,
@@ -824,6 +1000,19 @@ impl Fixture {
     fn stand_in(&self) -> PathBuf {
         let script = self.agent_dir.join("claude");
         let control = shell_quote(&self.control.to_string_lossy());
+        // The AgentHarborFS kernel-transport case also runs the per-tool-call
+        // snapshot hook's command from inside the agent's view, as an
+        // opted-in agent's hook does, and notes what it printed and its
+        // status.
+        let snapshot_probe = if self.provider == Provider::AgentHarborFs {
+            format!(
+                "{} agent fs snapshot --fs-snapshots agentharborfs > \"$c/snapshot.out\" 2>&1; \
+                 echo $? > \"$c/snapshot.rc\"\n",
+                shell_quote(AH)
+            )
+        } else {
+            String::new()
+        };
         std::fs::write(
             &script,
             format!(
@@ -835,6 +1024,7 @@ impl Fixture {
                  printf '%s' \"$AH_SESSION_ID\" > \"$c/session-id.tmp\" && mv \"$c/session-id.tmp\" \"$c/session-id\"\n\
                  pwd -P > \"$c/agent-pwd\"\n\
                  echo {AGENT_FILE_CONTENT} > {AGENT_FILE}\n\
+                 {snapshot_probe}\
                  touch \"$c/agent-ready\"\n\
                  i=0\n\
                  while [ ! -e \"$c/release\" ]; do i=$((i+1)); [ \"$i\" -lt 2400 ] || exit 4; sleep 0.1; done\n\

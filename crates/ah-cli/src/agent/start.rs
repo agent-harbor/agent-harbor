@@ -5770,14 +5770,8 @@ impl AgentStartArgs {
         } else {
             crate::run_sessions::clone_dataset_from_cleanup_token(&ws.cleanup_token)
         };
-        let transport =
-            (ws.provider == ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs).then(|| {
-                crate::run_sessions::agentharborfs_transport(
-                    self.transport_selector(),
-                    &ws.cleanup_token,
-                    std::env::consts::OS,
-                )
-            });
+        let transport = (ws.provider == ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs)
+            .then(|| self.agentharborfs_transport_of(ws));
         crate::run_sessions::WorkspaceRecord {
             bound_clone: clone_dataset.map(|dataset| (ws.exec_path.clone(), dataset)),
             working_copy: Some(ws.working_copy.as_str().to_string()),
@@ -7015,13 +7009,17 @@ impl AgentStartArgs {
     ///    enters that view first ([`Self::enter_branch_view`]).
     /// 2. **No workspace of its own** — `--working-copy in-place`, or a VM or
     ///    devcontainer whose guest prepares its own.
-    /// 3. **A fresh workspace.** When the provider made a ZFS or Btrfs clone, the
-    ///    launch re-runs itself inside the clone's path-preserving view —
-    ///    `specs/FS-Snapshots/FS-Snapshots-Overview.md`: "Cow‑overlay:
-    ///    mount/bind so the agent sees the workspace at the original repo path"
-    ///    — then settles a session row it registered from how the re-run
-    ///    ended, removes the clone and exits with the re-run's status. Other
-    ///    providers' workspaces are returned and used where they are, as before.
+    /// 3. **A fresh workspace.** When the provider made a ZFS or Btrfs clone,
+    ///    or on Linux an AgentHarborFS branch through the kernel transport
+    ///    (FUSE), the launch re-runs itself inside the working copy's
+    ///    path-preserving view — `specs/FS-Snapshots/FS-Snapshots-Overview.md`:
+    ///    "Cow‑overlay: mount/bind so the agent sees the workspace at the
+    ///    original repo path", and "Adaptations vs the legacy plan" for
+    ///    AgentHarborFS — then settles a session row it registered from how
+    ///    the re-run ended, removes the clone or branch and exits with the
+    ///    re-run's status. Other workspaces (a Git worktree, an AgentHarborFS
+    ///    interpose branch, any AgentHarborFS branch off Linux) are returned
+    ///    and used where they are; an AgentHarborFS one is recorded first.
     ///
     /// The second value is a workspace an *outer* launch prepared and re-ran
     /// this one inside ([`hand_prepared_workspace_to_rerun`]): reported (the
@@ -7065,16 +7063,42 @@ impl AgentStartArgs {
         let Some((workspace, branch_id)) = self.prepare_isolated_workspace().await? else {
             return Ok((None, None));
         };
+        // The transport an AgentHarborFS branch was made through, which
+        // decides whether it is bound like a clone; `None` for every other
+        // provider.
+        let agentharborfs_transport = (workspace.provider
+            == ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs)
+            .then(|| self.agentharborfs_transport_of(&workspace));
         let provider = match workspace.provider {
             ah_fs_snapshots::SnapshotProviderKind::Zfs => "zfs",
             ah_fs_snapshots::SnapshotProviderKind::Btrfs => "btrfs",
-            // AgentHarborFS presents its own branch directory, host-visible
-            // (the kernel transport's mount, or in interpose mode the
-            // daemon's branch view), and the agent runs there; it is recorded
-            // so the session's workspace tools run there too.
+            // On Linux a branch of the kernel transport's mount (FUSE) is a
+            // working copy at another path, bound over the source path as a
+            // clone is (`specs/FS-Snapshots/FS-Snapshots-Overview.md`,
+            // "Adaptations vs the legacy plan").
+            ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs
+                if agentharborfs_transport.is_some_and(|transport| {
+                    crate::run_sessions::agentharborfs_branch_is_bound_over_source(
+                        transport,
+                        std::env::consts::OS,
+                    )
+                }) =>
+            {
+                "agentharborfs"
+            }
+            // Any other AgentHarborFS branch (interpose, or any transport off
+            // Linux) presents its own host-visible branch directory (the
+            // daemon's interpose branch view, the FSKit, WinFsp or FUSE-T
+            // mount), and the agent runs there; it is recorded so the
+            // session's workspace tools run there too.
             ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs => {
-                self.record_agentharborfs_launch_workspace(&workspace, branch_id.as_deref())
-                    .await;
+                self.record_launch_workspace(
+                    "agentharborfs",
+                    &workspace,
+                    branch_id.as_deref(),
+                    None,
+                )
+                .await;
                 return Ok((Some(workspace), None));
             }
             // Git worktrees are never bound; they keep running where they
@@ -7102,9 +7126,18 @@ impl AgentStartArgs {
             source_path,
         } = &view
         else {
+            if agentharborfs_transport.is_some() {
+                // Not bindable after all: the agent runs in the branch
+                // directory, recorded as an unbound AgentHarborFS branch is.
+                self.record_launch_workspace(provider, &workspace, branch_id.as_deref(), None)
+                    .await;
+            }
             return Ok((Some(workspace), None));
         };
 
+        // The `ah branch` id, recorded as an AgentHarborFS branch's provider
+        // metadata; the view's id falls back to the cleanup token.
+        let recorded_branch_id = branch_id.clone();
         let branch_id = branch_id.unwrap_or_else(|| workspace.cleanup_token.clone());
         crate::branch_context::export_branch_env(&BranchContext {
             branch_id: &branch_id,
@@ -7117,14 +7150,19 @@ impl AgentStartArgs {
             branch_id = %branch_id,
             clone = %exec_path.display(),
             repository = %source_path.display(),
-            "running the agent launch inside the clone's path-preserving view"
+            "running the agent launch inside the working copy's path-preserving view"
         );
         // Recorded before the agent starts (`specs/CLI/README.md` § "Session
         // Workspace Recording"): the row the launcher registered names the
         // source checkout and no provider, and the re-run, which only finds
         // itself inside a branch, prepares nothing it could record.
-        self.record_bound_launch_workspace(provider, &workspace, exec_path, source_path)
-            .await;
+        self.record_launch_workspace(
+            provider,
+            &workspace,
+            recorded_branch_id.as_deref(),
+            Some((exec_path, source_path)),
+        )
+        .await;
         // The re-run sees a branch it did not prepare, and so would not know
         // the workspace exists; what it reports about it (the ACP
         // `WorkspacePrepared` event) is handed to it. Ownership is not: this
@@ -7149,8 +7187,9 @@ impl AgentStartArgs {
         if let Ok(outcome) = &rerun {
             outcome.settle(self.adopted_session_row.as_ref()).await;
         }
-        // This process prepared the clone, so it removes it, however the re-run
-        // ended — a launch that could not start must not leave a dataset behind.
+        // This process prepared the clone (or AgentHarborFS branch), so it
+        // removes it, however the re-run ended — a launch that could not
+        // start must not leave a dataset or branch behind.
         // The re-run has returned only once nothing is left running in the
         // view, so the clone is no longer held by it.
         let cleanup = cleanup_prepared_workspace_after_session(&workspace).await;
@@ -7177,90 +7216,6 @@ impl AgentStartArgs {
             }
         }
         crate::agent::launch_wait::exit_like(ended.status)
-    }
-
-    /// Record the clone this launch prepared, and bound over `source_path` for
-    /// its agent, on the session row its launcher registered for it
-    /// (`specs/CLI/README.md` § "Session Workspace Recording"): the resolved
-    /// `provider` and working-copy mode, `source_path` as the workspace path
-    /// (where the agent sees its files, and the checkout the session's other
-    /// readers keep using once the clone is gone), and the clone's own path
-    /// and dataset as its bound clone. `ah session show` reports it as an
-    /// isolated run, and `ah session run` enters the same view of it
-    /// (`crate::session_run`).
-    ///
-    /// Only a row registered for this very launch is written: the recording
-    /// launcher's (`AH_LAUNCH_SESSION_REGISTERED`), a detached launch's, or
-    /// the one this launch adopted. An inherited `AH_SESSION_ID` may name an
-    /// enclosing session, whose workspace this is not. Without such a row
-    /// (a bare `--no-record` launch) nothing is recorded.
-    async fn record_bound_launch_workspace(
-        &self,
-        provider: &str,
-        workspace: &PreparedWorkspace,
-        exec_path: &Path,
-        source_path: &Path,
-    ) {
-        let Some(runs) = self.launch_registered_runs(exec_path).await else {
-            return;
-        };
-        // Empty when the provider's cleanup token names no dataset; the
-        // contract says so (`BoundClone::dataset`).
-        let dataset =
-            crate::run_sessions::clone_dataset_from_cleanup_token(&workspace.cleanup_token)
-                .unwrap_or_default();
-        runs.record_workspace(&crate::run_sessions::WorkspaceRecord {
-            bound_clone: Some((exec_path.to_path_buf(), dataset)),
-            working_copy: Some(workspace.working_copy.as_str().to_string()),
-            continuous_snapshots: self.recorded_continuous_snapshots(),
-            ..crate::run_sessions::WorkspaceRecord::new(provider, source_path)
-        })
-        .await;
-    }
-
-    /// Record the AgentHarborFS branch this launch prepared on the session
-    /// row its launcher registered for it (`specs/CLI/README.md` § "Session
-    /// Workspace Recording"), before the agent starts: the provider
-    /// `agentharborfs`, the branch directory the agent runs in
-    /// (`workspace.exec_path`, the host-visible kernel-transport or interpose
-    /// branch directory; `specs/CLI/snapshot.md` § `ah branch exec`) as the
-    /// workspace path, the working-copy mode, the launch's opt-in to
-    /// continuous snapshots, and as provider metadata the branch's `ah
-    /// branch` id and the transport it was made through
-    /// ([`crate::run_sessions::agentharborfs_transport`]). `ah session run`
-    /// then runs a workspace tool in that directory, as the agent sees it,
-    /// with no namespace (`crate::session_run`).
-    ///
-    /// The row is chosen as for a bound clone
-    /// ([`Self::launch_registered_runs`]); where the agent runs is not
-    /// changed. Every AgentHarborFS workspace is recorded with a transport,
-    /// FSKit's included.
-    async fn record_agentharborfs_launch_workspace(
-        &self,
-        workspace: &PreparedWorkspace,
-        branch_id: Option<&str>,
-    ) {
-        let transport = crate::run_sessions::agentharborfs_transport(
-            self.transport_selector(),
-            &workspace.cleanup_token,
-            std::env::consts::OS,
-        );
-        let Some(runs) = self.launch_registered_runs(&workspace.exec_path).await else {
-            return;
-        };
-        runs.record_workspace(&crate::run_sessions::WorkspaceRecord {
-            working_copy: Some(workspace.working_copy.as_str().to_string()),
-            branch_id: branch_id.map(str::to_string),
-            transport: Some(transport.to_string()),
-            continuous_snapshots: self.recorded_continuous_snapshots(),
-            // The provider stays `agentharborfs`; `agentharborfs-<transport>`
-            // is only an `--fs-snapshots` selector value.
-            ..crate::run_sessions::WorkspaceRecord::new(
-                "agentharborfs",
-                workspace.exec_path.clone(),
-            )
-        })
-        .await;
     }
 
     /// The session row registered for this very launch, opened for writing:
@@ -22420,6 +22375,10 @@ fn scan_for_shim(dir: &Path) -> Option<PathBuf> {
 // Stored-account projection for `--home-isolation host` launches (HL5).
 #[path = "start_host_home_projection.rs"]
 mod host_home_projection;
+
+// Recording the workspace a direct launch prepared on its session row.
+#[path = "start_launch_workspace.rs"]
+mod launch_workspace;
 
 #[cfg(test)]
 #[path = "start_tests.rs"]
