@@ -383,9 +383,10 @@ matches the filter.` at 12–13 px, ≥ 4.5:1, with a **Reset filter** button
   one muted line at the end of the list (`7 legacy Markdown issue files are
 not listed`); when `uncarded > 0` the AREQs tab carries one
   (`126 AREQ headings are not at the ### card level and are not listed`).
-- **WSI-47** **Story consistency:** the breadcrumb's workspace is the
-  page's workspace (today `not-hosted` shows `agent-harbor` in the crumb for
-  `ws-client-projects`).
+- **WSI-47** **The page's workspace in the crumb:** the breadcrumb's
+  workspace item is the page's workspace, though it is not the selected one
+  ([WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusapproved));
+  every story's crumb names the workspace its page shows.
 
 ### 2.10 The switcher's index counters (WSIX-AREQ1..WSIX-AREQ3)
 
@@ -423,8 +424,9 @@ not listed`); when `uncarded > 0` the AREQs tab carries one
   the light capture shows the popup hanging over Storybook's dark canvas
   below a 300 px white frame).
 
-- **WSI-73** **In the breadcrumb.** The selected workspace's two counters
-  also show in its breadcrumb item ([top-bar.md](top-bar.md) TOP-60..TOP-63;
+- **WSI-73** **In the breadcrumb.** The workspace's two counters
+  also show in its breadcrumb item (the page's workspace on its own index
+  pages, the selected one elsewhere) ([top-bar.md](top-bar.md) TOP-60..TOP-63;
   [WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusapproved)),
   the same component as WSI-48..WSI-53, asked for when the page shows the
   item. The operator, 2026-11-24 (verbatim): "I'd like to see a version where
