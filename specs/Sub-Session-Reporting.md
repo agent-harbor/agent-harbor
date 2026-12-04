@@ -168,7 +168,10 @@ with no follow-up command
   settlement reads only a regular file with one link, opened nonblocking and without following
   a final symlink, in an artifacts directory that is not a symlink, and keeps
   its **first** 200 lines / 16 KiB (the `outcome:` line leads; the final-message
-  fallback keeps its last ones instead). An empty file is absent.
+  fallback keeps its last ones instead). An empty file is absent, and so is a
+  file last written before the settling execution's latest start: a resumed
+  execution that did not rewrite the report has none of its own, and an earlier
+  execution's `outcome:` is never published as its result.
 - **Agent Harbor checks what it can.** At settle, AH compares the claim with
   what it can observe and annotates the report, never silently overriding the
   agent: uncommitted changes left in the session's working copy ("outcome says
