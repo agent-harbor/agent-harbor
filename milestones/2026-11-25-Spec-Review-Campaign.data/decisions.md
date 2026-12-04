@@ -406,3 +406,6 @@ turns the new files into review bundles afterwards.
 - 2026-12-04 — Q-1322: away-work remedies are verified only by a real fall in the share; other clears are `inconclusive`.
 - 2026-12-04 — Q-1329: the first error of a new aggregation key in an hour is reported at once (after a short random delay).
 - 2026-12-04 — Q-1331: D6 (source posture) stays open; the source-posture pages stay held and `5f0cebc`'s Partner Program text is reverted.
+- 2026-12-04 — Q-1332: the $15 Enterprise tier is bought self-serve; "Talk to us" stays for the custom tier.
+- 2026-12-04 — Q-1333: a stale explicit `X-AH-Team` is refused with 403; only the stored hint falls back.
+- 2026-12-04 — Q-1334: vault audit rows are written through an outbox in the request's own transaction (supersedes the 2026-09-24 ordering for this rule).

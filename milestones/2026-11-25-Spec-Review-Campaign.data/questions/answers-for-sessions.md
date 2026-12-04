@@ -2763,3 +2763,23 @@ Invalidation.md` (a loss-class row for a set in-flight word), the shim, the fina
   decision".
 - Applies to: platform `specs/Marketing/Commercialization-Options.md` § 6 (D6), `Website-IA.md` § 5, the Partner
   Program spec.
+
+### Q-1332 — Enterprise is bought self-serve (2026-12-04)
+
+- Decision (the broker's pick, accepted): checkout like Team; "Start Enterprise" primary, "Talk to us" for the custom
+  tier.
+- Applies to: platform `specs/Platform-Commercial.md` § 2.1 and § 3.4, `specs/Marketing/Website-IA.md` § 2, the
+  onboarding and subscription pages (and `SubscriptionPage.stories.tsx`), a Stripe checkout for the Enterprise price.
+
+### Q-1333 — a stale explicit `X-AH-Team` is refused (2026-12-04)
+
+- Decision (the broker's pick, accepted): `403`, like `X-AH-Tenant`; only the stored hint falls back to the first team.
+- Applies to: the team-selection spec named in `Q-1333.md` and its handler and test.
+
+### Q-1334 — vault audit rows go through an outbox in the same transaction (2026-12-04)
+
+- Decision (the broker's pick, accepted): an audit intent row in the request transaction, delivered to `audit_events`;
+  no committed write is unaudited. **Supersedes the 2026-09-24 owner decision's ordering** ("each audit row is written
+  after it commits") for this rule.
+- Applies to: Hosted-Tenant-Isolation rule 1, Organizations-and-Teams, Executor-Enrollment and the vault spec that cite
+  it, and `ah-vault-sync`'s `audit.rs` and handlers.
