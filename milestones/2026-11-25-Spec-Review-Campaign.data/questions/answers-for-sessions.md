@@ -2741,3 +2741,25 @@ Invalidation.md` (a loss-class row for a set in-flight word), the shim, the fina
 
 - Decision: no bulk mapping; the D9 notice carries a per-customer migration token bound to the opaque ID. Applies to
   the Partner exit provisions and form D9.
+
+### Q-1322 — away work is verified by a real fall in the share (2026-12-04)
+
+- Decision: `verified` only when the share falls below `clear-share` with the prerequisites met; otherwise
+  `inconclusive` (a new state), offered again after the next span.
+- Applies to: Fleet-Balance `Away-Hours.md` (lifecycle rows) and `Remedies.md` § Lifecycle (drafted wording in
+  `Q-1322.md`).
+
+### Q-1329 — the first error of a new key is reported early (2026-12-04)
+
+- Decision (the broker's pick, accepted): the first occurrence of a new aggregation key in an hour is sent at once,
+  after a short random delay; the hour's count follows at its end.
+- Applies to: the error-reporting spec named in `Q-1329.md` (the hourly aggregation, the per-installation limit and
+  the 32-key bound, re-derived), client path BI5 and its test.
+
+### Q-1331 — D6 (source posture) stays open (2026-12-04)
+
+- Decision (the broker's pick, accepted): licence files describe today's release only; the `Website-IA.md` § 5 gate
+  holds the source-posture pages; the Partner Program text of `5f0cebc` reverts to "subject of the licensing-track
+  decision".
+- Applies to: platform `specs/Marketing/Commercialization-Options.md` § 6 (D6), `Website-IA.md` § 5, the Partner
+  Program spec.
