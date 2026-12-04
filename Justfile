@@ -5115,6 +5115,12 @@ test-install-script-windows-served *ARGS:
 test-windows-release-publishing:
     @"{{root-dir}}/tests/windows-release-publishing-test"
 
+# The channel 3 upload of the Linux portable tarballs and their signed
+# SHA256SUMS (specs/Packaging.md § Linux portable tarball authentication),
+# with a fake rclone and a throwaway gpg key. No network.
+test-linux-portable-release-publishing:
+    @python3 -I "{{root-dir}}/tests/linux_portable_release_publishing_test.py"
+
 # The Windows updater's build and publication (BPP-M2u): the publication rule
 # of the channel 3 upload against a local rclone tree, the osslsigncode
 # signature check, the probe's Windows checks (--prefix), and the contracts of
