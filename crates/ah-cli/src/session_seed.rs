@@ -351,20 +351,9 @@ pub async fn plan_seed(
 /// The parent as `server` describes it: its agent and its account affinity.
 /// The affinity is read from this machine's daemon database when the parent
 /// is one of its sessions (the whole persisted affinity, history exposure
-/// included), else from the server's account handoff of the parent
-/// ([`remote_parent_affinity`]), which carries the same set.
+/// included), else from the server's view (`accountAffinity`: the account
+/// and its permitted accounts).
 async fn describe_parent(server: &RestTarget, session_id: &str) -> Result<SeedSource> {
-    let local_db = crate::agent::session_affinity::LaunchAccountAffinity::daemon_db_path();
-    describe_parent_with(server, session_id, local_db.as_deref()).await
-}
-
-/// [`describe_parent`] with this machine's daemon database at `local_db`
-/// (`None`: no local database, so every parent is one of another server).
-async fn describe_parent_with(
-    server: &RestTarget,
-    session_id: &str,
-    local_db: Option<&Path>,
-) -> Result<SeedSource> {
     let route = format!(
         "/api/v1/sessions/{}",
         crate::rest_cli::encode_path_segment_path(session_id)
@@ -392,66 +381,34 @@ async fn describe_parent_with(
         .cloned()
         .and_then(|value| serde_json::from_value::<AgentSoftware>(value).ok())
         .and_then(session_file_agent_of);
-    let local =
-        crate::agent::session_affinity::LaunchAccountAffinity::open(local_db, Some(session_id))
-            .await
-            .record()
-            .await
-            .map(|record| record.account_affinity());
-    let affinity = Some(match local {
-        Some(affinity) => affinity,
-        None => remote_parent_affinity(server, &base, session_id).await?,
+    let local = crate::agent::session_affinity::LaunchAccountAffinity::open(
+        crate::agent::session_affinity::LaunchAccountAffinity::daemon_db_path().as_deref(),
+        Some(session_id),
+    )
+    .await
+    .record()
+    .await
+    .map(|record| record.account_affinity());
+    let affinity = local.or_else(|| {
+        ["accountAffinity", "account_affinity"]
+            .iter()
+            .find_map(|key| view.get(*key))
+            .cloned()
+            .and_then(|value| {
+                serde_json::from_value::<ah_rest_api_contract::SessionAccountAffinity>(value).ok()
+            })
+            .map(|served| SessionAccountAffinity {
+                associated_account: served.associated_account,
+                effective_allowed_accounts: (!served.effective_allowed_accounts.is_empty())
+                    .then_some(served.effective_allowed_accounts),
+                ..SessionAccountAffinity::default()
+            })
     });
     Ok(SeedSource {
         session_id: session_id.to_string(),
         agent,
         affinity,
     })
-}
-
-/// The affinity a parent on another server hands over: its account handoff,
-/// read from `server` (`GET /api/v1/sessions/{id}/account-handoff`, the
-/// `SwitchOsAccountHandoff` a leadership migration carries, authorized as the
-/// parent's AHR download is), with its account, its allow-lists, its history
-/// exposure and its governing data sources (`specs/Persistent-Agents.md`
-/// § Seeding a session, "A seeded parent's history exposure").
-///
-/// # Errors
-///
-/// The server does not hand the handoff over: it answers anything but `200`
-/// (a server older than the read answers `404`; a refusal, `403` or `404`),
-/// or a body that is not a handoff. The seed is refused then rather than
-/// started from the account in the session view alone, which would leave
-/// out the parent's history exposure and so widen what the seeded session
-/// may be bound to.
-async fn remote_parent_affinity(
-    server: &RestTarget,
-    base: &str,
-    session_id: &str,
-) -> Result<SessionAccountAffinity> {
-    let route = format!(
-        "/api/v1/sessions/{}/account-handoff",
-        crate::rest_cli::encode_path_segment_path(session_id)
-    );
-    let answer = server.get_raw_with_status(&route).await.with_context(|| {
-        format!(
-            "cannot reach the server {base} to read the account handoff of session {session_id}"
-        )
-    })?;
-    let status = answer.status.as_u16();
-    if status != 200 {
-        bail!(
-            "{base} did not hand over the account handoff of session {session_id} (HTTP \
-             {status}: {}), so the seed cannot inherit the parent's account and history \
-             exposure; a server older than the account-handoff read cannot be seeded from",
-            String::from_utf8_lossy(&answer.bytes).trim()
-        );
-    }
-    let handoff: ah_rest_api_contract::SwitchOsAccountHandoff =
-        serde_json::from_slice(&answer.bytes).with_context(|| {
-            format!("{base} answered the account handoff of session {session_id} with no handoff")
-        })?;
-    Ok(handoff.to_affinity())
 }
 
 /// The account affinity a seeded session starts with: the parent's, as a
@@ -652,15 +609,8 @@ pub fn seed_dir_of(file: &Path) -> Option<PathBuf> {
 mod tests {
     //! The seed's cut, preflight and writer against real AHR files written
     //! with the recorder's own writer, the production reader and the
-    //! production session writers. No agent is launched.
-    //!
-    //! A parent on another server (FM2 Spec Changes record 17) is read from a
-    //! real in-process `ah-rest-server` on loopback, over HTTP, with a real
-    //! database. One stand-in, justified: the server of
-    //! `test_a_remote_parent_without_an_account_handoff_is_not_seeded` is a
-    //! loopback `axum` router that answers a session's view and nothing else,
-    //! because what it stands for, a server older than the account-handoff
-    //! read, cannot be built from this tree.
+    //! production session writers. Nothing is mocked; no agent is launched
+    //! and no network is used.
 
     use super::*;
     use ah_recorder::format::{RecAgentEvent, session_event_kind_tag};
@@ -1271,244 +1221,6 @@ mod tests {
         assert_eq!(payload["session_id"], "ses-seeded", "{payload}");
         assert_eq!(payload["seededFrom"], record, "{payload}");
         assert_eq!(payload["coverage"], coverage, "{payload}");
-    }
-
-    const PARENT_SERVER_KEY: &str = "fm2-r17-parent-server-key";
-
-    /// A real single-user `ah-rest-server` on loopback with an API key and an
-    /// in-memory database: its URL, its database and the serving task.
-    async fn parent_server() -> (
-        String,
-        std::sync::Arc<ah_local_db::Database>,
-        tokio::task::JoinHandle<()>,
-        tempfile::TempDir,
-    ) {
-        let dir = tempfile::tempdir().expect("server dir");
-        let config = ah_rest_server::ServerConfig {
-            bind_addr: "127.0.0.1:0".parse().expect("loopback"),
-            recordings_dir: Some(dir.path().join("recordings")),
-            api_key: Some(PARENT_SERVER_KEY.to_string()),
-            ..ah_rest_server::ServerConfig::default()
-        };
-        let deps =
-            ah_rest_server::dependencies::DefaultServerDependencies::new_read_only(config.clone())
-                .await
-                .expect("server dependencies");
-        let (state, abort_handles) = deps.into_state_with_abort_handles();
-        let db = state.db.clone();
-        let server = ah_rest_server::Server::with_state(config, state).await.expect("server");
-        let bound = server.bind().await.expect("bind");
-        let url = format!("http://{}", bound.local_addr());
-        let serving = tokio::spawn(async move {
-            let _ = bound.serve().await;
-            for abort in abort_handles {
-                abort.abort();
-            }
-        });
-        (url, db, serving, dir)
-    }
-
-    /// Register a parent on the server at `url` (`POST /api/v1/sessions/import`,
-    /// as `ah session import` does) and return its session ID.
-    async fn register_parent(url: &str) -> String {
-        let response = reqwest::Client::new()
-            .post(format!("{url}/api/v1/sessions/import"))
-            .header("Authorization", format!("ApiKey {PARENT_SERVER_KEY}"))
-            .json(&serde_json::json!({
-                "agent": "claude-code",
-                "native_session_id": PARENT_NATIVE,
-                "device_id": ah_device_id::DeviceId::random().as_str(),
-                "origin_host": "fm2-r17-parent-host",
-                "converter_version": 1,
-                "native_len": 0,
-                "native_sha256": hex::encode(Sha256::digest(b"")),
-                "prefix_stable": true,
-            }))
-            .send()
-            .await
-            .expect("register the parent");
-        let status = response.status();
-        let body: serde_json::Value = response.json().await.expect("registration JSON");
-        assert!(status.is_success(), "register the parent: {status} {body}");
-        body["session_id"].as_str().expect("session_id").to_string()
-    }
-
-    /// The remote parent's affinity: bound to `work`, with two repositories
-    /// and one data source in its history.
-    fn remote_parent_record() -> SessionAccountAffinity {
-        let mut parent = SessionAccountAffinity {
-            effective_allowed_providers: Some(vec!["anthropic".to_string()]),
-            effective_allowed_accounts: Some(vec!["work".to_string()]),
-            history_exposed_repositories: vec!["repo-a".to_string(), "repo-b".to_string()],
-            governing_data_sources: vec![ah_domain_types::DataSourceGovernance {
-                source: "directory:finance".to_string(),
-                allowed_providers: None,
-                allowed_accounts: Some(vec!["work".to_string()]),
-            }],
-            ..SessionAccountAffinity::default()
-        };
-        parent.bind(
-            "work",
-            Some("anthropic".to_string()),
-            ah_domain_types::AccountLineageReason::Initial,
-            1,
-        );
-        parent
-    }
-
-    /// FM2 Spec Changes record 17 (`specs/Persistent-Agents.md` § Seeding a
-    /// session, "A seeded parent's history exposure"): a parent on another
-    /// server hands over its account and its history exposure through that
-    /// server's account handoff, the one a leadership migration carries,
-    /// and the seeded session's row starts with them, re-bindable within the
-    /// launch's own policy.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::parallel(env)]
-    async fn test_a_remote_parent_hands_over_its_history_exposure_through_the_account_handoff() {
-        let (url, server_db, serving, _server_dir) = parent_server().await;
-        let parent_id = register_parent(&url).await;
-        let parent = remote_parent_record();
-        let tenant = ah_local_db::TenantContext::default();
-        assert!(
-            ah_local_db::SessionStore::new(server_db.pool(), &tenant)
-                .record_account_affinity(&parent_id, &parent)
-                .await
-                .expect("record the parent's affinity"),
-            "the parent has a row on its server"
-        );
-
-        // The session view carries only the account part (negative control:
-        // the exposure is not in it, so it must come from the handoff).
-        let view: serde_json::Value = reqwest::Client::new()
-            .get(format!("{url}/api/v1/sessions/{parent_id}"))
-            .header("Authorization", format!("ApiKey {PARENT_SERVER_KEY}"))
-            .send()
-            .await
-            .expect("session view")
-            .json()
-            .await
-            .expect("view JSON");
-        assert!(
-            !view.to_string().contains("repo-a") && !view.to_string().contains("directory:finance"),
-            "the session view does not expose the history: {view}"
-        );
-
-        // No local database: the parent is one of another server.
-        let server = crate::rest_cli::RestTarget::from_base_url(
-            &url,
-            ah_rest_client::AuthConfig::with_api_key(PARENT_SERVER_KEY),
-        )
-        .expect("target");
-        let source = describe_parent_with(&server, &parent_id, None)
-            .await
-            .expect("describe the remote parent");
-        let inherited = source.affinity.expect("the remote parent hands over an affinity");
-        let expected =
-            ah_rest_api_contract::SwitchOsAccountHandoff::from_affinity(&parent).to_affinity();
-        assert_eq!(
-            inherited, expected,
-            "the seed inherits the server's account handoff of the parent"
-        );
-        assert_eq!(
-            inherited.history_exposed_repositories,
-            vec!["repo-a".to_string(), "repo-b".to_string()]
-        );
-        assert_eq!(
-            inherited.governing_data_sources,
-            parent.governing_data_sources
-        );
-
-        // The seeded row starts with it (the launch then re-binds it within
-        // its own repository policy, as it does a local parent's).
-        let child = seed_affinity(&inherited, 42);
-        let dir = tempfile::tempdir().expect("daemon dir");
-        let daemon_db = dir.path().join("daemon.sqlite");
-        let run_id = "seeded-from-a-remote-parent";
-        let runs = crate::run_sessions::RunSessions::with_database_path(&daemon_db, run_id)
-            .await
-            .expect("daemon database");
-        runs.register_run("seed test", dir.path(), AgentSoftware::Codex, &[]).await;
-        let record = SeededFrom {
-            parent_session_id: parent_id.clone(),
-            mode: AhrImportMode::Native,
-            source_agent: Some("claude-code".to_string()),
-            target_agent: "codex".to_string(),
-            covered_event_seq: 6,
-            capability_revision: "rev-1".to_string(),
-            artifact_digest: None,
-            lossless: false,
-            native_session_id: None,
-        };
-        runs.record_seed(&record, Some(child)).await;
-        let local = ah_local_db::Database::open_sqlite_path(
-            &daemon_db,
-            &ah_local_db::PoolConfig::default(),
-        )
-        .await
-        .expect("open the daemon database");
-        let row = ah_local_db::SessionStore::new(local.pool(), &tenant)
-            .account_affinity(run_id)
-            .await
-            .expect("read the seeded row")
-            .expect("the seeded row");
-        assert_eq!(row.associated_account.as_deref(), Some("work"));
-        assert_eq!(row.associated_provider.as_deref(), Some("anthropic"));
-        assert_eq!(
-            row.history_exposed_repositories,
-            vec!["repo-a".to_string(), "repo-b".to_string()]
-        );
-        assert_eq!(row.governing_data_sources, parent.governing_data_sources);
-        assert_eq!(
-            row.effective_allowed_accounts,
-            parent.effective_allowed_accounts
-        );
-        assert_eq!(
-            row.account_lineage.last().map(|entry| entry.reason),
-            Some(ah_domain_types::AccountLineageReason::ForkInherited)
-        );
-        serving.abort();
-    }
-
-    /// A parent on a server that does not hand over its account handoff (one
-    /// older than the read, or one that refuses it) is not seeded: falling
-    /// back to the account in its session view would start the seeded
-    /// session without the parent's history exposure, outside the policy
-    /// that governs what the parent saw.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::parallel(env)]
-    async fn test_a_remote_parent_without_an_account_handoff_is_not_seeded() {
-        let view = serde_json::json!({
-            "id": "older-parent",
-            "agent": { "software": "claude" },
-            "accountAffinity": {
-                "associatedAccount": "work",
-                "effectiveAllowedAccounts": ["work"],
-            },
-        });
-        let app = axum::Router::new().route(
-            "/api/v1/sessions/:id",
-            axum::routing::get(move || {
-                let view = view.clone();
-                async move { axum::Json(view) }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let url = format!("http://{}", listener.local_addr().expect("addr"));
-        let serving = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        let server = crate::rest_cli::RestTarget::from_base_url(
-            &url,
-            ah_rest_client::AuthConfig::with_api_key(PARENT_SERVER_KEY),
-        )
-        .expect("target");
-        let error = describe_parent_with(&server, "older-parent", None)
-            .await
-            .expect_err("a parent without an account handoff is refused");
-        let message = format!("{error:#}");
-        assert!(message.contains("account handoff"), "{message}");
-        assert!(message.contains("HTTP 404"), "{message}");
-        serving.abort();
     }
 
     #[test]

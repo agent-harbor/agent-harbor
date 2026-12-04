@@ -1,7 +1,8 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// electron-builder `msiProjectCreated` hook for the Agent Harbor MSI installer.
+// electron-builder `msiProjectCreated` hook for the Agent Harbor MSI installer
+// (named msiWinFsp.cjs before BPP-M2u added the package guard).
 //
 // Purpose
 // -------
@@ -63,6 +64,40 @@
 //      https://learn.microsoft.com/en-us/windows/win32/msi/environment-table
 //      https://learn.microsoft.com/en-us/windows/win32/msi/single-package-authoring
 //      https://learn.microsoft.com/en-us/windows/win32/msi/conditional-statement-syntax
+//   4. The package guard (BPP-M2u, UPD2 (b), Approved by Zahary Karadjov,
+//      2026-11-25; specs/Packaging.md, "Windows Updates"). Installing,
+//      upgrading or repairing never force-closes Agent Harbor, on any route
+//      (a manual install, the install script, Intune or SCCM, the updater):
+//        - MSIRESTARTMANAGERCONTROL=Disable: Windows Installer never asks
+//          Restart Manager to shut an application down; a file still in use
+//          is replaced at the next restart (exit code 3010) instead.
+//          https://learn.microsoft.com/en-us/windows/win32/msi/msirestartmanagercontrol
+//        - MajorUpgrade Schedule="afterInstallInitialize": the old product
+//          is removed inside the new package's transaction, so a refusal by
+//          its guard rolls the whole upgrade back.
+//          https://wixtoolset.org/docs/v3/xsd/wix/majorupgrade/
+//        - The custom actions of ah_msi_guard.dll (crates/ah-windows-updater/
+//          msi-guard), the DLL named by AH_MSI_GUARD_DLL, stored in the
+//          Binary table: AhGuardPrepare (immediate, before InstallInitialize)
+//          collects the directories to watch (APPLICATIONFOLDER, and the
+//          installed location of the product being upgraded or removed) and
+//          the mode; AhRefuseWhileRunning (deferred, Impersonate="no", so it
+//          runs as LocalSystem and sees every session's processes; right
+//          after RemoveExistingProducts, see the sequence below) fails an
+//          install, upgrade or repair with
+//          1603 while any process runs from those directories, killing
+//          nothing, and on a final uninstall (REMOVE=ALL without
+//          UPGRADINGPRODUCTCODE) only warns: it logs the processes, and with
+//          a user interface offers OK (continue) or Cancel (1602).
+//          A native DLL, not JScript as the WinFsp warning is, because script
+//          custom actions fail where Windows Script Host is disabled and
+//          cannot read other sessions' image paths.
+//          https://learn.microsoft.com/en-us/windows/win32/msi/custom-action-in-script-execution-mode
+//        - ARPINSTALLLOCATION = [APPLICATIONFOLDER]: Windows Installer
+//          records the installation directory as the product's
+//          InstallLocation, which the updater and the guard read to find the
+//          installation the running app belongs to.
+//          https://learn.microsoft.com/en-us/windows/win32/msi/arpinstalllocation
 //
 // The `.cjs` extension is required: electron-app/package.json declares
 // `type: module`, so a `.js` hook would be parsed as ESM and electron-builder
@@ -202,7 +237,7 @@ function addComponentToProductFeature(wxs) {
   const feature = /<Feature\s+Id="ProductFeature"[^>]*>/.exec(wxs);
   if (!feature) {
     throw new Error(
-      'msiWinFsp: could not find <Feature Id="ProductFeature"> in generated project.wxs — ' +
+      'msiProject: could not find <Feature Id="ProductFeature"> in generated project.wxs — ' +
         'electron-builder MSI template layout changed; update this hook.',
     );
   }
@@ -215,29 +250,115 @@ function addComponentToProductFeature(wxs) {
   );
 }
 
+// Sentinel of the package guard's fragment, for idempotence and the tests.
+const GUARD_MARKER = '<!-- agent-harbor: package guard (UPD2) -->';
+
+// The package guard's WiX, placed before </Product>. `dll` is the absolute
+// path of ah_msi_guard.dll; WiX copies it into the Binary table.
+function guardFragment(dll) {
+  return `
+    ${GUARD_MARKER}
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable"/>
+    <SetProperty Id="ARPINSTALLLOCATION" Value="[APPLICATIONFOLDER]" After="CostFinalize"/>
+    <Binary Id="AhMsiGuard" SourceFile="${escapeXmlAttribute(dll)}"/>
+    <CustomAction Id="AhGuardPrepare"
+                  BinaryKey="AhMsiGuard"
+                  DllEntry="AhGuardPrepare"
+                  Execute="immediate"
+                  Return="check"/>
+    <CustomAction Id="AhRefuseWhileRunning"
+                  BinaryKey="AhMsiGuard"
+                  DllEntry="AhRefuseWhileRunning"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="check"/>
+    <InstallExecuteSequence>
+      <!-- Unconditioned: on install, upgrade, repair and uninstall alike.
+           The DLL refuses, or on a final uninstall warns (UPD2 (b)). -->
+      <Custom Action="AhGuardPrepare" Before="InstallInitialize"/>
+      <!-- After RemoveExistingProducts, not before: Windows Installer refuses
+           a package that writes any execution-script action (a deferred
+           custom action) between InstallInitialize and a RemoveExistingProducts
+           scheduled afterInstallInitialize (error 2613). On an upgrade, the
+           installed product's own guard runs first, inside its removal; this
+           one guards a fresh install and a repair. Both run before any file
+           of the installation is touched. -->
+      <Custom Action="AhRefuseWhileRunning" After="RemoveExistingProducts"/>
+    </InstallExecuteSequence>
+`;
+}
+
+function escapeXmlAttribute(value) {
+  return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+}
+
+// The guard DLL, built by `just build-cli-windows-<arch>` and named by the
+// build-electron-windows recipes. The build fails without it rather than
+// produce an MSI that could force-close Agent Harbor.
+function guardDllPath() {
+  const dll = process.env.AH_MSI_GUARD_DLL || '';
+  if (!dll || !fs.existsSync(dll)) {
+    throw new Error(
+      `msiProject: AH_MSI_GUARD_DLL must name the built ah_msi_guard.dll (got "${dll}"); ` +
+        'build it with `just build-cli-windows-x64` (or -arm64) and build the MSI through the ' +
+        'build-electron-windows recipes, which set it.',
+    );
+  }
+  return dll;
+}
+
+// <MajorUpgrade .../> of the template, rescheduled so the old product is
+// removed inside this package's transaction, after the guard. Throws when the
+// template has no MajorUpgrade, or already schedules it.
+function scheduleMajorUpgrade(wxs) {
+  const upgrades = wxs.match(/<MajorUpgrade\b[^>]*\/>/g) || [];
+  if (upgrades.length !== 1 || /\bSchedule=/.test(upgrades[0])) {
+    throw new Error(
+      'msiProject: expected exactly one unscheduled <MajorUpgrade/> in generated project.wxs — ' +
+        'electron-builder MSI template layout changed; update this hook.',
+    );
+  }
+  return wxs.replace(
+    upgrades[0],
+    upgrades[0].replace(/\s*\/>$/, ' Schedule="afterInstallInitialize"/>'),
+  );
+}
+
 exports.default = async function (projectWxsPath) {
   let wxs = fs.readFileSync(projectWxsPath, 'utf8');
 
   if (wxs.includes(MARKER)) {
     // Already patched (e.g. re-run) — keep the operation idempotent.
-    console.log('msiWinFsp: WinFsp check already present in project.wxs');
+    console.log('msiProject: WinFsp check already present in project.wxs');
     return;
+  }
+  const dll = guardDllPath();
+  if (wxs.includes('<InstallExecuteSequence')) {
+    throw new Error(
+      'msiProject: generated project.wxs already has an <InstallExecuteSequence> — ' +
+        'electron-builder MSI template layout changed; update this hook.',
+    );
   }
 
   const closeTag = '</Product>';
   const idx = wxs.lastIndexOf(closeTag);
   if (idx === -1) {
     throw new Error(
-      'msiWinFsp: could not find </Product> in generated project.wxs — ' +
+      'msiProject: could not find </Product> in generated project.wxs — ' +
         'electron-builder MSI template layout changed; update this hook.',
     );
   }
 
   // Both edits are computed before anything is written, so a layout the hook
   // does not recognise leaves project.wxs untouched.
-  wxs = addComponentToProductFeature(wxs.slice(0, idx)) + fragment() + '  ' + wxs.slice(idx);
+  wxs =
+    scheduleMajorUpgrade(addComponentToProductFeature(wxs.slice(0, idx))) +
+    fragment() +
+    guardFragment(dll) +
+    '  ' +
+    wxs.slice(idx);
   fs.writeFileSync(projectWxsPath, wxs);
   console.log(
-    'msiWinFsp: injected the WinFsp prerequisite check and the per-user and per-machine Path entries into project.wxs',
+    'msiProject: injected the WinFsp prerequisite check, the per-user and per-machine Path entries and the package guard into project.wxs',
   );
 };

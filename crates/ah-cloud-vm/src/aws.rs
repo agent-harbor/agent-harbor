@@ -33,6 +33,14 @@
 //!   again before temporary credentials expire.
 //! - Signs every request with SigV4 ([`crate::sigv4`]), the session token
 //!   included in the signed headers.
+//! - On an adapter that mints sessions, tags everything it creates (the
+//!   instance, its volumes and network interface, an image and its
+//!   snapshots) with the contract's tags in the create call itself
+//!   (AWC-AREQ4, [`crate::aws_tags`]), refuses an explicitly requested
+//!   deadline later than `limits.max_deadline` allows before any AWS call
+//!   ([`AwsEc2Orchestrator::with_deadline`], AWC-AREQ5 L5), and clamps a
+//!   session's lifetime deadline to that cap
+//!   ([`AwsEc2Orchestrator::with_session_deadline`]).
 //!
 //! # SDK choice
 //!
@@ -68,6 +76,7 @@ use ah_vm::{
     ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
     VmState,
 };
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 pub use crate::aws_credentials::{
@@ -83,6 +92,9 @@ use crate::aws_provisioner::{ProvisionerStore, find_provisioner_credential};
 use crate::aws_session::{
     AwsCredentialConfig, AwsSessionContext, CredentialSelection, ResolvedCredentialSource,
     SessionMinter,
+};
+use crate::aws_tags::{
+    AwsLimits, check_deadline, contract_tags, format_deadline, push_tag_specification,
 };
 use crate::carrier::{BootstrapCarrier, choose_carrier};
 use crate::creds::{CloudCredentials, CredentialSource, CredentialsError};
@@ -175,6 +187,9 @@ pub const AWS_LAUNCH_CONFIG_KEYS: &[&str] = &[
     // A nested table read by `AwsCredentialConfig::from_config_table`
     // (`[cloud.aws.credential]`), not a launch parameter.
     "credential",
+    // A nested table read by `AwsLimits::from_config_table`
+    // (`[cloud.aws.limits]`), not a launch parameter.
+    "limits",
 ];
 
 impl AwsLaunchOptions {
@@ -336,6 +351,10 @@ pub struct AwsEc2Config {
     /// launch through a shared adapter mints with its own context instead
     /// ([`AwsEc2Orchestrator::for_launch`]).
     pub session: Option<AwsSessionContext>,
+    /// `[cloud.aws.limits]`: the limits `ah` enforces itself (AWC-AREQ5 L5),
+    /// among them `limits.max_deadline`
+    /// ([`AwsEc2Orchestrator::with_deadline`]).
+    pub limits: AwsLimits,
 }
 
 impl Default for AwsEc2Config {
@@ -348,6 +367,7 @@ impl Default for AwsEc2Config {
             credential_refresh_margin: DEFAULT_REFRESH_MARGIN,
             credential: AwsCredentialConfig::default(),
             session: None,
+            limits: AwsLimits::default(),
         }
     }
 }
@@ -368,6 +388,21 @@ pub struct AwsEc2Orchestrator {
     /// The credential source this adapter resolved
     /// ([`Self::from_credential_config`]); `None` with fixed credentials.
     credential_source: Option<ResolvedCredentialSource>,
+    /// A deadline a caller explicitly requested, already checked against
+    /// `limits.max_deadline` ([`Self::with_deadline`]); the `deadline` tag of
+    /// everything this adapter creates. `None` when none was requested: the
+    /// deadline is then [`Self::session_deadline`] clamped to the cap, else
+    /// the request time plus `limits.max_deadline` ([`Self::contract_tags`]).
+    deadline: Option<DateTime<Utc>>,
+    /// The session's lifetime deadline, which the server derives (its launch
+    /// plus the deployment's maximum session lifetime) rather than a caller
+    /// requests ([`Self::with_session_deadline`]). It is clamped to the
+    /// request time plus `limits.max_deadline`, never refused.
+    session_deadline: Option<DateTime<Utc>>,
+    /// When the launch asked for this adapter ([`Self::for_launch`]): the
+    /// request time a launch with no deadline counts its default from. `None`
+    /// on an adapter built for no launch, which counts from its create call.
+    requested_at: Option<DateTime<Utc>>,
 }
 
 /// One instance of a `DescribeInstances` response.
@@ -423,6 +458,9 @@ impl AwsEc2Orchestrator {
             http,
             minter: None,
             credential_source: None,
+            deadline: None,
+            session_deadline: None,
+            requested_at: None,
         })
     }
 
@@ -619,14 +657,20 @@ impl AwsEc2Orchestrator {
     /// name or narrow, and the result shares this adapter's credentials.
     /// Performs no network I/O and reads no secret.
     pub fn for_launch(&self, context: AwsSessionContext) -> Result<Self, VmError> {
-        let creds = match &self.minter {
+        // The launch keeps its own minter: it is the one whose context names
+        // the run and session the contract's tags carry, and whose session's
+        // principal is the `owner` tag ([`Self::contract_tags`]).
+        let (creds, minter) = match &self.minter {
             Some(minter) => {
-                let launch = minter
-                    .for_launch(context.clone())
-                    .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))?;
-                Arc::new(Arc::new(launch).provider(self.config.credential_refresh_margin))
+                let launch = Arc::new(
+                    minter
+                        .for_launch(context.clone())
+                        .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))?,
+                );
+                let provider = launch.clone().provider(self.config.credential_refresh_margin);
+                (Arc::new(provider), Some(launch))
             }
-            None => self.creds.clone(),
+            None => (self.creds.clone(), None),
         };
         let mut config = self.config.clone();
         config.session = Some(context);
@@ -635,9 +679,168 @@ impl AwsEc2Orchestrator {
             region_override: self.region_override.clone(),
             config,
             http: self.http.clone(),
-            minter: self.minter.clone(),
+            minter,
             credential_source: self.credential_source,
+            // A launch names its own deadline ([`Self::with_deadline`]);
+            // without one it defaults to this request time plus the cap.
+            deadline: None,
+            session_deadline: None,
+            requested_at: Some(Utc::now()),
         })
+    }
+
+    /// This adapter with the deadline the launch's session requested
+    /// (AWC-AREQ4's `deadline` tag), checked now against
+    /// `limits.max_deadline` ([`Self::with_deadline_requested_at`]).
+    pub fn with_deadline(self, deadline: DateTime<Utc>) -> Result<Self, VmError> {
+        self.with_deadline_requested_at(deadline, Utc::now())
+    }
+
+    /// This adapter with `deadline` as the deadline of everything it creates,
+    /// or a refusal when `deadline` is later than `requested_at` plus
+    /// `limits.max_deadline` (AWC-AREQ5 L5 as amended: IAM cannot compare a
+    /// tag with the current time, so `ah` refuses a longer deadline before it
+    /// calls AWS). Performs no network I/O, so a refused launch makes no AWS
+    /// call at all. The cap is counted from `requested_at`, the moment the
+    /// launch asks for the deadline, never from an earlier session start.
+    pub fn with_deadline_requested_at(
+        mut self,
+        deadline: DateTime<Utc>,
+        requested_at: DateTime<Utc>,
+    ) -> Result<Self, VmError> {
+        check_deadline(deadline, requested_at, self.config.limits.max_deadline)
+            .map_err(VmError::OperationFailed)?;
+        self.deadline = Some(deadline);
+        self.requested_at = Some(requested_at);
+        Ok(self)
+    }
+
+    /// The deadline [`Self::with_deadline`] set; `None` when none was.
+    pub fn deadline(&self) -> Option<DateTime<Utc>> {
+        self.deadline
+    }
+
+    /// This adapter with the session's **lifetime** deadline: the hard end of
+    /// the session the server derives from its launch (the launch plus the
+    /// deployment's maximum session lifetime, 24 hours by default), which the
+    /// session's token and instance lease carry. It is not a deadline a
+    /// caller requested, so it is never refused: what the launch creates is
+    /// tagged with the earlier of it and the request time plus
+    /// `limits.max_deadline`, and a clamp is logged with both values
+    /// ([`Self::contract_tags`]). The REST launch already clamps the
+    /// session's deadline to the cap before its lease and token are recorded
+    /// (`VmSessionLauncher::max_instance_deadline`), so this clamp is a
+    /// defence in depth for a caller that did not.
+    pub fn with_session_deadline(mut self, deadline: DateTime<Utc>) -> Self {
+        self.session_deadline = Some(deadline);
+        self
+    }
+
+    /// `limits.max_deadline`: the longest deadline anything this adapter
+    /// creates may carry, counted from the request. A launcher clamps the
+    /// session's own deadline to it before the session's lease and token
+    /// are recorded, when the adapter mints contract sessions
+    /// ([`Self::mints_sessions`]).
+    pub fn max_deadline(&self) -> Duration {
+        self.config.limits.max_deadline
+    }
+
+    /// The lifetime deadline [`Self::with_session_deadline`] set.
+    pub fn session_deadline(&self) -> Option<DateTime<Utc>> {
+        self.session_deadline
+    }
+
+    /// The deadline the contract's `deadline` tag carries: an explicitly
+    /// requested one as it is (it passed the cap check); else the session's
+    /// lifetime deadline, clamped to the request time plus
+    /// `limits.max_deadline` (logged when it clamps); else that cap itself,
+    /// the default for a launch that names none (logged; the manager's
+    /// decisions of 2026-12-03). Nothing outlives the cap.
+    fn resolve_deadline(&self, context: &AwsSessionContext) -> Result<DateTime<Utc>, VmError> {
+        if let Some(deadline) = self.deadline {
+            return Ok(deadline);
+        }
+        let max = self.config.limits.max_deadline;
+        let requested_at = self.requested_at.unwrap_or_else(Utc::now);
+        let cap = chrono::Duration::from_std(max)
+            .ok()
+            .and_then(|cap| requested_at.checked_add_signed(cap))
+            .ok_or_else(|| {
+                VmError::OperationFailed(format!("limits.max_deadline {max:?} is out of range"))
+            })?;
+        match self.session_deadline {
+            Some(session) if session <= cap => Ok(session),
+            Some(session) => {
+                tracing::info!(
+                    run = %context.run_id,
+                    session = %context.session_id,
+                    session_deadline = %format_deadline(session),
+                    deadline = %format_deadline(cap),
+                    max_deadline_secs = max.as_secs(),
+                    "the session's lifetime deadline is beyond limits.max_deadline: the \
+                     instance's deadline is clamped to the request time plus limits.max_deadline"
+                );
+                Ok(cap)
+            }
+            None => {
+                tracing::info!(
+                    run = %context.run_id,
+                    session = %context.session_id,
+                    deadline = %format_deadline(cap),
+                    max_deadline_secs = max.as_secs(),
+                    "the launch requested no deadline: its deadline defaults to the request time \
+                     plus limits.max_deadline"
+                );
+                Ok(cap)
+            }
+        }
+    }
+
+    /// The contract's tags (AWC-AREQ4) for what this adapter creates: on an
+    /// adapter that mints sessions, `managed=true`, the `run` and `session`
+    /// its session is narrowed to and named after, the `deadline` and the
+    /// `owner`, the minted session's principal.
+    ///
+    /// The deadline is [`Self::resolve_deadline`]'s, so no create goes out
+    /// without a deadline and nothing outlives the cap. The session is
+    /// minted (or its cached one reused) here first, since its principal is
+    /// known only from STS's answer.
+    ///
+    /// Empty on the legacy chain and with fixed credentials: no session names
+    /// a run there, and such an adapter is not contract-conformant
+    /// (`legacy-ambient`, AWC-AREQ2).
+    fn contract_tags(&self) -> Result<Vec<(String, String)>, VmError> {
+        let Some(minter) = &self.minter else {
+            return Ok(Vec::new());
+        };
+        self.creds
+            .current()
+            .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))?;
+        let context = minter.context();
+        let deadline = self.resolve_deadline(context)?;
+        Ok(contract_tags(
+            &self.config.credential.tag_prefix,
+            &context.run_id,
+            &context.session_id,
+            Some(deadline),
+            minter.principal().as_deref(),
+        ))
+    }
+
+    /// `tags` (the caller's: the lease and labelling tags) followed by
+    /// `contract`, with any caller tag under the contract's prefix dropped
+    /// so the contract's values are the only ones (EC2 refuses a key twice).
+    fn merged_tags(
+        &self,
+        tags: &BTreeMap<String, String>,
+        contract: &[(String, String)],
+    ) -> Vec<(String, String)> {
+        let prefix = &self.config.credential.tag_prefix;
+        tags.iter()
+            .filter(|(k, _)| contract.is_empty() || !k.starts_with(prefix.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .chain(contract.iter().cloned())
+            .collect()
     }
 
     /// Resolve an AH base image reference (the CLI's `default` sentinel or an
@@ -1066,17 +1269,22 @@ impl VmOrchestrator for AwsEc2Orchestrator {
         Err(VmError::NotFound(image.to_string()))
     }
 
+    /// `CreateImage` of the instance. The image and the snapshots it
+    /// creates carry the contract's tags in the call (AWC-AREQ4), never in a
+    /// later `CreateTags`.
     fn finalize_as_image(&self, vm: &VmId, image_name: &str) -> Result<String, VmError> {
-        let body = self.call(
-            "CreateImage",
-            &[
-                ("InstanceId", vm.clone()),
-                ("Name", image_name.to_string()),
-                ("TagSpecification.1.ResourceType", "image".to_string()),
-                ("TagSpecification.1.Tag.1.Key", "ah-name".to_string()),
-                ("TagSpecification.1.Tag.1.Value", image_name.to_string()),
-            ],
-        )?;
+        let contract = self.contract_tags()?;
+        let mut tags = vec![("ah-name".to_string(), image_name.to_string())];
+        tags.extend(contract.iter().cloned());
+        let mut params = vec![
+            ("InstanceId".to_string(), vm.clone()),
+            ("Name".to_string(), image_name.to_string()),
+        ];
+        push_tag_specification(&mut params, 1, "image", &tags);
+        if !contract.is_empty() {
+            push_tag_specification(&mut params, 2, "snapshot", &tags);
+        }
+        let body = self.call_owned("CreateImage", params)?;
         // Extract the new AMI id.
         if let Some(start) = body.find("<imageId>") {
             let after = &body[start + "<imageId>".len()..];
@@ -1110,6 +1318,9 @@ impl CloudOrchestrator for AwsEc2Orchestrator {
             http: self.http.clone(),
             minter: self.minter.clone(),
             credential_source: self.credential_source,
+            deadline: self.deadline,
+            session_deadline: self.session_deadline,
+            requested_at: self.requested_at,
         };
         regional.delete_image(image)
     }
@@ -1373,6 +1584,9 @@ impl AwsEc2Orchestrator {
             tag_volumes,
             image: resolved,
         } = extras;
+        // The contract's tags (AWC-AREQ4), before any EC2 request: the
+        // session they name is minted here.
+        let contract = self.contract_tags()?;
         let launch = self.config.launch.overlay(per_launch);
         // The per-launch disk size (`VmCreateOptions::disk_gb`) is the
         // root volume's size when the launch options name none.
@@ -1438,48 +1652,35 @@ impl AwsEc2Orchestrator {
             ("MinCount".to_string(), "1".to_string()),
             ("MaxCount".to_string(), "1".to_string()),
             ("UserData".to_string(), user_data_b64.clone()),
+        ];
+        // I2 (Durable-Execution-State-and-HA §2): the durable-lease tag map
+        // (`ah-lease-id` + `ah-owner`, from `ah_local_db::lease_tags`) goes on
+        // the instance after the two built-in tags, so the reconciler can
+        // match it back to its lease by tag; then the contract's tags
+        // (AWC-AREQ4). BTreeMap iterates in stable key order, so the wire form
+        // is deterministic (testable).
+        let resource_tags = self.merged_tags(tags, &contract);
+        let mut instance_tags = vec![
+            ("Name".to_string(), name.clone()),
             (
-                "TagSpecification.1.ResourceType".to_string(),
-                "instance".to_string(),
-            ),
-            (
-                "TagSpecification.1.Tag.1.Key".to_string(),
-                "Name".to_string(),
-            ),
-            ("TagSpecification.1.Tag.1.Value".to_string(), name.clone()),
-            (
-                "TagSpecification.1.Tag.2.Key".to_string(),
                 "ah-vm-id".to_string(),
-            ),
-            (
-                "TagSpecification.1.Tag.2.Value".to_string(),
                 ah_vm_id.clone().unwrap_or_else(|| name.clone()),
             ),
         ];
-        // I2 (Durable-Execution-State-and-HA §2): stamp the durable-lease
-        // tag map (`ah-lease-id` + `ah-owner`, from `ah_local_db::lease_tags`)
-        // onto the RunInstances TagSpecifications so the reconciler can match
-        // this instance back to its lease by tag. These continue the same
-        // `TagSpecification.1` instance ResourceType, numbered after the two
-        // built-in tags above. BTreeMap iterates in stable key order, so the
-        // wire form is deterministic (testable).
-        for (i, (k, v)) in tags.iter().enumerate() {
-            let n = i + 3;
-            params.push((format!("TagSpecification.1.Tag.{n}.Key"), k.clone()));
-            params.push((format!("TagSpecification.1.Tag.{n}.Value"), v.clone()));
-        }
+        instance_tags.extend(resource_tags.iter().cloned());
+        push_tag_specification(&mut params, 1, "instance", &instance_tags);
         // The volumes carry the same tags (minus the instance-only `Name`), so
         // a volume left behind by a failed termination is attributable too.
-        if tag_volumes {
-            params.push((
-                "TagSpecification.2.ResourceType".to_string(),
-                "volume".to_string(),
-            ));
-            for (i, (k, v)) in tags.iter().enumerate() {
-                let n = i + 1;
-                params.push((format!("TagSpecification.2.Tag.{n}.Key"), k.clone()));
-                params.push((format!("TagSpecification.2.Tag.{n}.Value"), v.clone()));
-            }
+        // Under the contract every resource the call creates is tagged in it:
+        // the volumes and the network interface as well (AWC-AREQ4; the
+        // provisioner's policy requires the tags on each).
+        let mut next = 2;
+        if tag_volumes || !contract.is_empty() {
+            push_tag_specification(&mut params, next, "volume", &resource_tags);
+            next += 1;
+        }
+        if !contract.is_empty() {
+            push_tag_specification(&mut params, next, "network-interface", &resource_tags);
         }
         if terminate_on_guest_shutdown {
             params.push((

@@ -23,7 +23,11 @@
 //! * a host with no sessions (one empty lookup, all zero);
 //! * a host whose sessions are all held, and one whose sessions none are;
 //! * a server that cannot be reached: a non-zero exit, a message that says
-//!   so, and no report on stdout.
+//!   so, and no report on stdout;
+//! * a server whose held-lookup limit is lower than the lookups the count
+//!   needs: the count waits out the `429` answers, logging each wait, and
+//!   reports the same complete answer (§3 "Request limits of the import
+//!   routes").
 //!
 //! # Mocks and fault injection
 //!
@@ -32,7 +36,10 @@
 //! ends the run with `SIGKILL` once one append was acknowledged), leaves a
 //! registration whose upload never finished, at a deterministic point. The
 //! refused upload is a real refusal: a working directory longer than the
-//! registration accepts (`400`). All transcripts are synthetic.
+//! registration accepts (`400`). The pacing test lowers the server's import
+//! limits to a 2-second window (`ServerConfig::session_import_rate_limit`) so
+//! it does not wait minutes; the limiter itself is the production code. All
+//! transcripts are synthetic.
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
@@ -48,7 +55,8 @@ use std::time::{Duration, SystemTime};
 use ah_local_db::{ChatHistoryKeySource, ChatHistoryResult, SymmetricKey};
 use ah_process_output::ReliableOutput;
 use ah_rest_server::{
-    DeploymentMode, Server, ServerConfig, dependencies::DefaultServerDependencies,
+    DeploymentMode, Server, ServerConfig, config::SessionImportRateLimitConfig,
+    dependencies::DefaultServerDependencies,
 };
 use failure_log::FailureLog;
 use reqwest::Client;
@@ -90,6 +98,12 @@ impl TestServer {
     /// A real single-user server on a SQLite file and a recordings directory,
     /// authenticated with [`OWNER_KEY`].
     async fn start() -> Self {
+        Self::start_with(SessionImportRateLimitConfig::default()).await
+    }
+
+    /// [`Self::start`] with the import routes' per-credential limits `limits`
+    /// (the pacing test lowers them to a short window).
+    async fn start_with(limits: SessionImportRateLimitConfig) -> Self {
         let tmp = TempDir::new().expect("server dir");
         let recordings_dir = tmp.path().join("recordings");
         std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
@@ -102,6 +116,7 @@ impl TestServer {
             deployment_mode: DeploymentMode::SingleUser,
             api_key: Some(OWNER_KEY.to_string()),
             api_keys: Some(HashMap::new()),
+            session_import_rate_limit: limits,
             ..Default::default()
         };
         let deps = DefaultServerDependencies::new_read_only(config.clone())
@@ -594,5 +609,64 @@ async fn an_unreachable_server_fails_the_count_without_a_report() {
     assert!(
         stderr.contains("the server did not answer the held lookup"),
         "{stderr}"
+    );
+}
+
+/// The server admits two held lookups per 2-second window here; a count of
+/// five sessions in batches of one needs five, so it waits out the `429`
+/// answers, logs each wait, and still reports every session held.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_count_paces_its_lookups_to_the_servers_limit() {
+    let mut log = FailureLog::new(SUITE, "paced_lookups");
+    let server = TestServer::start_with(SessionImportRateLimitConfig {
+        held_per_window: 2,
+        register_per_window: 120,
+        window: Duration::from_secs(2),
+        ..SessionImportRateLimitConfig::default()
+    })
+    .await;
+    let host = Host::new();
+    host.configure(&server.base_url);
+    for id in [CURRENT, APPENDED, UNFINISHED, REFUSED, NEVER] {
+        host.claude(id, CWD, 1);
+    }
+    host.upload(&mut log).await;
+
+    let started = std::time::Instant::now();
+    let output = host
+        .run(
+            &mut log,
+            &[
+                "session",
+                "import",
+                "--count",
+                "--server",
+                "test",
+                "--format",
+                "json",
+                "--batch-size",
+                "1",
+            ],
+            &[("RUST_LOG", "info")],
+        )
+        .await;
+    let elapsed = started.elapsed();
+    assert!(
+        output.status.success(),
+        "a paced count succeeds; log {}",
+        log.path().display()
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("the report is JSON");
+    log.note(&format!("paced count ({elapsed:?}): {report:#}"));
+    assert_eq!(report["requests"], 5, "{report:#}");
+    assert_eq!(counts(&report, "/totals"), (5, 5, 0, 0, 0), "{report:#}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the server limits the held lookup; waiting"),
+        "every wait is logged: {stderr}"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(2),
+        "five lookups at two per two seconds were paced: {elapsed:?}"
     );
 }

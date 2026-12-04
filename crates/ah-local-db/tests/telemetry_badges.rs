@@ -6,7 +6,9 @@
 //! `20261107000400_telemetry_badge_orgs` and
 //! `20261113000300_telemetry_badge_message_digest`): the settings store, the
 //! per-user deduplication ledger, the materialized rollup, the organization
-//! opt-out, the organization each ledger row is counted under, each row's
+//! opt-out, the per-organization observations behind each ledger row and the
+//! organization a row counts under (migration
+//! `20261204000200_telemetry_badge_org_observations`), each row's
 //! message digest (and the message rule read over the stored rows), and the
 //! sessions a badge owner owns (the local owner of a single-user
 //! installation included) and the owner of one session, which the ledger
@@ -39,17 +41,12 @@ use ah_local_db::{
 };
 use test_log::TestLog;
 
-/// No organization is excluded: every observation of the single-tenant
-/// scenarios below is the default organization's.
-static NO_EXCLUSIONS: std::sync::LazyLock<BadgeOrgExclusions> =
-    std::sync::LazyLock::new(BadgeOrgExclusions::default);
-
-/// `user` observing in the default organization, nothing excluded.
+/// `user` observing in the default organization, as every observation of
+/// the single-tenant scenarios below is.
 fn by(user: &str) -> BadgeObserver<'_> {
     BadgeObserver {
         user_id: user,
         org_id: DEFAULT_TENANT_ID,
-        exclusions: &NO_EXCLUSIONS,
     }
 }
 
@@ -1170,162 +1167,41 @@ async fn owned_request_events(log: &mut TestLog, db: &Database) {
     );
 }
 
-/// Each ledger row records the organization it is counted under. A row
-/// whose organization no longer feeds the badge (opted out or hidden), or
-/// that an older build wrote without one, moves to the organization of the
-/// next feeding session that observes it; a row only an excluded
-/// organization observed keeps that organization.
+/// Beside each ledger row the ledger keeps one observation per observing
+/// organization, and a materialization counts the row under the earliest
+/// observation of an organization that feeds the badge, with that
+/// observation's time and line counts (§2 "Organization of a row", badge
+/// milestone M8). The choice follows the exclusions passed to the read, with
+/// no further observation: an excluded organization's row comes back when it
+/// is included again. A row only excluded organizations observed is left
+/// out. An observation joins the row of a rebased form by its patch id, also
+/// when the patch id reached the commit id only through another
+/// organization's observation. A row an older build wrote without
+/// observations counts under its own organization; one without an
+/// organization counts once an organization observes it.
 async fn ledger_organizations(log: &mut TestLog, db: &Database) {
     let ledger = BadgeLedgerStore::new(db.pool());
     let alice = user();
-    let org_a = uuid::Uuid::new_v4().to_string();
-    let org_b = uuid::Uuid::new_v4().to_string();
+    let (org_a, org_b, org_c, org_d) = (
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    );
     let none = BadgeOrgExclusions::default();
     let a_excluded = BadgeOrgExclusions::new([org_a.as_str()], []);
-    let record =
-        |org: &str, exclusions: &BadgeOrgExclusions, observation: BadgeCommitObservation| {
-            let alice = alice.clone();
-            let org = org.to_string();
-            let exclusions = exclusions.clone();
-            async move {
-                BadgeLedgerStore::new(db.pool())
-                    .record_commit(
-                        &BadgeObserver {
-                            user_id: &alice,
-                            org_id: &org,
-                            exclusions: &exclusions,
-                        },
-                        &observation,
-                    )
-                    .await
-                    .unwrap()
-            }
-        };
-    // Commit 1 seen in org A, then (A since hidden) in org B: B takes it.
-    // Commit 2 seen only in org A: stays A's. Commit 3 seen in A then in B
-    // while A still feeds: stays A's (the first observer's).
-    record(
-        &org_a,
-        &none,
-        commit("s1", 'a', '1', Some('1'), (1, 0), 100),
-    )
-    .await;
-    record(
-        &org_a,
-        &none,
-        commit("s1", 'a', '2', Some('2'), (1, 0), 100),
-    )
-    .await;
-    record(
-        &org_a,
-        &none,
-        commit("s1", 'a', '3', Some('3'), (1, 0), 100),
-    )
-    .await;
-    record(
-        &org_b,
-        &none,
-        commit("s2", 'a', '3', Some('3'), (1, 0), 200),
-    )
-    .await;
-    record(
-        &org_b,
-        &a_excluded,
-        commit("s3", 'a', '1', Some('1'), (1, 0), 300),
-    )
-    .await;
-    // A rebase (same change, new id) observed in B also takes the row over.
-    record(
-        &org_a,
-        &none,
-        commit("s1", 'b', '4', Some('4'), (1, 0), 100),
-    )
-    .await;
-    record(
-        &org_b,
-        &a_excluded,
-        commit("s3", 'b', '5', Some('4'), (1, 0), 300),
-    )
-    .await;
-
-    let rows = ledger.commits(&alice).await.unwrap();
-    log.record(format!("organizations: {rows:#?}"));
-    let org_of = |repo: char, id: char| {
-        rows.iter()
-            .find(|row| row.repo_fingerprint == hex(repo) && row.commit_sha == sha(id))
-            .unwrap_or_else(|| panic!("row {repo}/{id}"))
-            .org_id
-            .clone()
-    };
-    assert_eq!(
-        org_of('a', '1'),
-        Some(org_b.clone()),
-        "taken over by the feeding org"
-    );
-    assert_eq!(
-        org_of('a', '2'),
-        Some(org_a.clone()),
-        "only the excluded org saw it"
-    );
-    assert_eq!(
-        org_of('a', '3'),
-        Some(org_a.clone()),
-        "the first observer keeps it"
-    );
-    assert_eq!(org_of('b', '5'), Some(org_b.clone()), "the rebase moved it");
-
-    // A row an older build wrote has no organization; the next observation
-    // gives it the observer's.
-    let sql = ah_local_db::dialect::portable(
-        db.pool(),
-        "UPDATE badge_attributed_commits SET org_id = NULL \
-         WHERE user_id = ? AND commit_sha = ?",
-    )
-    .await
-    .unwrap();
-    sqlx::query(&sql).bind(&alice).bind(sha('2')).execute(db.pool()).await.unwrap();
-    assert_eq!(
-        ledger
-            .commits(&alice)
-            .await
-            .unwrap()
-            .iter()
-            .find(|r| r.commit_sha == sha('2'))
-            .unwrap()
-            .org_id,
-        None
-    );
-    record(
-        &org_b,
-        &none,
-        commit("s4", 'a', '2', Some('2'), (1, 0), 400),
-    )
-    .await;
-    assert_eq!(
-        ledger
-            .commits(&alice)
-            .await
-            .unwrap()
-            .iter()
-            .find(|r| r.commit_sha == sha('2'))
-            .unwrap()
-            .org_id,
-        Some(org_b.clone())
-    );
-
-    // Requests: opened in A, merged in B after A was hidden: B's; an update
-    // alone in B while A still feeds leaves it A's.
-    let request_by = |org: &str, exclusions: &BadgeOrgExclusions, observation| {
+    let b_excluded = BadgeOrgExclusions::new([], [org_b.as_str()]);
+    let excluding =
+        |orgs: &[&String]| BadgeOrgExclusions::new(orgs.iter().map(|org| org.as_str()), []);
+    let record = |org: &str, observation: BadgeCommitObservation| {
         let alice = alice.clone();
         let org = org.to_string();
-        let exclusions = exclusions.clone();
         async move {
             BadgeLedgerStore::new(db.pool())
-                .record_pull_request(
+                .record_commit(
                     &BadgeObserver {
                         user_id: &alice,
                         org_id: &org,
-                        exclusions: &exclusions,
                     },
                     &observation,
                 )
@@ -1333,88 +1209,197 @@ async fn ledger_organizations(log: &mut TestLog, db: &Database) {
                 .unwrap()
         }
     };
-    use BadgePullRequestAction::{Merged, Opened, Updated};
-    request_by(&org_a, &none, request("s1", 1, Opened, Some('1'), 100)).await;
-    request_by(&org_a, &none, request("s1", 2, Opened, Some('1'), 100)).await;
-    request_by(&org_b, &none, request("s2", 2, Updated, Some('2'), 200)).await;
-    request_by(&org_b, &a_excluded, request("s3", 1, Merged, None, 300)).await;
-    let requests = ledger.pull_requests(&alice).await.unwrap();
-    log.record(format!("request organizations: {requests:#?}"));
-    assert_eq!(requests[0].org_id, Some(org_b.clone()));
-    assert_eq!(requests[0].status, BadgePullRequestStatus::Merged);
-    assert_eq!(requests[1].org_id, Some(org_a.clone()));
-    assert_eq!(requests[1].latest_head_sha, Some(sha('2')));
+    // Commit 1: A at 100 (1 line), then B at 200 (2 lines). Commit 2: A
+    // alone. Commit 4 of repository b: A at 100 (3 lines), then its rebase
+    // 5 in B at 300 (5 lines), which moves the row to 5.
+    record(&org_a, commit("s1", 'a', '1', Some('1'), (1, 0), 100)).await;
+    record(&org_b, commit("s2", 'a', '1', Some('1'), (2, 0), 200)).await;
+    record(&org_a, commit("s1", 'a', '2', Some('2'), (1, 0), 100)).await;
+    record(&org_a, commit("s1", 'b', '4', Some('4'), (3, 0), 100)).await;
+    record(&org_b, commit("s2", 'b', '5', Some('4'), (5, 0), 300)).await;
+    // Commit 6 of repository c: A (at 100, 7 lines) and B (at 150, 8 lines)
+    // observe it before its patch id is known; C observes it with its patch
+    // id at 200 (9 lines); D observes it without its patch id at 250 (11
+    // lines); C's rebase 7 at 300 (10 lines) then moves the row to 7. Each
+    // observation of 6 joins row 7 by the patch id C's observation gave the
+    // id, whether it was recorded before C's or after.
+    record(&org_a, commit("s1", 'c', '6', None, (7, 0), 100)).await;
+    record(&org_b, commit("s2", 'c', '6', None, (8, 0), 150)).await;
+    record(&org_c, commit("s3", 'c', '6', Some('6'), (9, 0), 200)).await;
+    record(&org_d, commit("s4", 'c', '6', None, (11, 0), 250)).await;
+    record(&org_c, commit("s3", 'c', '7', Some('6'), (10, 0), 300)).await;
 
-    // An observation of an excluded organization (a hidden organization's
-    // session recorded at ingest) records a new commit or request under that
-    // organization, and takes no row over: not one counted under another
-    // excluded organization, not one without an organization.
-    let org_c = uuid::Uuid::new_v4().to_string();
-    let a_and_c_excluded = BadgeOrgExclusions::new([org_a.as_str()], [org_c.as_str()]);
-    record(
-        &org_c,
-        &a_and_c_excluded,
-        commit("s5", 'c', '6', Some('6'), (1, 0), 500),
-    )
-    .await;
-    // Commit 2 of repository a is back under no organization.
-    sqlx::query(&sql).bind(&alice).bind(sha('2')).execute(db.pool()).await.unwrap();
-    record(
-        &org_c,
-        &a_and_c_excluded,
-        commit("s5", 'a', '2', Some('2'), (1, 0), 500),
-    )
-    .await;
-    record(
-        &org_c,
-        &a_and_c_excluded,
-        commit("s5", 'a', '3', Some('3'), (1, 0), 500),
-    )
-    .await;
-    let rows = ledger.commits(&alice).await.unwrap();
-    log.record(format!("excluded observer: {rows:#?}"));
-    let org_of = |repo: char, id: char| {
-        rows.iter()
-            .find(|row| row.repo_fingerprint == hex(repo) && row.commit_sha == sha(id))
-            .unwrap_or_else(|| panic!("row {repo}/{id}"))
-            .org_id
-            .clone()
+    // (organization, time, lines added) of each counted row, by its id.
+    let counted = |exclusions: BadgeOrgExclusions| {
+        let alice = alice.clone();
+        async move {
+            let rows = BadgeLedgerStore::new(db.pool())
+                .counted_commits(&alice, &exclusions)
+                .await
+                .unwrap();
+            rows.into_iter()
+                .map(|row| {
+                    (
+                        (row.repo_fingerprint, row.commit_sha),
+                        (row.org_id.unwrap(), row.first_observed_at, row.lines_added),
+                    )
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        }
     };
-    assert_eq!(org_of('c', '6'), Some(org_c.clone()), "new: under C");
-    assert_eq!(org_of('a', '2'), None, "no organization: not taken by C");
+    let key = |repo: char, id: char| (hex(repo), sha(id));
+    let all = counted(none.clone()).await;
+    log.record(format!("counted, nothing excluded: {all:#?}"));
+    assert_eq!(all.len(), 4, "one row per commit: {all:#?}");
+    assert_eq!(all[&key('a', '1')], (org_a.clone(), 100, 1), "the earliest");
+    assert_eq!(all[&key('a', '2')], (org_a.clone(), 100, 1));
     assert_eq!(
-        org_of('a', '3'),
-        Some(org_a.clone()),
-        "under excluded A: not moved to excluded C"
+        all[&key('b', '5')],
+        (org_a.clone(), 100, 3),
+        "A's observation of the original id joins the rebased row by its patch id"
     );
-    request_by(
-        &org_c,
-        &a_and_c_excluded,
-        request("s5", 2, Merged, Some('3'), 500),
-    )
-    .await;
-    request_by(
-        &org_c,
-        &a_and_c_excluded,
-        request("s5", 3, Opened, Some('3'), 500),
-    )
-    .await;
-    let requests = ledger.pull_requests(&alice).await.unwrap();
-    log.record(format!("excluded observer requests: {requests:#?}"));
-    let request_org = |number: u64| {
-        requests
-            .iter()
-            .find(|row| row.pr_number == number)
-            .unwrap_or_else(|| panic!("request {number}"))
-            .org_id
-            .clone()
+    assert_eq!(all[&key('c', '7')], (org_a.clone(), 100, 7));
+    let without_a = counted(a_excluded.clone()).await;
+    log.record(format!("counted, A excluded: {without_a:#?}"));
+    assert_eq!(
+        without_a.len(),
+        3,
+        "commit 2, which only A saw, is left out"
+    );
+    assert_eq!(without_a[&key('a', '1')], (org_b.clone(), 200, 2), "B's");
+    assert_eq!(without_a[&key('b', '5')], (org_b.clone(), 300, 5));
+    assert_eq!(
+        without_a[&key('c', '7')],
+        (org_b.clone(), 150, 8),
+        "B's patch-less observation of 6 gained C's patch id and joins row 7"
+    );
+    assert_eq!(
+        counted(excluding(&[&org_a, &org_b, &org_c])).await[&key('c', '7')],
+        (org_d.clone(), 250, 11),
+        "an observation recorded without the patch id after it was known gains it too"
+    );
+    assert_eq!(
+        counted(none.clone()).await,
+        all,
+        "including A again gives its rows back, with no further observation"
+    );
+    let without_b = counted(b_excluded.clone()).await;
+    assert_eq!(without_b, all, "B was the earliest observer of no row");
+    assert!(
+        counted(excluding(&[&org_a, &org_b, &org_c, &org_d])).await.is_empty(),
+        "no feeding organization observed any row"
+    );
+    // The stored rows keep the organization of their first observation.
+    let stored = ledger.commits(&alice).await.unwrap();
+    assert!(
+        stored.iter().all(|row| row.org_id.as_deref() == Some(org_a.as_str())),
+        "no observation moves a row: {stored:#?}"
+    );
+
+    // An excluded organization's observation is recorded as its own: a new
+    // commit only C (excluded) observed is left out, and counts once C is
+    // included.
+    let c_excluded = excluding(&[&org_c]);
+    record(&org_c, commit("s5", 'd', '8', Some('8'), (4, 0), 500)).await;
+    assert!(!counted(c_excluded.clone()).await.contains_key(&key('d', '8')));
+    assert_eq!(
+        counted(none.clone()).await[&key('d', '8')],
+        (org_c.clone(), 500, 4)
+    );
+
+    // A row an older build wrote: commit 2 without observations counts under
+    // its own organization; without an organization too, it counts nowhere
+    // until an organization observes it.
+    let forget = |sql: &'static str| {
+        let alice = alice.clone();
+        async move {
+            let sql = ah_local_db::dialect::portable(db.pool(), sql).await.unwrap();
+            sqlx::query(&sql).bind(&alice).bind(sha('2')).execute(db.pool()).await.unwrap();
+        }
     };
+    forget("DELETE FROM badge_commit_org_observations WHERE user_id = ? AND commit_sha = ?").await;
     assert_eq!(
-        request_org(2),
-        Some(org_a.clone()),
-        "not moved to excluded C"
+        counted(none.clone()).await[&key('a', '2')],
+        (org_a.clone(), 100, 1),
+        "the row's own organization stands for its observation"
     );
-    assert_eq!(request_org(3), Some(org_c.clone()), "new: under C");
+    assert!(!counted(a_excluded.clone()).await.contains_key(&key('a', '2')));
+    forget(
+        "UPDATE badge_attributed_commits SET org_id = NULL WHERE user_id = ? AND commit_sha = ?",
+    )
+    .await;
+    assert!(!counted(none.clone()).await.contains_key(&key('a', '2')));
+    record(&org_b, commit("s4", 'a', '2', Some('2'), (1, 0), 400)).await;
+    assert_eq!(
+        counted(none.clone()).await[&key('a', '2')],
+        (org_b.clone(), 400, 1)
+    );
+
+    // Requests: 1 opened in A at 100 and updated in B at 200; 2 opened in A
+    // alone; an update of 3, which no session opened, records nothing.
+    let request_by = |org: &str, observation| {
+        let alice = alice.clone();
+        let org = org.to_string();
+        async move {
+            BadgeLedgerStore::new(db.pool())
+                .record_pull_request(
+                    &BadgeObserver {
+                        user_id: &alice,
+                        org_id: &org,
+                    },
+                    &observation,
+                )
+                .await
+                .unwrap()
+        }
+    };
+    use BadgePullRequestAction::{Opened, Updated};
+    request_by(&org_a, request("s1", 1, Opened, Some('1'), 100)).await;
+    request_by(&org_b, request("s2", 1, Updated, Some('2'), 200)).await;
+    request_by(&org_a, request("s1", 2, Opened, Some('1'), 100)).await;
+    assert_eq!(
+        request_by(&org_b, request("s2", 3, Updated, Some('3'), 300)).await,
+        PullRequestLedgerOutcome::Ignored
+    );
+    let requests_under = |exclusions: BadgeOrgExclusions| {
+        let alice = alice.clone();
+        async move {
+            BadgeLedgerStore::new(db.pool())
+                .counted_pull_requests(&alice, &exclusions)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| (row.pr_number, row.org_id.unwrap()))
+                .collect::<Vec<_>>()
+        }
+    };
+    let requests = requests_under(none.clone()).await;
+    log.record(format!("counted requests: {requests:?}"));
+    assert_eq!(requests, vec![(1, org_a.clone()), (2, org_a.clone())]);
+    assert_eq!(
+        requests_under(a_excluded.clone()).await,
+        vec![(1, org_b.clone())],
+        "request 1 counts under B, request 2 (only A's) not at all"
+    );
+    assert_eq!(requests_under(none.clone()).await, requests);
+    let stored = ledger.pull_requests(&alice).await.unwrap();
+    assert_eq!(
+        stored[0].latest_head_sha,
+        Some(sha('2')),
+        "B's update moved the head"
+    );
+    assert_eq!(
+        stored[0].org_id,
+        Some(org_a.clone()),
+        "and not the organization"
+    );
+
+    // Every organization that observed a row is one the ledger can count
+    // under.
+    let orgs = ledger.ledger_org_ids(&alice).await.unwrap();
+    for org in [&org_a, &org_b, &org_c, &org_d] {
+        assert!(orgs.contains(org), "{org} in {orgs:?}");
+    }
 }
 
 /// An organization's opt-out defaults off, round-trips, lists the

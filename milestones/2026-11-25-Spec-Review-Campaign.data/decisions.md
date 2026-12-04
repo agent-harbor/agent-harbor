@@ -387,3 +387,35 @@ turns the new files into review bundles afterwards.
 - 2026-12-04 — Q-1312: acceptance runs refuse an overridden `bb`; developer precedence is unchanged.
 - 2026-12-04 — Q-1313: every number a caption displays must agree with the data; positioned subjects get an exact census.
 - 2026-12-04 — Q-1314 (partial): divergence sampling takes final blocks only; whether anything is keyed on block height is being checked.
+- 2026-12-04 — Q-1314: production samples are pinned by block hash (never height), only final blocks are sampled, and orphaned samples never count as divergent; the rate is divergent / (divergent + matched).
+- 2026-12-04 — Q-1311: a per-object recording refuses processes with uninstrumented atomic sites at record time.
+- 2026-12-04 — Q-1315: the GPUI capture lane waits a bounded time, then escalates and fails as `hung app`.
+- 2026-12-04 — Q-1316: glibc 2.31 is the floor for Agent Harbor's portable tarball and, as a metacraft-dev-guidelines policy, for all distributed Linux software.
+- 2026-12-04 — Q-1317: a new one-host failure counts against the change unless it also fails at the base revision on that host.
+- 2026-12-04 — Q-1314a: a chain is marked debug-down when its divergence rate over 24 h exceeds a configurable threshold (default 10%); any non-zero rate is shown on its info page.
+- 2026-12-04 — Q-1318: the shared-memory consumer parks with a mandatory bound and never busy-polls.
+- 2026-12-04 — Q-1319: nim-shm-queue reservations carry their owner, and a ticket unpublished past a short deadline is skipped and counted (dead or wedged writer).
+- 2026-12-04 — Q-1320: a workspace page's crumb shows that page's workspace.
+- 2026-12-04 — Q-1321: the inbox explanation strip stays in the status bar, as built.
+- 2026-12-04 — Q-1323: operator supply counts the load the eligible people can serve.
+- 2026-12-04 — Q-1324: VCS metrics read only the commit's `.gitattributes` (global and system attributes ignored).
+- 2026-12-04 — Q-1325: Agent Harbor publishes prices in every currency; a bundle's floor is the published price in its currency (no exchange-rate rule).
+- 2026-12-04 — Q-1326: the Partner liability cap counts every commission earned, however settled.
+- 2026-12-04 — Q-1327: commission on a prepaid annual sale is earned a twelfth per month of service.
+- 2026-12-04 — Q-1328: at a Partner's exit customers migrate only by their own choice, via a per-customer token.
+- 2026-12-04 — Q-1322: away-work remedies are verified only by a real fall in the share; other clears are `inconclusive`.
+- 2026-12-04 — Q-1329: the first error of a new aggregation key in an hour is reported at once (after a short random delay).
+- 2026-12-04 — Q-1331: D6 (source posture) stays open; the source-posture pages stay held and `5f0cebc`'s Partner Program text is reverted.
+- 2026-12-04 — Q-1332: the $15 Enterprise tier is bought self-serve; "Talk to us" stays for the custom tier.
+- 2026-12-04 — Q-1333: a stale explicit `X-AH-Team` is refused with 403; only the stored hint falls back.
+- 2026-12-04 — Q-1334: vault audit rows are written through an outbox in the request's own transaction (supersedes the 2026-09-24 ordering for this rule).
+- 2026-12-04 — Q-1330: password sign-in is limited per account and source IP, with a higher per-IP ceiling.
+- 2026-12-04 — Q-1336: background-grant consent rejects obvious errors; every background start re-checks and alerts the grant's owner on failure.
+- 2026-12-04 — Q-1338: a static design review does not end refinement; only a rendered review can.
+- 2026-12-04 — Q-1335: owner quorums scale with the number of owners; a sole owner acts alone with step-up 2FA and a hardware-key break-glass credential.
+- 2026-12-04 — Q-1339: the executor gateway and badge service roles get EXECUTE on the tenant read accessors only.
+- 2026-12-04 — Q-1340: hosted PostgreSQL gets a pg_dump corpus and a three-release rollback test (reverses the 2026-10-25 exclusion).
+- 2026-12-04 — Q-1000: commit 84f7cf69 is kept, approved by the operator.
+- 2026-12-04 — Q-1337: the session's AHR is the notification queue's durable log; the SQLite queue is rebuilt from it.
+- 2026-12-04 — Q-1001: commit 528058d0 is kept, approved by the operator.
+- 2026-12-04 — Q-1008: imported passkeys sign under a hub signing lease (one holder, fencing number), so counters never regress.

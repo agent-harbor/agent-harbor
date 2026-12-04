@@ -4655,6 +4655,8 @@ them identically:
 
   `action` is `created`, `verify`, `unchanged`, `append` or `reimport`. `recording_generation` is the value the upload's `X-AH-Recording-Generation` header names; it starts at 1 and rises with every `append` and `reimport`, each of which supersedes the earlier upload. Response `409 Conflict` for an older `converter_version` than the stored one, or when a concurrent registration of the same session won; `400` for a malformed registration; `403` for a credential that may not register (a user's credential on a multi-tenant server, which accepts only the executor's `session_import` token); `501` without a recordings directory.
 
+  Limited per host: 120 requests a minute per `session_import` token's executor (in its organization); for every other credential, which only a single-user server accepts, 120 a minute per device that the `X-AH-Device-Id` header names (the caller's device id, 64 lowercase hex digits, the same value as the body's `device_id`), and 600 a minute for all of the tenant's devices together. A request without the header counts in one "unknown device" bucket at the per-device limit (and in the 600); a header that is not a device id is `400`. The header is trusted: it protects the server from a looping host, not a hostile one. Past a limit the server answers `429 Too Many Requests` with `Retry-After` (whole seconds until a request is admitted again) before it reads the body or the database. [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow), "Request limits of the import routes", has the decisions, the buckets and the client's pacing.
+
 - `POST /api/v1/sessions/import/held`
 
   Which of the caller's own import keys the server holds, read-only, for `ah session import --count`. The keys are looked up under the caller's origin node, which is derived as the registration derives it. The full contract is [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow), "Which of a host's sessions the server holds". It reads only the import rows and the recording index, never a recording, and writes nothing.
@@ -4691,6 +4693,8 @@ them identically:
   ```
 
   Response `400` for more than 500 keys (`SESSION_IMPORT_HELD_MAX_KEYS`), for a malformed key, or without `device_id` when no `session_import` token authenticates. Response `403` for a credential that may not register (as for the registration).
+
+  Limited as the registration is, in buckets of its own: 12 requests a minute per token's executor or per device (`X-AH-Device-Id`, or the unknown device without it), and 60 a minute for all of a tenant's devices together; past that, `429 Too Many Requests` with `Retry-After`, before the body or the database is read. The recording `append` and `finalize` routes are not limited this way. [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow), "Request limits of the import routes".
 
 - `GET /api/v1/search/sessions?q=<query>&limit=<n>&agent=<agent>&stream=<bool>`
 
@@ -7176,8 +7180,8 @@ delete, branch, switch-os, model, continuations, shares and participants,
 `/approval-requests/{id}/decision`, `/areqs/{key}/approve` and `/reject`, conversation
 dispatch and proposal decisions, inbox claim, endpoint-approval decisions, and every read
 that returns a secret or a credential (credentials, vault, LLM proxy tokens, enrollment
-and bootstrap tokens) or a session's content (files, diffs, logs, recording, account
-handoff, LLM traffic, shares). `ah inbox answer` and `ah inbox approve` (FM-AREQ54, approved 2026-11-26) add no route: both use
+and bootstrap tokens) or a session's content (files, diffs, logs, recording, LLM traffic,
+shares). `ah inbox answer` and `ah inbox approve` (FM-AREQ54, approved 2026-11-26) add no route: both use
 `POST /sessions/{id}/feedback/{request}/respond`, which is on the allowlist with its consent check
 (`permissions` when the request is a held permission gate, else `questions`). An approval request's decision routes stay
 refused to a Manager token (the operator decides them). A token without the claim (the installer's own, an
@@ -8038,23 +8042,6 @@ attachment; filename="session-{id}-recording.json"`,
   - `startTime`: Start time in seconds (default: 0)
   - `endTime`: End time in seconds (default: session duration)
   - `format`: `ahr` answers with the session's `events.ahr` byte for byte instead (`Content-Type: application/vnd.ah.ahr`, `X-AH-Recording-Format: ahr`, `Content-Disposition: attachment; filename="session-{id}.ahr"`), read after flushing the session's AHR writer so it ends at a block boundary; `startTime` and `endTime` do not apply. It is what `ah session resume {id} --agent …` resumes from ([Fleet-Session-Archive.md §5](../Fleet-Session-Archive.md#5-resume)). `404` names the session when it is not the tenant's, and says so when it has no recording; any other value is `400`. An enrolled executor's recording-upload token (`Authorization: AhRecordingToken`) is admitted here only with exactly `format=ahr`, and only for the session that the continuation the token names continues, while that continuation is placed on the token's executor and its run has not ended (`403` otherwise): the download an executor makes to resume an archived session on behalf of `POST /api/v1/sessions/{id}/continuations/launch`.
-
-- `GET /api/v1/sessions/{id}/account-handoff` → The session's account handoff: the `SwitchOsAccountHandoff` a leadership migration carries ([Session-Leadership-Migration.md](../Session-Leadership-Migration.md) § Migration Flow, step 6), built by the same server code from the session's record. A seed whose parent is on this server reads it beside the parent's AHR and inherits its account and history exposure ([Persistent-Agents.md](../Persistent-Agents.md#seeding-a-session), "A seeded parent's history exposure").
-
-  Response `200 OK` (every field may be absent: a session with no bound account and no history exposure answers `{}`):
-
-  ```json
-  {
-    "associated_account": "work",
-    "associated_provider": "anthropic",
-    "effective_allowed_providers": ["anthropic"],
-    "effective_allowed_accounts": ["work"],
-    "history_exposed_repositories": ["repo-a"],
-    "governing_data_sources": [{ "source": "directory:finance", "allowed_accounts": ["work"] }]
-  }
-  ```
-
-  It is authorized as `GET /api/v1/sessions/{id}/recording?format=ahr` is: `404` names the session when it is not the tenant's, a Manager token is refused (`403`), and an executor's recording-upload token is not admitted. The session view and the AHR format do not change.
 
 The canonical file-content path is
 `GET /api/v1/sessions/{id}/files/content/{filePath}` as documented in
