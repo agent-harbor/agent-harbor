@@ -261,7 +261,7 @@ capture or the agent's recorded session, never only on the written file).
 
 *** Verification
 - test_name: sac_m7_effort_mapping_per_agent
-  description: each effort level reaches each agent's native flag or setting with the documented mapping (max -> xhigh for Codex, -> ultra for Muse)
+  description: each effort level reaches each agent's native flag or setting with the documented mapping in Session-Settings.md (max native for Codex and Muse, via --effort for Claude Code; a level the model lacks clamps down and is reported partial)
   status: pending
 - test_name: sac_m7_env_refuses_launcher_owned_names
   description: setting a proxy or credential variable the launcher owns fails validation naming the launcher
