@@ -5360,6 +5360,12 @@ test-verify-electron-linux-staging:
 test-release-cli-build-bins:
     @python3 -I "{{root-dir}}/tests/release_cli_build_bins_test.py"
 
+# A commit hash is never a package version, even one made only of digits: nFPM
+# rewrites such a version but not the relations that cite it (release dry run
+# 46298029534: agent-harbor could not be installed).
+test-package-version-hash:
+    @python3 -I "{{root-dir}}/tests/package_version_hash_test.py"
+
 # ah-cli names no Unix-only ah-server module unguarded: that breaks the Windows
 # build only after hours of compiling (release dry run 45768959783).
 test-ah-cli-unix-only-server-modules:
