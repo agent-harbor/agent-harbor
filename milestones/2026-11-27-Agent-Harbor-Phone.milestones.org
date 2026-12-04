@@ -234,7 +234,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Phone-PWA.md § The Terminal App: the approved paragraph applied; the operator's further points (Kotlin with no WebView in the audio path, a configurable hub, the charger and its alerts) approved
+    - [X] Phone-PWA.md § The Terminal App: the approved paragraph applied; the operator's further points (Kotlin with no WebView in the audio path, a configurable hub, the charger and its alerts) approved (the points approved 2026-12-04 by ZK)
     - [x] A Kotlin app: Device Owner admin receiver, the persistent Home activity, Lock Task, stay-on-while-plugged-in, the update window, the battery exemption, =DISALLOW_SAFE_BOOT= and =DISALLOW_FACTORY_RESET=
     - [ ] The microphone foreground service started from the visible Home activity (built: it starts while Home is visible, then the screen goes off); the VAD, the rolling buffer and the spotter of Voice-Apps § The Trigger Pipeline
     - [ ] Pairing with a hub given by URL (Voice-Apps § Pairing); the hub is configurable
