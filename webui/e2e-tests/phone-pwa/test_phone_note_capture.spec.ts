@@ -145,6 +145,16 @@ async function recordNote(page: Page) {
   await expect(page.getByTestId('new-note-noted')).toHaveText('Noted');
 }
 
+/**
+ * Waits until the capture page itself is drawn. `data-hydrated` is set when
+ * the app's root mounts, before the router has fetched the route's own code
+ * (`/notes/new`'s chunk and the `(app)` layout's); going offline in between
+ * fails those imports, and the app shows its "newer version" page instead.
+ */
+async function captureReady(page: Page): Promise<void> {
+  await expect(page.getByTestId('new-note-record')).toBeVisible({ timeout: 120_000 });
+}
+
 test('phn_m4_note_capture_e2e', async ({ browserName }) => {
   test.skip(browserName !== 'chromium', 'WebKit has no fake microphone that reads a file');
   const log = new TestLog('phn_m4_note_capture_e2e', 'phone-pwa');
@@ -175,6 +185,7 @@ test('phn_m4_note_capture_e2e', async ({ browserName }) => {
     const pending = () => pendingNotes(page);
 
     // Offline: the note is recorded and kept on the phone.
+    await captureReady(page);
     await context.setOffline(true);
     await recordNote(page);
     expect(await pending()).toBe(1);
@@ -305,6 +316,7 @@ test('phn_m1_worker_note_upload_e2e', async ({ browserName }) => {
       .toBe(true);
 
     // Offline, the upload keeps the note and asks the worker for a sync.
+    await captureReady(page);
     await context.setOffline(true);
     await recordNote(page);
     expect(await pendingNotes(page)).toBe(1);
@@ -400,6 +412,7 @@ test('phn_m4_note_queue_write_failure', async ({ browserName }) => {
         .length as number;
 
     // Control: with a working queue, a note recorded offline is Noted and queued.
+    await captureReady(page);
     await context.setOffline(true);
     await recordNote(page);
     expect(await pendingNotes(page)).toBe(1);
