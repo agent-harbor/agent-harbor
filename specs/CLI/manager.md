@@ -245,7 +245,7 @@ baseline. Once S's state directory is gone, or a fork of it fails to launch,
 the server lets S go and events run on its own baseline again. ☐ Journal
 entries written after the seed are not fed to an adopted S:
 an event's fork sees the standing state and the uncommitted entries, and a
-relaunch re-seeds. ☐ The route is not yet in the published OpenAPI document.
+relaunch re-seeds. ☐ The route is not yet in the published OpenAPI document. ☐ An S whose state directory survives after the operator has left it stays adopted: the registration's control connection closes once it is answered, so the server cannot tell, and events go on forking a baseline nobody is attached to until a later registration or a restart (FM14 review, 2026-11-26). The fix proposed: the command leaves a small child holding the control connection before it attaches the terminal, and the server lets S go when that connection's credential is revoked.
 
 ### ah manager journal
 

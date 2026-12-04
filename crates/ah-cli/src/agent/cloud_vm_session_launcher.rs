@@ -722,6 +722,19 @@ impl CloudVmSessionLauncher {
         let base_image = spec.base_image.clone().unwrap_or_else(|| "default".to_string());
         let launch_lease = lease_id.clone();
         let session_id = spec.session_id.clone();
+        // The session's lifetime deadline (not a requested one): an AWS
+        // launch tags what it creates with it, clamped to
+        // `limits.max_deadline` (`aws_adapter_for_launch`).
+        let deadline = spec
+            .session_deadline_unix
+            .map(|unix| {
+                chrono::DateTime::<chrono::Utc>::from_timestamp(unix, 0).ok_or_else(|| {
+                    CloudLaunchError::Substrate(ah_vm::VmError::OperationFailed(format!(
+                        "the session's deadline {unix} is not a valid time"
+                    )))
+                })
+            })
+            .transpose()?;
         let vm_id = tokio::task::spawn_blocking(move || {
             // A shared AWS adapter mints this launch its own session, named
             // after its session and narrowed to its run (AWC-AREQ2).
@@ -730,6 +743,7 @@ impl CloudVmSessionLauncher {
                     aws,
                     &launch_lease,
                     session_id.as_deref(),
+                    deadline,
                 )?,
                 None => None,
             };
@@ -1431,10 +1445,17 @@ pub fn aws_ec2_config_from(
         table.get("credential").unwrap_or(&serde_json::Value::Null),
     )
     .map_err(|e| anyhow::anyhow!("invalid AWS credential configuration: {e}"))?;
+    // `[cloud.aws.limits]`: the limits `ah` enforces itself (AWC-AREQ5 L5),
+    // `limits.max_deadline` among them.
+    let limits = ah_cloud_vm::aws_tags::AwsLimits::from_config_table(
+        table.get("limits").unwrap_or(&serde_json::Value::Null),
+    )
+    .map_err(|e| anyhow::anyhow!("invalid AWS limits configuration: {e}"))?;
     Ok(ah_cloud_vm::aws::AwsEc2Config {
         endpoint_override: endpoint.filter(|ep| !ep.trim().is_empty()),
         launch,
         credential,
+        limits,
         ..ah_cloud_vm::aws::AwsEc2Config::default()
     })
 }
@@ -1449,11 +1470,14 @@ pub fn aws_ec2_config_from(
 /// With no `[cloud.aws.credential]` table the compatibility rule of
 /// `credential.source` applies (the manager's decision of 2026-11-27,
 /// `specs/Cloud-VM-AWS-Account-Contract.md` "Configuration"): when the vault
-/// holds the credential `credential.vault-name` names (by default
-/// `aws-provisioner`), the contract's default `vault-static-key` is used and
-/// the vault must unlock as above; only when it holds none (or this device
-/// has no vault) does the legacy chain run, logged as
-/// `legacy-ambient (not contract-conformant)`.
+/// may hold a credential of kind `aws-provisioner` (it holds a service
+/// credential under the `aws` service, whatever its name), the vault must
+/// unlock as above and the adapter finds the credential by its kind
+/// (`ah_cloud_vm::aws_provisioner::find_provisioner_credential`): the
+/// contract's default `vault-static-key` with the only one, an error naming
+/// them with several, the legacy chain with none. Only when the vault holds
+/// no such credential (or this device has no vault) does the legacy chain run
+/// without unlocking, logged as `legacy-ambient (not contract-conformant)`.
 pub fn aws_ec2_orchestrator(
     config: ah_cloud_vm::aws::AwsEc2Config,
 ) -> anyhow::Result<ah_cloud_vm::aws::AwsEc2Orchestrator> {
@@ -1493,13 +1517,11 @@ pub fn aws_ec2_orchestrator(
     let mut vault = ah_vault::Vault::open(&dir);
     if contract_default {
         // Read from the object ids, so a locked vault answers too: a vault
-        // that holds the credential must then unlock, never be bypassed.
+        // that may hold the credential must then unlock, never be bypassed.
+        // The kind is sealed, so the adapter decides by kind once unlocked.
         let holds = vault.is_initialized()
-            && ah_cloud_vm::aws_provisioner::vault_holds_credential(
-                &vault,
-                &config.credential.vault_name,
-            )
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            && ah_cloud_vm::aws_provisioner::vault_may_hold_provisioner_credential(&vault)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
         if !holds {
             return without_vault(config);
         }
@@ -1520,9 +1542,9 @@ pub fn aws_ec2_orchestrator(
     )?;
     if unlocked.is_none() {
         anyhow::bail!(
-            "the vault holds the `{}` AWS credential and is locked, and a launch cannot prompt: \
-             provide AH_VAULT_PASSPHRASE, the systemd credential or an OS keystore unlock method",
-            config.credential.vault_name
+            "the vault holds the aws-provisioner credential and is locked, and a launch cannot \
+             prompt: provide AH_VAULT_PASSPHRASE, the systemd credential or an OS keystore unlock \
+             method"
         );
     }
     let store = std::sync::Arc::new(ah_cloud_vm::aws_provisioner::VaultProvisionerStore::new(
@@ -1902,6 +1924,13 @@ impl VmSessionLauncher for DaemonCloudVmSessionLauncher {
         VmSessionLauncher::reserve_instance_lease(launcher.as_ref(), spec).await
     }
 
+    /// An orchestrator that cannot be resolved admits any deadline here: the
+    /// launch that follows fails on it.
+    async fn max_instance_deadline(&self, spec: &VmLaunchSpec) -> Option<std::time::Duration> {
+        let launcher = self.launcher_for(spec).await.ok()?;
+        VmSessionLauncher::max_instance_deadline(launcher.as_ref(), spec).await
+    }
+
     async fn on_enrolled(
         &self,
         spec: &VmLaunchSpec,
@@ -1959,6 +1988,19 @@ impl VmSessionLauncher for CloudVmSessionLauncher {
                 spec.vm_orchestrator, spec.vm_name
             )
         })
+    }
+
+    /// An AWS adapter that mints contract sessions admits no deadline later
+    /// than the request plus its `limits.max_deadline` (AWC-AREQ5 L5), so the
+    /// handler clamps the session's deadline to that before the lease and the
+    /// token are recorded. Every other orchestrator, and an AWS adapter on the
+    /// legacy chain, has no such limit.
+    async fn max_instance_deadline(&self, spec: &VmLaunchSpec) -> Option<std::time::Duration> {
+        let _ = spec;
+        self.orchestrator
+            .as_aws_ec2()
+            .filter(|aws| aws.mints_sessions())
+            .map(ah_cloud_vm::aws::AwsEc2Orchestrator::max_deadline)
     }
 
     /// §5 step 3: drive the durable lease to `running` once the handler

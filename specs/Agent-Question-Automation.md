@@ -1,7 +1,7 @@
 ---
 title: Agent Question Automation & Test Design
 status: Draft
-last_updated: 2026-11-24
+last_updated: 2026-12-03
 ---
 
 # Agent Question Automation & Test Design
@@ -108,6 +108,15 @@ a recognizer for every genuinely supported agent) is planned in **M13**. See als
 capability model (§"Fixture-Grounded Capability Registry & Validity" and §"The transport dimension
 — declared ≠ reachable (M11)") and the M4 park/release machinery (§"Synchronous Blocking Questions
 vs. Async Feedback Requests") that M12 reuses.
+
+### Gap 3 — the browser does not get every prompt whole, and cannot approve a safety prompt
+
+Measured 2026-12-03 in [Agent-Prompt-Parity.md](Agent-Prompt-Parity.md), against the operator's
+requirement that is [AQA-AREQ4](#aqa-areq4): of the 16 supported agents' prompts, questions reach
+the browser as labels only; three agents' permission dialogs arrive as a bare yes/no; a safety
+prompt cannot be answered from the browser at all; plan approvals and login dialogs are
+recognized for no agent; and the answer route reports a delivery as accepted before the agent
+took it.
 
 ### What IS delivered (so the credit is honest too)
 
@@ -321,7 +330,7 @@ The answer reaches the held question by the route that parked it:
 A person's answer to a held question takes the same route as the Manager's, with the person as
 the deliverer: a feedback request through the feedback table, a native TUI question through the
 session's recorder as `DeliverQuestionAnswer`
-([AQA-AREQ1](#aqa-areq1) – [AQA-AREQ3](#aqa-areq3), ☐ proposed).
+([AQA-AREQ1](#aqa-areq1) – [AQA-AREQ4](#aqa-areq4), ☐ proposed).
 
 <a id="answering-a-permission-gate"></a>
 
@@ -755,6 +764,81 @@ reason: "no_recorder", message: "…" }` rejects with that reason and message; o
 rest-client shows the server's message and stays answerable), and
 `webui/app/src/pages/home/__tests__/home-gaps.test.tsx` (the strip row shows the reason and
 keeps the question).
+
+<a id="aqa-areq4"></a>
+
+### AQA-AREQ4: Every prompt a terminal agent shows reaches the browser whole, and any of its options can be submitted from there
+
+☐ Proposed (2026-12-03). Operator requirement (2026-12-03), verbatim: "The browser should be
+able to recreate any prompt or dialog displayed by the terminal agent and we should be able to
+reliably submit the choice made in the browser. THis needs to be true for all third-party agent
+harnesses"
+
+Stated as an outcome: a person at the browser sees each prompt or dialog a supported agent shows
+in its terminal as the agent shows it, and can give any answer the terminal would take, with the
+same effect. The supported agents are the `AgentSoftware` variants with a direct launcher; the
+prompts are its questions, permission (tool-approval) dialogs, safety prompts, plan approvals,
+and login and other dialogs. Where each agent stands is measured in
+[Agent-Prompt-Parity.md](Agent-Prompt-Parity.md).
+
+- **Whole.** The prompt reaches the browser as one `agent_question` event
+  ([REST-Service/API.md § The held prompt](REST-Service/API.md#the-held-prompt)) with its full
+  content: the agent's heading, its text, the command it guards, the danger a safety prompt
+  names, the step of a questionnaire, and every option the agent offers, in the agent's order and
+  wording, with each option's description, preview, key, and whether it takes typed text. One
+  shape carries every kind and every agent; there are no per-agent variants.
+- **Any option.** The browser can submit any of those options, the approving ones included: a
+  permission gate's "allow always", and a safety prompt's "Yes". Each option has a stable id
+  (the agent's own, else `opt-<n>` in the agent's order), and an answer names it
+  (`{ "optionIds": ["opt-1"] }`, with `text` for an option that takes typed text). A person's
+  approval of a safety prompt is that person's decision: it is delivered as the person chose,
+  and it does not go through the safety-prompt gate, which decides only when Agent Harbor
+  answers by itself ([Agent-Safety-Prompts.md § Auto-accepting safety prompts](Agent-Safety-Prompts.md#auto-accepting-safety-prompts)).
+  The exec-time veto still judges the command when it runs
+  ([Agent-Safety-Prompts.md § Exec-time veto](Agent-Safety-Prompts.md#exec-time-veto)), and the
+  approval is logged with the command and the person, as the gate's acceptances are.
+- **Taken or refused.** Each submission is confirmed as taken, or refused with a reason
+  ([AQA-AREQ2](#aqa-areq2)): taken once the agent's screen showed the answer land, refused when
+  it did not, never "accepted" because a frame was written.
+- **The terminal first.** An answer given at the terminal first closes the browser's copy: the
+  card stops taking answers, and an answer sent after it is refused as `question_not_held`.
+- **Never a false success.** A failed delivery is never shown as success: the card says "sent"
+  until the agent's confirmation arrives and "answered" only then, and shows a refusal's message
+  (AQA-AREQ3).
+- **A step that only confirms the browser's answer** (Claude Code's "Review your answers",
+  ZCode's "Review answers") is submitted with that answer, not shown as a second prompt.
+
+**The browser's card.** One card draws every kind from that shape: `AgentQuestionCard`, the
+inline question card (WebUI-Task-Details-Page.md, the activity feed). It shows the heading and
+step, the danger line of a safety prompt, the agent's text, and the guarded command drawn as
+every command is (`CommandLine`). A question keeps its radio or checkbox list, with descriptions
+and the preview of the chosen option, and a text field for an option that takes typed text. A
+guarded prompt (a permission gate, a safety prompt, a confirmation that carries the agent's
+options) offers the agent's own options as buttons, one action each, never a generic Approve /
+Reject.
+
+**A safety prompt's approving option takes a deliberate action.** Choosing it does not answer.
+It opens a confirmation in the card that shows the exact command again, with **Keep it stopped**
+and **⟨label⟩, run it**. Focus moves to **Keep it stopped**, and focus never lands on an approving
+button by itself, so Enter cannot approve. The refusing option answers in one action. The
+confirmation uses the danger colours without a side stripe (no left-border highlight), the
+`focus-ring` utility, and transitions at `duration-base`, which follow `ui.motion`.
+
+Built in the WebUI (2026-12-03, branch `ux-prompt-parity`): the shape in js-libs/rest-client,
+the card, the stand-in of captured prompts and its stories. ☐ Not built: the recorder filling the
+shape, a parked safety prompt taking a person's answer, and the confirmation; each is a line of
+the handover list (Agent-Prompt-Parity.md and ~/ah/ux-prompt-parity-handover.md).
+
+Observed by: per supported agent, a native-TUI E2E in
+`tests/e2e-tests/acp-client-runs-scenario` (milestone [M14](../milestones/Agent-Question-Automation.milestones.org))
+that drives the real agent to each prompt kind it has, checks the `agent_question` against the
+capture (every option, in order and wording), answers it over
+`POST /api/v1/sessions/{id}/feedback/{request}/respond` once with an approving option and once
+with a refusing one, and sees the response say `accepted: true` only after the agent took the
+answer; plus an answer given at the terminal first, after which the route answers
+`question_not_held`. In the WebUI:
+`webui/app/src/components/task-details/cards/__tests__/AgentPromptCard.test.tsx` and
+`webui/app/src/stand-ins/__tests__/agent-prompts.test.ts`.
 
 ## Question Taxonomy (grounded in the agents' real tools)
 

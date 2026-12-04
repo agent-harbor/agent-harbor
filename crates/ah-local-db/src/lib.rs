@@ -62,6 +62,7 @@ pub mod imported_sessions;
 pub mod inbound_email_nonces;
 pub mod inbound_login_mailbox_owners;
 pub mod inbound_login_mailboxes;
+pub mod inbox_cursors;
 pub mod instance_leases;
 pub mod llm_proxy;
 pub mod llm_proxy_usage_bindings;
@@ -521,6 +522,7 @@ pub use imported_sessions::{
     IMPORT_PARENT_RELATIONS, ImportKey, ImportProvenanceFields, ImportedSessionRecord,
     ImportedSessions, NativeFileState, NewImportedSession,
 };
+pub use inbox_cursors::{InboxCursorKey, InboxCursorRecord, InboxCursorStore};
 pub use manager_item_evaluations::{ManagerItemEvaluationRecord, ManagerItemEvaluations};
 pub use recording_generations::RecordingGenerations;
 pub use recording_summaries::{
@@ -543,8 +545,8 @@ pub use session_suggestions::{
     NewSessionSuggestion, SessionSuggestionRecord, SessionSuggestionStore,
 };
 pub use session_wait_state::{
-    SessionCardRow, SessionWaitStateRecord, SessionWaitStateStore, StatusDrift, WaitStateOrigin,
-    WaitStateProgress,
+    SessionCardRow, SessionPresence, SessionWaitStateRecord, SessionWaitStateStore, StatusDrift,
+    WaitStateOrigin, WaitStateProgress,
 };
 pub use share_grants::{
     HOSTED_SHARE_GRANT_RESOLVER_ARGUMENTS, HOSTED_SHARE_GRANT_RESOLVER_BODY,
@@ -640,11 +642,11 @@ pub use session_workspace_cleanups::{
 /// materialized per-user rollup.
 pub use telemetry_badges::{
     BADGE_REQUEST_EVENT_KINDS, BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore,
-    BadgeOwnedSession, BadgeOwnedSessionRow, BadgeRequestEventPayload, BadgeSessionOwnership,
-    BadgeUserRollupStore, CommitLedgerOutcome, HOSTED_BADGE_RELATIONS, HOSTED_BADGE_SERVICE_POLICY,
-    HostedBadgeRelation, HostedBadgeScope, MaterializedBadgeRollup, PullRequestLedgerOutcome,
-    StoredTelemetryBadgeConfig, TelemetryBadgeConfigStore, badge_owned_request_events_sql,
-    connect_badge_service_pool, hosted_badge_service_role,
+    BadgeOwnedSession, BadgeOwnedSessionRow, BadgeOwnerOrgStore, BadgeRequestEventPayload,
+    BadgeSessionOwnership, BadgeUserRollupStore, CommitLedgerOutcome, HOSTED_BADGE_RELATIONS,
+    HOSTED_BADGE_SERVICE_POLICY, HostedBadgeRelation, HostedBadgeScope, MaterializedBadgeRollup,
+    PullRequestLedgerOutcome, StoredTelemetryBadgeConfig, TelemetryBadgeConfigStore,
+    badge_owned_request_events_sql, connect_badge_service_pool, hosted_badge_service_role,
 };
 
 /// Admission control + per-workload connection budgets (Durable-Execution-
@@ -921,6 +923,7 @@ pub use models::{
     FeedbackDeliveryPrecondition,
     FeedbackRequestFilter,
     FeedbackRequestId,
+    FeedbackRequestOrder,
     FeedbackRequestRecord,
     FeedbackRequestStore,
     FeedbackStatus,

@@ -22,7 +22,12 @@ describe('TaskListItem handle line', () => {
         sessionId="s1"
         prompt="Fix the flaky upload test"
         status="running"
-        handle={{ text: 'nixos-ci-bare-001:webui-pageperf.2', superseded: false }}
+        handle={{
+          text: 'nixos-ci-bare-001:webui-pageperf.2',
+          name: 'webui-pageperf.2',
+          qualifier: 'nixos-ci-bare-001',
+          superseded: false,
+        }}
       />
     ));
     const line = screen.getByTestId('task-list-item-handle-s1');

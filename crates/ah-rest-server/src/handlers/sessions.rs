@@ -56,7 +56,7 @@ use axum::{
     },
     http::{
         HeaderMap, HeaderValue, Method, StatusCode,
-        header::{CONTENT_DISPOSITION, CONTENT_TYPE},
+        header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE},
     },
     response::sse::{Event, KeepAlive, Sse},
     response::{IntoResponse, Response},
@@ -264,6 +264,37 @@ fn session_share_capability_token(
 /// [`session_team_scope_middleware`] applies it at the HTTP boundary. The ACP
 /// gateway applies the same rule to every method that names a session
 /// (`acp::transport`), so the two surfaces cannot drift apart.
+/// The first lookup's facts about `session_id` in `org` on one pooled
+/// connection ([`ah_local_db::SessionWaitStateStore::session_presence`]),
+/// the legacy traces included on a single-user server. Its card row is
+/// remembered for the request under [`crate::wait_state::card_row_of`]'s key,
+/// so the handler's own card read is answered from memory. `None` when the
+/// read failed: the caller then asks the store, as before.
+async fn session_presence_of(
+    state: &AppState,
+    org: &str,
+    session_id: &str,
+) -> Option<ah_local_db::SessionPresence> {
+    let presence = ah_local_db::SessionWaitStateStore::session_presence(
+        &state.db,
+        org,
+        session_id,
+        allow_unscoped_sessions(state),
+    )
+    .await
+    .map_err(|error| tracing::warn!(session_id, "reading a session's presence failed: {error:#}"))
+    .ok()?;
+    if let Some(context) = ah_hub_metrics::context::current() {
+        let row: Option<std::sync::Arc<ah_local_db::SessionCardRow>> =
+            presence.card.clone().map(std::sync::Arc::new);
+        context.remember(
+            &format!("card_row:{org}:{session_id}"),
+            std::sync::Arc::new(row),
+        );
+    }
+    Some(presence)
+}
+
 pub(crate) async fn caller_may_address_session(
     state: &AppState,
     team_ctx: &ah_local_db::TeamContext,
@@ -297,20 +328,34 @@ pub(crate) async fn caller_may_address_session(
     }
     let lookup_started = std::time::Instant::now();
     // HHP-M6: a row the roster does not hold, read once on the read pool
-    // with its team (memoized for the request); a row with no organization,
-    // or none at all, asks the store.
+    // with its team (memoized for the request). M2f: that one read also
+    // brings, for a session with no row on a single-user server, the traces
+    // the legacy check below needs, so a first lookup of an unknown session
+    // takes one pooled connection ([`ah_local_db::SessionWaitStateStore::session_presence`]).
+    let mut presence: Option<ah_local_db::SessionPresence> = None;
     let held = match held {
         Some(team) => Some(team),
         None => {
             let org = tenant_ctx.org_id().as_ref();
-            match crate::wait_state::card_row_of(state, org, session_id, true).await {
-                Some(Some(row)) if row.org_id.as_deref() == Some(org) => Some(row.team_id.clone()),
+            presence = session_presence_of(state, org, session_id).await;
+            match presence.as_ref().and_then(|presence| presence.card.as_ref()) {
+                Some(row) if row.org_id.as_deref() == Some(org) => Some(row.team_id.clone()),
                 _ => None,
             }
         }
     };
+    // No row at all: whether the store holds the session in memory before its
+    // row, asked without a read. A row of no organization, an answer the
+    // store cannot give, or a failed read keeps asking the store.
+    let cached = match (&held, &presence) {
+        (None, Some(presence)) if presence.card.is_none() => {
+            state.session_store.cached_session_facts(session_id).await
+        }
+        _ => None,
+    };
     let scope = match held {
         Some(team) => Some(team),
+        None if cached.is_some_and(|facts| !facts.held) => None,
         None => state
             .session_store
             .session_team_scope_for_tenant(
@@ -336,7 +381,10 @@ pub(crate) async fn caller_may_address_session(
         // the org-only handler lookup. Single-user legacy recordings are the one
         // explicit non-row representation and are verified before proceeding.
         None if allow_unscoped_sessions(state) => {
-            if legacy_session_material_exists(state, tenant_ctx, session_id).await? {
+            let known = presence.zip(cached);
+            if legacy_session_material_exists_given(state, tenant_ctx, session_id, known.as_ref())
+                .await?
+            {
                 return Ok(true);
             }
             // Self-Hosted-Fleet M15: on the workstation's daemon, a session of
@@ -2676,6 +2724,23 @@ pub(crate) async fn legacy_session_material_exists(
     tenant_ctx: &TenantContext,
     session_id: &str,
 ) -> ServerResult<bool> {
+    legacy_session_material_exists_given(state, tenant_ctx, session_id, None).await
+}
+
+/// [`legacy_session_material_exists`], with the database's and the store's
+/// facts about the id already read (`known`: one connection's
+/// [`ah_local_db::SessionPresence`] and the store's in-memory
+/// [`crate::models::CachedSessionFacts`]), so the check reads no database
+/// again; `None` reads them as before.
+async fn legacy_session_material_exists_given(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    known: Option<&(
+        ah_local_db::SessionPresence,
+        crate::models::CachedSessionFacts,
+    )>,
+) -> ServerResult<bool> {
     if !allow_unscoped_sessions(state) {
         return Ok(false);
     }
@@ -2690,9 +2755,18 @@ pub(crate) async fn legacy_session_material_exists(
         return Ok(false);
     }
 
-    if let Ok(events) = state.session_store.get_session_events(session_id).await {
-        if !events.is_empty() {
-            return Ok(true);
+    match known {
+        Some((presence, facts)) => {
+            if presence.has_stored_events || facts.has_events {
+                return Ok(true);
+            }
+        }
+        None => {
+            if let Ok(events) = state.session_store.get_session_events(session_id).await {
+                if !events.is_empty() {
+                    return Ok(true);
+                }
+            }
         }
     }
 
@@ -2704,7 +2778,18 @@ pub(crate) async fn legacy_session_material_exists(
             return Ok(true);
         }
 
-        if recordings_index_material_exists(state, recordings_dir, session_id).await? {
+        let indexed = match known {
+            Some((presence, _)) => {
+                ahr_events::is_safe_session_id_component(session_id)
+                    && presence.recording_events_path.as_deref()
+                        == Some(
+                            &*ahr_events::events_ahr_path(recordings_dir, session_id)
+                                .to_string_lossy(),
+                        )
+            }
+            None => recordings_index_material_exists(state, recordings_dir, session_id).await?,
+        };
+        if indexed {
             return Ok(true);
         }
     }
@@ -5401,6 +5486,38 @@ pub async fn create_session(
     }))
 }
 
+/// `response` as the JSON bytes axum's `Json` writes, serialized on the
+/// blocking pool ([`list_sessions_route`]).
+async fn serialize_off_worker(response: SessionListResponse) -> ServerResult<Vec<u8>> {
+    off_worker(move || serde_json::to_vec(&response)).await?.map_err(|error| {
+        ServerError::Internal(format!("serializing the session list failed: {error}"))
+    })
+}
+
+/// `GET /api/v1/sessions` as routed: [`list_sessions`], with its response
+/// serialized on the blocking pool (production 0.6.18 HF6): a status-filtered
+/// list's page can hold the whole store, and serializing 20,000 sessions held
+/// an async worker for about 950 ms. The bytes are the ones axum's `Json`
+/// writes. [`list_sessions`] keeps its signature for its callers.
+pub async fn list_sessions_route(
+    tenant_ctx: Extension<TenantContext>,
+    team_ctx: Extension<ah_local_db::TeamContext>,
+    state: State<AppState>,
+    filters: Query<FilterQuery>,
+    extensions: axum::http::Extensions,
+) -> ServerResult<Response> {
+    let Json(response) = list_sessions(tenant_ctx, team_ctx, state, filters, extensions).await?;
+    let body = serialize_off_worker(response).await?;
+    Ok((
+        [(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        )],
+        body,
+    )
+        .into_response())
+}
+
 /// List sessions with optional filtering
 pub async fn list_sessions(
     Extension(tenant_ctx): Extension<TenantContext>,
@@ -5515,16 +5632,16 @@ pub async fn list_sessions(
             &live_recorder_session_ids,
             &mut filtered_sessions,
         )
-        .await;
+        .await?;
     } else {
         reconcile_listed_sessions_with_live_recorder_processes(
             &state,
             &mut filtered_sessions,
             &live_recorder_session_ids,
         )
-        .await;
+        .await?;
     }
-    filter_listed_off_worker(&mut filtered_sessions, &filters).await;
+    filter_listed_off_worker(&mut filtered_sessions, &filters).await?;
     let reconciled_store_candidate_count = filtered_sessions.len();
     let appended_legacy = append_legacy_recording_sessions(
         &state,
@@ -5535,7 +5652,7 @@ pub async fn list_sessions(
         &live_recorder_session_ids,
         &mut filtered_sessions,
     )
-    .await;
+    .await?;
     // Self-Hosted-Fleet M15: on the workstation's daemon, the sessions of its
     // connected servers, from its lifecycle index, with their origin. Added
     // before sorting and paging like the legacy recordings above: the page is
@@ -5566,7 +5683,7 @@ pub async fn list_sessions(
         &local_fleet_ids,
         &mut filtered_sessions,
     );
-    sort_listed_off_worker(&mut filtered_sessions).await;
+    sort_listed_off_worker(&mut filtered_sessions).await?;
 
     let removed_store_candidates =
         store_candidate_count.saturating_sub(reconciled_store_candidate_count);
@@ -5625,7 +5742,7 @@ pub async fn list_sessions(
             &live_recorder_session_ids,
             &mut filtered_sessions,
         )
-        .await;
+        .await?;
         apply_recording_reconciled_filters(&mut filtered_sessions, &filters);
     }
     // Each session's wait and state, copied from its persisted wait-state row
@@ -5858,43 +5975,64 @@ fn session_list_next_page(
 /// tens of thousands of sessions, the list's per-row loops and its sort held
 /// a worker for hundreds of ms per poll, and with 2-3 workers two lists in
 /// flight stalled the whole hub; lists took 13 s at p50). A panic in `work`
-/// is raised again here, as if it ran inline.
-async fn off_worker<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
-    match tokio::task::spawn_blocking(work).await {
-        Ok(value) => value,
+/// is raised again here, as if it ran inline; a task the shutting-down runtime
+/// cancelled is a `503`.
+pub(crate) async fn off_worker<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> ServerResult<T> {
+    joined(tokio::task::spawn_blocking(work)).await
+}
+
+/// The result of a blocking task [`off_worker`] spawned: its value, its
+/// panic raised again, or, for a task the shutting-down runtime cancelled, a
+/// `503`.
+async fn joined<T>(handle: tokio::task::JoinHandle<T>) -> ServerResult<T> {
+    match handle.await {
+        Ok(value) => Ok(value),
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-        Err(error) => panic!("the session list's blocking section did not run: {error}"),
+        // Cancelled: a blocking task is cancelled only when the runtime
+        // shuts down (dropping its handle does not cancel it). An error, not a
+        // panic, so the request ends and a draining server stops (production
+        // 0.6.18: a worker panicked here at a stop, which then hung).
+        Err(_) => Err(ServerError::ServiceUnavailable(
+            "the server is shutting down".to_string(),
+        )),
     }
 }
 
 /// [`apply_recording_reconciled_filters`] over the whole list, off the async
 /// worker ([`off_worker`]).
-async fn filter_listed_off_worker(sessions: &mut Vec<Session>, filters: &FilterQuery) {
+async fn filter_listed_off_worker(
+    sessions: &mut Vec<Session>,
+    filters: &FilterQuery,
+) -> ServerResult<()> {
     let mut owned = std::mem::take(sessions);
     let filters = filters.clone();
     *sessions = off_worker(move || {
         apply_recording_reconciled_filters(&mut owned, &filters);
         owned
     })
-    .await;
+    .await?;
+    Ok(())
 }
 
 /// [`sort_sessions_newest_first`] over the whole list, off the async worker
 /// ([`off_worker`]).
-async fn sort_listed_off_worker(sessions: &mut Vec<Session>) {
+async fn sort_listed_off_worker(sessions: &mut Vec<Session>) -> ServerResult<()> {
     let mut owned = std::mem::take(sessions);
     *sessions = off_worker(move || {
         sort_sessions_newest_first(&mut owned);
         owned
     })
-    .await;
+    .await?;
+    Ok(())
 }
 
 async fn reconcile_listed_sessions_with_live_recorder_processes(
     state: &AppState,
     sessions: &mut Vec<Session>,
     live_recorder_session_ids: &HashSet<String>,
-) {
+) -> ServerResult<()> {
     let interrupted: Vec<String> = sessions
         .iter()
         .filter(|session| {
@@ -5926,7 +6064,8 @@ async fn reconcile_listed_sessions_with_live_recorder_processes(
         }
         owned
     })
-    .await;
+    .await?;
+    Ok(())
 }
 
 /// Reconcile a page of listed sessions with their recordings and with the
@@ -5939,9 +6078,9 @@ async fn reconcile_listed_sessions_with_legacy_recordings(
     persisted_agent_config_states: &HashMap<String, PersistedAgentConfigState>,
     live_recorder_session_ids: &HashSet<String>,
     sessions: &mut Vec<Session>,
-) {
+) -> ServerResult<()> {
     if !allow_unscoped_sessions(state) || state.config.recordings_dir.is_none() {
-        return;
+        return Ok(());
     }
     let session_ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
     let summaries = crate::recording_summaries::listed_summaries(state, &session_ids).await;
@@ -5964,7 +6103,8 @@ async fn reconcile_listed_sessions_with_legacy_recordings(
         }
         owned
     })
-    .await;
+    .await?;
+    Ok(())
 }
 
 /// Reconcile one listed session with its recording's summary and the
@@ -6063,14 +6203,14 @@ async fn append_legacy_recording_sessions(
     persisted_ids: &HashSet<String>,
     live_recorder_session_ids: &HashSet<String>,
     sessions: &mut Vec<Session>,
-) -> usize {
+) -> ServerResult<usize> {
     if !allow_unscoped_sessions(state)
         || !recording_only_sessions_admitted(filters, &tenant_id_string(tenant_ctx))
     {
-        return 0;
+        return Ok(0);
     }
     if state.config.recordings_dir.is_none() {
-        return 0;
+        return Ok(0);
     }
     let mut existing_ids =
         sessions.iter().map(|session| session.id.clone()).collect::<HashSet<_>>();
@@ -6109,8 +6249,8 @@ async fn append_legacy_recording_sessions(
         }
         owned
     })
-    .await;
-    sessions.len().saturating_sub(initial_len)
+    .await?;
+    Ok(sessions.len().saturating_sub(initial_len))
 }
 
 /// How many sessions that exist only as a recording the whole list holds, for
@@ -6745,6 +6885,16 @@ pub async fn session_view(
             %error,
             session_id,
             "the responsibilities a session holds could not be read"
+        ),
+    }
+    // Every name it has held (SH-AREQ5, SH-AREQ8), for `ah session show`.
+    // Supplementary, like the responsibilities.
+    match crate::session_handles::handle_history_of(&state.db, &tenant_ctx, &session_id).await {
+        Ok(history) => view.handle_history = history,
+        Err(error) => tracing::warn!(
+            %error,
+            session_id,
+            "the handle history of a session could not be read"
         ),
     }
     Ok(match origin {
@@ -8666,25 +8816,34 @@ async fn download_session_recording_ahr(
         return Err(ServerError::SessionNotFound(session_id.to_string()));
     }
     require_tenant_session_row(state, tenant_ctx, session_id).await?;
-    let bytes = match (
-        state.ahr_event_writers.as_ref(),
-        state.config.recordings_dir.as_ref(),
-    ) {
-        (Some(registry), _) => registry.read_session_file(session_id),
+    let registry = state.ahr_event_writers.clone();
+    let recordings_dir = state.config.recordings_dir.clone();
+    if registry.is_none() && recordings_dir.is_none() {
+        return Err(ServerError::NotImplemented(
+            "recordings_dir not configured on this server".into(),
+        ));
+    }
+    // HHP-M2 F10: the recording is opened, its writer flushed and its length
+    // taken under the session's events lock on the blocking pool, then
+    // streamed; it is never read into memory or on an async worker.
+    let owned_id = session_id.to_string();
+    let (file, len) = tokio::task::spawn_blocking(move || match (registry, recordings_dir) {
+        (Some(registry), _) => registry.flushed_session_file(&owned_id),
         (None, Some(recordings_dir)) => {
-            let path = ahr_events::events_ahr_path(recordings_dir, session_id);
-            match std::fs::read(&path) {
-                Ok(bytes) => Ok(Some(bytes)),
+            let path = ahr_events::events_ahr_path(&recordings_dir, &owned_id);
+            match std::fs::File::open(&path) {
+                Ok(file) => {
+                    let len = file.metadata().map_err(anyhow::Error::new)?.len();
+                    Ok(Some((file, len)))
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(error) => Err(anyhow::Error::new(error)),
             }
         }
-        (None, None) => {
-            return Err(ServerError::NotImplemented(
-                "recordings_dir not configured on this server".into(),
-            ));
-        }
-    }
+        (None, None) => Ok(None),
+    })
+    .await
+    .map_err(|error| ServerError::Internal(format!("opening the recording: {error}")))?
     .map_err(|error| {
         ServerError::Internal(format!(
             "failed to read the recording of session {session_id}: {error:#}"
@@ -8708,7 +8867,33 @@ async fn download_session_recording_ahr(
         named_header_value("x-ah-session-id", session_id)?,
     );
     headers.insert("x-ah-recording-format", HeaderValue::from_static("ahr"));
-    Ok((StatusCode::OK, headers, Body::from(bytes)).into_response())
+    headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
+    Ok((
+        StatusCode::OK,
+        headers,
+        Body::from_stream(file_prefix_stream(file, len)),
+    )
+        .into_response())
+}
+
+/// The first `len` bytes of `file`, as a body stream read in chunks by the
+/// runtime's file reader (off the async workers), never held whole in memory.
+fn file_prefix_stream(
+    file: std::fs::File,
+    len: u64,
+) -> impl futures::Stream<Item = std::io::Result<axum::body::Bytes>> + Send + 'static {
+    use tokio::io::AsyncReadExt as _;
+    const CHUNK: usize = 64 * 1024;
+    let reader = tokio::fs::File::from_std(file).take(len);
+    futures::stream::try_unfold(reader, |mut reader| async move {
+        let mut chunk = vec![0u8; CHUNK];
+        let read = reader.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(None);
+        }
+        chunk.truncate(read);
+        Ok(Some((axum::body::Bytes::from(chunk), reader)))
+    })
 }
 
 /// Download durable session recording data reconstructed from AHR events.
@@ -11331,10 +11516,44 @@ pub async fn update_session(
     // contract is 400 for an unknown level, the same as every other invalid
     // request here.
     let Json(request) = body.map_err(|rejection| ServerError::BadRequest(rejection.body_text()))?;
-    let Some(priority) = request.priority else {
+    // The name is checked before anything is written, so a body with a valid
+    // priority and an invalid name changes nothing (SH-AREQ2: refused, never
+    // rewritten).
+    let name = request
+        .name
+        .as_deref()
+        .map(|name| {
+            ah_domain_types::session_handle::SessionName::parse(name)
+                .map_err(|error| ServerError::BadRequest(format!("invalid session name: {error}")))
+        })
+        .transpose()?;
+    if request.priority.is_none() && name.is_none() {
         return Err(ServerError::BadRequest(
-            "nothing to update: the body names no field (supported: priority)".to_string(),
+            "nothing to update: the body names no field (supported: priority, name)".to_string(),
         ));
+    }
+
+    if let Some(name) = name {
+        if fleet.is_some() {
+            // A session of a connected server is named there; its daemon's
+            // registration carries a rename the other way only.
+            return Err(ServerError::Conflict(format!(
+                "session {session_id} runs under another server; rename it there"
+            )));
+        }
+        // SH-AREQ8 under SH-AREQ5: a held name is a conflict naming its
+        // holder, an ended session cannot be renamed.
+        let binding = crate::session_handles::rename(&state.db, &tenant_ctx, &session_id, &name)
+            .await
+            .map_err(ServerError::Database)?;
+        // The sessions' lists and the inbox read the handle per request; the
+        // ingest facts of the session cache its row; a follower of the
+        // lifecycle feed learns the new name from a frame.
+        crate::ingest_facts::invalidate(&state, &session_id);
+        crate::session_handles::announce_rename(&state, &session_id, &binding);
+    }
+    let Some(priority) = request.priority else {
+        return Ok(Json(renamed_view(&state, &tenant_ctx, &session_id).await?));
     };
 
     if let Some((upstream, entry)) = fleet {
@@ -11388,8 +11607,21 @@ pub async fn update_session(
             })?;
     }
 
+    if request.name.is_some() {
+        return Ok(Json(renamed_view(&state, &tenant_ctx, &session_id).await?));
+    }
     let updated = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
     Ok(Json(SessionView::new(updated.session)))
+}
+
+/// The answer to a rename: the session as `GET /api/v1/sessions/{id}`
+/// shows it, its new handle and its handle history included.
+async fn renamed_view(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<SessionView> {
+    session_view(state, tenant_ctx, session_id, SessionDetail::Registration).await
 }
 
 /// Cancel a session and delete it: the only way to abandon a session
@@ -11867,6 +12099,16 @@ fn session_prompt_delivery_response(
         }
         SessionDeliveryState::Rejected if structured_prompt_unavailable => {
             (false, Some("structured_prompt_unavailable".to_string()))
+        }
+        // A resume refused before launch (a generic ACP agent that cannot load
+        // its session): `specs/REST-Service/API.md` § Send Prompt to Existing
+        // Session, the proposed amendment of 2026-12-02.
+        SessionDeliveryState::Rejected
+            if recorded_error
+                .as_deref()
+                .is_some_and(|error| error.contains("resume_unsupported")) =>
+        {
+            (false, Some("resume_unsupported".to_string()))
         }
         SessionDeliveryState::Rejected => (false, Some("delivery_rejected".to_string())),
         // The exact payload is durably reserved and may still be completed by
@@ -19533,7 +19775,8 @@ mod tests {
             &live,
             &mut sessions,
         )
-        .await;
+        .await
+        .expect("the legacy append");
         let reads = PROCESS_TABLE_READS.with(std::cell::Cell::get) - reads_before;
         std::fs::write(
             &log_path,
@@ -19677,6 +19920,64 @@ mod tests {
         );
     }
 
+    /// HHP-M2 F10: `GET …/recording?format=ahr` streams the recording as the
+    /// writer has it, flushed first, with its exact length: the body is the
+    /// file byte for byte and `Content-Length` is its length.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn the_ahr_download_streams_the_flushed_recording() {
+        let temp = tempfile::TempDir::new().expect("recordings tempdir");
+        let recordings_dir = temp.path().join("recordings");
+        let config = crate::ServerConfig {
+            recordings_dir: Some(recordings_dir.clone()),
+            deployment_mode: DeploymentMode::SingleUser,
+            ..Default::default()
+        };
+        let state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        let registry = state.ahr_event_writers.clone().expect("a writer registry");
+        let id = "hhp-m2-f10-download";
+        for index in 0..200_u32 {
+            registry
+                .write_event(
+                    id,
+                    &SessionEvent::status(
+                        SessionStatus::Running,
+                        1_786_000_000_000 + u64::from(index),
+                    ),
+                    index,
+                )
+                .expect("write event");
+        }
+        // Not flushed: the download flushes the writer's buffered block.
+        let response = download_session_recording_ahr(&state, &TenantContext::default(), id)
+            .await
+            .expect("the download");
+        assert_eq!(response.status(), StatusCode::OK);
+        let length = response
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .expect("a Content-Length");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("the body");
+        let on_disk =
+            std::fs::read(ahr_events::events_ahr_path(&recordings_dir, id)).expect("read");
+        assert!(!on_disk.is_empty());
+        assert_eq!(
+            length,
+            on_disk.len() as u64,
+            "Content-Length is the flushed length"
+        );
+        assert_eq!(
+            body.as_ref(),
+            on_disk.as_slice(),
+            "the body is the file, byte for byte"
+        );
+    }
+
     /// A listed page is reconciled with the recorders from the one snapshot
     /// the request took, not by reading the process table per session: on
     /// macOS each read runs `ps` (about 40 ms), and a 200-session list took 9 s.
@@ -19732,7 +20033,8 @@ mod tests {
             &live,
             &mut sessions,
         )
-        .await;
+        .await
+        .expect("the reconcile");
         let reads = PROCESS_TABLE_READS.with(std::cell::Cell::get) - reads_before;
         std::fs::write(&log_path, format!("process table reads: {reads}\n"))
             .expect("write test log");
@@ -19799,7 +20101,8 @@ mod tests {
             &HashSet::new(),
             &mut sessions,
         )
-        .await;
+        .await
+        .expect("the legacy append");
         sessions
     }
 
@@ -19899,7 +20202,8 @@ mod tests {
             &HashSet::new(),
             &mut sessions,
         )
-        .await;
+        .await
+        .expect("the reconcile");
         assert_eq!(
             sessions[0].status,
             SessionStatus::Completed,
@@ -24857,8 +25161,8 @@ mod list_off_worker_tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
             let listed = tokio::spawn(async move {
                 let mut sessions = sessions;
-                filter_listed_off_worker(&mut sessions, &filters).await;
-                sort_listed_off_worker(&mut sessions).await;
+                filter_listed_off_worker(&mut sessions, &filters).await.expect("filter");
+                sort_listed_off_worker(&mut sessions).await.expect("sort");
                 sessions
             })
             .await
@@ -24870,6 +25174,245 @@ mod list_off_worker_tests {
         assert!(
             worst < work / 3,
             "the async worker was held {worst:?} while the list's work ({work:?} inline) ran"
+        );
+    }
+}
+
+#[cfg(test)]
+mod hf6_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::models::SessionStore as _;
+
+    /// How long `work`, spawned on this 1-worker runtime beside a probe that
+    /// sleeps 5 ms at a time, took, and how long it held the worker (the
+    /// probe's worst lateness).
+    async fn took_and_held<F, T>(work: F) -> (Duration, Duration, T)
+    where
+        F: std::future::Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let stop = Arc::new(AtomicBool::new(false));
+        let probe = tokio::spawn({
+            let stop = Arc::clone(&stop);
+            async move {
+                let mut worst = Duration::ZERO;
+                while !stop.load(Ordering::Relaxed) {
+                    let asleep = Instant::now();
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    worst = worst.max(asleep.elapsed().saturating_sub(Duration::from_millis(5)));
+                }
+                worst
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let started = Instant::now();
+        let value = tokio::spawn(work).await.expect("the work");
+        let took = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        (took, probe.await.expect("the probe"), value)
+    }
+
+    /// How long the probe's idle lateness is measured for.
+    const IDLE_LATENESS_SPAN: Duration = Duration::from_millis(300);
+
+    /// The most a step may hold the worker, absolute: it separates the
+    /// off-worker list from the inline one on a shared CI host. Measured on
+    /// gpu-server-002 (2026-12-02): the inline store list held it 533-722 ms;
+    /// with `list_filtered_prefix` and the task and handle lookups off the
+    /// worker (HF-list-prefix) it holds 54-65 ms alone and up to 177 ms on a
+    /// loaded host (load ~40), its idle lateness 1.3-12 ms. The remaining
+    /// hold is the worker off CPU (preempted or waiting on a lock), not work
+    /// on it (perf, issue #722), so it grows with the host's load. A
+    /// DEVIATION from the 50 ms target (hub-perf-lead): the tight bound is
+    /// deferred to Build H with #722. The hold and the idle lateness are
+    /// always printed.
+    const HELD_BOUND: Duration = Duration::from_millis(400);
+
+    /// The store list runs this many times; its LEAST hold is bounded
+    /// ([`LIST_HELD_MIN_BOUND`]), which filters out a run the host preempted.
+    const LIST_RUNS: usize = 3;
+
+    /// The bound on the store list's least hold over [`LIST_RUNS`] runs
+    /// (hub-perf-lead, 2026-12-02). Measured on gpu-server-002: patched
+    /// 54-177 ms per run (the most at load ~40); with only the store read
+    /// (`list_filtered_prefix`) back on the worker, as the revert check
+    /// restores it, 357-729 ms at load ~23 (the 533-722 ms before
+    /// HF-list-prefix had its task and handle lookups inline too). A single
+    /// run's 400 ms bound did not separate them; the least of three does.
+    const LIST_HELD_MIN_BOUND: Duration = Duration::from_millis(250);
+
+    /// Production 0.6.18 HF6: a status-filtered list over the whole store
+    /// (20,000 rows here), and the serialization of such a page, run their
+    /// per-row work on the blocking pool. Measured on a 1-worker runtime beside
+    /// a 5 ms probe (the HF6 harness, made an assertion): each takes at least
+    /// 60 ms (the premise). The store list runs [`LIST_RUNS`] times and its
+    /// least hold stays under [`LIST_HELD_MIN_BOUND`] (250 ms); the
+    /// serialization holds the worker under [`HELD_BOUND`] (400 ms). Every
+    /// hold is printed with the probe's own lateness on this runtime and
+    /// host, measured first while the worker only awaits
+    /// ([`IDLE_LATENESS_SPAN`]).
+    ///
+    /// HF-list-prefix: the bound is absolute, not a share of the list's time.
+    /// The store's read decoded every row (`list_filtered_prefix`) on the
+    /// worker, about a third of the list's time (0.5-0.7 s here), which the
+    /// relative bound let through; it now runs on the blocking pool too.
+    ///
+    /// Revert checks, each alone: run `list_filtered_prefix` on the worker
+    /// again (`models.rs`), and the store list holds it for hundreds of
+    /// milliseconds; run `off_worker`'s work inline, and the store list holds
+    /// the worker for about its whole time (the harness measured 1.2 s of
+    /// 2.4 s), and the serialization for all of it.
+    #[test]
+    #[serial_test::parallel(env)]
+    // Every hold is printed (stderr; nextest shows it on failure, or with
+    // --no-capture): the measurement series behind the bounds.
+    #[allow(clippy::disallowed_methods)]
+    fn the_store_list_and_its_serialization_run_off_the_async_worker() {
+        const SESSIONS: usize = 30_000;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db = Arc::new(
+                ah_local_db::Database::open_sqlite_path(
+                    &dir.path().join("daemon.sqlite"),
+                    &Default::default(),
+                )
+                .await
+                .expect("a database"),
+            );
+            let now = Utc::now();
+            let sample = super::tests::test_session("sample", SessionStatus::Running, now);
+            let agent_config = serde_json::to_string(&sample.agent).expect("agent config");
+            let mut tx = db.pool().begin().await.expect("tx");
+            for index in 0..SESSIONS {
+                let status = if index % 3 == 0 { "completed" } else { "running" };
+                sqlx::query(
+                    "INSERT INTO sessions (id, org_id, status, started_at, agent_config) \
+                     VALUES (?, ?, ?, ?, ?)",
+                )
+                .bind(format!("hf6-{index:06}"))
+                .bind(ah_local_db::DEFAULT_TENANT_ID)
+                .bind(status)
+                .bind(
+                    (now - chrono::Duration::seconds(i64::try_from(index).expect("index")))
+                        .to_rfc3339(),
+                )
+                .bind(&agent_config)
+                .execute(&mut *tx)
+                .await
+                .expect("insert a session");
+            }
+            tx.commit().await.expect("commit");
+            let store = Arc::new(crate::models::DatabaseSessionStore::new(Arc::clone(&db)));
+
+            let filters = FilterQuery {
+                status: Some("running".to_string()),
+                ..FilterQuery::default()
+            };
+            let (_, idle, ()) =
+                took_and_held(async { tokio::time::sleep(IDLE_LATENESS_SPAN).await }).await;
+            let mut holds = Vec::with_capacity(LIST_RUNS);
+            let mut snapshot = None;
+            for run in 1..=LIST_RUNS {
+                let (took, held, listed) = took_and_held({
+                    let store = Arc::clone(&store);
+                    let filters = filters.clone();
+                    async move {
+                        store
+                            .list_session_prefix_for_team(
+                                &filters,
+                                ah_local_db::DEFAULT_TENANT_ID,
+                                None,
+                                true,
+                                None,
+                            )
+                            .await
+                            .expect("the list")
+                    }
+                })
+                .await;
+                assert_eq!(
+                    listed.sessions.len(),
+                    SESSIONS - SESSIONS.div_ceil(3),
+                    "every running row"
+                );
+                assert!(took >= Duration::from_millis(60), "premise: the store list took {took:?}");
+                eprintln!(
+                    "store list run {run}: held the async worker {held:?} of its {took:?} (idle lateness {idle:?})"
+                );
+                holds.push(held);
+                snapshot = Some(listed);
+            }
+            let snapshot = snapshot.expect("the store list ran");
+            let least = holds.iter().min().copied().unwrap_or_default();
+            assert!(
+                least < LIST_HELD_MIN_BOUND,
+                "the store list held the async worker at least {least:?} over {LIST_RUNS} runs \
+                 {holds:?} (the probe's idle lateness {idle:?})"
+            );
+
+            let response = SessionListResponse {
+                items: snapshot.sessions,
+                next_page: None,
+                total: Some(u32::try_from(snapshot.total).expect("total")),
+                offset: None,
+            };
+            let expected = serde_json::to_vec(&response).expect("the inline bytes");
+            let (took, held, bytes) =
+                took_and_held(async move { serialize_off_worker(response).await.expect("bytes") })
+                    .await;
+            assert_eq!(bytes, expected, "the same bytes as inline");
+            assert!(took >= Duration::from_millis(60), "premise: serializing took {took:?}");
+            eprintln!("serializing held the async worker {held:?} of its {took:?} (idle lateness {idle:?})");
+            assert!(
+                held < HELD_BOUND,
+                "serializing held the async worker {held:?} of its {took:?} \
+                 (the probe's idle lateness {idle:?})"
+            );
+        });
+    }
+}
+
+#[cfg(test)]
+mod off_worker_cancel_tests {
+    use super::*;
+
+    /// Production 0.6.18 (lane2, a stop at 03:55Z): a blocking task the
+    /// shutting-down runtime cancelled made `off_worker` panic its worker
+    /// ("the session list's blocking section did not run: ... cancelled"),
+    /// and the stop then hung. A cancelled task is now a `503` error, so the
+    /// request ends.
+    ///
+    /// The cancelled `JoinError` is made certain by aborting a task that
+    /// never finishes: the same error a shutdown gives a blocking task's
+    /// handle, which [`joined`] maps (a shutdown's own timing is the
+    /// runtime's).
+    ///
+    /// Revert check: map a cancelled task to a panic again (as before), and
+    /// the test panics.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_task_the_runtime_cancelled_is_an_error_not_a_panic() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let result = runtime.block_on(async {
+            let handle = tokio::spawn(std::future::pending::<u32>());
+            handle.abort();
+            joined(handle).await
+        });
+        assert!(
+            matches!(result, Err(ServerError::ServiceUnavailable(_))),
+            "a cancelled task is a 503, got {result:?}"
         );
     }
 }

@@ -89,6 +89,9 @@ manager's **draft answer** is shown on the item once it exists
 | Approval request             | stopped                    | yes           |
 | Async feedback request       | still working              | no            |
 | Budget approval required     | paused by budget           | yes           |
+| ☐ Security approval          | stopped on the gate        | yes           |
+| ☐ AREQ approval              | the Manager waits          | no            |
+| ☐ Interactive command        | a command waits on a TTY   | yes           |
 
 Only a **stopped** session lets its cache age: a running agent keeps refreshing its
 prefix with every request. The cache-warmth boost below therefore applies to every
@@ -106,6 +109,36 @@ happen, the evidence and the expiry, and the person approves it, edits a text
 step and approves it, or rejects it with a reason. Only a person holding the
 request's category decides it, so the Manager never answers one on its own
 authority (`Organizational-Context.md`).
+
+☐ Proposed (2026-12-03, the operator: "under an active manager, I expect that
+pretty much everything will be questions and approvals"; not built): three more
+kinds, so that what a person must decide is in the inbox, not only on the
+session's page.
+
+- **Security approval** (`security_approval`): a sandbox privilege gate (sudo,
+  [Sandboxing/Sudo-Broker.md](Sandboxing/Sudo-Broker.md)) or an egress gate
+  (a domain, [Sandboxing/Egress-Broker.md](Sandboxing/Egress-Broker.md)) that
+  stopped a command. Today these have their own routes
+  (`/sessions/{id}/sudo-approvals`, `/sessions/{id}/domain-approvals`) and are
+  not inbox items, so a person sees them only on the session's page. The item
+  carries `security {gate: 'sudo'|'egress', requestId, summary}`; it is decided
+  through the gate's own decision route, as on the task page.
+- **AREQ approval** (`areq_approval`): an AREQ the Manager proposed that needs a
+  person's approval ([Manager-Agent.md → FM-AREQ40](Manager-Agent.md)); today it
+  shows only under "Needs your approval" in the changes sidebar. The item carries
+  `areq {key, title}`; approve, reject and reword use `/api/v1/areqs/{key}/…`.
+  It is `normal`, `high` when the session that cites it is. The Manager's session
+  keeps running, so no cache ages.
+- **Interactive command** (`interactive_command`): a command the agent started
+  that waits on a terminal prompt and was handed to a person
+  ([Agent-Anti-Halting.md → AAH-AREQ5](Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+  The item carries `command {id, commandLine, classification, reason,
+lastOutput, pty}`; the agent may be working or stopped, and a stopped agent's
+  cache ages.
+
+A plan approval has no flow of its own today (an agent's plan is shown, never
+approved), so it is not an inbox kind; a plan the agent asks to have approved
+reaches the inbox as its blocked question.
 
 ## Session Priority
 

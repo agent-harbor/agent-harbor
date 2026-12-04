@@ -119,6 +119,7 @@ pub mod inbound_email;
 pub mod inbound_messages;
 pub mod inbox;
 pub mod inbox_claims;
+pub mod inbox_cursors;
 pub mod inbox_upkeep;
 pub mod ingest_facts;
 pub mod irc_inbound;
@@ -190,6 +191,7 @@ pub mod pty_stream;
 pub mod quic_recording_ingest;
 /// RAR5: wakes sessions parked until their account's rate-limit reset.
 pub mod rate_limit_wake;
+pub mod recent_recordings;
 /// Live-Upgrades OD-5: the sessions a restarted daemon has not heard from yet.
 pub mod reconnect_window;
 pub mod recording_summaries;
@@ -216,6 +218,7 @@ pub mod services;
 pub mod session_credentials;
 pub mod session_deletion;
 pub mod session_delivery;
+pub(crate) mod session_event_cache;
 pub mod session_git;
 pub mod session_handles;
 pub mod session_index;
@@ -337,4 +340,4 @@ pub use dependencies::{
 pub use error::{ServerError, ServerResult};
 pub use middleware::TenantMiddlewareConfig;
 pub use security_audit::SecurityAuditLogger;
-pub use server::{BoundServer, PORT_ANNOUNCEMENT_PREFIX, Server};
+pub use server::{BadgeOrgInclusionsReader, BoundServer, PORT_ANNOUNCEMENT_PREFIX, Server};

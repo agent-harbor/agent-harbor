@@ -853,10 +853,32 @@ pub mod guarded {
         sent(&state, &headers, caller, &session_id, send).await
     }
 
+    /// `POST /api/v1/sessions/{id}/interrupt`: [`ActKind::Prompt`] (a
+    /// turn's interrupt steers the session as a prompt does).
+    pub async fn post_interrupt(
+        Extension(tenant_ctx): Extension<TenantContext>,
+        manager: Option<Extension<ManagerCaller>>,
+        State(state): State<AppState>,
+        Path(session_id): Path<String>,
+    ) -> ServerResult<Json<running_agent::InterruptTurnResponse>> {
+        enforce_manager_consent(
+            &state,
+            &tenant_ctx,
+            manager.as_ref().map(|Extension(caller)| caller),
+            &session_id,
+            ActKind::Prompt,
+        )
+        .await?;
+        running_agent::post_interrupt(Extension(tenant_ctx), State(state), Path(session_id)).await
+    }
+
     /// `POST /api/v1/sessions/{id}/permissions/{req_id}`:
     /// [`ActKind::DecidePermission`].
+    #[allow(clippy::too_many_arguments)] // Each argument is one axum extractor.
     pub async fn post_respond_permission(
         Extension(tenant_ctx): Extension<TenantContext>,
+        Extension(principal): Extension<RequestPrincipal>,
+        Extension(authenticated): Extension<AuthenticatedTenantPrincipal>,
         manager: Option<Extension<ManagerCaller>>,
         State(state): State<AppState>,
         Path((session_id, req_id)): Path<(String, String)>,
@@ -874,6 +896,8 @@ pub mod guarded {
         .await?;
         let send = running_agent::post_respond_permission(
             Extension(tenant_ctx),
+            Extension(principal),
+            Extension(authenticated),
             State(state.clone()),
             Path((session_id.clone(), req_id)),
             Json(payload),

@@ -192,8 +192,9 @@ echo ">>> Streaming output to $LOG"
 # Run inside `bash -lc` so rustup-installed cargo/rustc are on PATH.
 # AH_TEST_RESOURCE_GUARD=1 instead of scripts/run-test-suite.sh: the guest is a
 # dedicated, single-tenant VM, so the isolation the runner provides (per-worktree
-# tmux socket, cgroup cap) is supplied by the VM boundary itself: no other
-# worktree runs tests in it, and an OOM or a full disk stays inside the guest.
+# tmux socket, the RunQuota lease on a shared host) is supplied by the VM
+# boundary itself: no other worktree runs tests in it, and an OOM or a full
+# disk stays inside the guest.
 # Force unbuffered stdout via `stdbuf -oL` so the host-side log stays
 # current (block-buffered stdout was a problem during early runs).
 "${SSH[@]}" "${AH_VM_USER}@${VM_IP}" \

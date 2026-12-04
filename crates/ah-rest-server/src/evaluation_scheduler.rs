@@ -81,11 +81,12 @@ use ah_inbox::{InboxItemKind, SelectorConfig};
 use ah_lib_loader::AhLib;
 use ah_llm_cost::{CacheWarmth, WarmthConfidence, WarmthState};
 use ah_manager_agent::decision::{
-    AutonomyCurve, CacheDeadline, ConsentBoundary, ConsentDecision, DeadlineConfidence,
-    DeadlineEvaluation, DeadlineStep, DecisionContext, DecisionError, DecisionFramework,
-    DecisionPoint, DecisionTimes, Evaluation, EvaluationReason, ManagerLlm, ManagerLlmError,
-    OutstandingRequest, PromptAssembler, QuestionGate, consent_boundary_from_categories,
-    deadline_step, evaluation_at, fire_margin,
+    AutonomyCurve, CacheDeadline, ConsentBoundary, ConsentDecision, DEFAULT_OPERATOR_ANSWERS,
+    DeadlineConfidence, DeadlineEvaluation, DeadlineStep, DecisionContext, DecisionError,
+    DecisionFramework, DecisionPoint, DecisionTimes, Evaluation, EvaluationReason, ManagerLlm,
+    ManagerLlmError, OperatorAnswer, OutstandingRequest, PromptAssembler, QuestionGate,
+    consent_boundary_from_categories, deadline_step, evaluation_at, fire_margin,
+    read_operator_answers, session_status_of,
 };
 use ah_rest_api_contract::{
     InboxClaimOutcome, ManagerDecisionAnswer, ManagerDecisionDelivery, ManagerDecisionOutcome,
@@ -1217,6 +1218,45 @@ impl ManagerItemEvaluator {
         })
     }
 
+    /// The operator's recent answers to `item`'s session, from this server's
+    /// feedback store. `None` for another server's session, whose answers
+    /// that server's store holds, and when the store could not be read: the
+    /// answers inform a draft, so a failed read leaves them out rather than
+    /// failing the evaluation.
+    async fn operator_answers(
+        &self,
+        item: &WaitingItem,
+        session: &ah_rest_api_contract::Session,
+    ) -> Option<Vec<OperatorAnswer>> {
+        if item.server.is_some() {
+            return None;
+        }
+        let read = async {
+            let tenant = crate::spend_dispatch::session_tenant(session)
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            Ok::<_, anyhow::Error>(
+                read_operator_answers(
+                    &self.state.db,
+                    &tenant,
+                    &item.session_id,
+                    DEFAULT_OPERATOR_ANSWERS,
+                )
+                .await?,
+            )
+        };
+        match read.await {
+            Ok(answers) => Some(answers),
+            Err(error) => {
+                tracing::warn!(
+                    session = %item.session_id,
+                    %error,
+                    "the operator's answers to the session could not be read"
+                );
+                None
+            }
+        }
+    }
+
     /// Evaluate `item` at `now_ms`, `elapsed` into its elapsed schedule,
     /// as `planned`, until `cancel` is cancelled: the user answered the
     /// item's session or stopped the Manager on it, or the item left the
@@ -1452,6 +1492,10 @@ impl ManagerItemEvaluator {
         // evaluation scheduler, "What the Manager is shown").
         let mut context = DecisionContext::with_curve(String::new(), self.curve);
         context.spec_root = None;
+        // The Draft answer's two read inputs (`specs/Manager-Agent-Invocations.md`
+        // § Draft answer), from the session's record and the feedback store.
+        context.session_status = Some(session_status_of(&subject.session));
+        context.operator_answers = self.operator_answers(item, &subject.session).await;
         // The Manager turn is a dispatch into the session's campaign, admitted
         // against every spend cap of its hierarchy before the Manager is asked
         // (`specs/Spend-Circuit-Breakers.md` §"Boundary 2", item 1). A refused

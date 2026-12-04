@@ -1274,6 +1274,7 @@ impl Fixture {
             .expect("create task row");
         let feedback = FeedbackRequestStore::new(self.harness.db.pool(), &tenant)
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: session_id.clone(),
                 feedback_type: FeedbackType::Question,
                 question: "Delete the build cache?".into(),

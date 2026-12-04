@@ -97,11 +97,20 @@ pub const PRODUCTION_LAUNCH_INVENTORY: &[ProductionLaunchInventoryEntry] = &[
         MANAGED_ADAPTER,
         ProductionLaunchClassification::Managed,
     ),
+    // Admitted only on request (Agent Session Supervision §3.2 "The CLI"):
+    // `ah <agent> --supervised`, or `supervision.launch = true`, asks the
+    // daemon (`ControlRequest::LaunchSupervisedSession`), whose task executor
+    // commits the obligation through the coordinator and starts the runner.
+    // Without it a direct launch is still unmanaged and claims no ledger row
+    // (M4 deliverable 2; `tests/session_supervision_direct_launcher.rs` in
+    // `ah-cli` checks both).
     entry(
         ProductionLaunchSurface::DirectCliAgent,
-        "ah-cli::agent_launchers",
-        "crates/ah-cli/src/agent_launchers.rs",
-        "define_agent_launcher!::*::run",
+        "ah-cli::supervised_cli_launch",
+        "crates/ah-cli/src/supervised_cli_launch.rs",
+        "define_agent_launcher!::*::run -> supervised_cli_launch::run -> \
+         ControlRequest::LaunchSupervisedSession -> handlers::tasks::create_task_from_body -> \
+         TaskExecutor::start_task_inner",
         MANAGED_ADAPTER,
         ProductionLaunchClassification::Managed,
     ),

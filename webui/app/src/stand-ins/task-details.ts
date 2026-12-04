@@ -24,6 +24,7 @@ import {
   createStandInComposerAutocomplete,
   type StandInComposerAutocompleteOptions,
 } from './composer-autocomplete';
+import { createStandInSessionSearch } from './session-search';
 import {
   keyframesFromFrames,
   type FetchKeyframes,
@@ -659,6 +660,24 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
     diffSessionFile: async (_id: string, path: string) => ({
       diff: fixture.fileDiffs[path] ?? '',
     }),
+    // Smart links' `resolve-path` (TLINK-AREQ2): a token names the fixture's
+    // files whose path ends with it, so a path the fixture does not hold
+    // resolves to nothing and stays plain text.
+    resolveSessionPath: async (_id: string, request: { token: string }) => {
+      const token = request.token.replace(/^\.\//, '');
+      const paths = [
+        ...new Set([...Object.keys(fixture.fileDiffs), ...Object.keys(fixture.fileContents ?? {})]),
+      ].filter(path => path === token || path.endsWith(`/${token}`));
+      return {
+        candidates: paths.map(path => ({
+          path,
+          exists: true,
+          is_dir: false,
+          modified_in_session: path in fixture.fileDiffs,
+        })),
+        resolution: paths.length === 0 ? 'none' : paths.length === 1 ? 'unique' : 'ambiguous',
+      };
+    },
     // The Files view's Load Full File: the head's metadata, then its first bytes.
     getSessionFileMetadata: async (_id: string, path: string) => fileMetadata(fixture, path),
     readSessionFile: async (_id: string, path: string, options?: { range?: string }) =>
@@ -1342,6 +1361,8 @@ export function createMockTaskDetailsServices(
     voice: createStandInVoiceRecorder(),
     // The composer's completion: the stand-in session workspace (WAC-AREQ2).
     autocomplete: createStandInComposerAutocomplete(fixture.autocomplete),
+    // The top bar search box: the stand-in session index (HSS4).
+    search: createStandInSessionSearch(),
     // The main session's model: a catalog of three agent programs, switches
     // that succeed (or fail, `models.switchFails`) after a short wait, and the
     // spend per model (several, with sub-agents, `models.multiModelSpend`).

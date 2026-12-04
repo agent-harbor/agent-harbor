@@ -38,8 +38,10 @@ DESCRIPTION
   Send a synthetic ah.campaign -> ah.session -> gen_ai.chat trace, with a
   fresh canary secret in its prompt, through the secret shield and the
   configured exporter. Succeeds when the shield replaced the canary before
-  serialization and the collector accepted every span (2xx / gRPC OK) with
-  nothing dropped; fails, saying which check failed, otherwise. Never
+  serialization and the collector accepted every span, as
+  OpenTelemetry-Observability-Export.md § CLI Diagnostic Surface defines it
+  (a partially rejected export fails); fails, saying which check failed,
+  otherwise. Never
   contacts anything but the configured endpoint.
 
 OPTIONS

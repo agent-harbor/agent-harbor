@@ -20,6 +20,7 @@ use tokio::time::{Duration, Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::helper_bin::{FUSE_HOST, is_terminal_spawn_error};
 use crate::supervisor_process::{
     OwnedSupervisor, ProcessGroupGuard, TRANSPORT_TERMINATION_POLICY, configure_owned_process,
     terminate_and_reap,
@@ -31,7 +32,6 @@ use crate::types::{
     AgentHarborFsFuseStatusData,
 };
 
-const DEFAULT_HOST_BIN: &str = "agentharborfs-fuse-host";
 const DEFAULT_MOUNT_TIMEOUT_MS: u32 = 15_000;
 const UNMOUNT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
@@ -178,6 +178,10 @@ pub enum FuseError {
     Runtime(String),
     #[error("failed to spawn agentharborfs-fuse-host: {0}")]
     Spawn(String),
+    /// The resolved host cannot be executed (missing, or its interpreter
+    /// missing, or not executable). Terminal: retrying cannot succeed.
+    #[error("{0}")]
+    HelperUnavailable(String),
     #[error("mount did not become ready within {0:?}")]
     ReadyTimeout(Duration),
     #[error("operation cancelled")]
@@ -285,7 +289,9 @@ impl AgentHarborFsFuseManager {
         // until the 15 s mount-readiness wait fires with a blind "mount did
         // not become ready" (the Linux packaged-daemon defect). The resolved
         // path is handed to the supervisor so it never re-resolves by PATH.
-        let host_bin = locate_host_bin().map_err(FuseError::runtime)?;
+        // The resolution order is shared with the interpose daemon
+        // (`helper_bin`).
+        let host_bin = FUSE_HOST.locate().map_err(FuseError::runtime)?;
         debug!(operation = "fuse_mount_host_bin_resolved", host_bin = %host_bin.display(), "Resolved AgentHarborFS FUSE host binary");
 
         debug!(operation = "fuse_mount_prepare_runtime", mount_point = ?String::from_utf8_lossy(&request.mount_point), "Preparing FUSE runtime paths");
@@ -729,107 +735,6 @@ fn runtime_dir_from_env() -> PathBuf {
         .unwrap_or_else(|_| ah_domain_types::get_default_fuse_runtime_dir())
 }
 
-/// Resolve the `agentharborfs-fuse-host` binary the supervisor will spawn.
-///
-/// Resolution is **deterministic** and never relies on the daemon process's
-/// ambient `PATH`: a packaged/fleet daemon runs with a `PATH` that carries zfs,
-/// btrfs and coreutils but no directory holding the host helper, so a bare-name
-/// spawn could only ever `ENOENT` (the Linux facet of the Windows
-/// `locate_host_binary` defect — see
-/// `issues/2026-11-17-ah-branch-create-agentharborfs-fuse-on-linux-never-launches-the-host-...`).
-///
-/// Order, first existing candidate wins:
-///   1. `$AGENTHARBORFS_FUSE_HOST_BIN` — operator/dev override. When it is set
-///      but does not name an executable we return an error naming it, rather
-///      than silently searching on, so the mistake is reported.
-///   2. Beside the running daemon (`current_exe()`'s directory). On Linux
-///      `current_exe()` resolves `/proc/self/exe` to the *real* binary, so this
-///      is the daemon's own build/install directory whether it was reached
-///      through a symlink (a `symlinkJoin` bundle) or not. The dev build puts
-///      `ah-fs-snapshots-daemon` and `agentharborfs-fuse-host` side by side in
-///      the same cargo target profile directory, and the packaged daemon ships
-///      the host beside it, so this leg serves both.
-///   3. A sibling `../libexec/agentharborfs-fuse-host` and
-///      `../libexec/agent-harbor/agentharborfs-fuse-host` — the documented
-///      install layout (the activation-store upgrade tests stage the host at
-///      `libexec/agentharborfs-fuse-host`; the remote-session daemon is shipped
-///      under `libexec/agent-harbor/`).
-///   4. When the daemon runs as a test binary (`current_exe()` under `deps/`),
-///      the profile directory one level up — where `cargo build` drops the
-///      stable copy of a sibling artifact.
-fn locate_host_bin() -> Result<PathBuf, String> {
-    if let Some(value) = std::env::var_os("AGENTHARBORFS_FUSE_HOST_BIN") {
-        let explicit = PathBuf::from(value);
-        if is_executable_file(&explicit) {
-            return Ok(explicit);
-        }
-        return Err(format!(
-            "AGENTHARBORFS_FUSE_HOST_BIN does not name an executable file: {}",
-            explicit.display()
-        ));
-    }
-
-    let exe_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
-    let candidates = host_bin_candidates(exe_dir.as_deref());
-    if let Some(found) = candidates.iter().find(|c| is_executable_file(c)) {
-        return Ok(found.clone());
-    }
-
-    Err(format!(
-        "{DEFAULT_HOST_BIN} not found. Set AGENTHARBORFS_FUSE_HOST_BIN to its \
-         path, or install it beside the daemon ({}) or under a sibling \
-         libexec/. Searched: {candidates:?}. For a source/dev tree build it \
-         with: cargo build -p agentharborfs-fuse-host.",
-        exe_dir
-            .as_deref()
-            .map(|d| d.display().to_string())
-            .unwrap_or_else(|| "<current_exe unavailable>".to_string()),
-    ))
-}
-
-/// Pure path-search for the host binary, factored out of [`locate_host_bin`] so
-/// the search order can be unit-tested without touching the real
-/// `current_exe()` or filesystem. `exe_dir` is the directory of the running
-/// daemon (`None` when `current_exe()` is unavailable).
-fn host_bin_candidates(exe_dir: Option<&Path>) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(dir) = exe_dir {
-        // Beside the daemon: dev cargo target profile dir, and the packaged
-        // bundle that ships the host next to `ah-fs-snapshots-daemon`.
-        candidates.push(dir.join(DEFAULT_HOST_BIN));
-        // Documented install layout: daemon in `bin/`, host in a sibling
-        // `libexec/` (directly, and under the `agent-harbor/` subdir the
-        // remote-session daemon already uses).
-        if let Some(prefix) = dir.parent() {
-            candidates.push(prefix.join("libexec").join(DEFAULT_HOST_BIN));
-            candidates.push(prefix.join("libexec").join("agent-harbor").join(DEFAULT_HOST_BIN));
-        }
-        // A daemon test binary lives in `<profile>/deps/`; the stable sibling
-        // copy sits one level up in `<profile>/`.
-        if dir.file_name().is_some_and(|name| name == "deps") {
-            if let Some(profile_dir) = dir.parent() {
-                candidates.push(profile_dir.join(DEFAULT_HOST_BIN));
-            }
-        }
-    }
-    candidates
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        match std::fs::metadata(path) {
-            Ok(meta) => meta.is_file() && meta.permissions().mode() & 0o111 != 0,
-            Err(_) => false,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        path.is_file()
-    }
-}
-
 fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf, String> {
     let s = String::from_utf8(bytes.to_vec()).map_err(|e| format!("invalid UTF-8 path: {e}"))?;
     Ok(PathBuf::from(s))
@@ -1181,6 +1086,25 @@ async fn supervisor_loop(context: FuseSupervisorContext) {
                         break;
                     }
                 }
+            }
+            Err(FuseError::HelperUnavailable(error)) => {
+                // A host that cannot be executed is reported at once, not
+                // retried with backoff until the readiness wait gives up
+                // (FS-Snapshots-Overview.md § "How the daemon resolves its
+                // helper binaries").
+                warn!(error = %error, "agentharborfs-fuse-host cannot be executed; failing the mount");
+                update_status(
+                    &status,
+                    &request,
+                    &runtime,
+                    AgentHarborFsFuseState::Failed,
+                    0,
+                    restart_count,
+                    Some(error.clone()),
+                )
+                .await;
+                terminal_error = Some(error);
+                break;
             }
             Err(err) => {
                 restart_count += 1;
@@ -1562,7 +1486,16 @@ async fn spawn_agentharborfs_host(
         "spawning agentharborfs-fuse-host"
     );
 
-    let child = cmd.spawn().map_err(|err| FuseError::Spawn(err.to_string()))?;
+    let child = cmd.spawn().map_err(|err| {
+        let message = format!("{}: {err}", binary.display());
+        if is_terminal_spawn_error(&err) {
+            FuseError::HelperUnavailable(format!(
+                "cannot execute agentharborfs-fuse-host at {message}"
+            ))
+        } else {
+            FuseError::Spawn(message)
+        }
+    })?;
     let process_group = ProcessGroupGuard::for_child(&child).map_err(|error| {
         FuseError::runtime(format!(
             "failed to retain agentharborfs-fuse-host process-group ownership: {error}"
@@ -2476,6 +2409,46 @@ while true; do sleep 1; done
         );
     }
 
+    /// A host that resolves but cannot be executed (its interpreter is
+    /// missing, so `execve` fails with `ENOENT`) fails the mount at once with
+    /// that cause, instead of being retried with backoff until the 15 s
+    /// readiness wait expires (FS-Snapshots-Overview.md § "How the daemon
+    /// resolves its helper binaries").
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_host_that_cannot_execute_fails_the_mount_at_once() {
+        let _guard = TEST_GUARD.lock().await;
+        let runtime_dir = tempdir().expect("create FUSE runtime directory");
+        let mount_root = tempdir().expect("create mount root");
+        let host_dir = tempdir().expect("create broken host directory");
+        let broken = host_dir.path().join("agentharborfs-fuse-host");
+        fs::write(&broken, "#!/nonexistent/agentharborfs-test-interpreter\n")
+            .expect("write broken host");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&broken, fs::Permissions::from_mode(0o755))
+                .expect("make broken host executable");
+        }
+        let _runtime = ScopedEnv::set("AGENTHARBORFS_FUSE_RUNTIME_DIR", runtime_dir.path());
+        let _host = ScopedEnv::set("AGENTHARBORFS_FUSE_HOST_BIN", &broken);
+
+        let manager = AgentHarborFsFuseManager::new();
+        let started = Instant::now();
+        let result = manager.mount(sample_request(&mount_root.path().join("mnt"))).await;
+        let elapsed = started.elapsed();
+        let error = result.expect_err("a host that cannot execute must fail the mount").to_string();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "an unexecutable host must fail at once, took {elapsed:?}: {error}"
+        );
+        assert!(
+            error.contains("cannot execute agentharborfs-fuse-host at")
+                && error.contains(&broken.display().to_string()),
+            "error must name the cause and the binary: {error}"
+        );
+        manager.unmount(b"").await.expect("the failed mount must leave a clean manager");
+    }
+
     // Production-mode default-path assertions are platform-specific by
     // design: Linux uses XDG_RUNTIME_DIR (per-user); macOS uses
     // /var/run/agent-harbor (system-wide LaunchDaemon path); Windows
@@ -2579,7 +2552,7 @@ while true; do sleep 1; done
     #[test]
     fn host_bin_candidates_search_sibling_then_libexec() {
         let exe_dir = PathBuf::from("/opt/agent-harbor/bin");
-        let candidates = host_bin_candidates(Some(&exe_dir));
+        let candidates = FUSE_HOST.candidates(Some(&exe_dir));
         // The daemon's own directory (a dev cargo-target profile dir, or a
         // bundle that ships the host beside the daemon) comes first.
         assert_eq!(candidates[0], exe_dir.join("agentharborfs-fuse-host"));
@@ -2609,7 +2582,7 @@ while true; do sleep 1; done
         // A daemon test binary lives in `<profile>/deps/`; the stable sibling
         // copy of the host sits one level up.
         let exe_dir = PathBuf::from("/work/target/debug/deps");
-        let candidates = host_bin_candidates(Some(&exe_dir));
+        let candidates = FUSE_HOST.candidates(Some(&exe_dir));
         assert!(
             candidates.contains(&PathBuf::from("/work/target/debug/agentharborfs-fuse-host")),
             "profile-dir fallback missing for a deps/ test binary: {candidates:?}"
@@ -2618,7 +2591,7 @@ while true; do sleep 1; done
 
     #[test]
     fn host_bin_candidates_empty_without_exe_dir() {
-        assert!(host_bin_candidates(None).is_empty());
+        assert!(FUSE_HOST.candidates(None).is_empty());
     }
 
     #[cfg(target_os = "linux")]

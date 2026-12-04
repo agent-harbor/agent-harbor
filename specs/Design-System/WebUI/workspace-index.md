@@ -74,6 +74,10 @@ and `workspace-index-page-vm.ts`, `webui/app/src/viewmodel/workspace-index-vm.ts
 `webui/app/src/components/layout/WorkspaceIndexCounters.tsx` and
 `WorkspaceSwitcher.tsx`, the shared `HistorySearch`, `TaskDetailsShell`,
 `PageTopBar`/`TopBarSearch`, `WorkspaceSidebar`, `lib/org-to-markdown.ts`.
+The card list, the page frame, the shell's ViewModel and the list's keys
+are `webui/app/src/components/browse-page/` (since 2026-12-03), shared with
+the inbox page ([inbox-page.md](inbox-page.md)): a change to them is checked
+on both pages.
 Stories: `src/stories/pages/WorkspaceIndex.stories.tsx` (`Pages/Workspace
 Index`, 9 stories) over `stories/fixtures/workspace-index.generated.json`
 (this repository's own issues and AREQs, a 60-issue and 80-AREQ sample), and
