@@ -114,13 +114,17 @@ Manager Agent, a channel adapter) sends a message into a session:
   consumption. There are two live transports, tried in this order:
   1. a **registered structured-prompt consumer**, which acknowledges a complete structured
      frame and turns the message into a new agent turn;
-  2. failing that, the **PTY that wraps the session's TUI**, written as terminal input
+  2. when no structured-prompt consumer is registered, the **PTY that wraps the session's
+     TUI**, written as terminal input
      ended with Enter as a terminal sends it, a carriage return (`\r`). A TUI reads its
      terminal in raw mode, where a line feed is Ctrl+J and does not submit (Claude Code
      inserts a line break), and a line-reading program gets the `\r` as `\n` from the
      terminal (`ICRNL`).
 
-  Canonical delivered history is projected only after the chosen transport succeeds.
+  Canonical delivered history is projected only after the chosen transport succeeds. A
+  structured delivery whose outcome is ambiguous (the consumer may have taken the frame) is
+  never retried on the PTY or re-dispatched: its operation stays `uncertain` until it is
+  reconciled ([REST-Service/API.md](REST-Service/API.md), `deliveryState`).
 
 - **If `Dormant`** and its status ends only the execution -- append the message to the durable
   inbox and atomically transition to `Resuming`: restore the session (snapshot + session file),

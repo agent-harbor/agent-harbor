@@ -150,13 +150,16 @@ pub struct InputAck {
 }
 ```
 
-- **At-most-once application.** The session records each applied
+- **At-most-once application.** The session records each accepted
   `idempotency_key` with a digest of its payload and the `InputAck` it returned,
   for the session lifetime. A repeated key with the same payload is **not
   re-applied**; the original `InputAck` (same `input_seq`) is returned with
   `duplicate: true`, so a retry is safe and observably a no-op rather than, e.g.,
   sending a prompt twice or toggling a permission back. A repeated key with a
-  different payload is rejected.
+  different payload is rejected. The `InputAck` says the input was accepted, not
+  that it was applied: what became of it is the state of its delivery operation
+  ([Session-Lifecycle.md § Unified Delivery](Session-Lifecycle.md#unified-delivery)),
+  which a duplicate is answered with as it stands.
 - **Per-client sequences.** `client_seq` is scoped to `(session, client_id)`.
   Each client instance (a WebUI tab, a TUI, an SDK process, one participant's
   connection in a [multi-participant session](Multi-Participant-Sessions.md))
@@ -166,11 +169,14 @@ pub struct InputAck {
   clients and applies inputs in `input_seq` order. A `client_seq` that regresses
   within its `client_id` (arrives after a higher one already applied) is rejected
   as a stale/duplicate rather than reordered.
-- **Durability.** The idempotency ledger (applied keys with their digests and
-  acks, and the last applied `client_seq` of each `client_id`) is written with the
-  input in one durable write, before the input is delivered, and survives a
-  process restart, a dormant/resume cycle and an executor replacement: it lives
-  with the session, not with the process serving it.
+- **Durability.** The idempotency ledger (accepted keys with their digests and
+  acks, and the last accepted `client_seq` of each `client_id`) is written with the
+  input's delivery operation in one durable write, before the input is dispatched,
+  and survives a process restart, a dormant/resume cycle and an executor
+  replacement: it lives with the session, not with the process serving it. A
+  crash between that write and the dispatch leaves the operation `pending`, and
+  it is dispatched once; a crash after the dispatch leaves it `uncertain`, and it
+  is reconciled, never dispatched again.
 - **Concurrent calls.** Concurrent `input`/`model`/`permissions` calls on one session
   are **serialized by `input_seq`** into a single deterministic order; the
   `respond_to_permission` for a given `req_id` is idempotent on `req_id` as well, so a
