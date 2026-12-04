@@ -3692,6 +3692,35 @@
       description: Windows prepared sessions launch from ProgramData/LocalAppData activation store, not installer resources
       status: pending
 
+** M32: The glibc-linked objects meet the Linux binary compatibility floor
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Packaging.md § Supported Linux systems makes the portable tarball's two
+   glibc-linked objects, =agentharborfs-daemon= and
+   =libagentharborfs_interpose_shim.so=, follow the Metacraft Linux binary
+   compatibility floor (metacraft-dev-guidelines
+   =policies/linux-binary-compatibility.md=: glibc 2.31, so Ubuntu 20.04,
+   Debian 11, RHEL 9 and their successors). Today both are built against the
+   Nix package set's glibc (=nix/packages.nix= =agentharborfs-daemon-portable=),
+   so they need glibc 2.39 or newer (M16), and the portable verify scripts start
+   them on =ubuntu:24.04= only.
+
+*** Deliverables
+    - [ ] Build both objects against a sysroot whose glibc is no newer than the floor (an older Nix glibc or a pinned sysroot), for x86_64 and aarch64.
+    - [ ] The release reads the =GLIBC_*= symbol versions of every dynamically linked ELF object in the portable tarball (=objdump -T=) and fails when one is newer than the floor (Packaging.md § 3, glibc floor).
+    - [ ] The release starts =ah= and =agentharborfs-daemon=, and runs a command under the interpose shim, on Ubuntu 20.04, as a release condition.
+    - [ ] The other Linux artifacts the policy covers (the native packages' portable variants, the Electron packages) are checked against the same floor, or Packaging.md names the build that serves systems older than it.
+
+*** Verification
+    - test_name: portable_tarball_glibc_symbols_do_not_exceed_the_floor
+      description: The symbol-version check run on the built tarball passes; run on a copy of =agentharborfs-daemon= linked against the current Nix glibc, it fails naming the object and its newest =GLIBC_= version.
+      status: pending
+    - test_name: portable_tarball_starts_on_the_floor_distribution
+      description: In an Ubuntu 20.04 container, =ah --version= and =agentharborfs-daemon --version= succeed and a command run with the shim preloaded exits 0. Control: the same in =ubuntu:24.04=.
+      status: pending
+
 * References
 
   - [[https://developer.apple.com/system-extensions/][Apple System Extensions]]
