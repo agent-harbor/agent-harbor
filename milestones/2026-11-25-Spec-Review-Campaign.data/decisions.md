@@ -421,3 +421,12 @@ turns the new files into review bundles afterwards.
 - 2026-12-04 — Q-1008: imported passkeys sign under a hub signing lease (one holder, fencing number), so counters never regress.
 - 2026-12-04 — Q-1023: secrets are never passed on argv in any profile; typed delivery only.
 - 2026-12-04 — Q-1024: provisioned secrets use authenticated HPKE with the sender key pinned in the measured configuration.
+- 2026-12-04 — Q-1026: the canonical trace classifier takes a scope descriptor (file, package, code object).
+- 2026-12-04 — Q-1027: calls and returns across a skipped scope attach to the nearest traced ancestor.
+- 2026-12-04 — Q-1028: the JS recorder records a return only on completion after `finally`; unwinding stays Phase 2+.
+- 2026-12-04 — Q-1025: trace filter value policies compose by appending; relaxing an earlier redaction must be explicit.
+- 2026-12-04 — Q-1031: at a usage-window reset, carried spend is charged to the next window.
+- 2026-12-04 — Q-1032: credential policy classes are planned jointly over shared accounts.
+- 2026-12-04 — Q-1033: `os=` and `role:` recipient selectors resolve within the sender's workspace or campaign.
+- 2026-12-04 — Q-1029: every shell-recorder event line carries its producer id and a sequence number, mapped to a CTFS thread.
+- 2026-12-04 — Q-1030: a shell recording ends at the root script's exit; late events get a bounded drain, then are dropped and counted.
