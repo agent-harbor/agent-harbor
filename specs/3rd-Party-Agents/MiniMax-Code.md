@@ -422,10 +422,13 @@ inputs for the probe:
   proxy.
 - Inference hosts _(source)_: `api.minimax.io` (global) and `api.minimaxi.com`
   (China), Anthropic-compatible paths (`/anthropic`, a `messages-api` compat
-  path) and `/v1`. Auth and account hosts for the OAuth flow
-  (`account.minimax.io` / `account.minimax.cn`, `agent.minimax.io` /
-  `agent.minimax.cn`, per `MAVIS_REGION`; § Measured behaviour) must be
-  forwarded untouched.
+  path) and `/v1`, and the account LLM gateway `/mavis/api/v1/llm/v1` on
+  `agent.minimax.io` / `agent.minimax.cn` (the OAuth login's inference
+  route; M17 measures it against a live login). Requests are classified by
+  host and path, not by host: the account hosts (`account.minimax.io` /
+  `account.minimax.cn`) and every other path of `agent.minimax.*` (model
+  catalog, skill hub, OAuth client metadata), per `MAVIS_REGION`
+  (§ Measured behaviour), are forwarded untouched.
 
 ## OpenCode provider-mapping path (existing; complementary)
 
