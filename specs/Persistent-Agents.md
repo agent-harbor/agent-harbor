@@ -291,8 +291,10 @@ of [Auto-Daemonization](Auto-Daemonization.md) § "The same coordinates for a
 machine caller" with these two fields beside its own. The fields report the
 preflight of the process the caller ran; a detached run plans the seed again when
 it starts, so the seeded session's record names the cut it was written from. A
-foreground launch prints no object of its own, because its stdout is the agent's
-output; it prints no seed line either. This replaces the separate stdout line
+foreground seeded launch prints no JSON object, because its stdout is the agent's
+output, so it reports no coverage on stdout and no seed line; the coverage stays in
+the seeded session's record, and a lossy seed's notice still goes to stderr.
+_Approved 2026-12-03 by ZK (a foreground seeded launch's --json coverage)._ This replaces the separate stdout line
 `{"seededFrom": …, "coverage": …}` that FM2 slice S3 printed before the launch's
 other output (FM2 Spec Changes record 18).
 _Approved 2026-12-01 by ZK (where --json reports a seed's coverage)._

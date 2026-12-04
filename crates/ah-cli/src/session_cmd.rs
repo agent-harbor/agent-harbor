@@ -3917,7 +3917,7 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
     // up from history and then followed live. Both come from the REST server
     // the follower already talks to, and both are best effort — the terminal
     // view does not depend on them.
-    let agent = session_agent_software(&client, &args.session_id).await;
+    let (agent, agent_version) = session_agent(&client, &args.session_id).await;
     let agent_display_name = agent.map(|software| software.short_display_name().to_string());
     // The status row's gutter follows the agent and its changes segment the
     // session's snapshot mode (`specs/Session-Viewer-Status-Bar.md`
@@ -3925,6 +3925,12 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
     let status_row_facts = ah_tui::session_viewer_deps::SessionStatusRowFacts {
         agent_software: agent,
         fs_snapshot_mode: session_fs_snapshot_mode(&client, &args.session_id).await,
+        // What the agent's own screen shows at its recorded version
+        // (ACM-AREQ2), hidden from the native row (SVSB-AREQ16).
+        agent_screen_facts: ah_tui::view::status_bar::agent_screen_facts(
+            agent,
+            agent_version.as_deref(),
+        ),
     };
     let (event_tx, event_rx) = crossbeam_channel::unbounded::<ah_core::SessionEvent>();
     let event_feed = tokio::spawn(feed_session_view_events(
@@ -3957,18 +3963,26 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
     result
 }
 
-/// `session_id`'s agent, from the session record; the viewer names it by its
-/// concise display name (`AgentSoftware::short_display_name`, e.g. `Claude`),
-/// the form the recorder's own viewer uses. `None` when the server cannot say.
-async fn session_agent_software(
+/// `session_id`'s agent and its version, from the session record; the viewer
+/// names the agent by its concise display name
+/// (`AgentSoftware::short_display_name`, e.g. `Claude`), the form the
+/// recorder's own viewer uses, and asks the capability model what its screen
+/// shows at the version (ACM-AREQ2). `None` for either when the server cannot
+/// say.
+async fn session_agent(
     client: &ah_rest_client::RestClient,
     session_id: &str,
-) -> Option<ah_domain_types::AgentSoftware> {
+) -> (Option<ah_domain_types::AgentSoftware>, Option<String>) {
     match client.get_session(session_id).await {
-        Ok(session) => Some(session.agent.agent.software),
+        // The version as the server records it: the launcher's `--version`
+        // probe, or a stand-in (`latest`) that no version scope matches.
+        Ok(session) => (
+            Some(session.agent.agent.software),
+            Some(session.agent.agent.version).filter(|version| !version.is_empty()),
+        ),
         Err(error) => {
             tracing::debug!(%error, "session view: the session record names no agent");
-            None
+            (None, None)
         }
     }
 }
@@ -10622,7 +10636,9 @@ async fn deliver_session_intent(
     let outcome = crate::dashboard_lease::deliver_to_viewers(&control_sock, session_id, intent)
         .await
         .map_err(|reason| anyhow::anyhow!(reason))?;
-    print_json(&outcome)
+    // One compact JSON line, as `ah tui open` prints its answer: the desktop
+    // app reads exactly that line (`electron-app/src/main/session-intent.ts`).
+    crate::rest_cli::write_stdout_line(&serde_json::to_string(&outcome)?)
 }
 
 async fn handle_session_popup(args: SessionPopupArgs) -> Result<()> {

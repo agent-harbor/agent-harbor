@@ -62,7 +62,9 @@ nearest lower level it has, and the launch report shows the result as
 process's environment. **Security-critical** (a variable such as an API base
 URL or a preload path changes where the agent sends data or what it runs).
 Secrets do not belong here: a credential is an Extension `[[credentials]]`
-entry injected from the vault. A name that a launcher sets itself (the proxy
+entry injected from the vault. A name is `[A-Za-z_][A-Za-z0-9_]*`; layers merge
+per variable, and each variable a repository or workspace layer sets needs
+consent ([README § Security](README.md#security)). A name that a launcher sets itself (the proxy
 and credential variables) is refused with an error naming the launcher.
 
 ## Context exclusion
@@ -151,7 +153,10 @@ attributePRsToAgent: false}`. - Amp: `amp.git.commit.coauthor.enabled` and
 ## Terminal presentation
 
 User scope only (a repository cannot set them; they are reported
-`ignored: not a user layer` when it tries).
+`ignored: not a user layer` when it tries). The layers read are the user's own:
+the user file, the account's managed file, and the invoking user's environment,
+`--config` and flags; the system, organisation, team, workspace and repository
+layers are not.
 
 | Key                             | Type                        | Meaning                                                                                                                                                   |
 | ------------------------------- | --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |

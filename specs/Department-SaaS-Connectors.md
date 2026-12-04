@@ -4192,7 +4192,24 @@ L, innermost first:
 3. an entry that step 2 finds and whose `admitted` lacks L does not decide
    alone: L takes the stricter of that entry's effect and the effect L would
    have without it (the walk continued above it, then APR-AREQ7's rules 2 to
-   5);
+   5). When the effects tie, the stricter of the two entries decides, with
+   its limits and cancel window: an entry is at least as strict as another
+   when each of its limits is within the other's (an absent limit is
+   unbounded) and its cancel window is at least as long. When both are as
+   strict as each other, the entry the walk continued to decides (the entry
+   step 2 found, when the walk ended in rules 2 to 5, which carry no
+   limits); when neither is, because each is stricter in some limit, the
+   step is `approval` and goes to a person;
+   _(The tie sentence and the rule below for a webhook dispatch were added
+   2026-12-01: the slice 7 review found that "stricter" did not say whose
+   limits a tie keeps, and that a connector's own entry decided a dispatch
+   nobody admitted. Approved 2026-12-04 by ZK (slice 7 amendments: the
+   step-3 tie and the webhook dispatch).)_
+   A **webhook dispatch** has its connector capability as L, so the entry
+   keyed by L is also the connector's set entry. For the dispatch that entry
+   is treated as step 2 finds it: unless its `admitted` lists L, step 3
+   applies, so a connector version that adds a webhook does not run it under
+   an entry written before the webhook existed;
 4. when steps 1 and 2 find nothing, APR-AREQ7's rules 2 to 5 apply to L: the
    shorthands, `*`, the preset and `approval`. When L refines another member
    (below), APR-AREQ7's refinement rule applies as well, since L then has no
@@ -5163,7 +5180,9 @@ adds:
 - **`GET /api/v1/capabilities`** (APR-AREQ11): a connector entry also lists its
   `tools` (`{ extension, tool, tier }`) and `adapters`. It also gives its
   `level` (`top`, `connector` or `tool`), the set it is a member of
-  (`member_of`) and, for a set, its `members`. With `?workspace=`
+  (`memberOf`) and, for a set, its `members`. _(Spelling amended
+  2026-12-01 to the contract's camelCase. Approved 2026-12-04 by ZK (slice 7
+  amendments: the `memberOf` spelling).)_ With `?workspace=`
   its effective effect is given per tier, with `enforcement` (`credential` or
   `gateway`) for read-tier tools, and a set's entry gives its `exclude` and
   the members it has not admitted.
@@ -5886,7 +5905,23 @@ matched on the validated `CONNECT` host, then:
 
 The most specific route wins (a literal beats `{name}`, which beats `*`, which
 beats `**`); two routes of the same specificity that can match one request are
-a manifest error, found at load, never at request time.
+a manifest error, found at load, never at request time. Two routes that can
+match one request and are more specific in different segments (`/{a}/x` and
+`/y/{b}`) have no winner and are the same error (agent-proposed). A route with a
+`body_match` declares a `body_format` of `json` or `form`: a `multipart` body is
+read differently by the gate and the vendor, and a route with no body has no
+member to match (agent-proposed).
+
+**Resource templates** (agent-proposed). In a `resource` template, `{name}` is a
+path capture, `{query.x}` is the query parameter `x` and `{body.x}` is the member
+`x` of the request body; a name that is none of these is a manifest error on a
+route, and a template that is not well formed (an unclosed or empty `{}`) is a
+manifest error on every table. A
+`{body.x}` template on a `multipart` route is refused (rule 9).
+
+**Path B is entered by the map** (agent-proposed). A service takes Path B when any
+entry of its maps carries `action` or `risk`. From then on every entry needs both
+(rule 8), so a half-converted map is a manifest error, not a silent mix of paths.
 
 **Fail-closed rules** (each refusal is a local `403`, with an
 `ah-connector-broker-refusal` id and no body from the vendor, as the broker
@@ -5959,7 +5994,8 @@ array in field order) only when none of its operations declares an
 separately. A
 subscription, an unknown directive, an introspection field the table does not
 map, a batch array of operations and a persisted-query request whose hash the
-table does not list (`persisted = [{ sha256 = "...", operation = "..." }]`) are
+table does not list (`persisted = [{ sha256 = "...", operation = "..." }]`, which on a Path B
+service also carries `action` and `risk`, agent-proposed) are
 refused. The arguments are the field's arguments with the variables resolved
 and inline literals taken as written, so an `amount_field` reads the value the
 vendor will see. A `200` answer whose body has an `errors` member is a failed
@@ -5968,7 +6004,9 @@ effect (`failure_when = "/errors"`).
 **Batch endpoints.** A route that carries several operations in one request (a
 JSON array of calls, a `/batch` endpoint, a JSON-RPC batch) is refused unless the
 manifest declares `[[gate_batches]]`: `items` (a JSONPath to the array), the
-`item_route` each element is classified by, and `max_items` (at most 100). The
+`item_route` each element is classified by (agent-proposed: three JSON pointers
+into the element, `method`, `path` and `body`, defaulting to `/method`, `/path`
+and `/body`), and `max_items` (at most 100). The
 request's tier is the strictest among its items, it is held as one proposal
 that lists them (refused when more than one item's operation declares an
 `amount_field`), and the replay sends the canonical re-serialization. A
@@ -6345,6 +6383,11 @@ named):
 9. **A `resource` template never reads a `multipart` body**, because the gate and the
    vendor can disagree on the parts. A route whose resource lives there cannot take
    Path B and stays on the per-call hold, where the whole request is what is approved.
+
+**Where `tools_digest` lives** (agent-proposed). The `gate_schema = 1` tables
+carry no `tools_digest`: the digest pins the wrapped server's tool list, so it
+belongs to the wrapped-MCP gateway's server entry, and M9 places it there with the
+wrapped-server work rather than in the map tables.
 
 The rules in [Manifest Validation Rules](#manifest-validation-rules) that bind
 categories to tables ("Categories travel with their tables") gain the pair

@@ -86,37 +86,106 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M1: The =agent-config= configuration schema
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on:
 :END:
 
 *** Deliverables
-- [ ] Typed configuration for every key in the spec's concept index
+- [x] Typed configuration for every key in the spec's concept index
   (=crates/ah-config-types=), all task-scoped, with the per-name merge,
   =enabled = false= removal, list merges and the monotonic permission merge
   the spec states.
-- [ ] Security-critical classification (hooks, permissions, env, MCP
+- [x] Security-critical classification (hooks, permissions, env, MCP
   command/url, shell-expanding command templates) wired into the existing
   consent and =--explain-security= machinery used by =branch.post-create=.
-- [ ] Validation: name syntax, template placeholders (unknown =$name=, unbalanced
+- [x] Validation: name syntax, template placeholders (unknown =$name=, unbalanced
   =!{=/=@{=), neutral tool names, rule syntax, effort and mode enums; errors
   name the key and layer.
-- [ ] =specs/config.schema.expected.json= regenerated; =specs/Configuration.md=
+- [x] =specs/config.schema.expected.json= regenerated; =specs/Configuration.md=
   gains an =agent-config= section that links to the spec rather than restating it;
   =specs/configuration-keys-inventory.md= updated.
-- [ ] A CLI page =specs/CLI/agent-config.md= for =ah agent-config preview= and
+- [x] A CLI page =specs/CLI/agent-config.md= for =ah agent-config preview= and
   =--show-agent-config= (interface only; behaviour in SAC-M2).
+
+*** Spec Changes
+- spec: specs/Shared-Agent-Configuration/README.md
+  sections: Status; The model; Security; Skills and MCP servers; Implementation; Key Integration Tests
+  summary: A named item is a whole definition replaced by a higher layer's, or a toggle (only `enabled`); the section has one resolver. Security now names the consent unit, key and hashed text per value, that a withheld value leaves the lower definition in effect, that a repository toggle `enabled = true` restoring a disabled hook, MCP server or `!{…}` command needs consent, and that the invoking user's own values are refused under a grant as for branch.post-create. Skills and MCP servers gain `required` and the stdio/http field rules.
+  commits: c655826b71
+  approval: approved 2026-12-04 by ZK (relayed by sac-mgr)
+- spec: specs/Shared-Agent-Configuration/Commands.md
+  sections: Keys; Template language
+  summary: States the strict template grammar: unknown `$name`, `$0`, `$10` and a lone `$` are errors; inside `!{…}` other `$` text is the shell's; braces nest; `@{…}` stays inside the workspace; prompt-file templates are checked when read.
+  commits: c655826b71
+  approval: approved 2026-12-04 by ZK (relayed by sac-mgr)
+- spec: specs/Shared-Agent-Configuration/Hooks.md
+  sections: Keys
+  summary: An id is unique per layer; a higher layer's entry with the same id replaces it in place; `id` plus `enabled` is a toggle; the default id is `h-` and an FNV-1a hash; a matcher applies to the four tool events only and a non-MCP glob must match a neutral tool.
+  commits: c655826b71
+  approval: approved 2026-12-04 by ZK (relayed by sac-mgr)
+- spec: specs/Shared-Agent-Configuration/Permissions.md
+  sections: Merge and trust
+  summary: With no inherited mode a repository mode is compared with `ask` (only `ask` applies without consent); a repository layer may turn `strict` on but not off.
+  commits: c655826b71
+  approval: approved 2026-12-04 by ZK (relayed by sac-mgr)
+- spec: specs/Shared-Agent-Configuration/Instructions-and-Rules.md
+  sections: Keys
+  summary: Adds the `inherit` key the merge text already used to the key table; `paths` is allowed only with `apply = "paths"`.
+  commits: c655826b71
+  approval: approved 2026-12-04 by ZK (relayed by sac-mgr)
+- spec: specs/Shared-Agent-Configuration/Session-Settings.md
+  sections: Session environment; Terminal presentation
+  summary: Environment variable name syntax and per-variable consent; names the layers `ui.*` is read from (user, managed, environment, --config, flags).
+  commits: c655826b71
+  approval: approved 2026-12-04 by ZK (relayed by sac-mgr)
+- spec: specs/Configuration.md
+  sections: Security-critical keys and the monotonic policy floor; `[agent-config]` Section
+  summary: Adds the agent-config values to the security-critical set and a short `[agent-config]` section linking to the Shared Agent Configuration spec.
+  commits: c655826b71
+  approval: approved 2026-12-04 by ZK (relayed by sac-mgr)
+- spec: specs/CLI/agent-config.md
+  summary: New CLI page for `ah agent-config preview` and `--show-agent-config` (interface only; behaviour is SAC-M2), linked from specs/CLI/README.md.
+  commits: c655826b71
+  approval: approved 2026-12-04 by ZK (relayed by sac-mgr)
+- spec: specs/configuration-keys-inventory.md
+  summary: Indexes the agent-config keys (task scope, security-critical classes, owning crates).
+  commits: c655826b71
+  approval: editorial
+- spec: specs/config.schema.expected.json
+  summary: Regenerated by `just regen-config-schema` with the `agent-config` section.
+  commits: c655826b71
+  approval: approved 2026-12-04 by ZK (relayed by sac-mgr)
 
 *** Verification
 - test_name: sac_m1_commands_merge_across_layers
   description: commands from user, repo and CLI layers accumulate; enabled=false removes; same name resolves by precedence with --explain naming the layer
-  status: pending
+  status: passing 2026-12-04 (just test-rust-package-focused ah-config-types: 446 passed, exit 0; reviewer mutation check: fails when the behaviour is broken)
 - test_name: sac_m1_repo_permission_allow_needs_consent
   description: an allow rule or looser approval-mode from the repo layer is withheld until consented; deny/ask from it apply at once
-  status: pending
+  status: passing 2026-12-04 (just test-rust-package-focused ah-config-types: 446 passed, exit 0; reviewer mutation check: fails when the behaviour is broken)
 - test_name: sac_m1_template_validation_errors
   description: unknown named placeholder, bad name, unbalanced !{ are rejected with key and layer in the message
-  status: pending
+  status: passing 2026-12-04 (just test-rust-package-focused ah-config-types: 446 passed, exit 0; reviewer mutation check: fails when the behaviour is broken)
+
+*** Implementation Details
+- Schema. `ah_config_types::agent_config::schema` holds the per-layer types (every field optional, `deny_unknown_fields`). The file is self-contained so `config-core/build.rs` includes it by path and the checked-in schema is generated from the runtime declaration; `SchemaRoot` gains `agent-config`.
+- Validation. `agent_config::validate::layer_faults` checks names (`[a-z0-9-]{1,64}` parts, `:` for commands only), the template grammar (`analyse_template`, which also reports the feature set: arguments, positional, shell, file), permission rules (`parse_permission_rule`), neutral tool names, hook matchers, agent names (via `AgentSoftware::from_str_flexible`), env names and the "exactly one of"/"required with" rules. `config-core`'s `parse_layer` runs it, so a fault drops the layer exactly like a schema failure: `LayerLoadError` names the scope and file, each fault the dotted key. Enums (effort, approval mode, apply, event, …) are schema enums.
+- Resolution. The section is not read from the deep-merged document. `resolve_agent_config(&[ConfigLayerView], SessionPolicy, &dyn ConsentLookup)` (also `config_core::Resolved::agent_config`) reads every layer: named items replaced whole per layer, toggles (a repository toggle `enabled = true` that restores a disabled security-critical item is gated by that item's consent), hooks concatenated and replaced by id (default id `h-<fnv1a>`), deny/ask/context.ignore unions, allow from trusted layers plus consented ones, approval mode monotonic against the mode inherited from lower layers (`ask` when none), strict on-only from repositories, instructions concatenated with `inherit = false`, ui from user layers only. A layer whose section has faults contributes nothing and is reported (covers injected database layers, which bypass the file loader). The result carries per-item provenance, removals, ignored values, every security-critical value with its state, and `consent_candidates`. `explain(key)` renders the `--explain` text.
+- Security classification. Ten `SecurityCriticalKey` entries (`agent-config.hooks`, `permissions.{allow,ask,deny,approval-mode,strict}`, `env`, `mcp-servers.*.{command,url}`, `commands.*.prompt`) plus `agent_config_key` for the templated ones in `classify_key`, and `config-core`'s pin refusal consults it so a repository cannot pin them. New refusal id `third_party_repo_agent_config_forbidden`; hooks reuse `third_party_repo_hook_forbidden`. Hooks and allow use `ConfiguredScopesOnly`, so the existing launch gate (`enforce_third_party_policy_floor`) refuses them under a grant; the resolver applies the same floor per value and withholds the rest under a grant.
+- Consent. Reuses `ah_local_db::HookConsentStore` (no migration): key = the value's dotted key, text = its canonical text, scope = the layer tag. `ah-cli`'s `agent_config_consent` resolves twice (questions, store lookup, answers) and renders an `--explain-security` block after the per-key rows; `ah config <key> --explain` for `agent-config.*` prints the resolver's text before the generic per-leaf history. Prompting for consent at launch is SAC-M2's launch report.
+- Decisions recorded as spec amendments (see Spec Changes): whole-item replacement and toggles; consent unit table; strict template grammar; hook id semantics; mode baseline `ask`; `inherit`; ui layers.
+
+*** Key Source Files
+- crates/ah-config-types/src/agent_config/mod.rs - module, `NamedEntry` (toggle vs definition), constants
+- crates/ah-config-types/src/agent_config/schema.rs - per-layer types the schema is generated from
+- crates/ah-config-types/src/agent_config/validate.rs - names, template grammar, rules, tools, matchers, `layer_faults`
+- crates/ah-config-types/src/agent_config/resolve.rs - merge, consent gate, grant refusal, `explain`
+- crates/ah-config-types/src/policy_floor.rs - the agent-config security-critical keys and refusal id
+- crates/config-core/src/{schema.rs,loader.rs,lib.rs}, crates/config-core/build.rs - schema root, layer validation, `Resolved::agent_config`, pin refusal
+- crates/ah-cli/src/agent_config_consent.rs - consent from `HookConsentStore`, `--explain-security` block
+- crates/ah-cli/src/config_commands.rs - `--explain` and `--explain-security` wiring
+- crates/ah-config-types/tests/agent_config_sac_m1.rs - the SAC-M1 Verification tests
+
 
 ** SAC-M2: Translator framework, delivery, launch report, and commands
 :PROPERTIES:

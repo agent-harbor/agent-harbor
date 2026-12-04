@@ -1,0 +1,41 @@
+#+TITLE: Badge reads on a single-owner PostgreSQL deployment take the hosted path and call a missing user_memberships
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: agent-harbor =badges-launchers= on top of =b3c8a1de97= (badge M9 work), code reading of =crates/ah-rest-server/src/telemetry_badges.rs=; not reproduced by a test
+  :area: =BadgeService::hosted()= in =crates/ah-rest-server/src/telemetry_badges.rs=
+  :owner: unassigned (found while building badge M9; reported to fm-mgr)
+  :severity: medium (a single-owner PostgreSQL deployment's badge, badge settings list and public badge likely fail)
+  :END:
+
+* Expected
+
+  =specs/Public-Telemetry-Badges.md= § "Badge Scope Across Organizations":
+  only the hosted platform reads the owner's sessions per organization
+  through the badge service path; a single-database deployment lists the
+  owner's sessions directly. A single-owner PostgreSQL deployment is a
+  single-database deployment, not the hosted platform.
+
+* Observed
+
+  =BadgeService::hosted()= is =backend() == Postgres &&
+  has_tenant_transaction_context()=. A single-owner PostgreSQL deployment
+  has a tenant transaction context (=SingleOwnerTenantContext=), so it is
+  classified as hosted: badge materialization and the included-organizations
+  list take the hosted path, which calls the SQL function
+  =user_memberships($1)=. That function is created by the hosted migration
+  set, not by the plain PostgreSQL migrations, so the call is expected to
+  fail with an undefined-function error on such a deployment.
+
+  Predates badge M9. M9's new ingest write of the owner's organizations
+  excludes =is_single_owner_postgres()= so as not to add the same failure
+  to the recording ingest; the reads are unchanged.
+
+* Notes
+
+  The hosted classification probably wants the same
+  =is_single_owner_postgres()= distinction the ingest now uses. A test on a
+  single-owner PostgreSQL database that materializes a badge would confirm
+  the failure before the fix.

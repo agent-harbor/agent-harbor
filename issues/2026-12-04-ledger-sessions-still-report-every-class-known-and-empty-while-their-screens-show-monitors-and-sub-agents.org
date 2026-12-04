@@ -1,0 +1,49 @@
+#+TITLE: Ledger sessions still report every class known and empty while their screens show monitors and sub-agents
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: the fleet hub (macbook-2012, 0.6.18-dev, hub-hff12); recorders on nixos-ci-bare-001, -002, -003 and arch; on bare-002 agent-harbor-cli 0.6.17 from the dotfiles pin 8e0aac4486c (contains c628f94e5b6, 759ce1a2707 and NI-M8)
+  :area: crates/ah-tui/src/record.rs (=SessionStateFeed=), crates/ah-agents/src/session_watchers/recorder_ingest.rs, crates/ah-agent-activity/src/claude_ledger.rs
+  :related: [[file:../milestones/2026-11-05-Needs-Input-Classifier.milestones.org][NI-M6 After sample (2026-12-04)]]
+  :END:
+
+* Observed
+
+  In NI-M6's AFTER sample, 6 of the 51 =claude-task-ledger= sessions the hub
+  reported =waiting_on_operator= showed background work on screen while
+  every =state_counts= entry was 0 and =state_unobservable= was empty:
+  4d62ad2b ("11 shells still running"), f66f60d3 ("1 monitor still
+  running" and a sub-agent), 5b606d5b (a sub-agent running 2h46m),
+  1819cd0d ("1 monitor"), d2205974 ("2 shells still running"), e87f3587
+  (a sub-agent "waiting on its own background work"). A seventh, 54a2b754,
+  reported every class unobservable, which is right under rule T0.
+
+  5b606d5b on bare-002 is a =claude --resume acce117f-...= launch under the
+  pin that has the resume hand-over (c628f94e5b6), so the BEFORE cause
+  (issue of 2026-11-11, resolved) does not explain it alone.
+
+* Expected
+
+  Session-Activity-States.md, The task ledger (T0 to T9): a running Monitor,
+  background shell or sub-agent holds the session in
+  =waiting_on_background=, and where the watcher does not follow the
+  agent's current main transcript the ledger's classes are unobservable,
+  never known and empty.
+
+* Not verified
+
+  - Which transcript each recorder's watcher follows, against the one the
+    agent writes now (5b606d5b and 1819cd0d run on bare-002 and can be read
+    there, read-only).
+  - The recorder builds on bare-001, bare-003 and arch.
+  - Whether these sessions' monitors and sub-agents started before a
+    recorder restart (relaunch on a new pin), so the ledger never saw them
+    start.
+
+* Possible directions
+
+  - For 5b606d5b: compare the recorded-native-sessions entry with the
+    transcript Claude Code writes, then replay it with
+    =crates/ah-agent-activity/examples/replay_transcripts.rs=.

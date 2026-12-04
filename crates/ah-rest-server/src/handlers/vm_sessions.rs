@@ -45,7 +45,7 @@ use ah_local_db::{
 use axum::{Extension, Json, extract::State, http::StatusCode, response::IntoResponse};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::durable_session_inspection::{DurableSessionInspectionStore, MAX_ROUTE_ALIASES};
 use crate::enrollment::tokens::BootstrapTokenScope;
@@ -271,6 +271,15 @@ pub struct VmSessionLaunchResponse {
     /// SC33: requested executor-side files returned by the in-VM dispatcher.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub output_files: Vec<AgentOutputFile>,
+    /// The session's effective hard deadline (unix seconds): its launch plus
+    /// the maximum session lifetime (Executor-Enrollment §3.1.1 D5), clamped
+    /// to what the launch's substrate admits
+    /// ([`crate::vm_session_launcher::VmSessionLauncher::max_instance_deadline`]:
+    /// an AWS instance's `limits.max_deadline`). It is the deadline the
+    /// token, the instance lease and the instance itself carry. `None` only
+    /// from a server that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_deadline_unix: Option<i64>,
 }
 
 /// Error body for 4xx / 5xx responses. Matches the existing
@@ -457,8 +466,9 @@ pub async fn launch(
     // deadline, its launch plus the deployment's maximum session lifetime.
     // The token carries it (the VM's SVID never outlives it) and the
     // launcher's instance lease records it (the reaper enforces it).
-    let session_deadline = session_deadline_from(
-        chrono::Utc::now().timestamp(),
+    let launched_at = chrono::Utc::now().timestamp();
+    let lifetime_deadline = session_deadline_from(
+        launched_at,
         state.config.platform.max_session_lifetime_secs(),
     );
     // The launch, still without its token: the launcher sees everything it
@@ -481,9 +491,30 @@ pub async fn launch(
         project_id: project_id.clone(),
         runtime_env: req.runtime_env.clone(),
         session_id: Some(session_id.clone()),
-        session_deadline_unix: Some(session_deadline),
+        session_deadline_unix: Some(lifetime_deadline),
         fs_snapshots: req.fs_snapshots.clone(),
     };
+    // The session cannot outlive what its substrate admits: an AWS instance
+    // is terminated at the request time plus `limits.max_deadline`
+    // (AWC-AREQ5 L5). Clamping here, before the lease and the token, makes
+    // the lease, the token and SVID, the response and the instance carry one
+    // deadline (`specs/Cloud-VM-AWS-Account-Contract.md` § "Tags and the
+    // deadline").
+    let max_instance_deadline = state.vm_session_launcher.max_instance_deadline(&spec).await;
+    let session_deadline =
+        effective_session_deadline(launched_at, lifetime_deadline, max_instance_deadline);
+    if session_deadline != lifetime_deadline {
+        info!(
+            vm_id = %req.vm_name,
+            session_id = %session_id,
+            lifetime_deadline,
+            session_deadline,
+            max_instance_deadline_secs = max_instance_deadline.map(|cap| cap.as_secs()),
+            "the session's lifetime deadline is beyond what its substrate admits: the session's \
+             deadline is clamped to the launch plus the substrate's longest deadline"
+        );
+    }
+    spec.session_deadline_unix = Some(session_deadline);
     // Durable-Execution-State-and-HA §2 I1, ahead of the token: a launcher
     // that keeps a `session_instance` lease commits its intent here and names
     // it, so the token (and the `issued_svids` row its redemption writes)
@@ -670,6 +701,7 @@ pub async fn launch(
         // land here; the message in `detail` makes the configuration
         // gap obvious.
         let body = VmSessionLaunchResponse {
+            session_deadline_unix: Some(session_deadline),
             session_id,
             executor_id: req.vm_name.clone(),
             status: "error".to_string(),
@@ -715,6 +747,7 @@ pub async fn launch(
         )
         .await;
         let body = VmSessionLaunchResponse {
+            session_deadline_unix: Some(session_deadline),
             session_id,
             executor_id: req.vm_name.clone(),
             status: "cancelled".to_string(),
@@ -784,7 +817,7 @@ pub async fn launch(
             // pull-RPC dispatcher attached to its QUIC connection.
             // Dispatch `ExecuteAgent` over that connection and return
             // the captured stdout/stderr/exit_code synchronously.
-            let response = dispatch_execute_agent(
+            let mut response = dispatch_execute_agent(
                 &state,
                 &vm_id,
                 &session_id,
@@ -794,6 +827,7 @@ pub async fn launch(
                 &minted.jti,
             )
             .await;
+            response.session_deadline_unix = Some(session_deadline);
             record_vm_session_response(
                 &state,
                 &req,
@@ -820,6 +854,7 @@ pub async fn launch(
             )
             .await;
             VmSessionLaunchResponse {
+                session_deadline_unix: Some(session_deadline),
                 session_id: session_id.clone(),
                 executor_id: vm_id.clone(),
                 status: "cancelled".to_string(),
@@ -846,6 +881,7 @@ pub async fn launch(
             )
             .await;
             VmSessionLaunchResponse {
+                session_deadline_unix: Some(session_deadline),
                 session_id: session_id.clone(),
                 executor_id: vm_id.clone(),
                 status: "timeout".to_string(),
@@ -1591,6 +1627,23 @@ pub fn vm_session_bootstrap_scope(
         feature_set_hint: vec![],
         expires_at: None,
         managed: None,
+    }
+}
+
+/// The session's effective deadline: `lifetime_deadline` (the launch plus
+/// the maximum session lifetime, [`session_deadline_from`]), or, when the
+/// launch's substrate admits less (`max_instance_deadline`, from
+/// [`crate::vm_session_launcher::VmSessionLauncher::max_instance_deadline`]),
+/// `now_unix` plus that. Never later than either.
+pub fn effective_session_deadline(
+    now_unix: i64,
+    lifetime_deadline: i64,
+    max_instance_deadline: Option<std::time::Duration>,
+) -> i64 {
+    match max_instance_deadline {
+        Some(cap) => lifetime_deadline
+            .min(now_unix.saturating_add(i64::try_from(cap.as_secs()).unwrap_or(i64::MAX))),
+        None => lifetime_deadline,
     }
 }
 
@@ -2525,6 +2578,7 @@ async fn dispatch_execute_agent(
                      cannot dispatch ExecuteAgent"
                 );
                 return VmSessionLaunchResponse {
+                    session_deadline_unix: None,
                     session_id: session_id.to_string(),
                     executor_id: vm_id.to_string(),
                     status: "error".to_string(),
@@ -2563,6 +2617,7 @@ async fn dispatch_execute_agent(
     {
         warn!(vm_id, session_id, error = %detail, "vm-sessions/launch: route registration failed");
         return VmSessionLaunchResponse {
+            session_deadline_unix: None,
             session_id: session_id.to_string(),
             executor_id: vm_id.to_string(),
             status: "error".to_string(),
@@ -2634,6 +2689,7 @@ async fn dispatch_execute_agent(
                 ));
             }
             return VmSessionLaunchResponse {
+                session_deadline_unix: None,
                 session_id: session_id.to_string(),
                 executor_id: vm_id.to_string(),
                 status: "error".to_string(),
@@ -2677,6 +2733,7 @@ async fn dispatch_execute_agent(
 
     match rpc_result {
         Ok(PullRpcResponse::AgentExited(payload)) => VmSessionLaunchResponse {
+            session_deadline_unix: None,
             session_id: session_id.to_string(),
             executor_id: vm_id.to_string(),
             status: "agent_exited".to_string(),
@@ -2695,6 +2752,7 @@ async fn dispatch_execute_agent(
                 "vm-sessions/launch: ExecuteAgent dispatch returned RPC error"
             );
             VmSessionLaunchResponse {
+                session_deadline_unix: None,
                 session_id: session_id.to_string(),
                 executor_id: vm_id.to_string(),
                 status: "error".to_string(),
@@ -2716,6 +2774,7 @@ async fn dispatch_execute_agent(
                 "vm-sessions/launch: ExecuteAgent dispatch returned unexpected response variant"
             );
             VmSessionLaunchResponse {
+                session_deadline_unix: None,
                 session_id: session_id.to_string(),
                 executor_id: vm_id.to_string(),
                 status: "error".to_string(),
@@ -2737,6 +2796,7 @@ async fn dispatch_execute_agent(
                 "vm-sessions/launch: ExecuteAgent transport / decode error"
             );
             VmSessionLaunchResponse {
+                session_deadline_unix: None,
                 session_id: session_id.to_string(),
                 executor_id: vm_id.to_string(),
                 status: "error".to_string(),

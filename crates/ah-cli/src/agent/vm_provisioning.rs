@@ -428,6 +428,12 @@ pub struct VmStageConfig<'a> {
     /// before staging (Durable-Execution-State-and-HA §2 I1); the token names
     /// it. The in-process LR2 path keeps no lease.
     pub lease_id: Option<&'a str>,
+    /// The longest deadline the launch's substrate admits, counted from now
+    /// (an AWS instance's `limits.max_deadline`); the token's session
+    /// deadline is clamped to it
+    /// ([`ah_rest_server::handlers::vm_sessions::effective_session_deadline`]).
+    /// `None` is no limit.
+    pub max_instance_deadline: Option<std::time::Duration>,
 }
 
 // ---------------------------------------------------------------------------
@@ -531,13 +537,20 @@ pub fn stage_for_vm(vm_id: &str, cfg: &VmStageConfig<'_>) -> Result<VmStageOutco
         cfg.lease_id.map(str::to_string),
         // The session's hard deadline (Executor-Enrollment §3.1.1, K2, D5):
         // the in-process path has no server configuration to read, so it
-        // takes the default maximum session lifetime.
-        Some(
-            ah_rest_server::handlers::vm_sessions::session_deadline_from(
-                chrono::Utc::now().timestamp(),
-                ah_local_db::DEFAULT_MAX_SESSION_LIFETIME_SECS,
-            ),
-        ),
+        // takes the default maximum session lifetime, clamped to what the
+        // substrate admits (an AWS instance's `limits.max_deadline`), as the
+        // REST launch clamps it.
+        Some({
+            let now = chrono::Utc::now().timestamp();
+            ah_rest_server::handlers::vm_sessions::effective_session_deadline(
+                now,
+                ah_rest_server::handlers::vm_sessions::session_deadline_from(
+                    now,
+                    ah_local_db::DEFAULT_MAX_SESSION_LIFETIME_SECS,
+                ),
+                cfg.max_instance_deadline,
+            )
+        }),
     );
     scope.feature_set_hint = cfg.feature_set_hint.to_vec();
     let minted = cfg
@@ -612,6 +625,21 @@ pub fn stage_for_vm(vm_id: &str, cfg: &VmStageConfig<'_>) -> Result<VmStageOutco
 // run_session_via_enrolled_vm — full LR2 orchestration
 // ---------------------------------------------------------------------------
 
+/// The longest deadline an inline launch on `vm_orchestrator` admits: for
+/// `aws-ec2`, the host's `[cloud.aws.limits] max-deadline` (4 hours by
+/// default), because an AWS instance that mints contract sessions is
+/// terminated by then (AWC-AREQ5 L5); `None` for every other orchestrator.
+/// The inline path does not know yet whether its adapter will mint sessions,
+/// so it clamps the token for every `aws-ec2` launch; on the legacy chain
+/// that only ends the session earlier than its instance would.
+fn inline_max_instance_deadline(vm_orchestrator: &str) -> Option<std::time::Duration> {
+    (vm_orchestrator == "aws-ec2").then(|| {
+        crate::agent::cloud_vm_session_launcher::aws_ec2_config_from_host()
+            .map(|config| config.limits.max_deadline)
+            .unwrap_or(ah_cloud_vm::aws_tags::DEFAULT_MAX_DEADLINE)
+    })
+}
+
 /// Orchestrate the LR2 mint → render → boot → await-enrollment →
 /// dispatch flow for `cfg.vm_name`.
 ///
@@ -663,6 +691,7 @@ pub async fn run_session_via_enrolled_vm(cfg: VmSessionLaunchConfig) -> Result<E
         feature_set_hint: &[],
         session_id: cfg.args.session_id.as_deref(),
         lease_id: None,
+        max_instance_deadline: inline_max_instance_deadline(&cfg.vm_orchestrator),
     };
     let outcome = stage_for_vm(&cfg.vm_name, &stage_cfg)
         .with_context(|| format!("stage bootstrap for vm '{}'", cfg.vm_name))?;
@@ -1097,6 +1126,7 @@ mod tests {
             feature_set_hint: &[],
             session_id,
             lease_id,
+            max_instance_deadline: None,
         };
         let outcome = stage_for_vm("k2a-vm", &cfg).expect("stage_for_vm");
         let claims = validate_minted_token(&issuer, &outcome.minted_token).expect("validate");
