@@ -34,6 +34,7 @@ agent read the repository's `AGENTS.md`.
 | `text`      | file-reference string    | Instructions added to every session, as the agent's user-level instructions.                                          |
 | `files`     | array of file references | More instruction files, concatenated after `text` in order.                                                           |
 | `agents-md` | bool, default `true`     | Make every agent read the workspace's `AGENTS.md` files, including agents that by default prefer their own file name. |
+| `inherit`   | bool, default `true`     | `false` drops the `text` and `files` of every lower layer.                                                            |
 
 Merge: `text` and `files` from every layer are concatenated, system first and
 CLI last, each preceded by a comment naming its layer. A layer stops the
@@ -45,7 +46,7 @@ inheritance with `inherit = false`.
 | ------------------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------------- |
 | `text` / `file`                 | file-reference string / file reference              | The rule. Exactly one.                                                             |
 | `apply`                         | `always` \| `paths` \| `model-decision` \| `manual` | When the rule is in context. Default `always`.                                     |
-| `paths`                         | array of globs                                      | Required with `apply = "paths"`; relative to the workspace root.                   |
+| `paths`                         | array of globs                                      | Required with, and only with, `apply = "paths"`; relative to the workspace root.   |
 | `description`                   | string                                              | Required with `model-decision` and `manual`: what the model or user selects it by. |
 | `agents`, `enabled`, `required` | as for commands                                     |                                                                                    |
 

@@ -19,6 +19,7 @@ pub mod accounts;
 pub mod accounts_rotate;
 pub mod acp;
 pub mod agent;
+pub mod agent_config_consent;
 pub mod agent_launchers;
 pub mod agent_manager_cmd;
 pub mod areq_ledger_settings;

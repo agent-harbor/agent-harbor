@@ -59,6 +59,13 @@ may add `deny` and `ask` rules and choose a stricter mode freely; an `allow`
 or a looser mode from it needs consent as described in the README. An
 org or team pin can fix the whole table.
 
+The inherited mode is the one in effect from the layers below. When no lower
+layer sets one, a repository or workspace layer's mode is compared with `ask`,
+so only `ask` applies without consent: the launcher's own choice is not known
+when the configuration resolves, and today it is the loosest. `strict` follows
+precedence among trusted layers; a repository or workspace layer may turn it on
+but not off (its `false` over an inherited `true` is ignored and reported).
+
 ## Native forms
 
 | Agent           | Rules                                                                                                                      | Modes (`ask`/`accept-edits`/`plan`/`auto`/`never-ask`)                                           |
