@@ -941,19 +941,35 @@ async fn badge_scope_local_owner_org_opt_out_and_hidden_orgs() {
     .expect("install the interleaving trigger");
     let raced = user_badge_rollup(&database, &store, &alice(), bucket).await.expect("raced");
     log.line(format!(
-        "computed before the opt-out landed: {:#?}",
+        "served while the opt-out landed: {:#?}",
         raced.window(BadgeWindow::Days7)
     ));
     sqlx::raw_sql("DROP TRIGGER opt_out_during_materialization")
         .execute(database.pool())
         .await
         .expect("drop the trigger");
+    // The rollup computed under the old opt-out is neither served nor kept
+    // (M7): the materialization computed again under the new one, and a row
+    // it stored is that rollup.
     assert_eq!(
-        rollups.get(ALICE).await.expect("get"),
-        None,
-        "a rollup computed under the old opt-out must not stay materialized; {}",
+        (
+            raced.window(BadgeWindow::Days7).git.commits,
+            raced.window(BadgeWindow::Days7).tokens.input
+        ),
+        (0, 0),
+        "the response excludes org A, which opted out before it was served; {}",
         log.hint()
     );
+    if let Some(row) = rollups.get(ALICE).await.expect("get") {
+        let stored: ah_analytics::UserBadgeRollup =
+            serde_json::from_str(&row.rollup).expect("stored rollup parses");
+        assert_eq!(
+            stored,
+            raced,
+            "a rollup computed under the old opt-out must not stay materialized; {}",
+            log.hint()
+        );
+    }
     let after = user_badge_rollup(&database, &store, &alice(), bucket).await.expect("after");
     let week = after.window(BadgeWindow::Days7);
     log.line(format!("org A opted out, org B hidden: {week:#?}"));
@@ -1232,4 +1248,179 @@ async fn test_public_telemetry_svg_never_leaks_private_names_or_disabled_handles
         }
     }
     serve.abort();
+}
+
+/// Apply the policy change `change` (one SQL statement, written so that it
+/// changes something only the first time it runs, as one administrator or
+/// owner action does) the moment a rollup row is written, without deleting anything, then compute `alice`'s rollup.
+/// The change's own delete of the materialized rollups is the part that
+/// already ran, so this is a materialization that read the policy before the
+/// change committed and stores its rollup after it: the interleaving
+/// `test_badge_opt_out_between_read_and_store_is_not_served` needs, made
+/// deterministic by a real SQLite trigger. Nothing in the service is
+/// replaced.
+async fn rollup_with_change_landing_mid_materialization(
+    database: &Database,
+    store: &DatabaseSessionStore,
+    change: &str,
+    bucket: u64,
+) -> ah_analytics::UserBadgeRollup {
+    sqlx::raw_sql(&format!(
+        "CREATE TRIGGER policy_change_mid_materialization AFTER INSERT ON badge_user_rollups \
+         BEGIN {change}; END"
+    ))
+    .execute(database.pool())
+    .await
+    .expect("install the interleaving trigger");
+    let served = user_badge_rollup(database, store, &alice(), bucket).await;
+    sqlx::raw_sql("DROP TRIGGER policy_change_mid_materialization")
+        .execute(database.pool())
+        .await
+        .expect("drop the trigger");
+    served.expect("rollup")
+}
+
+/// **M7** — `specs/Public-Telemetry-Badges.md` § "Badge Scope Across
+/// Organizations": a materialization that finds the opt-outs moved after
+/// storing its rollup deletes the row and computes again, and never answers
+/// with what it computed under the old setting, since a public cache may keep
+/// that answer for 65 minutes. Over the production stores and real recorded
+/// events, nothing mocked; the interleaving is a SQLite trigger
+/// ([`rollup_with_change_landing_mid_materialization`]). The same holds for
+/// the owner hiding the organization ("after an opt-out or a hide, the origin
+/// serves no badge computed before it").
+///
+/// Control: with no change during the materialization, the computed rollup
+/// is both served and stored.
+#[tokio::test]
+async fn test_badge_opt_out_between_read_and_store_is_not_served() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut log = TestLog::new(
+        dir.path(),
+        "test_badge_opt_out_between_read_and_store_is_not_served",
+    );
+    let database = Arc::new(Database::open_in_memory().await.expect("database"));
+    let store = DatabaseSessionStore::new(Arc::clone(&database));
+    let at = NOW - 3_600;
+    let widgets = fingerprints('a');
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let task_a = task_of(&database, "task-alice-a", Some(ALICE)).await;
+    let in_a = session_with_events(&store, Some(&task_a), SessionStatus::Completed, |id| {
+        vec![
+            commit_event(id, &widgets, &commit('1', 'd', (10, 0)), at),
+            patch_id_event(id, &widgets, &commit('1', 'd', (10, 0)), at),
+            llm(100, 0, 0, at),
+        ]
+    })
+    .await;
+    move_to_org(&database, &in_a, &task_a, &org_a).await;
+    // Org A has a settings row and takes part.
+    save_org_badge_opt_out(&database, &org_a, false)
+        .await
+        .expect("org A takes part");
+    let rollups = BadgeUserRollupStore::new(database.pool());
+    let stored_rollup = |row: Option<ah_local_db::MaterializedBadgeRollup>| {
+        row.map(|row| {
+            serde_json::from_str::<ah_analytics::UserBadgeRollup>(&row.rollup)
+                .expect("stored rollup parses")
+        })
+    };
+
+    // ── control: nothing changes during the materialization ──
+    let bucket = NOW;
+    let served = user_badge_rollup(&database, &store, &alice(), bucket).await.expect("control");
+    let week = served.window(BadgeWindow::Days7);
+    log.line(format!("control, served: {week:#?}"));
+    assert_eq!(
+        (week.git.commits, week.tokens.input),
+        (1, 100),
+        "org A takes part, so its session counts; {}",
+        log.hint()
+    );
+    assert_eq!(
+        stored_rollup(rollups.get(ALICE).await.expect("get")).as_ref(),
+        Some(&served),
+        "with no change during the materialization the served rollup is the stored one; {}",
+        log.hint()
+    );
+
+    // ── org A opts out between the read of the opt-outs and the store ──
+    rollups.invalidate(ALICE).await.expect("start from no rollup");
+    let bucket = NOW + 300;
+    let served = rollup_with_change_landing_mid_materialization(
+        &database,
+        &store,
+        &format!(
+            "UPDATE org_telemetry_badge_settings SET badges_opt_out = 1 WHERE org_id = '{org_a}'"
+        ),
+        bucket,
+    )
+    .await;
+    let week = served.window(BadgeWindow::Days7);
+    log.line(format!(
+        "opt-out landed mid-materialization, served: {week:#?}"
+    ));
+    assert_eq!(
+        (week.git.commits, week.tokens.input),
+        (0, 0),
+        "the response must not carry the numbers of an organization that opted out before it \
+         was served; {}",
+        log.hint()
+    );
+    let stored = stored_rollup(rollups.get(ALICE).await.expect("get"));
+    log.line(format!("stored after the race: {stored:#?}"));
+    if let Some(stored) = &stored {
+        assert_eq!(
+            stored,
+            &served,
+            "a stored rollup is the one served, computed under the new opt-outs; {}",
+            log.hint()
+        );
+    }
+    let next = user_badge_rollup(&database, &store, &alice(), bucket).await.expect("next");
+    assert_eq!(
+        next.window(BadgeWindow::Days7).tokens.input,
+        0,
+        "the next request in the same bucket excludes org A too; {}",
+        log.hint()
+    );
+
+    // ── the owner hides org A between the read of the settings and the store ──
+    save_org_badge_opt_out(&database, &org_a, false)
+        .await
+        .expect("org A opts back in");
+    save_telemetry_badge_config(&database, ALICE, &everything_on())
+        .await
+        .expect("settings");
+    let bucket = NOW + 600;
+    let back = user_badge_rollup(&database, &store, &alice(), bucket).await.expect("back in");
+    assert_eq!(
+        back.window(BadgeWindow::Days7).tokens.input,
+        100,
+        "org A feeds the badge again once it opts back in; {}",
+        log.hint()
+    );
+    rollups.invalidate(ALICE).await.expect("start from no rollup");
+    let served = rollup_with_change_landing_mid_materialization(
+        &database,
+        &store,
+        &format!(
+            "UPDATE user_telemetry_badge_configs SET hidden_org_ids = '[\"{org_a}\"]', \
+             revision = revision + 1 WHERE user_id = '{ALICE}' \
+             AND hidden_org_ids <> '[\"{org_a}\"]'"
+        ),
+        bucket,
+    )
+    .await;
+    let week = served.window(BadgeWindow::Days7);
+    log.line(format!(
+        "hide landed mid-materialization, served: {week:#?}"
+    ));
+    assert_eq!(
+        (week.git.commits, week.tokens.input),
+        (0, 0),
+        "the response must not carry the numbers of an organization the owner hid before it \
+         was served; {}",
+        log.hint()
+    );
 }

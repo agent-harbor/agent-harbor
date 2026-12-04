@@ -237,35 +237,55 @@ pub async fn badge_rollup(
         }
     }
     let org_settings = BadgeOrgSettingsStore::new(service.badge_pool);
-    let opted_out = org_settings.opted_out_org_ids().await?;
-    let rollup = materialize(service, owner, &stored_config.config, &opted_out, bucket).await?;
-    rollups
-        .put(
-            user_id,
-            &MaterializedBadgeRollup {
+    let configs = TelemetryBadgeConfigStore::new(service.badge_pool);
+    let mut config = stored_config;
+    let mut opted_out = org_settings.opted_out_org_ids().await?;
+    for _ in 0..MATERIALIZATION_ATTEMPTS {
+        let rollup = materialize(service, owner, &config.config, &opted_out, bucket).await?;
+        rollups
+            .put(
+                user_id,
+                &MaterializedBadgeRollup {
+                    bucket_start: bucket,
+                    config_revision: config.revision,
+                    rollup: serde_json::to_string(&rollup)?,
+                },
+            )
+            .await?;
+        // A policy change (an organization's opt-out, the owner's settings
+        // with their hidden organizations) deletes the materialized rollups in
+        // its own transaction. One that committed while this rollup was being
+        // computed ran its delete before the `put` above stored a rollup
+        // computed under the old policy. Read the policy again: when it moved,
+        // drop the row and compute again under the new policy, and never
+        // answer with this rollup, which a public cache could keep for its
+        // whole lifetime (§ "Badge Scope Across Organizations"). Any change
+        // committed after this read deletes the row itself, so a rollup that
+        // passes the check is current when it is served.
+        let now_opted_out = org_settings.opted_out_org_ids().await?;
+        let now_config = configs.get(user_id).await?;
+        if now_opted_out == opted_out && now_config.revision == config.revision {
+            return Ok(BadgeRollupView {
+                rollup,
+                config,
                 bucket_start: bucket,
-                config_revision: revision,
-                rollup: serde_json::to_string(&rollup)?,
-            },
-        )
-        .await?;
-    // An organization's opt-out change deletes every materialized rollup in
-    // its own transaction (`BadgeOrgSettingsStore::save`), but one that
-    // committed while this rollup was being computed ran its delete before
-    // the `put` above stored a rollup computed under the old setting. The
-    // settings revision catches the user's own saves; nothing records an
-    // opt-out on the row, so read the opt-outs again and drop the row when
-    // they moved. Any change committed after this read deletes the row
-    // itself, so the stale rollup cannot outlive the change.
-    if org_settings.opted_out_org_ids().await? != opted_out {
+            });
+        }
         rollups.invalidate(user_id).await?;
+        tracing::debug!("badge policy changed during materialization; recomputing");
+        opted_out = now_opted_out;
+        config = now_config;
     }
-    Ok(BadgeRollupView {
-        rollup,
-        config: stored_config,
-        bucket_start: bucket,
-    })
+    // The policy kept moving under every attempt. Answering with any of the
+    // computed rollups could serve numbers an organization or the owner has
+    // withdrawn, so answer nothing.
+    anyhow::bail!("badge policy changed during each of {MATERIALIZATION_ATTEMPTS} materializations")
 }
+
+/// How many times [`badge_rollup`] computes a rollup whose policy moved
+/// before it gives up. Policy changes are administrator and owner actions,
+/// so a second change landing during the recomputation is already rare.
+const MATERIALIZATION_ATTEMPTS: usize = 3;
 
 /// One of a badge owner's sessions, as the materialization replays it.
 struct ReplayedSession {

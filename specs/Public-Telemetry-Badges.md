@@ -737,6 +737,10 @@ an opt-out or a hide, the origin serves no badge computed before it, and a share
 may keep serving an earlier response for at most its `Cache-Control` lifetime
 (`max-age` plus `stale-while-revalidate`, 65 minutes); a copy someone already downloaded
 cannot be withdrawn. _Approved 2026-12-04 by ZK (badges M7: a rollup computed under a withdrawn policy is never served)._
+As implemented (amended in M7, approval: pending): the read after the store covers the
+owner's settings revision as well as the opt-outs, since a hide is saved with the settings;
+and a request whose three successive computations each find the policy moved fails
+rather than serve any of them.
 
 The badge settings (the configuration endpoints, `ah profile badge` and the WebUI settings
 page) show the user the **included-organizations list**: every organization their sessions
