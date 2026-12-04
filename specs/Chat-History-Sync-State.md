@@ -1199,7 +1199,7 @@ which are total, so the result does not depend on row order:
    the rule `upsert_session` already applies when a backfill meets an
    `ah ask` row (it keeps the stored origin; `chat_history.rs`,
    `upsert_session`). The origin is bound into the payload's AEAD
-   associated data (`AH/chat-history/<role>/v1|<session_id>|<origin_kind>|…`,
+   associated data (`AH/chat-history/<role>/v2|<session_id>|<origin_kind>|…`, §3.1 of the domain spec,
    `build_session_aad`), so it cannot be moved to another row without the
    key, and an `ah ask` consultation is never reclassified (§5 of the
    domain spec). If a losing human row was newer or captured, the winner's
