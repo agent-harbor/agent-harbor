@@ -22,6 +22,13 @@ repository.workspace = true
 # mapping; `floor::is_trusted_layer` reads it through the resolution's per-layer
 # tier.
 agent-browser-profiles = { workspace = true }
+# A connector's `shield_patterns` are resolved in the Outbound Secret
+# Shielding department registry (`ah_active_proxy::shield::resolve_patterns`)
+# by the one function every launch path calls
+# (`gateway_launch::connector_shield_patterns`, Department SaaS Connectors
+# M7f), so the CLI's launch and the REST server's task launch cannot disagree
+# about which names are known.
+ah-active-proxy = { workspace = true }
 ah-config-types = { workspace = true }
 # The Extra store root is `$AH_HOME/extras`, and the `$AH_HOME`-or-config-dir
 # rule underneath it is shared with the credential vault's loaders. Taken from
@@ -101,10 +108,6 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-# The built-in finance connector tests resolve each manifest's
-# `shield_patterns` in the Outbound Secret Shielding registry
-# (`ah_active_proxy::shield`), which this crate does not otherwise link.
-ah-active-proxy = { workspace = true }
 tempfile = { workspace = true }
 
 [features]

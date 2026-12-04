@@ -58,6 +58,7 @@ fn push_running_task_card(vm: &mut ViewModel, task_id: &str) {
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
 
     vm.task_cards.push(Arc::new(Mutex::new(TaskExecutionViewModel {

@@ -716,6 +716,61 @@ async fn concurrent_resumed_launch_admission_cannot_orphan_a_runtime() -> anyhow
     Ok(())
 }
 
+/// Note 764, finding (2): after a session's one-turn launch exits, the
+/// executor keeps it in `running_tasks` until its once-a-second sweep
+/// (`cleanup_completed_tasks`) joins and removes it, while the session
+/// already reads `completed`. A follow-up prompt's resume in that window was
+/// refused as "already-running". A finished launch now holds the resume only
+/// until the sweep removes it; a launch that still runs is still refused
+/// (control).
+///
+/// @tag ah-rest-server executor
+/// @spec specs/REST-Service/API.md#send-prompt-to-existing-session
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_finished_launch_not_yet_swept_does_not_refuse_a_resume() -> anyhow::Result<()> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(db, store, None);
+    let session_id = "finding-2-finished-launch";
+
+    let finished = agent_task_fixture(async { AgentProcessOutcome::failure(None, "turn ended") });
+    let _ = finished.clone().await;
+    assert!(
+        finished.is_finished(),
+        "vacuity guard: the launch has finished"
+    );
+    executor.running_tasks.write().await.insert(session_id.to_string(), finished);
+    // The sweep removes it a moment later, as `cleanup_completed_tasks` does.
+    let tasks = Arc::clone(&executor.running_tasks);
+    let sweep = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        tasks.write().await.remove(session_id);
+    });
+    let reservation = executor.reserve_resumed_task(session_id).await;
+    sweep.await?;
+    if let Err(error) = &reservation {
+        panic!("a finished launch refused the resume: {error:#}");
+    }
+    drop(reservation);
+
+    executor.running_tasks.write().await.insert(
+        session_id.to_string(),
+        agent_task_fixture(async { std::future::pending::<AgentProcessOutcome>().await }),
+    );
+    let running = executor
+        .reserve_resumed_task(session_id)
+        .await
+        .expect_err("control: a launch that still runs refuses the resume");
+    assert!(
+        running.to_string().contains("already-running"),
+        "{running:#}"
+    );
+    let handle = executor.running_tasks.write().await.remove(session_id).expect("test runtime");
+    handle.abort();
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn duplicate_resume_recipe_is_rejected_before_workspace_allocation() -> anyhow::Result<()> {
@@ -2194,6 +2249,9 @@ mod credential_transport;
 // Unix or Linux, so on Windows the module would hold only unused fixtures.
 #[cfg(unix)]
 mod managed_launch;
+// The settlement of a supervised session's launcher exit (Agent Session
+// Supervision SS-15, `executor/tests/supervised_settlement.rs`).
+mod supervised_settlement;
 
 #[test]
 #[serial_test::parallel(env)]
@@ -6656,6 +6714,7 @@ async fn direct_noninteractive_feedback_answer_is_consumed_by_pending_request() 
         .await?;
     let feedback = ah_local_db::FeedbackRequestStore::new(db.pool(), &tenant)
         .create(&ah_local_db::CreateFeedbackRequestParams {
+            questions: None,
             task_id: session_id.clone(),
             feedback_type: ah_local_db::FeedbackType::Question,
             question: "Which database?".to_string(),
@@ -17552,6 +17611,75 @@ async fn automatic_selection_never_picks_a_cloud_vm_image() -> anyhow::Result<()
              {launch:?}"
         );
     }
+    std::fs::write(&log_path, log)?;
+    Ok(())
+}
+
+/// Department SaaS Connectors M7f S1: the route the pre-provisioning connector
+/// check assumes (`TaskExecutor::connector_check_route`). A session whose
+/// starting point resolves to an image artifact may be handed off by the image
+/// launch (a remote REST access point or a delegated VM), which does not
+/// deliver the Extension selection yet, so it counts as `MayHandOff`; a session
+/// of the same repository with no image (a repository branch) and one working
+/// in its contract-prepared view run on this server (`ThisServer`), where the
+/// launcher is handed the task's connectors and runs their patterns.
+/// Falsifying mutation: returning `ThisServer` for an image artifact turns the
+/// first assertion red.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn connector_check_route_counts_an_image_starting_point_as_a_hand_off() -> anyhow::Result<()>
+{
+    use crate::extensions_consume::ServerLaunchRoute;
+    let log_path =
+        m64_log_path("connector_check_route_counts_an_image_starting_point_as_a_hand_off")?;
+    let mut log = String::new();
+    let repo_url = "https://example.test/m7f-s1-route.git";
+    let commit = "abc123m7fs1route";
+    let db = Arc::new(Database::open_in_memory().await?);
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let image = store
+        .record_layer4_branch_starting_point_artifact(&cloud_vm_image_params(
+            repo_url,
+            commit,
+            "clean",
+            "ami-0m7fs1route",
+            chrono::Utc::now(),
+        ))
+        .await?;
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+    let route = |selector: Option<String>, from_named_view: bool| {
+        let session_store = Arc::clone(&session_store);
+        let executor = &executor;
+        async move {
+            let ids = session_store
+                .create_session(&m64_request(repo_url, "main", commit, selector))
+                .await?;
+            let internal = session_store.get_session(&ids[0]).await?.expect("session exists");
+            anyhow::Ok(executor.connector_check_route(&internal.session, from_named_view).await)
+        }
+    };
+
+    let image_route = route(Some(image.id.clone()), false).await?;
+    log.push_str(&format!("image starting point: {image_route:?}\n"));
+    assert_eq!(
+        image_route,
+        ServerLaunchRoute::MayHandOff,
+        "an image starting point may be handed off"
+    );
+    // No automatic selector picks a cloud image (CVA-AREQ1), so the session
+    // resolves to its repository branch.
+    let branch_route = route(None, false).await?;
+    log.push_str(&format!("repository branch: {branch_route:?}\n"));
+    assert_eq!(branch_route, ServerLaunchRoute::ThisServer);
+    let prepared_route = route(Some(image.id.clone()), true).await?;
+    log.push_str(&format!("contract-prepared view: {prepared_route:?}\n"));
+    assert_eq!(
+        prepared_route,
+        ServerLaunchRoute::ThisServer,
+        "a contract-prepared view is launched as a repository branch"
+    );
     std::fs::write(&log_path, log)?;
     Ok(())
 }

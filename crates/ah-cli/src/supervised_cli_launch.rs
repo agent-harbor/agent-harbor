@@ -127,6 +127,62 @@ fn uncarried_option(
         .map(|(asked, _)| asked.trim().trim_end_matches(',').to_string()))
 }
 
+/// The settings a direct launch resolves from its configuration and
+/// environment as well as from its flags, which a supervised launch does not
+/// carry to the daemon yet, handled as the flags are: none is dropped
+/// silently (Agent Session Supervision §3.2 "The CLI").
+///
+/// [`uncarried_option`] sees only the flags. The unsupervised launch also
+/// resolves the session's consent to the Manager (`--auto-answer` >
+/// `AH_AUTO_ANSWER` > `[manager] auto-answer`, with its timing;
+/// `specs/Manager-Agent.md` FM-AREQ8) and its priority (`--priority` >
+/// `AH_PRIORITY` > `[inbox] default-priority`) from the launch's own
+/// configuration, which the daemon's task would not see:
+///
+/// - a configuration or environment that grants the Manager anything refuses
+///   the launch, as `--auto-answer` does, since the session would otherwise
+///   run without the question automation it was given;
+/// - a priority set by a layer is warned about, not refused, as every launch
+///   that cannot store its priority does
+///   (`crate::session_priority::warn_if_priority_unstored`,
+///   `specs/Inbox-Prioritization.md` § Session Priority, "Lifecycle"): the
+///   session is created at the default level.
+fn refuse_uncarried_resolved_settings(launch: &AgentLaunch) -> Result<()> {
+    let config = crate::config::load_config(
+        launch.common.cwd.as_ref().and_then(|cwd| cwd.to_str()),
+        None,
+        None,
+    )
+    .context("read the launch's configuration")?;
+    // The flags themselves were refused by `uncarried_option` when set, so
+    // only the environment and the configuration can grant anything here.
+    if let Some(manager) = crate::auto_answer::resolve_launch_manager_request(
+        launch.common.auto_answer.clone(),
+        launch.common.auto_answer_timing,
+        launch.common.task_executor,
+        &config,
+    )? {
+        let granted: Vec<String> =
+            manager.auto_answer.iter().map(|category| format!("{category:?}")).collect();
+        bail!(
+            "a supervised launch cannot carry the Manager's auto-answer grant yet ({}, from \
+             AH_AUTO_ANSWER or `[manager] auto-answer`); nothing was started. Launch without \
+             --supervised, or without that setting",
+            granted.join(", ")
+        );
+    }
+    let priority = crate::session_priority::resolve_session_priority_with_source_from_config(
+        launch.common.priority,
+        &config,
+    )?;
+    crate::session_priority::warn_if_priority_unstored(
+        &priority,
+        "a supervised launch does not carry it to the daemon yet, so the session is created at \
+         the default priority",
+    );
+    Ok(())
+}
+
 /// Launch `launch` through the daemon and become its viewer.
 pub async fn run(launch: AgentLaunch) -> Result<()> {
     if !cfg!(target_os = "linux") {
@@ -151,6 +207,7 @@ pub async fn run(launch: AgentLaunch) -> Result<()> {
              started. Launch without it, or without --supervised"
         );
     }
+    refuse_uncarried_resolved_settings(&launch)?;
     // A launcher sandboxes its agent by default; the daemon's task does only
     // when the task asks for a sandbox. The launcher's own default is kept:
     // the agent is sandboxed unless `--no-sandbox` (or a native bypass flag,

@@ -181,6 +181,31 @@ async def test_prepare_answer_hear_and_hang_up():
             await hub.close()
 
 
+@pytest.mark.parametrize("frame, reason", [
+    # The hub's hang-up for the user's Hang up (crates/ah-rest-server, the
+    # engine contract's hangup{reason}); specs/REST-Service/API.md: the user
+    # hangs up as `user_requested`. Found by call-surfaces, 2026-12-02.
+    ({"type": "hangup", "reason": "user_requested"}, "user_requested"),
+    ({"type": "hangup", "reason": "max_duration"}, "max_duration"),
+    # No reason, or one that is not a call end reason: client_closed, as before.
+    ({"type": "hangup"}, "client_closed"),
+    ({"type": "hangup", "reason": "bored"}, "client_closed"),
+    ({"type": "hangup", "reason": 7}, "client_closed"),
+])
+async def test_the_hubs_hangup_ends_the_call_with_its_reason(frame, reason):
+    async with Server("subset", canned="Hello.") as talker:
+        async with EngineHarness(talker) as h:
+            hub = await h.hub()
+            await hub.send_json(prepare_frame())
+            await warmed(hub)
+            await hub.send_json({"type": "answer"})
+            assert (await next_json(hub, "state"))["state"] == "connected"
+            await hub.send_json(frame)
+            assert (await next_json(hub, "ended")) == {"type": "ended", "reason": reason}
+            assert h.call_server.calls[0]["ended"] == reason
+            await hub.close()
+
+
 async def test_no_audio_is_taken_before_the_answer():
     async with Server("subset", canned="Hello.") as talker:
         talker.args.speed = 20.0

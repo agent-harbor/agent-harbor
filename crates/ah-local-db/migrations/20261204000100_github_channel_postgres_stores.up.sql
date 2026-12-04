@@ -1,0 +1,9 @@
+-- Copyright 2026 Schelling Point Labs Inc
+-- SPDX-License-Identifier: AGPL-3.0-only
+--
+-- The SQLite twin of the PostgreSQL migration of the same version, which
+-- creates `chat_project_bindings` and `chat_webhook_deliveries` on PostgreSQL
+-- for a hub that runs on it (FHA-M4). Both SQLite relations have existed since
+-- the genesis (`20260921000001_genesis`) with the same columns, keys and
+-- indexes, so this version changes nothing here; it exists so both backends
+-- move together (docs/Database-Migrations.md rule 4).

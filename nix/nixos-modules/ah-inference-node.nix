@@ -271,6 +271,15 @@ in
 
     environment.systemPackages = [ cfg.package ];
 
+    # The units list the models directory in ReadWritePaths=, and systemd
+    # refuses to start a unit whose ReadWritePaths= entry is missing (status
+    # 226/NAMESPACE). StateDirectory= creates only its top directory, and
+    # `modelsDir` may lie elsewhere, so the directory is created here, before
+    # any unit starts.
+    systemd.tmpfiles.rules = [
+      "d ${cfg.modelsDir} 0750 ${cfg.user} ${cfg.group} -"
+    ];
+
     systemd.services = {
       ah-inference-node = {
         description = "Agent Harbor inference node: control API";

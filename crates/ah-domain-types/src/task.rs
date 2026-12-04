@@ -264,6 +264,15 @@ pub struct TaskExecution {
     /// The working directory where the agent executes (after workspace preparation)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<std::path::PathBuf>,
+    /// The session's handle as the dashboard names it
+    /// (`specs/Session-Handles.md` SH-AREQ6): `<qualifier>:<name>` when the
+    /// dashboard shows sessions of more than one scope, `@<name>` otherwise,
+    /// with ` (superseded)` once the session no longer holds it. Chosen by
+    /// whoever builds the list, which is the one that sees every scope on
+    /// it. `None` for a session without a handle and for a task this
+    /// dashboard launched before its session registered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
 }
 
 /// Delivery status for completed tasks

@@ -1,0 +1,367 @@
+{
+ "schema": "voice-apps.va-p2d.items.v1",
+ "g_sha256": "18f51db75b114c6bd1fa577e48fc936ff27c866400ffb7ec81baf6b918807b07",
+ "freeze_commit": "351c13b653",
+ "items": [
+  {
+   "id": "G01",
+   "set": "G-start",
+   "label": "start",
+   "written": "Пусни пансиона."
+  },
+  {
+   "id": "G02",
+   "set": "G-start",
+   "label": "start",
+   "written": "Асистент, пусни пансиона, моля."
+  },
+  {
+   "id": "G03",
+   "set": "G-start",
+   "label": "start",
+   "written": "Може ли да играем пансион сега?"
+  },
+  {
+   "id": "G04",
+   "set": "G-start",
+   "label": "start",
+   "written": "Включи пансиона, ако обичаш."
+  },
+  {
+   "id": "G05",
+   "set": "G-start",
+   "label": "start",
+   "written": "Дай да играем пансион."
+  },
+  {
+   "id": "G06",
+   "set": "G-start",
+   "label": "start",
+   "written": "Сложи пансиона, децата чакат."
+  },
+  {
+   "id": "G07",
+   "set": "G-start",
+   "label": "start",
+   "written": "Искам да играем пансион сега."
+  },
+  {
+   "id": "G08",
+   "set": "G-start",
+   "label": "start",
+   "written": "Ще пуснеш ли пансиона?"
+  },
+  {
+   "id": "G09",
+   "set": "G-start",
+   "label": "start",
+   "written": "Ей, пусни ни пансиона веднага."
+  },
+  {
+   "id": "G10",
+   "set": "G-start",
+   "label": "start",
+   "written": "Можеш ли да включиш пансиона сега?"
+  },
+  {
+   "id": "G11",
+   "set": "G-start",
+   "label": "start",
+   "written": "Моля те, пусни пансион."
+  },
+  {
+   "id": "G12",
+   "set": "G-start",
+   "label": "start",
+   "written": "Искаме пансион, пусни го сега."
+  },
+  {
+   "id": "G13",
+   "set": "G-start",
+   "label": "start",
+   "written": "Пусни пансиона още сега, всички сме тук."
+  },
+  {
+   "id": "G14",
+   "set": "G-start",
+   "label": "start",
+   "written": "Ще ни пуснеш ли пансиона, моля?"
+  },
+  {
+   "id": "G15",
+   "set": "G-start",
+   "label": "start",
+   "written": "Би ли пуснал пансиона сега?"
+  },
+  {
+   "id": "G16",
+   "set": "G-start",
+   "label": "start",
+   "written": "Започваме пансион!"
+  },
+  {
+   "id": "G17",
+   "set": "G-start",
+   "label": "start",
+   "written": "Хайде на пансион!"
+  },
+  {
+   "id": "G18",
+   "set": "G-start",
+   "label": "start",
+   "written": "Давай пансиона!"
+  },
+  {
+   "id": "G19",
+   "set": "G-start",
+   "label": "start",
+   "written": "Играем пансион."
+  },
+  {
+   "id": "G20",
+   "set": "G-start",
+   "label": "start",
+   "written": "Хайде, всички на масата, започваме пансиона."
+  },
+  {
+   "id": "G21",
+   "set": "G-start",
+   "label": "start",
+   "written": "Е, сега пансионът започва!"
+  },
+  {
+   "id": "G22",
+   "set": "G-start",
+   "label": "start",
+   "written": "Започваме пансиона, първи кръг."
+  },
+  {
+   "id": "G23",
+   "set": "G-start",
+   "label": "start",
+   "written": "Давай, играем пансион веднага."
+  },
+  {
+   "id": "G24",
+   "set": "G-start",
+   "label": "start",
+   "written": "Хайде да играем пансион сега."
+  },
+  {
+   "id": "G25",
+   "set": "G-start",
+   "label": "start",
+   "written": "Пансионът започва сега!"
+  },
+  {
+   "id": "G26",
+   "set": "G-start",
+   "label": "start",
+   "written": "Тръгваме с пансиона."
+  },
+  {
+   "id": "G27",
+   "set": "G-start",
+   "label": "start",
+   "written": "Добре, хайде, пансион!"
+  },
+  {
+   "id": "G28",
+   "set": "G-start",
+   "label": "start",
+   "written": "Сега играем пансион, всички насам."
+  },
+  {
+   "id": "G29",
+   "set": "G-start",
+   "label": "start",
+   "written": "Ами давай, започвай пансиона."
+  },
+  {
+   "id": "G30",
+   "set": "G-start",
+   "label": "start",
+   "written": "Почваме пансиона, деца!"
+  },
+  {
+   "id": "G31",
+   "set": "G-other",
+   "label": "other",
+   "written": "Довечера ще играем пансион."
+  },
+  {
+   "id": "G32",
+   "set": "G-other",
+   "label": "other",
+   "written": "Не пускай пансиона."
+  },
+  {
+   "id": "G33",
+   "set": "G-other",
+   "label": "other",
+   "written": "Миналото лято спахме в един пансион в Созопол."
+  },
+  {
+   "id": "G34",
+   "set": "G-other",
+   "label": "other",
+   "written": "Утре след училище ще пуснем пансиона."
+  },
+  {
+   "id": "G35",
+   "set": "G-other",
+   "label": "other",
+   "written": "Не искам пансион сега."
+  },
+  {
+   "id": "G36",
+   "set": "G-other",
+   "label": "other",
+   "written": "Колко струва нощувка в пансиона?"
+  },
+  {
+   "id": "G37",
+   "set": "G-other",
+   "label": "other",
+   "written": "След вечеря ще играем пансион."
+  },
+  {
+   "id": "G38",
+   "set": "G-other",
+   "label": "other",
+   "written": "Спри, не започвай пансиона още."
+  },
+  {
+   "id": "G39",
+   "set": "G-other",
+   "label": "other",
+   "written": "Резервирах стая в пансион край Банско."
+  },
+  {
+   "id": "G40",
+   "set": "G-other",
+   "label": "other",
+   "written": "Вчера играхме пансион цяла вечер."
+  },
+  {
+   "id": "G41",
+   "set": "G-other",
+   "label": "other",
+   "written": "Недей да пускаш пансиона, ще учим."
+  },
+  {
+   "id": "G42",
+   "set": "G-other",
+   "label": "other",
+   "written": "Пансионът на морето има ли свободни места през август?"
+  },
+  {
+   "id": "G43",
+   "set": "G-other",
+   "label": "other",
+   "written": "Ако имаме време, може да поиграем пансион по-късно."
+  },
+  {
+   "id": "G44",
+   "set": "G-other",
+   "label": "other",
+   "written": "Не ми се играе пансион днес."
+  },
+  {
+   "id": "G45",
+   "set": "G-other",
+   "label": "other",
+   "written": "Търся евтин пансион в Родопите за уикенда."
+  },
+  {
+   "id": "G46",
+   "set": "G-other",
+   "label": "other",
+   "written": "Иска ми се в неделя да играем пансион с баба."
+  },
+  {
+   "id": "G47",
+   "set": "G-other",
+   "label": "other",
+   "written": "Не, няма да играем пансион сега."
+  },
+  {
+   "id": "G48",
+   "set": "G-other",
+   "label": "other",
+   "written": "Пансионът, в който отседнахме, беше много чист."
+  },
+  {
+   "id": "G49",
+   "set": "G-other",
+   "label": "other",
+   "written": "Ще играем пансион, като се върне татко."
+  },
+  {
+   "id": "G50",
+   "set": "G-other",
+   "label": "other",
+   "written": "Не, не пускай пансион, вечеряме."
+  },
+  {
+   "id": "G51",
+   "set": "G-other",
+   "label": "other",
+   "written": "Баба е живяла в пансион, докато е учила в София."
+  },
+  {
+   "id": "G52",
+   "set": "G-other",
+   "label": "other",
+   "written": "Щеше да е хубаво да играем пансион, ако не беше толкова късно."
+  },
+  {
+   "id": "G53",
+   "set": "G-other",
+   "label": "other",
+   "written": "Обади се на пансиона да питаш за закуската."
+  },
+  {
+   "id": "G54",
+   "set": "G-other",
+   "label": "other",
+   "written": "В събота сутринта ще пуснем пансиона."
+  },
+  {
+   "id": "G55",
+   "set": "G-other",
+   "label": "other",
+   "written": "Колко е далеч пансионът от плажа?"
+  },
+  {
+   "id": "G56",
+   "set": "G-other",
+   "label": "other",
+   "written": "Помниш ли как играхме пансион на Коледа?"
+  },
+  {
+   "id": "G57",
+   "set": "G-other",
+   "label": "other",
+   "written": "В пансиона в Чепеларе дават и вечеря."
+  },
+  {
+   "id": "G58",
+   "set": "G-other",
+   "label": "other",
+   "written": "Хайде утре да играем пансион."
+  },
+  {
+   "id": "G59",
+   "set": "G-other",
+   "label": "other",
+   "written": "Пансионите по Черноморието поскъпнаха тази година."
+  },
+  {
+   "id": "G60",
+   "set": "G-other",
+   "label": "other",
+   "written": "Някой ден пак ще поиграем пансион."
+  }
+ ]
+}

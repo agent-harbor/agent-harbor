@@ -1266,8 +1266,9 @@ impl ChatSessionStore for PgContentStore {
         let Some(probes) = SearchProbes::of(&query.query) else {
             return Ok(Vec::new());
         };
-        // The candidates in session-id order, as the SQLite stores hand
-        // them to the ranker, which verifies every match itself.
+        // This store has no index of its own: the reader's records are
+        // ranked in memory by the SQLite store's rule (SDS-AREQ16,
+        // `chat_history::rank_by_index_rule_in_memory`), so both order alike.
         let mut candidates: Vec<DecryptedChatSession> = self
             .records(own_sources(kind_filter), self.max_scan)
             .await?
@@ -1275,7 +1276,7 @@ impl ChatSessionStore for PgContentStore {
             .map(|owned| owned.record.session())
             .collect();
         candidates.sort_by(|a, b| a.session_id.cmp(&b.session_id));
-        Ok(probes.rank(candidates, query, kind_filter))
+        probes.rank_by_index_rule(candidates, query, kind_filter).await
     }
 
     async fn has_session_source(&self, session_id: &str) -> ChatHistoryResult<bool> {
@@ -1350,7 +1351,8 @@ impl ChatSessionStore for PgContentStore {
             .filter(|session| admits_structured(filter, session))
             .collect();
         sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
-        let hits = probes.rank_all(&sessions, limit.max(1));
+        let hits =
+            crate::chat_history::rank_by_index_rule_in_memory(&sessions, &probes, limit).await?;
         let mut by_id: BTreeMap<String, DecryptedChatSession> = sessions
             .into_iter()
             .map(|session| (session.session_id.clone(), session))

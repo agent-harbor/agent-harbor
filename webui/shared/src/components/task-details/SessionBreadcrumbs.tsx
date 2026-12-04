@@ -32,6 +32,8 @@ import { ROLE_LABEL, type ActiveAgent } from './agent-roles.js';
 export interface SessionPathEntry {
   id: string;
   name: string;
+  /** The name's tooltip, when it says more than the name (default: the name). */
+  tooltip?: string;
   isActive?: boolean;
   compactionSegment?: string;
 }
@@ -240,8 +242,11 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
               <Show when={isLast() && !isEllipsis()}>
                 {/* The title takes up to 40rem (the operator, 2026-11-19: "increase the
                     maximum length of title in the breadcrumb significantly") and
-                    shrinks, truncating, only when the bar has no room for it. */}
-                <div class="relative flex min-w-0 flex-1 items-center gap-0.5 sm:flex-initial">
+                    shrinks, truncating, only when the bar has no room for it. On a
+                    touch screen it shrinks no further than its 44 px target, so the
+                    grown button does not spill over the next control
+                    (WebUI-PRD.md WUI-PHONE-AREQ1). */}
+                <div class="relative flex min-w-0 flex-1 items-center gap-0.5 sm:flex-initial pointer-coarse:min-w-[var(--touch-target)]">
                   {props.leading}
                   <button
                     ref={trigger}
@@ -269,7 +274,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                     data-testid={`breadcrumb-dropdown-${session.id}`}
                   >
                     {/* The name's own tooltip is the whole name, when truncated. */}
-                    <span class="min-w-0 flex-1 truncate" title={session.name}>
+                    <span class="min-w-0 flex-1 truncate" title={session.tooltip ?? session.name}>
                       {session.name}
                     </span>
 

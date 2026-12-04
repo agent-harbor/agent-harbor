@@ -248,6 +248,10 @@ pub struct RemoteStatus {
     pub switching: SwitchingStatus,
     /// The limit reporter's buffer, when the proxy reports to a server.
     pub ingest: Option<IngestSnapshot>,
+    /// The usage feed's drops by reason (LRC-AREQ1, LSM8-D16), when the proxy
+    /// posts usage records to a server; only of the metrics exposition.
+    #[serde(skip)]
+    pub usage_feed: Option<super::usage_feed::FeedDrops>,
     /// The server verifier's last good answers (decision Q117); `None`
     /// (`null`) with a file verifier.
     pub verifier: Option<super::auth::VerifierStatus>,
@@ -722,8 +726,19 @@ impl RemoteStatus {
                 passed_on,
             },
             ingest: accounts.book.ingest_snapshot(),
+            usage_feed: accounts.usage.get().and_then(|sink| sink.drops()),
             verifier: sources.verifier.clone(),
-            cold_cache_loss: accounts.cold_cache.snapshot(),
+            cold_cache_loss: {
+                // LOSS-AREQ3/AREQ7: every served account's cold-cache series
+                // exist at 0 from the first scrape, for the fixed cause set.
+                accounts.cold_cache.declare(served.iter().map(|(agent, name)| {
+                    crate::cold_cache_loss::ColdCacheLabels {
+                        agent: agent.cli_arg().to_string(),
+                        account: name.clone(),
+                    }
+                }));
+                accounts.cold_cache.snapshot()
+            },
             loss,
             usage: accounts.usage_metrics.snapshot(),
             selection: SelectionSnapshot {
@@ -1632,17 +1647,41 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
         "Limit observations waiting for the server's ingest.",
         ingest,
     );
+    // AL17 sink (c), "Bound and drops" (LSM8-D14): both reasons at 0 once
+    // the reporter exists; the sum over `reason` is every dropped
+    // observation, as the unlabelled counter was before.
     text.family(
         "ingest_dropped_total",
         MetricKind::Counter,
-        "Limit observations dropped because the ingest buffer was full.",
-        status.ingest.iter().map(|ingest| (Vec::new(), ingest.dropped as f64)),
+        "Limit observations dropped because the ingest buffer was full, by reason: full_plain (a \
+         reading a newer one would have replaced) or full_transition (a first, newest-before-reset \
+         or limited reading). The sum over reason is every dropped observation.",
+        status.ingest.iter().flat_map(|ingest| {
+            [
+                ("full_plain", ingest.dropped_plain),
+                ("full_transition", ingest.dropped_transition),
+            ]
+            .map(|(reason, count)| (vec![("reason", reason.to_string())], count as f64))
+        }),
     );
     text.family(
         "ingest_rejected_total",
         MetricKind::Counter,
         "Limit observations the server's ingest refused for good.",
         status.ingest.iter().map(|ingest| (Vec::new(), ingest.rejected as f64)),
+    );
+    // LRC-AREQ1 "Record numbers", LSM8-D16: each reason at 0 once the feed
+    // exists, so a loss shows as a rise from 0.
+    text.family(
+        "usage_feed_dropped_total",
+        MetricKind::Counter,
+        "Usage records the feed to the server dropped, by reason (queue_full, backlog_full, \
+         refused, backlog_file).",
+        status.usage_feed.iter().flat_map(|drops| {
+            drops
+                .by_reason()
+                .map(|(reason, count)| (vec![("reason", reason.to_string())], count as f64))
+        }),
     );
 
     text.family(
@@ -1844,8 +1883,16 @@ mod tests {
             ingest: Some(IngestSnapshot {
                 buffered: 4,
                 capacity: 10,
-                dropped: 1,
+                dropped: 3,
                 rejected: 2,
+                dropped_plain: 1,
+                dropped_transition: 2,
+            }),
+            usage_feed: Some(super::super::usage_feed::FeedDrops {
+                queue_full: 1,
+                backlog_full: 2,
+                refused: 3,
+                backlog_file: 4,
             }),
             verifier: Some(super::super::auth::VerifierStatus {
                 last_good_tokens: 5,
@@ -1891,8 +1938,13 @@ mod tests {
             "ah_llm_proxy_live_tokens_active 1",
             "ah_llm_proxy_attached_shims 0",
             "ah_llm_proxy_ingest_buffer_entries 4",
-            "ah_llm_proxy_ingest_dropped_total 1",
+            "ah_llm_proxy_ingest_dropped_total{reason=\"full_plain\"} 1",
+            "ah_llm_proxy_ingest_dropped_total{reason=\"full_transition\"} 2",
             "ah_llm_proxy_ingest_rejected_total 2",
+            "ah_llm_proxy_usage_feed_dropped_total{reason=\"queue_full\"} 1",
+            "ah_llm_proxy_usage_feed_dropped_total{reason=\"backlog_full\"} 2",
+            "ah_llm_proxy_usage_feed_dropped_total{reason=\"refused\"} 3",
+            "ah_llm_proxy_usage_feed_dropped_total{reason=\"backlog_file\"} 4",
             "ah_llm_proxy_token_verifier_last_good_tokens 5",
             "ah_llm_proxy_token_verifier_stale_acceptances_total 7",
             "ah_llm_proxy_ca_not_after_timestamp_seconds 2082855845",
@@ -2083,6 +2135,15 @@ mod tests {
         let text = render_metrics(&status);
         assert!(text.contains("# TYPE ah_llm_proxy_ingest_buffer_entries gauge"));
         assert!(!text.lines().any(|line| line.starts_with("ah_llm_proxy_ingest_buffer_entries")));
+    }
+
+    #[test]
+    fn without_a_usage_feed_its_drop_family_has_no_sample() {
+        let mut status = status();
+        status.usage_feed = None;
+        let text = render_metrics(&status);
+        assert!(text.contains("# TYPE ah_llm_proxy_usage_feed_dropped_total counter"));
+        assert!(!text.lines().any(|line| line.starts_with("ah_llm_proxy_usage_feed_dropped")));
     }
 
     #[test]

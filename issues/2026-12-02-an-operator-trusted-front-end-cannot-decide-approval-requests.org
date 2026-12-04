@@ -1,0 +1,30 @@
+#+TITLE: An operator-trusted front-end cannot decide approval requests
+
+* Issue
+  :PROPERTIES:
+  :status: open -- spec proposed (APR-AREQ12), awaiting the operator's approval
+  :recorded: 2026-12-02
+  :observed_in: agent-harbor agents; raised by the operator, relayed by the ctf-proto manager (Note 769)
+  :area: specs/Interactive-Login-Requests.md (APR-AREQ6, APR-AREQ12), the approval decision route
+  :spec: specs/Interactive-Login-Requests.md § APR-AREQ12
+  :END:
+
+* Observed
+
+  Deciding an approval request needs APR-AREQ6's person credential, which
+  only Agent Harbor's own desktop app and WebUI hold. A person working in a
+  third-party front-end has to switch to one of them to decide a request.
+
+* Operator direction (verbatim)
+
+  OPERATOR DIRECTION (2026-12-01, relayed by the manager in Note 769):
+  "Decide in CodeTracer". The front-end gets a person credential (an
+  attested UI token from the Agent Harbor daemon, or a passkey sign-in) and
+  shows the OS confirmation itself.
+
+* Expected
+
+  An operator-trusted front-end decides approval requests itself, with every
+  guarantee of APR-AREQ6 kept. The proposed APR-AREQ12 does this: an enrolled
+  decision key the platform releases only after confirming the person, and a
+  signed, single-use challenge bound to the request and the decision.

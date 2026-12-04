@@ -98,23 +98,42 @@ impl Resolved {
     /// (`ah_config_types::sandbox_profiles`): each tagged with its scope, the
     /// tier it was loaded at, and its file or database fragment.
     pub fn sandbox_effective_config(&self) -> ah_config_types::sandbox_profiles::EffectiveConfig {
-        ah_config_types::sandbox_profiles::EffectiveConfig::new(
-            self.layers
-                .iter()
-                .map(|layer| ah_config_types::sandbox_profiles::ConfigLayerView {
-                    scope: ah_config_types::policy_floor::ScopeRef::new(
-                        layer.scope.policy_tag(),
-                        layer.tier,
-                    ),
-                    origin: match (&layer.origin, &layer.fragment) {
-                        (Some(path), _) => Some(path.display().to_string()),
-                        (None, Some(fragment)) => Some(format!("database fragment {fragment}")),
-                        (None, None) => None,
-                    },
-                    document: layer.json.clone(),
-                })
-                .collect(),
-        )
+        ah_config_types::sandbox_profiles::EffectiveConfig::new(self.layer_views())
+    }
+
+    /// Every layer, lowest precedence first, as the consumers that merge a
+    /// section across layers read it: tagged with its scope, the tier it was
+    /// loaded at, and its file or database fragment.
+    pub fn layer_views(&self) -> Vec<ah_config_types::sandbox_profiles::ConfigLayerView> {
+        self.layers
+            .iter()
+            .map(|layer| ah_config_types::sandbox_profiles::ConfigLayerView {
+                scope: ah_config_types::policy_floor::ScopeRef::new(
+                    layer.scope.policy_tag(),
+                    layer.tier,
+                ),
+                origin: match (&layer.origin, &layer.fragment) {
+                    (Some(path), _) => Some(path.display().to_string()),
+                    (None, Some(fragment)) => Some(format!("database fragment {fragment}")),
+                    (None, None) => None,
+                },
+                document: layer.json.clone(),
+            })
+            .collect()
+    }
+
+    /// The task's `[agent-config]` (Shared Agent Configuration), resolved
+    /// over every layer of this resolution under `session` and the consent
+    /// answers `consent` gives
+    /// (`ah_config_types::agent_config::resolve_agent_config`). The section is
+    /// never read from [`Resolved::json`], whose generic deep merge does not
+    /// implement its rules.
+    pub fn agent_config(
+        &self,
+        session: ah_config_types::policy_floor::SessionPolicy,
+        consent: &dyn ah_config_types::agent_config::ConsentLookup,
+    ) -> ah_config_types::agent_config::AgentConfigResolution {
+        ah_config_types::agent_config::resolve_agent_config(&self.layer_views(), session, consent)
     }
 }
 
@@ -707,7 +726,14 @@ pub fn load_all_with_workspace_file(
     // `IgnoreInvalid` a layer that is present and unusable lands in `layer_errors`
     // instead of vanishing — see `load_file_layer`.
     let mut layer_errors: Vec<LayerLoadError> = Vec::new();
-    let system_layer = load_file_layer(&paths.system, System, policy, &mut layer_errors)?;
+    // Under a test run the machine's real system file is not a layer
+    // (`paths::host_layers_withheld`): it can declare the host's production
+    // server, which no test may reach.
+    let system_layer = if paths::host_layers_withheld(&paths.system) {
+        None
+    } else {
+        load_file_layer(&paths.system, System, policy, &mut layer_errors)?
+    };
     // The account's managed file (Configuration.md §"The managed layer"):
     // resolved from the system path and the environment, not carried in
     // `Paths`, so every caller that builds its own `Paths` loads it the same way.
@@ -1137,6 +1163,9 @@ fn touches_security_critical_key(key: &str) -> bool {
         provenance::path_covers(key, critical.dotted())
             || provenance::path_covers(critical.dotted(), key)
     })
+    // A templated `agent-config` key (`agent-config.mcp-servers.*.command`)
+    // never matches a concrete leaf literally, so the leaf is classified.
+    || ah_config_types::policy_floor::agent_config_key(key).is_some()
 }
 
 #[cfg(test)]

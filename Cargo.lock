@@ -1440,6 +1440,7 @@ dependencies = [
 name = "ah-browser-detect"
 version = "0.6.18"
 dependencies = [
+ "ah-domain-types",
  "ah-foreign-helper",
  "ah-foreign-sqlite",
  "ah-proc-contain",
@@ -1620,6 +1621,7 @@ dependencies = [
  "ah-scheduled-tasks-runtime",
  "ah-screen-activity",
  "ah-screen-archive",
+ "ah-search-query",
  "ah-secret-prompt",
  "ah-semantic-index",
  "ah-server",
@@ -3098,6 +3100,7 @@ version = "0.6.18"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
+ "chrono",
  "clap",
  "fs2",
  "futures",
@@ -3441,6 +3444,7 @@ dependencies = [
  "ah-running-agent",
  "ah-spend-gate",
  "async-trait",
+ "chrono",
  "org-query",
  "reqwest 0.12.28",
  "serde",
@@ -4849,6 +4853,15 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "ah-search-query"
+version = "0.6.18"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -7498,6 +7511,7 @@ dependencies = [
  "ah-authenticator",
  "ah-cred-test-server",
  "ah-credentials",
+ "ah-domain-types",
  "ah-foreign-helper",
  "ah-foreign-sqlite",
  "ah-proc-contain",

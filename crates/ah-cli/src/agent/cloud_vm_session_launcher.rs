@@ -1449,11 +1449,14 @@ pub fn aws_ec2_config_from(
 /// With no `[cloud.aws.credential]` table the compatibility rule of
 /// `credential.source` applies (the manager's decision of 2026-11-27,
 /// `specs/Cloud-VM-AWS-Account-Contract.md` "Configuration"): when the vault
-/// holds the credential `credential.vault-name` names (by default
-/// `aws-provisioner`), the contract's default `vault-static-key` is used and
-/// the vault must unlock as above; only when it holds none (or this device
-/// has no vault) does the legacy chain run, logged as
-/// `legacy-ambient (not contract-conformant)`.
+/// may hold a credential of kind `aws-provisioner` (it holds a service
+/// credential under the `aws` service, whatever its name), the vault must
+/// unlock as above and the adapter finds the credential by its kind
+/// (`ah_cloud_vm::aws_provisioner::find_provisioner_credential`): the
+/// contract's default `vault-static-key` with the only one, an error naming
+/// them with several, the legacy chain with none. Only when the vault holds
+/// no such credential (or this device has no vault) does the legacy chain run
+/// without unlocking, logged as `legacy-ambient (not contract-conformant)`.
 pub fn aws_ec2_orchestrator(
     config: ah_cloud_vm::aws::AwsEc2Config,
 ) -> anyhow::Result<ah_cloud_vm::aws::AwsEc2Orchestrator> {
@@ -1493,13 +1496,11 @@ pub fn aws_ec2_orchestrator(
     let mut vault = ah_vault::Vault::open(&dir);
     if contract_default {
         // Read from the object ids, so a locked vault answers too: a vault
-        // that holds the credential must then unlock, never be bypassed.
+        // that may hold the credential must then unlock, never be bypassed.
+        // The kind is sealed, so the adapter decides by kind once unlocked.
         let holds = vault.is_initialized()
-            && ah_cloud_vm::aws_provisioner::vault_holds_credential(
-                &vault,
-                &config.credential.vault_name,
-            )
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            && ah_cloud_vm::aws_provisioner::vault_may_hold_provisioner_credential(&vault)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
         if !holds {
             return without_vault(config);
         }
@@ -1520,9 +1521,9 @@ pub fn aws_ec2_orchestrator(
     )?;
     if unlocked.is_none() {
         anyhow::bail!(
-            "the vault holds the `{}` AWS credential and is locked, and a launch cannot prompt: \
-             provide AH_VAULT_PASSPHRASE, the systemd credential or an OS keystore unlock method",
-            config.credential.vault_name
+            "the vault holds the aws-provisioner credential and is locked, and a launch cannot \
+             prompt: provide AH_VAULT_PASSPHRASE, the systemd credential or an OS keystore unlock \
+             method"
         );
     }
     let store = std::sync::Arc::new(ah_cloud_vm::aws_provisioner::VaultProvisionerStore::new(

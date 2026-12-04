@@ -524,6 +524,22 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 - **TOP-40 Below 640 px** (phones; not a capture size but must not break):
   workspace name hidden behind its icon, Open in IDE folded into Share or
   hidden, popups span the viewport less 16 px.
+- **TOP-70 Safe areas** (phones; [WebUI-PRD.md WUI-PHONE-AREQ1](../../WebUI-PRD.md#wui-phone-areq1-the-shell-on-a-phone)).
+  The bar pads its top by `env(safe-area-inset-top)` and its sides by
+  `env(safe-area-inset-left)` / `env(safe-area-inset-right)`, so the
+  installed app (`viewport-fit=cover`) clears the notch upright and held
+  sideways; the 44 px row keeps its height below the inset. In a browser tab
+  the insets are zero.
+- **TOP-71 Touch targets.** On a coarse pointer each control's hit area is at
+  least `--touch-target` (44 px) square, the drawn icon unchanged, and no two
+  hit areas overlap. Controls that do not fit at that size move into the bar's
+  overflow menu in TOP-40's narrowing order, lowest priority first; they never
+  shrink.
+- **TOP-72 Overlays and the keyboard.** A sidebar overlay (TOP-69) pads its
+  sides and its last row by the safe-area insets like the bar. While the
+  on-screen keyboard is up (`interactive-widget=resizes-content`, or
+  `visualViewport` where that is ignored), the bar stays and the bottom band
+  hides.
 - **TOP-41 Spacing.** 4 px between controls in a group, 8 px between groups
   (left group | crumbs | actions | right toggle); 12 px row padding from
   `sm`. The separator before Share is 16 px tall, `--border-default`.

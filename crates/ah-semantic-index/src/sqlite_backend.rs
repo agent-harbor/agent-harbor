@@ -23,7 +23,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tracing::debug;
 
 /// The schema this code reads and writes (`PRAGMA user_version`).
@@ -219,6 +219,44 @@ fn convex_fusion<K: Clone + Ord>(
     results
 }
 
+/// One index's candidates for a query, before fusion.
+struct Candidates {
+    bm25: Vec<(i64, f64)>,
+    vector: Vec<(i64, f64)>,
+    /// Why vector ranking was asked for and cannot run in this index.
+    keyword_only: Option<KeywordOnly>,
+    vectors: Option<VectorCoverage>,
+}
+
+/// The query's vector for each model, embedded once however many indexes
+/// rank by it.
+#[derive(Default)]
+struct QueryVectors {
+    by_model: Mutex<HashMap<String, std::result::Result<Vec<f32>, String>>>,
+}
+
+impl QueryVectors {
+    fn get(
+        &self,
+        provider: &dyn EmbeddingProvider,
+        text: &str,
+    ) -> std::result::Result<Vec<f32>, String> {
+        let mut by_model = self.by_model.lock().unwrap();
+        by_model
+            .entry(provider.model_id().to_string())
+            .or_insert_with(|| provider.embed(text).map_err(|e| e.to_string()))
+            .clone()
+    }
+}
+
+/// A query ranked over several indexes: each result, keyword-only reason
+/// and vector coverage with the position of its index.
+pub(crate) struct Ranking {
+    pub results: Vec<(usize, RankedResult)>,
+    pub keyword_only: Vec<(usize, KeywordOnly)>,
+    pub vectors: Vec<(usize, VectorCoverage)>,
+}
+
 /// Serialize an f32 slice to a byte vector (little-endian).
 fn embedding_to_blob(embedding: &[f32]) -> Vec<u8> {
     embedding.iter().flat_map(|f| f.to_le_bytes()).collect()
@@ -273,7 +311,8 @@ pub struct SqliteSemanticIndex {
     conn: Mutex<Connection>,
     #[allow(dead_code)] // Used for future DB path references
     db_path: PathBuf,
-    embedding_provider: Option<Box<dyn EmbeddingProvider>>,
+    /// Shared, so that the indexes of a workspace load one model.
+    embedding_provider: Option<Arc<dyn EmbeddingProvider>>,
     chunking: ChunkConfig,
     fusion: FusionWeights,
     fusion_method: FusionMethod,
@@ -315,9 +354,34 @@ impl SqliteSemanticIndex {
     }
 
     /// Attach an embedding provider to enable vector search and hybrid mode.
-    pub fn with_embeddings(mut self, provider: Box<dyn EmbeddingProvider>) -> Self {
+    pub fn with_embeddings(self, provider: Box<dyn EmbeddingProvider>) -> Self {
+        self.with_shared_embeddings(Arc::from(provider))
+    }
+
+    /// Attach a provider that other indexes use too, such as the one
+    /// provider of the indexes of a workspace ([`crate::workspace`]): the
+    /// model is loaded once.
+    pub fn with_shared_embeddings(mut self, provider: Arc<dyn EmbeddingProvider>) -> Self {
         self.embedding_provider = Some(provider);
         self
+    }
+
+    /// The fusion this index was opened with.
+    pub fn fusion(&self) -> (FusionWeights, FusionMethod) {
+        (self.fusion, self.fusion_method)
+    }
+
+    /// Whether the index has no chunk, so a query has nothing to rank in it.
+    ///
+    /// # Errors
+    ///
+    /// The database cannot be read.
+    pub fn is_empty(&self) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let any: Option<i64> = conn
+            .query_row("SELECT rowid FROM chunks LIMIT 1", [], |r| r.get(0))
+            .optional()?;
+        Ok(any.is_none())
     }
 
     /// Fuse keyword and vector rankings with `weights`.
@@ -845,17 +909,151 @@ impl SqliteSemanticIndex {
         Ok(scored)
     }
 
+    /// This index's candidates for `text` (Query Flow, steps 1 and 2): its
+    /// best `per_leg` chunks by keywords, and by vectors when they were asked
+    /// for and can be ranked here, or else the reason they cannot.
+    fn candidates(
+        &self,
+        text: &str,
+        options: &QueryOptions,
+        per_leg: usize,
+        query_vectors: &QueryVectors,
+    ) -> Result<Candidates> {
+        let conn = self.conn.lock().unwrap();
+        let vectors = self.coverage_in(&conn)?;
+        let mut keyword_only = None;
+        let mut vector = vec![];
+        if options.mode != SearchMode::Keyword {
+            match (self.embedding_provider.as_deref(), &vectors) {
+                (None, _) => keyword_only = Some(KeywordOnly::NoProvider),
+                (Some(provider), Some(coverage)) if coverage.embedded == 0 => {
+                    keyword_only = Some(KeywordOnly::NoVectors {
+                        model: provider.model_id().to_string(),
+                    });
+                }
+                (Some(provider), _) => match query_vectors.get(provider, text) {
+                    Ok(query) => {
+                        vector = Self::vector_search(&conn, provider, &query, options, per_leg)?;
+                    }
+                    Err(error) => keyword_only = Some(KeywordOnly::ProviderFailed { error }),
+                },
+            }
+        }
+        // Always: when vectors cannot rank in one index, every index of the
+        // query ranks by keywords.
+        let bm25 = Self::bm25_search(&conn, text, options, per_leg)?;
+        Ok(Candidates {
+            bm25,
+            vector,
+            keyword_only,
+            vectors,
+        })
+    }
+
+    /// Rank `text` over `indexes` as one corpus (Query Flow; Workspace
+    /// Search in `specs/Semantic-Index.md`): the candidates of every index
+    /// are fused as one list, so each leg's scores are normalised over all
+    /// of them and the results are the best sections whatever their index.
+    /// Vectors rank only when they can in every index; otherwise every index
+    /// ranks by keywords and each that could not says why (SI-AREQ1). A
+    /// single index is the case of one.
+    pub(crate) fn rank_many(
+        indexes: &[&SqliteSemanticIndex],
+        text: &str,
+        options: &QueryOptions,
+        weights: FusionWeights,
+        method: FusionMethod,
+    ) -> Result<Ranking> {
+        let limit = options.limit.unwrap_or(10);
+        let per_leg = limit.saturating_mul(CANDIDATES_PER_RESULT);
+        let query_vectors = QueryVectors::default();
+        let mut bm25 = vec![];
+        let mut vector = vec![];
+        let mut keyword_only = vec![];
+        let mut vectors = vec![];
+        for (i, index) in indexes.iter().enumerate() {
+            let candidates = index.candidates(text, options, per_leg, &query_vectors)?;
+            bm25.extend(candidates.bm25.into_iter().map(|(row, score)| ((i, row), score)));
+            vector.extend(candidates.vector.into_iter().map(|(row, score)| ((i, row), score)));
+            if let Some(reason) = candidates.keyword_only {
+                debug!(%reason, index = i, "Ranking by keywords only");
+                keyword_only.push((i, reason));
+            }
+            if let Some(coverage) = candidates.vectors {
+                vectors.push((i, coverage));
+            }
+        }
+        let mode = if keyword_only.is_empty() {
+            options.mode
+        } else {
+            SearchMode::Keyword
+        };
+
+        // Best first; equal scores in key order, which within one index is
+        // the order of its own legs.
+        let best_first = |a: &((usize, i64), f64), b: &((usize, i64), f64)| {
+            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0))
+        };
+        bm25.sort_by(best_first);
+        vector.sort_by(best_first);
+        let (fused, match_type) = match mode {
+            SearchMode::Keyword => (bm25, MatchType::Keyword),
+            SearchMode::Semantic => (vector, MatchType::Semantic),
+            SearchMode::Hybrid => (
+                match method {
+                    FusionMethod::Rrf => reciprocal_rank_fusion(&bm25, &vector, 60, weights),
+                    FusionMethod::Convex => convex_fusion(&bm25, &vector, weights),
+                },
+                MatchType::Hybrid,
+            ),
+        };
+
+        // Each index turns its chunks into sections; the sections are then
+        // put back in the order of the fused list.
+        let scale = fused.iter().map(|(_, score)| *score).reduce(f64::max).unwrap_or(1.0);
+        let position: HashMap<(usize, i64), usize> =
+            fused.iter().enumerate().map(|(pos, (key, _))| (*key, pos)).collect();
+        let mut results = vec![];
+        for (i, index) in indexes.iter().enumerate() {
+            let own: Vec<(i64, f64)> = fused
+                .iter()
+                .filter(|((j, _), _)| *j == i)
+                .map(|((_, row), score)| (*row, *score))
+                .collect();
+            if own.is_empty() {
+                continue;
+            }
+            let conn = index.conn.lock().unwrap();
+            for (row, result) in
+                Self::build_ranked_results(&conn, &own, text, match_type, limit, scale)?
+            {
+                results.push((position[&(i, row)], i, result));
+            }
+        }
+        results.sort_by_key(|(pos, _, _)| *pos);
+        results.truncate(limit);
+        if let Some(min_score) = options.min_score {
+            results.retain(|(_, _, r)| r.score >= min_score);
+        }
+        Ok(Ranking {
+            results: results.into_iter().map(|(_, i, result)| (i, result)).collect(),
+            keyword_only,
+            vectors,
+        })
+    }
+
     /// Build `RankedResult`s from ranked (chunk rowid, score) pairs: one per
-    /// section, at the rank of its best chunk, at most `limit`.
+    /// section, at the rank of its best chunk, at most `limit`, each with
+    /// that chunk. Scores are divided by `scale`, the best fused score of the
+    /// query, so they run from 0.0 to 1.0 across every index it ranked.
     fn build_ranked_results(
         conn: &Connection,
         id_scores: &[(i64, f64)],
         query_text: &str,
         match_type: MatchType,
         limit: usize,
-    ) -> Result<Vec<RankedResult>> {
-        // Normalize scores to 0.0-1.0
-        let max_score = id_scores.iter().map(|(_, s)| *s).reduce(f64::max).unwrap_or(1.0);
+        scale: f64,
+    ) -> Result<Vec<(i64, RankedResult)>> {
         let mut stmt = conn.prepare(
             "SELECT d.id, d.source_path, d.doc_type, d.title, d.last_modified, d.tags,
                     c.heading, c.anchor, c.heading_path, c.content
@@ -921,24 +1119,23 @@ impl SqliteSemanticIndex {
                 }),
                 _ => None,
             };
-            results.push(RankedResult {
-                document: DocumentMeta {
-                    id,
-                    source_path,
-                    doc_type: Self::str_to_doc_type(&doc_type),
-                    title,
-                    last_modified,
-                    tags: tags.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
+            results.push((
+                *rowid,
+                RankedResult {
+                    document: DocumentMeta {
+                        id,
+                        source_path,
+                        doc_type: Self::str_to_doc_type(&doc_type),
+                        title,
+                        last_modified,
+                        tags: tags.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
+                    },
+                    score: if scale > 0.0 { score / scale } else { *score },
+                    snippet: Self::extract_snippet(&content, query_text, 150),
+                    match_type,
+                    section,
                 },
-                score: if max_score > 0.0 {
-                    score / max_score
-                } else {
-                    *score
-                },
-                snippet: Self::extract_snippet(&content, query_text, 150),
-                match_type,
-                section,
-            });
+            ));
         }
         Ok(results)
     }
@@ -1026,85 +1223,12 @@ impl SemanticIndex for SqliteSemanticIndex {
     }
 
     async fn query_with_report(&self, text: &str, options: &QueryOptions) -> Result<QueryReport> {
-        let conn = self.conn.lock().unwrap();
-        let limit = options.limit.unwrap_or(10);
-        let candidates = limit.saturating_mul(CANDIDATES_PER_RESULT);
-        let vectors = self.coverage_in(&conn)?;
-
-        // Vector ranking runs when it was asked for and can run; otherwise
-        // the query ranks by keywords and the report says why (SI-AREQ1).
-        let mut keyword_only = None;
-        let mut vec_results = vec![];
-        if options.mode != SearchMode::Keyword {
-            match (self.embedding_provider.as_deref(), &vectors) {
-                (None, _) => keyword_only = Some(KeywordOnly::NoProvider),
-                (Some(provider), Some(coverage)) if coverage.embedded == 0 => {
-                    keyword_only = Some(KeywordOnly::NoVectors {
-                        model: provider.model_id().to_string(),
-                    });
-                }
-                (Some(provider), _) => match provider.embed(text) {
-                    Ok(query_embedding) => {
-                        vec_results = Self::vector_search(
-                            &conn,
-                            provider,
-                            &query_embedding,
-                            options,
-                            candidates,
-                        )?;
-                    }
-                    Err(e) => {
-                        keyword_only = Some(KeywordOnly::ProviderFailed {
-                            error: e.to_string(),
-                        });
-                    }
-                },
-            }
-        }
-        let effective_mode = if keyword_only.is_some() {
-            SearchMode::Keyword
-        } else {
-            options.mode
-        };
-        if let Some(reason) = &keyword_only {
-            debug!(%reason, "Ranking by keywords only");
-        }
-
-        // --- BM25 keyword search ---
-        let bm25_results = if matches!(effective_mode, SearchMode::Keyword | SearchMode::Hybrid) {
-            Self::bm25_search(&conn, text, options, candidates)?
-        } else {
-            vec![]
-        };
-
-        // --- Combine results based on mode ---
-        let mut ranked = match effective_mode {
-            SearchMode::Keyword => {
-                Self::build_ranked_results(&conn, &bm25_results, text, MatchType::Keyword, limit)?
-            }
-            SearchMode::Semantic => {
-                Self::build_ranked_results(&conn, &vec_results, text, MatchType::Semantic, limit)?
-            }
-            SearchMode::Hybrid => {
-                let fused = match self.fusion_method {
-                    FusionMethod::Rrf => {
-                        reciprocal_rank_fusion(&bm25_results, &vec_results, 60, self.fusion)
-                    }
-                    FusionMethod::Convex => convex_fusion(&bm25_results, &vec_results, self.fusion),
-                };
-                Self::build_ranked_results(&conn, &fused, text, MatchType::Hybrid, limit)?
-            }
-        };
-
-        // Apply min_score filter
-        if let Some(min_score) = options.min_score {
-            ranked.retain(|r| r.score >= min_score);
-        }
-
+        let (weights, method) = self.fusion();
+        let ranking = Self::rank_many(&[self], text, options, weights, method)?;
         Ok(QueryReport {
-            results: ranked,
-            keyword_only,
-            vectors,
+            results: ranking.results.into_iter().map(|(_, result)| result).collect(),
+            keyword_only: ranking.keyword_only.into_iter().next().map(|(_, reason)| reason),
+            vectors: ranking.vectors.into_iter().next().map(|(_, coverage)| coverage),
         })
     }
 

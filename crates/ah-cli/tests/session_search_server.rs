@@ -36,6 +36,20 @@
 //! * The CLI (`ah search --sessions`, table and JSON, and
 //!   `ah session show --around`) prints what the server found, run as the
 //!   real `ah` binary in an isolated environment.
+//! * HSS3 (`specs/CLI/search.md`, `specs/Hub-Synced-Session-Search.md` "The
+//!   CLI (HSS3)"), with the same binary: a query with a language error or
+//!   an operator the hub does not serve is refused before the hub is asked
+//!   (exit 2; a caret under the operator, or the error objects in JSON and
+//!   JSONL), against a port where nothing listens so that a request that
+//!   was sent would fail with exit 1 instead; `--help-query` lists every
+//!   catalogue key and example; against a real server, `--agent` and its
+//!   operator (`agent:`, `@`, `?agent:`) send the same request and find the
+//!   same hits, every output form carries its documented fields and the
+//!   resume command of each hit, `--count` and `--ids-only` print what they
+//!   say, and the exit status is 0 with hits and 3 without, for the search
+//!   and for `ah session show --around`; an unquoted PR URL (FSA5's
+//!   acceptance case) is a text term the CLI sends and that finds its
+//!   session.
 //! * On a single-user server without REST authentication (the loopback
 //!   daemon's default) the search and the excerpt are `session-history` data
 //!   endpoints (`specs/Sensitive-Data-Sources.md` § "Daemon authentication as
@@ -1744,6 +1758,594 @@ async fn the_cli_prints_the_servers_hits_and_an_excerpt() {
 }
 
 // =============================================================================
+// HSS3: the CLI reads the session-search language
+// =============================================================================
+
+/// The exit status of a run (`None` when a signal ended it).
+fn exit_code(output: &Output) -> Option<i32> {
+    output.status.code()
+}
+
+/// A URL where nothing listens: a query the CLI sends fails there with
+/// exit 1, so exit 2 proves that a refused query was never sent.
+fn closed_server() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("local addr").port();
+    drop(listener);
+    format!("http://127.0.0.1:{port}")
+}
+
+/// `ah search --sessions` refuses a query with a language error, or with an
+/// operator the hub does not serve, before it asks the hub: exit 2, the
+/// caret under the operator for people, the error object for JSON and
+/// JSONL. A valid query is sent (to a server that is not there: exit 1,
+/// reported as JSON under `--format json`).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cli_refuses_a_bad_query_before_asking_the_hub() {
+    let mut log = FailureLog::new(SUITE, "cli-refused-query");
+    let env = CliEnv::new();
+    let server = closed_server();
+    let search = |extra: &[&str]| {
+        let mut args = vec![
+            "search",
+            "--sessions",
+            "--server",
+            server.as_str(),
+            "--api-key",
+            OWNER_KEY,
+        ];
+        args.extend_from_slice(extra);
+        args.into_iter().map(str::to_string).collect::<Vec<_>>()
+    };
+
+    // People: a caret under each operator at fault, on stderr.
+    let args = search(&["retry", "fix.*test", "colour:red"]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = env.ah(&mut log, "refused-table", &argv).await;
+    assert_eq!(exit_code(&output), Some(2), "{}", combined(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.stdout.is_empty(), "{}", combined(&output));
+    assert!(
+        stderr.contains("regex_unsupported: ") && stderr.contains("unknown_key: "),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("  retry fix.*test colour:red\n        ~~~^~~~~~\n"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("\n                  ^~~~~~~~~~\n"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("the hub was not asked"), "{stderr}");
+
+    // JSON: the error objects, positions in characters.
+    let args = search(&["--format", "json", "héllo", "ab*", "title:", "?ti"]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = env.ah(&mut log, "refused-json", &argv).await;
+    assert_eq!(exit_code(&output), Some(2), "{}", combined(&output));
+    let body: Value = serde_json::from_slice(&output.stdout).expect("JSON error document");
+    assert_eq!(body["schema_version"], 1, "{body}");
+    assert_eq!(body["query"], "héllo ab* title: ?ti", "{body}");
+    assert_eq!(
+        body["errors"],
+        json!([
+            {
+                "code": "prefix_too_short", "operator": "*", "position": 8,
+                "start": 6, "end": 9,
+                "message": "A prefix search needs at least 3 letters or digits before the *"
+            },
+            {
+                "code": "not_served", "operator": "title:", "position": 10,
+                "start": 10, "end": 16,
+                "message": body["errors"][1]["message"].clone()
+            },
+            {
+                "code": "incomplete_key", "operator": "?ti", "position": 17,
+                "start": 17, "end": 20,
+                "message": body["errors"][2]["message"].clone()
+            }
+        ]),
+        "{body}"
+    );
+    assert!(
+        body["errors"][1]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not served by this hub yet"),
+        "{body}"
+    );
+
+    // JSONL: the same object on one line, as an `error` record.
+    let args = search(&["--format", "jsonl", "--agent", "codex,claude-code", "retry"]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = env.ah(&mut log, "refused-jsonl", &argv).await;
+    assert_eq!(exit_code(&output), Some(2), "{}", combined(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    let record: Value = serde_json::from_str(stdout.trim()).expect("JSONL error record");
+    assert_eq!(record["record"], "error", "{record}");
+    assert_eq!(record["query"], "retry agent:codex,claude-code", "{record}");
+    assert_eq!(record["errors"][0]["code"], "not_served", "{record}");
+    assert_eq!(record["errors"][0]["operator"], "agent:", "{record}");
+    assert_eq!(record["errors"][0]["position"], 6, "{record}");
+
+    // `sort:` (an order, not a filter) is refused like any operator the hub
+    // does not serve: the CLI never sorts the hits itself.
+    let args = search(&["--format", "json", "retry", "sort:recent"]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = env.ah(&mut log, "refused-sort", &argv).await;
+    assert_eq!(exit_code(&output), Some(2), "{}", combined(&output));
+    let body: Value = serde_json::from_slice(&output.stdout).expect("JSON error document");
+    assert_eq!(body["errors"][0]["code"], "not_served", "{body}");
+    assert_eq!(body["errors"][0]["operator"], "sort:", "{body}");
+    assert_eq!(body["errors"][0]["position"], 6, "{body}");
+
+    // A valid query is sent: the absent server fails it with exit 1, and
+    // JSON reports the failure as an error object without a position.
+    let args = search(&["--format", "json", "retry"]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = env.ah(&mut log, "sent-json", &argv).await;
+    assert_eq!(exit_code(&output), Some(1), "{}", combined(&output));
+    let body: Value = serde_json::from_slice(&output.stdout).expect("JSON error document");
+    assert_eq!(body["errors"][0]["code"], "request_failed", "{body}");
+    assert!(body["errors"][0].get("position").is_none(), "{body}");
+    let args = search(&["retry"]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = env.ah(&mut log, "sent-table", &argv).await;
+    assert_eq!(exit_code(&output), Some(1), "{}", combined(&output));
+
+    // `--around` reads the same language: words only.
+    let output = env
+        .ah(
+            &mut log,
+            "around-refused",
+            &[
+                "session",
+                "show",
+                "--server",
+                server.as_str(),
+                "--api-key",
+                OWNER_KEY,
+                "some-session",
+                "--around",
+                "backoff agent:codex",
+            ],
+        )
+        .await;
+    assert_eq!(exit_code(&output), Some(2), "{}", combined(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("not_served: ") && stderr.contains("  backoff agent:codex\n          ^"),
+        "{stderr}"
+    );
+}
+
+/// FSA5's acceptance case through the HSS3 CLI path: the PR URL that
+/// appears only in one session's tool result (the session and URL of
+/// `pr_urls_and_pr_bodies_find_their_sessions_and_the_creator_ranks_first`),
+/// given unquoted, is a URL term of the language, sent to the hub as text in
+/// `q`, and finds that session, as a table and as JSON. Beside it, a
+/// session that merely mentions other PRs is not found.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cli_finds_a_session_by_an_unquoted_pr_url() {
+    let mut log = FailureLog::new(SUITE, "cli-pr-url");
+    let h = spawn_server(DeploymentMode::SingleUser).await;
+    let owner = Auth::ApiKey(OWNER_KEY);
+    let device = ah_device_id::DeviceId::random();
+    let root = h.tmp.path().join("native");
+    let lister = "a1a1a1a1-0000-4000-8000-000000000001";
+    import(
+        &h,
+        &mut log,
+        &owner,
+        Some(device.as_str()),
+        &fixture(&root, lister, &listing_session(lister, "/synthetic/triage")),
+    )
+    .await;
+    let tool_id = "d4d4d4d4-0000-4000-8000-000000000004";
+    let tool_only = import(
+        &h,
+        &mut log,
+        &owner,
+        Some(device.as_str()),
+        &fixture(
+            &root,
+            tool_id,
+            &tool_session(
+                tool_id,
+                "/synthetic/tools",
+                "Check the tooling build.",
+                "gh run view --log",
+                &format!("build passed; see {TOOL_ONLY_PR_URL} for the change"),
+            ),
+        ),
+    )
+    .await;
+    let env = CliEnv::new();
+    let server = h.base_url.clone();
+    let common = ["--server", server.as_str(), "--api-key", OWNER_KEY];
+
+    let mut args = vec!["search", "--sessions", "--format", "json"];
+    args.extend(common);
+    args.push(TOOL_ONLY_PR_URL);
+    let output = env.ah(&mut log, "url-json", &args).await;
+    assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
+    let body: Value = serde_json::from_slice(&output.stdout).expect("JSON output");
+    assert_eq!(body["query"], TOOL_ONLY_PR_URL, "{body}");
+    assert_eq!(body["request"]["q"], TOOL_ONLY_PR_URL, "{body}");
+    assert_eq!(body["request"]["agent"], Value::Null, "{body}");
+    assert_eq!(hit_ids(&body), vec![tool_only.session_id.clone()], "{body}");
+
+    let mut args = vec!["search", "--sessions"];
+    args.extend(common);
+    args.push(TOOL_ONLY_PR_URL);
+    let output = env.ah(&mut log, "url-table", &args).await;
+    assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
+    let table = String::from_utf8_lossy(&output.stdout);
+    assert!(table.contains(&tool_only.session_id), "{table}");
+    assert!(
+        table.lines().nth(1).is_some_and(|row| row.contains(&tool_only.session_id)),
+        "{table}"
+    );
+}
+
+/// `ah search --help-query` prints every key of the catalogue with its
+/// description, the sigils, the examples and what the hub serves today,
+/// without a query and without asking anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cli_prints_the_query_language_from_the_catalogue() {
+    let mut log = FailureLog::new(SUITE, "cli-help-query");
+    let env = CliEnv::new();
+    let output = env.ah(&mut log, "help-query", &["search", "--help-query"]).await;
+    assert_eq!(exit_code(&output), Some(0), "{}", combined(&output));
+    let help = String::from_utf8_lossy(&output.stdout);
+    for spec in &ah_search_query::catalogue().keys {
+        assert!(
+            help.lines().any(
+                |line| line.trim_start().starts_with(&format!("{}:", spec.key))
+                    && line.contains(&spec.description)
+            ),
+            "{} missing: {help}",
+            spec.key
+        );
+    }
+    for example in ah_search_query::help::EXAMPLES {
+        assert!(help.contains(example.query), "{}: {help}", example.query);
+    }
+    assert!(
+        help.contains("@value is agent:value, #value is branch:value"),
+        "{help}"
+    );
+    assert!(
+        help.contains("SERVED BY THE HUB TODAY") && help.contains("agent: with one value"),
+        "{help}"
+    );
+    assert!(
+        help.contains("Exit status: 0 hits, 3 no hits, 2 refused query, 1 failed request"),
+        "{help}"
+    );
+}
+
+/// Against a real server holding an imported Claude Code session: `--agent`
+/// and its operator (`agent:`, `@`, `?agent:`) send the same request and
+/// find the same hits; every output form carries its documented fields; the
+/// exit status tells hits (0) from none (3); `--count` and `--ids-only`;
+/// each hit and the excerpt name the command that continues the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cli_search_flags_outputs_and_exit_statuses() {
+    let mut log = FailureLog::new(SUITE, "cli-hss3");
+    let h = spawn_server(DeploymentMode::SingleUser).await;
+    let owner = Auth::ApiKey(OWNER_KEY);
+    let device = ah_device_id::DeviceId::random();
+    let native_id = "d3d3d3d3-0000-4000-8000-000000000003";
+    let creator = import(
+        &h,
+        &mut log,
+        &owner,
+        Some(device.as_str()),
+        &fixture(
+            &h.tmp.path().join("native"),
+            native_id,
+            &creating_session(native_id),
+        ),
+    )
+    .await;
+    let env = CliEnv::new();
+    let server = h.base_url.clone();
+    let words = "jittered backoff lease conflict";
+    let resume = format!(
+        "ah session resume --server {server} {} --agent claude-code",
+        creator.session_id
+    );
+    let search = |extra: &[&str]| {
+        let mut args = vec![
+            "search",
+            "--sessions",
+            "--server",
+            server.as_str(),
+            "--api-key",
+            OWNER_KEY,
+        ];
+        args.extend_from_slice(extra);
+        args.into_iter().map(str::to_string).collect::<Vec<_>>()
+    };
+    async fn json_of(
+        env: &CliEnv,
+        log: &mut FailureLog,
+        label: &str,
+        args: &[String],
+        status: i32,
+    ) -> Value {
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = env.ah(log, label, &argv).await;
+        assert_eq!(exit_code(&output), Some(status), "{}", combined(&output));
+        serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|e| panic!("{label}: {e}: {}", combined(&output)))
+    }
+
+    // The flag and every spelling of the operator: one request, one answer.
+    let by_flag = json_of(
+        &env,
+        &mut log,
+        "flag",
+        &search(&["--format", "json", "--agent", "claude-code", words]),
+        0,
+    )
+    .await;
+    assert_eq!(
+        by_flag["request"],
+        json!({"q": words, "agent": "claude-code", "limit": 10, "server": server}),
+        "{by_flag}"
+    );
+    assert_eq!(
+        by_flag["query"],
+        format!("{words} agent:claude-code"),
+        "{by_flag}"
+    );
+    assert_eq!(
+        hit_ids(&by_flag),
+        vec![creator.session_id.clone()],
+        "{by_flag}"
+    );
+    for (label, query) in [
+        ("operator", format!("{words} agent:claude-code")),
+        ("operator-first", format!("agent:claude-code {words}")),
+        ("sigil", format!("@claude-code {words}")),
+        ("question", format!("?agent:claude-code {words}")),
+    ] {
+        let body = json_of(
+            &env,
+            &mut log,
+            label,
+            &search(&["--format", "json", &query]),
+            0,
+        )
+        .await;
+        assert_eq!(body["request"], by_flag["request"], "{label}: {body}");
+        assert_eq!(hit_ids(&body), hit_ids(&by_flag), "{label}: {body}");
+    }
+    // The hub applies the agent: another agent finds nothing (exit 3).
+    let none = json_of(
+        &env,
+        &mut log,
+        "other-agent",
+        &search(&["--format", "json", "--agent", "codex", words]),
+        3,
+    )
+    .await;
+    assert_eq!(none["request"]["agent"], "codex", "{none}");
+    assert_eq!(none["total_hits"], 0, "{none}");
+    assert_eq!(none["hits"], json!([]), "{none}");
+
+    // `--format json`: the documented fields.
+    assert_eq!(by_flag["schema_version"], 1, "{by_flag}");
+    for field in [
+        "total_hits",
+        "truncated",
+        "elapsed_ms",
+        "index_features",
+        "unserved",
+        "suggestions",
+    ] {
+        assert!(by_flag.get(field).is_some(), "{field}: {by_flag}");
+    }
+    assert_eq!(by_flag["total_hits"], 1, "{by_flag}");
+    let found = hit(&by_flag, &creator.session_id);
+    for field in [
+        "session_kind",
+        "session_id",
+        "title",
+        "origin_node",
+        "origin_server",
+        "agent_type",
+        "created_at",
+        "updated_at",
+        "matched_snippet",
+        "score",
+        "has_filesystem_snapshots",
+        "native_session_id",
+        "matched_in",
+    ] {
+        assert!(found.get(field).is_some(), "{field}: {found}");
+    }
+    assert_eq!(found["session_kind"], "agent_harbor", "{found}");
+    assert_eq!(found["agent_type"], "claude-code", "{found}");
+    assert_eq!(found["origin_server"], server.as_str(), "{found}");
+    assert_eq!(found["native_session_id"], native_id, "{found}");
+    assert_eq!(found["resume_command"], resume.as_str(), "{found}");
+
+    // `--format jsonl`: a `hit` record per hit, then the `summary`.
+    let args = search(&["--format", "jsonl", words]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = env.ah(&mut log, "jsonl", &argv).await;
+    assert_eq!(exit_code(&output), Some(0), "{}", combined(&output));
+    let records: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("one JSON object per line"))
+        .collect();
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert_eq!(records[0]["record"], "hit", "{records:?}");
+    assert_eq!(records[0]["schema_version"], 1, "{records:?}");
+    assert_eq!(
+        records[0]["session_id"],
+        creator.session_id.as_str(),
+        "{records:?}"
+    );
+    assert_eq!(records[0]["resume_command"], resume.as_str(), "{records:?}");
+    assert_eq!(records[1]["record"], "summary", "{records:?}");
+    assert_eq!(records[1]["total_hits"], 1, "{records:?}");
+    assert_eq!(records[1]["request"]["q"], words, "{records:?}");
+    assert!(records[1].get("hits").is_none(), "{records:?}");
+
+    // The table names the resume command under the hit.
+    let args = search(&[words]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = env.ah(&mut log, "table", &argv).await;
+    assert_eq!(exit_code(&output), Some(0), "{}", combined(&output));
+    let table = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        table.contains(&format!("       resume: {resume}\n")),
+        "{table}"
+    );
+
+    // `--count` and `--ids-only`, as text and as JSON; none is exit 3.
+    let count = |extra: &[&str]| search(extra);
+    for (label, args, status, stdout) in [
+        ("count", count(&["--count", words]), 0, "1\n".to_string()),
+        (
+            "count-none",
+            count(&["--count", "wombatnotthere"]),
+            3,
+            "0\n".to_string(),
+        ),
+        (
+            "ids",
+            count(&["--ids-only", words]),
+            0,
+            format!("{}\n", creator.session_id),
+        ),
+        (
+            "ids-none",
+            count(&["--ids-only", "wombatnotthere"]),
+            3,
+            String::new(),
+        ),
+    ] {
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = env.ah(&mut log, label, &argv).await;
+        assert_eq!(
+            exit_code(&output),
+            Some(status),
+            "{label}: {}",
+            combined(&output)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), stdout, "{label}");
+    }
+    let body = json_of(
+        &env,
+        &mut log,
+        "count-json",
+        &search(&["--count", "--format", "json", words]),
+        0,
+    )
+    .await;
+    assert_eq!(
+        body,
+        json!({"schema_version": 1, "count": 1, "truncated": false})
+    );
+    let body = json_of(
+        &env,
+        &mut log,
+        "ids-json",
+        &search(&["--ids-only", "--format", "json", words]),
+        0,
+    )
+    .await;
+    assert_eq!(
+        body,
+        json!({"schema_version": 1, "ids": [creator.session_id], "truncated": false})
+    );
+    let body = json_of(
+        &env,
+        &mut log,
+        "none-json",
+        &search(&["--format", "json", "wombatnotthere"]),
+        3,
+    )
+    .await;
+    assert_eq!(body["total_hits"], 0, "{body}");
+    let args = search(&["wombatnotthere"]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = env.ah(&mut log, "none-table", &argv).await;
+    assert_eq!(exit_code(&output), Some(3), "{}", combined(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("No sessions match"),
+        "{}",
+        combined(&output)
+    );
+    // `--count` with `--ids-only` is a misuse of the flags (clap: exit 2).
+    let args = search(&["--count", "--ids-only", words]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = env.ah(&mut log, "count-and-ids", &argv).await;
+    assert_eq!(exit_code(&output), Some(2), "{}", combined(&output));
+
+    // The excerpt: the command that continues the session, and exit 3 when
+    // nothing in the session matches.
+    let show = |around: &str, json: bool| {
+        let mut args: Vec<String> = Vec::new();
+        if json {
+            args.push("--json".to_string());
+        }
+        args.extend(
+            [
+                "session",
+                "show",
+                "--server",
+                server.as_str(),
+                "--api-key",
+                OWNER_KEY,
+            ]
+            .map(str::to_string),
+        );
+        args.extend([
+            creator.session_id.clone(),
+            "--around".to_string(),
+            around.to_string(),
+        ]);
+        args
+    };
+    let args = show("jittered backoff", false);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = env.ah(&mut log, "around", &argv).await;
+    assert_eq!(exit_code(&output), Some(0), "{}", combined(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains(&format!("\nContinue this session: {resume}\n")),
+        "{}",
+        combined(&output)
+    );
+    let excerpt = json_of(
+        &env,
+        &mut log,
+        "around-json",
+        &show("jittered backoff", true),
+        0,
+    )
+    .await;
+    assert_eq!(excerpt["resume_command"], resume.as_str(), "{excerpt}");
+    assert_eq!(
+        excerpt["session_id"],
+        creator.session_id.as_str(),
+        "{excerpt}"
+    );
+    let args = show("wombatnotthere", false);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = env.ah(&mut log, "around-none", &argv).await;
+    assert_eq!(exit_code(&output), Some(3), "{}", combined(&output));
+}
+
+// =============================================================================
 // The session search as a data endpoint (SDS5, SDS6)
 // =============================================================================
 
@@ -2036,7 +2638,8 @@ async fn the_cli_reads_the_local_daemons_session_search_with_a_ui_token() {
             &daemon,
         )
         .await;
-    assert!(output.status.success(), "{}", combined(&output));
+    // No hits: exit status 3 (specs/CLI/search.md § "Exit status").
+    assert_eq!(output.status.code(), Some(3), "{}", combined(&output));
     let body: Value = serde_json::from_slice(&output.stdout).expect("JSON output");
     assert_eq!(hit_ids(&body), Vec::<String>::new(), "{body}");
 

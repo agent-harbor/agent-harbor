@@ -1174,6 +1174,10 @@ pub struct ActiveSessions {
     /// instead of polling (HHP-M6, a watch card opened before its session
     /// has a topic).
     entered: tokio::sync::watch::Sender<u64>,
+    /// The newest listable recordings and their summaries (production 0.6.18
+    /// HF7, [`crate::recent_recordings`]), kept current by the summary
+    /// maintainer through [`crate::roster::recording_folded`].
+    pub recent_recordings: crate::recent_recordings::RecentRecordings,
 }
 
 impl ActiveSessions {
@@ -1183,6 +1187,7 @@ impl ActiveSessions {
             config,
             roster: Default::default(),
             entered: Default::default(),
+            recent_recordings: Default::default(),
         }
     }
 
