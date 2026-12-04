@@ -110,6 +110,10 @@ pub struct InboundRoutes {
     /// the record loop hands to its question pipe. The task manager sends
     /// them here first, as it does `InjectInput`.
     pub answer: mpsc::UnboundedSender<crate::record::QuestionAnswer>,
+    /// `InterruptTurn`: interrupt the agent's current turn and keep the
+    /// session (`specs/REST-Service/API.md` § Interrupt the Current Turn);
+    /// the record loop types the agent's interrupt keys.
+    pub interrupt: mpsc::UnboundedSender<()>,
 }
 
 /// What identifies the recorder to the task manager.
@@ -757,6 +761,9 @@ async fn read_inbound(
                 let _ =
                     routes.answer.send((ah_rest_api_contract::SessionDeliverer::Manager, bytes));
             }
+            Ok(TaskManagerMessage::InterruptTurn(_)) => {
+                let _ = routes.interrupt.send(());
+            }
             // `SendPrompt` belongs to an ACP launcher's prompt subscription;
             // nothing else is addressed to a recorder.
             Ok(other) => {
@@ -793,6 +800,8 @@ mod tests {
         let (prepare, prepare_rx) = mpsc::unbounded_channel();
         // A test that reads answers installs its own sender.
         let (answer, _) = mpsc::unbounded_channel();
+        // A test that reads interrupts installs its own sender.
+        let (interrupt, _) = mpsc::unbounded_channel();
         (
             InboundRoutes {
                 inject,
@@ -800,6 +809,7 @@ mod tests {
                 resize,
                 prepare,
                 answer,
+                interrupt,
             },
             inject_rx,
             signal_rx,
@@ -959,6 +969,48 @@ mod tests {
                 .expect("the answer route is open");
             assert_eq!(answer, expected);
         }
+    }
+
+    /// An interrupt of the agent's turn reaches the record loop over the
+    /// control connection (`specs/REST-Service/API.md` § Interrupt the
+    /// Current Turn), and only on its own route: the terminal input route
+    /// gets nothing (control).
+    ///
+    /// @tag ah-tui recorder
+    /// @spec specs/REST-Service/API.md#interrupt-the-current-turn
+    #[tokio::test]
+    async fn the_link_routes_an_interrupt_of_the_turn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("tm.sock");
+        let (mut routes, mut inject_rx, _signal_rx, _resize_rx, _prepare_rx) = routes();
+        let (interrupt, mut interrupt_rx) = mpsc::unbounded_channel();
+        routes.interrupt = interrupt;
+
+        let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket).expect("bind");
+        let _link = RecorderControlLink::spawn(
+            LinkConfig {
+                socket: socket.clone(),
+                session_id: "ses-interrupt".into(),
+                session_socket: None,
+                capability: RecorderControlCapability::mint(),
+                start_offset: 0,
+                initial_size: None,
+            },
+            routes,
+        );
+        let (mut stream, _) = accept_registration(&mut listener, RECORDER_CONTROL_ACCEPTED).await;
+        TaskManagerMessage::InterruptTurn(ah_core::task_manager_wire::INTERRUPT_TURN_CURRENT)
+            .write_to(&mut stream)
+            .await
+            .expect("send the interrupt");
+        tokio::time::timeout(Duration::from_secs(10), interrupt_rx.recv())
+            .await
+            .expect("the interrupt in time")
+            .expect("the interrupt route is open");
+        assert!(
+            inject_rx.try_recv().is_err(),
+            "control: the interrupt is not terminal input"
+        );
     }
 
     /// The link survives the task manager going away: it reconnects to the

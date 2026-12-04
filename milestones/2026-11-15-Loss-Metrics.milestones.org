@@ -1305,7 +1305,7 @@
       live, 344 capture against the hub's 55 running; a capture session ends only after 24 h idle
       or at the per-device cap of 64, never on a tunnel drop; liveness moves on every request and
       bind). Sent to the manager; it led to the operator's decision MAS-AREQ10.
-    - [ ] D14. The remote proxy's limit observations reach a slow hub without loss (issue
+    - [X] D14. The remote proxy's limit observations reach a slow hub without loss (issue
       =issues/2026-12-01-the-remote-proxys-limit-observation-buffer-stays-full-against-a-slow-hub-and-drops-the-oldest-observations-silently.org=):
       sink (c) gets its own coalescing outbox (=crates/llm-api-proxy/src/remote/limit_outbox.rs=),
       posted every 15 s, earlier at 200 observations or 1 MiB and within 2 s of a limited flip,

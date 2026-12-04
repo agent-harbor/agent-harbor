@@ -588,6 +588,21 @@ pub enum AgentProcessOwnership {
 #[error("{0}")]
 pub struct WorkspaceTransferRefused(pub String);
 
+/// What became of a request to interrupt a session's current turn
+/// ([`TaskController::interrupt_turn`]; `specs/REST-Service/API.md`
+/// § Interrupt the Current Turn).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnInterrupt {
+    /// The interrupt reached the session: its ACP client (which sends the
+    /// agent `session/cancel`) or its recorder (which types the agent's
+    /// interrupt keys). Not a promise that the agent stopped.
+    Taken,
+    /// No recorder or ACP client of the session is connected.
+    NoRecorder,
+    /// The session's agent has no known way to be interrupted.
+    NotInterruptible,
+}
+
 /// Task control surface that can be injected into handlers
 #[async_trait]
 pub trait TaskController: Send + Sync {
@@ -749,6 +764,16 @@ pub trait TaskController: Send + Sync {
     /// delivery it did not make.
     async fn deliver_question_answer(&self, session_id: &str, _answer: &str) -> anyhow::Result<()> {
         anyhow::bail!("no recorder is available to take an answer for session {session_id}")
+    }
+
+    /// Interrupt `session_id`'s current turn and keep the session, as "Esc to
+    /// interrupt" in the agent's own terminal does
+    /// (`specs/REST-Service/API.md` § Interrupt the Current Turn).
+    ///
+    /// The default reaches nothing: a controller with no recorder must not
+    /// report an interrupt it did not deliver.
+    async fn interrupt_turn(&self, _session_id: &str) -> TurnInterrupt {
+        TurnInterrupt::NoRecorder
     }
 
     /// Snapshot whether a dedicated structured-prompt consumer is registered.
@@ -1036,6 +1061,10 @@ impl TaskController for TaskExecutor {
 
     async fn deliver_question_answer(&self, session_id: &str, answer: &str) -> anyhow::Result<()> {
         TaskExecutor::deliver_question_answer(self, session_id, answer).await
+    }
+
+    async fn interrupt_turn(&self, session_id: &str) -> TurnInterrupt {
+        TaskExecutor::interrupt_turn(self, session_id).await
     }
 
     async fn structured_prompt_ready(&self, session_id: &str) -> bool {
@@ -4771,6 +4800,10 @@ struct BuildOptions {
     /// host's own layers. A build option, not a [`ServerConfig`] field, for
     /// the stack-size reason given on `per_host_database_path`.
     runner_supervision: ah_session_supervision::runner_settings::RunnerSupervisionSettings,
+    /// Whether the task executor starts its runners as transient systemd user
+    /// services of their own where a user manager answers
+    /// (`TaskExecutor::with_runner_units`): the per-user daemon's server only.
+    runner_units: bool,
 }
 
 impl BuildOptions {
@@ -4784,6 +4817,7 @@ impl BuildOptions {
             cloud_vm_image_backend: Default::default(),
             per_host_database_path: None,
             runner_supervision: Default::default(),
+            runner_units: false,
         }
     }
 
@@ -4844,7 +4878,9 @@ impl DefaultServerDependencies {
     /// or [`Self::new_single_owner_postgres`] when `per_host_database_path`
     /// is given, whose task executor starts its runners with the
     /// `[supervision]` settings `runner_supervision` (Agent Session
-    /// Supervision §3.3; the daemon reads them from the host's own layers).
+    /// Supervision §3.3; the daemon reads them from the host's own layers),
+    /// each as a transient systemd user service of its own where a user
+    /// manager answers (`specs/Live-Upgrades.md` § Who starts the runner).
     pub fn new_daemon(
         config: ServerConfig,
         backend: crate::cloud_vm_image_launcher::CloudVmImageBackendSlot,
@@ -4855,6 +4891,9 @@ impl DefaultServerDependencies {
         options.cloud_vm_image_backend = backend;
         options.per_host_database_path = per_host_database_path;
         options.runner_supervision = runner_supervision;
+        // The daemon's runners are units of their own, which outlive it
+        // (`specs/Live-Upgrades.md` § Who starts the runner).
+        options.runner_units = true;
         Self::build_boxed(config, options)
     }
 
@@ -5651,6 +5690,7 @@ impl DefaultServerDependencies {
                 options.cloud_vm_image_backend.clone(),
             )
             .with_runner_supervision(options.runner_supervision.clone())
+            .with_runner_units(options.runner_units)
             // Admission reads (the session's contract, and the grants it is
             // re-authorized against at dispatch) run in the session's org's
             // signed REQUEST transaction: on a real hosted cell

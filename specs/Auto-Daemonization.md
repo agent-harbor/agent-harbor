@@ -1284,8 +1284,13 @@ PID file is removed before the instance lock is released, and both before
 runtime teardown, so a hot-upgrade successor is never held up by a daemon
 that has finished draining but not yet exited. Step 5 concerns agents launched
 from a terminal; sessions the daemon launched itself through its REST
-executor are bound to its lifetime and end with any daemon exit, graceful,
-watchdog-cut or forced. The ACP adapters an access point started
+executor end with any daemon exit, graceful, watchdog-cut or forced, while
+their runner is the daemon's child. On Linux with a systemd user manager the
+daemon starts each runner as a transient unit of its own
+([Live-Upgrades.md § Who starts the runner](Live-Upgrades.md#who-starts-the-runner)),
+whose parent is the user manager, so it outlives the daemon as a terminal
+launch's runner does; the next daemon does not adopt it as its own yet.
+_Amendment (Agent Session Supervision M4, 2026-12-03)._ The ACP adapters an access point started
 (`ah server start` without `--no-access-point-loop`) end with it too: their
 process groups are retired as soon as the stop is requested, concurrently with
 the steps above, and a group watchdog retires them if the process is killed or

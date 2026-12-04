@@ -8,22 +8,22 @@
 //!
 //! A view describes its row as a [`StatusRow`]: its widgets in template order
 //! in up to three groups, split by the template's `{spacer}`s (§ Layout,
-//! SVSB-AREQ14): the global shortcuts left-aligned, the indicators centred in
-//! the free room, the contextual shortcuts right-aligned; and the gutter its
-//! agent uses ([`resolve_status_row_gutter`], § Gutters). A template with one
-//! `{spacer}` keeps the two-group layout. [`render_status_row`] lays it out at
+//! SVSB-AREQ14): with the default templates' one spacer, the leader caption
+//! and the shortcuts left-aligned and the indicators right-aligned; with two,
+//! a centre group centred in the free room between them; and the gutter its
+//! agent uses ([`resolve_status_row_gutter`], § Gutters). [`render_status_row`] lays it out at
 //! the row's width, shortening labels and then giving up whole widgets in the
 //! order of § "When the row is too narrow" ([`narrowing_steps`]: the
 //! shortening steps, then whole widgets by priority, SVSB-AREQ15), so no
 //! label is ever cut mid-word. Native live recorder of a Claude Code session:
 //!
 //! ```text
-//!   🔔 3 • Alt+] Next in inbox • n New conversation • ? All shortcuts      Opus 4.7 • $3.12 • 34% ctx • 0 halts prevented      Ctrl+6 then key
+//!   Ctrl+6 then key  n New conversation • ? All shortcuts • 🔔 3 • Alt+] Next in inbox      Opus 4.7 • $3.12 • 34% ctx • 0 halts prevented
 //! ```
 //!
 //! Each shortcut widget shows the keys that run its command from the user's
 //! bindings: a command behind the leader only its post-leader key, a key that
-//! needs no leader whole; the leader caption at the right end says the
+//! needs no leader whole; the leader caption at the left end says the
 //! post-leader keys follow the leader ([`StatusShortcuts`]).
 //!
 //! View-specific overlays that replace the row (the native exit-confirmation
@@ -248,28 +248,37 @@ pub enum StatusView {
 }
 
 impl StatusView {
-    /// The view's default template (§ Layout, SVSB-AREQ14): the global
-    /// shortcuts, then the indicators in the WebUI's order (the model, spend:
-    /// the cost, its rate and the runway; context, halts prevented, changes
-    /// recorded), then the contextual shortcuts.
+    /// The view's default template (§ Layout, SVSB-AREQ14, the operator's
+    /// decision of 2026-12-02): the leader caption first, then the global
+    /// leader commands, the inbox widgets and the contextual shortcuts on the
+    /// left; one spacer; the indicators at the right edge in the WebUI's
+    /// order (the model, the spend: the cost and its rate; context, halts
+    /// prevented, changes recorded, the shared badge). No default names the
+    /// runway (SVSB-AREQ17). Every entry writes its default priority
+    /// (SVSB-AREQ15), so the row gives up widgets in the order it did before
+    /// the priorities: the contextual shortcuts first, then the global ones,
+    /// then the indicators, the inbox widgets last.
     pub fn default_template_text(self) -> &'static str {
         match self {
             // The live recorder's two views show the same row (SVSB-AREQ1):
-            // only the switch affordance's destination differs.
+            // only the switch affordance's destination differs, and the
+            // native live recorder supplies no switch (SVSB-AREQ4).
             Self::NativeLive => {
-                "{inbox} {next} {new} {help} {spacer} {model} {cost} {cost-rate} {runway} \
-                 {context} {halts} {changes} {shared} {spacer} {tools} {switch} {leader}"
+                "{leader:5} {new:20} {help:40} {inbox:95} {next:90} {tools:10} {switch:35} \
+                 {spacer} {model:75} {cost:80} {cost-rate:50} {context:85} {halts:70} \
+                 {changes:65} {shared:60}"
             }
             // The `.ahr` replay viewer is laid out from this template too: it
-            // supplies the leader caption where the post-record viewer
-            // supplies the switch, and neither shows the other's widget.
+            // supplies the leader caption, the post-record viewer the switch,
+            // and neither shows the other's widget.
             Self::PostRecord => {
-                "{help} {spacer} {model} {cost} {cost-rate} {context} {halts} {changes} {shared} \
-                 {spacer} {tools} {switch} {leader}"
+                "{leader:5} {help:40} {tools:10} {switch:35} {spacer} {model:75} {cost:80} \
+                 {cost-rate:50} {context:85} {halts:70} {changes:65} {shared:60}"
             }
             Self::Activity => {
-                "{inbox} {next} {new} {help} {spacer} {model} {cost} {cost-rate} {runway} \
-                 {context} {halts} {changes} {shared} {spacer} {tools} {switch} {acp} {leader}"
+                "{leader:5} {new:20} {help:40} {inbox:95} {next:90} {tools:10} {switch:35} \
+                 {acp:30} {spacer} {model:75} {cost:80} {cost-rate:50} {context:85} \
+                 {halts:70} {changes:65} {shared:60}"
             }
         }
     }
@@ -1841,6 +1850,31 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// M16 (SVSB-AREQ14, SVSB-AREQ15): each default template parses, has one
+    /// spacer, names no runway, and writes for every widget exactly the
+    /// default priority of § "When the row is too narrow", so the text and
+    /// the table cannot drift apart.
+    #[test]
+    fn the_default_templates_write_the_default_priorities() {
+        use ah_config_types::status_bar_template::{default_priority, parse_prioritized_template};
+        for view in [
+            StatusView::NativeLive,
+            StatusView::PostRecord,
+            StatusView::Activity,
+        ] {
+            let items = parse_prioritized_template(view.default_template_text())
+                .expect("the default templates parse");
+            let spacers = items.iter().filter(|item| item.entry == TemplateEntry::Spacer).count();
+            assert_eq!(spacers, 1, "{view:?}");
+            assert_eq!(items[0].entry, TemplateEntry::BuiltIn("leader"), "{view:?}");
+            for item in items.iter().filter(|item| item.entry != TemplateEntry::Spacer) {
+                let name = item.entry.name();
+                assert_ne!(name, "runway", "{view:?}");
+                assert_eq!(item.priority, default_priority(name), "{view:?}: {name}");
             }
         }
     }

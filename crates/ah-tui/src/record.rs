@@ -4696,6 +4696,11 @@ fn build_live_switchable_session(
     // Name the leader the way this terminal lets the operator type it
     // (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2).
     session.set_leader_form(crate::live_keys::LeaderForm::detect());
+    // New conversation opens its session in Agent Harbor's own tmux, so it is
+    // offered only when this session runs inside that server, not in the
+    // operator's own multiplexer (`specs/Session-Viewer-Status-Bar.md`
+    // SVSB-AREQ18, the operator's decision of 2026-12-02).
+    session.set_multiplexer_is_agent_harbors(ah_mux::tmux::is_in_ah_tmux());
     // Next in inbox brings an item's own pane to the front before following
     // it here: a marked pane of the enclosing multiplexer, else the user's
     // focus command (`specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md`
@@ -11836,6 +11841,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // Inbound answers for a parked native-TUI question: a human's (M14) or the
     // Manager's, each tagged with who gave it.
     let (tm_answer_tx, mut tm_answer_rx) = mpsc::unbounded_channel::<QuestionAnswer>();
+    // `InterruptTurn` from the task manager: type the agent's interrupt keys
+    // (`specs/REST-Service/API.md` § Interrupt the Current Turn).
+    let (tm_interrupt_tx, mut tm_interrupt_rx) = mpsc::unbounded_channel::<()>();
+    let interrupt_keys = args
+        .agent_software
+        .as_deref()
+        .and_then(|value| value.parse::<AgentSoftware>().ok())
+        .and_then(|software| software.interrupt_keys());
 
     // Optional session socket for follower terminals (passthrough mode)
     let mut session_socket_broadcast: Option<SessionSocket> = None;
@@ -11977,6 +11990,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         resize: session_resize_tx.clone(),
                         prepare: tm_prepare_tx.clone(),
                         answer: tm_answer_tx.clone(),
+                        interrupt: tm_interrupt_tx.clone(),
                     },
                     spool,
                 ))
@@ -13819,6 +13833,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // `recv_until_closed`.
     let mut tm_inject_open = true;
     let mut tm_answer_open = true;
+    let mut tm_interrupt_open = true;
     let mut tm_signal_open = true;
     let mut session_resize_open = true;
     let mut silence_event_open = true;
@@ -14620,6 +14635,28 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 }
                                 None => {
                                     warn!(?deliverer, "this recording has no native-TUI question pipe for the answer");
+                                }
+                            }
+                        }
+                    }
+                    // An interrupt of the agent's turn: its interrupt keys, typed as a
+                    // person's ("Esc to interrupt"). An agent with none is not sent a
+                    // guess; the task manager does not send one for it.
+                    interrupt = recv_until_closed(&mut tm_interrupt_rx, &mut tm_interrupt_open, "task manager interrupt") => {
+                        if interrupt.is_some() {
+                            match interrupt_keys {
+                                Some(keys) => {
+                                    debug!("interrupting the agent's turn with its interrupt keys");
+                                    write_operator_input(
+                                        &mut session,
+                                        &mut tui_injection,
+                                        &attended_at_ns,
+                                        OperatorInputSource::Human,
+                                        keys,
+                                    );
+                                }
+                                None => {
+                                    warn!("an interrupt of the turn arrived for an agent with no known interrupt keys; nothing was typed");
                                 }
                             }
                         }
@@ -18321,6 +18358,7 @@ mod esc_action_tests {
             inbox: false,
             recorded_changes: true,
             account_popup: false,
+            new_conversation: true,
         };
         let close = palette_entries(&keymap, available, crate::live_keys::LeaderForm::Plain)
             .into_iter()

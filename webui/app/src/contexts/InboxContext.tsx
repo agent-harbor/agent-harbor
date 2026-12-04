@@ -50,6 +50,7 @@ import {
 } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 import { getLiveClock } from '@agent-harbor/webui-shared/services/clock';
 import { apiClient } from '../lib/api';
+import { inboxPageHref, requestScopeQuery } from '../lib/inbox-page-path';
 import { createViewingHeartbeat } from '../lib/viewing-heartbeat';
 import { currentRequestScope } from '../state/live-store';
 import { SessionContext } from './SessionContext';
@@ -131,12 +132,13 @@ export const InboxContext = createContext<InboxContextValue>();
 /** The page an item opens: its session's task-details page. */
 export function inboxItemPath(item: InboxItem): string {
   // The page keeps the scope it was opened in (`org_id`, `project_id`).
-  const scope = currentRequestScope();
-  const query = new URLSearchParams({
-    ...(scope.tenantId ? { org_id: scope.tenantId } : {}),
-    ...(scope.projectId ? { project_id: scope.projectId } : {}),
-  }).toString();
+  const query = new URLSearchParams(requestScopeQuery()).toString();
   return `/tasks/${encodeURIComponent(item.session.id)}${query ? `?${query}` : ''}`;
+}
+
+/** The inbox page (WINBOX-AREQ1), in the scope the current page was opened in. */
+export function inboxPagePath(): string {
+  return inboxPageHref(undefined, requestScopeQuery());
 }
 
 /** Where a page load carries the operator's place (per tab, per page load). */

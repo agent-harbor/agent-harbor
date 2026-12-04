@@ -181,7 +181,7 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
  * session route answers 404), and the milestones the branch changes read
  * through the session file route for the Tests and Implementation Details tabs.
  */
-function createLiveTaskChangesApi(): ChangesApi {
+export function createLiveTaskChangesApi(): ChangesApi {
   return withMilestoneReviews(withReviewRecordFallback(createLiveChangesApi()), {
     milestoneFiles: async sessionId =>
       (await apiClient.getTaskMilestones(sessionId)).files.map(file => file.path),
