@@ -19918,3 +19918,20 @@ fn every_agent_has_a_distinct_managed_home() {
     }
     assert!(seen.len() >= 20, "every variant is covered: {}", seen.len());
 }
+
+/// Under `AH_DAEMON_DB_DIRECT_OPEN=refuse`, while a daemon holds its instance
+/// lock, the launch does not probe the daemon's database for writes (a
+/// `BEGIN IMMEDIATE` on it): the agent's own monitor is taken as unable to
+/// record, so the Active Proxy note is withheld, as when the probe fails.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn under_refuse_the_monitor_write_probe_does_not_open_a_running_daemons_database() {
+    let daemon = crate::daemon::direct_db_open::test_support::RefusingDaemon::start().await;
+    let can_record = own_monitor_can_record(false, daemon.database()).await;
+    daemon.assert_untouched("own_monitor_can_record");
+    assert!(
+        !can_record,
+        "the agent's monitor may not write the daemon's database"
+    );
+}

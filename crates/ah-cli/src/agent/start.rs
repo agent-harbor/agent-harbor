@@ -460,7 +460,11 @@ pub(crate) fn bind_monitor_drain_endpoint(
 /// ([`crate::notification_drain::database_accepts_writes`]): inside an
 /// enclosing sandbox that declared no session it cannot.
 pub(crate) async fn own_monitor_can_record(agent_in_local_sandbox: bool, database: &Path) -> bool {
-    !agent_in_local_sandbox && crate::notification_drain::database_accepts_writes(database).await
+    !agent_in_local_sandbox
+        && !crate::daemon::direct_db_open::skip_direct_daemon_db_open(
+            "probing whether the agent's own monitor can write the daemon database",
+        )
+        && crate::notification_drain::database_accepts_writes(database).await
 }
 
 /// The longest `ah agent start` waits for an agent's `--version` probe. A
