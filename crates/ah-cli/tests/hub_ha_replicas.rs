@@ -19,6 +19,14 @@
 //!   them while their lease is live, and only then reconciled under the
 //!   usual rules. When A is killed and its lease expires, B's next start
 //!   adopts A's sessions.
+//! * `each_singleton_runs_once_across_two_replicas` (G5): each singleton
+//!   job is held by one replica at a time and moves when its holder dies.
+//! * `a_cutover_hubs_running_sessions_are_adopted_and_reconciled_after_the_grace`
+//!   and `two_replicas_starting_together_adopt_each_unowned_session_once`
+//!   (G1 after an FHA-M5 cutover): a single-node hub on the same database
+//!   runs sessions and stops, leaving them running with no owner (a single
+//!   node records none); the replicas that start next adopt each exactly
+//!   once and reconcile it after the reconnect grace.
 //!
 //! The replicas are real processes coordinating only through the database
 //! (`common/hub_replicas.rs`), and the sessions are real sessions their
@@ -416,6 +424,198 @@ async fn each_singleton_runs_once_across_two_replicas() -> Result<()> {
 
         a.stop(&mut log)?;
         b.stop(&mut log)?;
+        log.record("passed");
+        Ok(())
+    }
+    .await;
+    cluster.shutdown().await;
+    outcome
+}
+
+/// A cluster whose sessions run the sleep-only stand-in agent (see the
+/// header and `restarting_one_replica_leaves_the_others_sessions_running`).
+async fn cluster_with_stand_in_agent(root: &std::path::Path, log: &TestLog) -> Result<HubCluster> {
+    let agent = root.join("stand-in-claude");
+    ah_test_process_tree::write_executable(&agent, "#!/bin/sh\nexec sleep 300\n")?;
+    Ok(HubCluster::create(root, log, NODE_LEASE_TTL)
+        .await?
+        .with_env("AH_CLAUDE_BINARY", agent.into_os_string())
+        .with_env("ANTHROPIC_API_KEY", "sk-ant-hub-ha-stand-in-agent"))
+}
+
+/// The cutover's starting point: a single-node hub on the database runs
+/// `count` sessions and stops. A single-node hub records no session owners,
+/// so the sessions it leaves `running` have none.
+async fn sessions_left_by_a_single_node_hub(
+    cluster: &HubCluster,
+    pool: &sqlx::AnyPool,
+    count: usize,
+    log: &mut TestLog,
+) -> Result<Vec<String>> {
+    let mut old = cluster.start_single_node("old", log).await?;
+    let mut ids = Vec::new();
+    for _ in 0..count {
+        ids.push(create_session(&old, log).await?);
+    }
+    let running = eventually(Duration::from_secs(60), || {
+        all_have_status(pool, &ids, "running")
+    })
+    .await?;
+    ensure!(
+        running,
+        "the single-node hub runs its sessions: {:?}; {}",
+        statuses(pool, &ids).await?,
+        log.context()
+    );
+    for id in &ids {
+        ensure!(
+            owner_of(pool, id).await?.is_none(),
+            "a single-node hub records no owner for {id}; {}",
+            log.context()
+        );
+    }
+    old.stop(log)?;
+    Ok(ids)
+}
+
+/// Gap G1 after an FHA-M5 cutover. A single-node hub leaves running sessions
+/// with no owner; the first db-claimed replica to start adopts every one,
+/// keeps it running through the reconnect grace (its runner may have
+/// survived the cutover), and reconciles it once the grace ends.
+///
+/// Fails if the sessions stay unowned (adoption limited to owner rows that
+/// exist), if one is reconciled before the grace ends, or if one is never
+/// reconciled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cutover_hubs_running_sessions_are_adopted_and_reconciled_after_the_grace() -> Result<()>
+{
+    let mut log = TestLog::create(
+        SUITE,
+        "a_cutover_hubs_running_sessions_are_adopted_and_reconciled_after_the_grace",
+    )?;
+    let tmp = tempfile::Builder::new().prefix("ah-hubha-").tempdir_in("/tmp")?;
+    let root = canonical_root(&tmp)?;
+    let cluster = cluster_with_stand_in_agent(&root, &log).await?;
+    let outcome = async {
+        let pool = cluster.pool().await?;
+        let ids = sessions_left_by_a_single_node_hub(&cluster, &pool, 2, &mut log).await?;
+
+        let mut a = cluster.start("a", &mut log).await?;
+        for id in &ids {
+            ensure!(
+                owner_of(&pool, id).await?.as_deref() == Some("a"),
+                "the first replica adopted {id}; {}",
+                log.context()
+            );
+        }
+        let during_grace = statuses(&pool, &ids).await?;
+        ensure!(
+            during_grace.iter().all(|(_, s)| s == "running"),
+            "adopted sessions keep running through the reconnect grace: {during_grace:?}; {}",
+            log.context()
+        );
+        let adoptions = a
+            .tracing_log()
+            .lines()
+            .filter(|line| line.contains("hub_replica_session_adopted"))
+            .count();
+        ensure!(
+            adoptions == ids.len(),
+            "one adoption per session, got {adoptions}"
+        );
+
+        // No runner reattaches (the single-node hub took its runners with
+        // it), so the grace ends in the usual reconciliation.
+        let reconciled = eventually(NODE_LEASE_TTL * 3, || {
+            all_have_status(&pool, &ids, "interrupted")
+        })
+        .await?;
+        ensure!(
+            reconciled,
+            "the adopted sessions are reconciled after the grace: {:?}; {}",
+            statuses(&pool, &ids).await?,
+            log.context()
+        );
+        a.stop(&mut log)?;
+        log.record("passed");
+        Ok(())
+    }
+    .await;
+    cluster.shutdown().await;
+    outcome
+}
+
+/// Gap G1 after an FHA-M5 cutover, with replicas starting at once: each
+/// session the single-node hub left is adopted by exactly one of them (one
+/// owner row per session, one adoption logged per session across both) and
+/// reconciled once.
+///
+/// Fails if two replicas both adopt or both reconcile one session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_replicas_starting_together_adopt_each_unowned_session_once() -> Result<()> {
+    let mut log = TestLog::create(
+        SUITE,
+        "two_replicas_starting_together_adopt_each_unowned_session_once",
+    )?;
+    let tmp = tempfile::Builder::new().prefix("ah-hubha-").tempdir_in("/tmp")?;
+    let root = canonical_root(&tmp)?;
+    let cluster = cluster_with_stand_in_agent(&root, &log).await?;
+    let outcome = async {
+        let pool = cluster.pool().await?;
+        let ids = sessions_left_by_a_single_node_hub(&cluster, &pool, 3, &mut log).await?;
+
+        let mut replicas = cluster.start_together(&["a", "b"], &mut log).await?;
+        let owner_rows: i64 = sqlx::query("SELECT COUNT(*) AS n FROM session_owners")
+            .fetch_one(&pool)
+            .await?
+            .get("n");
+        ensure!(
+            owner_rows == ids.len() as i64,
+            "one owner row per session: {owner_rows} rows for {} sessions; {}",
+            ids.len(),
+            log.context()
+        );
+        for id in &ids {
+            ensure!(
+                matches!(owner_of(&pool, id).await?.as_deref(), Some("a" | "b")),
+                "{id} is owned by a replica; {}",
+                log.context()
+            );
+        }
+
+        let reconciled = eventually(NODE_LEASE_TTL * 3, || {
+            all_have_status(&pool, &ids, "interrupted")
+        })
+        .await?;
+        ensure!(
+            reconciled,
+            "every adopted session is reconciled: {:?}; {}",
+            statuses(&pool, &ids).await?,
+            log.context()
+        );
+        let logs: String = replicas.iter().map(Replica::tracing_log).collect();
+        for id in &ids {
+            let count = |event: &str| {
+                logs.lines()
+                    .filter(|line| line.contains(event) && line.contains(id.as_str()))
+                    .count()
+            };
+            ensure!(
+                count("hub_replica_session_adopted") == 1,
+                "{id} was adopted once across both replicas, got {}; {}",
+                count("hub_replica_session_adopted"),
+                log.context()
+            );
+            ensure!(
+                count("daemon_startup_session_marked_stale") == 1,
+                "{id} was reconciled once across both replicas, got {}; {}",
+                count("daemon_startup_session_marked_stale"),
+                log.context()
+            );
+        }
+        for replica in &mut replicas {
+            replica.stop(&mut log)?;
+        }
         log.record("passed");
         Ok(())
     }

@@ -112,12 +112,31 @@ pub(crate) async fn claim_reconciliation_scope(
             "adopted a session whose owner's node lease expired"
         );
     }
+    // Running sessions no server ever recorded an owner for: those a
+    // single-node hub was running when the deployment cut over to replicas.
+    // Their runners may have survived the cutover, so they get the reconnect
+    // grace before the usual rules apply.
+    let unowned: HashSet<String> = owners
+        .adopt_unowned(&replica.node_id)
+        .await
+        .context("adopting the running sessions no replica owns")?
+        .into_iter()
+        .collect();
+    for session_id in &unowned {
+        info!(
+            event = "hub_replica_session_adopted",
+            session_id = %session_id,
+            previous_owner = "",
+            node_id = %replica.node_id,
+            "adopted a running session that had no owner"
+        );
+    }
     let owned = owners
         .owned_by(&replica.node_id)
         .await
         .context("listing the sessions this replica owns")?;
     let adopted: HashSet<String> = adopted.into_iter().map(|a| a.session_id).collect();
-    let scope = if restarted_within_lease {
+    let mut scope = if restarted_within_lease {
         ReconciliationScope {
             after_grace: owned.difference(&adopted).cloned().collect(),
             now: adopted,
@@ -130,6 +149,10 @@ pub(crate) async fn claim_reconciliation_scope(
             grace: replica.node_lease_ttl,
         }
     };
+    for session_id in unowned {
+        scope.now.remove(&session_id);
+        scope.after_grace.insert(session_id);
+    }
     info!(
         node_id = %replica.node_id,
         reconciled_now = scope.now.len(),
@@ -141,8 +164,8 @@ pub(crate) async fn claim_reconciliation_scope(
 }
 
 /// The `running` sessions outside `scope`: owned by another replica, or by
-/// none (a direct session, an import, a row written before this replica
-/// joined). A reconciliation of `scope` spares them.
+/// none (a direct session, which its origin runs). A reconciliation of
+/// `scope` spares them.
 pub(crate) async fn running_sessions_outside(
     sessions: &ah_local_db::SessionStore,
     scope: &HashSet<String>,

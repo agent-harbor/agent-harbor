@@ -29,10 +29,14 @@
 //!   owner's node lease has expired ([`SessionOwnerStore::adopt_expired`]).
 //!   Adoption is a conditional update fenced on the previous owner, so two
 //!   survivors adopting at once take each session exactly once.
-//! - A session with no row was written by a path that names no owner (a
-//!   direct session from a user's machine, an import, a single-node server
-//!   before it became a replica). A multi-replica startup leaves it alone; a
-//!   single-node server owns every session and does not consult this table.
+//! - A `running` or `provisioning` session with no row was left by a server
+//!   that recorded no owner: a single-node hub writes none, so every session
+//!   it was running when a deployment cut over to replicas is unowned. The
+//!   first replica to start adopts each such session
+//!   ([`SessionOwnerStore::adopt_unowned`]), exactly once even when replicas
+//!   start together. A direct session (from a user's machine) is never
+//!   adopted: its origin, not a replica, runs it. A single-node server owns
+//!   every session and does not consult this table.
 
 use std::collections::HashSet;
 
@@ -212,6 +216,56 @@ impl SessionOwnerStore {
     }
 }
 
+impl SessionOwnerStore {
+    /// Adopt, for `node_id`, every `running` or `provisioning` session that
+    /// has no owner row and is not a direct session: the sessions a server
+    /// that recorded no owner left behind (a single-node hub before a
+    /// cutover to replicas writes none). Each adoption is an insert that
+    /// does nothing when the row exists, so of several replicas starting
+    /// together exactly one adopts each session. Returns the sessions this
+    /// call adopted, sorted.
+    pub async fn adopt_unowned(&self, node_id: &str) -> crate::Result<Vec<String>> {
+        let candidates_sql = portable(
+            &self.pool,
+            r#"
+            SELECT s.id
+              FROM sessions s
+              LEFT JOIN session_owners o ON o.session_id = s.id
+              LEFT JOIN direct_sessions d ON d.session_id = s.id
+             WHERE o.session_id IS NULL
+               AND d.session_id IS NULL
+               AND s.status IN ('running', 'provisioning')
+            "#,
+        )
+        .await?;
+        let candidates = sqlx::query(&candidates_sql).fetch_all(&self.pool).await?;
+        let adopt_sql = portable(
+            &self.pool,
+            "INSERT INTO session_owners (session_id, owner_node, claimed_at) VALUES (?, ?, ?) \
+             ON CONFLICT(session_id) DO NOTHING",
+        )
+        .await?;
+        let mut adopted = Vec::new();
+        for row in candidates {
+            let session_id: String = row.get("id");
+            let now = db_now(&self.pool).await?;
+            let inserted = sqlx::query(&adopt_sql)
+                .bind(&session_id)
+                .bind(node_id)
+                .bind(&now)
+                .execute(&self.pool)
+                .await?
+                .rows_affected()
+                == 1;
+            if inserted {
+                adopted.push(session_id);
+            }
+        }
+        adopted.sort();
+        Ok(adopted)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,5 +386,81 @@ mod tests {
         let owners = SessionOwnerStore::new(db.pool());
         assert!(owners.adopt_expired("a", 30).await.unwrap().is_empty());
         assert_eq!(owners.owner_of("s").await.unwrap().as_deref(), Some("b"));
+    }
+
+    async fn session_row(db: &Database, id: &str, status: &str) {
+        crate::models::test_insert_minimal_session_row(
+            db.pool(),
+            id,
+            crate::TenantContext::default().org_id().as_str(),
+        )
+        .await
+        .expect("insert session row");
+        sqlx::query("UPDATE sessions SET status = ? WHERE id = ?")
+            .bind(status)
+            .bind(id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+    }
+
+    /// FHA-M8 G1, after a cutover from a single-node hub: a running or
+    /// provisioning session with no owner row is adopted by the first
+    /// db-claimed replica to start, once; a finished one, an owned one and a
+    /// direct session are not.
+    ///
+    /// Fails if unowned sessions stay unowned (adoption limited to owner rows
+    /// that exist), or if one is adopted twice.
+    #[tokio::test]
+    async fn unowned_running_sessions_are_adopted_once() {
+        let db = owners_db().await;
+        session_row(&db, "left-running", "running").await;
+        session_row(&db, "left-provisioning", "provisioning").await;
+        session_row(&db, "left-completed", "completed").await;
+        session_row(&db, "owned", "running").await;
+        record(&db, "owned", "b").await;
+        session_row(&db, "direct", "running").await;
+        sqlx::query(
+            "INSERT INTO direct_sessions (session_id, org_id, origin_device_id, registered_at, \
+             updated_at) VALUES ('direct', 'org', 'device', 'now', 'now')",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        let owners = SessionOwnerStore::new(db.pool());
+        assert_eq!(
+            owners.adopt_unowned("a").await.unwrap(),
+            vec!["left-provisioning".to_string(), "left-running".to_string()]
+        );
+        assert!(
+            owners.adopt_unowned("b").await.unwrap().is_empty(),
+            "adopted once"
+        );
+        assert_eq!(
+            owners.owner_of("owned").await.unwrap().as_deref(),
+            Some("b")
+        );
+        assert_eq!(owners.owner_of("direct").await.unwrap(), None);
+        assert_eq!(owners.owner_of("left-completed").await.unwrap(), None);
+    }
+
+    /// FHA-M8 G1: an owner that never wrote a `server_nodes` row (or whose
+    /// row is gone) holds no lease, so its sessions are adopted at once.
+    ///
+    /// Fails if adoption is limited to expired lease rows that exist.
+    #[tokio::test]
+    async fn an_owner_with_no_lease_row_is_adopted_at_once() {
+        let db = owners_db().await;
+        ServerNodeStore::new(db.pool()).register("a", "v", "e").await.unwrap();
+        record(&db, "s", "stopped-single-node-hub-4242").await;
+        let owners = SessionOwnerStore::new(db.pool());
+        assert_eq!(
+            owners.adopt_expired("a", 3600).await.unwrap(),
+            vec![AdoptedSession {
+                session_id: "s".into(),
+                previous_owner: "stopped-single-node-hub-4242".into()
+            }]
+        );
     }
 }

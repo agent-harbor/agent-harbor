@@ -582,9 +582,20 @@ ENVIRONMENT (hub replicas; Durable-Execution-State-and-HA.md § 10)
                               A restart within the lease keeps the
                               replica's own sessions running for one
                               lease lifetime (the reconnect grace)
-                              before reconciling them; a start adopts
+                              before reconciling them. A start adopts
                               the sessions of every replica whose lease
-                              has expired. Any other value is refused.
+                              has expired, which includes a node with no
+                              lease row at all; those are reconciled at
+                              once. It also adopts every running or
+                              provisioning session that has no owner,
+                              as a single-node hub leaves them after a
+                              cutover to replicas (a single-node server
+                              records no owners), and reconciles those
+                              after one lease lifetime, so a runner that
+                              survived the cutover can reattach. Of
+                              replicas starting together, exactly one
+                              adopts each session. A direct session is
+                              never adopted. Any other value is refused.
   AH_NODE_ID                  This replica's id: stable across its
                               restarts, distinct between replicas.
                               Required in `db-claimed` mode; a single

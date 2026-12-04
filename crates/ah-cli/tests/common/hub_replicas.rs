@@ -168,6 +168,38 @@ impl HubCluster {
     /// Start (or start again) the replica `node_id`. A second start of the
     /// same node id reuses its directories, as a restarted host does.
     pub async fn start(&self, node_id: &str, log: &mut TestLog) -> Result<Replica> {
+        self.spawn(node_id, true, log)?.ready(log).await
+    }
+
+    /// Start `name` as a **single-node** hub on the same database (no
+    /// `AH_COORDINATION_MODE`, node id or deployment id): the hub a
+    /// deployment ran before it cut over to replicas.
+    pub async fn start_single_node(&self, name: &str, log: &mut TestLog) -> Result<Replica> {
+        self.spawn(name, false, log)?.ready(log).await
+    }
+
+    /// Start the replicas `node_ids` together: every process is spawned
+    /// before any is awaited, so their startup passes race as replicas
+    /// started at once on a real deployment do.
+    pub async fn start_together(
+        &self,
+        node_ids: &[&str],
+        log: &mut TestLog,
+    ) -> Result<Vec<Replica>> {
+        let pending: Vec<PendingReplica> = node_ids
+            .iter()
+            .map(|node_id| self.spawn(node_id, true, log))
+            .collect::<Result<_>>()?;
+        let mut replicas = Vec::new();
+        for replica in pending {
+            replicas.push(replica.ready(log).await?);
+        }
+        Ok(replicas)
+    }
+
+    /// Spawn `node_id`'s process, a db-claimed replica when `replica`, and
+    /// return before it is ready ([`PendingReplica::ready`]).
+    fn spawn(&self, node_id: &str, replica: bool, log: &mut TestLog) -> Result<PendingReplica> {
         let dir = self.replica_dir(node_id);
         let home = dir.join("home");
         let state = dir.join("state");
@@ -208,9 +240,6 @@ impl HubCluster {
             .env("AH_SOCKET_DIR", &socket_dir)
             .env("AH_PREWARM_ENABLED", "false")
             .env("AH_HUB_POSTGRES_URL", &self.database.url)
-            .env("AH_COORDINATION_MODE", "db-claimed")
-            .env("AH_NODE_ID", node_id)
-            .env("AH_DEPLOYMENT_ID", &self.deployment_id)
             .env(
                 "AH_NODE_LEASE_TTL_SECS",
                 self.node_lease_ttl.as_secs().to_string(),
@@ -228,6 +257,15 @@ impl HubCluster {
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdio.try_clone()?))
             .stderr(Stdio::from(stdio));
+        if replica {
+            cmd.env("AH_COORDINATION_MODE", "db-claimed")
+                .env("AH_NODE_ID", node_id)
+                .env("AH_DEPLOYMENT_ID", &self.deployment_id);
+        } else {
+            cmd.env_remove("AH_COORDINATION_MODE")
+                .env_remove("AH_NODE_ID")
+                .env_remove("AH_DEPLOYMENT_ID");
+        }
         let server =
             ChildGuard(Some(cmd.spawn().with_context(|| {
                 format!("spawn replica {node_id}; {}", log.context())
@@ -237,6 +275,47 @@ impl HubCluster {
             tracing_log.display(),
             stdio_log.display()
         ));
+        Ok(PendingReplica {
+            node_id: node_id.to_string(),
+            server,
+            pid_file,
+            tracing_log,
+            stdio_log,
+        })
+    }
+
+    /// Stop `replica` gracefully and start the same node again.
+    pub async fn restart(&self, replica: &mut Replica, log: &mut TestLog) -> Result<()> {
+        replica.stop(log)?;
+        *replica = self.start(&replica.node_id.clone(), log).await?;
+        Ok(())
+    }
+
+    /// Drop the database. Every replica must be stopped first.
+    pub async fn shutdown(self) {
+        self.database.drop_it().await;
+    }
+}
+
+/// A replica whose process runs but is not yet known to be ready.
+pub struct PendingReplica {
+    node_id: String,
+    server: ChildGuard,
+    pid_file: PathBuf,
+    tracing_log: PathBuf,
+    stdio_log: PathBuf,
+}
+
+impl PendingReplica {
+    /// Wait until the replica publishes its REST endpoint and answers health.
+    pub async fn ready(self, log: &mut TestLog) -> Result<Replica> {
+        let Self {
+            node_id,
+            server,
+            pid_file,
+            tracing_log,
+            stdio_log,
+        } = self;
         let pid = wait_for_pid_file(&pid_file, READY_TIMEOUT, false).await.with_context(|| {
             format!(
                 "replica {node_id} never published its REST endpoint; stdio={}; {}",
@@ -256,18 +335,6 @@ impl HubCluster {
             server,
             tracing_log,
         })
-    }
-
-    /// Stop `replica` gracefully and start the same node again.
-    pub async fn restart(&self, replica: &mut Replica, log: &mut TestLog) -> Result<()> {
-        replica.stop(log)?;
-        *replica = self.start(&replica.node_id.clone(), log).await?;
-        Ok(())
-    }
-
-    /// Drop the database. Every replica must be stopped first.
-    pub async fn shutdown(self) {
-        self.database.drop_it().await;
     }
 }
 
