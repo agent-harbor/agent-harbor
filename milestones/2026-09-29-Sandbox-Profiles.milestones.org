@@ -397,6 +397,17 @@
         (=ah-agents=) and
         =an_operators_exported_credential_of_the_agents_role_reaches_the_sandbox=
         (=ah-cli=).
+      - =ah acp server='s inline access point now binds and serves the
+        token-only session listener (=start_inline_access_point=,
+        =Server::spawn_session_listener=). Test:
+        =the_inline_access_point_serves_a_session_listener=.
+      - Open: =verification::e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_collector=
+        still fails under =local= (502 from its request-capture MITM). The
+        MITM runs inside the sandbox, and the test's
+        =AH_REQUEST_CAPTURE_ROUTES= upstreams and its SDK base URL are on the
+        host's loopback, which Local-Sandboxing-on-Linux.md ("Egress is not the
+        host's loopback") opens only for the agent's own LLM endpoint and the
+        listed daemon ports. Waiting for an operator decision.
 
 *** Spec Changes
     - spec: specs/CLI/sandbox.md

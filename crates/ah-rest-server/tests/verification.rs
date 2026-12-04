@@ -913,11 +913,21 @@ async fn e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_coll
         ..ServerConfig::default()
     };
     config.execution.agent_env_overrides = env.clone();
+    // A session listener of the server's own, as the daemon binds one (`ah
+    // daemon`, `BoundServer::with_session_listener`): the task names no
+    // sandbox, so its agents run under the launcher's default profile, `local`
+    // (`specs/CLI/sandbox.md` § Sandbox Profile Selection and Shared Flags),
+    // and a sandboxed session holding a capability token reaches the daemon
+    // only through that listener, never through the main REST port.
+    let session_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the session listener");
+    config.session_listener_addr = Some(session_listener.local_addr().expect("listener address"));
     let deps = DefaultServerDependencies::new(config.clone()).await.expect("dependencies");
     let (state, executor) = deps.into_state_with_abort_handles();
     let sdk_tokens = state.sdk_tokens.clone();
     let server = Server::with_state(state.config.clone(), state).await.expect("server");
-    let bound = server.bind().await.expect("bind");
+    let bound = server.bind().await.expect("bind").with_session_listener(session_listener);
     let base_url = format!("http://{}", bound.local_addr());
     let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let serving = tokio::spawn(async move {
