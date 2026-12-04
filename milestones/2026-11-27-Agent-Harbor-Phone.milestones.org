@@ -25,6 +25,9 @@
   transcripts until reviewed or deleted) and this plan: approved 2026-11-27 by ZK.
   The origin: option B (a public name with a publicly trusted certificate, pointing at the hub's
   private addresses), with option A (the private-root =home.arpa= name) as the stopgap.
+  The terminal app's plan, PHN-T1 and PHN-T2 as f9deb288eb added them: approved 2026-12-04 by
+  ZK (relayed by voice-mgr). The distil step's text in Manager-Agent.md (e15d3d332f): approved
+  2026-12-04 by ZK.
 
   Parallel lines owned elsewhere, consumed here and not built here:
   - the Push sink (Web Push/VAPID first) and the PresenceAware routing: Notification-Routing's

@@ -4449,8 +4449,8 @@ the user's consent and safety boundaries.
 
 ### Distilling voice notes
 
-☐ Proposed, approval pending (drafted by mobile-pwa@voice-mgr at fm-mgr's request,
-2026-11-27; the rough-note mode itself was approved 2026-11-27 by Zahary Karadjov): how the
+_Approved 2026-12-04 by ZK (drafted by mobile-pwa@voice-mgr at fm-mgr's request, 2026-11-27;
+relayed by voice-mgr; the rough-note mode itself was approved 2026-11-27 by ZK)_: how the
 Manager turns rough notes into task proposals
 ([Voice-Dictation-Intents.md → Distilling Notes](Voice-Dictation-Intents.md#distilling-notes)).
 
