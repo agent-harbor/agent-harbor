@@ -883,7 +883,7 @@ repos:
         # blocks the commit, one in an untouched crate does not.
         entry: python3 -m unittest scripts/test_clippy_scope.py
         language: system
-        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/clippy-scope|hooks/cargo_disk_guard|test_clippy_scope|hook_test_env)\.py)$
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/clippy-scope|hooks/cargo_disk_guard|test_clippy_scope|hook_test_env)\.py|scripts/hooks/clippy-lint-args\.sh)$
         pass_filenames: false
 
       - id: verify-clippy-push-gate
@@ -897,7 +897,7 @@ repos:
         # lints the whole workspace.
         entry: python3 -m unittest scripts/test_clippy_push_gate.py
         language: system
-        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/clippy-push-gate|hooks/clippy-scope|hooks/cargo_disk_guard|test_clippy_push_gate|hook_test_env)\.py)$
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/clippy-push-gate|hooks/clippy-scope|hooks/cargo_disk_guard|test_clippy_push_gate|hook_test_env)\.py|scripts/hooks/clippy-lint-args\.sh)$
         pass_filenames: false
 
       - id: verify-land-queue
@@ -920,7 +920,7 @@ repos:
         # preloaded libraries kept. Remove with that block.
         entry: python3 -m unittest scripts/test_clippy_hook_preload.py
         language: system
-        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:test_clippy_hook_preload|hook_test_env|hooks/cargo_disk_guard)\.py|scripts/check-cargo-subcommand-toolchain\.sh)$
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:test_clippy_hook_preload|hook_test_env|hooks/cargo_disk_guard)\.py|scripts/(?:check-cargo-subcommand-toolchain|hooks/clippy-lint-args)\.sh)$
         pass_filenames: false
 
       # ========================================================================
