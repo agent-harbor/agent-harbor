@@ -523,10 +523,18 @@ components:
 ### Session lock serialization
 
 Two messages arriving on the same `scope_key` simultaneously are
-serialized: the session's runtime processes one at a time. The
-session has an internal queue; new inbounds append to it. This avoids
+serialized: the session's runtime processes one at a time. This avoids
 races on the LLM session, on draft-approval correlation, and on
 workspace `notes/` writes.
+
+The session's queue is durable: an inbound is stored in
+`delegated_agent_inbounds` with its adapter's delivery id, unique per
+delegated agent, so a redelivered inbound is stored once, and it is
+marked processed when its turn ends. One server process at a time
+processes a session's queue: it holds a lease on the session row
+(`lease_holder`, `lease_expires_at`) and renews it while it works. A
+process that finds the lease expired takes the session over and
+continues from the first unprocessed inbound.
 
 The first messages of a scope are serialized the same way, whichever
 server process receives them. A scope has at most one live session
@@ -534,7 +542,10 @@ server process receives them. A scope has at most one live session
 with a unique index over the live rows (see
 [Database schema](#database-schema)). Step 4 looks up and, when there
 is none, checks `session_max_concurrent` and inserts the `Provisioning`
-row, all in one transaction (steps 4-5). The same transaction counts the inbound
+row, all in one transaction (steps 4-5) that first locks the delegated
+agent's row (`SELECT … FOR UPDATE` on PostgreSQL; a write transaction,
+`BEGIN IMMEDIATE`, on SQLite), so two scopes of one agent are admitted
+one after the other and the cap holds. The same transaction counts the inbound
 against `session_max_messages`: a session accepts at most that many
 inbound messages. A further inbound is held for the scope; once the
 full session has processed its queue it ends (`max_messages_reached`),
@@ -1120,6 +1131,8 @@ CREATE TABLE delegated_agent_sessions (
     last_activity_at    TEXT NOT NULL,
     expires_at          TEXT NOT NULL,
     message_count       INTEGER NOT NULL DEFAULT 0,
+    lease_holder        TEXT,                         -- server process processing the queue
+    lease_expires_at    TEXT,
     state               TEXT NOT NULL                 -- Provisioning | Active | Awaiting:* | Expired | Terminated | Failed
 );
 CREATE INDEX delegated_agent_sessions_scope ON delegated_agent_sessions (delegated_agent_id, scope_key, state);
@@ -1127,6 +1140,18 @@ CREATE INDEX delegated_agent_sessions_scope ON delegated_agent_sessions (delegat
 CREATE UNIQUE INDEX delegated_agent_sessions_live_scope ON delegated_agent_sessions (delegated_agent_id, scope_key)
     WHERE state IN ('Provisioning', 'Active') OR state LIKE 'Awaiting:%';
 CREATE INDEX delegated_agent_sessions_expiry ON delegated_agent_sessions (state, expires_at);
+
+CREATE TABLE delegated_agent_inbounds (
+    id                  TEXT PRIMARY KEY,
+    delegated_agent_id  TEXT NOT NULL REFERENCES delegated_agents(id),
+    scope_key           TEXT NOT NULL,
+    session_id          TEXT REFERENCES delegated_agent_sessions(id), -- NULL while held for the scope
+    delivery_id         TEXT NOT NULL,                -- the adapter's id for this delivery
+    received_at         TEXT NOT NULL,
+    processed_at        TEXT,
+    body                BLOB NOT NULL,
+    UNIQUE (delegated_agent_id, delivery_id)
+);
 
 CREATE TABLE delegated_agent_audit_log (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1341,6 +1366,13 @@ Concurrency of first messages:
 46. With `session_max_messages = N`, the session processes exactly N
     inbounds, including N delivered at once; inbound N+1 is processed by
     a fresh session after the first ends with `max_messages_reached`.
+47. With one slot left under `session_max_concurrent`, first messages on
+    two different new scopes delivered at once to two server instances
+    provision one session; the other inbound is held or refused.
+48. Two server instances that both receive inbounds for one established
+    session process them one at a time under one lease; an inbound the
+    adapter redelivers is processed once; after the lease holder dies,
+    the other instance takes over once the lease expires.
 
 ### Workspace template materialization
 
