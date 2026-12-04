@@ -700,6 +700,15 @@ slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
 filter = 'package(=ah-semantic-index) & test(=sie3_local_default_result_is_recorded)'
 slow-timeout = { period = "600s", terminate-after = 6, grace-period = "10s" }
 
+# The Manager fork cells (`acp-client-runs-scenario::manager_fork`) start real
+# agent processes (agy, claude-code-acp, goose, codex, ...) against the
+# scenario mock, and each first rebuilds `llm-api-proxy`
+# (`workspace_binaries::resolve_or_build_binary` always runs `cargo build`),
+# which alone can pass 60 s on a loaded host. 10 minutes bound a hung agent.
+[[profile.default.overrides]]
+filter = 'package(=acp-client-runs-scenario) & binary(=manager_fork)'
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "10s" }
+
 # RA-M7a's idle-monitor test holds a monitor idle for 60 s by design (no
 # queue read in that minute), then checks a delivery within 100 ms: it runs
 # about 65 s, past the default 2 × 30 s.
@@ -3213,3 +3222,15 @@ slow-timeout = { period = "120s", terminate-after = 1, grace-period = "10s" }
 [[profile.default.overrides]]
 filter = 'binary(=granted_intent_reaches_viewer_m9h)'
 slow-timeout = { period = "120s", terminate-after = 4 }
+
+# ── FES-M13's inbox cursor wire tests ────────────────────────────────────
+# Each test of `inbox_cursors` starts a whole REST server through
+# `RestHarness` (one, or two for the restart test) and then talks to it over
+# HTTP. Measured on high-mem-server at load ~250 on 2026-11-27, running alone:
+# the harness took 25-26 s to start and the cursor checks after it 0.3-2.3 s,
+# so the default 2 × 30 s left no room for the restart test's second server,
+# nor for several of the binary's tests starting servers at once. 60s × 4
+# bounds a hang at 240 s while still flagging every slow minute.
+[[profile.default.overrides]]
+filter = 'package(=ah-rest-server) & binary(=inbox_cursors)'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }

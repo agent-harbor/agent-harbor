@@ -567,7 +567,10 @@ conversation; under Agent Harbor's own tmux all three are there.
 Design (☐ M16): the command starts from the session's latest snapshot moment
 and does nothing without one, so the live recorder also withholds the three
 while the session records no filesystem snapshots, as the changes segment
-follows the snapshot mode (SVSB-AREQ1). That New conversation launches a task
+follows the snapshot mode (SVSB-AREQ1). The live recorder learns whether its
+session runs inside Agent Harbor's own tmux from `$TMUX`
+(`ah_mux::tmux::is_in_ah_tmux`). The attach viewer, which runs no New
+conversation, does not list it in its palette. That New conversation launches a task
 of a fixed agent rather than a conversation of the session's agent is an open
 defect
 ([issue](../issues/2026-12-02-new-conversation-does-nothing-without-a-snapshot-moment-and-otherwise-launches-a-codex-task-in-agent-harbors-private-tmux.org)).

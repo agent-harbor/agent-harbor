@@ -249,7 +249,7 @@ impl AgentStatusArgs {
         println!();
 
         let mut event_stream = client
-            .stream_session_events(&self.session)
+            .follow_session_events(&self.session, None)
             .await
             .context("Failed to connect to event stream")?;
 

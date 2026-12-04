@@ -168,17 +168,21 @@ pub(crate) mod test_socket {
 /// (where we need to create a dedicated AH session) from "the dashboard is
 /// already running inside AH's tmux" (where we run directly).
 pub fn is_in_ah_tmux() -> bool {
-    let tmux_var = match std::env::var("TMUX") {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
-    // $TMUX format: "/tmp/tmux-1000/<socket>,<pid>,<window>"
-    // Extract the socket path (everything before the first comma).
-    let socket_path = tmux_var.split(',').next().unwrap_or("");
-    let ah_socket = resolve_tmux_socket();
-    // Compare by trailing path component — the full path varies by platform
-    // (e.g. /tmp/tmux-1000/agent-harbor vs /run/tmux/agent-harbor).
-    socket_path.ends_with(&format!("/{ah_socket}"))
+    std::env::var("TMUX").is_ok_and(|tmux| tmux_value_names_socket(&tmux, &resolve_tmux_socket()))
+}
+
+/// Whether a `$TMUX` value names the tmux server whose socket is called
+/// `socket`: [`is_in_ah_tmux`] without the environment, so a caller that has
+/// the value in hand (or a test) can ask the same question.
+///
+/// `$TMUX` is `/path/<socket>,<pid>,<session>` (see `tmux(1)`, ENVIRONMENT);
+/// the socket path is everything before the first comma, compared by its
+/// last component because the directory varies by platform
+/// (`/tmp/tmux-1000/agent-harbor`, `/run/tmux/agent-harbor`). An empty value
+/// names no server.
+pub fn tmux_value_names_socket(tmux: &str, socket: &str) -> bool {
+    let socket_path = tmux.split(',').next().unwrap_or("");
+    !socket.is_empty() && socket_path.ends_with(&format!("/{socket}"))
 }
 
 /// Build a bare `Command` for the `tmux` executable, with the Windows MSYS2
@@ -4919,6 +4923,31 @@ esac
     }
 
     /// `is_in_ah_tmux()` returns true when `$TMUX` points to the AH socket.
+    /// M16 (SVSB-AREQ18): the `$TMUX` value names Agent Harbor's server
+    /// only when its socket path ends in the socket's name; the operator's
+    /// own server, a socket that merely ends in the same letters, an empty
+    /// value and an empty socket name do not.
+    #[test]
+    fn tmux_value_names_only_the_named_socket() {
+        let mut log = TestLog::new("tmux_value_names_only_the_named_socket");
+        for (tmux, socket, expected) in [
+            ("/tmp/tmux-1000/agent-harbor,12345,0", "agent-harbor", true),
+            ("/run/tmux/agent-harbor,1,2", "agent-harbor", true),
+            ("/tmp/tmux-1000/agent-harbor", "agent-harbor", true),
+            ("/tmp/tmux-1000/default,67890,0", "agent-harbor", false),
+            ("/tmp/tmux-1000/my-agent-harbor,1,0", "agent-harbor", false),
+            ("", "agent-harbor", false),
+            ("/tmp/tmux-1000/default,1,0", "", false),
+        ] {
+            let _ = writeln!(log.file, "{tmux:?} {socket:?} -> {expected}");
+            assert_eq!(
+                tmux_value_names_socket(tmux, socket),
+                expected,
+                "{tmux:?} {socket:?}"
+            );
+        }
+    }
+
     #[test]
     #[serial_test::serial(env)]
     fn is_in_ah_tmux_returns_true_for_ah_socket() {

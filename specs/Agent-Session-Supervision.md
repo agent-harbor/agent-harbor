@@ -580,10 +580,12 @@ How these are built (_amendment, M4 P3b, 2026-11-26_):
   review, 2026-11-26):_ the request must name exactly one agent launched
   once, because the reply names one session; a fan-out is refused
   (`invalid-request`) before the task is created, where it was answered
-  for its first session after all of them had started. The runner is the
-  daemon's child, in the daemon's unit (the shape §5 "Implementation"
-  describes for a daemon-forked runner); starting it as a transient unit of
-  its own, as rule 3 asks where there is a user manager, is not built yet.
+  for its first session after all of them had started. Where there is a
+  user manager the runner is a transient unit of its own, as rule 3 asks
+  (built in M4, 2026-12-03, as
+  [Live-Upgrades.md § Who starts the runner](Live-Upgrades.md#who-starts-the-runner)
+  describes); without one it is the daemon's child, in the daemon's unit (the
+  shape §5 "Implementation" describes for a daemon-forked runner).
 - **Idempotency.** While the daemon runs, a request under a known
   `control_command_id` with the same hash gets the first request's answer (a
   retry during the launch waits for it), and one with another hash is

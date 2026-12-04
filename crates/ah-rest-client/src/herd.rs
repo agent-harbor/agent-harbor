@@ -144,6 +144,7 @@ impl HubFailure {
             | RestClientError::Url(_)
             | RestClientError::ApiContract(_)
             | RestClientError::Auth(_)
+            | RestClientError::RefusedUnderTest(_)
             | RestClientError::UnexpectedResponse(_) => Self::Refused,
         }
     }

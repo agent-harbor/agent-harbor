@@ -364,22 +364,22 @@
 
 ** M2f: A reader sees every lost usage record, wherever it was lost (LRC-AREQ1)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M2e
    :END:
 
    LLM-Request-Capture.md LRC-AREQ1, "Remote proxy": the proxy numbers each capture session's records (=seq=), so a record dropped by the bounded queue or the backlog, or held by a hub that restarted, is a missing =seq= the reader marks partial. Today the gap marker covers only a stream that fell behind and a backlog cut at the hub; a drop at the proxy (=UsageForwarder::backlog_dropped=, the full queue) or a hub restart reaches the reader as nothing.
 
 *** Deliverables
-    - [ ] Proxy (owned by selection-and-accounts, selmetrics; lands with their LSM8-D16; not this campaign's code, =crates/llm-api-proxy/src/remote/usage_feed.rs=): the proxy stamps each usage record's =seq= when it produces it, from 1 per capture session, before the request-side queue (LLM-Request-Capture.md LRC-AREQ1, "Record numbers").
-    - [ ] Proxy (selection-and-accounts): each capture session's next =seq= is kept in =usage-seq.json= in =--state-dir=, on the backlog file's write schedule, so it survives a restart whether or not the backlog file exists.
-    - [ ] Proxy (selection-and-accounts): every drop after stamping is counted by reason in =ah_llm_proxy_usage_feed_dropped_total{reason}= (=queue_full=, =backlog_full=, =refused=, =backlog_file=).
-    - [ ] Proxy (selection-and-accounts): a re-post keeps each record's original =seq=, including the halves of a batch split after =400 llm_usage_item_invalid= (LSM8-D16).
-    - [ ] The hub stores and forwards =seq= and keeps no state for it beyond the record.
-    - [ ] The recorder marks its figures partial (=source: gap=) from the first missing =seq= on, and records the hole.
-    - [ ] The recorder ignores a =seq= it holds with the same request id (a re-post), and keeps a record whose =seq= goes backwards with a new request id, counting it once and marking the figures partial from there; it never drops a record for its =seq=.
+    - [x] Proxy (owned by selection-and-accounts, selmetrics; lands with their LSM8-D16; not this campaign's code, =crates/llm-api-proxy/src/remote/usage_feed.rs=): the proxy stamps each usage record's =seq= when it produces it, from 1 per capture session, before the request-side queue (LLM-Request-Capture.md LRC-AREQ1, "Record numbers").
+    - [x] Proxy (selection-and-accounts): each capture session's next =seq= is kept in =usage-seq.json= in =--state-dir=, on the backlog file's write schedule, so it survives a restart whether or not the backlog file exists.
+    - [x] Proxy (selection-and-accounts): every drop after stamping is counted by reason in =ah_llm_proxy_usage_feed_dropped_total{reason}= (=queue_full=, =backlog_full=, =refused=, =backlog_file=).
+    - [x] Proxy (selection-and-accounts): a re-post keeps each record's original =seq=, including the halves of a batch split after =400 llm_usage_item_invalid= (LSM8-D16).
+    - [x] The hub stores and forwards =seq= and keeps no state for it beyond the record. Done (2026-12-03, =status-bar-m2f-hub=): =proxy_usage::forwarded_record= copies the item's =seq= and capture session onto the record the bus holds and sends, replacing what the proxy put in the record. The two are keys of the record's JSON form only (=SessionLlmUsageEvent::number=, a boxed =UsageRecordNumber= flattened into =seq= and =captureSessionId=; the SSZ layout is frozen, and boxing keeps =SessionEvent= from growing), which is how they reach the reader: the hub's stream is JSON, and the recorder passes on only records and =gap= markers (LLM-Request-Capture.md LRC-AREQ1, "Record numbers", "The hub").
+    - [x] The recorder marks its figures partial (=source: gap=) from the first missing =seq= on, and records the hole. Done (2026-12-03): =ah_tui::live_usage_feed::LiveUsageFeed::offer_remote=, on the four paths that take the remote proxy's records; a hole is a =NumberHole= (=number_holes=), logged, and a =gap= marker passed on before the record.
+    - [x] The recorder ignores a =seq= it holds with the same request id (a re-post), and keeps a record whose =seq= goes backwards with a new request id, counting it once and marking the figures partial from there; it never drops a record for its =seq=. Done (2026-12-03, =offer_remote=); the numbers stop at the recorder, which clears them from what it passes on.
     - [x] The session event route serves the live tail without first loading the whole history: a device recorder's =GET /api/v1/sessions/{id}/events= stalled while the hub loaded the session's history (main-manager, 2026-12-01; =issues/2026-12-01-proxy-usage-records-are-lost-on-a-hub-restart-or-when-no-recorder-reads-them.org=, "Separate bugs on the read path" 1; the same pattern as =issues/2026-11-26-the-cache-warmth-tracker-reads-a-sessions-whole-history-on-its-first-live-event.org=). Needed whichever way the hub keeps records: a record a recorder cannot read is late, or lost at the next restart. Done (2026-12-02, =status-bar-m2f-stall=): the route answers at once and loads the timeline inside the stream, on the topic path and the legacy path, so the remote proxy's usage records and the cache-warmth updates flow while the history loads; the timeline's own events still follow its history, in order. The cause: a producer-numbered topic has no ranged read, so its first catch-up page read the whole history, and the handler awaited that page (and the legacy stream its whole load) before it answered.
-    - [ ] Recorders stop looping on =404= from the same route: a session the hub does not serve is retried on LRC-AREQ1's refusal backoff (the step grows to 5 minutes), and the hub answers =404= only for a session it will not serve, not for one whose stream it has not yet set up (same issue, item 2).
+    - [x] Recorders stop looping on =404= from the same route: a session the hub does not serve is retried on LRC-AREQ1's refusal backoff (the step grows to 5 minutes), and the hub answers =404= only for a session it will not serve, not for one whose stream it has not yet set up (same issue, item 2). Done (2026-12-03, =status-bar-m2f-refusal=): the fleet hub's evidence (2026-12-02) showed today's recorders already back off as LRC-AREQ1 says (=the_attempt_rate_against_a_refusing_hub_is_bounded=); the two fast pollers were 0.6.17-dev builds from before M2d and RA-M11 on m1, which need a restart, not a change. The cost was the hub's refusal: a first lookup of an unknown session took 4 pooled connections. It now takes one: =ah_local_db::SessionWaitStateStore::session_presence= reads the card row and, on a single-user server, the legacy traces (stored events, a recordings-index row) in one read transaction, and the store's in-memory facts (=cached_session_facts=) replace its second read.
 
 *** Verification
     - test_name: a_record_dropped_at_the_proxy_reaches_the_reader_as_a_gap
@@ -388,26 +388,38 @@
     - test_name: a_dropped_record_leaves_a_counted_hole
       file: =crates/llm-api-proxy= tests (selection-and-accounts, with LSM8-D16)
       description: records stamped 1-4 where the queue is full at record 2 and the hub answers the post holding record 4 with a final =4xx=; the posted =seq= values are 1 and 3, and =ah_llm_proxy_usage_feed_dropped_total= counts one =queue_full= and one =refused=. Control: with room and a =200=, 1-4 are posted and nothing is counted.
-      status: pending
+      status: passing 2026-12-03 (unit test in =crates/llm-api-proxy/src/remote/usage_feed.rs=); mutations "stamp at post time" and "queue_full counted before stamping" red (posted [1, 2], want [1, 3])
     - test_name: the_seq_counter_survives_a_proxy_restart_without_a_backlog
       file: =crates/llm-api-proxy= tests (selection-and-accounts)
       description: a capture session's records 1-3 are posted and taken (the backlog file is removed); the proxy restarts and the session's next record is stamped 4, read from =usage-seq.json=. Control: with =usage-seq.json= removed before the restart the next record is stamped 1, which the reader test below handles.
-      status: pending
+      status: passing 2026-12-03 (=crates/llm-api-proxy/tests/usage_feed_seq.rs=; red on the unmodified proxy: no =usage-seq.json=); mutation "counter not persisted" red
     - test_name: a_repost_keeps_its_original_seq
       file: =crates/llm-api-proxy= tests (selection-and-accounts, with LSM8-D16)
       description: a batch of records 5-8 answered =400 llm_usage_item_invalid= for record 7 is split and re-posted; the hub receives 5, 6 and 8 with those numbers, and record 7 is counted =refused=. Variant: a backlog re-post after a timeout carries the same numbers as the first post.
-      status: pending
+      status: passing 2026-12-03 (=crates/llm-api-proxy/tests/usage_feed_seq.rs=, stub hub; the timeout variant is the unit test =a_repost_after_a_timeout_keeps_its_numbers=); mutation "renumber on split" red
     - test_name: the_reader_ignores_a_reposted_seq_and_keeps_a_backward_one
       file: the recorder's live usage feed tests (=ah_tui::live_usage_feed=)
-      description: after 1-3, a second 3 with the same request id is ignored and the figures stay complete; then a 2 with a new request id (a reused number) is kept, counted once, and marks the figures partial. Control: a stream of 1-3 with no repeat stays complete.
-      status: pending
+      description: after 1-3, a second 3 with the same request id is ignored and the figures stay complete; then a 2 with a new request id (a reused number) is kept, counted once, and marks the figures partial. Control: a stream of 1-3 with no repeat stays complete. With it, =a_skipped_number_is_a_recorded_hole_and_a_gap_marker=: 1 then 4 records the hole 2-3 and passes a gap marker before 4; capture sessions are numbered apart, and a record without a number is only offered.
+      status: passing 2026-12-03; mutation "the numbers never mark a loss" red (both tests, run on the unboxed fields; the logic is unchanged)
+    - test_name: a_record_is_forwarded_with_its_number_and_capture_session
+      file: =crates/ah-rest-server/src/proxy_usage.rs= (the bus's tests)
+      description: an item numbered 3 whose record names another number and capture session is forwarded, live and in the backlog a reconnecting reader gets, with the item's number and capture session. Control: an item without a number is forwarded without one.
+      status: passing 2026-12-03; mutation "the number is not copied" red (run on the unboxed fields)
+    - test_name: the_record_number_is_json_only_and_keeps_the_pinned_layout
+      file: =crates/ah-rest-api-contract/tests/session_event_wire_golden.rs=
+      description: a record with a number and a capture session encodes to the pinned build's SSZ bytes, an SSZ round trip drops both, JSON carries them as =seq= and =captureSessionId=, and a record without them reads with none.
+      status: passing 2026-12-03
     - test_name: usage_records_flow_before_the_history_load_finishes
       file: =crates/ah-rest-server/src/handlers/session_events_lazy_tests.rs=
       description: the session's history read is held on a gate; the route's response is returned and a usage record reaches the reader before the gate opens, and the stored history follows once it does. Written first and seen failing (the response did not come before the history load: =Elapsed=).
       status: passing (2026-12-02)
+    - test_name: refusing_an_unserved_session_stream_takes_at_most_one_connection
+      file: =crates/ah-rest-server/tests/session_events_refusal_cost.rs=
+      description: written first and seen failing (4 acquisitions). A real server refuses the event stream of an id no session has, looked up for the first time (a cold id: the warm-up uses another), with at most one pooled connection, counted by the hub's own acquisition accounting. Control: reading an existing session acquires a connection, so the count works. With it, =a_legacy_session_with_only_stored_events_is_still_served= and =a_legacy_session_with_only_a_recordings_index_row_is_still_served= keep the single-user legacy sessions served.
+      status: passing (2026-12-03)
     - test_name: a_recorder_refused_with_404_backs_off_and_does_not_loop
       description: against a hub that answers =404= for a session, a recorder's feed makes at most the backoff's attempts in ten minutes (steps growing to 5 minutes), and connects within one wait once the hub serves the session. Control: a feed that loops shows one attempt per second.
-      status: pending
+      status: passing (2026-12-03): the recorder's feed already met it, =crates/ah-cli/src/agent/remote_llm_proxy/usage_feed.rs= =the_attempt_rate_against_a_refusing_hub_is_bounded=; no change was needed
 
 ** M2g: Optional durable usage records at the hub (LRC-AREQ7)
    :PROPERTIES:
@@ -1299,7 +1311,7 @@
     - test_name: delivery to a viewer
       file: daemon and =ah-tui= tests with two real viewers of different sessions
       description: A popup intent for one session opens that popup in the viewer of that session only; an account switch opens Switch Account's confirmation with =to= preselected; a viewer that exited is not delivered to.
-      status: pending
+      status: passing (2026-12-04, arch, on status-bar-m9e-item1-tests: =granted_intent_reaches_viewer_m9h= 1/1 against a real daemon process and real viewers: a popup reaches the viewer of its session only (case 1), with two viewers on the session the most recently focused takes the popup and the account switch (cases 1b and 4, =to= = =claude:work=), a viewer that exited is dropped and the switch reaches the remaining one (case 5); without the =account.switch= grant the switch case fails. ah-tui =account_switch_picker= 11/11: the delivered switch opens Switch Account's confirmation with =to= preselected, nothing sent before Confirm, an unknown account opens the list. Negative control: =ah-server= =dashboards::a_viewer_is_admitted_only_as_the_users_attested_unsandboxed_client=.)
       vacuity_guard: The other viewer's screen is asserted unchanged.
       negative_control: A registration naming another uid is refused.
     - test_name: the fallback and the confirmations
@@ -1330,7 +1342,7 @@
 
 ** M9h: Granted Extension intents reach the viewer, and M9d's end-to-end popup test
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M9d, M9e, M9f
    :executor: status-bar-q2 (ah-status-row)
    :END:
@@ -1343,20 +1355,20 @@
 
 *** Deliverables
     - [X] 1. The viewed path (landed as 6320f24a00f9 on agents, 2026-12-01; commit 2562558657). The core sends a decided intent for scope =viewed= back to the requesting viewer over its per-viewer plugin-frame stream, which the viewer already reads. The TUI takes it and applies it the way M9e's viewer intent does: the cost, context or account popup, or Switch Account's confirmation with =to= preselected. No new connection.
-    - [ ] 2. The any path. A decided intent for scope =any= (another session of the tenant) goes from the server to the user's daemon, which delivers it to that session's live viewer (=delivered=) or answers =no-viewer= so the app opens the task page at its panel. The spec does not yet say how the server reaches the daemon: that channel is specified first, in Intents.md, before it is built.
-    - [ ] 3. The core's answer. Until deliverables 1 and 2 land, a granted popup stays =unavailable= with the reason stated in Intents.md; after them, a granted popup in a live viewer is =run= and delivered, and a refused one changes nothing.
+    - [X] 2. The any path. A decided intent for scope =any= (another session of the tenant) goes from the server to the user's daemon, which delivers it to that session's live viewer (=delivered=) or answers =no-viewer= so the app opens the task page at its panel. The spec does not yet say how the server reaches the daemon: that channel is specified first, in Intents.md, before it is built.
+    - [X] 3. The core's answer. Until deliverables 1 and 2 land, a granted popup stays =unavailable= with the reason stated in Intents.md; after them, a granted popup in a live viewer is =run= and delivered, and a refused one changes nothing.
 
 *** Verification
     - test_name: end to end from an Extension (M9d's verification, moved from M9e)
       file: =crates/ah-rest-server/tests/plugin_intent_end_to_end.rs= with the fixture =crates/ah-rest-server/tests/fixtures/extension-intent=: the real plugin host and server, and the Extension installed through the one install path (M9f). The viewer is read from its per-viewer stream, as the TUI reads it; the TUI's own decoding of the event is tested by =account_switch_picker=.
       description: A fixture Extension granted =intent.session.open-popup= for =viewed= has its widget click run the cost popup in the viewer that shows the session, through the real grant, delivery and viewer, with no stub and no skip. A refused intent changes nothing, and revoking the grant makes the next click refused.
-      status: pending
+      status: passing (2026-12-03, arch: =plugin_intent_end_to_end= 1/1, 6.3 s, on status-bar-m9h @ c3270ec3b6)
       vacuity_guard: The granted click asserts the popup that opened.
       negative_control: Revoking the grant makes the next click refused.
     - test_name: the any path to a viewer
       file: =crates/ah-server= tests of the daemon's own viewer registry (=dashboards::a_session_intent_reaches_the_viewer_that_shows_that_session_only=) and the =viewerIntent= answer in =crates/ah-rest-server= (=viewer_intent_wire_tests=, =session_answer_tests=). Not yet a daemon process with a real viewer attached.
       description: A granted intent for another session is delivered to that session's viewer only; with no live viewer the answer is =no-viewer= and the task page opens at its panel.
-      status: pending
+      status: passing (2026-12-03, arch: =granted_intent_reaches_viewer_m9h= 1/1 on status-bar-m9h @ c3270ec3b6, 22 s: the granted click reaches the viewer of the session, the most recently focused viewer takes it and the other's channel stays empty, a revoked grant is answered not-granted and reaches no viewer; the no-viewer answer opens the task page at its panel, electron-app =session-intent= 23/23)
       vacuity_guard: The other session's viewer is asserted unchanged.
       negative_control: A grant for a session the plugin's viewer does not show is refused.
 
@@ -1605,11 +1617,22 @@
       - Red phase: =m16_tiers_and_drop_order_are_faults_naming_the_replacement= failed before the loader took the retired keys (the only fault was the schema's "the value matches none of the permitted shapes" at =tui=). The ah-tui tests could not be compiled against the removed tier API, so their red phase is the negative control below.
       - The plan's earlier name for the override test, =m16_a_user_template_overrides_the_default_priorities=, is kept; =m16_equal_priorities_drop_the_rightmost_first= and =m16_the_viewer_ignores_the_retired_tiers_and_drop_order= are added. The old tier and drop-order tests are replaced; =status_row_popup='s settings give its other widget priority 97 to 99 where they listed it in =drop-order=.
       - Gates: =just test-rust-package-focused= config-core 154/154, ah-config-types 427/427, ah-extensions =status_bar_widgets= 3/3, ah-tui (=status_row_*= binaries, =cost_meter=, =context_occupancy=, =runtime_ui_switch=, the =view::status_bar= unit tests) 131/131 (the contributed-widget and popup binaries after =yarn install= in the fresh worktree, whose empty =node_modules= had no =tsx= for the real plugin host).
-    - [ ] 2. The new default layout (SVSB-AREQ14, § Layout). =StatusView::default_template_text()= returns § Layout's three templates with their priorities, one spacer each: the leader caption first, then the global leader commands, the inbox widgets and the contextual shortcuts on the left, the indicators on the right, no ={runway}=. Templates with two spacers keep the centred group. The goldens and the row tests that pinned the old layout are updated to the spec's examples, and no other row changes.
+    - [X] 2. The new default layout (SVSB-AREQ14, § Layout). =StatusView::default_template_text()= returns § Layout's three templates with their priorities, one spacer each: the leader caption first, then the global leader commands, the inbox widgets and the contextual shortcuts on the left, the indicators on the right, no ={runway}=. Templates with two spacers keep the centred group. The goldens and the row tests that pinned the old layout are updated to the spec's examples, and no other row changes.
+      Notes for the reviewer (deliverable 2, 2026-12-03, arch):
+      - =StatusView::default_template_text()= returns § Layout's templates with every default priority written out; =the_default_templates_write_the_default_priorities= (unit) pins the text to the table, one spacer, the caption first and no runway.
+      - Red: =status_row_layout= and =status_row_template= against the old templates, 7 of 24 failed (=m16_default_rows_at_80_120_and_200_columns=, the post-record, Activity and gutter rows, the template defaults, the unknown-widget fallback, the default priorities walk); green after the change.
+      - Tests that pinned the old layout were updated to it: =runtime_ui_switch=, =live_recorder_leader_key=, =replay_viewer_leader=, =status_row_version=, =snapshot_session_viewer_status_bar= (the caption first, not last), the tools-widget rows; the runway tests (=status_row_account=, =account_switch_picker=) now name =\{runway\}= in their own templates, and =no_default_template_names_the_runway_and_a_template_that_omits_it_omits_the_segment= replaces the test that placed it in the defaults.
+      - Goldens and snapshots: 34 goldens (=UPDATE_GOLDENS=1=) and 121 insta snapshots (=INSTA_UPDATE=new=, then 75 high-contrast and size variants of the =agent_session= view rewritten to the same row) take ONLY their status-row lines; every changed line was checked to be a status row. Each also differed on drift that predates M16 and was left as committed: the Agent Activity header's verbosity label (=· Default=, since =81e26d3fa6=), a redesigned file-edits card, an =agent_activity= command card and the dashboard's Extras → Extension tab; recorded as =issues/2026-12-03-the-agent-activity-goldens-and-snapshots-lack-the-verbosity-header-and-the-redesigned-file-edits-card.org=. Those tests keep failing on that drift alone.
+      - Gates: the full =just test-rust-package ah-tui= in two partitions (1458 run / 73 failed; 1386 run / 74 failed, before the snapshot updates), then the snapshot and golden binaries rerun until no status-row difference remained; the status-row binaries (=status_row_*=, =cost_meter=, =context_occupancy=, =runtime_ui_switch=, =account_switch_picker=, the =view::status_bar= unit tests) pass. Failures in code M16 does not touch, unchanged by it: =arena_opponent_defaults_tests=, =dashboard_defaults_tests=, =event_loop_harness_tests= (ds030), =model_viewmodel_tests=, =native_question_answer_followups=, =prd_input_tests= (mouse), =snapshot_indicator_integration= (real agents).
     - [ ] 3. The account in the cost popup (SVSB-AREQ17, § Cost popup), in the TUI: the =Account= and =Limits= rows below the checkbox, from the usage record's =account= and the account limits the =AccountModel= already reads (it reads them while a hub serves the session's account, whether or not the row shows the runway, and once more when the cost popup opens); =checking…=, =unknown=, the last answer kept, the =Account= row alone without a hub, no rows before a request names the account; a click on =Account= closes the cost popup and opens the account popup where it is offered.
     - [ ] 4. The same rows in the WebUI's spending popup (WPAR-AREQ1): =StatusRowChips= draws them below the checkbox from the account popup's view model, and a click on =Account= opens the account popup. A Pages/TaskDetails story shows them (=SpendPopupAccount=), with a play function asserting both rows.
     - [ ] 5. The screen-facts facet (ACM-AREQ2, SVSB-AREQ16): =crates/ah-scenario-format/src/agent_question/screen_facts.rs= with the facts =model=, =cost=, =cost-rate=, =context= and =runway=, the version-scoped records (agy: =model= from =1.3.5=; Claude Code: none, =Any=), =screen_facts(agent, version)= answering a set or no record, the recognizers and the facet-diff check over captured screens; the upkeep orchestration (=agent_question::upkeep=) carries the check's lines in =UpkeepTestReport::facet_diff=, and the upkeep workflow's validation step runs its test. The native views (live recorder, post-record viewer, =.ahr= replay viewer) ask it with the session's agent and recorded version and leave out every widget whose fact the agent shows; the Agent Activity view does not.
-    - [ ] 6. New conversation only under Agent Harbor's own multiplexer (SVSB-AREQ18, the operator's decision of 2026-12-02: option C, no fleet integration). The live recorder supplies =new=, resolves its follower and lists its palette row only when the session runs inside Agent Harbor's own tmux server (=is_in_ah_tmux()=, =crates/ah-mux/src/tmux.rs=) and records filesystem snapshots; elsewhere (an =ai --ah-lite= session in the operator's tmux, no multiplexer, =--fs-snapshots disable=) the widget takes no space, the leader's =n= does nothing and the palette omits it. Today the command is offered everywhere and is a silent no-op without a snapshot moment (=show_task_entry_at_latest_snapshot=), as the manager's live experiment of 2026-12-02 showed. The defect that it launches a fixed agent's task (=launch_task_from_instruction=, =AgentSoftware::Codex=) stays open as =issues/2026-12-02-new-conversation-does-nothing-without-a-snapshot-moment-and-otherwise-launches-a-codex-task-in-agent-harbors-private-tmux.org=.
+    - [X] 6. New conversation only under Agent Harbor's own multiplexer (SVSB-AREQ18, the operator's decision of 2026-12-02: option C, no fleet integration). The live recorder supplies =new=, resolves its follower and lists its palette row only when the session runs inside Agent Harbor's own tmux server (=is_in_ah_tmux()=, =crates/ah-mux/src/tmux.rs=) and records filesystem snapshots; elsewhere (an =ai --ah-lite= session in the operator's tmux, no multiplexer, =--fs-snapshots disable=) the widget takes no space, the leader's =n= does nothing and the palette omits it. Today the command is offered everywhere and is a silent no-op without a snapshot moment (=show_task_entry_at_latest_snapshot=), as the manager's live experiment of 2026-12-02 showed. The defect that it launches a fixed agent's task (=launch_task_from_instruction=, =AgentSoftware::Codex=) stays open as =issues/2026-12-02-new-conversation-does-nothing-without-a-snapshot-moment-and-otherwise-launches-a-codex-task-in-agent-harbors-private-tmux.org=.
+      Notes for the reviewer (deliverable 6, 2026-12-03, arch):
+      - =SwitchableSession::new_conversation_offered()= (own multiplexer and snapshots) drives the three: the shortcuts drop =new=, =LiveCommandAvailability::new_conversation= leaves the palette row out, and leader =n= is no follower; a stale click does nothing. The recorder sets the multiplexer from =ah_mux::tmux::is_in_ah_tmux()= (now over =tmux_value_names_socket=, a pure check of a =$TMUX= value); =set_fs_snapshot_mode= re-applies the gate. A session built without a recorder keeps the command (=true= until set), so tests that do not care keep it.
+      - The attach viewer's palette no longer lists New conversation, which it cannot run (SVSB-AREQ18's design text says so).
+      - Red: =new_conversation_offered()= forced to =true= (negative control, restored, sha256 checked) fails =m16_new_conversation_is_offered_only_where_it_can_act= and the snapshots-off rows of =m16_default_rows_at_80_120_and_200_columns=.
+      - Gates: ah-tui (=status_row_layout=, =status_row_template=, =live_recorder_leader_key=, =runtime_ui_switch=, =status_row_account=, =account_switch_picker=, the =live_keys::= and =switchable::= unit tests) 106/106; ah-mux =tmux_value_names_only_the_named_socket= and the =is_in_ah_tmux= tests; ah-cli =attach_chrome::=.
 
 *** Verification
     - test_name: m16_priority_grammar
@@ -1631,9 +1654,9 @@
       vacuity_guard: Asserts the exact rendered row after each width step.
       negative_control: Ignoring the template's priorities (defaults only) fails the override test.
     - test_name: m16_default_rows_at_80_120_and_200_columns
-      file: crates/ah-tui/tests/status_row_m16_layout.rs
-      description: The three views' default templates rendered at 80, 120 and 200 columns, with and without an inbox source and tools, equal SVSB § Layout's example rows exactly: the caption first after the left gutter, the indicators ending at the right gutter, nothing centred, no runway; a two-spacer user template still centres its middle group.
-      status: pending (written first and seen failing before the code)
+      file: crates/ah-tui/tests/status_row_layout.rs
+      description: The native live recorder's default row from the real =SwitchableSession= at 80, 120 and 200 columns, for Claude Code (gutter 2) and Codex (gutter 1), with snapshots on and off, exact rows of § Layout's shape (the fixture's own model and figures, not the examples' illustrative =opus-4= and =$3.12=): the caption first after the left gutter, the shortcuts after it, the indicators ending at the right gutter, nothing centred, no runway. The post-record viewer and the Agent Activity view (=post_record_viewer_row_keeps_the_switch_affordance=, =activity_view_row_keeps_the_switch_affordance_and_the_default_gutter=) and =status_row_template.rs= (=the_default_templates_render_the_m16_layout_and_two_spacers_still_centre=, with an inbox source =the_default_priorities_drop_in_their_turn_at_80_120_and_200_columns=) cover the other views and the two-spacer user template. Amended 2026-12-03: the tests live beside the existing row tests, whose helpers drive the real views, rather than in a new file.
+      status: passing (2026-12-03, arch: failed first against the old templates with the six other layout tests; passes with the new ones, Claude Code and Codex, snapshots on and off)
       vacuity_guard: Exact row strings, gutters included.
       negative_control: The old three-group default templates fail every row.
     - test_name: m16_agy_hides_the_model_widget_claude_code_shows_it
@@ -1661,9 +1684,9 @@
       vacuity_guard: The rows' text is asserted against the stand-in's windows.
       negative_control: Without the account service the popup has no account rows.
     - test_name: m16_new_conversation_is_offered_only_where_it_can_act
-      file: crates/ah-tui/tests/status_row_m16_layout.rs
+      file: crates/ah-tui/tests/status_row_layout.rs
       description: A live session whose environment names a tmux server that is not Agent Harbor's, one under no multiplexer, and one with snapshots disabled show no New conversation widget, ignore the leader's =n= and omit it from the palette; a session with snapshots under Agent Harbor's own tmux shows the widget, the follower and the palette row.
-      status: pending (written first and seen failing before the code)
+      status: passing (2026-12-03, arch: failed under the negative control that offers it everywhere; passes with the gate)
       vacuity_guard: The same session and template in every case; only the snapshot mode or the environment differs.
       negative_control: Supplying the widget regardless of the multiplexer fails the first case.
 

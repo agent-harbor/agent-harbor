@@ -1440,6 +1440,7 @@ dependencies = [
 name = "ah-browser-detect"
 version = "0.6.18"
 dependencies = [
+ "ah-domain-types",
  "ah-foreign-helper",
  "ah-foreign-sqlite",
  "ah-proc-contain",
@@ -1620,6 +1621,7 @@ dependencies = [
  "ah-scheduled-tasks-runtime",
  "ah-screen-activity",
  "ah-screen-archive",
+ "ah-search-query",
  "ah-secret-prompt",
  "ah-semantic-index",
  "ah-server",
@@ -4842,6 +4844,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-search-query"
+version = "0.6.18"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ah-secret-prompt"
 version = "0.6.18"
 dependencies = [
@@ -7488,6 +7499,7 @@ dependencies = [
  "ah-authenticator",
  "ah-cred-test-server",
  "ah-credentials",
+ "ah-domain-types",
  "ah-foreign-helper",
  "ah-foreign-sqlite",
  "ah-proc-contain",
