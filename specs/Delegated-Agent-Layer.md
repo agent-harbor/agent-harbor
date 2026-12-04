@@ -849,8 +849,23 @@ pub struct PendingDraft {
     pub decision_at: Option<DateTime<Utc>>,
     pub edited_body: Option<String>,
     pub reject_reason: Option<String>,
+    pub send_state: Option<DraftSendState>, // Sending | Sent | Blocked | Unknown
+    pub sent_at: Option<DateTime<Utc>>,
+    pub platform_message_id: Option<String>,
 }
 ```
+
+**From decision to send.** The decision is recorded by a conditional update
+that sets it only while it is unset, so of two approvals (the REST surface and
+a notification response) one wins and the other is refused. The same
+transaction records the send intent, `send_state = Sending`. The outbound
+policy, the installation's revocation state and the output filters then run
+again on the final body (the edited one for `EditAndApprove`); a refusal ends
+as `Blocked` and the agent is told why. When AMPA accepts the send, the draft
+records `Sent` with `sent_at` and the platform's message id. AMPA's
+`outbound/send` carries no idempotency key, so a draft found `Sending` after a
+crash is never sent again: it becomes `Unknown`, is audited, and goes back to
+its approvers with the target to check, who decide whether to send it anew.
 
 The `DraftApproval` notification's payload includes:
 
@@ -1185,7 +1200,10 @@ CREATE TABLE delegated_agent_pending_drafts (
     decision_by             TEXT,
     decision_at             TEXT,
     edited_body             TEXT,
-    reject_reason           TEXT
+    reject_reason           TEXT,
+    send_state              TEXT,                     -- Sending | Sent | Blocked | Unknown
+    sent_at                 TEXT,
+    platform_message_id     TEXT
 );
 CREATE INDEX delegated_agent_pending_drafts_da ON delegated_agent_pending_drafts (delegated_agent_id, decision, created_at);
 CREATE INDEX delegated_agent_pending_drafts_notification ON delegated_agent_pending_drafts (correlated_notification_id);
