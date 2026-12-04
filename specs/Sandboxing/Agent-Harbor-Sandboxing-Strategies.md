@@ -141,6 +141,99 @@ separately, and change the documents linked here when approved.
 - **Dynamic read allow‑list (default)**: first access to a non‑allowed path **blocks** until the develop interactively approves or denies the access; Access can be granted without restarting the sandbox session. The developer choice can be saved in a user, project or company configuration file.
 - **Relaxed model with blacklists (opt-in):** read‑only view with a configurable **blacklist** for sensitive directories and a configurable set of writable overlays; no interactive gating. We provide reasonable defaults for both lists.
 
+`[status:proposed]` The "read‑only baseline" and "read‑only view" above
+change under §3.1 when it is approved: a path the launching user can write
+stays writable in the sandbox, and only where its writes land changes.
+
+### 3.1) The sandbox never blocks development progress `[status:proposed]`
+
+> Proposed 2026-12-04, from the operator's direction of the same day. Not yet
+> approved.
+
+The operator's words: "The agent harbor sandbox is designed to never block
+development progress. This is achieved by creating the illusion that the
+development session can write everywhere where the user launching the
+sandbox can write. For the paths outside of the workspace and the explicitly
+designated writable host directories (configured by the user launching the
+sandbox or by agent harbor itself), writes go to a created file system branch
+that will be discarded. This requires all datasets currently mounted within
+the filesystem and writable to the user to be snapshotted and branched on
+startup if zfs or btrfs branches are being used."
+
+**The rule.** Inside the sandbox, a write to a path succeeds exactly when the
+launching user could write that path on the host, with the exceptions listed
+below. Where the write lands depends on the path:
+
+| Path                                                                                                                                                        | A write lands in                                                     | Kept after the sandbox ends? |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- | ---------------------------- |
+| The workspace                                                                                                                                               | the workspace, or its snapshot branch when one is active             | yes, as today                |
+| A **designated writable host directory**: one the launching user configures (`--mount-rw`, `rw-paths`) or one Agent Harbor designates for its own operation | the host directory                                                   | yes                          |
+| Any other path the launching user can write                                                                                                                 | a **discard branch** created at startup                              | no                           |
+| A path the launching user cannot write on the host                                                                                                          | nowhere: the write fails as it would on the host (`EACCES`, `EROFS`) | —                            |
+
+A tool therefore never fails in the sandbox for a write that would have
+succeeded on the host. A build that writes a cache in `$HOME`, a test that
+writes under `/var/tmp`, an installer that writes `~/.local` all proceed, and
+none of their writes reach the host.
+
+**Exceptions: the security floor.** The rule does not reopen what the
+sandbox hides or seals for security. These stay as specified for each
+platform, whatever the user can write on the host:
+
+- hidden paths: credentials and other sensitive paths, Agent Harbor's own
+  sensitive state, the host's session IPC and root‑run daemons
+  ([Local Sandboxing on Linux §5.2, §5.4.1](Local-Sandboxing-on-Linux.md));
+- Agent Harbor's protected configuration, which stays read‑only (§5.2 there):
+  a write to it fails, so a session cannot believe it changed a policy that
+  the next launch will not see;
+- the directories of the Agent Harbor endpoints a workload is handed, which
+  stay sealed read‑only;
+- `/sys`, including cgroupfs, and `/proc`, which keep their own rules.
+
+A hidden directory whose cover is a private tmpfs is writable in every
+posture, so a tool that keeps state in, for example, `$XDG_RUNTIME_DIR` gets a
+private one that is discarded with the sandbox.
+
+**What "discarded" means.**
+
+- A REST sandbox job: the discard branches are created when the job starts
+  and destroyed by the job's teardown (`DELETE`, or the cleanup a daemon
+  restart performs), with the job's other resources. Nothing in them is ever
+  read back.
+- An interactive or agent session: the discard branches live as long as the
+  session's sandbox. A session that is paused and resumed in the same sandbox
+  keeps them. They are destroyed when the session ends or is deleted, and
+  never merged into the host. Session snapshots and forks cover the workspace
+  only; whether they should also capture the discard branches is an open
+  question below.
+- A crash leaves discard branches owned by a sandbox that no longer exists;
+  the next start of the owning daemon, or of the next sandbox of that user,
+  reclaims them as it reclaims other orphaned sandbox resources.
+
+**Discard branches are per platform.** Each platform realizes them with what
+it has, and states it in its own document:
+
+- With ZFS or Btrfs branching in use, every mounted dataset or subvolume that
+  the launching user can write is snapshotted and branched at startup, and
+  the branch is bound over the original mount point.
+- Elsewhere, and for filesystems that cannot be branched, a copy‑on‑write
+  overlay or an AgentHarborFS branch gives the same result.
+- When no mechanism can make a user‑writable path copy‑on‑write, the path
+  stays read‑only and the launch reports it. This is the only case in which
+  the sandbox blocks a write the host would allow, and it is never silent.
+
+**Open questions.**
+
+- **Decision needed (operator).** When no copy‑on‑write mechanism covers a
+  user‑writable path: (a) keep it read‑only and report it [recommended: the
+  host is never written by surprise]; (b) refuse the launch; (c) let the
+  write reach the host.
+- **Decision needed (operator).** Should session snapshots and forks capture
+  the discard branches too, so a resumed or forked session sees its earlier
+  writes outside the workspace? (a) No, the workspace only [recommended for
+  now: discard branches are scratch, and capturing them multiplies the
+  datasets a snapshot holds]; (b) yes.
+
 ### 4) Process & debugging
 
 - **Process isolation** so tools see only session processes in commands like `ps` and `kill`.
@@ -175,7 +268,7 @@ separately, and change the documents linked here when approved.
 ## Acceptance criteria (applies to any chosen strategy)
 
 - Launch/teardown completes in seconds; leaves no host residue.
-- Default policy prevents writes outside approved locations; **no secrets readable** without explicit approval.
+- Default policy prevents writes outside approved locations; **no secrets readable** without explicit approval. `[status:proposed]` Under §3.1: no write outside the workspace and the designated writable host directories reaches the host, and a write the host would allow succeeds in the sandbox.
 - Debugging of in‑session processes works; host processes remain invisible/inaccessible.
 - Enabling internet egress or container/VM support is a **conscious, explicit action** documented by the tooling.
 - Clear test matrix validating isolation (process, filesystem, network) and resource limits.
