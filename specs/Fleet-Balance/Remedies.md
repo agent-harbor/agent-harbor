@@ -256,8 +256,10 @@ stateDiagram-v2
   in_progress --> failed
   done --> verified: the pool's supply moved
   done --> unverified: verification window passed without the move
+  done --> inconclusive: the action's own verification could not measure
   verified --> [*]
   unverified --> [*]
+  inconclusive --> [*]
   failed --> [*]
   dismissed --> [*]
   expired --> [*]
@@ -281,6 +283,10 @@ stateDiagram-v2
   campaigns, or 7 days for operator remedies, whose effect shows only as new
   sessions meet the codified policies). The artifact is an account in rotation, an executor that has run a
   session, or ready work that has been counted. Otherwise it ends `unverified`.
+  An action's catalogue may define its own verification instead;
+  [Away-Hours.md](Away-Hours.md#lifecycle) and
+  [Backlog-Remedies.md](Backlog-Remedies.md) do, and Away-Hours adds the
+  `inconclusive` end for a window in which its measure could not be taken.
   Unverified remedies lower the ranking of their action for that pool until the
   next success, so an action that does not help stops being offered first.
 
