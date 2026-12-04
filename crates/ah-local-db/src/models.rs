@@ -2940,8 +2940,15 @@ impl SessionStore {
             query = query.bind(*expected);
         }
         let result = query.execute(tx.as_mut()).await?;
+        let moved = result.rows_affected() == 1;
+        // FHA-M8 (G1): a move into a live status takes ownership in the same
+        // transaction, so no hub replica sees the session live without the
+        // owner that runs it.
+        if moved {
+            self.record_live_owner_on(tx.as_mut(), session_id, status).await?;
+        }
         tx.commit().await?;
-        Ok(result.rows_affected() == 1)
+        Ok(moved)
     }
 
     /// Claim a `queued` session for execution: move it to `provisioning`, only
@@ -3116,8 +3123,31 @@ impl SessionStore {
             .bind(self.tenant.org_id().as_str())
             .execute(tx.as_mut())
             .await?;
+        let revived = result.rows_affected() == 1;
+        if revived {
+            self.record_live_owner_on(tx.as_mut(), session_id, "running").await?;
+        }
         tx.commit().await?;
-        Ok(result.rows_affected() == 1)
+        Ok(revived)
+    }
+
+    /// When this store has an owner node ([`Self::with_owner_node`]) and
+    /// `status` is live (`provisioning`, `running` or `resuming`), make the
+    /// owner node the owner of `session_id` on `conn`, the transaction of the
+    /// move (FHA-M8 G1: every path that makes a session live records its
+    /// owner in that transaction). Nothing otherwise.
+    async fn record_live_owner_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        session_id: &str,
+        status: &str,
+    ) -> crate::Result<()> {
+        if let Some(owner_node) = self.owner_node.as_deref() {
+            if LIVE_ACCOUNT_SESSION_STATUSES.contains(&status) {
+                crate::SessionOwnerStore::take_on(conn, session_id, owner_node).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Mark active VM/devcontainer launch sessions for this tenant as failed.
@@ -9124,6 +9154,55 @@ mod tests {
         let owners = crate::SessionOwnerStore::new(db.pool());
         assert_eq!(owners.owner_of("q").await.unwrap().as_deref(), Some("b"));
         assert_eq!(on_a.get("q").await.unwrap().unwrap().status, "provisioning");
+    }
+
+    /// FHA-M8 G1: every path that makes a session live records its owner in
+    /// the same transaction. A dormant session resumed through the
+    /// compare-and-set on replica `a` is owned by `a` the moment it is
+    /// `resuming`, so a replica `b` starting then adopts nothing; a revived
+    /// session (interrupted, back to running) likewise. A move into a status
+    /// that is not live records nothing.
+    ///
+    /// Fails if the move and the owner are separate writes (b would adopt a
+    /// session a is resuming).
+    #[tokio::test]
+    async fn a_live_transition_records_its_owner_in_the_same_transaction() {
+        let db = setup_test_db().await;
+        let tenant = TenantContext::default();
+        let on_a = SessionStore::new(db.pool(), &tenant).with_owner_node(Some("a".into()));
+        let single = SessionStore::new(db.pool(), &tenant);
+        for (id, status) in [
+            ("dormant", "dormant"),
+            ("stopped", "interrupted"),
+            ("q", "queued"),
+        ] {
+            single
+                .insert(&SessionRecord::new(id, status, "2026-12-04T00:00:00Z"))
+                .await
+                .expect("insert with no owner");
+        }
+        let owners = crate::SessionOwnerStore::new(db.pool());
+
+        assert!(on_a.compare_and_set_status("dormant", &["dormant"], "resuming").await.unwrap());
+        assert!(on_a.revive_interrupted_session("stopped").await.unwrap());
+        assert!(on_a.compare_and_set_status("q", &["queued"], "queued").await.unwrap());
+        assert_eq!(
+            owners.owner_of("dormant").await.unwrap().as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            owners.owner_of("stopped").await.unwrap().as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            owners.owner_of("q").await.unwrap(),
+            None,
+            "not live: no owner"
+        );
+        assert!(
+            owners.adopt_unowned("b").await.unwrap().is_empty(),
+            "a replica starting now adopts none of a's live sessions"
+        );
     }
 
     /// FHA-M8 G1: a hub replica fails only the active VM sessions it owns.

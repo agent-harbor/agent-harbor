@@ -112,6 +112,70 @@ async fn all_have_status(pool: &sqlx::AnyPool, ids: &[String], status: &str) -> 
     Ok(statuses(pool, ids).await?.iter().all(|(_, s)| s == status))
 }
 
+/// `line` without its terminal colour codes (`ESC [ ... letter`), as the
+/// tracing file log writes them.
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The timestamp a tracing log line starts with.
+fn line_time(line: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    chrono::DateTime::parse_from_rfc3339(line.split_whitespace().next()?).ok()
+}
+
+/// The reconnect grace, checked from what `replica` itself logged rather
+/// than from when the test happens to look: no stale-session mark `replica`
+/// logged for `ids` comes from the start's immediate pass (`persisted_rows`),
+/// and each comes no sooner than `grace` after the start logged its
+/// reconciliation scope, whichever deferred pass wrote it (the database
+/// pass after the grace, or the recording aggregator's). A session with no
+/// mark was not reconciled, which also keeps the grace.
+fn ensure_reconciled_only_after_the_grace(
+    replica: &Replica,
+    ids: &[String],
+    grace: Duration,
+) -> Result<()> {
+    let lines: Vec<String> = replica.tracing_log().lines().map(strip_ansi).collect();
+    let scope_at = lines
+        .iter()
+        .find(|line| {
+            line.contains("the startup reconciliation is limited to this replica's sessions")
+        })
+        .and_then(|line| line_time(line))
+        .context("the start logged its reconciliation scope")?;
+    let grace = chrono::Duration::from_std(grace)? - chrono::Duration::seconds(1);
+    for id in ids {
+        for line in lines.iter().filter(|line| {
+            line.contains("daemon_startup_session_marked_stale") && line.contains(id.as_str())
+        }) {
+            ensure!(
+                !line.contains("persisted_rows"),
+                "{id} was reconciled by the start's immediate pass: {line}"
+            );
+            let at = line_time(line).context("the mark has a timestamp")?;
+            ensure!(
+                at - scope_at >= grace,
+                "{id} was reconciled {} s into the grace: {line}",
+                (at - scope_at).num_seconds()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Gap G1. Fails if restarting replica B interrupts or fails a session
 /// replica A owns (before this milestone, every start reconciled every
 /// running session in the database as its own); if B interrupts its own
@@ -234,11 +298,6 @@ async fn restarting_one_replica_leaves_the_others_sessions_running() -> Result<(
             "restarting B left A's sessions running: {a_after:?}; {}",
             log.context()
         );
-        ensure!(
-            b_after.iter().all(|(_, s)| s == "running"),
-            "B's restart within its lease kept its own sessions running: {b_after:?}; {}",
-            log.context()
-        );
         for id in &on_b {
             ensure!(
                 owner_of(&pool, id).await?.as_deref() == Some("b"),
@@ -265,6 +324,9 @@ async fn restarting_one_replica_leaves_the_others_sessions_running() -> Result<(
             "B's sessions were re-adopted or reconciled, nothing else: {b_later:?}; {}",
             log.context()
         );
+        // B's restart within its lease held its own sessions for the grace.
+        ensure_reconciled_only_after_the_grace(&b, &on_b, NODE_LEASE_TTL)
+            .with_context(|| log.context())?;
         let b_log = b.tracing_log();
         let marked_by_b: Vec<&str> = b_log
             .lines()
@@ -508,12 +570,6 @@ async fn a_cutover_hubs_running_sessions_are_adopted_and_reconciled_after_the_gr
                 log.context()
             );
         }
-        let during_grace = statuses(&pool, &ids).await?;
-        ensure!(
-            during_grace.iter().all(|(_, s)| s == "running"),
-            "adopted sessions keep running through the reconnect grace: {during_grace:?}; {}",
-            log.context()
-        );
         let adoptions = a
             .tracing_log()
             .lines()
@@ -536,6 +592,10 @@ async fn a_cutover_hubs_running_sessions_are_adopted_and_reconciled_after_the_gr
             statuses(&pool, &ids).await?,
             log.context()
         );
+        // ... and not before it: the adopted sessions kept running through
+        // the reconnect grace.
+        ensure_reconciled_only_after_the_grace(&a, &ids, NODE_LEASE_TTL)
+            .with_context(|| log.context())?;
         a.stop(&mut log)?;
         log.record("passed");
         Ok(())

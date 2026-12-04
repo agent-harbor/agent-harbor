@@ -1991,6 +1991,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // reconciliation has adopted its expired peers' ones; `None` on a single
     // node. The recording aggregator's own startup pass is limited to them.
     let mut replica_owned_sessions: Option<HashSet<String>> = None;
+    // FHA-M8 (G1): the least the recording aggregator's startup pass waits:
+    // with peers, one node lease lifetime (set once the replica identity is
+    // resolved, in the REST start-up below); zero on a single node.
+    let mut replica_startup_grace_floor = Duration::ZERO;
     let mut prompt_subscriber_controller: Option<
         Arc<dyn ah_rest_server::dependencies::TaskController>,
     > = None;
@@ -2241,6 +2245,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         let replica = super::replica::resolve_replica_identity(&hub_database)
             .context("resolving this hub replica's identity")?;
         if replica.mode.is_multi_replica() {
+            replica_startup_grace_floor = replica.node_lease_ttl;
+        }
+        if replica.mode.is_multi_replica() {
             info!(
                 node_id = %replica.node_id,
                 deployment_id = %replica.deployment_id,
@@ -2318,6 +2325,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         std::env::var_os("AH_ACTIVATION_STORE").map(PathBuf::from);
                     super::replica::spawn_reconciliation_after_grace(
                         hub_database.clone(),
+                        replica.node_id.clone(),
                         scope,
                         aggregated_recordings.clone(),
                         move || {
@@ -4222,6 +4230,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     None => startup_reconciliation_candidates.unwrap_or_default(),
                 },
             )
+            // FHA-M8 (G1): with peers, a restart within the lease gives the
+            // replica's sessions one lease lifetime to reattach; this pass
+            // must not judge them sooner.
+            .with_startup_reconciliation_grace_at_least(replica_startup_grace_floor)
             .with_prompt_subscriber_controller(prompt_subscriber_controller.clone())
             .with_direct_upstream(direct_upstream)
             .with_live_runner_probe(startup_reconciliation.clone().map(LiveRunners::probe));

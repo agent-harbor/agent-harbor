@@ -3495,6 +3495,18 @@ impl DatabaseSessionStore {
         self
     }
 
+    /// Make this replica the owner of `session_id`, whoever owned it before
+    /// (FHA-M8 G1; `ah_local_db::SessionOwnerStore::take_on`): the replica
+    /// that relaunches a session runs it. Nothing on a single node.
+    pub async fn take_ownership(&self, session_id: &str) -> anyhow::Result<()> {
+        let Some(owner_node) = self.owner_node.as_deref() else {
+            return Ok(());
+        };
+        let mut conn = self.db.pool().acquire().await?;
+        ah_local_db::SessionOwnerStore::take_on(conn.as_mut(), session_id, owner_node).await?;
+        Ok(())
+    }
+
     /// Publish the agent notification channel's class-3 pointer events
     /// (`feedback.responded`, `manager.corrected`) through `publisher` when a
     /// delivery addressed to an agent is finalized

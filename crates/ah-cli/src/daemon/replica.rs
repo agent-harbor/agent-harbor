@@ -180,13 +180,14 @@ pub(crate) async fn running_sessions_outside(
 }
 
 /// After `scope.grace`, reconcile the sessions whose reconnect grace this
-/// start granted ([`ReconciliationScope::after_grace`]) under the startup
-/// rules: an active VM session fails, and a running session is interrupted
+/// start granted ([`ReconciliationScope::after_grace`]) and that `node_id`
+/// still owns then, under the startup rules: an active VM session fails, and a running session is interrupted
 /// unless its runner lives now, it is a direct session, or its recording
 /// still awaits its recorder. `live_runner_sessions` reads the runners that
 /// live when the grace ends.
 pub(crate) fn spawn_reconciliation_after_grace(
     hub_database: HubDatabase,
+    node_id: String,
     scope: &ReconciliationScope,
     recordings_dir: Option<std::path::PathBuf>,
     live_runner_sessions: impl FnOnce() -> HashSet<String> + Send + 'static,
@@ -204,6 +205,11 @@ pub(crate) fn spawn_reconciliation_after_grace(
             // Its own pool: the startup pass closed the one it used.
             let db = hub_database.open().await?;
             let pool = db.pool().clone();
+            // Only what this replica still owns: during the grace a live
+            // replica may have claimed or resumed one of these sessions, and
+            // it runs that session now.
+            let still_owned = SessionOwnerStore::new(&pool).owned_by(&node_id).await?;
+            let deferred: HashSet<String> = deferred.intersection(&still_owned).cloned().collect();
             let sessions = ah_local_db::SessionStore::new(&pool, &tenant);
             let failed = sessions
                 .mark_active_vm_sessions_failed_among(&ended_at, Some(&deferred))

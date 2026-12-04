@@ -571,10 +571,16 @@ ENVIRONMENT (hub replicas; Durable-Execution-State-and-HA.md § 10)
                               node lease (its `server_nodes` row,
                               renewed in database time every third of
                               AH_NODE_LEASE_TTL_SECS) and owns the
-                              sessions its executor claims, which may
-                              be sessions a peer inserted (a session no
-                              executor has claimed yet belongs to the
-                              replica that inserted it). At start it
+                              sessions its executor claims or resumes,
+                              which may be sessions a peer inserted (a
+                              session no executor has claimed yet
+                              belongs to the replica that inserted it).
+                              Every path that makes a session live
+                              (provisioning, running or resuming)
+                              records the replica as its owner in the
+                              same transaction, so no replica ever sees
+                              a live session without its owner. At
+                              start it
                               reconciles only the sessions it owns, in
                               both the database and its recordings
                               directory: a peer's sessions are left
@@ -586,13 +592,18 @@ ENVIRONMENT (hub replicas; Durable-Execution-State-and-HA.md § 10)
                               the sessions of every replica whose lease
                               has expired, which includes a node with no
                               lease row at all; those are reconciled at
-                              once. It also adopts every running or
-                              provisioning session that has no owner,
+                              once. It also adopts every running,
+                              provisioning or resuming session that has
+                              no owner,
                               as a single-node hub leaves them after a
                               cutover to replicas (a single-node server
                               records no owners), and reconciles those
                               after one lease lifetime, so a runner that
-                              survived the cutover can reattach. Of
+                              survived the cutover can reattach. A
+                              session held for the grace is reconciled
+                              only if the replica still owns it when the
+                              grace ends: a peer may have claimed or
+                              resumed it meanwhile. Of
                               replicas starting together, exactly one
                               adopts each session. A direct session is
                               never adopted. Any other value is refused.

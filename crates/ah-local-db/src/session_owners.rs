@@ -29,7 +29,7 @@
 //!   owner's node lease has expired ([`SessionOwnerStore::adopt_expired`]).
 //!   Adoption is a conditional update fenced on the previous owner, so two
 //!   survivors adopting at once take each session exactly once.
-//! - A `running` or `provisioning` session with no row was left by a server
+//! - A `running`, `provisioning` or `resuming` session with no row was left by a server
 //!   that recorded no owner: a single-node hub writes none, so every session
 //!   it was running when a deployment cut over to replicas is unowned. The
 //!   first replica to start adopts each such session
@@ -217,7 +217,7 @@ impl SessionOwnerStore {
 }
 
 impl SessionOwnerStore {
-    /// Adopt, for `node_id`, every `running` or `provisioning` session that
+    /// Adopt, for `node_id`, every `running`, `provisioning` or `resuming` session that
     /// has no owner row and is not a direct session: the sessions a server
     /// that recorded no owner left behind (a single-node hub before a
     /// cutover to replicas writes none). Each adoption is an insert that
@@ -234,7 +234,7 @@ impl SessionOwnerStore {
               LEFT JOIN direct_sessions d ON d.session_id = s.id
              WHERE o.session_id IS NULL
                AND d.session_id IS NULL
-               AND s.status IN ('running', 'provisioning')
+               AND s.status IN ('running', 'provisioning', 'resuming')
             "#,
         )
         .await?;
@@ -416,6 +416,7 @@ mod tests {
         let db = owners_db().await;
         session_row(&db, "left-running", "running").await;
         session_row(&db, "left-provisioning", "provisioning").await;
+        session_row(&db, "left-resuming", "resuming").await;
         session_row(&db, "left-completed", "completed").await;
         session_row(&db, "owned", "running").await;
         record(&db, "owned", "b").await;
@@ -431,7 +432,11 @@ mod tests {
         let owners = SessionOwnerStore::new(db.pool());
         assert_eq!(
             owners.adopt_unowned("a").await.unwrap(),
-            vec!["left-provisioning".to_string(), "left-running".to_string()]
+            vec![
+                "left-provisioning".to_string(),
+                "left-resuming".to_string(),
+                "left-running".to_string()
+            ]
         );
         assert!(
             owners.adopt_unowned("b").await.unwrap().is_empty(),
@@ -443,6 +448,52 @@ mod tests {
         );
         assert_eq!(owners.owner_of("direct").await.unwrap(), None);
         assert_eq!(owners.owner_of("left-completed").await.unwrap(), None);
+    }
+
+    /// FHA-M8 G1: a replica that claims or resumes a session while another
+    /// replica starts and adopts unowned sessions ends as the owner, in
+    /// either order. A claim writes its owner row in the transaction that
+    /// moves the session out of `queued`, so a starting replica never sees
+    /// the session live without an owner; and the claim's write is an upsert,
+    /// so an adoption that got in first is overwritten, never the claim.
+    ///
+    /// Fails if the claimer can lose its owner row to an adoption.
+    #[tokio::test]
+    async fn a_claim_and_an_adoption_interleave_and_the_claimer_owns() {
+        let db = owners_db().await;
+        let owners = SessionOwnerStore::new(db.pool());
+
+        // Claim first: the claimed session is live and owned, so the
+        // adoption that follows leaves it alone.
+        session_row(&db, "claimed-first", "queued").await;
+        let mut conn = db.pool().acquire().await.unwrap();
+        SessionOwnerStore::take_on(conn.as_mut(), "claimed-first", "b").await.unwrap();
+        drop(conn);
+        sqlx::query("UPDATE sessions SET status = 'provisioning' WHERE id = 'claimed-first'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(owners.adopt_unowned("a").await.unwrap().is_empty());
+        assert_eq!(
+            owners.owner_of("claimed-first").await.unwrap().as_deref(),
+            Some("b")
+        );
+
+        // Adoption first (the session was left live and unowned), then a live
+        // replica claims it, for example by resuming it: the claim wins.
+        session_row(&db, "adopted-first", "resuming").await;
+        assert_eq!(
+            owners.adopt_unowned("a").await.unwrap(),
+            vec!["adopted-first"]
+        );
+        let mut conn = db.pool().acquire().await.unwrap();
+        SessionOwnerStore::take_on(conn.as_mut(), "adopted-first", "b").await.unwrap();
+        drop(conn);
+        assert_eq!(
+            owners.owner_of("adopted-first").await.unwrap().as_deref(),
+            Some("b")
+        );
+        assert!(!owners.owned_by("a").await.unwrap().contains("adopted-first"));
     }
 
     /// FHA-M8 G1: an owner that never wrote a `server_nodes` row (or whose

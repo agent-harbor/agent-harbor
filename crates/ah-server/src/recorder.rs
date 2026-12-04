@@ -561,6 +561,27 @@ impl RecordingAggregator {
     /// not left over from a previous run (`specs/Auto-Daemonization.md`, the
     /// start's recovery of sessions awaiting a recorder). Call it before the
     /// aggregator is cloned; on a shared one it changes nothing.
+    /// Wait at least `minimum` before the startup reconciliation judges its
+    /// candidates ([`Self::spawn_startup_stale_recording_reconciliation`]).
+    /// A hub replica that restarts within its node lease promises its own
+    /// sessions one lease lifetime to reattach (FHA-M8, the reconnect grace;
+    /// `specs/CLI/server.md`, `AH_COORDINATION_MODE`), so this pass must not
+    /// interrupt them sooner. A shorter `minimum` keeps the default. Call it
+    /// before the aggregator is cloned; on a shared one it changes nothing.
+    #[must_use]
+    pub fn with_startup_reconciliation_grace_at_least(mut self, minimum: Duration) -> Self {
+        match Arc::get_mut(&mut self.inner) {
+            Some(inner) => {
+                inner.startup_reconciliation_grace =
+                    inner.startup_reconciliation_grace.max(minimum);
+            }
+            None => tracing::warn!(
+                "the startup reconciliation grace was given to a shared aggregator; it keeps its own"
+            ),
+        }
+        self
+    }
+
     #[must_use]
     pub fn with_startup_reconciliation_candidates(mut self, candidates: BTreeSet<String>) -> Self {
         match Arc::get_mut(&mut self.inner) {
