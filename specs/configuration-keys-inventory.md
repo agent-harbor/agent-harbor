@@ -219,6 +219,7 @@ Configuration keys (under the `[import]` section), read by `ah session import --
 - `import.concurrency` (integer 1-16, default 2) - Sessions converted and uploaded at once.
 - `import.max-upload-bytes-per-second` (integer, default 4194304; 0 unlimited) - The upload rate limit.
 - `import.low-priority` (bool, default `true`) - Idle IO class and lowered CPU priority.
+- `import.conversion-time-limit-secs` (integer, default 600; 0 no limit) - The longest one session's conversion may take; a session still converting then is reported unconvertible and retried by a later run.
 - **Sources**: Configuration.md ("`[import]` Section"), Fleet-Session-Archive.md (§3 "Bulk import")
 
 **Subsystem Config Type**: `ImportConfig`
@@ -265,6 +266,59 @@ Per-role Extensions (under `[[review_agents]]` and the session-loop role config,
 Precedence: for ordinary resolution the standard layer precedence applies (CLI/`--with`/`--without` > config file / database fragments by scope position); for the security-critical grant dimension a fragment `enforced` **pin** on `extensions.<name>.enabled` binds the higher-precedence layers (a lower-trust scope may narrow but a pin forces a mandated/forbidden Extension, and the trust policy may only be tightened). `[extensions.trust]` is `Option<ExtensionsTrustConfig>` (no `default_value`); the runtime `TrustPolicy` defaults to `warn` when unset.
 
 **Subsystem Config Type**: `ExtensionsConfig` (with nested `ExtensionsTrustConfig`)
+
+### 4c-sac. Shared Agent Configuration (ah-config-types, config-core, ah-cli crates)
+
+**Primary Crates**: `ah-config-types` (`agent_config`: the per-layer schema, its validation and
+`resolve_agent_config`), `config-core` (loads and validates each layer, `Resolved::agent_config`),
+`ah-cli` (`agent_config_consent`: the consent store lookup and the `--explain-security` block)
+(SAC-M1)
+
+Every key is **task-scoped**. The section is merged by its own resolver, not the generic deep
+merge; every key, type and merge rule is specified in
+[Shared-Agent-Configuration/](Shared-Agent-Configuration/README.md), which this list indexes
+rather than restates:
+
+- `agent-config.commands.<name>.*` (`description`, `prompt`, `prompt-file`, `argument-hint`,
+  `arguments`, `model`, `subagent`, `agents`, `enabled`, `required`) - user-defined slash
+  commands; `prompt` is **security-critical** when it uses `!{…}`
+  - **Sources**: Shared-Agent-Configuration/Commands.md § Keys, § Template language
+- `agent-config.instructions.*` (`text`, `files`, `agents-md`, `inherit`) and
+  `agent-config.rules.<name>.*` (`text`, `file`, `apply`, `paths`, `description`, `agents`,
+  `enabled`, `required`)
+  - **Sources**: Shared-Agent-Configuration/Instructions-and-Rules.md § Keys
+- `agent-config.skills.<name>.*` (`path`, `enabled`, `required`) and
+  `agent-config.mcp-servers.<name>.*` (`type`, `url`, `command`, `args`, `env`, `headers`,
+  `enabled`, `required`); `command` and `url` are **security-critical**
+  - **Sources**: Shared-Agent-Configuration/README.md § Skills and MCP servers
+- `agent-config.subagents.<name>.*` (`description`, `prompt`, `prompt-file`, `tools`,
+  `disallowed-tools`, `read-only`, `model`, `effort`, `max-turns`, `skills`, `mcp-servers`,
+  `agents`, `enabled`, `required`)
+  - **Sources**: Shared-Agent-Configuration/Subagents.md § Keys
+- `[[agent-config.hooks]]` (`id`, `event`, `matcher`, `command`, `timeout-secs`, `on-failure`,
+  `agents`, `enabled`) - **security-critical**
+  - **Sources**: Shared-Agent-Configuration/Hooks.md § Keys
+- `agent-config.permissions.*` (`allow`, `ask`, `deny`, `approval-mode`, `strict`) -
+  **security-critical**, monotonic
+  - **Sources**: Shared-Agent-Configuration/Permissions.md § Keys, § Merge and trust
+- `agent-config.effort`, `agent-config.agents.<agent>.{model,effort}`,
+  `agent-config.model-tiers.<tier>.<agent>`, `agent-config.env.<NAME>` (**security-critical**),
+  `agent-config.context.{ignore,respect-gitignore}`, `agent-config.telemetry`,
+  `agent-config.auto-memory`, `agent-config.commit-attribution`,
+  `agent-config.ui.{theme,notifications,status-line}` (user layers only)
+  - **Sources**: Shared-Agent-Configuration/Session-Settings.md
+
+The security-critical classes are `ah_config_types::policy_floor::SecurityCriticalKey`'s
+`AgentConfig*` entries. A repository or workspace layer's value of one is withheld until the user
+consents (the `HookConsentStore` record `branch.post-create` uses), except `deny` and `ask` rules,
+a stricter `approval-mode` and `strict = true`, which apply at once; under a third-party grant such
+values are refused (`third_party_repo_agent_config_forbidden`, `third_party_repo_hook_forbidden`).
+
+- **CLI**: `ah config <key> --explain` (the layer of each item), `ah config --explain-security`
+  (each security-critical value and its consent state); ☐ `ah agent-config preview`,
+  `ah <agent> --show-agent-config` ([CLI/agent-config.md](CLI/agent-config.md), SAC-M2)
+
+**Subsystem Config Type**: `AgentConfigSection` (per layer) → `AgentConfigResolution` (effective)
 
 ### 4d. Project Materializers (ah-config-types, ah-project-materializer, ah-cli crates)
 
@@ -497,6 +551,22 @@ Configuration keys (re-read on every scheduler tick):
   configuration only
   - **Sources**: Configuration.md §"`[cloud]` Section", 3rd-Party-Agents/Claude-Code-Web.md
     §"Design: events and waiting states (CLD-M4)"
+- `cloud.preflight.canary-repository` (string `owner/name`, default none) - The GitHub repository
+  the preflight's canary pushes and deletes `claude/canary-<account>` in; unset or malformed fails
+  the `canary` check closed, naming the key. User configuration only
+- `cloud.launch.preflight-max-age`, `cloud.launch.canary-timeout`, `cloud.launch.min-spacing`,
+  `cloud.launch.launch-timeout` (durations, defaults `6h`, `15m`, `20s`, `3m`) - The preflight's
+  validity, the canary's bound, the spacing between launches on a host and one run's bound
+- `cloud.launch.max-in-flight` (integer, default 1), `cloud.launch.max-load` (number, default the
+  logical CPU count) - The host gate's concurrency and load threshold
+- `cloud.launch.clones-dir` (string path, default `<state dir>/cloud-clones`) - The
+  shared clones, one per repository per host
+- `cloud.launch.headroom-floor`, `cloud.launch.session-share` (numbers, defaults `0.05`, `0.003`) -
+  The usage floor and the per-session share of the weekly window
+- `cloud.accounts.<label>` (table `{claude-config-dir, limits-account, headroom-floor,
+session-share}`) - One account the launcher may use, its config dir and its overrides
+  - **Sources**: Configuration.md §"`[cloud]` Section", 3rd-Party-Agents/Claude-Code-Web.md
+    §"Design: preflight, launcher and depletion policy (CLD-M3)"
 
 **Subsystem Config Type**: `CloudConfig`
 
@@ -777,6 +847,38 @@ start` it turns only the consumer off (logged with the key). A multi-tenant serv
 **Subsystem Config Type**: `VcsActivityMetricsConfig` → `VcsActivityMetricsSettings` →
 `EngineSettings` (`ServerConfig::vcs_activity_metrics`)
 
+### 6j. Session Supervision (ah-session-supervision, ah-cli, ah-tui crates)
+
+**Primary Crate**: `ah-session-supervision` (`runner_settings::RunnerSupervisionSettings`:
+parsing, bounds and the runner flags); the daemon reads the `host` keys in `ah-cli`
+(`daemon::supervision_settings`) and hands them to each runner it starts as `ah agent record`
+flags (`ah-tui` `RecordArgs`); `supervision.launch` is read by `ah-cli`
+(`supervised_cli_launch`). Spec: Configuration.md § "`[supervision]` Section",
+Agent-Session-Supervision.md §3.2 and §3.3 (operator decision 2026-11-26).
+
+Configuration keys:
+
+- `supervision.launch` (boolean, default `false`; scope `task`; flag `--supervised`) - Launch a
+  direct launcher's session through the daemon's supervised launch. Test:
+  `supervised_cli_launch::tests::the_launch_key_is_read_as_a_boolean`
+- `supervision.report-spool` (boolean, default `false`; scope `host`; runner flag
+  `--report-spool`) - Spool runner reports to disk
+- `supervision.report-spool-max-bytes` (integer, default `65536`; scope `host`; runner flag
+  `--report-spool-max-bytes`) - The spool's cap, 4096 to 16777216
+- `supervision.report-spool-dir` (absolute path, default beside the runner manifest; scope
+  `host`; runner flag `--report-spool-dir`) - Where spool files live
+- `supervision.heartbeat-interval` (duration, default `5s`; scope `host`; runner flag
+  `--heartbeat-interval`) - Heartbeat cadence, 1 s to 30 s
+- `supervision.stale-after` (duration, default three intervals; scope `host`; no flag) - When a
+  runner is stale, at least two intervals and under 120 s
+- `supervision.report-spool-retention` (duration, default `7d`; scope `host`; no flag) - Age
+  after which rehydration removes an undelivered spool of a terminal session (manager
+  decision 2026-11-26, not yet seen by the operator)
+
+Tests of the `host` keys: `runner_settings::tests` (defaults, each key, `ah config set` strings,
+bounds, the flag round trip) and `ah-cli` `daemon::supervision_settings::tests`. Not a key: the
+runner's `--execution-epoch`, the daemon-to-runner hand-off of the launch fence's epoch.
+
 ### Fleet Configuration
 
 - `[[fleet]]` entries with name and member arrays
@@ -820,8 +922,19 @@ Configuration keys:
   (never from a repository, workspace or database layer)
   - **Sources**: Configuration.md §"`[llm-proxy]` Section (server)", Remote-LLM-Proxy-Trust.md
     §"Device authentication" (decision Q29), REST-Service/API.md §"Remote LLM Proxy"
+- `llm-proxy.persist-usage` (boolean, default `false`) - Commit each usage record the remote
+  proxy posts as a database row before answering the post, so a hub restart loses none; off,
+  the records are kept in memory only. A highly available hub needs it on. Read from the same
+  layers as `llm-proxy.allow-plain-http`
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section (server)", LLM-Request-Capture.md
+    LRC-AREQ7, REST-Service/API.md §"Remote LLM Proxy" (`POST /api/v1/llm-proxy/usage`)
+- `llm-proxy.usage-retention-days` (integer ≥ 1, default 30) - With `persist-usage` on, the days
+  a stored usage record is kept after it was written
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section (server)", LLM-Request-Capture.md
+    LRC-AREQ7
 
-**Subsystem Config Type**: `TomlLlmProxyConfig` → `ServerConfig::llm_proxy_allow_plain_http`
+**Subsystem Config Type**: `TomlLlmProxyConfig` → `ServerConfig::llm_proxy_allow_plain_http`,
+`ServerConfig::llm_proxy_persist_usage`, `ServerConfig::llm_proxy_usage_retention_days`
 
 - `usage-summary.keep-alive-millis` (integer, default `15000`, positive) - Retained for existing
   configuration files; it has no effect since the usage-summary stream was removed.

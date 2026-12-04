@@ -864,7 +864,7 @@ impl Message {
 
 /// The protocol version this build of the contract implements.
 pub const PROTOCOL_MAJOR: u32 = 1;
-/// The highest minor of [`PROTOCOL_MAJOR`] this build understands: 6. Minor 1
+/// The highest minor of [`PROTOCOL_MAJOR`] this build understands: 8. Minor 1
 /// is the `slot/upsert` method and the manifest's slot `location`
 /// (`specs/Plugin-Framework.md` § Extension Points, `slot`); minor 2 is the
 /// 2026-11-11 additions (§ Plugin Protocol): the optional `span` on `panels[]`
@@ -884,8 +884,19 @@ pub const PROTOCOL_MAJOR: u32 = 1;
 /// consumer's tenant and carries the calling `plugin` and the `provider`, and
 /// the core answers with one `service/result` that echoes the `plugin` and
 /// names a failure's `code` ([`crate::services::ServiceInvokeParams`],
-/// [`crate::services::ServiceResultParams`]).
-pub const PROTOCOL_MINOR: u32 = 6;
+/// [`crate::services::ServiceResultParams`]); minor 7 is the
+/// `repositories.read` capability (RSF-M3, `specs/Repository-State-Fetcher.md`
+/// § "Promotion monitor"): the manifest's `capabilities.repositories` and the
+/// `repositories/query` / `repositories/result` pair
+/// ([`crate::repositories::RepositoriesQueryParams`],
+/// [`crate::repositories::RepositoriesResultParams`]); minor 8 is its
+/// extension (RSF-M4, § "Promotion monitor, part two"): the query's optional
+/// `branchPrefix`, the `repositories/compare` / `repositories/compare-result`
+/// pair ([`crate::repositories::RepositoriesCompareParams`],
+/// [`crate::repositories::RepositoriesCompareResultParams`]) and the
+/// `repositories/changed` notification
+/// ([`crate::repositories::RepositoriesChangedParams`]).
+pub const PROTOCOL_MINOR: u32 = 8;
 
 /// Parse a `major[.minor]` protocol string into `(major, minor)`.
 fn parse_version(v: &str) -> Option<(u32, u32)> {

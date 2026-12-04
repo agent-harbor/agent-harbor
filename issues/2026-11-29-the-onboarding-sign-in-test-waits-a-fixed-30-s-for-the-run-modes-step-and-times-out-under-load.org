@@ -1,0 +1,47 @@
+#+TITLE: The onboarding sign-in test waits a fixed 30 s for the run-modes step and times out under load
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor sup-core 407f278da2 (with and without the uncommitted Agent Session Supervision M4 P3/P3b change), gpu-server-002 (Linux, idle to load 18), debug build, =just test-rust-package ah-cli -E 'test(=e2e_onboard_sign_in_enrolls_machine)'=
+  :area: crates/ah-cli/tests/onboard_wizard_e2e.rs (=STEP_TIMEOUT=, =e2e_onboard_sign_in_enrolls_machine=); crates/ah-cli/src/onboard/wizard.rs (=spawn_sign_in=); crates/ah-cli/src/login (=sign_in=, which ends with =fleet::poke_daemon_reconcile_best_effort(DaemonSpawn::IfAbsent)=)
+  :related: [[file:2026-11-23-ah-cli-test-daemons-outlive-their-test-run-and-pin-deleted-binaries.org][2026-11-23-ah-cli-test-daemons-outlive-their-test-run-and-pin-deleted-binaries]]
+  :END:
+
+* Observed
+
+  =ah-cli::onboard_wizard_e2e e2e_onboard_sign_in_enrolls_machine= fails
+  intermittently after about 42 s with
+
+  #+begin_example
+  Error: timed out waiting for the run-modes step (text "How should Agent Harbor run"). The screen was:
+  ... Connect this computer to Agent Harbor ... and enter this code: M2-TEST ... Waiting for approval...
+  #+end_example
+
+  The wizard still shows the device-grant prompt: the connect step leaves
+  "Waiting for approval..." only when =crate::login::sign_in= returns, and
+  =sign_in= ends by starting the per-user daemon
+  (=poke_daemon_reconcile_best_effort(DaemonSpawn::IfAbsent)=) and waiting
+  for it. The test gives each step =STEP_TIMEOUT= (30 s). On gpu-server-002 on
+  2026-11-29 the same test, with nothing else running in the suite, failed
+  three times and passed twice on one tree (failed about 07:10, failed
+  09:39, passed 17:40, failed 18:48, passed 19:16), and passed at
+  407f278da2 at 16:38. A passing run took 50 to 57 s in all, the daemon it
+  starts reaching readiness about 7 s after its start in a captured log.
+
+* Expected
+
+  Not specified. Proposed: an end-to-end step that includes starting a
+  daemon waits for that daemon's own readiness bound
+  (=specs/Auto-Daemonization.md= § the readiness wait the ensure recipe
+  uses), or the test waits on the sign-in's completion rather than on a
+  fixed per-step budget, so a loaded host does not fail it.
+
+* Next
+
+  - Capture the wizard's user daemon log from a failing run (the user home
+    is removed with the test's temporary directory; copy it while the test
+    runs) to see whether the daemon was slow or never started.
+  - The same test leaves its user daemon running when it passes; see the
+    related issue.

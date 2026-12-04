@@ -457,8 +457,11 @@ repos:
         # nextest resource guard, dev-bin/cargo's `cargo test`, the test-daemon
         # scripts and the daemon-driving harnesses
         # (specs/FS-Snapshots/FS-Snapshots-Overview.md § "Development Mode").
+        # The same entry points refuse a run that skipped run-test-suite.sh and
+        # kept an installed Agent Harbor's AH_BIN (scripts/lib/ambient-ah-vars.sh).
         entry: >-
-          bash -c 'python3 -m unittest scripts/test_check_test_daemon_selection.py &&
+          bash -c 'python3 -m unittest scripts/test_check_test_daemon_selection.py
+          scripts/test_ambient_ah_vars_guard.py &&
           exec python3 scripts/check_test_daemon_selection.py'
         language: system
         files: ^(?:\.pre-commit-config\.yaml|\.envrc|repro\.nim|flake\.nix|nix/(?:devshell|packages)\.nix|bench/ah_bench\.py|\.config/nextest(?:-platform)?\.toml|dev-bin/cargo(?:\.cmd)?|scripts/.*\.(?:sh|py)|tests/fskit/.*\.sh)$

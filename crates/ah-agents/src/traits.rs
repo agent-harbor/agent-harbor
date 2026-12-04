@@ -380,6 +380,12 @@ pub trait AgentExecutor: Send + Sync {
     /// we preserve the current log file path via the `AH_LOG_FILE` environment variable.
     /// This ensures the exec'd process continues logging to the same file.
     async fn exec(&self, config: AgentLaunchConfig) -> AgentResult<()> {
+        // Department SaaS Connectors M7f: no capture wrapper runs around an
+        // exec'd agent, so it must not carry connector shield patterns.
+        crate::request_capture::refuse_unwrapped_exec_with_department_shield_patterns(
+            crate::request_capture::process_env,
+        )
+        .map_err(AgentError::ConfigurationError)?;
         let pipe_stdio = should_pipe_exec_stdio(self.name(), &config);
         let mut cmd = self.prepare_launch(config).await?;
         // Log the command being executed

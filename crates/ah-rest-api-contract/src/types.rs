@@ -3890,6 +3890,11 @@ pub struct InboxResponse {
     /// without being listed. Absent when zero.
     #[serde(default, skip_serializing_if = "is_zero_count")]
     pub unknown: u64,
+    /// The cursor named by `?cursor=<name>`, where it is and where the next
+    /// presses go (`specs/REST-Service/API.md` § "Inbox cursors"). Absent
+    /// without the parameter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<crate::InboxCursorPosition>,
 }
 
 /// `GET /api/v1/inbox`'s `backfill`: the sessions whose wait state is
@@ -3957,7 +3962,7 @@ pub struct InboxDegradedServer {
 }
 
 /// Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may
-/// change. Today that is only the priority.
+/// change, its priority and its name.
 ///
 /// Unknown fields are refused rather than ignored, so a client that believes
 /// it changed something the server does not support is told so.
@@ -3969,6 +3974,13 @@ pub struct UpdateSessionRequest {
     /// broadcast over SSE when it differs from the current level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<ah_domain_types::SessionPriority>,
+    /// The session's new name (`specs/Session-Handles.md` SH-AREQ8), a slug
+    /// under SH-AREQ2's grammar, which the server checks and never rewrites.
+    /// It is taken in the scope of the session's handle, and refused (`409`,
+    /// naming the holder) when a live session of that scope holds it. The
+    /// old name stays in the session's handle history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// A [`Session`] enriched with its authoritative [`SessionLiveness`] for the
@@ -4015,6 +4027,17 @@ pub struct SessionView {
     /// resolve route) fills it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub responsibilities: Vec<String>,
+    /// Every name the session has held, oldest first, with when it took each
+    /// and why it gave each up (`specs/Session-Handles.md` SH-AREQ5,
+    /// SH-AREQ8). Empty, and omitted, for a session that never held a name
+    /// of its own, and on a store that keeps none. Only
+    /// `GET /api/v1/sessions/{id}` and the rename's answer fill it.
+    #[serde(
+        default,
+        rename = "handleHistory",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub handle_history: Vec<crate::SessionHandleHistoryEntry>,
 }
 
 /// What a server knows of the machine that registered a direct session
@@ -4100,6 +4123,7 @@ impl SessionView {
             origin: None,
             terminal_status_persisted: false,
             responsibilities: Vec::new(),
+            handle_history: Vec::new(),
         }
     }
 
@@ -5513,6 +5537,46 @@ pub struct SessionLlmUsageEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ssz(skip_serializing, skip_deserializing)]
     pub context_window_tokens: Option<u64>,
+    /// The record's number within the remote proxy's capture session it was
+    /// produced under (`seq` and `captureSessionId` in JSON), so a reader
+    /// tells a lost record from one that never existed
+    /// (`specs/LLM-Request-Capture.md` LRC-AREQ1, "Record numbers"). Set by
+    /// the hub from the post's item; `None` on every other record and from a
+    /// proxy that predates it.
+    ///
+    /// **JSON only**, as [`Self::context_window_tokens`]: the hub's stream,
+    /// where a reader of record numbers takes it, is JSON, and the recorder
+    /// turns what the numbers say into ordinary records and `gap` markers
+    /// before anything is written over SSZ. Boxed, so the variant does not
+    /// size every `SessionEvent`.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    #[ssz(skip_serializing, skip_deserializing)]
+    // The flattened keys are optional ones of the record; as an `Option` the
+    // schema would make the record "null or a number".
+    #[cfg_attr(feature = "utoipa", schema(value_type = UsageRecordNumber))]
+    pub number: Option<Box<UsageRecordNumber>>,
+}
+
+/// A usage record's number within its capture session
+/// ([`SessionLlmUsageEvent::number`]). Its two keys are flattened into the
+/// record's JSON, where they are optional and present together.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct UsageRecordNumber {
+    /// The remote proxy's capture session the record was produced under:
+    /// the scope of [`Self::seq`]. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String, required = false))]
+    pub capture_session_id: Vec<u8>,
+    /// The record's number within the capture session, from 1, stamped by
+    /// the remote proxy when it produced the record and kept across a
+    /// re-post.
+    #[cfg_attr(feature = "utoipa", schema(required = false))]
+    pub seq: u64,
 }
 
 /// Whether a millisecond time is unknown (0), for `skip_serializing_if`.
@@ -5548,6 +5612,9 @@ impl From<&ah_domain_types::LlmUsageRecord> for SessionLlmUsageEvent {
             timestamp: record.completed_at_ms / 1000,
             first_usage_at_ms: record.first_usage_at_ms,
             context_window_tokens: record.context_window_tokens,
+            // The in-process record carries no numbers: they stop at the
+            // recorder (LRC-AREQ1, "Record numbers").
+            number: None,
         }
     }
 }
@@ -8257,6 +8324,40 @@ pub enum SessionEvent {
     /// Appended last so every earlier SSZ union index is unchanged; a reader
     /// that does not know it drops it and shows no count.
     PreventedHalts(SessionPreventedHaltsEvent),
+    /// A session runner's report to its local daemon: a heartbeat or the end
+    /// record of its execution. A carrier of the runner's control
+    /// connection, never a stored, uploaded or served event: it travels in a
+    /// frame of sequence number 0, which a reader that does not know it
+    /// drops. Appended last so every earlier SSZ union index is unchanged.
+    // Agent Session Supervision §3.3 (operator decision 2026-11-25);
+    // `ah_core::task_manager_wire::RUNNER_REPORT_CARRIER_SEQ`;
+    // Daemon-Hot-Upgrades § Daemon Recording Aggregator.
+    RunnerReport(SessionRunnerReportEvent),
+}
+
+/// See [`SessionEvent::RunnerReport`].
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRunnerReportEvent {
+    /// The report, as JSON. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub report_json: Vec<u8>,
+    /// Unix timestamp (milliseconds) at which the runner made the report.
+    pub timestamp: u64,
 }
 
 /// See [`SessionEvent::LlmUsageTiming`].
@@ -8479,6 +8580,7 @@ impl SessionEvent {
             SessionEvent::SessionPullRequestMergeObserved(event) => event.timestamp,
             SessionEvent::SessionPullRequestBaseBranch(event) => event.timestamp,
             SessionEvent::PreventedHalts(event) => event.timestamp,
+            SessionEvent::RunnerReport(event) => event.timestamp,
         }
     }
 
@@ -9159,6 +9261,34 @@ impl SessionEvent {
             Self::session_awaiting_input(request.clone(), timestamp),
             Self::session_awaiting_input_kind(request, kind, timestamp),
         ]
+    }
+
+    /// The events that put a supervised session whose execution exited with
+    /// status 0 without a completion proof in the wait for the manager or the
+    /// operator, in order (Agent Session Supervision SS-15, operator decision
+    /// 2026-11-23): the reason as the session's error, which the session shows
+    /// as its failure reason, then the awaiting-input pair under the request
+    /// [`ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST`] with the kind `turn_ended`.
+    ///
+    /// Every writer that settles such an execution's end publishes these
+    /// before the session's `interrupted` status, never `completed`, so the
+    /// event stream and the session row agree whichever writer it was.
+    ///
+    /// [`ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST`]: ah_domain_types::session_supervision::ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST
+    pub fn zero_exit_without_proof_wait(timestamp: u64) -> Vec<Self> {
+        use ah_domain_types::session_supervision::{
+            ZERO_EXIT_WITHOUT_PROOF_REASON, ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST,
+        };
+        let mut events = vec![Self::error(
+            ZERO_EXIT_WITHOUT_PROOF_REASON.to_string(),
+            timestamp,
+        )];
+        events.extend(Self::awaiting_input_pair(
+            ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST,
+            AwaitingInputKind::TurnEnded,
+            timestamp,
+        ));
+        events
     }
 
     /// An activity observation (LU-M5): `name` is the spec's event name and
@@ -11386,16 +11516,35 @@ pub struct MarketplaceExtensionSummary {
 }
 
 /// Response for `GET /api/v1/marketplace/extensions`: the registry that was browsed
-/// plus the published-Extra catalog (already filtered by any `q` search term).
+/// plus the published-Extension catalog (already filtered by any `q` search term).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct MarketplaceBrowseResponse {
     /// The registry root that was enumerated.
     pub registry: String,
-    /// The published Extras, sorted by name (matching `q` when provided).
+    /// The published Extensions, sorted by name (matching `q` when provided).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<MarketplaceExtensionSummary>,
+    // Kept only for the deployed agent-harbor.com website, which reads it until
+    // its build that reads `extensions` is deployed; every client in this
+    // repository reads `extensions` (REST-Service/API.md § Marketplace, M9g
+    // deliverable 3). A plain comment, so the public OpenAPI does not cite them.
+    /// Deprecated: the same catalog under its old name, sent for clients that
+    /// still read it and removed once they have moved. Read `extensions`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extras: Vec<MarketplaceExtensionSummary>,
+}
+
+impl MarketplaceBrowseResponse {
+    /// A browse response carrying `catalog` under both names (see `extras`).
+    pub fn new(registry: String, catalog: Vec<MarketplaceExtensionSummary>) -> Self {
+        Self {
+            registry,
+            extras: catalog.clone(),
+            extensions: catalog,
+        }
+    }
 }
 
 // =============================================================================
@@ -12445,13 +12594,24 @@ pub struct CreateFeedbackRequest {
     #[serde(rename = "type", default)]
     pub feedback_type: FeedbackType,
 
-    /// The question or message to present to the user
-    #[validate(length(min = 1, message = "Question cannot be empty"))]
+    /// The question or message to present to the user. Required except on a
+    /// related-options request (`questions`), whose own questions carry the
+    /// text; there it defaults to the first question's text
+    /// ([`Self::display_question`]).
+    #[serde(default)]
     pub question: String,
 
-    /// Options for multiple choice (required when type is "options")
+    /// Options for multiple choice (an "options" request carries these or
+    /// `questions`, not both)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<FeedbackOption>>,
+
+    /// Up to four related questions asked together, whose options may
+    /// require choices in other questions (`specs/Agent-Feedback.md`
+    /// § "Related options"). Only on an "options" request, instead of
+    /// `options`; answered with `{ "answers": { "<header>": [...] } }`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub questions: Option<Vec<crate::related_options::FeedbackQuestion>>,
 
     /// Rich media or external resources to show with the feedback request.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -12517,14 +12677,40 @@ impl CreateFeedbackRequest {
         feedback_derived_mockup(self.attachments.as_deref(), self.options.as_deref())
     }
 
+    /// The text the request is listed under: its `question`, or on a
+    /// related-options request that gives none, its first question's text.
+    #[must_use]
+    pub fn display_question(&self) -> String {
+        if !self.question.trim().is_empty() {
+            return self.question.clone();
+        }
+        self.questions
+            .as_deref()
+            .and_then(<[_]>::first)
+            .map(|first| first.question.clone())
+            .unwrap_or_default()
+    }
+
     /// Validate feedback-type-specific request fields that cannot be expressed
     /// with field-level validators alone.
     pub fn validate_contract(&self) -> Result<(), String> {
-        if self.question.trim().is_empty() {
+        if let Some(questions) = &self.questions {
+            // Related options (specs/Agent-Feedback.md § "Related options"):
+            // the questions replace `options`, and a request in which some
+            // option can never be chosen is refused, naming it.
+            if !matches!(self.feedback_type, FeedbackType::Options) {
+                return Err("Only an options request can carry questions".to_string());
+            }
+            if self.options.as_ref().is_some_and(|options| !options.is_empty()) {
+                return Err("An options request carries options or questions, not both".to_string());
+            }
+            crate::related_options::RelatedOptions::resolve(questions)?;
+        } else if self.question.trim().is_empty() {
             return Err("Question cannot be empty".to_string());
         }
 
         if matches!(self.feedback_type, FeedbackType::Options)
+            && self.questions.is_none()
             && self.options.as_ref().is_none_or(Vec::is_empty)
         {
             return Err("Options feedback requires at least one option".to_string());
@@ -13596,6 +13782,10 @@ pub struct FeedbackResponse {
     /// Options for multiple choice (if type is "options")
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<FeedbackOption>>,
+    /// The related questions of a related-options request
+    /// (`specs/Agent-Feedback.md` § "Related options").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub questions: Option<Vec<crate::related_options::FeedbackQuestion>>,
     /// Rich media or external resources attached to the request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attachments: Option<Vec<FeedbackAttachment>>,
@@ -13703,6 +13893,37 @@ pub struct RespondToFeedbackRequest {
     pub comment: Option<String>,
 }
 
+/// Request body of `POST /api/v1/sessions/{id}/permissions/{req_id}`: the
+/// answer to the permission gate `req_id` the session is held on
+/// (`specs/REST-Service/API.md` § Answer a held question, the proposed
+/// amendment of 2026-11-30).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct RunningAgentPermissionRequest {
+    /// `true` chooses the gate's allow-once option (or another that allows),
+    /// `false` its reject-once option (or another that rejects).
+    pub allow: bool,
+}
+
+/// Response body of `POST /api/v1/sessions/{id}/permissions/{req_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct RunningAgentPermissionResponse {
+    pub session_id: String,
+    pub req_id: String,
+    pub allow: bool,
+    /// Whether the session's recorder (or the feedback request) took the
+    /// answer.
+    pub accepted: bool,
+    /// Why nothing took the answer, when `accepted` is `false`:
+    /// `question_not_held` or `no_recorder`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// A sentence for the person who answered, beside `reason`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
 impl RespondToFeedbackRequest {
     /// Validate a structured response payload against the feedback type.
     pub fn validate_for_feedback(
@@ -13710,6 +13931,26 @@ impl RespondToFeedbackRequest {
         feedback_type: FeedbackType,
         options: Option<&[FeedbackOption]>,
     ) -> Result<(), String> {
+        self.validate_for_request(feedback_type, options, None)
+    }
+
+    /// Validate a structured response payload against the request it answers,
+    /// including a related-options request's `questions`: its answers must
+    /// name only its questions and options and meet every requirement, and a
+    /// broken one is refused naming the requirement
+    /// (`specs/Agent-Feedback.md` § "Related options").
+    pub fn validate_for_request(
+        &self,
+        feedback_type: FeedbackType,
+        options: Option<&[FeedbackOption]>,
+        questions: Option<&[crate::related_options::FeedbackQuestion]>,
+    ) -> Result<(), String> {
+        if let Some(questions) = questions.filter(|_| feedback_type == FeedbackType::Options) {
+            crate::related_options::RelatedOptions::resolve(questions)?
+                .check_answers(&self.response)?;
+            self.annotations()?;
+            return Ok(());
+        }
         match feedback_type {
             FeedbackType::Question => {
                 let Some(text) = self.response.get("text").and_then(serde_json::Value::as_str)

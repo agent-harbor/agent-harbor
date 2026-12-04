@@ -1739,8 +1739,9 @@ mod tests {
         Ok(())
     }
 
-    /// Goose's `sessions.db` belongs to Goose: the store-wide listing and the
-    /// watcher's poll leave its directory as it was, creating no `-wal` or
+    /// Goose's `sessions.db` belongs to Goose: the store-wide listing, the
+    /// watcher's poll and the import's whole-session read leave its directory
+    /// as it was, creating no `-wal` or
     /// `-shm` and writing none
     /// (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`, FSA2m class M6).
     #[test]
@@ -1782,6 +1783,14 @@ mod tests {
                 .expect("poll the store");
                 assert_eq!(selected.as_deref(), Some("invented"));
                 assert!(!events.is_empty(), "the poll read the session");
+                // `ah session import`'s whole-session read of the same store.
+                let records = crate::session_watchers::store_records::goose_sqlite_records(
+                    db_path,
+                    Some("invented"),
+                )
+                .expect("read the session's records")
+                .expect("the session is in the store");
+                assert_eq!(records.records.len(), 2, "the session row and its message");
             },
         );
         Ok(())

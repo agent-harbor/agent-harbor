@@ -23,6 +23,7 @@ import { AnswerNotAcceptedError } from '@agent-harbor/rest-client';
 import { createMockChangesApi } from '../../stand-ins/changes';
 import { createFixtureHomeApi } from '../../stand-ins/home';
 import { page } from './home-page';
+import { phoneStory } from '../phone-frame';
 
 const meta = {
   title: 'Pages/Home',
@@ -415,3 +416,9 @@ export const RapidFireCodingTasks: Story = {
     );
   },
 };
+
+/** The new-conversation page on an iPhone 13, its safe areas shown (WUI-PHONE-AREQ1). */
+export const NewConversationIPhone: Story = { render: () => page(), ...phoneStory('iphone13') };
+
+/** The same on a Pixel 7. */
+export const NewConversationPixel: Story = { render: () => page(), ...phoneStory('pixel7') };

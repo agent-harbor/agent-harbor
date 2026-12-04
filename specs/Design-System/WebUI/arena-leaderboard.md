@@ -118,13 +118,13 @@ Users: power users comparing models blind, and anyone reading the rankings.
 
 - **ARENA-20 Header.** Title "Leaderboard" and category tabs (Coding / Chat /
   Deep Thinking / Research per spec) per SET-34.
-- **ARENA-21 Filters row.** Language (coding only), task type (coding, per
-  spec; missing today), time range; selects at 32 px (SET-15) with visible or
+- **ARENA-21 Filters row.** Language (coding only), task type (coding),
+  time range; selects at 32 px (SET-15) with visible or
   leading labels; the row is a toolbar above the table, 48–56 px, sharing the
   left edge.
 - **ARENA-22 Table.** Columns Rank, Model, Provider, ELO, Battles, Win rate,
-  Trend; headers per SET-30 and sortable (spec: "clickable column headers",
-  `aria-sort`, ELO descending by default; not sortable today); rows per
+  Trend; headers per SET-30 and sortable (clickable column headers,
+  `aria-sort`, ELO descending by default; ties keep rank order); rows per
   SET-31 at 40–44 px with 12–16 px cell padding; numbers right-aligned,
   tabular. No rule between the filter row and the table (the space
   separates them); the footer's rule is as wide as the table, so the rules'
@@ -146,9 +146,12 @@ Users: power users comparing models blind, and anyone reading the rankings.
 - **ARENA-27 Footer.** "N total battles · Last updated 3 m ago" (12–13 px
   `--text-secondary`), relative time with the absolute on hover.
 - **ARENA-28 Empty.** "No battles yet" per SET-6 with a primary "Start a
-  battle" linking to `/arena`; the filters stay visible.
-- **ARENA-29 Loading and error** (not built): skeleton rows; an error banner
-  with Retry (SET-8).
+  battle" linking to `/arena`; the filters stay visible. Shown only when a
+  read succeeded and returned no ratings.
+- **ARENA-29 Loading and error:** skeleton rows while the first read of a
+  filter runs; a failed read shows an error banner with Retry (SET-8), never
+  the empty state, and rows from an earlier read stay under the banner
+  marked stale with their "Last updated" time.
 
 ### 2.3 Arena-mode picker and badge
 

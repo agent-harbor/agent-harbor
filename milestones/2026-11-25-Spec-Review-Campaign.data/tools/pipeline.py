@@ -93,9 +93,10 @@ def qualify_refs(resolutions: list[dict], slug: str) -> list[dict]:
 
 
 def applied_recorded(text: str, entry: str) -> bool:
-    """Is this `Applied:` entry already in the question file? Compared with whitespace collapsed: the repository's
-    markdown formatter re-wraps long lines, so an exact match would append the same entry every cycle."""
-    squash = lambda t: re.sub(r"\s+", " ", t).strip()  # noqa: E731
+    """Is this `Applied:` entry already in the question file? Compared on letters and digits only: the repository's
+    markdown formatter re-wraps long lines and escapes characters (`*` becomes `\\*`), so any comparison that keeps
+    punctuation or whitespace would append the same entry every cycle."""
+    squash = lambda t: re.sub(r"[^A-Za-z0-9]+", "", t)  # noqa: E731
     return squash(entry) in squash(text)
 
 
@@ -123,7 +124,7 @@ class Pipeline:
         self.root.mkdir(parents=True, exist_ok=True)
         self.a = a
         self.questions: Path = a.questions
-        self.ledger: Path = DATA / "ledgers" / "finding-states.org"
+        self.ledger: Path = DATA / "ledgers" / "finding-states"
         self.rounds_path = self.root / "rounds.org"
         self.jobs_path = self.root / "jobs.org"
         self.hostfiles = self.root / "reports" / "hostfiles"
@@ -271,6 +272,13 @@ class Pipeline:
                                                 start_new_session=True)
                         r.update(review_pid=proc.pid, restarts=restarts + 1)
                         r["note"] = f"review driver restarted ({restarts + 1} of 3) with {n} of {total} answers"
+                    elif restarts >= 3:
+                        # Out of restarts: say so, and stop starting rounds that would fail the same way. A person
+                        # fixes the cause (the review service, an account) and sets this round's STAGE back to
+                        # `reviewing` and RESTARTS to 0 in rounds.org; the next cycle resumes it.
+                        r["stage"] = "stalled"
+                        r["note"] = (f"review stalled with {n} of {total} answers after 3 restarts; "
+                                     "set STAGE reviewing and RESTARTS 0 here once the cause is fixed")
                     else:
                         r["note"] = f"review driver stopped with {n} of {total} answers"
                     continue
@@ -291,6 +299,8 @@ class Pipeline:
     # --- 4. next review ----------------------------------------------------------------------
     def next_review(self) -> str:
         rs = self.rounds()
+        if any(r["stage"] == "stalled" for r in rs):
+            return "review stalled: waiting for a person to fix the review service (see rounds.org)"
         if any(r["stage"] == "reviewing" for r in rs):
             return "a review is running"
         changed: set[str] = set()

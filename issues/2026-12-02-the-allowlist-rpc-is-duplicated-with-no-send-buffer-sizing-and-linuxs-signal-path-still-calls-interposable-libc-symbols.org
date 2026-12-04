@@ -1,0 +1,110 @@
+#+TITLE: The allowlist RPC is duplicated verbatim with no send-buffer sizing, and Linux's signal path still calls libc symbols an LD_PRELOAD can interpose
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: code read on =anti-halting-channel= @ =733186d3d5cd= (= =agents= @ =4a6fd49232db=); no failure observed in either part -- both are gaps found while verifying #701, not reproduced defects
+  :area: =crates/ah-command-trace-shim/src/passthrough.rs= (the allowlist RPC, ~line 567) and its copy =crates/ah-cli/src/agent/static_supervise.rs= (~lines 390-440); =crates/ah-command-trace-shim/src/signal_safe.rs= (=now_ns=, =getpid=, =descriptor_identity=, =raw_write=)
+  :related: [[file:2026-11-28-on-macos-the-command-trace-shims-signal-context-write-reaches-other-libraries-write-hooks-and-deadlocks-them.org]] (part 2 is the residual its =:status:= already names); issue #701 (part 1 is the same shape its fix addressed elsewhere)
+  :END:
+
+Two separable gaps, both in paths the shim'"'"'s own hardening did not reach.
+Neither has produced a failure. They are recorded because each was found by
+reading code while verifying something else, and neither is covered by a test.
+
+* Part 1 -- the allowlist RPC: two verbatim copies, no send-buffer sizing
+
+=passthrough.rs= opens its own connection rather than using
+=CommandTraceClient=, so it gets none of that client'"'"'s configuration:
+
+: let mut stream = UnixStream::connect(path)?;
+: stream.set_read_timeout(Some(ALLOWLIST_RPC_TIMEOUT))?;
+: stream.set_write_timeout(Some(ALLOWLIST_RPC_TIMEOUT))?;
+: stream.write_all(&len.to_le_bytes())?;
+: stream.write_all(&payload)?;
+
+Neither file mentions =send_buffer= or =SO_SNDBUF= at all (0 occurrences in
+both). On a unix socket it is the sender'"'"'s buffer that bounds a write, and
+macOS gives a fresh one 8192 bytes (=net.local.stream.sendspace=), which is
+what #701'"'"'s fix addressed for the recorder connection by asking for
+=DEFAULT_SEND_BUFFER_BYTES=.
+
+** Severity: low, and lower than #701'"'"'s -- stated plainly so nobody over-reads this
+
+- The payload is one command string
+  (=Request::AllowlistMatchConsume { command: cmd_string.as_bytes() }=), not an
+  environment. #701'"'"'s frame was ~190 KB because it carried the whole
+  environment; this one is normally tens to hundreds of bytes, far inside 8192.
+- Both directions are bounded by =ALLOWLIST_RPC_TIMEOUT=, so a stalled peer
+  fails the RPC rather than hanging the caller, and the response length is
+  rejected above 64 KiB.
+- So the realistic exposure is a pathologically long command line on macOS:
+  the two =write_all= calls would proceed in pieces and, worst case, time out
+  and return =false=, which is a fallback rather than a stall.
+
+** What is actually worth doing
+
+1. Measure the worst-case =cmd_string= this path sees before changing anything.
+   If it cannot approach 8192, the buffer needs no sizing and this part should
+   be closed as "measured, not a problem".
+2. De-duplicate regardless. The same RPC client exists twice, verbatim, in two
+   crates. That is the part most likely to cause a real defect later: a fix to
+   one copy silently leaves the other, which is exactly how #701'"'"'s own gap
+   survived (the client was covered, the shim'"'"'s call sites were not).
+3. Only if (1) warrants it, size the buffer -- in one shared helper, so both
+   call sites get it.
+
+* Part 2 -- on Linux the signal path still calls interposable libc symbols
+
+The 2026-11-28 issue fixed a macOS deadlock: the shim'"'"'s signal-context
+=write= reached another library'"'"'s interposed =write= hook and waited on a lock
+the interrupted code held. Its fix moved the macOS signal path onto raw traps.
+Its own =:status:= records the residual: "Linux'"'"'s =getpid=, =fstat= and
+=clock_gettime= stay libc calls". This issue is that residual, written down
+where it can be scheduled.
+
+What =signal_safe.rs= does today, per arm:
+
+| call                  | macOS                      | Linux                                  |
+|-----------------------+----------------------------+----------------------------------------|
+| =write=               | raw trap                   | =libc::syscall(SYS_write, ...)=        |
+| =now_ns=              | =gettimeofday= trap        | =SystemTime::now()= (=clock_gettime=)  |
+| =getpid=              | raw trap                   | =libc::getpid()=                       |
+| =descriptor_identity= | =fstat64= trap             | =libc::fstat()=                        |
+
+The module'"'"'s own comments show the hazard was understood on both platforms:
+=raw_write='"'"'s Linux arm uses =syscall(2)= "since =LD_PRELOAD= interposes
+symbols and nobody interposes =syscall=", and =now_ns= avoids =clock_gettime=
+on macOS "since =clock_gettime= is a libc symbol another library may
+interpose". The Linux arms of =now_ns=, =getpid= and =fstat= are justified on
+*async-signal-safety* grounds, which is a different property from
+*non-interposability*.
+
+So on Linux the one call the fix hardened is =write=, and three remain
+reachable by any =LD_PRELOAD= library that interposes them -- including
+reprobuild'"'"'s monitor shim, which is the library the macOS deadlock involved
+and which is loaded in the same processes on Linux.
+
+** Not demonstrated
+
+No Linux deadlock has been observed, and none was attempted. Whether an
+interposed =getpid=, =fstat= or =clock_gettime= actually takes a
+non-recursive lock the interrupted code may hold is the question that decides
+whether this is a latent hang or merely untidy. That is the measurement this
+issue asks for.
+
+** No test covers it on Linux
+
+The regression test for the hazard is =tests/signal_write_interposers_macos.rs=
+-- macOS only, by name and by content. There is no Linux counterpart, so if a
+Linux interposition hang exists, nothing in the suite would find it.
+
+** Expected
+
+1. Decide, with a measurement, whether an interposed =getpid=/=fstat=/
+   =clock_gettime= can reach a lock from signal context on Linux.
+2. If it can, move those three onto =syscall(2)= the way =raw_write= already
+   is -- the mechanism is in the file and costs little.
+3. Either way, give the macOS interposer test a Linux sibling, or record in the
+   test'"'"'s header why the platform needs none.

@@ -182,6 +182,25 @@ const RUNTIME_SHUTDOWN_BOUND: std::time::Duration = std::time::Duration::from_se
 /// (`ReaperHookMissing`). On Windows (no reaper: a kill-on-close Job contains
 /// the tree) it records the hook and returns.
 fn main() -> Result<()> {
+    // A runner started as a transient user service takes its environment from
+    // the file its launcher wrote (`ah_proc_contain::runner_env`,
+    // specs/Live-Upgrades.md § Who starts the runner, rule 2): this re-exec
+    // reads and deletes the file, then executes the runner in place under that
+    // environment, so it precedes everything else, and it returns only when
+    // the file or the exec failed.
+    #[cfg(unix)]
+    if let Some(status) = ah_proc_contain::runner_env::run_if_requested() {
+        std::process::exit(status);
+    }
+    // A runner's agent joins its session cgroup before it executes anything
+    // (`ah_proc_contain::session_join`, Agent Session Supervision §5): this
+    // re-exec of this executable writes `0` to the cgroup and then executes
+    // the agent in place, so it precedes everything else, and it returns
+    // only when the join or the exec failed.
+    #[cfg(unix)]
+    if let Some(status) = ah_proc_contain::session_join::run_if_requested() {
+        std::process::exit(status);
+    }
     ah_plugin_host::reaper::main_if_requested();
     // The group watchdog of an ACP access point's adapter (`specs/ACP.md`
     // § "Adapter Process Lifetime"): like the reaper above, a private re-exec
@@ -280,11 +299,19 @@ fn main() -> Result<()> {
     // variables; `run` uses this parse.
     if ah_cli::preparse_command_line(&arguments) {
         ah_proc_contain::server_secrets::take_at_server_start();
-        // The server's heap bound (`ah_rest_server::allocator`), here because
-        // it bounds only the arenas created after it: set once the runtime's
-        // workers had started, it left each of them the arena it had taken,
-        // and the daemon's peak while indexing was that of no bound (FSA13,
-        // `specs/Fleet-Session-Archive.md` §4 "Memory while indexing").
+    }
+    // The heap bound of every long-lived `ah` process, the daemon and the
+    // agent wrappers (`ah_rest_server::allocator`;
+    // `specs/Process-Memory-Bounds.md` PMB-AREQ5): the commands whose
+    // runtime is sized for a session or the host. Here, before the runtime,
+    // because it bounds only the arenas created after it: set once the
+    // runtime's workers had started, it left each of them the arena it had
+    // taken, and the daemon's peak while indexing was that of no bound
+    // (FSA13, `specs/Fleet-Session-Archive.md` §4 "Memory while indexing").
+    // `mallopt` changes this process only: the agent a wrapper executes
+    // starts with its own allocator's defaults, and no `MALLOC_ARENA_MAX`
+    // is exported for it.
+    if ah_cli::preparsed_runtime_size() != ah_cli::RuntimeSize::Small {
         ah_rest_server::allocator::bound_malloc_arenas();
     }
     let result = ah_core::async_entrypoint::run_on_entrypoint_stack("ah-main", || {
@@ -382,6 +409,18 @@ fn main() -> Result<()> {
                 let _ = writeln!(std::io::stderr(), "Error: {failed}");
             }
             std::process::exit(failed.exit_status());
+        }
+        // `ah search --sessions` and `ah session show --around` end with the
+        // statuses of specs/CLI/search.md § "Exit status": 3 for no hits, 2
+        // for a refused query, 1 for a failed request they already reported
+        // as JSON. They printed their output; only a message is left.
+        if let Some(exit) = error.downcast_ref::<ah_cli::session_search_cmd::SessionSearchExit>() {
+            use std::io::Write as _;
+            if let Some(message) = &exit.message {
+                let _ = writeln!(std::io::stderr(), "Error: {message}");
+            }
+            let _ = std::io::stdout().flush();
+            std::process::exit(exit.status);
         }
         if error.downcast_ref::<ah_cli::daemon::runtime::DaemonAlreadyRunning>().is_some() {
             use std::io::Write as _;

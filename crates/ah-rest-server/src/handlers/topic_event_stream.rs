@@ -866,26 +866,22 @@ impl Follow {
     }
 }
 
-/// The streams a follower of a topic merges: its timeline, and its
-/// session's cache-warmth changes (HHP-M4 F7: from the topic, not from the
-/// tracker's channel every stream would otherwise filter).
-pub(crate) struct TopicStreams {
-    pub timeline: SessionSseStream,
-    pub warmth: SessionSseStream,
-}
-
-/// The session's event stream served from its topic: catch-up then live,
-/// every frame with its id, a `lagged` frame and a resume when the follower
-/// falls behind. `None` when the session has no topic this module can serve
-/// from; the caller then uses its legacy stream.
-pub(crate) async fn topic_event_stream(
+/// The session's timeline served from its topic: catch-up then live, every
+/// frame with its id, a `lagged` frame and a resume when the follower falls
+/// behind. `None` when the topic cannot serve this follower (it serves its
+/// followers from history only, or its history cannot be numbered like the
+/// topic); the caller then serves the legacy stream.
+///
+/// The catch-up may read the session's whole history (a producer-numbered
+/// topic has no ranged read), so the caller awaits this inside the response
+/// stream, never before it answers (M2f: a recorder's stream stalled behind
+/// that read).
+pub(crate) async fn follow_session_topic(
     state: &AppState,
-    session_id: &str,
+    topic: Arc<ActiveSession>,
     cursor: StreamCursor,
     policy: RedactionPolicy,
-) -> Option<TopicStreams> {
-    let topic = state.session_store.follower_topic(session_id).await?;
-    let warmth = warmth_stream(&topic);
+) -> Option<SessionSseStream> {
     let frames = follow_topic(
         topic,
         state_history(state),
@@ -894,10 +890,13 @@ pub(crate) async fn topic_event_stream(
         policy,
     )
     .await?;
-    Some(TopicStreams {
-        timeline: Box::pin(frames.map(Frame::into_event)),
-        warmth,
-    })
+    Some(Box::pin(frames.map(Frame::into_event)))
+}
+
+/// The `cache_warmth` frames of `topic` (HHP-M4 F7: from the topic, not from
+/// the tracker's channel every stream would otherwise filter).
+pub(crate) fn topic_warmth(topic: &ActiveSession) -> SessionSseStream {
+    warmth_stream(topic)
 }
 
 /// The `cache_warmth` frames of `topic`: every later change of its

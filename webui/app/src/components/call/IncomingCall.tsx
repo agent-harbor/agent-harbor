@@ -26,8 +26,7 @@ export interface IncomingCallProps {
   textMe: () => void;
 }
 
-const button =
-  'rounded-md px-3 py-2 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-offset-1';
+const button = 'rounded-md px-3 py-2 text-sm font-semibold focus:outline-none focus-ring';
 
 export function IncomingCall(props: IncomingCallProps) {
   const urgent = () => props.kind === 'urgent';

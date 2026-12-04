@@ -27,7 +27,7 @@ describe('test_rest_client_extras_management', () => {
       fetch: fetchMock as typeof fetch,
     });
 
-    const response = await client.listExtras();
+    const response = await client.listExtensions();
 
     expect(response).toEqual(listResponse);
     expect(fetchMock).toHaveBeenCalledWith(
