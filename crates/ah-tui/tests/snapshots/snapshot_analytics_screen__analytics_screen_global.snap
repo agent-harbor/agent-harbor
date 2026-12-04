@@ -7,8 +7,8 @@ expression: buffer_text(&render(&vm))
 │                                                                              │
 │Halts prevented                                                               │
 │total               3                                                         │
-│  manager           1                                                         │
-│  proxy             2                                                         │
+│  manager.continue  1                                                         │
+│  proxy.rate_limit  2                                                         │
 │                                                                              │
 │Agent wait time                                                               │
 │total               1500 ms                                                   │

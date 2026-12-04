@@ -47,8 +47,8 @@
 //!    the next settle the re-read screen is checked with
 //!    [`QuestionDriver::confirm_landed`].
 //! 6. **Resume** — on confirmation the pipe emits `SessionResumed{deliverer}`
-//!    (a Manager release counts as one `manager_resume` prevented halt) and
-//!    un-parks so the SAME real agent continues.
+//!    (a Manager release counts as one prevented halt, in the `manager.continue`
+//!    leaf) and un-parks so the SAME real agent continues.
 //!
 //! # The other screen: a safety prompt
 //!
@@ -1074,15 +1074,18 @@ impl RecorderQuestionPipe {
     }
 }
 
-/// The `stall_type` an accepted safety prompt is counted under in the
-/// anti-halting prevented-halts source.
-///
-/// The prevented-halts derivation buckets `AntiHaltingResumeConfirmed` under
-/// `kind=anti_halting` and keeps this string as the breakdown dimension
-/// (`ah_analytics::prevented_halts`), so an accepted safety prompt is counted
-/// in the source `specs/Agent-Safety-Prompts.md` names while staying
-/// distinguishable from the monitor's own interactive-stall recoveries.
-const SAFETY_PROMPT_STALL_TYPE: &str = "safety_prompt";
+// The `stall_type` an accepted safety prompt is recorded with on its
+// `AntiHaltingResumeConfirmed`.
+//
+// It is the prevented-halts derivation's own constant
+// (`ah_analytics::prevented_halts::leaf::SAFETY_PROMPT_STALL_TYPE`), which
+// classifies the event into the `safety.prompt` leaf
+// (`specs/Prevented-Halts-Metric.md` § "Leaf counters and their names"). The
+// derivation dedups it in the anti-halting source, the one
+// `specs/Agent-Safety-Prompts.md` names, while keeping it apart from the
+// monitor's own interactive-stall recoveries. One definition, so the producer
+// and the classifier cannot disagree.
+use ah_analytics::prevented_halts::leaf::SAFETY_PROMPT_STALL_TYPE;
 
 /// What the gate needs to know about a recognized safety prompt.
 ///
@@ -1545,9 +1548,12 @@ mod tests {
                         // Manager from a question's text.
                         assert_eq!(resumed.deliverer, SessionDeliverer::System, "{label}");
                         assert_eq!(
-                            String::from_utf8_lossy(&prevented.stall_type),
-                            "safety_prompt",
-                            "{label}: counted in the anti-halting prevented-halts source"
+                            ah_analytics::PreventedHaltsDerivation::leaf_of(
+                                &SessionEvent::AntiHaltingResumeConfirmed(prevented.clone())
+                            )
+                            .map(|leaf| leaf.key),
+                            Some(ah_analytics::prevented_halts::leaf::SAFETY_PROMPT),
+                            "{label}: counted in the safety.prompt leaf"
                         );
                         assert!(
                             String::from_utf8_lossy(&prevented.intervention_id)

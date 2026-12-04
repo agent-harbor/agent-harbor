@@ -219,7 +219,12 @@ mod tests {
     fn seeded_rollup() -> AnalyticsStore {
         let mut store = AnalyticsStore::new();
         let s1 = Scope::Session("s1".into());
-        store.add_counter(s1.clone(), Metric::PreventedHalt, "kind=proxy", 2);
+        store.add_counter(
+            s1.clone(),
+            Metric::PreventedHalt,
+            "leaf=proxy.rate_limit",
+            2,
+        );
         store.add_counter(s1.clone(), Metric::Tokens, "input", 500);
         store.add_counter(Scope::Session("s2".into()), Metric::Tokens, "input", 300);
         occupancy(&mut store, "s1", "implementation", 10, 0.2);

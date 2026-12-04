@@ -32,7 +32,7 @@ use codex_proxy_record::*;
 
 use ah_analytics::{
     AnalyticsStore, Metric, MetricProcessor, PreventedHaltsDerivation, Scope, SessionContext,
-    prevented_halts::kind,
+    prevented_halts::leaf,
 };
 use ah_rest_api_contract::types::SessionEvent;
 
@@ -76,7 +76,10 @@ fn absorbed_events(events: &[SessionEvent]) -> Vec<(String, u32)> {
         .collect()
 }
 
-/// The prevented-halts metric of `events`, per `kind`.
+/// The prevented-halts metric of `events`: the `proxy.rate_limit` leaf and
+/// the total. The absorbed-hold event does not yet record that the hold was an
+/// overload (Session-Analytics M7 D2), so the derivation counts it under the
+/// leaf the event proves, `proxy.rate_limit`.
 fn prevented_halts(session: &str, events: &[SessionEvent]) -> (u64, u64) {
     let mut processor = MetricProcessor::empty();
     processor.register(Box::new(PreventedHaltsDerivation::new()));
@@ -86,7 +89,7 @@ fn prevented_halts(session: &str, events: &[SessionEvent]) -> (u64, u64) {
     let rate_limit = store.counter(
         &scope,
         &Metric::PreventedHalt,
-        &format!("kind={}", kind::PROXY_RATE_LIMIT),
+        &leaf::counter_bucket(leaf::PROXY_RATE_LIMIT),
     );
     let total = store
         .counters()

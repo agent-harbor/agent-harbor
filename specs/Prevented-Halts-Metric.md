@@ -337,6 +337,25 @@ catch-up / hydration path (`crates/ah-tui/src/view_model/hydration.rs`) feeds th
 conversion and the same view models as a live session, and a recording opened directly with
 `ah replay` is folded by the replaying process itself.
 
+### The leaves (PHM-AREQ2) — _classification implemented, 2026-12-04_
+
+`PreventedHaltsDerivation::episode_of` puts every counted episode in exactly one leaf, read
+from the one table in code, `ah_analytics::prevented_halts::leaf` (`LEAVES`, `GROUPS`,
+`STUCK_COMMANDS_NOTE`), which a test checks against the table in
+[Leaf counters and their names](#leaf-counters-and-their-names). The store's `PreventedHalt`
+counter is keyed `leaf=<key>` and `ah.prevented_halts.count` carries the key as
+`ah.prevented_halts.leaf`. The dedup is unchanged: its namespace is still the Counted-Events
+row, so a safety prompt and a diagnosed stall share the anti-halting key space. The published
+level does not carry the leaves yet.
+
+Two recording gaps remain, each counted under the leaf the event proves:
+
+- `ProxyRateLimitAbsorbed` does not record whether the held answer was a rate limit or an
+  overload, so every absorbed hold counts as `proxy.rate_limit`; `proxy.overload` stays zero.
+- `SessionResumed { deliverer = Manager }` does not record whether the Manager answered a
+  blocked question or followed a turn end, so every Manager continuation counts as
+  `manager.continue`; `manager.answer` stays zero.
+
 Per source:
 
 - **Credential rotation** — _closest to ready._ The proxy already constructs a

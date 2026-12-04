@@ -38,8 +38,10 @@ describe('test_analytics_views_viewmodel', () => {
       scope: 'session',
       scopeId: 's1',
       counters: [
-        { metric: 'prevented_halt', bucket: 'kind=proxy', value: 2 },
-        { metric: 'prevented_halt', bucket: 'kind=manager', value: 1 },
+        { metric: 'prevented_halt', bucket: 'leaf=proxy.rate_limit', value: 2 },
+        { metric: 'prevented_halt', bucket: 'leaf=manager.continue', value: 1 },
+        // A row persisted before the counter was keyed by leaf.
+        { metric: 'prevented_halt', bucket: 'kind=anti_halting', value: 4 },
         { metric: 'tokens', bucket: 'input', value: 500 },
         { metric: 'tokens', bucket: 'output', value: 120 },
         { metric: 'model_requests', bucket: 'model=claude-opus', value: 3 },
@@ -69,11 +71,12 @@ describe('test_analytics_views_viewmodel', () => {
     const view = buildAnalyticsView(rollup);
 
     expect(view.scope).toBe('session');
-    expect(view.preventedHalts.total).toBe(3);
-    // Sorted by kind.
-    expect(view.preventedHalts.byKind).toEqual([
-      { label: 'manager', value: 1 },
-      { label: 'proxy', value: 2 },
+    expect(view.preventedHalts.total).toBe(7);
+    // Sorted by leaf key; the legacy row keeps its old kind label.
+    expect(view.preventedHalts.byLeaf).toEqual([
+      { label: 'anti_halting', value: 4 },
+      { label: 'manager.continue', value: 1 },
+      { label: 'proxy.rate_limit', value: 2 },
     ]);
     expect(view.tokens).toEqual({ input: 500, output: 120, cached: 0, total: 620 });
     expect(view.models).toEqual([{ label: 'claude-opus', value: 3 }]);

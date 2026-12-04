@@ -143,9 +143,13 @@ impl SessionMetricsBridge {
 
     /// Observe one recorded event: a prevented-halt episode increments
     /// `ah.prevented_halts.count` (once per dedup key) and an `LlmRequest`
-    /// records its tokens and cost. Returns the `ah.recovery.source` of a
-    /// newly counted prevented halt.
-    pub fn observe(&self, event: &SessionEvent) -> Option<&'static str> {
+    /// records its tokens and cost. Returns the leaf of a newly counted
+    /// prevented halt (its `ah.prevented_halts.leaf`; its `ah.recovery.source`
+    /// is [`crate::prevented_halts::recovery_source`] of it).
+    pub fn observe(
+        &self,
+        event: &SessionEvent,
+    ) -> Option<&'static crate::prevented_halts::leaf::Leaf> {
         self.observe_in(event, None)
     }
 
@@ -157,7 +161,7 @@ impl SessionMetricsBridge {
         &self,
         event: &SessionEvent,
         context: Option<&ah_otel::TraceContext>,
-    ) -> Option<&'static str> {
+    ) -> Option<&'static crate::prevented_halts::leaf::Leaf> {
         if let SessionEvent::LlmRequest(request) = event {
             self.observe_llm_request(request, context);
         }

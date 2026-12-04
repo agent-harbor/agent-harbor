@@ -74,7 +74,7 @@ impl Scope {
 /// The set of generic metrics the M0 foundation collects. The prevented-halts
 /// metric (M1) is intentionally *not* an enum variant of its own here beyond a
 /// generic counter kind: it is a derivation the processor writes as
-/// [`Metric::PreventedHalt`] counters keyed by source `kind`, so M1 plugs in
+/// [`Metric::PreventedHalt`] counters keyed by leaf (`leaf=<key>`), so M1 plugs in
 /// without a schema change (see `crates/ah-analytics/src/processor.rs`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Metric {
@@ -162,7 +162,7 @@ impl Metric {
 pub struct Counter {
     pub scope: Scope,
     pub metric: Metric,
-    /// Free-form dimension bucket, e.g. `model=claude-opus` or `kind=proxy`.
+    /// Free-form dimension bucket, e.g. `model=claude-opus` or `leaf=proxy.rotation`.
     /// Empty string when the metric has no dimension.
     pub bucket: String,
     pub value: u64,

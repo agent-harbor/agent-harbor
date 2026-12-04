@@ -19,7 +19,7 @@
 //!   real processor + dedup. Only the LLM/network boundary would be mocked in a
 //!   live path; here the emission code runs for real and no network is touched.
 
-use ah_analytics::prevented_halts::kind;
+use ah_analytics::prevented_halts::leaf;
 use ah_analytics::{
     AnalyticsStore, Metric, MetricProcessor, PreventedHaltsDerivation, Scope, SessionContext,
 };
@@ -33,11 +33,11 @@ fn prevented_halts_processor() -> MetricProcessor {
     processor
 }
 
-fn count(store: &AnalyticsStore, session: &str, kind: &str) -> u64 {
+fn count(store: &AnalyticsStore, session: &str, leaf_key: &str) -> u64 {
     store.counter(
         &Scope::Session(session.to_string()),
         &Metric::PreventedHalt,
-        &format!("kind={kind}"),
+        &leaf::counter_bucket(leaf_key),
     )
 }
 
@@ -97,11 +97,11 @@ fn test_prevented_halts_counting_rule() {
     processor.process(&ctx, &events, &mut store);
 
     // Each qualifying source counted exactly once.
-    assert_eq!(count(&store, "sess-rule", kind::PROXY_ROTATION), 1);
-    assert_eq!(count(&store, "sess-rule", kind::PROXY_RATE_LIMIT), 1);
-    assert_eq!(count(&store, "sess-rule", kind::DISPATCHER_RESTART), 1);
-    assert_eq!(count(&store, "sess-rule", kind::ANTI_HALTING), 1);
-    assert_eq!(count(&store, "sess-rule", kind::MANAGER_RESUME), 1);
+    assert_eq!(count(&store, "sess-rule", leaf::PROXY_ROTATION), 1);
+    assert_eq!(count(&store, "sess-rule", leaf::PROXY_RATE_LIMIT), 1);
+    assert_eq!(count(&store, "sess-rule", leaf::LOOP_DISPATCHER_RESTART), 1);
+    assert_eq!(count(&store, "sess-rule", leaf::STALL_INTERACTIVE), 1);
+    assert_eq!(count(&store, "sess-rule", leaf::MANAGER_CONTINUE), 1);
 
     // Exactly five prevented halts total — no non-qualifying event leaked in.
     assert_eq!(total_prevented_halts(&store, "sess-rule"), 5);
@@ -139,10 +139,13 @@ fn test_prevented_halts_idempotent_episode() {
     let mut store = AnalyticsStore::new();
     processor.process(&ctx, &events, &mut store);
 
-    assert_eq!(count(&store, "sess-dedup", kind::PROXY_RATE_LIMIT), 1);
-    assert_eq!(count(&store, "sess-dedup", kind::PROXY_ROTATION), 1);
-    assert_eq!(count(&store, "sess-dedup", kind::DISPATCHER_RESTART), 1);
-    assert_eq!(count(&store, "sess-dedup", kind::ANTI_HALTING), 1);
+    assert_eq!(count(&store, "sess-dedup", leaf::PROXY_RATE_LIMIT), 1);
+    assert_eq!(count(&store, "sess-dedup", leaf::PROXY_ROTATION), 1);
+    assert_eq!(
+        count(&store, "sess-dedup", leaf::LOOP_DISPATCHER_RESTART),
+        1
+    );
+    assert_eq!(count(&store, "sess-dedup", leaf::STALL_DEADLOCK), 1);
     assert_eq!(total_prevented_halts(&store, "sess-dedup"), 4);
 
     // But a genuinely distinct episode (different dedup key) does count again:
@@ -153,10 +156,13 @@ fn test_prevented_halts_idempotent_episode() {
         SessionEvent::proxy_credential_rotated("req-B", "anthropic", "acct-y", 401, 12),
     ];
     processor.process(&ctx, &more, &mut store);
-    assert_eq!(count(&store, "sess-dedup", kind::PROXY_RATE_LIMIT), 2);
-    assert_eq!(count(&store, "sess-dedup", kind::DISPATCHER_RESTART), 2);
+    assert_eq!(count(&store, "sess-dedup", leaf::PROXY_RATE_LIMIT), 2);
+    assert_eq!(
+        count(&store, "sess-dedup", leaf::LOOP_DISPATCHER_RESTART),
+        2
+    );
     // Same request but a different target account is a new rotation episode.
-    assert_eq!(count(&store, "sess-dedup", kind::PROXY_ROTATION), 2);
+    assert_eq!(count(&store, "sess-dedup", leaf::PROXY_ROTATION), 2);
 }
 
 // ===========================================================================
@@ -230,27 +236,27 @@ fn e2e_prevented_halts_counted_per_source() {
 
     // Each of the five sources contributes exactly one count.
     assert_eq!(
-        count(&store, session_id, kind::PROXY_ROTATION),
+        count(&store, session_id, leaf::PROXY_ROTATION),
         1,
         "proxy rotation"
     );
     assert_eq!(
-        count(&store, session_id, kind::PROXY_RATE_LIMIT),
+        count(&store, session_id, leaf::PROXY_RATE_LIMIT),
         1,
         "proxy rate-limit"
     );
     assert_eq!(
-        count(&store, session_id, kind::DISPATCHER_RESTART),
+        count(&store, session_id, leaf::LOOP_DISPATCHER_RESTART),
         1,
         "dispatcher restart"
     );
     assert_eq!(
-        count(&store, session_id, kind::ANTI_HALTING),
+        count(&store, session_id, leaf::STALL_BUSY_LOOP),
         1,
         "anti-halting"
     );
     assert_eq!(
-        count(&store, session_id, kind::MANAGER_RESUME),
+        count(&store, session_id, leaf::MANAGER_CONTINUE),
         1,
         "manager resume"
     );
@@ -293,14 +299,14 @@ fn test_manager_continuation_counted_once() {
     processor.process(&ctx, &events, &mut store);
 
     // Two distinct Manager continuations ⇒ two prevented halts.
-    assert_eq!(count(&store, "sess-mgr-cont", kind::MANAGER_RESUME), 2);
+    assert_eq!(count(&store, "sess-mgr-cont", leaf::MANAGER_CONTINUE), 2);
     assert_eq!(total_prevented_halts(&store, "sess-mgr-cont"), 2);
 
     // Re-processing the SAME stream on the same derivation must NOT double count
     // — each `(session_id, resume_seq)` episode is counted exactly once.
     processor.process(&ctx, &events, &mut store);
     assert_eq!(
-        count(&store, "sess-mgr-cont", kind::MANAGER_RESUME),
+        count(&store, "sess-mgr-cont", leaf::MANAGER_CONTINUE),
         2,
         "replaying the same Manager continuations must not re-count them"
     );
@@ -339,10 +345,13 @@ fn test_turn_end_steer_counted_as_prevented_halt() {
     processor.process(&ctx, &events, &mut store);
 
     // The Manager turn-end steer counted exactly once …
-    assert_eq!(count(&store, "sess-steer", kind::MANAGER_RESUME), 1);
+    assert_eq!(count(&store, "sess-steer", leaf::MANAGER_CONTINUE), 1);
     // … and the automatic System continuation did NOT count (no manager_resume,
     // no dispatcher_restart event was produced for it here).
-    assert_eq!(count(&store, "sess-steer", kind::DISPATCHER_RESTART), 0);
+    assert_eq!(
+        count(&store, "sess-steer", leaf::LOOP_DISPATCHER_RESTART),
+        0
+    );
     assert_eq!(total_prevented_halts(&store, "sess-steer"), 1);
 }
 

@@ -372,7 +372,7 @@ The recorder (`ah agent record`) emits three span kinds through its session's
   (or an unknown deliverer) after a park closes the turn at the park and opens the
   next one. The last turn ends at session end (at its park, if parked). A prevented
   halt counted during a turn adds an `ah.anti_halting.recovery_confirmed` event with
-  `ah.recovery.source`.
+  `ah.prevented_halts.leaf` and `ah.recovery.source`.
 - **`ah.command_exec`**: one of the agent's commands — a command-string shell the
   agent starts, as the Anti-Halting Monitor defines a command and the shim
   snapshot trigger selects it (`specs/AHR-Event-Fusion.md` § "How the shim
@@ -453,16 +453,16 @@ when the recording ends, on every exit path.
 `crates/ah-analytics` and `crates/llm-api-proxy` export the following OTel metrics
 over OTLP (and optional Prometheus `/metrics` scrape on the daemon/server):
 
-| Metric Name                        | Instrument  | Unit         | Attributes                                                                                                                                                                             |
-| ---------------------------------- | ----------- | ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `gen_ai.client.token.usage`        | `Histogram` | `{token}`    | `gen_ai.system`, `gen_ai.request.model`, `gen_ai.token.type` (`input`, `output`, `cache_read`, `cache_write_5m`, `cache_write_1h`, `cache_write_default`), `ah.role`, `ah.campaign_id` |
-| `gen_ai.client.operation.duration` | `Histogram` | `s`          | `gen_ai.system`, `gen_ai.request.model`, `ah.wait_phase` (`model`, `proxy_credential`, `proxy_rate_limit`)                                                                             |
-| `ah.llm.cost.usd`                  | `Counter`   | `USD`        | `gen_ai.system`, `gen_ai.request.model`, `ah.role`, `ah.campaign_id`, `ah.team_id`                                                                                                     |
-| `ah.prevented_halts.count`         | `Counter`   | `{recovery}` | `ah.recovery.source` (`proxy_credential_rotation`, `proxy_rate_limit_absorb`, `anti_halting_resume`, `dispatcher_restart`, `manager_reply`), `ah.role`                                 |
-| `ah.spend.budget.utilization`      | `Gauge`     | `1` (ratio)  | `ah.spend.scope`, `ah.spend.window`, `ah.spend.unit`                                                                                                                                   |
-| `ah.session.cpu.utilization`       | `Gauge`     | `1`          | `ah.session_id`, `ah.role`, `ah.sandbox_type`                                                                                                                                          |
-| `ah.session.io.bytes`              | `Counter`   | `By`         | `ah.session_id`, `ah.io.direction` (`read`, `write`)                                                                                                                                   |
-| `ah.otel.exporter.dropped_items`   | `Counter`   | `{item}`     | `ah.otel.signal` (`spans`, `metrics`), `ah.otel.reason` (`queue_full`, `timeout`, `upstream_error`, `rejected`)                                                                        |
+| Metric Name                        | Instrument  | Unit         | Attributes                                                                                                                                                                                                                |
+| ---------------------------------- | ----------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `gen_ai.client.token.usage`        | `Histogram` | `{token}`    | `gen_ai.system`, `gen_ai.request.model`, `gen_ai.token.type` (`input`, `output`, `cache_read`, `cache_write_5m`, `cache_write_1h`, `cache_write_default`), `ah.role`, `ah.campaign_id`                                    |
+| `gen_ai.client.operation.duration` | `Histogram` | `s`          | `gen_ai.system`, `gen_ai.request.model`, `ah.wait_phase` (`model`, `proxy_credential`, `proxy_rate_limit`)                                                                                                                |
+| `ah.llm.cost.usd`                  | `Counter`   | `USD`        | `gen_ai.system`, `gen_ai.request.model`, `ah.role`, `ah.campaign_id`, `ah.team_id`                                                                                                                                        |
+| `ah.prevented_halts.count`         | `Counter`   | `{recovery}` | `ah.prevented_halts.leaf` (the leaf key), `ah.recovery.source` (`proxy_credential_rotation`, `proxy_rate_limit_absorb`, `proxy_overload_resume`, `anti_halting_resume`, `dispatcher_restart`, `manager_reply`), `ah.role` |
+| `ah.spend.budget.utilization`      | `Gauge`     | `1` (ratio)  | `ah.spend.scope`, `ah.spend.window`, `ah.spend.unit`                                                                                                                                                                      |
+| `ah.session.cpu.utilization`       | `Gauge`     | `1`          | `ah.session_id`, `ah.role`, `ah.sandbox_type`                                                                                                                                                                             |
+| `ah.session.io.bytes`              | `Counter`   | `By`         | `ah.session_id`, `ah.io.direction` (`read`, `write`)                                                                                                                                                                      |
+| `ah.otel.exporter.dropped_items`   | `Counter`   | `{item}`     | `ah.otel.signal` (`spans`, `metrics`), `ah.otel.reason` (`queue_full`, `timeout`, `upstream_error`, `rejected`)                                                                                                           |
 
 How the metrics are derived (`crates/ah-analytics/src/otel.rs`,
 `SessionMetricsBridge`, behind the crate's optional `otel` feature — which the
@@ -482,10 +482,18 @@ records):
 - `ah.prevented_halts.count` counts the episodes `PreventedHaltsDerivation` counts —
   each dedup key of the [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)
   Counted-Events table once, through the same `first_sighting` rule the Analytics
-  store uses — with `ah.recovery.source` mapped from the derivation's source kind
-  (`proxy_rotation` → `proxy_credential_rotation`, `proxy_rate_limit` →
-  `proxy_rate_limit_absorb`, `anti_halting` → `anti_halting_resume`,
-  `dispatcher_restart`, `manager_resume` → `manager_reply`) and `ah.role` when known.
+  store uses — in the leaf the store counts it in: `ah.prevented_halts.leaf` is the
+  leaf key of [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md) § "Leaf
+  counters and their names" (`proxy.rate_limit`, `stall.deadlock`, …), the same key
+  the store's `PreventedHalt` counter is keyed by. `ah.recovery.source` stays beside
+  it as the leaf's coarse source, so a dashboard grouping by source keeps working:
+  `proxy.rotation` → `proxy_credential_rotation`; `proxy.rate_limit` and
+  `proxy.overload` → `proxy_rate_limit_absorb`; `proxy.overload_resume` →
+  `proxy_overload_resume` (once that leaf is counted); `loop.dispatcher_restart` →
+  `dispatcher_restart`; `manager.answer` and `manager.continue` → `manager_reply`;
+  every `stall.*` leaf and `safety.prompt` → `anti_halting_resume`
+  (`recovery_source` in `crates/ah-analytics/src/prevented_halts.rs`). `ah.role` is
+  added when known.
   The same count is the session span's `ah.anti_halting.recoveries`.
 - `gen_ai.client.token.usage` records each `LlmRequest`'s tokens per type from the
   dialect-independent split the token derivation stores

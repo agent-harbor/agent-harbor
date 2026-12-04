@@ -495,18 +495,26 @@ impl RecorderTelemetry {
             return;
         }
         let turn = state.trace.turn(state.turn.index);
-        if let Some(source) = state
+        if let Some(leaf) = state
             .metrics
             .as_ref()
             .and_then(|metrics| metrics.observe_in(event, Some(&turn)))
         {
             if let Some(span) = state.turn.span.as_mut() {
+                // The same two attributes the `ah.prevented_halts.count` point
+                // carries: the leaf it was counted in and that leaf's source.
                 span.add_event(
                     EVENT_RECOVERY_CONFIRMED,
-                    vec![ah_otel::Attribute::new(
-                        ah_analytics::prevented_halts::ATTR_RECOVERY_SOURCE,
-                        source,
-                    )],
+                    vec![
+                        ah_otel::Attribute::new(
+                            ah_analytics::prevented_halts::ATTR_PREVENTED_HALTS_LEAF,
+                            leaf.key,
+                        ),
+                        ah_otel::Attribute::new(
+                            ah_analytics::prevented_halts::ATTR_RECOVERY_SOURCE,
+                            ah_analytics::prevented_halts::recovery_source(leaf),
+                        ),
+                    ],
                 );
             }
         }

@@ -16,7 +16,8 @@
 //!    key" column of the Prevented-Halts-Metric.md Counted-Events table), so one
 //!    episode counts once no matter how many internal retries it took, and
 //! 3. **counts** the deduped episodes as [`Metric::PreventedHalt`] counters
-//!    keyed by source `kind`.
+//!    keyed by **leaf** (M7 D1, PHM-AREQ2): the most specific cause the event
+//!    tells apart, from the one table in [`leaf`].
 //!
 //! Registered on the processor exactly like any other metric — no processor
 //! change — via [`crate::processor::MetricProcessor::register`]. The seam is the
@@ -36,9 +37,17 @@ use ah_rest_api_contract::{SessionDeliverer, SessionEvent};
 use std::collections::HashSet;
 use std::sync::Mutex;
 
-/// Source `kind` dimension values written on the `PreventedHalt` counter. These
-/// are the per-source breakdown labels the Analytics views bucket by.
-pub mod kind {
+/// The source of a counted episode: one row of the
+/// `specs/Prevented-Halts-Metric.md` § "Counted Events" table, and the
+/// **namespace of its dedup key**.
+///
+/// These were the store counter's `kind=` dimension until M7 D1 keyed the
+/// counter by [`leaf`]. They stay because the dedup rule is defined per source
+/// (each row has its own dedup key), and keeping the namespace exactly as it
+/// was keeps the dedup exactly as it was: a safety prompt and a diagnosed
+/// stall share one row's key space (`(session_id, intervention_id)`) even
+/// though they land in different leaves.
+pub mod source {
     /// Credential rotation succeeded (proxy).
     pub const PROXY_ROTATION: &str = "proxy_rotation";
     /// Rate-limit / capacity throttle absorbed (proxy).
@@ -47,16 +56,303 @@ pub mod kind {
     pub const DISPATCHER_RESTART: &str = "dispatcher_restart";
     /// Session continued by the Manager (`SessionResumed{deliverer=Manager}`).
     pub const MANAGER_RESUME: &str = "manager_resume";
-    /// Anti-halting intervention resumed forward progress (resume-confirmed).
-    ///
-    /// Also the home of a safety prompt Agent Harbor accepted behind its gate:
-    /// the same `AntiHaltingResumeConfirmed` event, with
-    /// `stall_type = safety_prompt` naming the halt instead of a diagnosed
-    /// stall category (`specs/Agent-Safety-Prompts.md`,
-    /// `specs/Prevented-Halts-Metric.md` § "Counted Events"). It needs no
-    /// `kind` of its own: the halt prevented is the same kind of halt, and the
-    /// breakdown a reader wants is already carried on the event.
+    /// Anti-halting intervention resumed forward progress (resume-confirmed),
+    /// and the safety prompt accepted behind the gate, which is the same
+    /// `AntiHaltingResumeConfirmed` event with
+    /// [`super::leaf::SAFETY_PROMPT_STALL_TYPE`] as its `stall_type`
+    /// (`specs/Agent-Safety-Prompts.md`, `specs/Prevented-Halts-Metric.md`
+    /// § "Counted Events").
     pub const ANTI_HALTING: &str = "anti_halting";
+}
+
+/// The prevented-halts **leaves**: the one table of each leaf's key,
+/// user-facing name and group (`specs/Prevented-Halts-Metric.md` § "Leaf
+/// counters and their names", PHM-AREQ2).
+///
+/// Every surface that shows a leaf — the TUI, the WebUI (over the API), the
+/// analytics views and the developer tool — reads its name from here; nothing
+/// else spells one. The keys, names and their order are copied from the spec
+/// table, and `leaf_names_come_from_one_table`
+/// (`crates/ah-analytics/tests/prevented_halt_leaves.rs`) parses the spec and
+/// fails when the two differ. A new leaf is added to the spec table first,
+/// with its name, in the same change that makes the derivation count it.
+pub mod leaf {
+    /// One leaf: the most specific cause of a prevented halt that a recorded
+    /// event can tell apart.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct Leaf {
+        /// The stable key, `<source>.<cause>` (e.g. `stall.deadlock`). It is the
+        /// store counter's `leaf=` dimension and the OpenTelemetry
+        /// `ah.prevented_halts.leaf` attribute.
+        pub key: &'static str,
+        /// The one user-facing name (e.g. `Command deadlocked`).
+        pub name: &'static str,
+        /// The `<source>` part of the key: the [`LeafGroup`] the leaf belongs to,
+        /// when that source has a group (see [`group_of`]).
+        pub group: &'static str,
+    }
+
+    /// A group of very strongly related leaves: the leaves of one source.
+    ///
+    /// A surface heads a source's leaves with the group's name only when two or
+    /// more of that source's leaves are non-zero (§ "Leaf counters and their
+    /// names", rule "Groups"). The `safety` source has a single leaf, so it has
+    /// no group and is never headed.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct LeafGroup {
+        /// The source part of the member leaves' keys (e.g. `stall`).
+        pub key: &'static str,
+        /// The group's user-facing name (e.g. `Stuck commands`).
+        pub name: &'static str,
+        /// One line shown under the group saying what Agent Harbor did, when
+        /// the spec gives the group one.
+        pub note: Option<&'static str>,
+    }
+
+    /// Group key of the LLM API proxy's leaves.
+    pub const GROUP_PROXY: &str = "proxy";
+    /// Group key of the long-horizon loop driver's leaves.
+    pub const GROUP_LOOP: &str = "loop";
+    /// Group key of the Manager's leaves.
+    pub const GROUP_MANAGER: &str = "manager";
+    /// Group key of the anti-halting subsystem's diagnosed stalls.
+    pub const GROUP_STALL: &str = "stall";
+    /// Source key of the safety-prompt gate (a single leaf, no group).
+    pub const SOURCE_SAFETY: &str = "safety";
+
+    /// Rate-limit absorbed, for a 429 or a provider's rate-limit answer.
+    pub const PROXY_RATE_LIMIT: &str = "proxy.rate_limit";
+    /// Rate-limit absorbed, for a capacity or overload answer.
+    pub const PROXY_OVERLOAD: &str = "proxy.overload";
+    /// Credential rotation succeeded.
+    pub const PROXY_ROTATION: &str = "proxy.rotation";
+    /// The overload resume of Halt-Discovery HD-AREQ6, once it is counted.
+    /// Nothing counts it yet: another campaign adds that source.
+    pub const PROXY_OVERLOAD_RESUME: &str = "proxy.overload_resume";
+    /// Dispatcher restarted.
+    pub const LOOP_DISPATCHER_RESTART: &str = "loop.dispatcher_restart";
+    /// The Manager answered a question the session was blocked on.
+    pub const MANAGER_ANSWER: &str = "manager.answer";
+    /// The Manager continued the session after the agent ended its turn.
+    pub const MANAGER_CONTINUE: &str = "manager.continue";
+    /// `stall_type = interactive`.
+    pub const STALL_INTERACTIVE: &str = "stall.interactive";
+    /// `stall_type = deadlock`.
+    pub const STALL_DEADLOCK: &str = "stall.deadlock";
+    /// `stall_type = network`.
+    pub const STALL_NETWORK: &str = "stall.network";
+    /// `stall_type = waiting_for_event`.
+    pub const STALL_WAITING_FOR_EVENT: &str = "stall.waiting_for_event";
+    /// `stall_type = file_io`.
+    pub const STALL_FILE_IO: &str = "stall.file_io";
+    /// `stall_type = resource_wait`.
+    pub const STALL_RESOURCE_WAIT: &str = "stall.resource_wait";
+    /// `stall_type = busy_loop`.
+    pub const STALL_BUSY_LOOP: &str = "stall.busy_loop";
+    /// `stall_type = unknown`, or a stall type this table does not name.
+    pub const STALL_UNKNOWN: &str = "stall.unknown";
+    /// A safety prompt accepted behind the gate.
+    pub const SAFETY_PROMPT: &str = "safety.prompt";
+
+    /// The `stall_type` the safety-prompt gate records on its
+    /// `AntiHaltingResumeConfirmed` (`specs/Agent-Safety-Prompts.md`). The
+    /// recorder's question pipe (`crates/ah-tui/src/native_tui_question_pipe.rs`)
+    /// writes it from this constant, so the producer and this classifier
+    /// cannot disagree.
+    pub const SAFETY_PROMPT_STALL_TYPE: &str = "safety_prompt";
+
+    /// The line under "Stuck commands" saying what Agent Harbor did (§ "Leaf
+    /// counters and their names", rule "Groups").
+    pub const STUCK_COMMANDS_NOTE: &str =
+        "Agent Harbor told the agent what the command was stuck on, and the agent got going again.";
+
+    /// The store counter dimension that carries the leaf key
+    /// (`leaf=<key>` on [`crate::Metric::PreventedHalt`]).
+    pub const DIMENSION: &str = "leaf";
+
+    /// Every leaf, in the spec table's order — the order a surface lists them.
+    pub const LEAVES: &[Leaf] = &[
+        leaf(PROXY_RATE_LIMIT, "Rate limit waited out", GROUP_PROXY),
+        leaf(PROXY_OVERLOAD, "Provider overload waited out", GROUP_PROXY),
+        leaf(PROXY_ROTATION, "Switched to another account", GROUP_PROXY),
+        leaf(
+            PROXY_OVERLOAD_RESUME,
+            "Resumed after a provider outage",
+            GROUP_PROXY,
+        ),
+        leaf(LOOP_DISPATCHER_RESTART, "Work loop restarted", GROUP_LOOP),
+        leaf(
+            MANAGER_ANSWER,
+            "Question answered by the Manager",
+            GROUP_MANAGER,
+        ),
+        leaf(MANAGER_CONTINUE, "Continued by the Manager", GROUP_MANAGER),
+        leaf(STALL_INTERACTIVE, "Command stuck on a prompt", GROUP_STALL),
+        leaf(STALL_DEADLOCK, "Command deadlocked", GROUP_STALL),
+        leaf(STALL_NETWORK, "Command stuck on the network", GROUP_STALL),
+        leaf(
+            STALL_WAITING_FOR_EVENT,
+            "Command waiting for an event that never came",
+            GROUP_STALL,
+        ),
+        leaf(STALL_FILE_IO, "Command stuck on disk I/O", GROUP_STALL),
+        leaf(
+            STALL_RESOURCE_WAIT,
+            "Command waiting on a resource",
+            GROUP_STALL,
+        ),
+        leaf(STALL_BUSY_LOOP, "Command spinning in a loop", GROUP_STALL),
+        leaf(
+            STALL_UNKNOWN,
+            "Command stalled (cause unknown)",
+            GROUP_STALL,
+        ),
+        leaf(SAFETY_PROMPT, "Safety prompt answered", SOURCE_SAFETY),
+    ];
+
+    /// The groups, in the spec's order.
+    pub const GROUPS: &[LeafGroup] = &[
+        LeafGroup {
+            key: GROUP_PROXY,
+            name: "LLM provider",
+            note: None,
+        },
+        LeafGroup {
+            key: GROUP_LOOP,
+            name: "Work loop",
+            note: None,
+        },
+        LeafGroup {
+            key: GROUP_MANAGER,
+            name: "Manager",
+            note: None,
+        },
+        LeafGroup {
+            key: GROUP_STALL,
+            name: "Stuck commands",
+            note: Some(STUCK_COMMANDS_NOTE),
+        },
+    ];
+
+    const fn leaf(key: &'static str, name: &'static str, group: &'static str) -> Leaf {
+        Leaf { key, name, group }
+    }
+
+    /// The leaf with `key`, or `None` for a key the table does not hold.
+    pub fn find(key: &str) -> Option<&'static Leaf> {
+        LEAVES.iter().find(|l| l.key == key)
+    }
+
+    /// The user-facing name of the leaf with `key`.
+    pub fn name_of(key: &str) -> Option<&'static str> {
+        find(key).map(|l| l.name)
+    }
+
+    /// The group the leaf with `key` belongs to; `None` for an unknown key and
+    /// for a leaf whose source has no group (`safety.prompt`).
+    pub fn group_of(key: &str) -> Option<&'static LeafGroup> {
+        let leaf = find(key)?;
+        GROUPS.iter().find(|g| g.key == leaf.group)
+    }
+
+    /// The position of the leaf with `key` in [`LEAVES`] — the order a surface
+    /// lists leaves in.
+    pub fn order_of(key: &str) -> Option<usize> {
+        LEAVES.iter().position(|l| l.key == key)
+    }
+
+    /// The store counter bucket of the leaf with `key`: `leaf=<key>`.
+    pub fn counter_bucket(key: &str) -> String {
+        format!("{DIMENSION}={key}")
+    }
+
+    /// The leaf of an `AntiHaltingResumeConfirmed` with `stall_type`.
+    ///
+    /// The safety prompt's `stall_type` is `safety.prompt`; a diagnosed stall
+    /// is `stall.<stall_type>` (the anti-halting subsystem's `stall_type_for`
+    /// values, which the `stall.*` keys copy); any other value — one recorded
+    /// by a newer producer, or a free-form label — is `stall.unknown`, as the
+    /// table says, so the episode still counts in exactly one leaf.
+    pub fn for_stall_type(stall_type: &str) -> &'static Leaf {
+        if stall_type == SAFETY_PROMPT_STALL_TYPE {
+            return by_key(SAFETY_PROMPT);
+        }
+        LEAVES
+            .iter()
+            .filter(|l| l.group == GROUP_STALL)
+            .find(|l| l.key.strip_prefix("stall.") == Some(stall_type))
+            .unwrap_or_else(|| by_key(STALL_UNKNOWN))
+    }
+
+    /// A leaf this module itself names. The keys passed are the constants
+    /// above, all of which are rows of [`LEAVES`] (asserted by this module's
+    /// tests), so the lookup cannot miss; should the table ever lose one, the
+    /// first leaf is returned rather than panicking in a counting path.
+    pub(crate) fn by_key(key: &str) -> &'static Leaf {
+        find(key).unwrap_or(&LEAVES[0])
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn every_named_constant_is_a_row_and_keys_are_unique() {
+            for key in [
+                PROXY_RATE_LIMIT,
+                PROXY_OVERLOAD,
+                PROXY_ROTATION,
+                PROXY_OVERLOAD_RESUME,
+                LOOP_DISPATCHER_RESTART,
+                MANAGER_ANSWER,
+                MANAGER_CONTINUE,
+                STALL_INTERACTIVE,
+                STALL_DEADLOCK,
+                STALL_NETWORK,
+                STALL_WAITING_FOR_EVENT,
+                STALL_FILE_IO,
+                STALL_RESOURCE_WAIT,
+                STALL_BUSY_LOOP,
+                STALL_UNKNOWN,
+                SAFETY_PROMPT,
+            ] {
+                assert_eq!(by_key(key).key, key);
+            }
+            let mut keys: Vec<_> = LEAVES.iter().map(|l| l.key).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            assert_eq!(keys.len(), LEAVES.len(), "leaf keys are unique");
+        }
+
+        #[test]
+        fn lookups_read_the_table() {
+            assert_eq!(name_of(STALL_DEADLOCK), Some("Command deadlocked"));
+            assert_eq!(name_of("stall.nope"), None);
+            assert_eq!(
+                group_of(STALL_DEADLOCK).map(|g| g.name),
+                Some("Stuck commands")
+            );
+            assert_eq!(group_of(SAFETY_PROMPT), None);
+            assert_eq!(order_of(PROXY_RATE_LIMIT), Some(0));
+            assert_eq!(order_of(SAFETY_PROMPT), Some(LEAVES.len() - 1));
+            assert_eq!(counter_bucket(PROXY_ROTATION), "leaf=proxy.rotation");
+        }
+    }
+}
+
+/// One prevented-halt episode as [`PreventedHaltsDerivation::episode_of`]
+/// selects it from a recorded event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Episode {
+    /// The leaf it is counted in — exactly one.
+    pub leaf: &'static leaf::Leaf,
+    /// The Counted-Events row it was selected by ([`source`]), which is also
+    /// the namespace of [`Self::dedup_key`].
+    pub source: &'static str,
+    /// The episode's identity within the session and source (the "dedup key"
+    /// column of the Counted-Events table, without the session id, which
+    /// [`PreventedHaltsDerivation::first_sighting`] adds).
+    pub dedup_key: String,
 }
 
 /// The prevented-halts counting derivation.
@@ -69,8 +365,9 @@ pub mod kind {
 /// a fresh one per session-tier replay.
 #[derive(Default)]
 pub struct PreventedHaltsDerivation {
-    /// Seen dedup keys, `"kind\u{1f}k1\u{1f}k2…"`. A `PreventedHalt` counter is
-    /// incremented only the first time a key is seen.
+    /// Seen dedup keys, `"source\u{1f}session\u{1f}k1\u{1f}k2…"`. A
+    /// `PreventedHalt` counter is incremented only the first time a key is
+    /// seen.
     seen: Mutex<HashSet<String>>,
 }
 
@@ -80,47 +377,76 @@ impl PreventedHaltsDerivation {
         Self::default()
     }
 
-    /// The prevented-halt episode `event` reports, if it is one: the source
-    /// `kind` and the episode's identity within the session (the "dedup key"
-    /// column of the `specs/Prevented-Halts-Metric.md` Counted-Events table,
-    /// without the session id, which [`Self::first_sighting`] adds).
+    /// The leaf `event` would be counted in, if it is a prevented halt at all
+    /// (without consulting or updating any dedup state).
+    pub fn leaf_of(event: &SessionEvent) -> Option<&'static leaf::Leaf> {
+        Self::episode_of(event).map(|episode| episode.leaf)
+    }
+
+    /// The prevented-halt episode `event` reports, if it is one: its leaf, its
+    /// source row and its identity within the session.
     ///
     /// What does **not** count returns `None`: a non-Manager resume (a human
     /// answered a real halt, or a system continuation that is the
-    /// `dispatcher_restart` row when it applies), and every other event.
-    pub fn episode_of(event: &SessionEvent) -> Option<(&'static str, String)> {
-        match event {
+    /// `dispatcher_restart` row when it applies), and every other event —
+    /// including the derived `PreventedHalts` publication, so the published
+    /// level can never be recounted.
+    pub fn episode_of(event: &SessionEvent) -> Option<Episode> {
+        let (leaf_key, source_row, dedup_key) = match event {
             // Credential rotation succeeded — dedup
-            // `(session_id, upstream_request_id, account_rotated_to)`.
-            SessionEvent::ProxyCredentialRotated(e) => Some((
-                kind::PROXY_ROTATION,
+            // `(session_id, upstream_request_id, account_rotated_to)`. The
+            // event records no rotation reason that `proxy.rotation` could
+            // split by (M7 D2 checks whether the proxy can record one).
+            SessionEvent::ProxyCredentialRotated(e) => (
+                leaf::PROXY_ROTATION,
+                source::PROXY_ROTATION,
                 format!(
                     "{}\u{1f}{}",
                     String::from_utf8_lossy(&e.upstream_request_id),
                     String::from_utf8_lossy(&e.account_rotated_to),
                 ),
-            )),
+            ),
             // Rate-limit absorbed — dedup `(session_id, upstream_request_id)`;
             // every retry of one request records the same id and folds into one.
-            SessionEvent::ProxyRateLimitAbsorbed(e) => Some((
-                kind::PROXY_RATE_LIMIT,
+            //
+            // Leaf: `proxy.rate_limit`. The event (`upstream_request_id`,
+            // `attempts`, `cumulative_wait_ms`) does not record whether the
+            // held answer was a rate limit (429) or a capacity/overload answer
+            // (529, Codex `server_is_overloaded`), so it cannot prove
+            // `proxy.overload`. Per the spec's rule "a leaf the event cannot
+            // tell apart is a recording gap, not a merged leaf", the episode
+            // counts under `proxy.rate_limit` until the proxy records the
+            // difference (Session-Analytics M7 D2).
+            SessionEvent::ProxyRateLimitAbsorbed(e) => (
+                leaf::PROXY_RATE_LIMIT,
+                source::PROXY_RATE_LIMIT,
                 String::from_utf8_lossy(&e.upstream_request_id).to_string(),
-            )),
+            ),
             // Dispatcher restarted — dedup `(session_id, campaign_id, restart_seq)`.
-            SessionEvent::DispatcherRestarted(e) => Some((
-                kind::DISPATCHER_RESTART,
+            SessionEvent::DispatcherRestarted(e) => (
+                leaf::LOOP_DISPATCHER_RESTART,
+                source::DISPATCHER_RESTART,
                 format!(
                     "{}\u{1f}{}",
                     String::from_utf8_lossy(&e.campaign_id),
                     e.restart_seq,
                 ),
-            )),
+            ),
             // Anti-halting intervention resumed progress — dedup
             // `(session_id, intervention_id)`; one count per stall incident.
-            SessionEvent::AntiHaltingResumeConfirmed(e) => Some((
-                kind::ANTI_HALTING,
-                String::from_utf8_lossy(&e.intervention_id).to_string(),
-            )),
+            // The leaf is the recorded `stall_type`'s (`leaf::for_stall_type`):
+            // a diagnosed stall category, the accepted safety prompt, or
+            // `stall.unknown` for a type the table does not name. The dedup
+            // namespace stays the one anti-halting source, as before the
+            // split, so the count is unchanged.
+            SessionEvent::AntiHaltingResumeConfirmed(e) => {
+                let stall_type = String::from_utf8_lossy(&e.stall_type);
+                return Some(Episode {
+                    leaf: leaf::for_stall_type(&stall_type),
+                    source: source::ANTI_HALTING,
+                    dedup_key: String::from_utf8_lossy(&e.intervention_id).to_string(),
+                });
+            }
             // Session continued by the Manager — the existing lifecycle event
             // with `deliverer = Manager`. This covers BOTH forms the metric
             // counts (`specs/Prevented-Halts-Metric.md`): answering a
@@ -129,6 +455,20 @@ impl PreventedHaltsDerivation {
             // recorded as a `SessionResumed{deliverer=Manager}` even when the
             // process was still live (MDM M4 emits it on the live push path), so
             // it flows through here identically to a dormant-resume answer.
+            //
+            // Leaf: `manager.continue`. `SessionResumedEvent` records the
+            // deliverer, the participant, the account and the time — not
+            // whether the Manager answered a question or followed a turn end.
+            // A preceding `SessionAwaitingInputKind` cannot prove it either:
+            // the live push path emits the Manager's `SessionResumed` with no
+            // park before it, and a park's kind is the agent's state, not
+            // what the Manager's message did. What the event does prove is
+            // that the Manager continued the session, which is exactly the
+            // `manager.continue` name ("Continued by the Manager"); claiming
+            // "Question answered by the Manager" would assert something the
+            // event does not record. Per the spec's recording-gap rule it
+            // counts there until the continuation records which it was
+            // (Session-Analytics M7 D2).
             //
             // A non-Manager deliverer (human/system) is NOT a prevented halt: a
             // human-answered question is a real halt that required user action,
@@ -141,36 +481,48 @@ impl PreventedHaltsDerivation {
             // timestamp and folds to one count) yet *distinct* per continuation
             // (each Manager continuation is emitted at a distinct instant). This
             // is stable under replay, unlike a running count of prior resumes.
-            SessionEvent::SessionResumed(e) if e.deliverer == SessionDeliverer::Manager => {
-                Some((kind::MANAGER_RESUME, e.timestamp.to_string()))
-            }
-            _ => None,
-        }
+            SessionEvent::SessionResumed(e) if e.deliverer == SessionDeliverer::Manager => (
+                leaf::MANAGER_CONTINUE,
+                source::MANAGER_RESUME,
+                e.timestamp.to_string(),
+            ),
+            _ => return None,
+        };
+        Some(Episode {
+            leaf: leaf::by_key(leaf_key),
+            source: source_row,
+            dedup_key,
+        })
     }
 
-    /// The source `kind` of the episode `event` reports when this is the
-    /// **first** sighting of its dedup key in this derivation's lifetime;
-    /// `None` for a repeated or retried record of an episode already seen,
-    /// and for an event that is no prevented halt.
+    /// The leaf of the episode `event` reports when this is the **first**
+    /// sighting of its dedup key in this derivation's lifetime; `None` for a
+    /// repeated or retried record of an episode already seen, and for an event
+    /// that is no prevented halt.
     ///
     /// This is the one counting rule: [`Derivation::observe`] writes the
     /// `PreventedHalt` store counter from it, and the OpenTelemetry bridge
     /// (`PreventedHaltsExporter`, feature `otel`) the `ah.prevented_halts.count` counter,
-    /// so both count exactly the same episodes.
+    /// so both count exactly the same episodes in the same leaves.
     pub fn first_sighting(
         &self,
         ctx: &SessionContext,
         event: &SessionEvent,
-    ) -> Option<&'static str> {
-        let (kind, dedup_key) = Self::episode_of(event)?;
+    ) -> Option<&'static leaf::Leaf> {
+        let episode = Self::episode_of(event)?;
         // The session id is part of every dedup key (the spec keys are all
-        // `(session_id, …)`), so cross-session episodes never collide.
-        let full_key = format!("{kind}\u{1f}{}\u{1f}{dedup_key}", ctx.session_id);
+        // `(session_id, …)`), so cross-session episodes never collide. The
+        // source namespaces the key, exactly as the per-source `kind` did
+        // before the leaves, so the dedup is unchanged.
+        let full_key = format!(
+            "{}\u{1f}{}\u{1f}{}",
+            episode.source, ctx.session_id, episode.dedup_key
+        );
         let mut seen = match self.seen.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        seen.insert(full_key).then_some(kind)
+        seen.insert(full_key).then_some(episode.leaf)
     }
 }
 
@@ -180,11 +532,11 @@ impl Derivation for PreventedHaltsDerivation {
     }
 
     fn observe(&self, ctx: &SessionContext, event: &SessionEvent, store: &mut AnalyticsStore) {
-        if let Some(kind) = self.first_sighting(ctx, event) {
+        if let Some(leaf) = self.first_sighting(ctx, event) {
             store.add_counter(
                 Scope::Session(ctx.session_id.clone()),
                 Metric::PreventedHalt,
-                format!("kind={kind}"),
+                leaf::counter_bucket(leaf.key),
                 1,
             );
         }
@@ -335,7 +687,7 @@ mod otel_export {
     /// The `ah.prevented_halts.count` instrument
     /// (`specs/OpenTelemetry-Observability-Export.md` § "OpenTelemetry Metrics"):
     /// a monotonic counter of deduplicated prevented-halt episodes, by
-    /// `ah.recovery.source` and `ah.role`.
+    /// `ah.prevented_halts.leaf`, `ah.recovery.source` and `ah.role`.
     pub const PREVENTED_HALTS_COUNT: ah_otel::Instrument = ah_otel::Instrument {
         name: "ah.prevented_halts.count",
         description: "Prevented-halt recoveries: episodes in which Agent Harbor kept a session working \
@@ -348,30 +700,38 @@ mod otel_export {
     /// Session span attribute: the cumulative prevented-halts count of the
     /// session.
     pub const ATTR_ANTI_HALTING_RECOVERIES: &str = "ah.anti_halting.recoveries";
-    /// Metric attribute: the recovery source.
+    /// Metric attribute: the recovery source (the Counted-Events row).
     pub const ATTR_RECOVERY_SOURCE: &str = "ah.recovery.source";
+    /// Metric attribute: the leaf key ([`leaf::Leaf::key`]), the same key the
+    /// analytics store's `PreventedHalt` counter is keyed by
+    /// (`specs/Prevented-Halts-Metric.md` § "Publication of the leaves").
+    pub const ATTR_PREVENTED_HALTS_LEAF: &str = "ah.prevented_halts.leaf";
 
-    /// The exported `ah.recovery.source` value of a derivation source `kind`.
-    ///
-    /// The OTel source names are the spec's metrics-table values; the analytics
-    /// store keeps its own (older) `kind` labels, which the Analytics views
-    /// already bucket by, so the two are mapped here rather than renamed.
-    pub fn recovery_source(kind: &str) -> &'static str {
-        match kind {
-            kind::PROXY_ROTATION => "proxy_credential_rotation",
-            kind::PROXY_RATE_LIMIT => "proxy_rate_limit_absorb",
-            kind::ANTI_HALTING => "anti_halting_resume",
-            kind::DISPATCHER_RESTART => "dispatcher_restart",
-            kind::MANAGER_RESUME => "manager_reply",
+    /// The exported `ah.recovery.source` value of a leaf: the coarse source
+    /// the OpenTelemetry spec's metrics table names, kept beside the leaf key
+    /// so dashboards that group by source keep working. It is a function of
+    /// the leaf (each leaf belongs to exactly one Counted-Events row).
+    pub fn recovery_source(leaf: &leaf::Leaf) -> &'static str {
+        match leaf.key {
+            leaf::PROXY_ROTATION => "proxy_credential_rotation",
+            leaf::PROXY_RATE_LIMIT | leaf::PROXY_OVERLOAD => "proxy_rate_limit_absorb",
+            leaf::PROXY_OVERLOAD_RESUME => "proxy_overload_resume",
+            leaf::LOOP_DISPATCHER_RESTART => "dispatcher_restart",
+            leaf::MANAGER_ANSWER | leaf::MANAGER_CONTINUE => "manager_reply",
+            // Every diagnosed stall and the accepted safety prompt: the
+            // anti-halting `AntiHaltingResumeConfirmed` row.
+            _ if leaf.group == leaf::GROUP_STALL || leaf.group == leaf::SOURCE_SAFETY => {
+                "anti_halting_resume"
+            }
             _ => "unknown",
         }
     }
 
     /// Exports one session's prevented halts to OpenTelemetry: each episode the
     /// [`PreventedHaltsDerivation`] counts (its dedup key seen for the first
-    /// time) increments `ah.prevented_halts.count` once and the session's
-    /// cumulative `ah.anti_halting.recoveries`; a retried record of the same
-    /// episode increments neither.
+    /// time) increments `ah.prevented_halts.count` once, in its leaf, and the
+    /// session's cumulative `ah.anti_halting.recoveries`; a retried record of
+    /// the same episode increments neither.
     #[derive(Default)]
     pub struct PreventedHaltsExporter {
         derivation: PreventedHaltsDerivation,
@@ -385,13 +745,13 @@ mod otel_export {
         }
 
         /// Observe one recorded event. When it is a new episode, record it on
-        /// `emitter` (when exporting) and return its `ah.recovery.source`.
+        /// `emitter` (when exporting) and return its leaf.
         pub fn observe(
             &self,
             ctx: &SessionContext,
             event: &SessionEvent,
             emitter: Option<&ah_otel::TelemetryEmitter>,
-        ) -> Option<&'static str> {
+        ) -> Option<&'static leaf::Leaf> {
             self.observe_in(ctx, event, emitter, None)
         }
 
@@ -404,18 +764,20 @@ mod otel_export {
             event: &SessionEvent,
             emitter: Option<&ah_otel::TelemetryEmitter>,
             exemplar: Option<&ah_otel::TraceContext>,
-        ) -> Option<&'static str> {
-            let kind = self.derivation.first_sighting(ctx, event)?;
-            let source = recovery_source(kind);
+        ) -> Option<&'static leaf::Leaf> {
+            let leaf = self.derivation.first_sighting(ctx, event)?;
             self.recoveries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if let Some(emitter) = emitter {
-                let mut attributes = vec![ah_otel::Attribute::new(ATTR_RECOVERY_SOURCE, source)];
+                let mut attributes = vec![
+                    ah_otel::Attribute::new(ATTR_PREVENTED_HALTS_LEAF, leaf.key),
+                    ah_otel::Attribute::new(ATTR_RECOVERY_SOURCE, recovery_source(leaf)),
+                ];
                 if let Some(role) = &ctx.role {
                     attributes.push(ah_otel::Attribute::new("ah.role", role.as_str()));
                 }
                 emitter.record_metric_in(&PREVENTED_HALTS_COUNT, 1.0, attributes, exemplar);
             }
-            Some(source)
+            Some(leaf)
         }
 
         /// The session's cumulative prevented-halts count so far.
@@ -444,11 +806,11 @@ mod tests {
         SessionEvent::session_resumed(SessionDeliverer::Human, ts)
     }
 
-    fn count(store: &AnalyticsStore, session: &str, kind: &str) -> u64 {
+    fn count(store: &AnalyticsStore, session: &str, leaf_key: &str) -> u64 {
         store.counter(
             &Scope::Session(session.to_string()),
             &Metric::PreventedHalt,
-            &format!("kind={kind}"),
+            &leaf::counter_bucket(leaf_key),
         )
     }
 
@@ -470,7 +832,7 @@ mod tests {
         let events = vec![manager_resume(1), human_resume(2)];
         let mut store = AnalyticsStore::new();
         processor.process(&ctx, &events, &mut store);
-        assert_eq!(count(&store, "s1", kind::MANAGER_RESUME), 1);
+        assert_eq!(count(&store, "s1", leaf::MANAGER_CONTINUE), 1);
     }
 
     #[test]
@@ -484,7 +846,7 @@ mod tests {
         let events = vec![manager_resume(1), manager_resume(5)];
         let mut store = AnalyticsStore::new();
         processor.process(&ctx, &events, &mut store);
-        assert_eq!(count(&store, "s1", kind::MANAGER_RESUME), 2);
+        assert_eq!(count(&store, "s1", leaf::MANAGER_CONTINUE), 2);
     }
 }
 
@@ -655,6 +1017,29 @@ mod otel_verification {
                 "manager_reply",
                 "proxy_credential_rotation",
                 "proxy_rate_limit_absorb",
+            ]
+        );
+        // Each series is keyed by its leaf as well (M7 D1): the same keys the
+        // store counter uses, with the source the leaf belongs to.
+        let mut leaves: Vec<_> = halts
+            .iter()
+            .map(|p| {
+                (
+                    p.attributes.get(ATTR_PREVENTED_HALTS_LEAF).cloned(),
+                    p.attributes.get(ATTR_RECOVERY_SOURCE).cloned(),
+                )
+            })
+            .collect();
+        leaves.sort();
+        let some = |l: &str, s: &str| (Some(l.to_string()), Some(s.to_string()));
+        assert_eq!(
+            leaves,
+            [
+                some(leaf::LOOP_DISPATCHER_RESTART, "dispatcher_restart"),
+                some(leaf::MANAGER_CONTINUE, "manager_reply"),
+                some(leaf::PROXY_RATE_LIMIT, "proxy_rate_limit_absorb"),
+                some(leaf::PROXY_ROTATION, "proxy_credential_rotation"),
+                some(leaf::STALL_INTERACTIVE, "anti_halting_resume"),
             ]
         );
         for point in &halts {

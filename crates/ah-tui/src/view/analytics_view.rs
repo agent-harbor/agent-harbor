@@ -140,10 +140,10 @@ fn render_sections(frame: &mut Frame<'_>, view: &AnalyticsView, area: Rect, them
         &view.prevented_halts.total.to_string(),
         theme,
     ));
-    for kind in &view.prevented_halts.by_kind {
+    for leaf in &view.prevented_halts.by_leaf {
         lines.push(metric_line(
-            &format!("  {}", kind.label),
-            &kind.value.to_string(),
+            &format!("  {}", leaf.label),
+            &leaf.value.to_string(),
             theme,
         ));
     }
