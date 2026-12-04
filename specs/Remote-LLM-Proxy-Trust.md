@@ -113,7 +113,10 @@ device accepts the CA when, beyond the fingerprint check:
 
 _Rationale._ The name constraint protects devices against a **leaked CA
 key**: whoever holds it can impersonate exactly the permitted names to the
-agents that trust the CA. The proxy's own public names are names of the
+agents that trust the CA. It does so only where the agent's verifier applies
+a trust anchor's name constraints, which RFC 5280 leaves optional, so every
+verifier an agent checks the CA with is held to it by the out-of-scope test
+([Remote-LLM-Proxy.md § Key Integration Tests](Remote-LLM-Proxy.md#key-integration-tests)). The proxy's own public names are names of the
 proxy, which a leaked key can already impersonate under the URL host; adding
 the proxy's other names adds no host outside the operator's own service. The
 names a device accepts are the ones the server reports for the proxy (and
@@ -1234,7 +1237,7 @@ a Mac that runs the signed copy.** What changes:
   before the proxy could never be approved at all.
 
   _The hand-off and what it exposes._ The command line carries only the
-  pipe's path, never the key. `ah` creat  _The hand-off._ RLP-AREQ3 rules out any path by which another process of
+  pipe's path, never the key. `ah` creat _The hand-off._ RLP-AREQ3 rules out any path by which another process of
   the user can obtain the key, so the key never travels on anything a name
   can open. `ah` creates an anonymous pipe, writes one JSON line
   (`{"sha256": …, "key_pem": …}`, at most 8000 bytes) into it, and starts
@@ -1251,26 +1254,27 @@ a Mac that runs the signed copy.** What changes:
   proxy keeps the key in memory for its lifetime in any case.
 
 s refused without a dialog, is
-  missing, or the directory is inconsistent), `ah` decides before the agent
-  is prepared, in well under a second where the store answers at once and
-  within the 10-second bound of a non-interactive keystore call otherwise:
-  - an agent that verifies only against the system trust settings (`agy`)
-    is refused, before it starts: a per-session CA cannot serve it, and it
-    would only fail after it started;
-  - any other agent runs with a per-session CA, which it trusts through
-    its process environment, and `ah` says so on standard error.
+missing, or the directory is inconsistent), `ah` decides before the agent
+is prepared, in well under a second where the store answers at once and
+within the 10-second bound of a non-interactive keystore call otherwise:
 
-  Both messages name the cause and the fix: run `ah health fix-proxy-trust`
-  in a terminal at the Mac's screen (or over Screen Sharing; an SSH session
-  cannot answer the Keychain's dialog) and choose "Always Allow". Refusing
-  every agent was rejected: a fleet Mac would then run nothing after each
-  upgrade until someone came to its screen, although every agent but `agy`
-  works with a per-session CA. The proxy refuses a launch (exit status 78,
-  on standard error, before the agent starts) whose handed-over key does
-  not arrive or does not load; started without one (an `ah` from before
-  this decision) it reads the key itself and falls back to a per-session CA
-  as before. A device CA that does not permit every routed host still gives
-  way to a per-session CA, with a warning.
+- an agent that verifies only against the system trust settings (`agy`)
+  is refused, before it starts: a per-session CA cannot serve it, and it
+  would only fail after it started;
+- any other agent runs with a per-session CA, which it trusts through
+  its process environment, and `ah` says so on standard error.
+
+Both messages name the cause and the fix: run `ah health fix-proxy-trust`
+in a terminal at the Mac's screen (or over Screen Sharing; an SSH session
+cannot answer the Keychain's dialog) and choose "Always Allow". Refusing
+every agent was rejected: a fleet Mac would then run nothing after each
+upgrade until someone came to its screen, although every agent but `agy`
+works with a per-session CA. The proxy refuses a launch (exit status 78,
+on standard error, before the agent starts) whose handed-over key does
+not arrive or does not load; started without one (an `ah` from before
+this decision) it reads the key itself and falls back to a per-session CA
+as before. A device CA that does not permit every routed host still gives
+way to a per-session CA, with a warning.
 
 - **`ah health`** keeps its access-list check, and also reads the device
   CA's key as a launch does (no dialog) when the store binds items to
