@@ -1,0 +1,108 @@
+#+TITLE: The /tmp cleaner deletes a live session's proxy CA file ten days after its launch
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: home-pc (NixOS), 2026-11-30: six sessions launched on 2026-11-18 by ah-cli 0.6.17; reported by main-manager, relayed by agent-upgrades
+  :area: =crates/llm-api-proxy/src/capture_dir.rs= (the launch's directory), =crates/llm-api-proxy/src/remote/relay.rs= (=run_launch=, which writes =remote-proxy-ca.pem=), =crates/llm-api-proxy/src/main.rs= (the local capture wrapper, which writes =ca.pem=)
+  :END:
+
+* Observed
+
+  Six Claude sessions were launched on home-pc on 2026-11-18 by ah-cli 0.6.17.
+  On 2026-11-30 at 12:41 UTC the proxies opened fresh tunnels, and mcr-stege0
+  failed with =SELF_SIGNED_CERT_IN_CHAIN=. Its agent's =NODE_EXTRA_CA_CERTS=
+  named
+  =/tmp/agent-harbor/request-capture/claude/<session>/remote-proxy-ca.pem=,
+  and that file was gone. main-manager relaunched all six sessions.
+
+  Each of those launch directories still exists, but only =relay-tunnels.jsonl=
+  is left in it. The relay writes that file on every tunnel, so its times stay
+  fresh. =remote-proxy-ca.pem=, =verified-proxy-ca.pem=, =launcher.json= and
+  =capture-session-request.json= were written once at the launch and are gone.
+  Example: =c47fe89d-…= was created 11-18 01:20 and its tunnel log was written
+  at 11-30 15:09.
+
+  A scan of home-pc's processes on 2026-11-30, by the =NODE_EXTRA_CA_CERTS=
+  each one was started with:
+  - One process still named a missing file: the stopped session fd22e4a5
+    (mcr-stege0). A later =flock … nextgate= command had inherited that
+    environment.
+  - Every other process named a file that exists. The oldest files are those
+    of sessions 450fcc56 and aac5deb0, last read and written on 2026-11-21 at
+    15:03 and 15:05.
+  - Seventeen sessions' files date from 2026-11-25, and four from 2026-11-26.
+
+* Why
+
+  systemd's =tmp.conf= ages =/tmp= (=q /tmp 1777 root root 10d=). Every night
+  =systemd-tmpfiles-clean.timer= (01:22 EET on home-pc) removes any file under
+  =/tmp= whose access, modification and change times are all more than ten
+  days old.
+
+  The launch's directory is
+  =$TMPDIR/agent-harbor/request-capture/<agent>/<session>/=
+  (=specs/Remote-LLM-Proxy-Launch.md= § The relay's tunnel log (decision Q104)).
+  Nothing reads the CA copy again after the launch:
+  - The relay keeps the CA in memory.
+  - Node reads =NODE_EXTRA_CA_CERTS= once, when a process starts.
+
+  So ten days after the launch the file goes. Every Node process the agent
+  starts after that, such as an MCP server or a tool, trusts no proxy CA and
+  fails the TLS handshake through the tunnel.
+
+  The current code does the same. The directory and the file names have not
+  changed since 0.6.17. The sessions from 2026-11-21 on keep their files only
+  because they are younger than ten days:
+  - 450fcc56's and aac5deb0's files go at the clean of 2026-12-02 01:22 EET,
+    unless a process reads them first.
+  - The seventeen sessions of 2026-11-25 lose theirs at the clean of
+    2026-12-06.
+  - Every session after them goes ten days after its launch.
+
+* Expected
+
+  A launch's CA file, and the other files of its directory that the session
+  reads, exist for the whole life of the launch. Agent Harbor keeps a file the
+  session depends on out of reach of a cleaner, or keeps the cleaner away from
+  it.
+
+* Fix
+
+  - The process that runs the launch holds a shared BSD lock (=flock(2)=) on
+    the launch's directory from the time it creates the directory until it
+    exits. That process is the device relay in remote mode, and the capture
+    wrapper in local mode.
+  - =systemd-tmpfiles= skips a directory locked this way, and everything
+    below it. =tmpfiles.d(5)= documents this, under "Applications may use this
+    to temporarily exclude certain directory subtrees from the aging
+    algorithm".
+  - The lock is released when the process exits, so the directory ages
+    normally once the session has ended.
+  - =ah health= gains the =session-trust= check. It reports each running
+    process of the user whose trust variable (=NODE_EXTRA_CA_CERTS=,
+    =SSL_CERT_FILE=, =CURL_CA_BUNDLE=, =CODEX_CA_CERTIFICATE=) names a file
+    that does not exist.
+  - =specs/Remote-LLM-Proxy-Launch.md= (the capture directories, under
+    decision Q115) and =specs/CLI/repo.md= (the check registry) are amended.
+
+* Not covered
+
+  macOS: =$TMPDIR= there is under =/var/folders/…/T/=, and nothing confirms
+  whether its cleaner honours a BSD lock. That has to be measured on a Mac
+  before the macOS case is called fixed.
+
+* Consequence for running sessions
+
+  The fix protects only sessions launched after it lands. On home-pc the
+  sessions running on 2026-11-30 lose their CA files at these cleans (01:22
+  EET):
+  - 2026-12-02: 450fcc56, aac5deb0.
+  - 2026-12-06: 042595f8, 07b9be2c, 21bef698, 220cd925, 25710159, 4936829b,
+    6009e510, 688c7816, 7c894e30, 8cd51897, 9e3b4a03, a8ab22f3, ac5d65ef,
+    b7c3f8bb, e9d9cb89, ee093498, f049e90c.
+  - 2026-12-07: 332477a2, b03d75e7, c80a5836, cfa91ed5.
+  - Each later session ten days after its launch.
+  Relaunch them under the fixed ah before then. Until then, =ah health --checks session-trust=
+  (or the same scan by hand) shows which processes are already affected.

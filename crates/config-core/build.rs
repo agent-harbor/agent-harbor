@@ -443,8 +443,10 @@ mod schema {
         /// 0 to 4.
         pub gutter: Option<super::status_bar_gutter::StatusBarGutter>,
         /// The widgets the status row shows, in order, in every view: widget
-        /// names in braces separated by spaces; up to two `{spacer}`s split
-        /// it into the left, centre and right groups (SVSB-AREQ8, SVSB-AREQ14).
+        /// names in braces separated by spaces, each optionally with its
+        /// priority after a colon (`{cost:80}`, 0 to 99, a higher priority kept
+        /// longer); up to two `{spacer}`s split it into the left, centre and
+        /// right groups (SVSB-AREQ8, SVSB-AREQ14, SVSB-AREQ15).
         /// Unset: each view's default template.
         pub template: Option<String>,
         /// The native live recorder's template; wins over `template`.
@@ -453,21 +455,7 @@ mod schema {
         pub template_post_record: Option<String>,
         /// The Agent Activity view's template; wins over `template`.
         pub template_activity: Option<String>,
-        /// The order in which widgets give up their space on a narrow row,
-        /// replacing steps 7 to 12 of "When the row is too narrow"; a widget it
-        /// does not list drops before every listed one.
-        pub drop_order: Option<Vec<String>>,
-        /// A shortcut widget's tier, overriding its default (SVSB-AREQ14):
-        /// `{ tools = 2 }`. Tier 3 widgets drop first, tier 1 last; a
-        /// contributed widget given a tier is a shortcut. `drop-order` wins for
-        /// the widgets it lists.
-        pub tiers: Option<std::collections::BTreeMap<String, ShortcutTier>>,
     }
-
-    /// A shortcut widget's tier in `tui.status-bar.tiers`: 1 (dropped last) to
-    /// 3 (dropped first).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-    pub struct ShortcutTier(#[schemars(range(min = 1, max = 3))] pub u8);
 
     /// `tui.status-bar.cost`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -617,6 +605,9 @@ mod schema {
         pub max_upload_bytes_per_second: Option<u64>,
         /// Run at the idle IO priority and a lowered CPU priority (default true).
         pub low_priority: Option<bool>,
+        /// The longest one session's conversion may take, in seconds
+        /// (default 600; 0 is no limit).
+        pub conversion_time_limit_secs: Option<u64>,
     }
 
     /// Minimal history section for schema generation
@@ -953,6 +944,57 @@ mod schema {
         pub subsystems: Option<Vec<String>>,
     }
 
+    /// `semantic-index.embedding-provider` values (mirrors
+    /// `ah_config_types::semantic_index::EmbeddingProviderKind`).
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum EmbeddingProviderKind {
+        /// The local ONNX model, run in-process (the default).
+        Local,
+        /// An OpenAI-compatible embeddings endpoint named by `embedding-endpoint`
+        /// in a trusted scope.
+        OpenaiCompatible,
+        /// No embeddings: keyword search only, and `ah search` says so.
+        None,
+    }
+
+    /// Minimal Semantic Index section for schema generation (mirrors
+    /// `ah_config_types::semantic_index::SemanticIndexConfig`).
+    /// `embedding-endpoint` and the `embedding-api-key-*` references are
+    /// honoured only from trusted scopes.
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct SemanticIndex {
+        /// The index backend; only "sqlite" is implemented.
+        pub backend: Option<String>,
+        /// The index database, relative to the repository root.
+        pub db_path: Option<String>,
+        /// Where embeddings come from (default local).
+        pub embedding_provider: Option<EmbeddingProviderKind>,
+        /// The model: a local model name, or the model an endpoint is asked for.
+        pub embedding_model: Option<String>,
+        /// The model's vector dimension; required with an endpoint.
+        pub embedding_dim: Option<u32>,
+        /// The OpenAI-compatible API base URL. Honoured only from trusted scopes.
+        pub embedding_endpoint: Option<String>,
+        /// The environment variable holding the endpoint's bearer token.
+        /// Honoured only from trusted scopes.
+        pub embedding_api_key_env: Option<String>,
+        /// The file holding the endpoint's bearer token. Honoured only from
+        /// trusted scopes.
+        pub embedding_api_key_file: Option<String>,
+        /// The weight of keyword ranking in hybrid fusion (default 0.5).
+        pub bm25_weight: Option<f64>,
+        /// The weight of vector ranking in hybrid fusion (default 0.5).
+        pub vector_weight: Option<f64>,
+        /// Results `ah search` returns without --limit (default 10).
+        pub max_results: Option<u32>,
+        /// Words per chunk (default 512).
+        pub chunk_size: Option<u32>,
+        /// Words repeated between the windows of a long section (default 64).
+        pub chunk_overlap: Option<u32>,
+    }
+
     /// `repository-fetcher.filter` values (mirrors
     /// `ah_config_types::repository_fetcher::FetcherFilter`).
     #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
@@ -1261,6 +1303,8 @@ mod schema {
         pub llm_proxy: Option<LlmProxy>,
         #[serde(rename = "breakage-reports")]
         pub breakage_reports: Option<BreakageReports>,
+        #[serde(rename = "semantic-index")]
+        pub semantic_index: Option<SemanticIndex>,
         #[serde(rename = "repository-fetcher")]
         pub repository_fetcher: Option<RepositoryFetcher>,
         pub badges: Option<Badges>,

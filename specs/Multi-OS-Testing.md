@@ -171,6 +171,7 @@ When fleet requirements cannot be satisfied, the server returns `409 Conflict`:
 
 - Fence timeout: abort run_everywhere; report lagging followers and suggest narrowing selectors.
 - Partial host failure: aggregate failures and return non‑zero; provide per‑host logs and artifacts.
+- Host lost mid‑run: the set of hosts is fixed when the fence completes, and each of them ends with exactly one `hostExited`. A host whose connection drops after its command was dispatched, and that Stage 6 re‑routing cannot restore once it has tried every method, gets `hostExited` with outcome `unknown` and no exit code: the command may have run, partly or fully. The leader never resends the command on its own, because a resend could repeat a side effect; the summary lists the host under `unknown`, separately from `passed` and `failed`, and run_everywhere returns non‑zero. A host whose connection dropped before dispatch ran nothing and is reported `failed` with the transport error. A lost host therefore never holds the summary open.
 - Sync divergence: force rescan/rebuild of stale directories; optionally clear ignores for critical paths.
 
 ### Fetching files from followers

@@ -467,8 +467,8 @@ on. Until then the reconciler skips it quietly instead of polling an endpoint
 nobody configured and warning every pass on a host that runs no Nomad (issue
 [2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled](../issues/2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled.org)).
 Terminal leases count because a terminal lease does not prove its resource is
-gone: a `creating` lease past its TTL is marked `failed` while a slow create
-can still bring the job up, and only the inventory finds it. What the gate
+gone: a provider can bring a job up after its create was settled `failed`,
+and only the inventory finds it. What the gate
 accepts is that a deployment whose lease store has never named `nomad-job`
 does not look for unknown jobs on a local agent it never configured; resources
 on it are found once any launch has used it, or once `NOMAD_ADDR` is set,
@@ -516,9 +516,14 @@ Then, per lease:
   resource with the lease's provider idempotency token (§4), then set
   `state=terminated` only after a later inventory confirms it is gone (I3).
 - **lease in `creating` past a TTL, no matching resource** → resolve via
-  the operations ledger (§4): if the create operation is `uncertain`, do
-  **not** issue a blind second create — let the next inventory adopt it by
-  tag; only `failed` operations release the lease for retry.
+  the operations ledger (§4). While the create operation is `uncertain` the
+  lease stays `creating` and no second create is issued for its session: the
+  next inventory adopts the resource by tag, or the provider's conclusive
+  answer (the operation's status, or a lookup by its idempotency token, §4)
+  settles the operation `failed`. Only a `failed` operation makes the lease
+  `failed` and releases it for retry. A resource that turns up later tagged
+  with a terminal lease is reaped under that lease (`desired=terminated`),
+  not quarantined as unknown.
 - **lease `running`, session gone/abandoned** (no live executor within the
   salvage window, §6) → `desired=terminated`; reap.
 - **`session_instance` lease past its hard deadline** (§2, K2b) →
@@ -543,7 +548,7 @@ temporarily-unreachable DB, or a deliberate recovery. So:
 1. record the unknown resource durably and verify deployment ownership;
 2. require it to persist across **≥2 successful inventory scans** and meet
    a **minimum age**;
-3. honor restore/migration markers (skip while set);
+3. skip while the restore barrier below is closed;
 4. **alert** an operator;
 5. delete only after the quarantine threshold elapses.
 
@@ -560,14 +565,29 @@ that are valid at the provider but absent from the restored DB — exactly the
 "unknown resource" the reaper would otherwise delete. The operational
 restore procedure is therefore a guarded runbook, not an automatic reap:
 
-1. bring up in **quarantine-only mode** — destructive reconciliation is
-   disabled;
+1. close the **restore barrier** — destructive reconciliation is disabled
+   cluster-wide (below);
 2. **inventory every provider account/region** before re-enabling deletion;
 3. compare each resource's **creation time against the restored DB
    horizon** (resources newer than the horizon are expected to be unknown);
 4. **reconstruct leases** wherever ownership can be proven from tags/handles;
 5. require **operator approval** for the remaining unknown set;
 6. resume normal reaping **only after** reconciliation completes.
+
+Quarantine-only is a durable, cluster-wide state, not a per-process
+setting, because replicas and workers restart independently during a
+restore. The barrier is one row in the restored database, written before
+any replica serves (the restore tooling writes it as part of the restore
+itself): `restore_id`, the restored horizon, per-account inventory
+progress, and a `deletion_enabled` generation. Every worker that would
+delete or stop a provider resource (the reaper, the unknown-resource
+quarantine, the operations worker for a destructive operation, the
+safety-action importer) reads the barrier in the same transaction as its
+claim and makes no destructive provider call while it is closed. Only the
+audited operator approval of step 5, recorded with the `restore_id` once
+steps 2-4 are complete, opens it by advancing `deletion_enabled`; a
+replica that starts while it is closed runs quarantine-only whatever its
+local configuration says.
 
 This is the operational counterpart of the `db_restore_with_live_cloud_resources`
 release gate in the milestones.
@@ -1381,7 +1401,14 @@ Contract:
   atomically with the lease. A relay then performs the `put_if_generation` into the
   descriptor store and advances `descriptor_pending → committed`; the resource is
   only allowed to transition to `running` / be targeted by a stop once its
-  descriptor is `committed`. Because the store write is a generation CAS it is
+  descriptor is `committed`. An identity change of a lease that already runs
+  (an in-place rebuild or restore, a disk swap, an executor-id reissue) makes
+  its provider mutation only after the new generation's descriptor is
+  `committed`, so the store never holds a descriptor older than the substrate
+  it names: until the commit the old resource is the one the old descriptor
+  points at. A degraded stop whose descriptor carries a `descriptor_pending`
+  successor it cannot resolve (Postgres is down) makes no provider call.
+  Because the store write is a generation CAS it is
   idempotent, so a relay crash between the two steps is resolved by
   reconciliation re-driving the pending row — Postgres is the single transactional
   authority for the intent, and the descriptor store can never end up pointing at a
@@ -1414,13 +1441,15 @@ without a durable record):
    capability age** independent of the ≤5-min TTL — a `degraded_mint` is refused
    once the outage exceeds `max_degraded_mint_window` (a hosted-policy value), so
    an indefinitely-partitioned replica cannot keep minting; (ii) every degraded
-   capability **binds the tenant's `access_epoch`** (the membership/permission
-   revocation epoch, shared with the [Executor-Enrollment.md §3.4.1](Executor-Enrollment.md)
-   route-RBAC decision log): the mint stamps the highest `access_epoch` it can
-   prove (from the replica read or the signed JWT claim), and the safety
-   controller rejects a capability whose `access_epoch` is below the tenant's
-   current epoch on recovery — so a user removed from the org at epoch `e` cannot
-   wield a stop capability minted or replayed at `e+1`; (iii) it is
+   capability **binds the `access_epoch`** (the membership/permission
+   revocation epoch of the [Executor-Enrollment.md §3.4.1](Executor-Enrollment.md)
+   route-RBAC decision log, which owns its scope): the mint stamps the highest
+   `access_epoch` it can prove (from the replica read or the signed JWT claim),
+   and on recovery reconciliation flags every `degraded_mint` whose
+   `access_epoch` is below the current epoch for audit. The epoch does not stop
+   a revoked user during the outage, since the controller cannot read the
+   current epoch then; what bounds a revoked user's stop is
+   `max_degraded_mint_window`, the signed token's lifetime and (iii); (iii) it is
    **tenant-policy-gated** — an org may forbid JWT-only degraded minting entirely
    (fail-closed), trading the ≤5-min stop availability for stricter revocation.
    Because the capability grants only
@@ -1461,8 +1490,11 @@ fixes these decisions:
 - **Acknowledgement point:** a producer frame is acked only once durably
   spooled at the runner; **losing a gateway never loses an acked event**
   (the gateway is a relay, not the durability point).
-- **Cursor + dedupe:** the hot-upgrade sequence number is the cursor;
-  redelivery dedupes on it.
+- **Cursor + dedupe:** each stream's sequence number is the cursor of the
+  executor→gateway hop, and redelivery dedupes on the frame's tuple (below).
+  The runner's per-session `frame_seq`
+  ([Daemon-Hot-Upgrades.md § Frame Sequencing](Daemon-Hot-Upgrades.md)) is the
+  cursor of the runner→daemon hop only; it never acknowledges a gateway hop.
 - **Bounds:** max bytes + age **per session and per tenant**; on disk
   pressure, **stop new work before dropping recordings**; what is dropped
   first (if anything) is explicit.
@@ -1474,10 +1506,12 @@ fixes these decisions:
 
 Concretely: every frame carries `(session_id, stream_id, producer_epoch,
 sequence_number)` — `producer_epoch` bumps when a session runner is recreated,
-`sequence_number` is strictly increasing within an epoch, and the append store
-is unique on the full tuple. Gateways return **cumulative ack through N**; the
-executor deletes local segments only past that ack and **resumes from the last
-acked tuple** on reconnect (duplicate retransmission is expected and
+`sequence_number` is strictly increasing within `(session_id, stream_id,
+producer_epoch)`, and the append store is unique on the full tuple. Gateways
+return a **cumulative ack through N per `(session_id, stream_id,
+producer_epoch)`**; the executor deletes a stream's local segments only past
+that stream's ack and **resumes each stream from its last acked tuple** on
+reconnect (duplicate retransmission is expected and
 deduped). A gateway may buffer for batching but **acknowledges only after the
 append store / object-segment manifest is durable** — gateway memory is never
 the sole durable copy of an acked event. On a full spool the drop policy is by
@@ -1855,29 +1889,39 @@ later work; durable leases + active-active HA come first.
 
 ## 8. What is in this (open-source) repository
 
-This repository is the **AGPL-3.0 standard server / CLI / dashboard**. The
-work in this document that lives here is the part every self-hosted
-deployment needs for **correctness and single-server operation**:
+This repository is the **AGPL-3.0 standard server / CLI / dashboard**. It
+holds every part of this document's design that a self-hosted deployment
+can run, including the multi-replica pieces. Corrected 2026-12-01: the
+text this section replaced said the clustering coordinator was not in this
+repository; it has been since M4, M5 and M11 landed.
 
 - durable instance leases (M1), the cloud-VM session launcher (M2), the
   reconciler/reaper (M3), and the hot-upgrade salvage window (M6);
-- the team/workspace data model and **single-server multi-team operation**
-  — one replica serving several internal sub-teams, which is sufficient
-  because a team's load is human-bounded.
+- the outbox worker, `shards` and `server_nodes` with database-time leases
+  and the executor epoch fence (M4), the executor gateways and the durable
+  command queue (M5), admission control and read routing (M8), the org→cell
+  directory (M9), and the session isolation defaults (M10);
+- the clustering coordinator (M11): `PostgresShardCoordinator`,
+  `DbClaimedShardExecutor` and `ShardActor` in
+  [`crates/ah-local-db/src/shard_coordinator.rs`](../crates/ah-local-db/src/shard_coordinator.rs);
+- the team/workspace data model and single-server multi-team operation.
 
-Pluggable behavior is isolated behind in-process traits with working
-open-source defaults, following the existing pattern (`VmSessionLauncher`
-in `ah-rest-server`; `IdentityProvider` = files/vault/exec):
+The store layer runs on SQLite and on PostgreSQL; a single-owner server
+selects PostgreSQL with `AH_HUB_POSTGRES_URL`
+([`crates/ah-cli/src/daemon/hub_database.rs`](../crates/ah-cli/src/daemon/hub_database.rs)).
 
-- `ShardCoordinator` — default **`SingleNodeCoordinator`** (this node owns
-  all shards; no clustering).
-- `UsageSink` — default no-op (sessions still run; nothing is metered).
-- `TenantDirectory` — default local config.
+**What is not wired yet.** The M11 coordinator is exercised by
+`crates/ah-local-db/tests/durable_execution_m11.rs` and has no runtime
+caller: the server still runs as the only owner of every shard. There is
+no `ShardCoordinator` trait or `SingleNodeCoordinator` type; choosing the
+mode explicitly is M14. Several server paths also assume a single process
+(startup reconciliation of every running session, the in-memory executor
+router and presence registry, in-process live event fan-out, and state in
+local files). Running two replicas of one server on one database is planned
+in [2026-12-01-Hub-HA-On-PostgreSQL.milestones.org](../milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org) (§ 10).
 
-With these defaults the open server is fully functional standalone. The
-**multi-replica clustering coordinator and the managed-service layer are
-not part of this repository**; their design, milestones, and commercial
-positioning are maintained separately and are out of scope here.
+The managed-service layer (admin API, billing, portal, hosted migrations
+and their row-level-security tests) is in the private `platform` repository.
 Contributions to the core are accepted under the project CLA.
 
 <a id="9-how-the-gates-run-local-multi-node-cell-harness"></a>
@@ -1925,6 +1969,186 @@ commercial side of this is planned in the platform repo). The cross-tenant
 attack matrix (`cross_tenant_attack_matrix`) and the per-gate `nixos_test_*`
 cases in the milestones all execute here.
 
+<a id="10-hub-high-availability-on-postgresql"></a>
+
+<!-- cspell:words Patroni Cybertec's fscrypt gocryptfs -->
+
+## 10. Hub high availability on PostgreSQL
+
+A hub (the server in single-owner mode) can run as two active-active
+replicas on one PostgreSQL database, with a streaming standby. It reuses
+this document's design: durable leases, the outbox, database-claimed shards
+and fenced external effects. The plan, with the gap analysis against M1-M11,
+is
+[2026-12-01-Hub-HA-On-PostgreSQL.milestones.org](../milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org).
+How a particular deployment places these pieces on hosts (hosts, names,
+cutover window, backups) belongs to that deployment, not to this spec.
+
+The requirements below were proposed and approved by the operator on
+2026-12-01. Their ids (`FHA-AREQ<n>`) are kept from the first draft, which
+numbered them; FHA-AREQ10, FHA-AREQ11, FHA-AREQ13 and FHA-AREQ14 are not
+product requirements: 10 and 11 were deployment choices, 13 was withdrawn,
+and 14's general rule is part of FHA-AREQ6.
+
+### FHA-AREQ1: Two active-active hub replicas on one PostgreSQL database `[status:approved]` (operator, 2026-12-01)
+
+Two replicas of `ah server` in single-owner mode share one PostgreSQL
+database. Each serves every route, and either one alone carries the full
+load at HPA-AREQ2's targets.
+Rationale: one hub process is a single point of failure for every session,
+daemon and LLM proxy that depends on it.
+Observation: the two-replica tests of the plan's milestones FHA-M8 to FHA-M10
+and FHA-M13 pass, with one replica killed at random under the hot-path
+harness load.
+
+### FHA-AREQ2: A primary with a streaming standby `[status:approved]` (operator, 2026-12-01)
+
+The hub supports a PostgreSQL primary with a streaming-replication standby
+on a separate host. Replication is synchronous while the standby is
+connected and asynchronous while it is not. Failover is automatic, through a
+quorum-based manager (Patroni with etcd is the supported reference). No
+transaction the hub saw committed is lost in a failover. The hub reaches
+the current primary through a local router that follows the manager's
+health check (sqlx does not accept libpq multi-host URLs).
+Rationale: two hub replicas on one database instance only move the single
+point of failure.
+Observation: the NixOS VM test that kills the primary under load promotes
+the standby within 30 s, and every write committed before the kill is
+present after it.
+
+### FHA-AREQ3: The hub holds no state outside its database `[status:approved]` (operator, 2026-12-01)
+
+This is MRP9's invariant. In-memory structures (topics, the roster, the inbox
+set, the account-limits view) are caches that rebuild from rows plus the
+database's change channel. Every local file the server keeps today in
+PostgreSQL mode becomes a table, or a shared secret that the deployment
+delivers to every replica. Planning and admission state (the planner owner,
+the limit book, admission, claim ids, reservations) are rows.
+Rationale: a replica that can be killed and replaced must hold nothing the
+other replica cannot read.
+Observation: the server runs the e2e suite with its state directory
+read-only, and MRP9's restart-from-database test passes on PostgreSQL.
+
+### FHA-AREQ4: A hub upgrade is a rolling restart `[status:approved]` (operator, 2026-12-01)
+
+Each replica is drained, upgraded and restarted in turn. Schema migrations
+are expand/contract, so versions N and N+1 run on one schema. The upgrade
+fails no client request and drops no live event.
+Rationale: upgrades are the most frequent outage of a single hub.
+Observation: the previous release passes the e2e smoke suite against the
+new schema, and the two-replica drain test fails no request and leaves no
+stream with a gap.
+
+### FHA-AREQ5: A verified copy from SQLite to PostgreSQL with a bounded cutover `[status:approved]` (operator, 2026-12-01)
+
+`ah server db migrate` copies a hub's SQLite database (SQLCipher included)
+into PostgreSQL. It verifies each table by count and content hash, copies a
+delta since a watermark, and runs in reverse for a rollback. A cutover is
+one planned stop whose length the tool measures in a rehearsal on a copy
+first. The deployment sets the bound; the tool reports the measured time
+and the per-table verification.
+Rationale: an existing hub's history must move without loss, and the stop
+must be predictable.
+Observation: a fixture with every table populated round-trips SQLite →
+PostgreSQL → SQLite with equal hashes, and a table without a delta rule
+makes the tool refuse.
+
+### FHA-AREQ6: Encryption at rest: SQLCipher on single-host setups; unencrypted PostgreSQL on dedicated hosts is recommended for HA `[status:approved]` (operator, 2026-12-01)
+
+- A single-host hub on SQLite keeps SQLCipher. Its threat, other software
+  on the same machine reading the hub's data, is real where the hub shares
+  a machine with the user's other software.
+- In an HA setup the hub and the database run on dedicated hosts where no
+  user runs other software. Database-level encryption is not needed there,
+  and the unencrypted PostgreSQL is the recommended configuration: no
+  application-level sealing, no TDE, no patched server, and PostgreSQL's
+  own full-text search.
+- Such a deployment still uses disk encryption under the data directory,
+  the WAL and the backup staging, unlocked at boot from a key the host
+  holds. Backups are encrypted by the backup tool with a separate key, and
+  every connection uses TLS with `verify-full`.
+- A deployment that cannot dedicate its database hosts uses the option in
+  FHA-AREQ15.
+
+Rationale: SQLCipher was chosen to keep other software on the same machine
+from reading the data; dedicated database hosts remove that threat, and
+encrypting at the database level would cost search and operations for no
+gain there (operator, 2026-12-01).
+Observation: `docs/PostgreSQL-Deployment.md` § "Encryption at rest" states
+this, and the HA NixOS module's defaults match it.
+
+### FHA-AREQ7: Losing one replica fails no client request `[status:approved]` (operator, 2026-12-01)
+
+A replica crash, kill or power loss fails no client request. Clients retry
+on the other replica, and every non-idempotent request carries an
+idempotency key the server deduplicates in the database. Live streams
+resume by sequence number with no gap and no duplicate. Events are
+published to subscribers only after the append's own commit, and never wait
+for the session index.
+Rationale: "no outage" means no failed requests, not a short one.
+Observation: the hot-path harness, which counts sequence-number gaps and
+duplicates per stream, shows zero failed requests, gaps and duplicates
+across a replica kill.
+
+### FHA-AREQ8: Singleton jobs under database leases with fencing terms `[status:approved]` (operator, 2026-12-01)
+
+The planner owner, the claim executor, inventory per cloud account,
+pre-warm, history sync, the account-limits import and crash recovery each
+run under a database lease with a fencing term (M11, M14, M17). Every
+external effect they take carries the term.
+Rationale: with two replicas every leaderless loop runs twice.
+Observation: with two replicas, each singleton's effects carry one term at a
+time, and killing the holder moves the job within one lease period.
+
+### FHA-AREQ9: The LLM proxy runs as a pair with account-aware client failover `[status:approved]` (operator, 2026-12-01)
+
+From the operator's LLM-HA request (2026-11-13):
+
+- Clients hold an ordered list of proxy URLs with their CA pins. They fail
+  over when the primary does not answer and fail back calmly. They never
+  fall back to direct provider access.
+- Every request names the session's bound account, so the fallback proxy
+  adopts the sticky binding.
+- Each proxy selects and switches accounts on its own while the hub is
+  down.
+- The proxy registration is cached on each device, so a launch does not
+  need the hub.
+- A proxy can run stateless: its state directory on tmpfs, its credentials
+  and token answers loaded into RAM at start, no SQLite or WAL.
+
+Rationale: the proxy is on every LLM request's path.
+Observation: with the primary proxy killed, and again with the hub also
+stopped, running sessions keep their bound accounts on the fallback, and no
+LLM request fails after the client's retry.
+
+### FHA-AREQ12: Continuous backups and point-in-time recovery `[status:approved]` (operator, 2026-12-01)
+
+The hub's PostgreSQL database supports continuous off-host backups (base
+backups plus the WAL archive) and point-in-time recovery. M20's restore
+barrier keeps restored replicas from acting on stale leases.
+Rationale: replication protects against a lost host, not against a bad
+write.
+Observation: the NixOS VM test restores a pgBackRest backup to a point in
+time on a fresh node, and the restored replicas start behind the restore
+barrier.
+
+### FHA-AREQ15: Optional storage-level encryption for deployments that cannot dedicate their database hosts `[status:approved]` (operator, 2026-12-01)
+
+An HA deployment can run Percona Server for PostgreSQL with `pg_tde`. This
+is the SQLCipher analogue: pages are encrypted on disk, and the keyed
+server reads plaintext. Every table uses `tde_heap`, and WAL encryption is
+on. pgBackRest runs with Percona's archive wrappers and its own repository
+encryption. Patroni streaming replication and PostgreSQL's full-text search
+are unchanged. The option is a NixOS module switch with its own tests; it
+is not the default.
+Rationale: some deployments cannot keep other software off their database
+hosts. Of the options surveyed on 2026-12-01, only `pg_tde` is open source
+and works with Patroni, pgBackRest and PostgreSQL FTS. Cybertec's and EDB's
+TDE need subscriptions, and fscrypt and gocryptfs do not keep plaintext
+from software already running on the host.
+Observation: the option's NixOS VM tests (failover, backup and restore, no
+marker string in the data files or WAL, history-store conformance) pass.
+
 ## Cross-links
 
 - [Task-Resource-Management.md](Task-Resource-Management.md) — the abstract,
@@ -1949,7 +2173,7 @@ cases in the milestones all execute here.
 
 ## Implementation
 
-- [`crates/ah-local-db`](../crates/ah-local-db): SQLite-based write-ahead durability, transactions, and session state ledgers
+- [`crates/ah-local-db`](../crates/ah-local-db): the durable stores on SQLite and PostgreSQL, transactions, and session state ledgers; the clustering coordinator in `src/shard_coordinator.rs`
 - [`crates/ah-local-db/src/crash_recovery.rs`](../crates/ah-local-db/src/crash_recovery.rs): Crash recovery routines and uncommitted state reconciliation
 - [`crates/ah-local-db/src/session_fence.rs`](../crates/ah-local-db/src/session_fence.rs): Multi-process concurrency fencing and split-brain prevention
 - [`crates/ah-core`](../crates/ah-core): Task manager state persistence traits and error handling

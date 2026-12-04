@@ -29,7 +29,7 @@ use crate::{
     },
     view_model::{
         MouseAction, Msg as ViewModelMsg, ViewModel,
-        extras_defaults::{ExtrasApi, extras_refresh, perform_extras_edits},
+        extensions_defaults::{ExtensionsApi, extras_refresh, perform_extras_edits},
         input::InputState,
         settings_dialog::{SettingsDialogState, SettingsTab},
         team_management::{TeamApi, perform_team_intent, teams_refresh},
@@ -152,8 +152,8 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     // only an `Arc<dyn TaskManager>`, not a `RestClient`).
     let team_ctx = resolve_team_context();
 
-    // Extras defaults (EX17): resolve the live `ExtrasApi` seam + acting org so the
-    // Settings dialog's Extras tab loads + persists per-scope defaults against the
+    // Extensions defaults (EX17): resolve the live `ExtensionsApi` seam + acting org so the
+    // Settings dialog's Extensions tab loads + persists per-scope defaults against the
     // running server. `None` (no remote server / org) gates the tab to its notice.
     // The env-based resolution shares `resolve_rest_context` with the Teams tab.
     let extras_ctx = resolve_extras_context();
@@ -449,10 +449,10 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                             view_model.needs_redraw = true;
                         }
 
-                        // EX17: drive the Settings dialog's Extras tab against the
+                        // EX17: drive the Settings dialog's Extensions tab against the
                         // live server — mirror of the Teams-tab drive above. Loads
                         // the per-scope defaults on first show and persists any
-                        // accumulated fragment edits; a no-op for non-Extras keys.
+                        // accumulated fragment edits; a no-op for non-Extensions keys.
                         if drive_settings_extras_tab(&mut view_model, extras_ctx.as_ref()).await {
                             view_model.needs_redraw = true;
                         }
@@ -659,7 +659,7 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                     view_model.needs_redraw = true;
                 }
 
-                // EX17: lazily load the Extras tab's per-scope defaults once the tab
+                // EX17: lazily load the Extensions tab's per-scope defaults once the tab
                 // is shown, covering entry paths that don't run the key arm (e.g. a
                 // mouse click on the tab). Cheap after the first sync.
                 if drive_settings_extras_tab(&mut view_model, extras_ctx.as_ref()).await {
@@ -832,14 +832,14 @@ fn resolve_team_context() -> Option<TeamContext> {
 }
 
 /// The single env-based resolution shared by the Settings dialog's live tabs
-/// (Teams OT7 + Extras EX17): the dashboard loop holds only an `Arc<dyn
+/// (Teams OT7 + Extensions EX17): the dashboard loop holds only an `Arc<dyn
 /// TaskManager>`, not a `RestClient`, so it rebuilds one from the same canonical
 /// env the REST-backed `ah` commands use — the base URL (`AH_REMOTE_SERVER` /
 /// `AH_REST_BASE_URL`), the acting org (`AH_PLATFORM_ORG`) and the API key
 /// (`AH_API_KEY`). Returns `None` (⇒ gated notice on the tabs) whenever the base
 /// URL or org is absent (a purely-local TUI with no platform), so the default
 /// product is unaffected. The returned `RestClient` implements BOTH the `TeamApi`
-/// and `ExtrasApi` seams.
+/// and `ExtensionsApi` seams.
 fn resolve_rest_context() -> Option<(ah_rest_client::RestClient, String)> {
     let base_url = std::env::var("AH_REMOTE_SERVER")
         .ok()
@@ -861,26 +861,26 @@ fn resolve_rest_context() -> Option<(ah_rest_client::RestClient, String)> {
     Some((client, org))
 }
 
-/// Live Extras-defaults context for the Settings dialog's Extras tab (EX17): the
-/// injectable [`ExtrasApi`] seam (backed by `ah_rest_client::RestClient` in
+/// Live Extensions-defaults context for the Settings dialog's Extensions tab (EX17): the
+/// injectable [`ExtensionsApi`] seam (backed by `ah_rest_client::RestClient` in
 /// production, a fake in tests) plus the acting org id. `None` gates the tab to its
 /// unavailable notice. Mirrors [`TeamContext`]; the `RestClient` resolved by
 /// [`resolve_rest_context`] implements both seams.
-pub struct ExtrasContext {
-    /// The async REST seam the Extras tab drives (get / set extra defaults).
-    pub api: Arc<dyn ExtrasApi>,
-    /// The acting org id. The `/extras/defaults` endpoint derives the org from the
+pub struct ExtensionsContext {
+    /// The async REST seam the Extensions tab drives (get / set extra defaults).
+    pub api: Arc<dyn ExtensionsApi>,
+    /// The acting org id. The `/extensions/defaults` endpoint derives the org from the
     /// authenticated context, so this is informational parity with `TeamContext`
     /// (and the anchor for a future finer scope key).
     pub org: String,
 }
 
-/// Resolve the live [`ExtrasContext`] for the Extras tab from the same env as the
+/// Resolve the live [`ExtensionsContext`] for the Extensions tab from the same env as the
 /// Teams tab (see [`resolve_rest_context`]). Returns `None` (⇒ gated notice)
 /// whenever there is no remote server / org configured.
-fn resolve_extras_context() -> Option<ExtrasContext> {
+fn resolve_extras_context() -> Option<ExtensionsContext> {
     let (client, org) = resolve_rest_context()?;
-    Some(ExtrasContext {
+    Some(ExtensionsContext {
         api: Arc::new(client),
         org,
     })
@@ -949,13 +949,13 @@ pub async fn drive_teams_tab_dialog(
     false
 }
 
-/// Drive the Settings dialog's Extras tab (EX17) against the live server — the
-/// Extras analog of [`drive_settings_teams_tab`]. Called by the dashboard loop
+/// Drive the Settings dialog's Extensions tab (EX17) against the live server — the
+/// Extensions analog of [`drive_settings_teams_tab`]. Called by the dashboard loop
 /// after each key event and on tick while the Settings modal is open; a no-op
-/// unless the dialog is open on the Extras tab.
+/// unless the dialog is open on the Extensions tab.
 pub async fn drive_settings_extras_tab(
     view_model: &mut ViewModel,
-    extras_ctx: Option<&ExtrasContext>,
+    extras_ctx: Option<&ExtensionsContext>,
 ) -> bool {
     let Some(dialog) = view_model.settings_dialog.as_mut() else {
         return false;
@@ -963,7 +963,7 @@ pub async fn drive_settings_extras_tab(
     drive_extras_tab_dialog(dialog, extras_ctx).await
 }
 
-/// The Extras-tab dispatch for a single [`SettingsDialogState`], factored out of
+/// The Extensions-tab dispatch for a single [`SettingsDialogState`], factored out of
 /// [`drive_settings_extras_tab`] so it is directly testable (the dashboard loop
 /// only adds the `view_model.settings_dialog` lookup around it). Mirrors
 /// [`drive_teams_tab_dialog`]: key handling accumulated the `extensions.<name>.enabled`
@@ -976,9 +976,9 @@ pub async fn drive_settings_extras_tab(
 /// loop context), so the loop always drives the org tier.
 pub async fn drive_extras_tab_dialog(
     dialog: &mut SettingsDialogState,
-    extras_ctx: Option<&ExtrasContext>,
+    extras_ctx: Option<&ExtensionsContext>,
 ) -> bool {
-    if dialog.active_tab != SettingsTab::Extras {
+    if dialog.active_tab != SettingsTab::Extensions {
         return false;
     }
 

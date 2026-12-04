@@ -1294,7 +1294,6 @@ async fn write_whole_entry(
     debug!(
         session_id,
         turns = prepared.turn_count(),
-        tokens = prepared.token_count(),
         "session index: wrote a whole entry"
     );
     Ok(())

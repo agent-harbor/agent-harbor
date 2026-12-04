@@ -68,15 +68,16 @@ use ah_local_db::{
     RecordLayer4BranchStartingPointArtifactParams, StartingPointStore, TenantContext,
 };
 use ah_rest_api_contract::{
-    CreateTaskRequest, ExtrasRequest, ExtrasWithEntry, FilterQuery, OutputConfig, RepoConfig,
-    RepoMode, RoleExtrasRequest, RuntimeConfig, RuntimeType, SessionEvent, SessionStatus,
+    CreateTaskRequest, ExtensionsRequest, ExtensionsWithEntry, FilterQuery, OutputConfig,
+    RepoConfig, RepoMode, RoleExtensionsRequest, RuntimeConfig, RuntimeType, SessionEvent,
+    SessionStatus,
 };
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{
     Server, ServerConfig,
     dependencies::{DefaultServerDependencies, TaskController},
     executor::{RestClientRemoteRestTaskDispatcher, TaskExecutor},
-    models::{DatabaseSessionStore, SessionStore, StoredExtrasRequest},
+    models::{DatabaseSessionStore, SessionStore, StoredExtensionsRequest},
     starting_point_image_launcher::{
         ProviderNativeImageLaunchOutcome, ProviderNativeImageLaunchRequest,
         ProviderNativeImageLauncher,
@@ -250,19 +251,19 @@ async fn record_handoff_starting_point(state: &AppState) -> anyhow::Result<()> {
 /// version and a per-task option, a bare `--with`, a `--without`, and a
 /// role's selection. `option_len` sizes the option value (to push the bundle
 /// over the cap).
-fn selection(option_len: usize) -> ExtrasRequest {
-    let mut pinned = ExtrasWithEntry::from("stripe-finance@1.2.0".to_string());
+fn selection(option_len: usize) -> ExtensionsRequest {
+    let mut pinned = ExtensionsWithEntry::from("stripe-finance@1.2.0".to_string());
     pinned.options = Some(BTreeMap::from([(
         "window".to_string(),
         "w".repeat(option_len.max(1)),
     )]));
-    ExtrasRequest {
-        with: vec![pinned, ExtrasWithEntry::name("repo-stats")],
+    ExtensionsRequest {
+        with: vec![pinned, ExtensionsWithEntry::name("repo-stats")],
         without: vec!["spec-review".to_string()],
         roles: BTreeMap::from([(
             "reviewer".to_string(),
-            RoleExtrasRequest {
-                with: vec![ExtrasWithEntry::name("gamma")],
+            RoleExtensionsRequest {
+                with: vec![ExtensionsWithEntry::name("gamma")],
                 without: Vec::new(),
             },
         )]),
@@ -270,7 +271,7 @@ fn selection(option_len: usize) -> ExtrasRequest {
 }
 
 /// The image-backed task the user starts, so the executor hands it off.
-fn handoff_task_request(workspace: &Path, extras: ExtrasRequest) -> CreateTaskRequest {
+fn handoff_task_request(workspace: &Path, extras: ExtensionsRequest) -> CreateTaskRequest {
     CreateTaskRequest {
         execution_profile: None,
         budget: None,
@@ -311,7 +312,7 @@ fn handoff_task_request(workspace: &Path, extras: ExtrasRequest) -> CreateTaskRe
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: Some(extras),
+        extensions: Some(extras),
         manager: None,
         labels: HashMap::new(),
         origin: None,
@@ -346,7 +347,7 @@ struct Handoff {
 
 /// Start both servers, create the task on the originating one over REST and
 /// start it through the production executor.
-async fn hand_off(extras: ExtrasRequest, log: &mut TestLog) -> anyhow::Result<Handoff> {
+async fn hand_off(extras: ExtensionsRequest, log: &mut TestLog) -> anyhow::Result<Handoff> {
     let target_temp = tempfile::tempdir()?;
     let target_state = server_state(target_temp.path()).await?;
     let target_store = Arc::clone(&target_state.session_store);
@@ -400,10 +401,10 @@ async fn hand_off(extras: ExtrasRequest, log: &mut TestLog) -> anyhow::Result<Ha
         log.record(format!(
             "origin status {:?}, stored extras {:?}",
             session.session.status,
-            session.extras_request.as_ref().map(|stored| match stored {
-                StoredExtrasRequest::Request { request } =>
+            session.extensions_request.as_ref().map(|stored| match stored {
+                StoredExtensionsRequest::Request { request } =>
                     ah_extensions::handoff::describe_selection(request),
-                StoredExtrasRequest::Unreadable { error } => format!("unreadable: {error}"),
+                StoredExtensionsRequest::Unreadable { error } => format!("unreadable: {error}"),
             })
         ));
         if session.session.status.is_terminal() {
@@ -483,7 +484,7 @@ impl Handoff {
 /// The hand-off delivers the selection: the target server's task records the
 /// selection the originating task was created with, field for field, so the
 /// target's own launch resolves the same effective set. Fails while the
-/// hand-off sends `extras: None`.
+/// hand-off sends `extensions: None`.
 ///
 /// @spec platform/specs/Third-Party-Web-Integration.md (rule 11, decision 13)
 /// @spec specs/Department-SaaS-Connectors.md (M8 item 8)
@@ -510,9 +511,9 @@ async fn a_remote_rest_handoff_delivers_the_tasks_extension_selection() -> anyho
         .get_session(&remote_sessions[0])
         .await?
         .expect("the target server holds the handed-off session");
-    log.record(format!("target extras: {:?}", remote.extras_request));
-    match remote.extras_request {
-        Some(StoredExtrasRequest::Request { request }) => assert_eq!(
+    log.record(format!("target extras: {:?}", remote.extensions_request));
+    match remote.extensions_request {
+        Some(StoredExtensionsRequest::Request { request }) => assert_eq!(
             request, extras,
             "the target task must carry the originating task's selection unchanged"
         ),
@@ -521,7 +522,7 @@ async fn a_remote_rest_handoff_delivers_the_tasks_extension_selection() -> anyho
     Ok(())
 }
 
-/// A selection whose bundle (the target's `extras`, as serialized into the
+/// A selection whose bundle (the target's `extensions`, as serialized into the
 /// request) is over 1 MiB is refused before anything is sent: the originating
 /// session fails naming the selection and the cap, and the target server
 /// holds no session.

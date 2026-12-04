@@ -336,6 +336,30 @@ pub trait ContainedProcess: Send + Sync {
     /// - The method may poll periodically rather than blocking efficiently,
     ///   depending on the implementation.
     /// - A timeout of `Duration::ZERO` performs a single check without waiting.
+    ///
+    /// # The contract a supervisor relies on
+    ///
+    /// Agent Session Supervision §4 step 6 and Task-Resource-Management §8.3
+    /// start a replacement only after the stale execution's process tree is
+    /// confirmed gone, so `Ok(true)` is that confirmation and must mean all of
+    /// this (the shared contract suite, [`crate::contract`], checks it on
+    /// every platform):
+    ///
+    /// - every process this container ever observed as a member, identified
+    ///   by its PID **and** its birth identity (start time, creation time),
+    ///   no longer exists; a process now holding a member's recycled PID is
+    ///   not a member and neither delays nor receives anything;
+    /// - the root's exit alone is not enough: a descendant that left the
+    ///   root's process group or session while still a member keeps the
+    ///   container non-empty;
+    /// - a listing that could not be read completely (a hidden `/proc`, an
+    ///   unreadable membership file) never confirms anything: the answer is
+    ///   then `Ok(false)` until a complete reading shows the tree gone.
+    ///
+    /// What a container can discover is bounded by its tier: a tier that is
+    /// not [`escape-proof`](ContainmentTier::is_escape_proof) cannot see a
+    /// descendant that escaped between two observations, and says so in its
+    /// own documentation.
     fn wait_empty(&self, timeout: Duration) -> Result<bool, ContainError>;
 }
 

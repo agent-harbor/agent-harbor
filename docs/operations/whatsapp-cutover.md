@@ -84,10 +84,11 @@ the install is production-ready.
 2. Click **Create template**. Pick the **Utility** category (Meta
    classifies templates into Marketing / Utility / Authentication —
    Utility is the right bucket for transactional agent replies).
-3. Name the template `agent_reply_template` (this is the default
-   name AH's M2 dispatcher looks up; you can override via
-   `install_metadata.agent_reply_template`). Pick a language code,
-   typically `en_US`.
+3. Name the template (for example `agent_reply_template`) and pick
+   a language code, typically `en_US`. Both go in the install body
+   (§6) as `agent_reply_template` and
+   `agent_reply_template_language`; an install without a template
+   cannot answer outside the session window.
 4. In the **Body** section, write the placeholder copy:
    `Your Agent Harbor assistant has a response for you: {{1}}`.
    The `{{1}}` is a Meta-style positional parameter — AH's
@@ -164,6 +165,8 @@ curl -X POST https://<ah-instance>/api/v1/chat/whatsapp/install \
   "access_token": "<token from §4>",
   "app_secret": "<app secret from §2 step 5>",
   "verify_token": "<a random 32-byte hex you choose>",
+  "agent_reply_template": "<approved template name from §3>",
+  "agent_reply_template_language": "<its language code, e.g. en_US>",
   "send_unbound_hint": true
 }
 EOF
@@ -234,12 +237,15 @@ Once §6 canary passes against the test phone number:
    dashboard → **WhatsApp → API Setup → Add phone number**. Pick
    the production number from §1; Meta sends a verification SMS / IVR
    call. Complete the verification flow.
-2. The new phone number gets its own **Phone number ID**. Update
-   `install_metadata.phone_number_id` (M3 ships a `PATCH` endpoint
-   for in-place install updates; until that lands, the operator
-   revokes the canary install via
-   `DELETE /api/v1/chat/whatsapp/install/<id>` and re-creates it via
-   `POST` with the production phone number id).
+2. The new phone number gets its own **Phone number ID**, so the
+   install is replaced: revoke the canary install via
+   `DELETE /api/v1/chat/whatsapp/install/<id>` and create the
+   production install via the §6 `POST` with the production phone
+   number id and a fresh `verify_token`. The new install has its own
+   `webhook_url`, and Meta still calls the revoked one, which answers
+   404 (§9). Repeat §6.1 with the new `webhook_url` and
+   `verify_token`: **Verify and Save** must succeed and the
+   `messages` field must stay subscribed before you continue.
 3. **Move the App to Live mode.** In the Meta app dashboard,
    toggle **App Mode** from Development to Live. Live mode unlocks
    the production message budget (1,000 → 100,000 unique recipients

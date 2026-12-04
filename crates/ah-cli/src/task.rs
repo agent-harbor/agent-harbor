@@ -1199,12 +1199,12 @@ impl TaskCreateArgs {
     /// `options`). `None` without `--with`, so a task with no Extension
     /// request sends exactly what it sent before. The server expands a
     /// connector or preset and fails closed on an unknown name
-    /// ([`crate::extras_resolve::expand_with_references`] semantics).
+    /// ([`crate::extensions_resolve::expand_with_references`] semantics).
     ///
     /// An entry that does not parse is passed through verbatim for the server
     /// to refuse rather than dropped; [`Self::validate_with_extras`] has
     /// already refused it before any side effect on every real run.
-    fn rest_extras_request(&self) -> Option<ah_rest_api_contract::ExtrasRequest> {
+    fn rest_extensions_request(&self) -> Option<ah_rest_api_contract::ExtensionsRequest> {
         if self.with_extras.is_empty() {
             return None;
         }
@@ -1212,11 +1212,12 @@ impl TaskCreateArgs {
             .with_extras
             .iter()
             .map(|entry| {
-                rest_extras_with_entry(entry)
-                    .unwrap_or_else(|_| ah_rest_api_contract::ExtrasWithEntry::from(entry.as_str()))
+                rest_extensions_with_entry(entry).unwrap_or_else(|_| {
+                    ah_rest_api_contract::ExtensionsWithEntry::from(entry.as_str())
+                })
             })
             .collect();
-        Some(ah_rest_api_contract::ExtrasRequest {
+        Some(ah_rest_api_contract::ExtensionsRequest {
             with,
             ..Default::default()
         })
@@ -1242,17 +1243,17 @@ impl TaskCreateArgs {
         match route {
             TaskExecutionRoute::Server { .. } => {
                 for entry in &self.with_extras {
-                    ah_extras::parse_with_selector(entry)
+                    ah_extensions::parse_with_selector(entry)
                         .map_err(|message| anyhow::anyhow!(message))?;
                 }
             }
             TaskExecutionRoute::Local => {
-                let store = crate::extras_resolve::resolution_store_in(
+                let store = crate::extensions_resolve::resolution_store_in(
                     resolved_json,
                     provenance,
-                    ah_extras::store::extensions_store_roots(),
+                    ah_extensions::store::extensions_store_roots(),
                 );
-                crate::extras_resolve::expand_with_flags(&self.with_extras, &store)?;
+                crate::extensions_resolve::expand_with_flags(&self.with_extras, &store)?;
             }
         }
         Ok(())
@@ -1313,7 +1314,7 @@ impl TaskCreateArgs {
             delivery: None,
             output: self.rest_output_config(),
             task_executor: Some(TaskExecutorRequest::agent_harbor()),
-            extras: self.rest_extras_request(),
+            extensions: self.rest_extensions_request(),
             // Manager consent boundary for this task: carry the resolved
             // `--auto-answer` categories to the server so the loop driver's
             // Manager knows which blocked questions / async feedback / product
@@ -5628,11 +5629,11 @@ kind = "fixture"
 
         // REST request: bare names stay bare, a pin becomes a version, an
         // option suffix becomes the per-task option map.
-        let request = args.rest_extras_request().expect("--with yields an extras request");
+        let request = args.rest_extensions_request().expect("--with yields an extras request");
         assert_eq!(request.with.len(), 3);
         assert_eq!(
             request.with[0],
-            ah_rest_api_contract::ExtrasWithEntry::name("finance-suite")
+            ah_rest_api_contract::ExtensionsWithEntry::name("finance-suite")
         );
         assert_eq!(request.with[1].name, "stripe-finance");
         assert_eq!(
@@ -5645,7 +5646,7 @@ kind = "fixture"
         );
         assert_eq!(request.with[2].reference(), "legal-suite@1.0.0");
         assert!(
-            base_task_args().rest_extras_request().is_none(),
+            base_task_args().rest_extensions_request().is_none(),
             "no --with, no extras request"
         );
 
@@ -10745,15 +10746,15 @@ fn compare_with_golden_snapshot(
 }
 
 /// One `--with` selector (`name[@version][:key=value,…]`) as the structured
-/// `with` entry of a REST `extras` request: the reference, its pinned
+/// `with` entry of a REST `extensions` request: the reference, its pinned
 /// version, and its per-task options. Shared by `ah task create --with` and
 /// `ah agent start --with` against a server, so both send a selector in the
 /// same form. An entry that does not parse is the parser's error.
-pub(crate) fn rest_extras_with_entry(
+pub(crate) fn rest_extensions_with_entry(
     selector: &str,
-) -> std::result::Result<ah_rest_api_contract::ExtrasWithEntry, String> {
-    let selector = ah_extras::parse_with_selector(selector)?;
-    let mut parsed = ah_rest_api_contract::ExtrasWithEntry::from(selector.reference);
+) -> std::result::Result<ah_rest_api_contract::ExtensionsWithEntry, String> {
+    let selector = ah_extensions::parse_with_selector(selector)?;
+    let mut parsed = ah_rest_api_contract::ExtensionsWithEntry::from(selector.reference);
     if !selector.options.is_empty() {
         parsed.options = Some(selector.options);
     }

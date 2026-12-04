@@ -1,0 +1,70 @@
+#+TITLE: The live activity reducer recognises only client-side event names, so real thought and tool events are dropped
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 1a3df2db91e3
+  :area: webui/shared/src/state/types/index.ts (applyEventToActivity); webui/app/src/components/task-feed/session/useSessionLiveActivity.ts; webui/app/src/state/live-store.ts (applySessionEvent)
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review, batch d032), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  applyEventToActivity, which drives the live activity rows of session cards
+  (useSessionLiveActivity) and LiveStore.applySessionEvent, branches on
+  event.type 'thinking' and 'tool_execution'. The server's SessionEvent wire
+  contract (crates/ah-rest-api-contract/src/types.rs, serde tag `type`,
+  snake_case) sends 'thought', 'tool_use' and 'tool_result', which match no
+  branch, and no layer between subscribeToSession and the reducer renames
+  them. The main Task Details ActivityFeed accepts both names (activity-
+  presentation.ts) and has a recorded-wire replay test; the session-card path
+  has neither. The testing guide taught the client names, so unit tests of
+  this reducer pass on events the server never sends.
+
+* Expected
+
+  docs/webui-testing/How-To-Write-Tests.md (test events have the shape of the
+  SessionEvent wire contract) and the wire contract itself: a thought event
+  adds a thinking row, a tool_use event starts a tool row, a tool_result event
+  completes it.
+
+* Evidence
+
+  Measured by search on 2026-11-30 against agents 1a3df2db91e3. Nothing ran.
+  An independent reader upheld the finding with corrections (the audit reports
+  the server names absent from its captures rather than emitted; the
+  ActivityFeed path already accepts both). The guide was moved to the wire
+  vocabulary in 55bcc49b7 (branch campaign/spec-review-d032).
+
+  #+begin_example
+  $ git show 1a3df2db91e3:webui/shared/src/state/types/index.ts | grep -n -e "'thinking'" -e "'tool_execution'" -e "'thought'" -e "'tool_use'" -e "'tool_result'"
+  40:  | { type: 'thinking'; text: string }
+  112:    return { type: 'thinking', text: decodeTextField(event.thought) };
+  138:    case 'thinking':
+  187:  if (event.type === 'thinking') {
+  191:      { type: 'thinking' as const, text: decodeTextField((event as any).thought) },
+  194:    event.type === 'tool_execution' &&
+  204:  } else if (event.type === 'tool_execution') {
+  257:    next.rows = [...current.rows, { type: 'thinking' as const, text: label }].slice(-3);
+  264:    next.rows = [...current.rows, { type: 'thinking' as const, text: label }].slice(-3);
+  271:    next.rows = [...current.rows, { type: 'thinking' as const, text: label }].slice(-3);
+  #+end_example
+
+* Related
+
+  - docs/audits/Activity-View-Fidelity-Audit-2026-11-05.md F0 (content
+    delivery, planned as AF-M8).
+
+* Confirmation
+
+  Demonstrated by the search under * Evidence. The regression test owed by the
+  fix is a vitest case beside the existing reducer tests: applyEventToActivity
+  on {type: 'thought', thought: 'x'} adds a thinking row; on {type:
+  'tool_use', tool_name: 'Bash', tool_args: '{}'} adds a tool row; on {type:
+  'tool_result', tool_name: 'Bash', tool_output: 'done'} updates it; a vitest
+  `test.fails` marker can hold it until the fix. Control: the existing
+  'thinking' case still passes. Not written here: node and yarn exist only in
+  the dev shell, which this host could not start.

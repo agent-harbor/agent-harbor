@@ -1,0 +1,66 @@
+#+TITLE: The GitLab signed-webhook verifier checks a Stripe-style =t=…,v1=<hex>= header instead of GitLab's signing protocol, and ignores the install's recorded scheme
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 49d1f1222
+  :area: crates/ah-bot-manager/src/adapters/gitlab/signature.rs, crates/ah-bot-manager/src/adapters/gitlab/client.rs
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review, batch d014), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  =signature.rs= documents and verifies =webhook-signature: t=<unix_ts>,v1=<hex_hmac>=
+  with =v1= = =HMAC-SHA256(secret, "t=<unix_ts>." + body)=, and falls back to
+  =X-Gitlab-Token= whatever the install says. Hooks are registered with the
+  legacy =token= field (=client.rs= ="token": signing_secret=), so GitLab
+  sends =X-Gitlab-Token= and the signed path is reached only for a hook
+  someone gives a signing token by hand. GitLab signs
+  ={message_id}.{timestamp}.{body}= with the base64-decoded =whsec_= key and
+  sends space-separated =v1,{base64_signature}= values
+  (https://docs.gitlab.com/user/project/integrations/webhooks/, "Signing tokens").
+
+* Expected
+
+  =docs/operations/gitlab-cutover.md= Appendix B: each install records the
+  scheme its hook was registered with: =signed= (signing token, GitLab's
+  protocol, five-minute timestamp window) or =legacy= (=X-Gitlab-Token=);
+  a delivery is checked by its install's scheme only.
+
+* Evidence
+
+  Measured by search: the commands below were run on 2026-11-30 against
+  the source at =49d1f1222= (=origin/agents=), and their output shows the
+  code doing what =* Observed= says. No build and no test ran; where the
+  defect is a disagreement with a vendor's protocol, that half rests on
+  the vendor documentation quoted under =* Observed=. An independent
+  reader, given only the finding and the documents, upheld it before this
+  record was filed, and its corrections are applied here. The document
+  was corrected to the intended design in =2586a9659= (branch
+  =campaign/spec-review-d014=).
+
+  #+begin_example
+  $ git grep -n '"token"' -- crates/ah-bot-manager/src/adapters/gitlab/client.rs | head -3; git grep -n 'v1=<hex_hmac>` is' -- crates/ah-bot-manager/src/adapters/gitlab/signature.rs; git grep -n 'signature_scheme' -- crates/ah-bot-manager/src/adapters/gitlab/ crates/ah-rest-server/src/ | grep -v '^.*//' || echo '(no non-comment reader of signature_scheme in the GitLab adapter or the REST server)'
+  crates/ah-bot-manager/src/adapters/gitlab/client.rs:1009:            "token": signing_secret,
+  crates/ah-bot-manager/src/adapters/gitlab/signature.rs:15://!    where `v1=<hex_hmac>` is `HMAC-SHA256(secret, "t=<unix_ts>." + body)`.
+  crates/ah-bot-manager/src/adapters/gitlab/client.rs:1602:    fn webhook_signature_scheme(&self) -> WebhookSignatureScheme {
+  crates/ah-bot-manager/src/adapters/gitlab/client.rs:1688:    fn webhook_signature_scheme(&self) -> WebhookSignatureScheme {
+  crates/ah-rest-server/src/handlers/gitlab_oauth.rs:1147:        "signature_scheme".to_string(),
+  #+end_example
+
+* Related
+
+  - The GitLab group and project-hook records filed with this one.
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence= and GitLab's documentation.
+  The regression test owed by the fix, in the =gitlab= adapter's
+  =signature= tests: a delivery signed the way GitLab's documentation
+  shows (a =whsec_= key, =webhook-id=, =webhook-timestamp=, a two-entry
+  =webhook-signature= list with one valid entry) is accepted for a
+  =signed= install; the same delivery with an =X-Gitlab-Token= only is
+  refused for a =signed= install; a stale timestamp is refused.

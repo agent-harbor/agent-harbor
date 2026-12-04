@@ -870,7 +870,8 @@ search field. While the palette is open:
 #### LRK-AREQ5: The status bar names the leader
 
 The native view's status bar always names the resolved leader in its
-rightmost item, `Ctrl+6 then key` (compact `Ctrl+6 …`), and clicking that
+leftmost item (operator, 2026-12-02), `Ctrl+6 then key` (compact `Ctrl+6 …`),
+the post-leader keys following it, and clicking that
 caption enters leader mode. Each command in the row shows only its
 post-leader key before its label (`n New conversation`, `? All shortcuts`,
 `t Shell`); keys that need no leader are written whole
@@ -879,8 +880,10 @@ leader. While leader mode is active the status bar lists the most prominent
 followers instead. The bare-key hints of earlier versions (`F4 Switch to AH
 TUI`, `F10 Close session`) are not shown: their keys are followers now. The
 caption is shown while any leader command is shown and drops after all of
-them; shortcuts drop before the session indicators, by tier
-([SVSB-AREQ14](Session-Viewer-Status-Bar.md#svsb-areq14)). The caption's forms,
+them; by default shortcuts drop before the session indicators, by the
+priorities the template gives them
+([SVSB-AREQ14](Session-Viewer-Status-Bar.md#svsb-areq14),
+[SVSB-AREQ15](Session-Viewer-Status-Bar.md#svsb-areq15)). The caption's forms,
 its place, the leader-mode row and the drop order are in
 [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#leader-mode).
 

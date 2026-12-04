@@ -190,9 +190,21 @@ pub fn parse_layer(content: &str, scope: crate::Scope) -> Result<Layer, Vec<crat
     let navigation_faults = ah_config_types::multiplexer_navigation::normalize_layer(&mut json);
     flatten_general_section(&mut json);
     unwrap_legacy_default_agents_table(&mut json);
+    // A role's or a profile's retired `extras` key reads as `extensions`;
+    // `ah config` warns of it, naming the file
+    // (`ah_config_types::extensions::retired_extras_keys`).
+    let extras_key_faults = ah_config_types::extensions::rename_retired_extras_keys(&mut json);
+    // `tui.status-bar.tiers` and `drop-order` are retired by the widgets'
+    // priorities in the template (SVSB-AREQ15): each is a fault naming the
+    // replacement, and is taken out before the schema check so that the
+    // schema, which no longer knows it, does not report it again.
+    let status_bar_retired_faults =
+        ah_config_types::status_bar_template::take_retired_keys(&mut json);
 
     let mut faults: Vec<crate::LayerFault> = navigation_faults
         .into_iter()
+        .chain(extras_key_faults)
+        .chain(status_bar_retired_faults)
         .map(|(key, problem)| crate::LayerFault::Key { key, problem })
         .collect();
     faults.extend(multiplexer_navigation_faults(&json, scope));
@@ -291,11 +303,12 @@ pub fn multiplexer_navigation_faults(json: &J, scope: crate::Scope) -> Vec<crate
         .collect()
 }
 
-/// Faults for the status row's templates and drop order
+/// Faults for the status row's templates
 /// (`ah_config_types::status_bar_template::layer_faults`,
-/// `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8): a template naming an
-/// unknown widget, a second `{spacer}` or text outside braces is a
-/// configuration error the layer's warning names, with its file.
+/// `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8, SVSB-AREQ15): a template
+/// naming an unknown widget, a third `{spacer}`, text outside braces or a bad
+/// priority is a configuration error the layer's warning names, with its
+/// file.
 pub fn status_bar_template_faults(json: &J) -> Vec<crate::LayerFault> {
     ah_config_types::status_bar_template::layer_faults(json)
         .into_iter()

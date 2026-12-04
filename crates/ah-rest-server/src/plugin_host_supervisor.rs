@@ -30,7 +30,10 @@
 //!     against the `consumes` the tenant's `hello` declared, answered by the
 //!     server's own provider with the server's own credential, and its
 //!     `service/result` written back the same way
-//!     ([`crate::plugin_core_services`]);
+//!     ([`crate::plugin_core_services`]); and a `repositories/query` line
+//!     (protocol 1.7, the `repositories.read` capability) is decided against
+//!     that tenant's grants and answered from the repository state fetcher's
+//!     model of its organization only ([`crate::plugin_repositories`]);
 //!   - **tell each generation the TUI boxes**: the dashboard's
 //!     `contribution/resize` POSTs are forwarded once the child has said
 //!     `hello`, and right after that handshake the child is first told the last
@@ -71,6 +74,7 @@ use crate::plugin_core_services::{CoreServiceDecision, CoreServiceGrants};
 use crate::plugin_frames::{
     ContributionResizeRecord, ViewerCloseRecord, ViewerLine, ViewerOpenRecord, plugin_frame_hub,
 };
+use crate::plugin_repositories::{RepositoriesDecision, RepositoriesGrants};
 use crate::plugin_sessions::{SessionsDecision, SessionsGrants};
 
 /// Where the supervisor finds the host `serve` entry, its runner, and the plugin
@@ -782,7 +786,11 @@ where
 /// holds back the frames behind it. Without `replies` a query is not answered.
 /// A `service/invoke` line to a core provider (protocol 1.6) is decided against
 /// the `consumes` of this generation's `hello` lines ([`CoreServiceGrants`]) and
-/// answered the same way, from its own task.
+/// answered the same way, from its own task, and so is a `repositories/query`
+/// line (protocol 1.7, the `repositories.read` capability) against the
+/// `repositories.read` grants ([`RepositoriesGrants`]), answered from the
+/// repository state fetcher's model of the tenant's organization
+/// ([`crate::plugin_repositories`]).
 async fn pump_stdout_with_replies<R>(
     stdout: R,
     commercial: bool,
@@ -803,6 +811,8 @@ async fn pump_stdout_with_replies<R>(
     let mut activity: HashMap<String, Vec<(String, ActivityItem)>> = HashMap::new();
     // The plugins each tenant's `hello` granted `sessions.read` (protocol 1.3).
     let mut sessions_grants = SessionsGrants::default();
+    // The plugins each tenant's `hello` granted `repositories.read` (protocol 1.7).
+    let mut repositories_grants = RepositoriesGrants::default();
     // The consumers each tenant's `hello` declared (protocol 1.6 core providers).
     let mut core_grants = CoreServiceGrants::default();
     let core_calls = std::sync::Arc::new(tokio::sync::Semaphore::new(
@@ -813,6 +823,10 @@ async fn pump_stdout_with_replies<R>(
     // store reads.
     let session_reads = std::sync::Arc::new(tokio::sync::Semaphore::new(
         crate::plugin_sessions::MAX_CONCURRENT_SESSION_READS,
+    ));
+    // Likewise for repository reads, which may run Git in a mirror.
+    let repository_reads = std::sync::Arc::new(tokio::sync::Semaphore::new(
+        crate::plugin_repositories::MAX_CONCURRENT_REPOSITORY_READS,
     ));
     loop {
         let line = match lines.next_line().await {
@@ -856,6 +870,7 @@ async fn pump_stdout_with_replies<R>(
                     }
                     for tenant in &targets {
                         sessions_grants.record_hello(tenant, &params);
+                        repositories_grants.record_hello(tenant, &params);
                         core_grants.record_hello(tenant, &params);
                     }
                     let plugins = params
@@ -904,6 +919,100 @@ async fn pump_stdout_with_replies<R>(
                             .await;
                             let _ = replies
                                 .send(crate::plugin_sessions::result_line(Some(&tenant), &result));
+                        });
+                    }
+                }
+            }
+            // Protocol 1.7: a plugin asks about one of its tenant's repositories.
+            ah_plugin_protocol::repositories::REPOSITORIES_QUERY_METHOD => {
+                let Some(replies) = replies.as_ref() else {
+                    continue;
+                };
+                match crate::plugin_repositories::decide(
+                    envelope.scope.as_deref(),
+                    envelope.tenant.as_deref(),
+                    &envelope.params,
+                    &repositories_grants,
+                ) {
+                    RepositoriesDecision::Drop => {}
+                    RepositoriesDecision::Refuse { tenant, result } => {
+                        debug!(plugin = %result.plugin, "plugin-host: repositories/query refused");
+                        let _ = replies.send(crate::plugin_repositories::result_line(
+                            tenant.as_deref(),
+                            &result,
+                        ));
+                    }
+                    RepositoriesDecision::Read {
+                        tenant,
+                        org,
+                        canonical,
+                        query,
+                    } => {
+                        let replies = replies.clone();
+                        let repository_reads = repository_reads.clone();
+                        tokio::spawn(async move {
+                            // Never closed: this waits for a permit.
+                            let _permit = repository_reads.acquire_owned().await;
+                            let result = crate::plugin_repositories::answer(
+                                crate::plugin_repositories::current_plugin_repositories_fetcher(),
+                                &org,
+                                &canonical,
+                                &query,
+                            )
+                            .await;
+                            let _ = replies.send(crate::plugin_repositories::result_line(
+                                Some(&tenant),
+                                &result,
+                            ));
+                        });
+                    }
+                }
+            }
+            // Protocol 1.7: a plugin registers interest in a repository its
+            // options name.
+            ah_plugin_protocol::repositories::REPOSITORIES_REGISTER_METHOD => {
+                let Some(replies) = replies.as_ref() else {
+                    continue;
+                };
+                match crate::plugin_repositories::decide_register(
+                    envelope.scope.as_deref(),
+                    envelope.tenant.as_deref(),
+                    &envelope.params,
+                    &repositories_grants,
+                ) {
+                    crate::plugin_repositories::RegisterDecision::Drop => {}
+                    crate::plugin_repositories::RegisterDecision::Refuse { tenant, result } => {
+                        debug!(plugin = %result.plugin, "plugin-host: repositories/register refused");
+                        let _ = replies.send(crate::plugin_repositories::register_result_line(
+                            tenant.as_deref(),
+                            &result,
+                        ));
+                    }
+                    crate::plugin_repositories::RegisterDecision::Register {
+                        tenant,
+                        org,
+                        canonical,
+                        request,
+                        decls,
+                    } => {
+                        let replies = replies.clone();
+                        let repository_reads = repository_reads.clone();
+                        tokio::spawn(async move {
+                            // Never closed: this waits for a permit.
+                            let _permit = repository_reads.acquire_owned().await;
+                            let result = crate::plugin_repositories::register(
+                                crate::plugin_repositories::current_plugin_repositories_service(),
+                                &tenant,
+                                &org,
+                                &canonical,
+                                &request,
+                                &decls,
+                            )
+                            .await;
+                            let _ = replies.send(crate::plugin_repositories::register_result_line(
+                                Some(&tenant),
+                                &result,
+                            ));
                         });
                     }
                 }
@@ -962,19 +1071,49 @@ async fn pump_stdout_with_replies<R>(
                     envelope.params,
                 );
                 tokio::spawn(async move {
-                    if let crate::plugin_intents::IntentLine::Answer { tenant, result } =
-                        crate::plugin_intent_grants::decide_with_grants(
-                            crate::plugin_tenancy::current_plugin_db(),
-                            scope.as_deref(),
-                            tenant.as_deref(),
-                            &params,
-                        )
-                        .await
+                    match crate::plugin_intent_grants::decide_with_grants(
+                        crate::plugin_tenancy::current_plugin_db(),
+                        scope.as_deref(),
+                        tenant.as_deref(),
+                        &params,
+                    )
+                    .await
                     {
-                        let _ = replies.send(crate::plugin_intents::result_line(
-                            tenant.as_deref(),
-                            &result,
-                        ));
+                        crate::plugin_intents::IntentLine::Answer { tenant, result } => {
+                            let _ = replies.send(crate::plugin_intents::result_line(
+                                tenant.as_deref(),
+                                &result,
+                            ));
+                        }
+                        crate::plugin_intents::IntentLine::Deliver {
+                            tenant,
+                            viewer,
+                            intent,
+                            result,
+                        } => {
+                            let answer = crate::plugin_intents::answer_viewed(
+                                &tenant, &viewer, &intent, *result,
+                            );
+                            let _ = replies
+                                .send(crate::plugin_intents::result_line(Some(&tenant), &answer));
+                        }
+                        crate::plugin_intents::IntentLine::DeliverSession {
+                            tenant,
+                            session_id,
+                            intent,
+                            result,
+                        } => {
+                            let answer = crate::plugin_intents::answer_session(
+                                &tenant,
+                                &session_id,
+                                &intent,
+                                *result,
+                            )
+                            .await;
+                            let _ = replies
+                                .send(crate::plugin_intents::result_line(Some(&tenant), &answer));
+                        }
+                        crate::plugin_intents::IntentLine::Drop => {}
                     }
                 });
             }

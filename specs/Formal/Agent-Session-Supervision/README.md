@@ -23,6 +23,8 @@ The positive model checks:
   resource or assignment absence while a running or fenced execution remains
   physically extant;
 - no more than one authoritative execution;
+- never two running executions of one obligation: an ordinary recovery launch
+  waits until every earlier execution of the obligation is retired;
 - no accepted output from an invalid lease or epoch;
 - approved, ready privileged prerequisites gate authoritative execution;
 - eventual return of every open parent or child obligation to authoritative

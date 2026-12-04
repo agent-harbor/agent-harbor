@@ -2894,7 +2894,7 @@ const LLM_BASE_URL_ENV_NAMES: [&str; 6] = [
 /// skipping URLs without an authority component.
 #[cfg(target_os = "linux")]
 fn push_egress_host(hosts: &mut Vec<String>, url: &str) {
-    if let Some(host) = crate::agent::extras_launch::egress_host_from_url(url) {
+    if let Some(host) = crate::agent::extensions_launch::egress_host_from_url(url) {
         if !hosts.iter().any(|existing| existing.eq_ignore_ascii_case(&host)) {
             hosts.push(host);
         }
@@ -2903,11 +2903,11 @@ fn push_egress_host(hosts: &mut Vec<String>, url: &str) {
 
 /// EG3: the DNS host(s) the launched agent's own LLM traffic will reach.
 ///
-/// The deny-by-default egress firewall (a third-party-Extra clamp, or
+/// The deny-by-default egress firewall (a third-party-Extension clamp, or
 /// `--allow-dynamic-domains`, which forces deny-by-default even with an empty
-/// Extra host list) must ALWAYS admit these so the sandboxed agent can actually
+/// Extension host list) must ALWAYS admit these so the sandboxed agent can actually
 /// talk to its model — otherwise the feature breaks the agent it is meant to
-/// protect. Everything ELSE stays gated behind an Extra declaration or a runtime
+/// protect. Everything ELSE stays gated behind an Extension declaration or a runtime
 /// domain grant.
 ///
 /// Resolution order (first authoritative source wins):
@@ -2958,7 +2958,7 @@ fn llm_endpoint_urls(
         .iter()
         .filter(|(key, _)| LLM_BASE_URL_ENV_NAMES.contains(&key.as_str()))
         .map(|(_, value)| value.trim())
-        .filter(|value| crate::agent::extras_launch::egress_host_from_url(value).is_some())
+        .filter(|value| crate::agent::extensions_launch::egress_host_from_url(value).is_some())
         .map(str::to_string)
         .collect();
 
@@ -3058,7 +3058,7 @@ enum NoConnectorBroker {}
 
 #[cfg(not(unix))]
 impl NoConnectorBroker {
-    fn access(&self) -> &crate::agent::extras_launch::ConnectorBrokerAccess {
+    fn access(&self) -> &crate::agent::extensions_launch::ConnectorBrokerAccess {
         match *self {}
     }
 
@@ -3161,7 +3161,7 @@ pub(crate) fn direct_browser_session_network(
 
 /// Whether a sandboxed launch must tell the daemon its session's browser has
 /// no network (`ah_rest_server::browser_network`): its sandbox gives the
-/// browser none ([`direct_browser_session_network`]: no network, an Extras
+/// browser none ([`direct_browser_session_network`]: no network, an Extensions
 /// clamp, a Linux egress allowlist), and the session is not the direct one
 /// this launch itself started with that network
 /// (`started_direct_session`). The report is made whatever the launch
@@ -3381,7 +3381,7 @@ fn egress_agent_software(
 
 /// EG3: assemble the sandbox's deny-by-default base egress allowlist.
 ///
-/// The list is the third-party-Extra-declared MCP hosts (`extras_hosts`) plus —
+/// The list is the third-party-Extension-declared MCP hosts (`extras_hosts`) plus —
 /// whenever the egress firewall will actually be active — the agent's own LLM
 /// endpoint host(s) (`llm_hosts`). When the firewall is inactive the LLM hosts
 /// are NOT added, so a plain open-network launch is never silently forced onto
@@ -3389,7 +3389,7 @@ fn egress_agent_software(
 /// triggers for that path; see `sandbox_core::process` `dynamic` gating).
 ///
 /// `firewall_active` mirrors that gate: true when a resolver control channel is
-/// wired (`--allow-dynamic-domains`) or an Extra already declared egress hosts.
+/// wired (`--allow-dynamic-domains`) or an Extension already declared egress hosts.
 #[cfg(target_os = "linux")]
 fn assemble_base_egress_allowlist(
     extras_hosts: &[String],
@@ -3971,6 +3971,24 @@ pub struct AgentStartArgs {
     #[arg(long = "resume-session-file", value_name = "PATH", hide = true)]
     pub resume_session_file: Option<PathBuf>,
 
+    /// The working directory of the execution a relaunch continues: the
+    /// workspace the session's lost process ran in. The launcher resumes that
+    /// execution's own transcript, kept in the agent's home under this
+    /// directory's project key, when it holds more of the conversation than
+    /// the seeded session (`ah_agents::resumed_session::recover_lost_claude_session`).
+    /// Internal surface of the REST server's dormant-session relaunch.
+    #[arg(long = "resume-recover-cwd", value_name = "PATH", hide = true)]
+    pub resume_recover_cwd: Option<PathBuf>,
+
+    /// `ah session new --seed-from`: the `.ah-seed-<uuid>` directory holding
+    /// the seed [`Self::resume_session_file`] names (`crate::session_seed`).
+    /// A seeded launch is a new session, not a continuation: its role and
+    /// task are composed into its first turn as a fresh launch's are, and the
+    /// directory is removed once the agent's adapter has carried the seed
+    /// into the agent's home. Set by the launcher, never parsed.
+    #[arg(skip)]
+    pub seed_dir: Option<PathBuf>,
+
     /// Command to launch an external ACP-compliant agent (used when --agent acp)
     /// Examples: `mock-agent --scenario path.yaml`, `opencode-local acp`
     #[arg(long = "acp-agent-cmd", value_name = "CMD", env = "AH_ACP_AGENT_CMD")]
@@ -4331,10 +4349,10 @@ pub struct AgentStartArgs {
     #[arg(long)]
     pub use_desktop_skill: bool,
 
-    /// Add an Extra (by `name` or `name@version`) to the effective set for this
+    /// Add an Extension (by `name` or `name@version`) to the effective set for this
     /// launch. Repeatable. Resolved AFTER the config layers merge, mirroring
     /// `--auto-answer`: `effective = (layered [extensions] default ∪ --with) \
-    /// --without`. See `specs/Extras.md`.
+    /// --without`. See `specs/Extensions.md`.
     #[arg(long = "with", value_name = "EXTRA")]
     pub with_extras: Vec<String>,
 
@@ -4343,21 +4361,21 @@ pub struct AgentStartArgs {
     #[arg(long, hide = true)]
     pub print_launch_secret_needs: bool,
 
-    /// Remove an Extra (by name, version-agnostic) from the effective set for
+    /// Remove an Extension (by name, version-agnostic) from the effective set for
     /// this launch. Repeatable. Removals always win. See `--with`.
     #[arg(long = "without", value_name = "EXTRA")]
     pub without_extras: Vec<String>,
 
-    /// **EX14** — attach a session-affecting Extra to a specific ROLE (a
+    /// **EX14** — attach a session-affecting Extension to a specific ROLE (a
     /// session-loop sub-agent `planning`/`implementation`/`reviewer`/… or a review
     /// role) for this launch. Format `ROLE:EXTRA[:key=value]`; repeatable. The
     /// role's effective set is `UNION(task session-affecting set, role set)`; only
-    /// `affects_sessions = true` Extras are eligible per-role. See
-    /// `specs/Extras.md` §"Per-Role & Sub-Agent Extras".
+    /// `affects_sessions = true` Extensions are eligible per-role. See
+    /// `specs/Extensions.md` §"Per-Role & Sub-Agent Extensions".
     #[arg(long = "role-with", value_name = "ROLE:EXTRA")]
     pub role_with_extras: Vec<String>,
 
-    /// **EX14** — remove a named Extra from a ROLE's set for this launch. Format
+    /// **EX14** — remove a named Extension from a ROLE's set for this launch. Format
     /// `ROLE:EXTRA`; repeatable. Removes from that role's union. See `--role-with`.
     #[arg(long = "role-without", value_name = "ROLE:EXTRA")]
     pub role_without_extras: Vec<String>,
@@ -5746,8 +5764,8 @@ impl AgentStartArgs {
     fn llm_traffic_route(
         &self,
         agent_software: AgentSoftware,
-    ) -> crate::agent::extras_launch::LlmTrafficRoute {
-        use crate::agent::extras_launch::LlmTrafficRoute;
+    ) -> crate::agent::extensions_launch::LlmTrafficRoute {
+        use crate::agent::extensions_launch::LlmTrafficRoute;
         if self.remote_llm_proxy.is_some() {
             return LlmTrafficRoute::Unshielded {
                 why: "the agent's LLM traffic goes through the remote LLM proxy's device relay, \
@@ -5983,7 +6001,7 @@ impl AgentStartArgs {
         mut cmd: tokio::process::Command,
         context: &'static str,
         agent_home_cleanup: Option<(AgentSoftware, PathBuf)>,
-        mut extras_teardown_guard: Option<crate::agent::extras_launch::ExtrasTeardownGuard>,
+        mut extras_teardown_guard: Option<crate::agent::extensions_launch::ExtensionsTeardownGuard>,
         adopted_session_row: Option<&crate::session_priority::AdoptedRowLocation>,
         git_worktree: Option<PreparedWorkspace>,
         limit_rollover: Option<crate::agent::limit_rollover::LimitRolloverWatch>,
@@ -6088,9 +6106,9 @@ impl AgentStartArgs {
         // release it (a no-op for any other launch).
         Self::release_host_home_projections_of_this_process().await;
         // The child has exited; this process is about to `process::exit`, which
-        // bypasses the Extras teardown guard's `Drop`. Run teardown explicitly
+        // bypasses the Extensions teardown guard's `Drop`. Run teardown explicitly
         // now — mirroring the agent-home cleanup above — so the foreground
-        // spawn-wait-exit launch leaves no materialized Extra artifacts behind.
+        // spawn-wait-exit launch leaves no materialized Extension artifacts behind.
         if let Some(guard) = extras_teardown_guard.as_mut() {
             guard.teardown_now();
         }
@@ -6266,7 +6284,7 @@ impl AgentStartArgs {
         // proxy. Every route below that does not build the capture wrapper
         // with them refuses the launch instead of running it unshielded.
         let department_shield_patterns =
-            crate::agent::extras_launch::exported_department_shield_patterns();
+            crate::agent::extensions_launch::exported_department_shield_patterns();
         let refuse_unshielded = |why: &str| -> anyhow::Error {
             anyhow::anyhow!(
                 "refusing to launch: this launch's connectors declare shield_patterns {:?}, \
@@ -6395,6 +6413,9 @@ impl AgentStartArgs {
                 self.monitor_bootstrap.as_ref().map(|spec| Some(spec.agent_version.clone()))
             });
         let mut prepared = agent.prepare_launch(config).await?;
+        // The adapter has carried a seeded session into the agent's home: its
+        // seed directory leaves the working directory before the agent runs.
+        self.remove_carried_seed();
         if self.acp_stdio {
             // `ah tui acp-client` hands the agent its own stdin and stdout
             // instead of driving it (`acp_stdio_launch_check` made sure this
@@ -6672,7 +6693,7 @@ impl AgentStartArgs {
         agent: &dyn AgentExecutor,
         agent_software: AgentSoftware,
         config: AgentLaunchConfig,
-        extras_teardown_guard: Option<crate::agent::extras_launch::ExtrasTeardownGuard>,
+        extras_teardown_guard: Option<crate::agent::extensions_launch::ExtensionsTeardownGuard>,
         git_worktree: Option<PreparedWorkspace>,
     ) -> anyhow::Result<()> {
         let agent_home_cleanup = self
@@ -6701,7 +6722,7 @@ impl AgentStartArgs {
             // `--acp-stdio` adds its bridge flag to the prepared command.
             && !self.acp_stdio
         {
-            // Raw `exec` replaces the process image, so the materialized Extra
+            // Raw `exec` replaces the process image, so the materialized Extension
             // artifacts must remain on disk for the agent to read them for the
             // whole session; there is no post-child point at which to tear them
             // down (this process becomes the agent). Teardown here is therefore
@@ -8886,6 +8907,28 @@ impl AgentStartArgs {
     /// to, or whenever no role was selected. So the preamble rides exactly the
     /// turn the specification calls "the initial user turn" — which for a
     /// session started empty is the first thing anybody says to it.
+    /// Whether the launch's prompt is composed into a first turn with the
+    /// session's role and task fragments: a fresh launch and a seeded one
+    /// (`--seed-from`, whose seed carries only the parent's history), not a
+    /// continuation, whose restored session already holds its first turn.
+    pub(crate) fn composes_first_turn(&self) -> bool {
+        self.resume_session_file.is_none() || self.seed_dir.is_some()
+    }
+
+    /// Remove a seeded launch's seed directory ([`Self::seed_dir`]) once its
+    /// adapter has carried the seed: the directory is in the working
+    /// directory the agent works in, and the agent's own session is now in
+    /// its home. A failure is logged; the launcher removes it again when the
+    /// launch ends.
+    fn remove_carried_seed(&self) {
+        let Some(dir) = self.seed_dir.as_deref().filter(|dir| dir.exists()) else {
+            return;
+        };
+        if let Err(error) = std::fs::remove_dir_all(dir) {
+            tracing::warn!(dir = %dir.display(), "could not remove the carried seed: {error}");
+        }
+    }
+
     pub(crate) fn role_preamble_for_first_follow_up(&self) -> anyhow::Result<Option<String>> {
         if self.prompt.is_some() || self.resume_session_file.is_some() {
             return Ok(None);
@@ -9184,10 +9227,8 @@ impl AgentStartArgs {
             delivery: None,
             output,
             task_executor,
-            // The launch's Extension selection, delivered unresolved for the
-            // server's own launch to resolve; `dispatch_direct_remote` caps
-            // it before anything is sent (Department SaaS Connectors M8).
-            extras: self.direct_remote_extras_request()?,
+            // Unresolved; see `start_direct_remote_extensions.rs`.
+            extensions: self.direct_remote_extensions_request()?,
             manager,
             // Agentic-UX M9: `--executor <id>` rides the placement label the
             // hosted task path already reads
@@ -9236,71 +9277,6 @@ impl AgentStartArgs {
             origin_front_end: None,
             allowed_tools: None,
         })
-    }
-
-    /// The Extension selection a Direct API `agent start` sends the server as
-    /// its task's `extras`: `--with` (each a structured selector with its
-    /// pinned version and per-task options), `--without`, and the per-role
-    /// `--role-with` / `--role-without`. `None` when the launch names none.
-    ///
-    /// The selection is sent unresolved: the server resolves it at its own
-    /// launch of the task, against its own Extension store, and refuses the
-    /// task there when it cannot be honoured (platform TPWI § "Department SaaS
-    /// connector hosts through the out-of-uid broker", rule 11, decision 13;
-    /// `specs/REST-Service/API.md` "A task's Extensions are delivered or the
-    /// task is refused"). A selector that does not parse refuses the launch
-    /// here, before anything is sent, rather than being dropped.
-    pub(crate) fn direct_remote_extras_request(
-        &self,
-    ) -> anyhow::Result<Option<ah_rest_api_contract::ExtrasRequest>> {
-        use ah_rest_api_contract::{ExtrasRequest, RoleExtrasRequest};
-
-        let refuse = |flag: &str, selector: &str, error: String| {
-            anyhow::anyhow!(
-                "refusing to start the task on the server: its {flag} selection '{selector}' \
-                 cannot be delivered ({error}); the task is not started without it"
-            )
-        };
-        let mut request = ExtrasRequest::default();
-        for selector in &self.with_extras {
-            request.with.push(
-                crate::task::rest_extras_with_entry(selector)
-                    .map_err(|error| refuse("--with", selector, error))?,
-            );
-        }
-        for name in &self.without_extras {
-            let name = name.trim();
-            if !name.is_empty() {
-                request.without.push(name.to_string());
-            }
-        }
-        for selector in &self.role_with_extras {
-            let (role, _) = ah_extensions::role::parse_role_with(selector)
-                .map_err(|error| refuse("--role-with", selector, error))?;
-            // `parse_role_with` keeps only the reference; the role's selector
-            // (everything after the first `:`) is parsed again so its per-task
-            // options are delivered too.
-            let extra = selector.split_once(':').map(|(_, extra)| extra).unwrap_or_default();
-            let entry = crate::task::rest_extras_with_entry(extra)
-                .map_err(|error| refuse("--role-with", selector, error))?;
-            request
-                .roles
-                .entry(role)
-                .or_insert_with(RoleExtrasRequest::default)
-                .with
-                .push(entry);
-        }
-        for selector in &self.role_without_extras {
-            let (role, extra) = ah_extensions::role::parse_role_without(selector)
-                .map_err(|error| refuse("--role-without", selector, error))?;
-            request
-                .roles
-                .entry(role)
-                .or_insert_with(RoleExtrasRequest::default)
-                .without
-                .push(extra);
-        }
-        Ok((request != ExtrasRequest::default()).then_some(request))
     }
 
     /// Seal `--account`'s credential for the executor `--executor` names and put
@@ -9358,25 +9334,12 @@ impl AgentStartArgs {
     /// never touches the local daemon: no PID file is read or written, and
     /// `ah_server::ensure_daemon_running` is unreachable from here.
     ///
-    /// It delivers the launch's Extension selection as the task's `extras`,
-    /// capped at 1 MiB as serialized, before anything is sent (decision 20).
-    /// The server is a remote REST target, so a session under a third-party
-    /// grant is refused before anything is sent, naming the grant (decision
-    /// 18), with or without `--executor`: rule 11 names
-    /// `ah agent start --executor` among the hand-offs that refuse. Platform
-    /// TPWI § "Department SaaS connector hosts through the out-of-uid broker",
-    /// rule 11; Department SaaS Connectors M8 decisions D2 and D4.
+    /// It refuses a session under a third-party grant first, then caps the
+    /// launch's Extension selection (`start_direct_remote_extensions.rs`).
     async fn dispatch_direct_remote(&self, base_url: &str) -> anyhow::Result<CreateTaskResponse> {
-        // The grant marker every launch-time refusal of a third-party session
-        // in this process reads (`refuse_third_party_connector_credentials_remotely`,
-        // the policy floor), checked before anything else touches the server.
-        ah_extensions::handoff::refuse_remote_rest_handoff_under_third_party_grant(
-            ah_config_types::session_trust::third_party_grant_presence_from_env(),
-            base_url,
-        )?;
+        Self::refuse_direct_remote_under_third_party_grant(base_url)?;
         let mut request = self.build_direct_remote_task_request()?;
-        request.extras =
-            ah_extensions::handoff::remote_rest_handoff_extras(base_url, request.extras.as_ref())?;
+        Self::cap_direct_remote_extensions(base_url, &mut request)?;
         // Self-Hosted-Fleet M5: `base_url` (a URL, or a `--server` catalog name)
         // is resolved and authenticated by the resolver every REST-backed
         // command shares: the session `ah login` stored for it (renewed when
@@ -9535,7 +9498,7 @@ impl AgentStartArgs {
     /// `--cwd`.
     ///
     /// The policy-floor gate and the session must read the **same** repository
-    /// layers. The session's own resolutions (Extras, role Extras, credential
+    /// layers. The session's own resolutions (Extensions, role Extensions, credential
     /// projection, the role prompt) used to take `--cwd` literally while the gate
     /// walked up from it, so a launch from a subdirectory was gated on one
     /// repository's `.agents/config.toml` and configured by another's (or by
@@ -9914,7 +9877,7 @@ impl AgentStartArgs {
 
         // Where this launch runs. Settled here — after the delegated scope, so
         // a scope relaunch cannot prepare a second workspace, and before
-        // credentials, Extras or a desktop session, so a re-run inside a
+        // credentials, Extensions or a desktop session, so a re-run inside a
         // branch view does not duplicate any of them. This either returns the
         // workspace this process prepared and owns, or (for a clone, which is
         // presented at the repository path) re-runs the launch inside the view
@@ -10314,6 +10277,8 @@ impl AgentStartArgs {
             super::monitor::session_database_path(),
             &super::monitor::authenticated_org(),
         );
+        // After the session id is adopted, before the arguments are read below.
+        config = self.recover_lost_execution(agent_software, config)?;
 
         // Agent notification channel M4 (`native-hook`): for an agent with a
         // hook contract, ask its adapter to install the notification hook.
@@ -10443,6 +10408,7 @@ impl AgentStartArgs {
             }
             None => None,
         };
+        self.attribute_launch_transcript(agent_software, &config);
         // Agent notification channel M5 (`proxy-inject`): for an agent with
         // neither of the native tiers, the proxy appends the session's queued
         // events to its responses as an Agent Harbor note.
@@ -10729,13 +10695,13 @@ impl AgentStartArgs {
         #[cfg(unix)]
         let _sudo_broker_guard = self.arm_sudo_broker(&mut config)?;
 
-        // Extras (EX4): resolve the effective Extra set from the layered config
+        // Extensions (EX4): resolve the effective Extension set from the layered config
         // (`[extensions] default`) plus the `--with`/`--without` launch flags,
         // materialize the per-agent artifacts on the local executor, inject the
         // required vault credentials into the child env, and arm teardown for
-        // session end. This is a strict no-op when no Extras are configured or
+        // session end. This is a strict no-op when no Extensions are configured or
         // requested, and it fails closed (bubbling through `run`) — before any
-        // vault open — on a withheld or unresolvable Extra, so a launch never
+        // vault open — on a withheld or unresolvable Extension, so a launch never
         // partially injects. The returned guard removes materialized artifacts
         // on drop (session end), mirroring the sudo-broker guard above.
         //
@@ -10755,7 +10721,7 @@ impl AgentStartArgs {
         let _ = connector_broker_port;
 
         // EX7/EX8: the effective `allow_network` after the trust-tier posture.
-        // A third-party Extra set narrows network egress; this can only ever
+        // A third-party Extension set narrows network egress; this can only ever
         // narrow, never widen, the requested `--allow-network`.
         //
         // Linux realizes the EX8b DNS-informed dynamic per-host allowlist
@@ -11187,7 +11153,7 @@ impl AgentStartArgs {
             // exits: the session ends when the connection closes.
             //
             // The browser's network is `public` or `none`: a Linux sandbox
-            // whose egress Extras restrict to a host allowlist reaches less
+            // whose egress Extensions restrict to a host allowlist reaches less
             // than the public network, so its browser gets none rather than
             // more than the sandbox.
             #[cfg(target_os = "linux")]
@@ -12212,7 +12178,7 @@ impl AgentStartArgs {
                 // EG3: a network-isolated agent still requires its model endpoint.
                 // Give the namespace a slirp uplink guarded by the existing
                 // deny-by-default firewall, admitting the LLM endpoint while all
-                // other agent/tool traffic stays blocked. A third-party Extra or
+                // other agent/tool traffic stays blocked. A third-party Extension or
                 // runtime domain broker activates the same firewall for an
                 // otherwise open-network launch.
                 // An ACP launch runs a concrete agent behind its adapter; its
@@ -12383,7 +12349,7 @@ impl AgentStartArgs {
                     // the static launch-time allowlist.
                     egress_allowlist_ips: egress_plan.allowlist_ips,
                     // EX8b/EG3: deny-by-default DNS-informed dynamic per-host
-                    // egress allowlist. Assembled above from any third-party-Extra
+                    // egress allowlist. Assembled above from any third-party-Extension
                     // declared MCP hosts PLUS — whenever the egress firewall is
                     // active — the agent's own LLM endpoint host (EG3), so the
                     // sandboxed agent can always reach its model. Empty when the
@@ -12816,10 +12782,10 @@ impl AgentStartArgs {
                     .await;
                 }
                 Self::release_host_home_projections_of_this_process().await;
-                // The child has exited; `process::exit` bypasses the Extras
+                // The child has exited; `process::exit` bypasses the Extensions
                 // teardown guard's `Drop`, so tear down explicitly now (mirroring
                 // the agent-home cleanup above) — a foreground desktop launch
-                // leaves no materialized Extra artifacts behind.
+                // leaves no materialized Extension artifacts behind.
                 if let Some(guard) = extras_teardown_guard.as_mut() {
                     guard.teardown_now();
                 }
@@ -14030,20 +13996,20 @@ impl AgentStartArgs {
         DomainSettings::resolve(config.as_ref(), &flags)
     }
 
-    /// Resolve, materialize, inject, and arm teardown for the effective Extra
+    /// Resolve, materialize, inject, and arm teardown for the effective Extension
     /// Whether this launch targets a REMOTE executor (devcontainer / VM /
     /// cloud) rather than the local host. Remote launches deliver + materialize
-    /// the effective Extra set inside the executor (see [`Self::run_vm_task`]),
+    /// the effective Extension set inside the executor (see [`Self::run_vm_task`]),
     /// not on the local host.
     fn is_remote_executor_launch(&self) -> bool {
         self.sandbox && matches!(self.sandbox_type.as_str(), "devcontainer" | "vm")
     }
 
-    /// Resolve the effective Extra set for this launch from the layered
+    /// Resolve the effective Extension set for this launch from the layered
     /// `[extensions] default` config plus the `--with`/`--without` launch flags,
     /// **failing closed** (before any vault access) on a withheld / missing /
-    /// unresolvable / revoked Extra. Returns the per-scope contributions (for the
-    /// trust-tier posture) and the resolved set, or `None` when no Extras are
+    /// unresolvable / revoked Extension. Returns the per-scope contributions (for the
+    /// trust-tier posture) and the resolved set, or `None` when no Extensions are
     /// configured/requested (a strict no-op).
     ///
     /// Shared by the LOCAL-executor materialization ([`Self::apply_launch_extras`])
@@ -14056,37 +14022,37 @@ impl AgentStartArgs {
         Option<(
             Vec<(config_core::Scope, Vec<String>)>,
             config_core::provenance::Provenance,
-            Vec<crate::agent::extras_launch::ResolvedExtra>,
+            Vec<crate::agent::extensions_launch::ResolvedExtension>,
             serde_json::Value,
         )>,
     > {
-        use crate::agent::extras_entitlement;
-        use crate::agent::extras_launch;
-        use ah_extras::RevocationList;
-        use ah_extras::fragment::enabled_flags;
+        use crate::agent::extensions_entitlement;
+        use crate::agent::extensions_launch;
+        use ah_extensions::RevocationList;
+        use ah_extensions::fragment::enabled_flags;
 
         // Load the merged configuration. Its `extras` subtree is the EX11 key
         // model (`extensions.<name>.enabled` / `.disabled` / `.options`) the EX12
         // resolver reads; the per-scope `[extensions] default` array history feeds the
         // file→key-model bridge under the monotonic floor. A config-load hiccup
-        // must not break a launch that uses no Extras.
+        // must not break a launch that uses no Extensions.
         let repo_path = self.session_repo_root();
         let config_result = match crate::config::load_config(repo_path.as_deref(), None, None) {
             Ok(result) => result,
             Err(error) => {
                 if self.with_extras.is_empty() {
                     tracing::debug!(
-                        target: "ah::agent::extras",
+                        target: "ah::agent::extensions",
                         error = %error,
-                        "Config load failed while resolving Extras; no --with requested, continuing without Extras"
+                        "Config load failed while resolving Extensions; no --with requested, continuing without Extensions"
                     );
                     return Ok(None);
                 }
-                return Err(error).context("loading config to resolve launch Extras");
+                return Err(error).context("loading config to resolve launch Extensions");
             }
         };
         let per_scope =
-            crate::extras_resolve::layered_default_contributions(&config_result.provenance);
+            crate::extensions_resolve::layered_default_contributions(&config_result.provenance);
 
         // Strict no-op only when there is genuinely nothing to resolve: no
         // `[extensions] default` array at any scope, no merged `extensions.<name>.enabled`
@@ -14097,43 +14063,43 @@ impl AgentStartArgs {
             return Ok(None);
         }
 
-        let store_roots = self.extras_store_roots();
+        let store_roots = self.extensions_store_roots();
         // The launch-time revocation list (`$AH_HOME/extras/revocations.toml`):
         // a compromised/withdrawn version is refused before any vault access.
         let revocations = store_roots
             .first()
             .map(|root| RevocationList::load_from_root(root))
             .transpose()
-            .context("loading Extra revocation list")?
+            .context("loading Extension revocation list")?
             .unwrap_or_default();
         // Installed Extensions, with the built-ins of the trusted ah-lib chain
         // beneath them ("installed by default", Enabled-Practices EP1).
-        let store = crate::extras_resolve::resolution_store_over(&config_result, store_roots);
-        let describe_scope = crate::extras_resolve::scope_describer(&config_result);
+        let store = crate::extensions_resolve::resolution_store_over(&config_result, store_roots);
+        let describe_scope = crate::extensions_resolve::scope_describer(&config_result);
 
-        // EX9: the paid-Extra entitlement source. Production selects the platform
+        // EX9: the paid-Extension entitlement source. Production selects the platform
         // entitlement endpoint client (`GET /api/v1/orgs/:org/entitlements/:sku`,
         // PM1), built from `[network] service-base-url` + `AH_PLATFORM_ORG` /
-        // `AH_PLATFORM_TOKEN`; with no platform configured a paid Extra resolves
-        // fail-closed and is refused. Free Extras (no sku) never consult it. The
+        // `AH_PLATFORM_TOKEN`; with no platform configured a paid Extension resolves
+        // fail-closed and is refused. Free Extensions (no sku) never consult it. The
         // gate now runs INSIDE the EX12 resolver as its entitlement clamp — the
         // single production chokepoint feeding both the local materialization and
-        // the remote-executor delivery — so an UNENTITLED paid Extra is refused
+        // the remote-executor delivery — so an UNENTITLED paid Extension is refused
         // (fail-closed) before any materialization / bundling.
-        let platform_source = extras_entitlement::PlatformEntitlementSource::new(
+        let platform_source = extensions_entitlement::PlatformEntitlementSource::new(
             config_result.config.network().service_base_url.clone(),
-            extras_entitlement::platform_token_from_env(),
+            extensions_entitlement::platform_token_from_env(),
         );
         // Asking what the launch needs comes before there is a token to check
-        // with, so every paid Extra counts; the launch itself still checks.
+        // with, so every paid Extension counts; the launch itself still checks.
         let assume_entitled = AssumeEntitled;
-        let entitlement_source: &(dyn ah_extras::EntitlementSource + Send + Sync) =
+        let entitlement_source: &(dyn ah_extensions::EntitlementSource + Send + Sync) =
             if self.print_launch_secret_needs {
                 &assume_entitled
             } else {
                 &platform_source
             };
-        let org = extras_entitlement::platform_org_from_env()
+        let org = extensions_entitlement::platform_org_from_env()
             .or_else(|| self.print_launch_secret_needs.then(|| "assumed".to_string()));
 
         // LIVE launch resolution off the EX3 floor array: the EX12 enablement
@@ -14141,7 +14107,7 @@ impl AgentStartArgs {
         // `--with`/`--without` + disabled/entitlement clamps + `affects_sessions`
         // routing), with the file `[extensions] default` array bridged into the key
         // model under the monotonic floor.
-        let launch = extras_launch::resolve_launch_enablement(
+        let launch = extensions_launch::resolve_launch_enablement(
             &config_result.resolved_json,
             &per_scope,
             &config_result.provenance,
@@ -14157,9 +14123,9 @@ impl AgentStartArgs {
 
         for exclusion in &launch.enablement.disabled {
             tracing::info!(
-                target: "ah::agent::extras",
+                target: "ah::agent::extensions",
                 extra = %exclusion.name,
-                "Disabled Extra excluded from the launch set (EX16 fail-safe); nothing materialized"
+                "Disabled Extension excluded from the launch set (EX16 fail-safe); nothing materialized"
             );
         }
 
@@ -14179,7 +14145,7 @@ impl AgentStartArgs {
     }
 
     /// What the effective Extension set needs handed over: the vault passphrase
-    /// if it declares credentials, the platform token if it holds a paid Extra.
+    /// if it declares credentials, the platform token if it holds a paid Extension.
     fn launch_secret_needs(
         &self,
     ) -> anyhow::Result<ah_proc_contain::launch_secrets::LaunchSecretNeeds> {
@@ -14200,7 +14166,7 @@ impl AgentStartArgs {
     ///
     /// The whole launch resolution ([`Self::resolve_effective_extras`]) runs
     /// here and again where the Extensions are materialized; only a
-    /// [`crate::agent::extras_launch::FinalStepRefusal`] is acted on here, so
+    /// [`crate::agent::extensions_launch::FinalStepRefusal`] is acted on here, so
     /// every other resolution failure (a withheld privileged grant, a missing
     /// or revoked Extension, a refused paid SKU) keeps the place in the launch
     /// it always had. A Direct API launch never reaches this: the remote server
@@ -14209,7 +14175,7 @@ impl AgentStartArgs {
         match self.resolve_effective_extras() {
             Err(error)
                 if error
-                    .downcast_ref::<crate::agent::extras_launch::FinalStepRefusal>()
+                    .downcast_ref::<crate::agent::extensions_launch::FinalStepRefusal>()
                     .is_some() =>
             {
                 Err(error)
@@ -14251,10 +14217,10 @@ impl AgentStartArgs {
     /// grant (the session is `third_party_no_store`), no connector declaring a
     /// credential is delivered to an executor, until the out-of-uid broker
     /// serves connector hosts (M8). The shared refusal the local launch
-    /// (`extras_launch`) and the REST server apply.
+    /// (`extensions_launch`) and the REST server apply.
     fn refuse_third_party_connector_credentials_remotely(
         &self,
-        resolved: &[crate::agent::extras_launch::ResolvedExtra],
+        resolved: &[crate::agent::extensions_launch::ResolvedExtension],
     ) -> anyhow::Result<()> {
         ah_extensions::gateway_launch::refuse_credentialed_connectors_in_third_party_session(
             resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
@@ -14269,11 +14235,11 @@ impl AgentStartArgs {
     /// bundles, so no bundle carrying a pattern-declaring connector is built.
     fn refuse_shield_patterns_delivered_to_a_remote_executor(
         &self,
-        resolved: &[crate::agent::extras_launch::ResolvedExtra],
+        resolved: &[crate::agent::extensions_launch::ResolvedExtension],
     ) -> anyhow::Result<()> {
-        crate::agent::extras_launch::department_shield_for_launch(
+        crate::agent::extensions_launch::department_shield_for_launch(
             resolved,
-            &crate::agent::extras_launch::LlmTrafficRoute::Unshielded {
+            &crate::agent::extensions_launch::LlmTrafficRoute::Unshielded {
                 why: format!(
                     "the agent runs in a remote executor (--sandbox-type {}), and the Extension \
                      delivery to it carries no shield patterns to an LLM proxy there",
@@ -14285,12 +14251,12 @@ impl AgentStartArgs {
     }
 
     /// Build the base64 delivery bundle for a REMOTE-executor launch's effective
-    /// Extra set, or `None` when there is nothing to deliver. Reuses the SAME
+    /// Extension set, or `None` when there is nothing to deliver. Reuses the SAME
     /// resolve → translate → confine → materialize as the local seam
     /// ([`Self::resolve_effective_extras`] +
-    /// [`crate::agent::extras_remote::build_remote_extras_bundle`]), targeted at
+    /// [`crate::agent::extensions_remote::build_remote_extras_bundle`]), targeted at
     /// the remote HOME rather than the local host. **Fails closed** on a
-    /// withheld / revoked / unresolvable Extra or an EX7 confinement violation,
+    /// withheld / revoked / unresolvable Extension or an EX7 confinement violation,
     /// before the executor boots.
     ///
     /// Credentials are NOT in the bundle: the secret material rides the existing
@@ -14302,7 +14268,7 @@ impl AgentStartArgs {
         &self,
         agent_software: AgentSoftware,
     ) -> anyhow::Result<Option<(String, String)>> {
-        use crate::agent::{extras_launch, extras_remote};
+        use crate::agent::{extensions_launch, extensions_remote};
 
         let Some((_per_scope, _resolution, resolved, merged)) = self.resolve_effective_extras()?
         else {
@@ -14315,15 +14281,15 @@ impl AgentStartArgs {
         self.refuse_shield_patterns_delivered_to_a_remote_executor(&resolved)?;
         let caps = agent_software.extra_translation_capability();
 
-        // EX12/EX13: the per-Extra option override map threaded into the remote
+        // EX12/EX13: the per-Extension option override map threaded into the remote
         // translator — the SAME map the local seam builds (stored per-scope
         // `extensions.<name>.options.<key>` values from the merged fragment with the
         // per-task `--with name:key=value` overrides layered on top) — so the
         // remote executor materializes exactly the interpolated `${options.<key>}`
         // artifacts the local executor would, not just the manifest defaults.
         let option_overrides =
-            extras_launch::build_launch_option_overrides(&merged, &resolved, &self.with_extras);
-        let bundle = match extras_remote::build_remote_extras_bundle_with_options(
+            extensions_launch::build_launch_option_overrides(&merged, &resolved, &self.with_extras);
+        let bundle = match extensions_remote::build_remote_extras_bundle_with_options(
             &resolved,
             agent_software,
             caps.verified_version,
@@ -14335,27 +14301,27 @@ impl AgentStartArgs {
 
         let effective: Vec<String> = resolved.iter().map(|item| item.reference.clone()).collect();
         tracing::info!(
-            target: "ah::agent::extras",
+            target: "ah::agent::extensions",
             extras = ?effective,
             agent = ?agent_software,
-            "Prepared Extra delivery bundle for the remote executor"
+            "Prepared Extension delivery bundle for the remote executor"
         );
 
         Ok(Some((
-            extras_remote::EXTRAS_BUNDLE_ENV.to_string(),
-            extras_remote::encode_bundle(&bundle),
+            extensions_remote::EXTRAS_BUNDLE_ENV.to_string(),
+            extensions_remote::encode_bundle(&bundle),
         )))
     }
 
-    /// Resolve, translate, materialize, and inject the effective Extra
+    /// Resolve, translate, materialize, and inject the effective Extension
     /// set at launch (EX4). Returns a teardown guard held for the session, or
-    /// `None` when no Extras are configured/requested (a strict no-op: no
+    /// `None` when no Extensions are configured/requested (a strict no-op: no
     /// materialization, no vault access).
     ///
     /// Fails closed (bubbling through `run`'s `anyhow::Result`) — before any
-    /// vault open — on an Extra the monotonic policy floor withholds, or a
-    /// requested Extra that is missing/unresolvable, so a launch never partially
-    /// injects. See `specs/Extras.md` §"Per-Agent Translation" /
+    /// vault open — on an Extension the monotonic policy floor withholds, or a
+    /// requested Extension that is missing/unresolvable, so a launch never partially
+    /// injects. See `specs/Extensions.md` §"Per-Agent Translation" /
     /// §"Credential Integration".
     ///
     /// Department SaaS Connectors M7d: when the set (or the connectors a REST
@@ -14369,31 +14335,31 @@ impl AgentStartArgs {
         agent_software: AgentSoftware,
         config: &mut AgentLaunchConfig,
     ) -> anyhow::Result<(
-        Option<crate::agent::extras_launch::ExtrasTeardownGuard>,
-        crate::agent::extras_launch::ExtrasSandboxPosture,
+        Option<crate::agent::extensions_launch::ExtensionsTeardownGuard>,
+        crate::agent::extensions_launch::ExtensionsSandboxPosture,
         Option<u16>,
     )> {
-        use crate::agent::extras_launch::{
-            self, ExtrasProvenance, ExtrasSandboxPosture, ExtrasTeardownGuard,
+        use crate::agent::extensions_launch::{
+            self, ExtensionsProvenance, ExtensionsSandboxPosture, ExtensionsTeardownGuard,
             trust_tier_for_launch,
         };
 
-        let unrestricted = || (None, ExtrasSandboxPosture::unrestricted(), None);
+        let unrestricted = || (None, ExtensionsSandboxPosture::unrestricted(), None);
         // M7f: no department patterns unless this launch's connectors declare
         // them below; a previous launch in this process leaves none behind.
-        extras_launch::export_department_shield_patterns(&[]);
+        extensions_launch::export_department_shield_patterns(&[]);
 
         // M7d: the credentialed connectors a REST server's task launch handed
         // to this launch (the server materialized them; their credentials and
         // their broker are this process's). Read and consumed first, on every
         // path: the agent, and any launch it makes, is not handed this
         // session's connectors.
-        let handed_off = extras_launch::handed_off_connectors();
+        let handed_off = extensions_launch::handed_off_connectors();
         std::env::remove_var(ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV);
         let handed_off = handed_off?;
 
         // Remote executors (devcontainer / VM / cloud) deliver + materialize the
-        // effective Extra set INSIDE the executor where the agent runs (see
+        // effective Extension set INSIDE the executor where the agent runs (see
         // `run_vm_task` → `AH_EXTRAS_BUNDLE_BASE64` → the in-container
         // materialize hook), reusing the SAME resolve/translate/materialize. Skip
         // the LOCAL-executor materialization + credential injection here so a
@@ -14416,9 +14382,9 @@ impl AgentStartArgs {
             return Ok(unrestricted());
         }
 
-        // Resolve the effective Extra set (fail-closed) through the EX12 enablement
+        // Resolve the effective Extension set (fail-closed) through the EX12 enablement
         // resolver over the merged `extensions` fragment + `--with`/`--without`. `None`
-        // ⇒ strict no-op (no Extras configured/requested). `merged` is the resolved
+        // ⇒ strict no-op (no Extensions configured/requested). `merged` is the resolved
         // fragment (with the file-array bridge overlaid) — the source of the stored
         // per-extra `options` values threaded into materialization.
         let (per_scope, resolution, resolved, merged) = match self.resolve_effective_extras()? {
@@ -14426,35 +14392,35 @@ impl AgentStartArgs {
             None if handed_off.is_empty() => return Ok(unrestricted()),
             None => {
                 let (broker, _) = self.start_connector_broker(&handed_off, config).await?;
-                let injection = extras_launch::apply_handed_off_connectors(
+                let injection = extensions_launch::apply_handed_off_connectors(
                     &handed_off,
                     config,
                     self.session_id.as_deref(),
                     broker.as_ref().map(|broker| broker.access()),
                 )?;
-                let mut guard = ExtrasTeardownGuard::for_injected(injection.secrets);
+                let mut guard = ExtensionsTeardownGuard::for_injected(injection.secrets);
                 let port = broker.as_ref().map(|broker| broker.port());
                 if let Some(broker) = broker {
                     guard.hold(Box::new(broker));
                 }
-                return Ok((Some(guard), ExtrasSandboxPosture::unrestricted(), port));
+                return Ok((Some(guard), ExtensionsSandboxPosture::unrestricted(), port));
             }
         };
 
         // EX7/EX8: derive the sandbox egress posture from the effective set's
-        // trust tier. A third-party Extra (introduced by an untrusted workspace
+        // trust tier. A third-party Extension (introduced by an untrusted workspace
         // scope) that declares `http`/`sse` MCP servers restricts the session's
         // egress to exactly those declared hosts (EX8 per-host allowlist,
         // enforced by the sandbox nftables ruleset on Linux); a third-party set
         // with no reachable MCP host keeps the coarse EX7 clamp (network off).
         // Applied by the caller before sandbox setup.
-        let egress_hosts = extras_launch::declared_egress_hosts(&resolved);
-        let posture = ExtrasSandboxPosture::for_tier(
+        let egress_hosts = extensions_launch::declared_egress_hosts(&resolved);
+        let posture = ExtensionsSandboxPosture::for_tier(
             trust_tier_for_launch(&per_scope, &resolution, &resolved),
             egress_hosts,
         );
         for note in &posture.notes {
-            tracing::info!(target: "ah::agent::extras", "{note}");
+            tracing::info!(target: "ah::agent::extensions", "{note}");
         }
 
         // Department SaaS Connectors M7f (decision E): the connectors'
@@ -14462,7 +14428,7 @@ impl AgentStartArgs {
         // before anything is materialized or injected: an unknown pattern name
         // refuses the launch, and so does a launch whose LLM traffic does not
         // pass through the shielding proxy while a connector declares one.
-        let department_shield_patterns = extras_launch::department_shield_for_launch(
+        let department_shield_patterns = extensions_launch::department_shield_for_launch(
             &resolved,
             &self.llm_traffic_route(agent_software),
         )?;
@@ -14471,20 +14437,20 @@ impl AgentStartArgs {
         let version = caps.verified_version;
         let root = config.working_dir.clone();
 
-        // EX12/EX13: the per-Extra option override map threaded into the
+        // EX12/EX13: the per-Extension option override map threaded into the
         // translator — the stored per-scope `extensions.<name>.options.<key>` values
         // from the merged fragment with the per-task `--with name:key=value`
         // overrides layered on top — so an operator-selected option value reaches
         // the materialized skill / MCP artifact via `${options.<key>}`.
         let option_overrides =
-            extras_launch::build_launch_option_overrides(&merged, &resolved, &self.with_extras);
+            extensions_launch::build_launch_option_overrides(&merged, &resolved, &self.with_extras);
 
         // M7d (decisions F and G): the session's egress broker, bound to
         // exactly the credentialed connectors of this launch (and of a REST
         // server's hand-over), started before anything is materialized. A
         // credential that cannot be bound, or a broker that cannot start,
         // refuses the launch here.
-        let broker_set: Vec<extras_launch::ResolvedExtra> =
+        let broker_set: Vec<extensions_launch::ResolvedExtension> =
             resolved.iter().chain(handed_off.iter()).cloned().collect();
         let (connector_broker, vault_passphrase) =
             self.start_connector_broker(&broker_set, config).await?;
@@ -14496,7 +14462,7 @@ impl AgentStartArgs {
         // vault, …) the just-materialized artifacts are torn down before the
         // error propagates, so a fail-closed launch never leaves stale
         // skill/MCP files on disk.
-        let materialized = extras_launch::materialize_apply_and_inject_with_options(
+        let materialized = extensions_launch::materialize_apply_and_inject_with_options(
             &resolved,
             agent_software,
             version,
@@ -14510,7 +14476,7 @@ impl AgentStartArgs {
         )?;
 
         for diagnostic in &materialized.unsupported {
-            tracing::warn!(target: "ah::agent::extras", "{diagnostic}");
+            tracing::warn!(target: "ah::agent::extensions", "{diagnostic}");
         }
         // The capture wrapper's command line carries them to the proxy
         // (`secret_shielding_launch_args`), and the wrapper step refuses the
@@ -14520,10 +14486,10 @@ impl AgentStartArgs {
             materialized.department_shield_patterns,
             department_shield_patterns
         );
-        extras_launch::export_department_shield_patterns(&department_shield_patterns);
+        extensions_launch::export_department_shield_patterns(&department_shield_patterns);
         if !department_shield_patterns.is_empty() {
             tracing::info!(
-                target: "ah::agent::extras",
+                target: "ah::agent::extensions",
                 patterns = ?department_shield_patterns
                     .iter()
                     .map(|pattern| pattern.name())
@@ -14535,27 +14501,28 @@ impl AgentStartArgs {
         // Effective-set provenance for audit (names, versions, credential
         // scopes; never secret material), written under the session's isolated
         // home so it is torn down with the session.
-        let provenance = ExtrasProvenance::from_resolved(agent_software, version, &resolved);
-        let provenance_path = config.home_dir.join(".ah").join("extras").join("effective-set.json");
+        let provenance = ExtensionsProvenance::from_resolved(agent_software, version, &resolved);
+        let provenance_path =
+            config.home_dir.join(".ah").join("extensions").join("effective-set.json");
         if let Err(error) = provenance.write_to(&provenance_path) {
             tracing::warn!(
-                target: "ah::agent::extras",
+                target: "ah::agent::extensions",
                 error = %error,
-                "Failed to write Extras effective-set provenance"
+                "Failed to write Extensions effective-set provenance"
             );
         }
 
         let effective: Vec<String> = resolved.iter().map(|item| item.reference.clone()).collect();
         tracing::info!(
-            target: "ah::agent::extras",
+            target: "ah::agent::extensions",
             extras = ?effective,
             agent = ?agent_software,
-            "Resolved effective Extra set for launch"
+            "Resolved effective Extension set for launch"
         );
 
-        let mut guard = ExtrasTeardownGuard::new(&materialized);
+        let mut guard = ExtensionsTeardownGuard::new(&materialized);
         if !handed_off.is_empty() {
-            let injection = extras_launch::apply_handed_off_connectors(
+            let injection = extensions_launch::apply_handed_off_connectors(
                 &handed_off,
                 config,
                 self.session_id.as_deref(),
@@ -14575,7 +14542,7 @@ impl AgentStartArgs {
         // role.without` under a role-scoped root, torn down with the session.
         // Best-effort: a config/role hiccup never fails a launch whose per-task set
         // already resolved.
-        self.apply_launch_role_extras(
+        self.apply_launch_role_extensions(
             &effective,
             agent_software,
             version,
@@ -14587,21 +14554,21 @@ impl AgentStartArgs {
         Ok((Some(guard), posture, connector_broker_port))
     }
 
-    /// EX14: resolve, record, AND materialize the per-role effective Extra sets for
+    /// EX14: resolve, record, AND materialize the per-role effective Extension sets for
     /// this launch.
     ///
     /// Folds the config-declared session-loop role config (`[roles.<role>]`) and
     /// the `[[review_agents]]` entries with the launch `--role-with` /
     /// `--role-without` selections, then resolves each role's effective set
-    /// against `task_session` (the task's session-affecting Extra set) via the
-    /// shared [`ah_extras::role`] resolver:
+    /// against `task_session` (the task's session-affecting Extension set) via the
+    /// shared [`ah_extensions::role`] resolver:
     /// `UNION(task session set, role set) \ role.without`, with any
-    /// non-`affects_sessions` Extra named for a role reported as ineligible.
+    /// non-`affects_sessions` Extension named for a role reported as ineligible.
     ///
     /// Best-effort and side-effect-free beyond logging: a config-load failure or a
     /// malformed CLI selection is logged, never propagated, so it cannot break a
     /// launch whose per-task effective set already resolved.
-    fn apply_launch_role_extras(
+    fn apply_launch_role_extensions(
         &self,
         task_session: &[String],
         agent_software: AgentSoftware,
@@ -14611,10 +14578,10 @@ impl AgentStartArgs {
             String,
             std::collections::BTreeMap<String, String>,
         >,
-        guard: &mut crate::agent::extras_launch::ExtrasTeardownGuard,
+        guard: &mut crate::agent::extensions_launch::ExtensionsTeardownGuard,
     ) {
-        use crate::agent::extras_launch::{self, DirExtraStore};
-        use ah_extras::enablement::ExtraFacts;
+        use crate::agent::extensions_launch::{self, DirExtensionStore};
+        use ah_extensions::enablement::ExtensionFacts;
 
         // Load the merged config to read the role config sources. A load hiccup with
         // no CLI role flags is a strict no-op.
@@ -14624,8 +14591,8 @@ impl AgentStartArgs {
             match crate::config::load_config(repo_path.as_deref(), None, None) {
                 Ok(result) => {
                     let roles = (
-                        crate::role_extras::session_loop_roles_from_json(&result.resolved_json),
-                        crate::role_extras::review_agents_from_json(&result.resolved_json),
+                        crate::role_extensions::session_loop_roles_from_json(&result.resolved_json),
+                        crate::role_extensions::review_agents_from_json(&result.resolved_json),
                     );
                     loaded_config = Some(result);
                     roles
@@ -14635,16 +14602,16 @@ impl AgentStartArgs {
                         return;
                     }
                     tracing::debug!(
-                        target: "ah::agent::extras",
+                        target: "ah::agent::extensions",
                         error = %error,
-                        "Config load failed while resolving per-role Extras; using CLI role flags only"
+                        "Config load failed while resolving per-role Extensions; using CLI role flags only"
                     );
                     (std::collections::BTreeMap::new(), Vec::new())
                 }
             }
         };
 
-        let roles = match crate::role_extras::collect_role_extras(
+        let roles = match crate::role_extensions::collect_role_extensions(
             &session_loop_roles,
             &review_agents,
             &self.role_with_extras,
@@ -14653,9 +14620,9 @@ impl AgentStartArgs {
             Ok(roles) => roles,
             Err(error) => {
                 tracing::warn!(
-                    target: "ah::agent::extras",
+                    target: "ah::agent::extensions",
                     error = %error,
-                    "Invalid --role-with/--role-without selection; skipping per-role Extras"
+                    "Invalid --role-with/--role-without selection; skipping per-role Extensions"
                 );
                 return;
             }
@@ -14664,33 +14631,34 @@ impl AgentStartArgs {
             return;
         }
 
-        // Classify an Extra by loading its manifest from the store (an unresolvable
+        // Classify an Extension by loading its manifest from the store (an unresolvable
         // name is treated conservatively as session-affecting, matching the resolver).
         // The built-in Extensions resolve beneath the installed ones, through the
         // ah-lib chain the loaded configuration's trusted layers select.
-        let store: Box<dyn ah_extras::store::ExtensionStore> = match &loaded_config {
-            Some(config) => Box::new(crate::extras_resolve::resolution_store_over(
+        let store: Box<dyn ah_extensions::store::ExtensionStore> = match &loaded_config {
+            Some(config) => Box::new(crate::extensions_resolve::resolution_store_over(
                 config,
-                self.extras_store_roots(),
+                self.extensions_store_roots(),
             )),
-            None => Box::new(DirExtraStore::new(self.extras_store_roots())),
+            None => Box::new(DirExtensionStore::new(self.extensions_store_roots())),
         };
-        let facts = |name: &str| ExtraFacts::from_store(&*store, name);
+        let facts = |name: &str| ExtensionFacts::from_store(&*store, name);
 
-        let resolved = crate::role_extras::resolve_launch_role_extras(&roles, task_session, facts);
+        let resolved =
+            crate::role_extensions::resolve_launch_role_extensions(&roles, task_session, facts);
         for (role, out) in &resolved {
             tracing::info!(
-                target: "ah::agent::extras",
+                target: "ah::agent::extensions",
                 role = %role,
                 extras = ?out.effective,
-                "Resolved per-role effective Extra set for launch"
+                "Resolved per-role effective Extension set for launch"
             );
             for ineligible in &out.ineligible {
                 tracing::warn!(
-                    target: "ah::agent::extras",
+                    target: "ah::agent::extensions",
                     role = %role,
                     extra = %ineligible.extra,
-                    "Per-role Extra rejected: {}",
+                    "Per-role Extension rejected: {}",
                     ineligible.reason
                 );
             }
@@ -14704,7 +14672,7 @@ impl AgentStartArgs {
             if out.effective.is_empty() {
                 continue;
             }
-            match extras_launch::materialize_role_extras(
+            match extensions_launch::materialize_role_extensions(
                 role,
                 &out.effective,
                 store.as_ref(),
@@ -14715,19 +14683,19 @@ impl AgentStartArgs {
             ) {
                 Ok(role_materialized) => {
                     tracing::info!(
-                        target: "ah::agent::extras",
+                        target: "ah::agent::extensions",
                         role = %role,
                         root = %role_materialized.root.display(),
                         artifacts = role_materialized.artifacts.len(),
-                        "Materialized per-role effective Extra set"
+                        "Materialized per-role effective Extension set"
                     );
                     guard.push_materialization(role_materialized.outcome, role_materialized.root);
                 }
                 Err(error) => tracing::warn!(
-                    target: "ah::agent::extras",
+                    target: "ah::agent::extensions",
                     role = %role,
                     error = %error,
-                    "Failed to materialize per-role Extra set; skipping role artifacts"
+                    "Failed to materialize per-role Extension set; skipping role artifacts"
                 ),
             }
         }
@@ -14748,7 +14716,7 @@ impl AgentStartArgs {
     #[cfg(target_os = "linux")]
     fn resolve_extras_egress(
         &self,
-        posture: &crate::agent::extras_launch::ExtrasSandboxPosture,
+        posture: &crate::agent::extensions_launch::ExtensionsSandboxPosture,
     ) -> (bool, Vec<String>) {
         let requested = self.allow_network.unwrap_or(false);
         let effective = posture.effective_allow_network(requested);
@@ -14756,7 +14724,7 @@ impl AgentStartArgs {
             return (effective, Vec::new());
         }
         tracing::info!(
-            target: "ah::agent::extras",
+            target: "ah::agent::extensions",
             hosts = ?posture.egress_hosts,
             "EX8b: restricting session egress to the declared MCP host(s) via the \
              in-netns filtering DNS resolver (dynamic allowlist, CDN-rotation aware)"
@@ -14764,7 +14732,7 @@ impl AgentStartArgs {
         (true, posture.egress_hosts.clone())
     }
 
-    /// Resolve every credential target the resolved Extras declare from the
+    /// Resolve every credential target the resolved Extensions declare from the
     /// vault: `env` placeholders folded into `config.env_vars`, `file` targets
     /// written under the isolated home (0600), and `keychain` targets stored in
     /// the OS/session keystore. A **no-op** (opening no vault) when the effective
@@ -14781,22 +14749,22 @@ impl AgentStartArgs {
     fn inject_launch_credentials(
         &self,
         config: &mut AgentLaunchConfig,
-        resolved: &[crate::agent::extras_launch::ResolvedExtra],
+        resolved: &[crate::agent::extensions_launch::ResolvedExtension],
         passphrase: Option<zeroize::Zeroizing<String>>,
-    ) -> anyhow::Result<crate::agent::extras_launch::CredentialInjection> {
+    ) -> anyhow::Result<crate::agent::extensions_launch::CredentialInjection> {
         // A credential of ANY target kind (env/file/keychain) requires the vault;
         // a skills-only / MCP-only effective set declares none and stays a no-op.
         let has_credentials =
             resolved.iter().any(|item| !item.extra.manifest.credentials.is_empty());
         if !has_credentials {
-            return Ok(crate::agent::extras_launch::CredentialInjection::default());
+            return Ok(crate::agent::extensions_launch::CredentialInjection::default());
         }
-        if !crate::agent::extras_launch::launch_needs_vault(resolved) {
+        if !crate::agent::extensions_launch::launch_needs_vault(resolved) {
             // Only connectors' credentials: placeholders, no vault.
             let injection =
-                crate::agent::extras_launch::inject_credentials_with(resolved, config, None)?;
+                crate::agent::extensions_launch::inject_credentials_with(resolved, config, None)?;
             tracing::info!(
-                target: "ah::agent::extras",
+                target: "ah::agent::extensions",
                 env_injected = injection.env_injected,
                 secrets = injection.secrets.len(),
                 "Materialized brokered connector credentials as broker placeholders"
@@ -14805,12 +14773,12 @@ impl AgentStartArgs {
         }
         let (mut vault, _) = self.open_launch_vault(passphrase.map(|p| p.to_string()))?;
         let injection =
-            crate::agent::extras_launch::inject_credentials(resolved, config, &mut vault)?;
+            crate::agent::extensions_launch::inject_credentials(resolved, config, &mut vault)?;
         tracing::info!(
-            target: "ah::agent::extras",
+            target: "ah::agent::extensions",
             env_injected = injection.env_injected,
             secrets = injection.secrets.len(),
-            "Injected Extra credentials from the vault (env placeholders + file/keychain secrets)"
+            "Injected Extension credentials from the vault (env placeholders + file/keychain secrets)"
         );
         Ok(injection)
     }
@@ -14827,10 +14795,10 @@ impl AgentStartArgs {
     /// broker is Unix-only: elsewhere a credentialed connector is refused.
     async fn start_connector_broker(
         &self,
-        set: &[crate::agent::extras_launch::ResolvedExtra],
+        set: &[crate::agent::extensions_launch::ResolvedExtension],
         config: &AgentLaunchConfig,
     ) -> anyhow::Result<(ConnectorBrokerSlot, Option<zeroize::Zeroizing<String>>)> {
-        crate::agent::extras_launch::refuse_connectors_before_launch(
+        crate::agent::extensions_launch::refuse_connectors_before_launch(
             set,
             self.session_id.as_deref(),
             cfg!(unix),
@@ -14841,7 +14809,7 @@ impl AgentStartArgs {
                 broker_ca_dir, start_session_connector_broker,
             };
             if !set.iter().any(|item| {
-                crate::agent::extras_launch::is_credentialed_connector(&item.extra.manifest)
+                crate::agent::extensions_launch::is_credentialed_connector(&item.extra.manifest)
             }) {
                 return Ok((None, None));
             }
@@ -14890,14 +14858,14 @@ impl AgentStartArgs {
         )
     }
 
-    /// Directories searched for Extra source trees (`<root>/<name>/extra.toml`),
+    /// Directories searched for Extension source trees (`<root>/<name>/extra.toml`),
     /// rooted at the AH home's `extras/` directory (honoring `AH_HOME`).
     ///
-    /// Shares one definition with the `ah extras` CLI
-    /// ([`crate::extras::extras_store_roots`]) so the store contract does not
+    /// Shares one definition with the `ah extensions` CLI
+    /// ([`crate::extensions::extensions_store_roots`]) so the store contract does not
     /// diverge between the launch path and the management commands.
-    pub(crate) fn extras_store_roots(&self) -> Vec<PathBuf> {
-        crate::extras::extras_store_roots()
+    pub(crate) fn extensions_store_roots(&self) -> Vec<PathBuf> {
+        crate::extensions::extensions_store_roots()
     }
 
     /// Adopt the session this launch runs as, then bind the session's
@@ -15028,8 +14996,10 @@ impl AgentStartArgs {
             }
             // A continuation (a resumed session, a fork resuming its seeded
             // native session) already carries its first turn in the restored
-            // session; only the system text is applied again.
-            if self.resume_session_file.is_none() {
+            // session; only the system text is applied again. A relaunch that
+            // recovers its lost execution's transcript becomes one later
+            // (`recover_lost_execution`), which puts the prompt back as given.
+            if self.composes_first_turn() {
                 if let Some(prompt) = config.prompt.take() {
                     config.prompt = Some(snapshot.compose_first_turn_for(self.agent, &prompt)?);
                 }
@@ -15144,6 +15114,7 @@ impl AgentStartArgs {
             .transpose()
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         config = config.resumed_session_file(resume_session_file);
+        self.check_resume_recover_cwd()?; // `launch_transcript`
 
         // Add additional environment variables from agent_flags if they look like KEY=VALUE
         if let Some(flags) = &self.agent_flags {
@@ -16718,7 +16689,7 @@ impl AgentStartArgs {
     {
         // `$AH_HOME`, else `<effective config dir>/agent-harbor`. One shared
         // definition — this rule used to be open-coded here, in `review.rs`, in
-        // `health/credentials.rs` and in the Extras store, each ending in a
+        // `health/credentials.rs` and in the Extensions store, each ending in a
         // `/tmp` fallback that is not a real location on Windows.
         let base_config_dir = ah_core::ah_base_config_dir()
             .context("could not determine the Agent Harbor configuration directory")?;
@@ -19870,14 +19841,14 @@ impl AgentStartArgs {
             };
             let cwd_owned = args.cwd_for_vm_session_rest(image_workdir_owned.as_deref());
             let mut runtime_env = args.vm_session_runtime_env(&config.working_dir);
-            // EX4/D6: deliver the effective Extra set into the remote executor.
+            // EX4/D6: deliver the effective Extension set into the remote executor.
             // The non-secret, per-agent-translated skill/MCP bundle rides in
             // `AH_EXTRAS_BUNDLE_BASE64` (relayed as `docker run --env` via the
             // launcher's `runtime_env` loop); the in-container agent-launch hook
             // (`install_remote_extras_bundle`) materializes it into the agent
             // HOME. Credentials ride the vault sync, not the bundle. Fail-closed
             // (before the executor boots) on a withheld/revoked/unresolvable
-            // Extra or an EX7 confinement violation.
+            // Extension or an EX7 confinement violation.
             if let Some((key, value)) = args.remote_extras_bundle_env(agent_software)? {
                 runtime_env.insert(key, value);
             }
@@ -20399,15 +20370,14 @@ impl AgentStartArgs {
             // credentials; richer credential discovery (file + IMDS)
             // is in the per-adapter `CloudCredentials` impl.
             "aws-ec2" => {
-                use ah_cloud_vm::aws::AwsEc2Orchestrator;
                 // `AWS_EC2_ENDPOINT` points the adapter at a mock EC2
                 // server (Moto in the SC15 mock-cloud lane); unset in
                 // production, where the regional endpoint is computed
                 // from the resolved credentials' region.
                 // `[cloud.aws]` supplies the launch parameters.
                 let config = crate::agent::cloud_vm_session_launcher::aws_ec2_config_from_host()?;
-                let orch =
-                    AwsEc2Orchestrator::from_default_chain_with_config(config).map_err(|e| {
+                let orch = crate::agent::cloud_vm_session_launcher::aws_ec2_orchestrator(config)
+                    .map_err(|e| {
                         anyhow::anyhow!(
                             "AWS EC2 orchestrator failed to initialize: {}. \
                          Provide credentials through AWS_ACCESS_KEY_ID + \
@@ -21317,7 +21287,7 @@ async fn cleanup_prepared_workspace_with(
 /// a stop signal that arrives after the launch prepared its workspace and
 /// before it spawned its agent
 /// (`crates/ah-cli/tests/stop_signal_git_worktree_cleanup.rs`). Every launch
-/// has that window — its credentials, Extras, sandbox and desktop session are
+/// has that window — its credentials, Extensions, sandbox and desktop session are
 /// prepared in it — but in a test launch it lasts milliseconds, too short for
 /// a test to land a signal in reliably. Set to a path, the launch notes that
 /// it holds (it creates `<path>.held`) and then waits for `<path>` to exist,
@@ -22211,17 +22181,17 @@ fn command_redirect_from_config(config: &AgentLaunchConfig) -> ah_running_agent:
     }
 }
 
-/// Answers every paid Extra entitled, only to learn what a launch would need
+/// Answers every paid Extension entitled, only to learn what a launch would need
 /// ([`AgentStartArgs::launch_secret_needs`]); it never gates a launch.
 struct AssumeEntitled;
 
-impl ah_extras::EntitlementSource for AssumeEntitled {
+impl ah_extensions::EntitlementSource for AssumeEntitled {
     fn is_entitled(
         &self,
         _org: &str,
         _sku: &str,
-    ) -> anyhow::Result<ah_extras::EntitlementDecision> {
-        Ok(ah_extras::EntitlementDecision::Entitled)
+    ) -> anyhow::Result<ah_extensions::EntitlementDecision> {
+        Ok(ah_extensions::EntitlementDecision::Entitled)
     }
 }
 
@@ -22378,6 +22348,14 @@ fn scan_for_shim(dir: &Path) -> Option<PathBuf> {
 #[path = "start_host_home_projection.rs"]
 mod host_home_projection;
 
+// A relaunch's lost-execution recovery and the launch transcript's attribution.
+#[path = "start_launch_transcript.rs"]
+mod launch_transcript;
+
+// The Extension selection a Direct API `agent start` delivers to its server.
+#[path = "start_direct_remote_extensions.rs"]
+mod direct_remote_extensions;
+
 #[cfg(test)]
 #[path = "start_tests.rs"]
 mod tests;
@@ -22413,7 +22391,7 @@ pub(crate) fn open_launch_vault_with(
     let mut vault = ah_vault::Vault::open(&vault_dir);
     if !vault.is_initialized() {
         anyhow::bail!(
-            "refusing to launch: the effective Extra set requires vault credentials but no \
+            "refusing to launch: the effective Extension set requires vault credentials but no \
              vault is enrolled on this device (run `ah login` first)"
         );
     }
@@ -22436,7 +22414,7 @@ pub(crate) fn open_launch_vault_with(
     match ah_native_root::launch::native_client_root() {
         Ok(Some(root)) => {
             tracing::info!(
-                target: "ah::agent::extras",
+                target: "ah::agent::extensions",
                 client_root = %root.describe(),
                 "Native root of trust verified; credential unwrap is gated on the measured \
                  artifact"
@@ -22445,7 +22423,7 @@ pub(crate) fn open_launch_vault_with(
         }
         Ok(None) => {
             tracing::info!(
-                target: "ah::agent::extras",
+                target: "ah::agent::extensions",
                 policy_env = ah_native_root::launch::POLICY_PATH_ENV,
                 "No native-root pin policy is installed; unlocking without a declared client \
                  root, and the operator-non-exfiltration claim does NOT apply to this launch"

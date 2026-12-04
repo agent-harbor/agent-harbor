@@ -54,7 +54,7 @@ use ah_cli::credentials::service_credentials::broker_bridge::{
 use ah_cli::credentials::service_credentials::{ServiceCredentialInput, add_service_credential};
 use ah_credentials::CredentialsConfig;
 use ah_extensions::builtin::BuiltinCatalog;
-use ah_extensions::schema::ExtraManifest;
+use ah_extensions::schema::ExtensionManifest;
 use ah_vault::{ServiceCredentialKind, Vault};
 use llm_api_proxy::connector_broker::{
     BrokerUpstream, ConnectorBrokerConfig, ConnectorEgressBroker, ProxySecret,
@@ -114,7 +114,7 @@ fn sealed_payload(dir: &std::path::Path) -> Value {
     serde_json::from_slice(&bytes).expect("a service credential payload")
 }
 
-fn builtin(name: &str) -> ExtraManifest {
+fn builtin(name: &str) -> ExtensionManifest {
     BuiltinCatalog::discover(&ah_lib_loader::AhLib::embedded())
         .get(name)
         .unwrap_or_else(|| panic!("the built-in {name}"))

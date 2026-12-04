@@ -34,7 +34,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{RwLock, watch};
 
 use crate::catalog::{Catalog, ModelEntry};
-use crate::config::{EngineConfig, NodeConfig};
+use crate::config::{EngineConfig, LicenseGateVerdict, NodeConfig};
 use crate::engines::{self, Launch};
 use crate::gpu::{GpuTool, check_engine_gpus};
 use crate::models::{ModelError, ModelLease, ModelManager, ModelState};
@@ -47,6 +47,9 @@ pub enum EngineState {
     Pending,
     /// Waiting for something outside the node: its model, or its GPUs.
     Waiting { reason: String },
+    /// Refused to start under `exposure = "public"` because the model requires
+    /// an active commercial license attestation (IN-AREQ13).
+    LicenseRequired { reason: String },
     /// Started; its health endpoint has not answered yet.
     Starting,
     /// Its health endpoint answers.
@@ -109,6 +112,8 @@ pub fn settings_digest(cfg: &EngineConfig, launch: &Launch) -> String {
 pub enum PrepareError {
     #[error("model {0:?} is not in the catalog")]
     UnknownModel(String),
+    #[error("commercial license required for model {model:?}: {reason}")]
+    LicenseRequired { model: String, reason: String },
     #[error(transparent)]
     Model(#[from] ModelError),
     #[error(transparent)]
@@ -150,6 +155,24 @@ pub async fn prepare(
     let model = catalog
         .get(&cfg.model)
         .ok_or_else(|| PrepareError::UnknownModel(cfg.model.clone()))?;
+    // Fail-closed commercial license gate (IN-AREQ13): refuse to pull or start
+    // any model blocked under the node's exposure posture.
+    let now = chrono::Utc::now();
+    if let LicenseGateVerdict::Blocked { reason } = node.evaluate_license_gate(model, now) {
+        return Err(PrepareError::LicenseRequired {
+            model: model.id.clone(),
+            reason,
+        });
+    }
+    for id in &cfg.extra_models {
+        let extra = catalog.get(id).ok_or_else(|| PrepareError::UnknownModel(id.clone()))?;
+        if let LicenseGateVerdict::Blocked { reason } = node.evaluate_license_gate(extra, now) {
+            return Err(PrepareError::LicenseRequired {
+                model: extra.id.clone(),
+                reason,
+            });
+        }
+    }
     if node.pull_on_start && matches!(manager.state(model)?, ModelState::Absent) {
         manager.pull(model, &|_, _| {}).await?;
     }
@@ -211,10 +234,18 @@ pub type Statuses = Arc<RwLock<BTreeMap<String, EngineStatus>>>;
 
 /// Builds the initial status table from the configuration.
 pub fn initial_statuses(node: &NodeConfig, catalog: &Catalog) -> BTreeMap<String, EngineStatus> {
+    let now = chrono::Utc::now();
     node.engines
         .iter()
         .map(|cfg| {
-            let model_digest = catalog.get(&cfg.model).map(model_digest).unwrap_or_default();
+            let model = catalog.get(&cfg.model);
+            let model_digest = model.map(model_digest).unwrap_or_default();
+            let initial_state = match model.map(|m| node.evaluate_license_gate(m, now)) {
+                Some(LicenseGateVerdict::Blocked { reason }) => {
+                    EngineState::LicenseRequired { reason }
+                }
+                _ => EngineState::Pending,
+            };
             let program = node
                 .programs
                 .get(&cfg.engine)
@@ -229,7 +260,7 @@ pub fn initial_statuses(node: &NodeConfig, catalog: &Catalog) -> BTreeMap<String
                     engine: cfg.engine.clone(),
                     model: cfg.model.clone(),
                     port: cfg.port,
-                    state: EngineState::Pending,
+                    state: initial_state,
                     model_digest,
                     settings_digest: String::new(),
                     program,
@@ -252,11 +283,17 @@ pub struct Supervisor {
     http: reqwest::Client,
     /// Warm-up loads a model, which can take minutes.
     warmup_http: reqwest::Client,
+    /// How long a started engine may take to answer its health endpoint for
+    /// the first time ([`READY_TIMEOUT`] unless overridden).
+    ready_timeout: Duration,
 }
 
-/// How long a started engine may take to answer its health endpoint before
-/// it is declared failed. Loading a 22 GB model took 62 s on the fleet.
-const READY_TIMEOUT: Duration = Duration::from_secs(1800);
+/// How long a started engine may take to answer its health endpoint for the
+/// first time before it is declared failed. Loading a 22 GB GGUF took 62 s;
+/// SGLang's first start, CUDA-graph capture included, took 1396 s on two
+/// 24 GB Ampere cards (IN11, 2026-11-30). Once an engine has been ready, a
+/// failed health check never counts against this limit: see `watch`.
+pub const READY_TIMEOUT: Duration = Duration::from_secs(1800);
 /// The longest wait between restarts.
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// How long an engine gets to exit after SIGTERM.
@@ -284,7 +321,16 @@ impl Supervisor {
                 .timeout(Duration::from_secs(1800))
                 .build()
                 .expect("a plain HTTP client builds"),
+            ready_timeout: READY_TIMEOUT,
         }
+    }
+
+    /// Overrides how long a started engine may take to become ready for the
+    /// first time (default [`READY_TIMEOUT`]). Tests use a short limit; a
+    /// library consumer may need a longer one for a slow engine.
+    pub fn with_ready_timeout(mut self, timeout: Duration) -> Self {
+        self.ready_timeout = timeout;
+        self
     }
 
     /// The shared status table the control API reads.
@@ -331,6 +377,18 @@ impl Supervisor {
             .await
             {
                 Ok(p) => p,
+                Err(PrepareError::LicenseRequired { reason, .. }) => {
+                    tracing::warn!(
+                        engine = %name,
+                        %reason,
+                        "engine blocked by commercial license gate (IN-AREQ13)"
+                    );
+                    self.set(&name, |s| s.state = EngineState::LicenseRequired { reason }).await;
+                    if wait_or_shutdown(&mut shutdown, Duration::from_secs(30)).await {
+                        break;
+                    }
+                    continue;
+                }
                 Err(e) => {
                     let reason = e.to_string();
                     tracing::warn!(engine = %name, %reason, "engine cannot start yet");
@@ -428,6 +486,12 @@ impl Supervisor {
     ) -> Watched {
         let started = tokio::time::Instant::now();
         let mut ready = false;
+        // Whether the engine has answered its health check at least once.
+        // The readiness limit applies only until then: a serving engine
+        // whose health check fails (SGLang's /health queues behind a long
+        // prefill and misses the 5 s client timeout) is reported, never
+        // killed for "not becoming ready" (IN11 window, 2026-11-30).
+        let mut ever_ready = false;
         let mut warmed = false;
         loop {
             tokio::select! {
@@ -458,6 +522,7 @@ impl Supervisor {
                     }
                     if ok && !ready {
                         ready = true;
+                        ever_ready = true;
                         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).ok();
                         self.set(name, |s| { s.state = EngineState::Ready; s.ready_since = now; }).await;
                         tracing::info!(engine = %name, "engine ready");
@@ -469,8 +534,8 @@ impl Supervisor {
                     } else if ok {
                         self.set(name, |s| if s.state != EngineState::Ready { s.state = EngineState::Ready }).await;
                         ready = true;
-                    } else if started.elapsed() > READY_TIMEOUT {
-                        return Watched::NeverReady(format!("no healthy answer from {health} within {}s", READY_TIMEOUT.as_secs()));
+                    } else if !ever_ready && started.elapsed() > self.ready_timeout {
+                        return Watched::NeverReady(format!("no healthy answer from {health} within {}s", self.ready_timeout.as_secs()));
                     }
                 }
             }
@@ -538,6 +603,7 @@ async fn stop(child: &mut tokio::process::Child) {
 /// `shutdown` turns true. Every engine's health path is `/health`.
 pub async fn watch_external(
     node: Arc<NodeConfig>,
+    catalog: Arc<Catalog>,
     statuses: Statuses,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -546,11 +612,23 @@ pub async fn watch_external(
         .build()
         .expect("a plain HTTP client builds");
     loop {
+        let now = chrono::Utc::now();
         for cfg in &node.engines {
+            let name = engine_name(cfg);
+            if let Some(model) = catalog.get(&cfg.model) {
+                if let LicenseGateVerdict::Blocked { reason } =
+                    node.evaluate_license_gate(model, now)
+                {
+                    if let Some(s) = statuses.write().await.get_mut(&name) {
+                        s.state = EngineState::LicenseRequired { reason };
+                        s.ready_since = None;
+                    }
+                    continue;
+                }
+            }
             let (effective, _) = crate::front::effective(&node, cfg);
             let url = format!("http://127.0.0.1:{}/health", effective.port);
             let ok = http.get(&url).send().await.is_ok_and(|r| r.status().is_success());
-            let name = engine_name(cfg);
             if let Some(s) = statuses.write().await.get_mut(&name) {
                 if ok && s.state != EngineState::Ready {
                     s.state = EngineState::Ready;

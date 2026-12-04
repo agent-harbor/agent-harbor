@@ -755,6 +755,9 @@ impl AgentStatusArgs {
             // The derived prevented-halts level (PHM-AREQ1): a display fact, not
             // a timeline entry this listing prints.
             SessionEvent::PreventedHalts(_) => {}
+            // A runner's report to its daemon, never stored (Agent Session
+            // Supervision §3.3).
+            SessionEvent::RunnerReport(_) => {}
             SessionEvent::AgentSessionReport(e) => {
                 let timestamp = format_timestamp(e.timestamp / 1000);
                 println!(

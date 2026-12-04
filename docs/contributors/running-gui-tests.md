@@ -383,7 +383,7 @@ Kitty is GPU-accelerated but falls back to software rendering in Xvfb. Minor GLX
 The GitHub Actions workflow (`.github/workflows/gui-tests.yml`) runs:
 
 1. **gui-tests-x11**: All GUI tests in Xvfb with recording
-2. **gui-tests-wayland**: WezTerm in headless Weston with recording
+2. **gui-tests-wayland**: Wayland GUI tests in headless Sway with recording (`just test-mux-wayland-all --record`)
 3. **pty-tests**: All PTY tests without display
 
 On test failure, recordings are uploaded as artifacts and retained for 7 days.

@@ -46,7 +46,7 @@ pub struct PublishAuditRecord {
     pub grant: Option<String>,
     /// The publish target: `outward` or `org-internal`.
     pub target: String,
-    /// The Extra reference (name, or full version identity for an allowed
+    /// The Extension reference (name, or full version identity for an allowed
     /// publish).
     pub extra: String,
 }

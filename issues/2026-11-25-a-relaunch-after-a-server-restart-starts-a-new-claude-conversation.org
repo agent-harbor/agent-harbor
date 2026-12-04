@@ -2,7 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-11-28
+  :fixed_by: 3c5c69761603292f2901d0d38fb037d28d2754fb
   :recorded: 2026-11-25
   :observed_in: agent-harbor @ 29b9d93a1a (origin/agents) plus an unrelated admission fix in `ah-execution-profiles`; Claude Code 2.1.322; Linux
   :area: session continuation after a restart (the Dormant session's wake-up into a workspace branched from its own)
@@ -66,3 +68,191 @@
   path a park's wake-up takes); a relaunch in a branched workspace carries the
   transcript to the project key Claude Code reads for the new working
   directory, or resumes it by id.
+
+* Cause
+
+  Two defects, both on the wake-up of a Dormant session, which regenerates the
+  agent's native session from the session's recorded history and launches the
+  agent over it in a workspace branched from the session's own.
+
+** The regenerated session dropped every tool turn
+
+  The reconstruction (`reconstruct_timeline` in
+  `crates/ah-rest-server/src/resume_machinery.rs`) mapped only `UserInput`
+  and `Log` events and dropped every `ToolUse` and `ToolResult`. A session
+  interrupted after a tool call was resumed over its prompt alone. Claude
+  Code 2.1.312 resumed that and inserted its synthetic "No response
+  requested." answer, and the model saw none of the first conversation's
+  tool turns. The Claude Code session writer also gave every regenerated call
+  a fresh `toolu_…` id, so a reconstruction that kept the calls still would
+  not have been the conversation the agent had.
+
+  No commit between `2d49e82746` and `29b9d93a1a` changed this. The
+  reconstruction has been lossy since the resume-from-dormant continuation was
+  introduced (`a06321454f`), and `4b2e70acc7`, before `2d49e82746`, last
+  touched it. The last known good run passed because the downstream gate's
+  relaunch step did not then depend on the resumed conversation. The gate was
+  later tightened to read the briefing's paths from the resumed conversation
+  and to recognise its earlier answers by their tool-use ids, which exposed
+  the loss.
+
+** The recorded history can hold none of the lost execution's turns
+
+  The history is a projection of the agent's transcript that the recorder
+  writes as the agent works. A process killed mid-turn can leave a transcript
+  holding turns the history never received. One kept run, Claude Code 2.1.312:
+  the server's `session_events` for the session (sequence 1–10) held no user
+  input, tool call or result of the first execution. The execution's own
+  transcript, in the agent's configuration directory under the first
+  worktree's project key, held the prompt, `toolu_0000` and its result. The
+  reconstruction found nothing, the forker wrote an empty seed, and a fork at
+  event 0 is launched fresh (`resume_mode` false): a new conversation with the
+  wake-up prompt alone. Whether the projection catches up before the kill
+  depends on timing, which is why the measurements vary by run and version.
+
+* Fix
+
+  - The reconstruction folds each `ToolUse` and the `ToolResult` naming the
+    same `tool_execution_id` into one call, at the call's position and under
+    the call's id. A call recorded twice is one call. A call without a result
+    is dangling, which the writer handles as it declares. A result without its
+    call is left out. The native session-file projection's
+    `[session-file:agent] ` / `[session-file:thinking] ` prefixes are read as
+    the agent's message and its thinking.
+  - The Claude Code session writer keeps a recorded, well-formed `toolu_…` id
+    once per file. Otherwise it generates a fresh id, as before.
+  - The resume machinery names the session's workspace, where the lost
+    execution ran, in the launch (`AgentLaunchConfig::recover_from_cwd`). The
+    server passes it to the launcher as `--resume-recover-cwd`, whether or not
+    the history held anything to seed a resume with.
+  - Each execution's transcript is positively attributed to its session in
+    `$AH_HOME/session-execution-transcripts.jsonl`
+    (`ah_agents::recorded_native_sessions::EXECUTION_LEDGER_FILE_NAME`).
+    - The launcher attributes every Claude Code launch of a session, without
+      changing what Claude Code is given. A conversation named before the
+      agent starts (the id the monitor bootstrap pins, the id the launch
+      resumes, or the id a fork names) is attributed at once. A fresh launch's
+      transcript is attributed when it appears, and only if all of these
+      hold. It is new and attributed by no one. Its first user message was
+      recorded in the launch's directory and ends with the launch's prompt.
+      It is the only such transcript when seen. It is attributed at once,
+      because the launcher can be killed a moment later; the downstream
+      gate's restart comes about two seconds after the first message. It is
+      revoked if a second match appears within three seconds, and recovery
+      then finds no transcript for the session.
+      The recorder can follow a transcript late, or not before the process is
+      lost. Measured on the downstream gate with Claude Code 2.1.322, which
+      the monitor bootstrap does not pin: the first launch's transcript was
+      attributed by no one before the kill.
+    - The recorder writes one whenever its attribution follows a main
+      session, forks included.
+  - On a relaunch, the Claude Code launcher
+    (`ah_cli` `recover_lost_execution`;
+    `ah_agents::resumed_session::recover_lost_claude_session`) takes as its
+    candidate the session's most recently attributed transcript.
+    - The candidate must lie under the lost workspace's project key, hold a
+      conversation and be at most 256 MiB.
+    - An unattributed transcript is never taken. The Claude home is shared by
+      every session, and with `--home-isolation host` it is the user's own.
+      With no attribution nothing is recovered, even when the history is
+      empty.
+    - The candidate wins only when it holds every user message, tool call and
+      tool result the seed holds (a composed first turn holds the prompt it
+      contains), and more than the seed, so a recorded turn is never dropped.
+    - It is installed verbatim, except for `cwd` and `sessionId`, under the
+      relaunch's project key with a fresh id, and the launch resumes that id,
+      rendered by the recovery capability registry. The lost transcript is
+      not changed.
+    - A relaunch that recovered is a continuation, and its prompt is the
+      wake-up as given. One that recovered nothing composes its first turn as
+      any launch does.
+  - `specs/Session-Lifecycle.md` § "Resume / Continuation and Account
+    Affinity" describes these rules.
+
+  Regression tests:
+
+  - `crates/ah-rest-server/tests/resume_dormant_continuation.rs`
+    `claude_resume_carries_the_recorded_tool_turns`: before the fix the
+    regenerated transcript held the prompt and prefixed text, and no tool
+    turns.
+  - `crates/ah-cli/tests/agent_resume_recovers_lost_transcript.rs`, real
+    `ah claude`, a stand-in agent, no model:
+    - `a_relaunch_with_an_empty_history_resumes_the_lost_executions_own_transcript`:
+      the attributed transcript is resumed, and the longer unrelated one
+      beside it is not.
+    - `an_unattributed_transcript_is_never_resumed`: the scenario of a review,
+      in which an older, longer unrelated transcript under the same key was
+      resumed by an earlier revision of this fix.
+    - `the_first_turn_is_composed_unless_a_recovery_happened`.
+    - `a_foreign_transcript_with_a_superset_prompt_is_not_attributed`: a
+      foreign transcript whose prompt goes on past the launch's, written
+      first, is not attributed, and the launch's own is.
+    - `a_launch_names_and_attributes_its_transcript_for_a_later_relaunch`:
+      a fresh launch is given no `--session-id`, its transcript is attributed
+      when it appears, and a relaunch recovers it beside an unrelated one.
+    - The control, `a_relaunch_that_names_no_lost_execution_resumes_nothing`.
+  - Unit tests: `resumed_session`
+    (`an_empty_history_recovers_the_attributed_transcript_not_a_longer_one`,
+    `nothing_is_recovered_without_an_attribution`,
+    `only_an_attributed_transcript_of_the_lost_directory_is_a_candidate`,
+    `a_seed_behind_the_transcript_is_replaced`,
+    `a_seed_the_transcript_does_not_cover_is_kept`,
+    `an_oversized_transcript_is_not_read`),
+    `recorded_native_sessions::execution_transcripts_are_listed_per_session_most_recent_first`,
+    `resumed_session::a_launch_watch_takes_only_its_own_new_transcript`,
+    `resumed_session::a_launch_watch_refuses_a_superset_prompt_and_another_cwd`,
+    `resumed_session::a_launch_watch_refuses_an_attributed_transcript`,
+    `resumed_session::a_launch_watch_revokes_an_attribution_a_second_match_contradicts`,
+    `resumed_session::a_launch_watch_attributes_the_first_unique_match_at_once`,
+    `recorded_native_sessions::a_revoked_attribution_is_not_listed`,
+    `recorded_native_sessions::a_path_attributed_through_a_symlink_is_listed_by_either_spelling`,
+    `resumed_session::a_launch_watch_reads_each_candidate_head_once_per_change`,
+    `passthrough_args::a_recovered_relaunch_resumes_its_own_session`, and
+    `session_writer::a_recorded_tool_id_is_kept_once_and_others_are_fresh`.
+
+  The downstream gate's scripted model also re-asked a held step whose answer
+  was never delivered before the kill. That was a defect in the gate, and it
+  was fixed there.
+
+* Measured after the fix
+
+  The downstream relaunch gate, 2026-11-30, one run at a time on one Linux host,
+  with the gate's held-step fix. The binaries were named `ah`, built from
+  agent-harbor `c3fc1d175b`, and copied by a script that logs their provenance.
+  With the fix, the tracked diff had sha256 `542555cfe090def0…` and the binary
+  `d5c06e456517c4ef…`; without it, the binary was `49c8aec2acbc78d1…`. The
+  attributions column counts the lines the execution-transcript record held
+  for the first execution's transcript after the run (the launcher's and the
+  recorder's); the gate's server is killed about 2.3 s after that
+  transcript's first record.
+
+  | `ah`        | Claude Code | run | attributions of the first transcript | the wake-up's model requests              | gate |
+  |-------------+-------------+-----+--------------------------------------+-------------------------------------------+------|
+  | with fix    | 2.1.322     | 1   | 2                                    | steps 2, 3, 4, each carrying `toolu_0000` | pass |
+  | with fix    | 2.1.322     | 2   | 2                                    | steps 2, 3, 4, each carrying `toolu_0000` | pass |
+  | with fix    | 2.1.312     | 1   | 2                                    | steps 2, 3, 4, each carrying `toolu_0000` | pass |
+  | with fix    | 2.1.312     | 2   | 2                                    | steps 2, 3, 4, each carrying `toolu_0000` | pass |
+  | without fix | 2.1.322     | 1   | none (no record)                     | a conversation not the first one (side)   | fail |
+  | without fix | 2.1.322     | 2   | none (no record)                     | a conversation not the first one (side)   | fail |
+
+  An earlier revision of the launcher's watch attributed a transcript only
+  after it had stayed the only match for a three-second settle window. The
+  gate kills the server before the window ends, so nothing was attributed and
+  that revision failed the gate; the watch now attributes the first unique
+  match at once and revokes it if a second match appears within the window.
+
+  The gate's launches are not armed by the monitor bootstrap, under 2.1.312
+  as under 2.1.322: in every run, each attribution of the first execution's
+  transcript was written after that transcript's first record, which a pinned
+  launch attributes before the agent starts. So the recoveries used the
+  launcher's prompt-matched attribution, and in some runs the recorder's
+  too. (Measured on the runs of 2026-11-29; the launch path is unchanged
+  since.)
+
+  Earlier runs of 2026-11-26 named their binaries `ah-fix` and `ah-base`. A
+  server whose executable is not named `ah` launches agents with the `ah` on
+  `PATH` (`ah_core::agent_executor::ah_full_path`), so those relaunches ran an
+  older launcher. An earlier revision of this fix pinned `--session-id` on
+  every fresh launch. A review rejected that: it changes what Claude Code is
+  given beyond the monitor bootstrap's contract, and two
+  `monitor_bootstrap_harness` tests failed on it.

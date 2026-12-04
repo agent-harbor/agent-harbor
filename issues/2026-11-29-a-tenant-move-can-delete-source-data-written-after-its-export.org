@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (spec amended at dfb3bd39fc, Proposed, awaiting the owner)
+  :status: open
   :recorded: 2026-11-29
   :observed_in: agent-harbor @ 0949f7841e (=agents=); spec last changed at d7a2ca4885
   :area: specs/Tenant-Data-Moves.md (Protocol, Verification, Tests)
@@ -113,3 +113,19 @@
   No milestone plans the implementation; FSA12 delivered only the spec
   draft. The new rule is built with the rest of the spec. This record
   closes when the owner accepts or reverts dfb3bd39fc.
+
+* 2026-11-30: the owner keeps the amendment
+
+  Operator, 2026-11-30 (question Q-702): "Keep both commits". dfb3bd39fc
+  and 5912521ce stand as written: =finish --delete-source= re-verifies the
+  target first, deletes the source item by item, and keeps every item
+  changed since the export.
+
+  Remaining gap, and the plan: the implementation of TDM-AREQ4's
+  deletion. No code implements tenant moves (=git grep -n -i -E
+  'delete-source|tenant_move' -- crates= finds nothing at agent-harbor
+  =88c21b352a=), and no milestone plans the move tooling. The milestone
+  that builds =ah tenant move= (Tenant-Data-Moves.md § Protocol) carries
+  step 7 as amended and test 4 of § "Tests (planned)" as its exit
+  condition; this record stays open until that test passes. No test can be
+  written before the command exists.

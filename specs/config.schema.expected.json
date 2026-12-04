@@ -997,6 +997,15 @@
             "null"
           ]
         },
+        "conversion-time-limit-secs": {
+          "description": "The longest one session's conversion may take, in seconds (default 600; 0 is no limit).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "exclude": {
           "description": "Native session paths never imported: a path (and everything under it) or a glob pattern; a leading ~/ is the home directory.",
           "items": {
@@ -2476,6 +2485,144 @@
         "null"
       ]
     },
+    "semantic-index": {
+      "additionalProperties": false,
+      "description": "Minimal Semantic Index section for schema generation (mirrors `ah_config_types::semantic_index::SemanticIndexConfig`). `embedding-endpoint` and the `embedding-api-key-*` references are honoured only from trusted scopes.",
+      "properties": {
+        "backend": {
+          "description": "The index backend; only \"sqlite\" is implemented.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bm25-weight": {
+          "description": "The weight of keyword ranking in hybrid fusion (default 0.5).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "chunk-overlap": {
+          "description": "Words repeated between the windows of a long section (default 64).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "chunk-size": {
+          "description": "Words per chunk (default 512).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "db-path": {
+          "description": "The index database, relative to the repository root.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "embedding-api-key-env": {
+          "description": "The environment variable holding the endpoint's bearer token. Honoured only from trusted scopes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "embedding-api-key-file": {
+          "description": "The file holding the endpoint's bearer token. Honoured only from trusted scopes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "embedding-dim": {
+          "description": "The model's vector dimension; required with an endpoint.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "embedding-endpoint": {
+          "description": "The OpenAI-compatible API base URL. Honoured only from trusted scopes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "embedding-model": {
+          "description": "The model: a local model name, or the model an endpoint is asked for.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "embedding-provider": {
+          "anyOf": [
+            {
+              "description": "`semantic-index.embedding-provider` values (mirrors `ah_config_types::semantic_index::EmbeddingProviderKind`).",
+              "oneOf": [
+                {
+                  "description": "The local ONNX model, run in-process (the default).",
+                  "enum": [
+                    "local"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "An OpenAI-compatible embeddings endpoint named by `embedding-endpoint` in a trusted scope.",
+                  "enum": [
+                    "openai-compatible"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "No embeddings: keyword search only, and `ah search` says so.",
+                  "enum": [
+                    "none"
+                  ],
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where embeddings come from (default local)."
+        },
+        "max-results": {
+          "description": "Results `ah search` returns without --limit (default 10).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "vector-weight": {
+          "description": "The weight of vector ranking in hybrid fusion (default 0.5).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "server": {
       "default": [],
       "items": {
@@ -2824,16 +2971,6 @@
                 "null"
               ]
             },
-            "drop-order": {
-              "description": "The order in which widgets give up their space on a narrow row, replacing steps 7 to 12 of \"When the row is too narrow\"; a widget it does not list drops before every listed one.",
-              "items": {
-                "type": "string"
-              },
-              "type": [
-                "array",
-                "null"
-              ]
-            },
             "gutter": {
               "anyOf": [
                 {
@@ -2874,7 +3011,7 @@
               "description": "The blank columns at the two ends of the native views' status row: `\"auto\"` (the default) measures them from the third-party agent's own screen (SVSB-AREQ5); `<n>` sets both ends, `[<left>, <right>]` each, 0 to 4."
             },
             "template": {
-              "description": "The widgets the status row shows, in order, in every view: widget names in braces separated by spaces; up to two `{spacer}`s split it into the left, centre and right groups (SVSB-AREQ8, SVSB-AREQ14). Unset: each view's default template.",
+              "description": "The widgets the status row shows, in order, in every view: widget names in braces separated by spaces, each optionally with its priority after a colon (`{cost:80}`, 0 to 99, a higher priority kept longer); up to two `{spacer}`s split it into the left, centre and right groups (SVSB-AREQ8, SVSB-AREQ14, SVSB-AREQ15). Unset: each view's default template.",
               "type": [
                 "string",
                 "null"
@@ -2898,20 +3035,6 @@
               "description": "The native post-record viewer's template; wins over `template`.",
               "type": [
                 "string",
-                "null"
-              ]
-            },
-            "tiers": {
-              "additionalProperties": {
-                "description": "A shortcut widget's tier in `tui.status-bar.tiers`: 1 (dropped last) to 3 (dropped first).",
-                "format": "uint8",
-                "maximum": 3.0,
-                "minimum": 1.0,
-                "type": "integer"
-              },
-              "description": "A shortcut widget's tier, overriding its default (SVSB-AREQ14): `{ tools = 2 }`. Tier 3 widgets drop first, tier 1 last; a contributed widget given a tier is a shortcut. `drop-order` wins for the widgets it lists.",
-              "type": [
-                "object",
                 "null"
               ]
             }

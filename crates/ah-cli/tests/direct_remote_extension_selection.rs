@@ -15,7 +15,7 @@
 //! - `agent_start_against_a_server_delivers_the_with_selection_as_the_tasks_extras`:
 //!   `--with` (a pinned version with a per-task option, and a bare name),
 //!   `--without`, `--role-with` and `--role-without` reach the server's task
-//!   as its `extras`, which the server's own launch resolves. It is also the
+//!   as its `extensions`, which the server's own launch resolves. It is also the
 //!   negative control of the grant test.
 //! - `agent_start_against_a_server_under_a_third_party_grant_is_refused_before_anything_is_sent`:
 //!   under `AH_THIRD_PARTY_GRANT=1` the same launch fails naming the grant
@@ -24,7 +24,7 @@
 //!   the same with `--executor <id>`, which rule 11 names among the hand-offs
 //!   that refuse a task under a third-party grant.
 //! - `agent_start_against_a_server_with_an_extension_bundle_over_one_mib_is_refused_before_anything_is_sent`:
-//!   a selection whose `extras` serializes to more than 1 MiB fails naming the
+//!   a selection whose `extensions` serializes to more than 1 MiB fails naming the
 //!   selection and the cap, and the server holds no session.
 //!
 //! The tests run the real `ah` binary against a real Agent Harbor REST server
@@ -49,11 +49,13 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ah_rest_api_contract::{ExtrasRequest, ExtrasWithEntry, FilterQuery, RoleExtrasRequest};
+use ah_rest_api_contract::{
+    ExtensionsRequest, ExtensionsWithEntry, FilterQuery, RoleExtensionsRequest,
+};
 use ah_rest_server::{
     Server, ServerConfig,
     dependencies::DefaultServerDependencies,
-    models::{SessionStore, StoredExtrasRequest},
+    models::{SessionStore, StoredExtensionsRequest},
 };
 
 #[path = "common/user_profile.rs"]
@@ -153,15 +155,15 @@ impl RunningServer {
         })
     }
 
-    /// The `extras` each session the server holds recorded.
-    async fn sessions(&self) -> anyhow::Result<Vec<(String, Option<StoredExtrasRequest>)>> {
+    /// The `extensions` each session the server holds recorded.
+    async fn sessions(&self) -> anyhow::Result<Vec<(String, Option<StoredExtensionsRequest>)>> {
         let mut out = Vec::new();
         for session in self.store.list_sessions(&FilterQuery::default()).await? {
             let extras = self
                 .store
                 .get_session(&session.id)
                 .await?
-                .and_then(|internal| internal.extras_request);
+                .and_then(|internal| internal.extensions_request);
             out.push((session.id, extras));
         }
         Ok(out)
@@ -248,8 +250,8 @@ fn selection_args() -> Vec<String> {
 }
 
 /// `ah agent start --with … --without … --role-with … --role-without …`
-/// against a server creates the task with that selection as its `extras`.
-/// Fails while the direct-remote request sends `extras: None`.
+/// against a server creates the task with that selection as its `extensions`.
+/// Fails while the direct-remote request sends `extensions: None`.
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_start_against_a_server_delivers_the_with_selection_as_the_tasks_extras()
 -> anyhow::Result<()> {
@@ -262,21 +264,21 @@ async fn agent_start_against_a_server_delivers_the_with_selection_as_the_tasks_e
     let sessions = server.sessions().await?;
     log.record(format!("server sessions: {sessions:?}"));
     assert_eq!(sessions.len(), 1, "one session created on the server");
-    let mut pinned = ExtrasWithEntry::from("stripe-finance@1.2.0".to_string());
+    let mut pinned = ExtensionsWithEntry::from("stripe-finance@1.2.0".to_string());
     pinned.options = Some(BTreeMap::from([("window".to_string(), "30d".to_string())]));
-    let expected = ExtrasRequest {
-        with: vec![pinned, ExtrasWithEntry::name("repo-stats")],
+    let expected = ExtensionsRequest {
+        with: vec![pinned, ExtensionsWithEntry::name("repo-stats")],
         without: vec!["spec-review".to_string()],
         roles: BTreeMap::from([(
             "reviewer".to_string(),
-            RoleExtrasRequest {
-                with: vec![ExtrasWithEntry::name("gamma")],
+            RoleExtensionsRequest {
+                with: vec![ExtensionsWithEntry::name("gamma")],
                 without: vec!["delta".to_string()],
             },
         )]),
     };
     match &sessions[0].1 {
-        Some(StoredExtrasRequest::Request { request }) => assert_eq!(request, &expected),
+        Some(StoredExtensionsRequest::Request { request }) => assert_eq!(request, &expected),
         other => panic!("the server's task carries no Extension selection: {other:?}"),
     }
     Ok(())
@@ -334,7 +336,7 @@ async fn agent_start_executor_against_a_server_under_a_third_party_grant_is_refu
     Ok(())
 }
 
-/// A selection whose `extras` serializes to more than 1 MiB is refused,
+/// A selection whose `extensions` serializes to more than 1 MiB is refused,
 /// naming the selection and the cap, before anything reaches the server. The
 /// bundle is spread over eleven `--with` entries of about 100 KiB of options
 /// each, because one argument may not exceed 128 KiB on Linux.

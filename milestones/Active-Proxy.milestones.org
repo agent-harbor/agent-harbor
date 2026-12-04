@@ -11497,8 +11497,16 @@
     - [ ] Record typed pass/correct/block/error/convergence events, latency,
       original/corrected lengths, provider cache accounting, and content digests
       under Request Capture and AHR retention/redaction policy.
+    - [ ] Keep a released item's rewrite until its response terminates and apply
+      it to every later copy of the item; treat a later copy with other original
+      arguments, or one the profile cannot parse, as a typed protocol violation
+      that is not passed through and demotes the profile (spec § Complete
+      logical item buffer).
 
 *** Verification
+    - test_name: test_later_terminal_copy_that_disagrees_is_a_protocol_violation
+      description: an item-done event completes call A, the corrected A is released, then response.completed carries A with arguments other than the original; the encoder does not pass that copy through, emits a typed protocol violation and demotes the session's profile. Control: a response.completed whose copy of A equals the original is rewritten to the corrected arguments.
+      status: pending
     - test_name: test_corrected_action_is_registered_before_release
       description: The downstream client cannot receive a corrected tool item until the command-routing gate has acknowledged the exact corrected action and digest.
       status: pending

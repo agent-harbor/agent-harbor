@@ -1,0 +1,41 @@
+#+TITLE: The session-detail leaf-parity test fails on =originFrontEnd=, which =ah session show= does not print
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ bf623b254d
+  :area: crates/ah-cli/src/session_cmd.rs (=format_session_detail=, =format_session_detail_surfaces_every_rest_leaf_value=)
+  :END:
+
+* Observed
+
+  On a clean worktree at =bf623b254d= (=fm2=) the unit test fails:
+
+  #+begin_example
+  thread 'session_cmd::tests::format_session_detail_surfaces_every_rest_leaf_value' panicked at crates/ah-cli/src/session_cmd.rs:8682:9:
+  format_session_detail did not surface every REST schema leaf; missing:
+    /originFrontEnd = String("unknown")
+  #+end_example
+
+* Expected
+
+  The test's own contract: =ah session show= renders every leaf of the REST
+  session view, so a field added to the view cannot go unseen in the CLI.
+  =originFrontEnd= was added to the view by =a2d157a482= ("feat(sessions):
+  record each session's originating front-end (FES-M2)",
+  =milestones/2026-11-03-Front-End-Surfaces.milestones.org=), and
+  =format_session_detail= was not taught to print it. Whether =show= should
+  print it, or the test should list it as a leaf =show= omits on purpose, is
+  not specified.
+
+* Evidence
+
+  =just test-rust-package-focused ah-cli -E 'binary_id(=ah-cli) & test(format_session_detail_surfaces_every_rest_leaf_value)'=
+  on a =git worktree= at =bf623b254d=: exit 100, 1 run, 0 passed (FM2 slice S3
+  review, 2026-11-29). The same failure is seen on the S3 working tree, which
+  does not touch =format_session_detail=.
+
+* Related
+
+  =milestones/2026-11-03-Front-End-Surfaces.milestones.org= (FES-M2).

@@ -879,17 +879,17 @@ fn with_database_key(
     }
 }
 
-/// Convert the plaintext SQLite file behind `url` into a SQLCipher file keyed
-/// with `key`, when it is plaintext; a missing, empty or already encrypted
-/// file is left alone. The caller holds the migration lock.
+/// Refuse a keyed open of the SQLite file behind `url` when it is an existing
+/// plaintext file ([`sqlite_file_is_plaintext`]; a missing or empty file is
+/// new and is created encrypted under the key). No open converts an existing
+/// file (SDS-AREQ14); the gated step is
+/// [`crate::daemon_db_conversion::convert_database`].
 ///
-/// The conversion is `sqlcipher_export` into a new file that then replaces the
-/// old one ([`crate::history::migration::encrypt_sqlite_in_place`]), and it
-/// runs only when no other connection has the file open (SDS3 decision 3b):
-/// otherwise this fails with [`crate::Error::DatabaseInUse`] and the file is
-/// unchanged. The daemon then opens it without the key and retries at its
-/// next start ([`Database::open_daemon_database`]).
-async fn convert_plaintext_sqlite_file(url: &str, key: &DatabaseKey) -> crate::Result<()> {
+/// # Errors
+///
+/// [`crate::Error::PlaintextNotConverted`] for such a file, before anything
+/// touches it; an error when its header cannot be read.
+fn refuse_existing_plaintext_file(url: &str) -> crate::Result<()> {
     let Some(path) = sqlite_file_path_from_url(url)? else {
         return Ok(());
     };
@@ -899,24 +899,10 @@ async fn convert_plaintext_sqlite_file(url: &str, key: &DatabaseKey) -> crate::R
             path.display()
         ))
     })?;
-    if !plaintext {
-        return Ok(());
+    if plaintext {
+        return Err(crate::Error::PlaintextNotConverted { path });
     }
-    let outcome =
-        crate::history::migration::encrypt_sqlite_in_place(&path, key)
-            .await
-            .map_err(|error| {
-                crate::Error::generic(format!("failed to encrypt {}: {error}", path.display()))
-            })?;
-    match outcome {
-        crate::history::migration::InPlaceEncryption::Encrypted => {
-            tracing::info!(path = %path.display(), "encrypted a plaintext SQLite database with SQLCipher");
-            Ok(())
-        }
-        crate::history::migration::InPlaceEncryption::InUse(reason) => {
-            Err(crate::Error::DatabaseInUse { path, reason })
-        }
-    }
+    Ok(())
 }
 
 /// Whether the SQLite file behind `url` exists, is in WAL mode and is already
@@ -925,7 +911,8 @@ async fn convert_plaintext_sqlite_file(url: &str, key: &DatabaseKey) -> crate::R
 /// doubt answers `false`: the caller then takes the lock and the full path,
 /// which creates, recreates, migrates or reports as before.
 ///
-/// Under a key, a still-plaintext file is not current: the open must convert it.
+/// Under a key, a still-plaintext file is not current (the keyed open refuses
+/// it, [`crate::Error::PlaintextNotConverted`]).
 async fn sqlite_file_is_current(url: &str, key: Option<&DatabaseKey>) -> bool {
     let Ok(Some(path)) = sqlite_file_path_from_url(url) else {
         return false;
@@ -936,7 +923,7 @@ async fn sqlite_file_is_current(url: &str, key: Option<&DatabaseKey>) -> bool {
     let Ok(options) = sqlite_connect_options(url) else {
         return false;
     };
-    // A plaintext file under a key is not current: the open must convert it.
+    // A plaintext file under a key is not current: the keyed open refuses it.
     if key.is_some() && sqlite_file_is_plaintext(&path).unwrap_or(true) {
         return false;
     }
@@ -1940,10 +1927,11 @@ fn sqlite_read_only_pool(connect_options: AnyConnectOptions, key: Option<Databas
 /// How [`Database::open_daemon_database`] opened `daemon.sqlite`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonDatabaseKeying {
-    /// Under the daemon key: the file was encrypted, new, or converted now.
+    /// Under the daemon key: the file was encrypted, or new and created
+    /// encrypted.
     Keyed,
-    /// Without a key, because another process had the plaintext file open
-    /// (SDS3 decision 3b); the text says what SQLite reported.
+    /// Without a key: the existing file is plaintext, and no start converts
+    /// it (SDS-AREQ14); the text says why and how it is converted.
     LeftPlaintext(String),
 }
 
@@ -1961,6 +1949,12 @@ pub struct Database {
     /// holds ([`Database::read_pool`]); `None` on PostgreSQL and in-memory
     /// SQLite, whose reads use `pool`.
     sqlite_read_pool: Option<AnyPool>,
+    /// The connect options and the SQLCipher key (SDS3) of a SQLite file
+    /// database, for [`Database::side_read_connection`]; `None` otherwise.
+    /// Boxed: `Database` is held by value in large types (a
+    /// `StartingPointStore` in `HostFsMetadata`), and the connect options would
+    /// otherwise grow every one of them (clippy::large_enum_variant).
+    sqlite_side: Option<Box<(AnyConnectOptions, Option<DatabaseKey>)>>,
     /// Explicit hosted request-context establisher. PostgreSQL tenant stores
     /// fail closed when this is absent; it is never inferred from environment,
     /// process globals, connection role, or owner credentials.
@@ -2083,11 +2077,14 @@ impl Database {
     /// Every connection of every pool the open builds (the currency probe,
     /// the migration pool, the runtime pool, the read pool) is keyed before it
     /// runs anything else, with statement logging off
-    /// ([`crate::sqlcipher::key_daemon_connection`]). A file that is still
-    /// plaintext is converted once, under the migration lock, before it is
-    /// migrated; a new file is created encrypted. A wrong key fails the open
+    /// ([`crate::sqlcipher::key_daemon_connection`]). A new file is created
+    /// encrypted. A wrong key fails the open
     /// ("file is not a database"); so does opening an encrypted file without
     /// one.
+    ///
+    /// An existing plaintext file is refused with
+    /// [`crate::Error::PlaintextNotConverted`] and left as it is: no open
+    /// converts one (SDS-AREQ14).
     pub async fn open_sqlite_path_keyed(
         path: &Path,
         config: &PoolConfig,
@@ -2104,18 +2101,15 @@ impl Database {
     }
 
     /// Open the daemon's own `daemon.sqlite` at `path` under the daemon key
-    /// (SDS3; only the daemon calls this, decision 3c).
+    /// (SDS3).
     ///
-    /// An encrypted or new file is opened keyed. A still-plaintext file is
-    /// converted first, but only when no other connection has it open
-    /// (decision 3b, [`crate::history::migration::encrypt_sqlite_in_place`]);
-    /// when one does (a recorder that outlived the previous daemon, say), the
-    /// file is opened as it is, without the key, the reason is logged and
-    /// returned, and the next start tries again. It is never converted under
-    /// a live writer.
-    ///
-    /// The caller must not hold another connection to the file: its own
-    /// connection would count as another process's.
+    /// An encrypted or new file is opened keyed. An existing plaintext file
+    /// is opened as it is, without the key, and the reason is logged and
+    /// returned ([`DaemonDatabaseKeying::LeftPlaintext`]): no start converts
+    /// an existing file, on any platform (SDS-AREQ14). It is converted only
+    /// by the gated, operator-run step
+    /// ([`crate::daemon_db_conversion::convert_database`], `ah server
+    /// encrypt-database`).
     pub async fn open_daemon_database(
         path: &Path,
         config: &PoolConfig,
@@ -2123,14 +2117,14 @@ impl Database {
     ) -> crate::Result<(Self, DaemonDatabaseKeying)> {
         match Self::open_sqlite_path_keyed(path, config, key).await {
             Ok(database) => Ok((database, DaemonDatabaseKeying::Keyed)),
-            Err(crate::Error::DatabaseInUse { path, reason }) => {
+            Err(error @ crate::Error::PlaintextNotConverted { .. }) => {
+                let reason = error.to_string();
                 tracing::warn!(
                     path = %path.display(),
                     %reason,
-                    "daemon.sqlite is open in another process, so it stays plaintext until a \
-                     daemon start finds it unused (SDS3)"
+                    "daemon.sqlite stays plaintext (SDS-AREQ14)"
                 );
-                let database = Self::open_sqlite_path(&path, config).await?;
+                let database = Self::open_sqlite_path(path, config).await?;
                 Ok((database, DaemonDatabaseKeying::LeftPlaintext(reason)))
             }
             Err(error) => Err(error),
@@ -2283,6 +2277,15 @@ impl Database {
                     key = crate::daemon_db_key::key_for_open_async(&path).await?;
                 }
             }
+            // SDS-AREQ14: no open converts an existing plaintext file, the
+            // daemon's start-time open included. A key passed explicitly for
+            // one is refused before anything touches the file; the file is
+            // converted only by the gated step
+            // (`crate::daemon_db_conversion::convert_database`). A missing or
+            // empty file is new and is created encrypted.
+            if key.is_some() {
+                refuse_existing_plaintext_file(url)?;
+            }
 
             let migration_url = if backend == DatabaseBackend::Sqlite {
                 if is_in_memory {
@@ -2335,13 +2338,6 @@ impl Database {
                 // Migrations run on a SQLite-specific pool first because the
                 // migration runner needs a concrete `SqliteConnection`; the
                 // runtime `AnyPool` is opened afterwards on the same file.
-                // SDS3: a key on a still-plaintext file converts it, once,
-                // under the migration lock, before any keyed connection
-                // touches it (a keyed open of a plaintext file fails with
-                // "file is not a database").
-                if let Some(key) = &key {
-                    convert_plaintext_sqlite_file(&migration_url, key).await?;
-                }
                 let sqlite_pool =
                     connect_sqlite_migration_pool(&migration_url, config, key.as_ref()).await?;
 
@@ -2511,6 +2507,9 @@ impl Database {
             } else {
                 None
             };
+            let sqlite_side = sqlite_read_pool
+                .is_some()
+                .then(|| Box::new((connect_options.clone(), key.clone())));
 
             // Create pool
             let pool = pool_options.connect_with(connect_options).await.map_err(|e| {
@@ -2522,6 +2521,7 @@ impl Database {
                 backend,
                 reader_pool: None,
                 sqlite_read_pool,
+                sqlite_side,
                 tenant_transaction_context: None,
                 single_owner_postgres: false,
                 _sqlite_pool_keeper: sqlite_pool_keeper,
@@ -2604,6 +2604,7 @@ impl Database {
             backend,
             reader_pool: None,
             sqlite_read_pool: None,
+            sqlite_side: None,
             tenant_transaction_context: None,
             single_owner_postgres: false,
             _sqlite_pool_keeper: None,
@@ -2668,6 +2669,49 @@ impl Database {
     /// in-memory SQLite database, it is [`Database::pool`].
     pub fn read_pool(&self) -> &AnyPool {
         self.sqlite_read_pool.as_ref().unwrap_or(&self.pool)
+    }
+
+    /// A new read-only connection to this SQLite file database outside its
+    /// pools, for a watcher that polls on its own (the REST server's
+    /// `PRAGMA data_version` probes): one connection, opened lazily, under
+    /// the same key and pragmas as [`Self::read_pool`]'s (`PRAGMA key` first
+    /// on a SQLCipher file, SDS3), `query_only`, with its statements not
+    /// logged. `None` on PostgreSQL and on an in-memory database, which have
+    /// no file another connection could change.
+    ///
+    /// Built from the database URL alone, such a connection opened an
+    /// encrypted `daemon.sqlite` unkeyed and every read failed with
+    /// `SQLITE_NOTADB` ("file is not a database", production 0.6.18 HF9).
+    pub fn side_read_connection(&self) -> Option<AnyPool> {
+        use sqlx::ConnectOptions as _;
+        use sqlx::Executor as _;
+        let (options, key) = *self.sqlite_side.clone()?;
+        Some(
+            AnyPoolOptions::new()
+                .min_connections(0)
+                .max_connections(1)
+                .acquire_timeout(SQLITE_READ_POOL_ACQUIRE_TIMEOUT)
+                .idle_timeout(None)
+                .max_lifetime(None)
+                .after_connect(move |conn, _meta| {
+                    let key = key.clone();
+                    Box::pin(async move {
+                        if let Some(key) = &key {
+                            crate::sqlcipher::key_daemon_connection(conn, key).await?;
+                        }
+                        for (name, statement) in SQLITE_RUNTIME_CONNECTION_PRAGMAS {
+                            conn.execute(statement).await.map_err(|error| {
+                                sqlx::Error::Protocol(format!(
+                                    "failed to configure SQLite side connection {name}: {error}"
+                                ))
+                            })?;
+                        }
+                        conn.execute("PRAGMA query_only = ON").await?;
+                        Ok(())
+                    })
+                })
+                .connect_lazy_with(options.disable_statement_logging()),
+        )
     }
 
     /// Raise `session_id`'s recording high-water mark to `seq` (never lower
@@ -3212,6 +3256,7 @@ impl Database {
             backend,
             reader_pool: None,
             sqlite_read_pool: None,
+            sqlite_side: None,
             tenant_transaction_context: None,
             single_owner_postgres: false,
             _sqlite_pool_keeper: None,

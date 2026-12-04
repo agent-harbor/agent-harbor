@@ -24,10 +24,10 @@ use std::sync::Arc;
 
 use ah_extensions::capability::{CapabilityAccess, CapabilitySubject, PartType};
 use ah_extensions::{
-    PartGrant, PublisherIdentity, Registry, TrustedGrants, TrustedScope, load_extra,
+    PartGrant, PublisherIdentity, Registry, TrustedGrants, TrustedScope, load_extension,
 };
 use ah_local_db::{ConfigFragmentsStore, FragmentScope, NewConfigFragment};
-use ah_plugin_protocol::messages::{INTENT_ERROR_NOT_GRANTED, INTENT_ERROR_UNAVAILABLE};
+use ah_plugin_protocol::messages::INTENT_ERROR_NOT_GRANTED;
 use ah_rest_server::ServerConfig;
 use ah_rest_server::config::{AcpConfig, DeploymentMode};
 use ah_rest_server::extension_install::link_of;
@@ -172,7 +172,7 @@ impl Fixture {
         )
         .unwrap();
         Registry::new(&self.registry)
-            .publish(&load_extra(&dir).unwrap(), &dir, &self.publisher)
+            .publish(&load_extension(&dir).unwrap(), &dir, &self.publisher)
             .unwrap();
     }
 
@@ -273,6 +273,8 @@ async fn popup_outcome(fixture: &Fixture, log: &mut TestLog, org: &str) -> Strin
     log.record(format!("popup intent in {org}: {line:?}"));
     match line {
         IntentLine::Answer { result, .. } => result.error.map(|e| e.code).unwrap_or_default(),
+        IntentLine::Deliver { .. } => "deliver".to_string(),
+        IntentLine::DeliverSession { .. } => "deliver-session".to_string(),
         IntentLine::Drop => "drop".to_string(),
     }
 }
@@ -313,7 +315,7 @@ async fn an_owners_approval_is_the_owner_layer_within_the_org_ceiling() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         popup_outcome(&fx, &mut log, &org_a).await,
-        INTENT_ERROR_UNAVAILABLE
+        "deliver-session"
     );
 
     // A member cannot change or revoke a grant either.
@@ -341,7 +343,7 @@ async fn an_owners_approval_is_the_owner_layer_within_the_org_ceiling() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(
         popup_outcome(&fx, &mut log, &org_a).await,
-        INTENT_ERROR_UNAVAILABLE
+        "deliver-session"
     );
 
     // Another organization's install grants nothing here, and this one's
@@ -448,7 +450,7 @@ async fn an_owners_approval_is_the_owner_layer_within_the_org_ceiling() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         popup_outcome(&fx, &mut log, &org_a).await,
-        INTENT_ERROR_UNAVAILABLE
+        "deliver-session"
     );
     let (status, grants) = fx
         .send(
@@ -552,7 +554,7 @@ async fn an_update_that_widens_the_intents_waits_unless_the_policy_extends_grant
     );
     assert_eq!(
         popup_outcome(&fx, &mut log, &org_always).await,
-        INTENT_ERROR_UNAVAILABLE
+        "deliver-session"
     );
     fx.harness.shutdown();
 }

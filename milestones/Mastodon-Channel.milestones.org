@@ -158,6 +158,10 @@
       description: Adapter persists last_observed_id via state/save; restart resumes from that marker without re-emitting earlier statuses.
       status: pending
 
+    - test_name: test_mastodon_state_save_covers_only_accepted_statuses
+      description: The host is killed after it receives a status and before it answers the state/save that passes it, and in a second run the adapter is killed between emitting a status and saving the marker; after each restart every status the saved marker has passed was dispatched (AMPA v1.1 §5.6, the checkpoint rule), and none is lost.
+      status: pending
+
 ** M3: Outbound — post, reply, boost via human-cadence typing
    :PROPERTIES:
    :status: planned

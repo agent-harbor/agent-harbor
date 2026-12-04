@@ -29,7 +29,7 @@
 //! CLI's cannot disagree on the cap or on what counts as a grant.
 
 use ah_config_types::session_trust::ThirdPartyGrantPresence;
-use ah_rest_api_contract::ExtrasRequest;
+use ah_rest_api_contract::ExtensionsRequest;
 
 /// The largest Extension bundle a hand-off delivers, in bytes as sent:
 /// 1 MiB (platform TPWI decision 20, product M8 decision D4).
@@ -129,19 +129,19 @@ pub fn refuse_oversized_handoff_bundle(
     })
 }
 
-/// The selection a remote REST hand-off delivers as its target's `extras`,
+/// The selection a remote REST hand-off delivers as its target's `extensions`,
 /// checked against the cap.
 ///
 /// A remote REST hand-off delivers the selection unresolved, as the target
-/// task's `extras`, which the target server resolves at its own launch
-/// (rule 11). Its bundle is that `extras` object, measured as the JSON it
+/// task's `extensions`, which the target server resolves at its own launch
+/// (rule 11). Its bundle is that `extensions` object, measured as the JSON it
 /// is serialized to in the target's request body. `None` (no selection) and
 /// an empty request deliver nothing and pass.
-pub fn remote_rest_handoff_extras(
+pub fn remote_rest_handoff_extensions(
     target: &str,
-    extras: Option<&ExtrasRequest>,
-) -> Result<Option<ExtrasRequest>, HandoffRefusal> {
-    let Some(extras) = extras.filter(|extras| **extras != ExtrasRequest::default()) else {
+    extras: Option<&ExtensionsRequest>,
+) -> Result<Option<ExtensionsRequest>, HandoffRefusal> {
+    let Some(extras) = extras.filter(|extras| **extras != ExtensionsRequest::default()) else {
         return Ok(None);
     };
     let selection = describe_selection(extras);
@@ -158,7 +158,7 @@ pub fn remote_rest_handoff_extras(
 /// names and each role's, e.g. `with stripe-finance, repo-stats@1.2.0;
 /// without spec-review; role reviewer with gamma`. Option values are not
 /// printed (one may be large, and a `secret-ref` value names a credential).
-pub fn describe_selection(extras: &ExtrasRequest) -> String {
+pub fn describe_selection(extras: &ExtensionsRequest) -> String {
     let mut parts = Vec::new();
     let with: Vec<String> = extras.with.iter().map(|entry| entry.reference()).collect();
     if !with.is_empty() {
@@ -190,18 +190,18 @@ pub fn describe_selection(extras: &ExtrasRequest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ah_rest_api_contract::{ExtrasWithEntry, RoleExtrasRequest};
+    use ah_rest_api_contract::{ExtensionsWithEntry, RoleExtensionsRequest};
 
-    fn with_option_of(len: usize) -> ExtrasRequest {
-        let mut entry = ExtrasWithEntry::name("repo-stats");
+    fn with_option_of(len: usize) -> ExtensionsRequest {
+        let mut entry = ExtensionsWithEntry::name("repo-stats");
         entry.options = Some(std::iter::once(("blob".to_string(), "x".repeat(len))).collect());
-        ExtrasRequest {
+        ExtensionsRequest {
             with: vec![entry],
-            ..ExtrasRequest::default()
+            ..ExtensionsRequest::default()
         }
     }
 
-    /// The cap is measured on the bytes the target's `extras` serializes to:
+    /// The cap is measured on the bytes the target's `extensions` serializes to:
     /// a bundle of exactly 1 MiB is delivered, one byte more is refused,
     /// naming the selection and the cap.
     #[test]
@@ -213,12 +213,12 @@ mod tests {
             HANDOFF_EXTENSION_BUNDLE_MAX_BYTES
         );
         assert_eq!(
-            remote_rest_handoff_extras("http://target", Some(&at_cap)).unwrap(),
+            remote_rest_handoff_extensions("http://target", Some(&at_cap)).unwrap(),
             Some(at_cap.clone())
         );
 
         let over = with_option_of(HANDOFF_EXTENSION_BUNDLE_MAX_BYTES - overhead + 1);
-        let refused = remote_rest_handoff_extras("http://target", Some(&over)).unwrap_err();
+        let refused = remote_rest_handoff_extensions("http://target", Some(&over)).unwrap_err();
         assert_eq!(
             refused,
             HandoffRefusal::OversizedBundle {
@@ -240,9 +240,9 @@ mod tests {
     /// No selection, and an empty one, deliver nothing.
     #[test]
     fn an_empty_selection_delivers_nothing() {
-        assert_eq!(remote_rest_handoff_extras("t", None).unwrap(), None);
+        assert_eq!(remote_rest_handoff_extensions("t", None).unwrap(), None);
         assert_eq!(
-            remote_rest_handoff_extras("t", Some(&ExtrasRequest::default())).unwrap(),
+            remote_rest_handoff_extensions("t", Some(&ExtensionsRequest::default())).unwrap(),
             None
         );
     }
@@ -267,16 +267,16 @@ mod tests {
 
     #[test]
     fn a_selection_is_named_with_its_removals_and_roles() {
-        let extras = ExtrasRequest {
+        let extras = ExtensionsRequest {
             with: vec![
-                ExtrasWithEntry::name("stripe-finance"),
-                ExtrasWithEntry::from("repo-stats@1.2.0".to_string()),
+                ExtensionsWithEntry::name("stripe-finance"),
+                ExtensionsWithEntry::from("repo-stats@1.2.0".to_string()),
             ],
             without: vec!["spec-review".to_string()],
             roles: std::iter::once((
                 "reviewer".to_string(),
-                RoleExtrasRequest {
-                    with: vec![ExtrasWithEntry::name("gamma")],
+                RoleExtensionsRequest {
+                    with: vec![ExtensionsWithEntry::name("gamma")],
                     without: Vec::new(),
                 },
             ))
