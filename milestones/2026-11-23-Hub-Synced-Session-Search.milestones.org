@@ -104,7 +104,10 @@ to SDS30, and merge =origin/agents= before starting backend work.
   credential, which every fleet host uses on the hub, is counted per device
   named in the =X-AH-Device-Id= header, and also in a tenant-wide backstop
   of 600 registrations and 60 lookups a minute. Without the header a
-  request shares one "unknown device" bucket; a malformed header is =400=.
+  request shares one "unknown device" bucket as large as the backstop (600
+  and 60), so hosts on an older =ah= are not held to one device's limit; a
+  malformed header is =400=. A multi-tenant server refuses the owner's
+  credential with =403= before it reads the header or counts the request.
   The header is trusted: it guards against one host's buggy loop, not a
   hostile host. Tokens are not counted in the backstop. The upload and
   =--count= send the header and wait out a =429= (1 to 60 s a wait, 20
@@ -159,8 +162,16 @@ to SDS30, and merge =origin/agents= before starting backend work.
   description: With the owner's key, each =X-AH-Device-Id= device has its own limit, and one device being limited does not limit another. The tenant backstop limits the sum across devices, refusing a device that still has room. Neither the body's =device_id= nor =X-User-Id= changes the bucket. Both routes are checked, and both recover past the window.
   status: passing
   file: crates/ah-rest-server/tests/session_import_rate_limit.rs
-- test_name: a_request_without_the_device_header_is_the_unknown_device_and_a_malformed_one_is_refused
-  description: Requests without the header share the unknown device's bucket whatever their body names. A header that is not a device id is =400= on both routes and is counted in no bucket. A token's request does not read the header.
+- test_name: the_unknown_device_has_the_backstops_size_under_the_same_backstop
+  description: Requests without the header share the unknown device's bucket whatever their body names. It admits past the per-device limit and is refused at the backstop's size; a named device is still held to the per-device limit, and the unknown device and the named devices together are capped by the backstop, on both routes.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_rate_limit.rs
+- test_name: a_malformed_device_header_is_refused_and_counted_nowhere
+  description: On a single-user server a header that is not a device id is =400= on both routes and is counted in no bucket. A token's request does not read the header.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_rate_limit.rs
+- test_name: a_multi_tenant_server_refuses_owner_credentials_before_the_header
+  description: On a multi-tenant server a user's JWT is =403= on both routes, not =400=, even with a malformed =X-AH-Device-Id=, and is counted in no bucket, so past every limit it is still =403=, never =429=.
   status: passing
   file: crates/ah-rest-server/tests/session_import_rate_limit.rs
 - test_name: a_request_in_two_buckets_needs_both
@@ -168,7 +179,7 @@ to SDS30, and merge =origin/agents= before starting backend work.
   status: passing
   file: crates/ah-rest-server/src/middleware/rate_limit.rs
 - test_name: two_devices_with_the_owner_key_are_counted_apart
-  description: Two devices uploading with the same owner key through the upload engine, against three registrations per device on a clock that never moves, both complete with no =429=. Afterwards each device's bucket is full and the unknown device's is untouched, so the upload sent each device's id in =X-AH-Device-Id=.
+  description: Two devices uploading with the same owner key through the upload engine, against three registrations per device on a clock that never moves, both complete with no =429=. Afterwards each device's bucket is full, so the upload sent each device's id in =X-AH-Device-Id=, and a request without the header (the unknown device) is still admitted.
   status: passing
   file: crates/ah-cli/tests/session_import_upload.rs
 - test_name: sliding_window_memory_is_bounded_by_its_key_bound
@@ -216,12 +227,14 @@ never by a driver.
    has finished. The hub's history writes succeed again, and no
    =database is locked= or pool-timeout errors are in its log. Record the
    baseline: the database size, the blob store size and the hub's memory.
-   The hosts get the =ah= that sends =X-AH-Device-Id= and waits out a
-   =429= before, or together with, the hub build that carries the import
-   routes' request limits. An older =ah= sends no device header, so all
-   such hosts share one "unknown device" limit of 120 registrations a
-   minute and fail the sessions past it until their next hourly run
-   (Fleet-Session-Archive.md §3, "Hosts on an older =ah=").
+   It is recommended, not required, that the hosts get the =ah= that sends
+   =X-AH-Device-Id= and waits out a =429= before, or together with, the
+   hub build that carries the import routes' request limits. An older =ah=
+   sends no device header, so all such hosts share one "unknown device"
+   limit as large as the backstop, 600 registrations a minute, and only
+   past that fail sessions until their next hourly run; the new =ah= holds
+   each host to its own limit instead (Fleet-Session-Archive.md §3, "Hosts
+   on an older =ah=").
 2. *m4 first.* The manager's shell run of
    =ah session import --upload --server macbook-2012= on m4 retries the
    2,909 refused sessions. The m4 row closes when that run reports no
