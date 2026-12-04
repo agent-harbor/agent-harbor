@@ -2106,301 +2106,294 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // (`super::queue_writer::DaemonQueueWriter::for_hub`).
     // `hub_registry` likewise holds the hub's database, which the control
     // socket's session writer performs the registry, limit and ledger writes
-    // on (`super::session_writer::DaemonSessionWriter::for_hub`).
-    let (rest_endpoint, rest_join, rest_started_at, credential_minters, hub_queue, hub_registry) =
-        if no_rest {
-            // No server, so no store: on a PostgreSQL hub the queue is not open.
-            let postgres_hub =
-                super::hub_database::HubDatabase::from_process_env(opened_daemon_database())
-                    .is_ok_and(|hub| hub.is_single_owner_postgres());
-            record_queue_location(&opened_daemon_database(), postgres_hub);
-            (
-                None,
-                None,
-                None,
-                None,
-                postgres_hub.then_some(None),
-                postgres_hub.then_some(None),
-            )
-        } else {
-            if !rest_host.is_loopback() && !rest_auth_configured {
-                bail!(
-                    "refusing to bind unauthenticated daemon REST to non-loopback host {rest_host}; \
+    // on (`super::session_writer::DaemonSessionWriter::for_hub`): `Some(None)`
+    // on a hub whose daemon runs without its REST server.
+    let hub_registry: Option<Option<ah_local_db::Database>>;
+    let (rest_endpoint, rest_join, rest_started_at, credential_minters, hub_queue) = if no_rest {
+        // No server, so no store: on a PostgreSQL hub the queue is not open.
+        let postgres_hub =
+            super::hub_database::HubDatabase::from_process_env(opened_daemon_database())
+                .is_ok_and(|hub| hub.is_single_owner_postgres());
+        record_queue_location(&opened_daemon_database(), postgres_hub);
+        hub_registry = postgres_hub.then_some(None);
+        (None, None, None, None, postgres_hub.then_some(None))
+    } else {
+        if !rest_host.is_loopback() && !rest_auth_configured {
+            bail!(
+                "refusing to bind unauthenticated daemon REST to non-loopback host {rest_host}; \
                  set AH_API_KEY or AH_JWT_SECRET, or bind REST to 127.0.0.1/::1"
-                );
-            }
+            );
+        }
 
-            // M7: a hub that serves the bootstrap redemption sends the token and
-            // the owner key it mints over this listener; off loopback that must
-            // not be clear text unless the operator says so.
-            if rest_tls_dir.is_none()
-                && !rest_host.is_loopback()
-                && bootstrap_state.is_some()
-                && !rest_allow_plain_http
-            {
-                bail!(
-                    "refusing to serve the bootstrap-token hub over plain HTTP on non-loopback host \
+        // M7: a hub that serves the bootstrap redemption sends the token and
+        // the owner key it mints over this listener; off loopback that must
+        // not be clear text unless the operator says so.
+        if rest_tls_dir.is_none()
+            && !rest_host.is_loopback()
+            && bootstrap_state.is_some()
+            && !rest_allow_plain_http
+        {
+            bail!(
+                "refusing to serve the bootstrap-token hub over plain HTTP on non-loopback host \
                  {rest_host}; pass --rest-tls-dir <DIR> (or AH_REST_TLS_DIR), or \
                  --rest-allow-plain-http when TLS ends in front of the hub"
-                );
-            }
+            );
+        }
 
-            // M7: the first-start init of a hub without a first-boot unit (the
-            // container image): certificates for an empty `--rest-tls-dir` and the
-            // pinned bootstrap token. After the refusals above (a refused start
-            // leaves no state behind) and before the certificate directory is
-            // opened and anything listens. A failure stops the start. Idempotent,
-            // so the appliance's own run (its first-boot unit runs `Before=` the
-            // hub) changes nothing. The outcome is logged without any secret.
-            match crate::server::first_start::run_from_env(rest_tls_dir.as_deref(), rest_host)
-                .context("first-start init of the hub (AH_HUB_STATE_DIR)")?
-            {
-                crate::server::first_start::FirstStart::NotAHub => {}
-                crate::server::first_start::FirstStart::Claimed => {
-                    info!("first-start init: the hub is claimed, nothing changed");
-                }
-                crate::server::first_start::FirstStart::Initialised {
-                    certificates_created,
-                    outcome,
-                } => info!(
-                    certificates_created,
-                    token = match outcome {
-                        crate::server::bootstrap_token::Outcome::Initialised { .. } =>
-                            "a new bootstrap token was minted",
-                        _ => "the pending bootstrap token was left unchanged",
-                    },
-                    "first-start init done"
-                ),
+        // M7: the first-start init of a hub without a first-boot unit (the
+        // container image): certificates for an empty `--rest-tls-dir` and the
+        // pinned bootstrap token. After the refusals above (a refused start
+        // leaves no state behind) and before the certificate directory is
+        // opened and anything listens. A failure stops the start. Idempotent,
+        // so the appliance's own run (its first-boot unit runs `Before=` the
+        // hub) changes nothing. The outcome is logged without any secret.
+        match crate::server::first_start::run_from_env(rest_tls_dir.as_deref(), rest_host)
+            .context("first-start init of the hub (AH_HUB_STATE_DIR)")?
+        {
+            crate::server::first_start::FirstStart::NotAHub => {}
+            crate::server::first_start::FirstStart::Claimed => {
+                info!("first-start init: the hub is claimed, nothing changed");
             }
+            crate::server::first_start::FirstStart::Initialised {
+                certificates_created,
+                outcome,
+            } => info!(
+                certificates_created,
+                token = match outcome {
+                    crate::server::bootstrap_token::Outcome::Initialised { .. } =>
+                        "a new bootstrap token was minted",
+                    _ => "the pending bootstrap token was left unchanged",
+                },
+                "first-start init done"
+            ),
+        }
 
-            // M7: HTTPS from the certificate directory. Opened before anything
-            // binds so a missing file, a key of the wrong owner or mode, or a key
-            // that does not match refuses the start with the reason.
-            let rest_tls = match &rest_tls_dir {
-                Some(dir) => Some(Arc::new(
-                    ah_rest_server::tls_serve::TlsDirSource::open(dir).with_context(|| {
-                        format!("loading the REST TLS files from {}", dir.display())
-                    })?,
-                )),
-                None => None,
-            };
+        // M7: HTTPS from the certificate directory. Opened before anything
+        // binds so a missing file, a key of the wrong owner or mode, or a key
+        // that does not match refuses the start with the reason.
+        let rest_tls = match &rest_tls_dir {
+            Some(dir) => Some(Arc::new(
+                ah_rest_server::tls_serve::TlsDirSource::open(dir).with_context(|| {
+                    format!("loading the REST TLS files from {}", dir.display())
+                })?,
+            )),
+            None => None,
+        };
 
-            // The listener an in-place exec passed (the same port, never closed
-            // in between), else a fresh bind.
-            let rest_listener = match super::exec_in_place::adopt_tcp_listener(
-                ListenerRole::Rest,
-                rest_host,
-                rest_port_pref,
-            ) {
-                Some(listener) => listener,
-                None => bind_rest_listener(rest_host, rest_port_pref)
-                    .await
-                    .context("binding REST listener for daemon-hosted server")?,
-            };
-            super::exec_in_place::register_listener(ListenerRole::Rest, &rest_listener);
-            let bound: SocketAddr =
-                rest_listener.local_addr().context("reading REST local_addr")?;
-            // SDS5: the token-only session listener, the one daemon port a
-            // sandbox may reach (`ah_rest_server::data_auth`). Always loopback,
-            // on an OS-assigned port, bound now for the same TOCTOU reason as the
-            // REST listener. Sessions this daemon launched before an in-place
-            // exec still hold its address, so the exec passes it too.
-            let session_host = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
-            let session_listener = match super::exec_in_place::adopt_tcp_listener(
-                ListenerRole::Session,
-                session_host,
-                None,
-            ) {
-                Some(listener) => listener,
-                None => tokio::net::TcpListener::bind((session_host, 0))
-                    .await
-                    .context("binding the daemon's session listener")?,
-            };
-            super::exec_in_place::register_listener(ListenerRole::Session, &session_listener);
-            let session_bound: SocketAddr =
-                session_listener.local_addr().context("reading the session listener address")?;
-            let started_at = Utc::now().to_rfc3339();
+        // The listener an in-place exec passed (the same port, never closed
+        // in between), else a fresh bind.
+        let rest_listener = match super::exec_in_place::adopt_tcp_listener(
+            ListenerRole::Rest,
+            rest_host,
+            rest_port_pref,
+        ) {
+            Some(listener) => listener,
+            None => bind_rest_listener(rest_host, rest_port_pref)
+                .await
+                .context("binding REST listener for daemon-hosted server")?,
+        };
+        super::exec_in_place::register_listener(ListenerRole::Rest, &rest_listener);
+        let bound: SocketAddr = rest_listener.local_addr().context("reading REST local_addr")?;
+        // SDS5: the token-only session listener, the one daemon port a
+        // sandbox may reach (`ah_rest_server::data_auth`). Always loopback,
+        // on an OS-assigned port, bound now for the same TOCTOU reason as the
+        // REST listener. Sessions this daemon launched before an in-place
+        // exec still hold its address, so the exec passes it too.
+        let session_host = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let session_listener = match super::exec_in_place::adopt_tcp_listener(
+            ListenerRole::Session,
+            session_host,
+            None,
+        ) {
+            Some(listener) => listener,
+            None => tokio::net::TcpListener::bind((session_host, 0))
+                .await
+                .context("binding the daemon's session listener")?,
+        };
+        super::exec_in_place::register_listener(ListenerRole::Session, &session_listener);
+        let session_bound: SocketAddr =
+            session_listener.local_addr().context("reading the session listener address")?;
+        let started_at = Utc::now().to_rfc3339();
 
-            // Persist the channels DB across daemon restarts.  ServerConfig's
-            // default is `:memory:`, which is fine for tests but wrong for a
-            // long-running daemon — channel registrations and chat history
-            // would vanish on every restart.
-            let daemon_db_path = opened_daemon_database();
-            if let Some(parent) = daemon_db_path.parent() {
-                if let Err(err) = std::fs::create_dir_all(parent) {
-                    warn!(?parent, ?err, "failed to ensure daemon DB parent directory");
-                }
+        // Persist the channels DB across daemon restarts.  ServerConfig's
+        // default is `:memory:`, which is fine for tests but wrong for a
+        // long-running daemon — channel registrations and chat history
+        // would vanish on every restart.
+        let daemon_db_path = opened_daemon_database();
+        if let Some(parent) = daemon_db_path.parent() {
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                warn!(?parent, ?err, "failed to ensure daemon DB parent directory");
             }
-            // SDS6: the enrolled step-up factors live beside the daemon database,
-            // in the set every sandbox hides
-            // (`ah_domain_types::agent_harbor_state`).
-            let step_up_factors_path = daemon_db_path.with_file_name("step-up-factors.json");
-            // The connector proposal directory (Department SaaS Connectors M3) is
-            // the same kind of state: it holds the approver credential that lets
-            // the owner's own tools decide a proposal, so it sits beside the
-            // database in the set every sandbox hides. (The proposals themselves
-            // are in the database.)
-            let connector_proposals_dir = daemon_db_path.with_file_name("connector-proposals");
-            // Created here, owner-only and with its approver credential, before
-            // the daemon can launch or serve any session: a sandbox hides only the
-            // state paths that exist when it starts, so a directory a request
-            // created later would be visible to the agent that made the request
-            // (`ah_extensions::proposal::credential`). Building the server repeats
-            // this idempotently; a failure leaves proposals failing closed.
-            if let Err(err) = ah_rest_server::handlers::proposals::initialize_approver_credential(
-                &connector_proposals_dir,
-            ) {
-                warn!(
-                    path = %connector_proposals_dir.display(),
-                    %err,
-                    "failed to initialize the connector proposal directory"
-                );
-            }
-            let webui_password_path =
-                ah_rest_server::webui_password::password_file_beside(&daemon_db_path);
-            let webui_passkey_path =
-                ah_rest_server::webui_passkey::passkey_file_beside(&daemon_db_path);
-            let database_path = daemon_db_path.to_string_lossy().into_owned();
-            // The AREQ ledger's stage clock and the Manager conversation registry
-            // (Manager-Agent.md FM-AREQ40, FM-AREQ45..48) are state beside the
-            // database too. The registry's directory is created now, before any
-            // session starts, so the sandboxes hide it like the rest of this
-            // state (a sandbox hides only paths that exist when it starts).
-            let areq_stage_clock_path = daemon_db_path.with_file_name("areq-stage-clock.json");
-            let manager_conversations_dir = daemon_db_path.with_file_name("manager-conversations");
-            if let Err(err) = std::fs::create_dir_all(&manager_conversations_dir) {
-                warn!(
-                    path = %manager_conversations_dir.display(),
-                    %err,
-                    "could not create the Manager conversation directory"
-                );
-            }
-            // M2: keep a copy for the cloud VM lease-store launcher install
-            // below — `database_path` itself is moved into the ServerConfig.
-            let lease_db_path = database_path.clone();
-            // One-Click-Cloud-Launchers (single-owner PostgreSQL): the hub's own
-            // database is the daemon's SQLite file unless the hub configuration
-            // explicitly selects PostgreSQL (`AH_HUB_POSTGRES_URL`). A selection
-            // that cannot be honoured stops the start: the hub never falls back to
-            // SQLite after being asked for PostgreSQL.
-            let hub_database =
-                super::hub_database::HubDatabase::from_process_env(daemon_db_path.clone())
-                    .context("resolving the hub database")?;
-            if hub_database.is_single_owner_postgres() {
-                info!(
-                    database = %hub_database.redacted_url(),
-                    "hub state lives in PostgreSQL (single-owner mode)"
-                );
-            }
-            record_queue_location(&daemon_db_path, hub_database.is_single_owner_postgres());
+        }
+        // SDS6: the enrolled step-up factors live beside the daemon database,
+        // in the set every sandbox hides
+        // (`ah_domain_types::agent_harbor_state`).
+        let step_up_factors_path = daemon_db_path.with_file_name("step-up-factors.json");
+        // The connector proposal directory (Department SaaS Connectors M3) is
+        // the same kind of state: it holds the approver credential that lets
+        // the owner's own tools decide a proposal, so it sits beside the
+        // database in the set every sandbox hides. (The proposals themselves
+        // are in the database.)
+        let connector_proposals_dir = daemon_db_path.with_file_name("connector-proposals");
+        // Created here, owner-only and with its approver credential, before
+        // the daemon can launch or serve any session: a sandbox hides only the
+        // state paths that exist when it starts, so a directory a request
+        // created later would be visible to the agent that made the request
+        // (`ah_extensions::proposal::credential`). Building the server repeats
+        // this idempotently; a failure leaves proposals failing closed.
+        if let Err(err) = ah_rest_server::handlers::proposals::initialize_approver_credential(
+            &connector_proposals_dir,
+        ) {
+            warn!(
+                path = %connector_proposals_dir.display(),
+                %err,
+                "failed to initialize the connector proposal directory"
+            );
+        }
+        let webui_password_path =
+            ah_rest_server::webui_password::password_file_beside(&daemon_db_path);
+        let webui_passkey_path =
+            ah_rest_server::webui_passkey::passkey_file_beside(&daemon_db_path);
+        let database_path = daemon_db_path.to_string_lossy().into_owned();
+        // The AREQ ledger's stage clock and the Manager conversation registry
+        // (Manager-Agent.md FM-AREQ40, FM-AREQ45..48) are state beside the
+        // database too. The registry's directory is created now, before any
+        // session starts, so the sandboxes hide it like the rest of this
+        // state (a sandbox hides only paths that exist when it starts).
+        let areq_stage_clock_path = daemon_db_path.with_file_name("areq-stage-clock.json");
+        let manager_conversations_dir = daemon_db_path.with_file_name("manager-conversations");
+        if let Err(err) = std::fs::create_dir_all(&manager_conversations_dir) {
+            warn!(
+                path = %manager_conversations_dir.display(),
+                %err,
+                "could not create the Manager conversation directory"
+            );
+        }
+        // M2: keep a copy for the cloud VM lease-store launcher install
+        // below — `database_path` itself is moved into the ServerConfig.
+        let lease_db_path = database_path.clone();
+        // One-Click-Cloud-Launchers (single-owner PostgreSQL): the hub's own
+        // database is the daemon's SQLite file unless the hub configuration
+        // explicitly selects PostgreSQL (`AH_HUB_POSTGRES_URL`). A selection
+        // that cannot be honoured stops the start: the hub never falls back to
+        // SQLite after being asked for PostgreSQL.
+        let hub_database =
+            super::hub_database::HubDatabase::from_process_env(daemon_db_path.clone())
+                .context("resolving the hub database")?;
+        if hub_database.is_single_owner_postgres() {
+            info!(
+                database = %hub_database.redacted_url(),
+                "hub state lives in PostgreSQL (single-owner mode)"
+            );
+        }
+        record_queue_location(&daemon_db_path, hub_database.is_single_owner_postgres());
 
-            // Account limits (AL1): import the accounts.toml usage snapshot into
-            // the daemon database's limit store, in the background. Idempotent,
-            // so it runs on every start; it never fails the daemon.
-            crate::daemon::account_limits_import::spawn_legacy_import(daemon_db_path.clone());
+        // Account limits (AL1): import the accounts.toml usage snapshot into
+        // the daemon database's limit store, in the background. Idempotent,
+        // so it runs on every start; it never fails the daemon.
+        crate::daemon::account_limits_import::spawn_legacy_import(daemon_db_path.clone());
 
-            startup.step("marking stale persisted sessions interrupted");
-            if let Some(live_runners) = startup_reconciliation.as_ref() {
-                let db_url = hub_database.redacted_url();
-                let db = hub_database.open().await.with_context(|| {
-                    format!("opening daemon DB for session reconciliation at {db_url}")
-                })?;
-                let ended_at = Utc::now().to_rfc3339();
-                let (failed_vm_sessions, stopped_sessions) = {
-                    let tenant = ah_local_db::TenantContext::default();
-                    let session_store = ah_local_db::SessionStore::new(db.pool(), &tenant);
-                    // First, a `running` row whose event log says the session
-                    // ended (a server stopped between the two writes) takes that
-                    // end, so the marking below does not make a finished session
-                    // Dormant (`ah_rest_server::startup_reconciliation`).
-                    let settled_sessions =
+        startup.step("marking stale persisted sessions interrupted");
+        if let Some(live_runners) = startup_reconciliation.as_ref() {
+            let db_url = hub_database.redacted_url();
+            let db = hub_database.open().await.with_context(|| {
+                format!("opening daemon DB for session reconciliation at {db_url}")
+            })?;
+            let ended_at = Utc::now().to_rfc3339();
+            let (failed_vm_sessions, stopped_sessions) = {
+                let tenant = ah_local_db::TenantContext::default();
+                let session_store = ah_local_db::SessionStore::new(db.pool(), &tenant);
+                // First, a `running` row whose event log says the session
+                // ended (a server stopped between the two writes) takes that
+                // end, so the marking below does not make a finished session
+                // Dormant (`ah_rest_server::startup_reconciliation`).
+                let settled_sessions =
                     ah_rest_server::startup_reconciliation::settle_running_sessions_whose_events_ended(
                         db.pool(),
                         &tenant,
                     )
                     .await
                     .context("settling persisted running sessions whose event logs ended")?;
-                    if settled_sessions > 0 {
-                        info!(
-                            settled_sessions,
-                            "settled persisted running sessions whose event logs had ended"
-                        );
-                    }
-                    let failed_vm_sessions = session_store
-                        .mark_active_vm_sessions_failed(&ended_at)
-                        .await
-                        .context("marking stale persisted VM sessions failed")?;
-                    // A row whose recording still awaits its recorder is left to
-                    // the recording aggregator's grace-aware reconciliation, which
-                    // stops it only if no recorder returns and adopts it if one
-                    // does (Auto-Daemonization.md § Foreground reconnection).
-                    let aggregated_recordings = task_manager_sock_path.as_ref().map(|_| {
-                        recordings_dir
-                            .clone()
-                            .unwrap_or_else(ah_server::recorder::default_recordings_dir)
-                    });
-                    let stopped_sessions = mark_stale_persisted_running_sessions_interrupted(
-                        db.pool(),
-                        &tenant,
-                        aggregated_recordings.as_deref(),
-                        &live_runners.sessions(),
-                        &ended_at,
-                    )
-                    .await?;
-                    (failed_vm_sessions, stopped_sessions)
-                };
-                reconcile_startup_image_artifacts(&db).await;
-                db.close().await;
-                if failed_vm_sessions > 0 {
+                if settled_sessions > 0 {
                     info!(
-                        failed_vm_sessions,
-                        "marked stale persisted VM sessions as failed before publishing daemon REST endpoint"
+                        settled_sessions,
+                        "settled persisted running sessions whose event logs had ended"
                     );
                 }
-                if stopped_sessions > 0 {
-                    info!(
-                        stopped_sessions,
-                        "marked stale persisted running sessions as stopped before publishing daemon REST endpoint"
-                    );
-                }
-            }
-
-            // Master key for the M1 TokenCipher (encrypts bot tokens at rest).
-            // Honors AH_TOKEN_ENCRYPTION_KEY_PATH; without it the Telegram
-            // channel-store CRUD path can't encrypt new tokens, so the daemon
-            // can still serve non-Telegram traffic but `ah manager join
-            // telegram` will fail.
-            let token_encryption_key_path =
-                ah_proc_contain::server_secrets::var("AH_TOKEN_ENCRYPTION_KEY_PATH")
-                    .ok()
-                    .map(std::path::PathBuf::from);
-            if token_encryption_key_path.is_none() {
-                warn!(
-                    "AH_TOKEN_ENCRYPTION_KEY_PATH is not set; Telegram bot registration will fail. \
-                 Generate one with `just telegram-bot-key-init` and add it to ~/.config/agent-harbor-dev/env."
+                let failed_vm_sessions = session_store
+                    .mark_active_vm_sessions_failed(&ended_at)
+                    .await
+                    .context("marking stale persisted VM sessions failed")?;
+                // A row whose recording still awaits its recorder is left to
+                // the recording aggregator's grace-aware reconciliation, which
+                // stops it only if no recorder returns and adopts it if one
+                // does (Auto-Daemonization.md § Foreground reconnection).
+                let aggregated_recordings = task_manager_sock_path.as_ref().map(|_| {
+                    recordings_dir
+                        .clone()
+                        .unwrap_or_else(ah_server::recorder::default_recordings_dir)
+                });
+                let stopped_sessions = mark_stale_persisted_running_sessions_interrupted(
+                    db.pool(),
+                    &tenant,
+                    aggregated_recordings.as_deref(),
+                    &live_runners.sessions(),
+                    &ended_at,
+                )
+                .await?;
+                (failed_vm_sessions, stopped_sessions)
+            };
+            reconcile_startup_image_artifacts(&db).await;
+            db.close().await;
+            if failed_vm_sessions > 0 {
+                info!(
+                    failed_vm_sessions,
+                    "marked stale persisted VM sessions as failed before publishing daemon REST endpoint"
                 );
             }
+            if stopped_sessions > 0 {
+                info!(
+                    stopped_sessions,
+                    "marked stale persisted running sessions as stopped before publishing daemon REST endpoint"
+                );
+            }
+        }
 
-            // M4 webhook URL construction needs a public base URL.  Optional —
-            // the long-poll transport works without it; only `transport=webhook`
-            // PATCH calls need it.
-            let public_base_url = std::env::var("AH_PUBLIC_BASE_URL").ok().and_then(|v| {
-                let trimmed = v.trim().to_string();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed)
-                }
-            });
+        // Master key for the M1 TokenCipher (encrypts bot tokens at rest).
+        // Honors AH_TOKEN_ENCRYPTION_KEY_PATH; without it the Telegram
+        // channel-store CRUD path can't encrypt new tokens, so the daemon
+        // can still serve non-Telegram traffic but `ah manager join
+        // telegram` will fail.
+        let token_encryption_key_path =
+            ah_proc_contain::server_secrets::var("AH_TOKEN_ENCRYPTION_KEY_PATH")
+                .ok()
+                .map(std::path::PathBuf::from);
+        if token_encryption_key_path.is_none() {
+            warn!(
+                "AH_TOKEN_ENCRYPTION_KEY_PATH is not set; Telegram bot registration will fail. \
+                 Generate one with `just telegram-bot-key-init` and add it to ~/.config/agent-harbor-dev/env."
+            );
+        }
 
-            // M2 shared platform-bot token source.  Either a literal env var
-            // (AH_PLATFORM_BOT_TOKEN) or a file path (AH_PLATFORM_BOT_TOKEN_FILE,
-            // typically populated by the infra repo's deployment script that
-            // ran `age -d` on the encrypted token).  Branded per-team bots
-            // (M5) don't use this path; they live in the channels DB.
-            let platform_bot_token_source = if let Ok(path) =
-                ah_proc_contain::server_secrets::var("AH_PLATFORM_BOT_TOKEN_FILE")
-            {
+        // M4 webhook URL construction needs a public base URL.  Optional —
+        // the long-poll transport works without it; only `transport=webhook`
+        // PATCH calls need it.
+        let public_base_url = std::env::var("AH_PUBLIC_BASE_URL").ok().and_then(|v| {
+            let trimmed = v.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        });
+
+        // M2 shared platform-bot token source.  Either a literal env var
+        // (AH_PLATFORM_BOT_TOKEN) or a file path (AH_PLATFORM_BOT_TOKEN_FILE,
+        // typically populated by the infra repo's deployment script that
+        // ran `age -d` on the encrypted token).  Branded per-team bots
+        // (M5) don't use this path; they live in the channels DB.
+        let platform_bot_token_source =
+            if let Ok(path) = ah_proc_contain::server_secrets::var("AH_PLATFORM_BOT_TOKEN_FILE") {
                 let trimmed = path.trim();
                 if trimmed.is_empty() {
                     None
@@ -2417,457 +2410,450 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 None
             };
 
-            let manager = configured_manager(&manager_forks);
-            let mut server_config = ah_rest_server::ServerConfig {
-                bind_addr: bound,
-                session_listener_addr: Some(session_bound),
-                metrics_listen,
-                enable_webui: true,
-                rendezvous_url: load_daemon_rendezvous_url(),
-                recordings_dir: recordings_dir
-                    .clone()
-                    .or_else(|| Some(ah_server::recorder::default_recordings_dir())),
-                // Where the sessions this daemon launches write `recording.ahr`;
-                // not `recordings_dir` unless AH_HOME makes them one.
-                local_recordings_dir: ah_core::AgentExecutor::get_recordings_dir().ok(),
-                // Index recordings as they are uploaded (Fleet-Session-Archive.md
-                // §4), under the history key this server configures below.
-                index_recordings_on_upload: true,
-                database_path,
-                token_encryption_key_path,
-                public_base_url,
-                platform_bot_token_source,
-                named_api_keys: env_named_api_keys.clone(),
-                bootstrap_state: bootstrap_state.clone(),
-                recording_upload_tokens,
-                chat_history_key_storage: crate::chat_history_cmd::configured_history_key_storage(),
-                history_index_features: crate::chat_history_cmd::configured_history_index_features(
-                ),
-                data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
-                inbox: configured_inbox_settings(),
-                semantic_index_embedding: configured_semantic_index_embedding(),
-                manager_agent: Some(manager.agent),
-                manager_account: manager.account,
-                manager_executor: manager.executor,
-                manager_acp_command: manager.acp_command,
-                manager_agent_ui_style: manager.agent_ui_style,
-                manager_event_forks: manager.event_forks,
-                inbox_claims: manager.claims,
-                step_up_factors_path: Some(step_up_factors_path),
-                connector_proposals_dir: Some(connector_proposals_dir),
-                // Opt-in: a Manager seeded from `AH_MANAGER_WORKSPACE_ROOT`
-                // answers Manager conversations (FM-AREQ47). Unset, no Manager
-                // session is made, as before.
-                manager_spawn: manager_spawn_from_env(&daemon_db_path),
-                areq_ledger: ah_rest_server::areq_ledger::AreqLedgerService::new(
-                    ah_rest_server::areq_ledger::AreqLedgerSettings {
-                        clock_path: Some(areq_stage_clock_path),
-                        ..crate::areq_ledger_settings::configured_areq_ledger()
-                    },
-                ),
-                manager_conversations: std::sync::Arc::new(
-                    ah_rest_server::manager_conversations::ConversationStore::open(
-                        crate::areq_ledger_settings::configured_conversations(
-                            manager_conversations_dir,
-                        ),
+        let manager = configured_manager(&manager_forks);
+        let mut server_config = ah_rest_server::ServerConfig {
+            bind_addr: bound,
+            session_listener_addr: Some(session_bound),
+            metrics_listen,
+            enable_webui: true,
+            rendezvous_url: load_daemon_rendezvous_url(),
+            recordings_dir: recordings_dir
+                .clone()
+                .or_else(|| Some(ah_server::recorder::default_recordings_dir())),
+            // Where the sessions this daemon launches write `recording.ahr`;
+            // not `recordings_dir` unless AH_HOME makes them one.
+            local_recordings_dir: ah_core::AgentExecutor::get_recordings_dir().ok(),
+            // Index recordings as they are uploaded (Fleet-Session-Archive.md
+            // §4), under the history key this server configures below.
+            index_recordings_on_upload: true,
+            database_path,
+            token_encryption_key_path,
+            public_base_url,
+            platform_bot_token_source,
+            named_api_keys: env_named_api_keys.clone(),
+            bootstrap_state: bootstrap_state.clone(),
+            recording_upload_tokens,
+            chat_history_key_storage: crate::chat_history_cmd::configured_history_key_storage(),
+            history_index_features: crate::chat_history_cmd::configured_history_index_features(),
+            data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
+            inbox: configured_inbox_settings(),
+            semantic_index_embedding: configured_semantic_index_embedding(),
+            manager_agent: Some(manager.agent),
+            manager_account: manager.account,
+            manager_executor: manager.executor,
+            manager_acp_command: manager.acp_command,
+            manager_agent_ui_style: manager.agent_ui_style,
+            manager_event_forks: manager.event_forks,
+            inbox_claims: manager.claims,
+            step_up_factors_path: Some(step_up_factors_path),
+            connector_proposals_dir: Some(connector_proposals_dir),
+            // Opt-in: a Manager seeded from `AH_MANAGER_WORKSPACE_ROOT`
+            // answers Manager conversations (FM-AREQ47). Unset, no Manager
+            // session is made, as before.
+            manager_spawn: manager_spawn_from_env(&daemon_db_path),
+            areq_ledger: ah_rest_server::areq_ledger::AreqLedgerService::new(
+                ah_rest_server::areq_ledger::AreqLedgerSettings {
+                    clock_path: Some(areq_stage_clock_path),
+                    ..crate::areq_ledger_settings::configured_areq_ledger()
+                },
+            ),
+            manager_conversations: std::sync::Arc::new(
+                ah_rest_server::manager_conversations::ConversationStore::open(
+                    crate::areq_ledger_settings::configured_conversations(
+                        manager_conversations_dir,
                     ),
                 ),
-                // Self-Hosted-Fleet §3.9: the WebUI password hash, beside the same
-                // database (`ah server set-password` writes the same file).
-                webui_password_path: Some(webui_password_path),
-                webui_sign_in: crate::webui_sign_in::configured_webui_sign_in(webui_passkey_path),
-                // WSIGN-AREQ4, WSIGN-AREQ5: web session lifetimes and trusted proxies.
-                webui_session: crate::webui_sign_in::configured_webui_session(),
-                // SDS9: the Apple Messages history adapter reads its foreign store
-                // through this binary's `ah history read-apple-messages`, in a
-                // process that never holds the history key.
-                history_store_reader:
-                    ah_history_adapters::apple_messages::HelperCommand::current_ah().ok(),
-                // Account limits (AL3): `/api/v1/account-limits` lists this
-                // daemon's registry. Without it the endpoints still serve the
-                // stored observations.
-                credential_registry:
-                    crate::daemon::account_limits_import::daemon_credentials_config()
-                        .inspect_err(|err| {
-                            tracing::warn!(
-                                error = %format!("{err:#}"),
-                                "account limits: no credential registry for the REST API"
-                            );
-                        })
-                        .ok(),
-                // Account limits (AL6): the registry's credential expiry facts
-                // are derived and kept current under this host's device id.
-                account_limits_device_id: crate::daemon::account_limits_import::daemon_device_id()
-                    .inspect_err(|err| {
-                        tracing::warn!(
-                            error = %format!("{err:#}"),
-                            "account limits: no device id; credential facts are not derived"
-                        );
-                    })
-                    .ok(),
-                // Account limits (AL11): installed below once the scheduler runs.
-                account_limits_manual_refresh: account_limits_manual_refresh.clone(),
-                account_limits_sync: account_limits_sync.clone(),
-                // Account limits (AL40): a device daemon answers the account limits
-                // reads through its hub (the `sync-server`), with its own store as
-                // the marked fallback; a server (the hub itself) serves its store.
-                account_limits_hub: account_limits_hub_relay.clone(),
-                breakage_reports: breakage_reports.clone(),
-                fleet_upstream: fleet_upstream.clone(),
-                badge_observation_delivery: badge_observation_delivery.clone(),
-                // RSF-M1 stage 4: the `[repository-fetcher]` section of the user's
-                // own configuration (system, managed and user files only), over
-                // the daemon's defaults on a device daemon (5 minutes active,
-                // blob-less mirrors) and a server's for `ah server start`
-                // (`specs/Repository-State-Fetcher.md` § "Configuration"). The
-                // device daemon is the process that runs the account limits
-                // scheduler, as for the breakage-report outbox above.
-                repository_fetcher: crate::repository_fetcher_config::configured_fetcher_config(
-                    if account_limits_scheduler {
-                        ah_repository_fetcher::FetcherConfig::daemon()
-                    } else {
-                        ah_repository_fetcher::FetcherConfig::server()
-                    },
-                ),
-                // Badge M6 (D7): the `[badges]` section of the same host files,
-                // for the device daemon and `ah server start` alike (one set of
-                // defaults); `None`, the detector off, when it is refused.
-                badge_merge_detector: crate::badges_config::configured_detector_settings(),
-                // VAM-M1: the `[vcs-activity-metrics]` section of the same host
-                // files (counting off by default); `None`, the consumer off, when
-                // it is refused.
-                vcs_activity_metrics: crate::vcs_activity_config::configured_settings(),
-                // VAM-M2: the daemon's host emitter, through which the consumer
-                // exports when `export = ["otlp"]` (never a session's table).
-                vcs_activity_telemetry: daemon_telemetry.emitter(),
-                ..ah_rest_server::ServerConfig::default()
-            }
-            .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())
-            // The inbound message API's adapter keys come from the same
-            // runtime-secret environment the standalone `ah-rest-server` reads.
-            .with_inbound_email_process_env()
-            .map_err(anyhow::Error::msg)
-            .context("reading the inbound message API keys")?;
-            // The server `[llm-proxy]` section reaches the REST stack through the
-            // same `ServerConfig` method `ah-rest-server --config` uses
-            // (decision Q29: `allow-plain-http` lifts `llm_proxy_plain_http_refused`).
-            let llm_proxy = llm_proxy
-                .unwrap_or_else(crate::llm_proxy_client::configured_server_llm_proxy_section);
-            server_config.apply_llm_proxy_section(&llm_proxy);
-            if server_config.llm_proxy_allow_plain_http {
-                warn!(
-                    "[llm-proxy] allow-plain-http is on: device and service proxy tokens are issued \
+            ),
+            // Self-Hosted-Fleet §3.9: the WebUI password hash, beside the same
+            // database (`ah server set-password` writes the same file).
+            webui_password_path: Some(webui_password_path),
+            webui_sign_in: crate::webui_sign_in::configured_webui_sign_in(webui_passkey_path),
+            // WSIGN-AREQ4, WSIGN-AREQ5: web session lifetimes and trusted proxies.
+            webui_session: crate::webui_sign_in::configured_webui_session(),
+            // SDS9: the Apple Messages history adapter reads its foreign store
+            // through this binary's `ah history read-apple-messages`, in a
+            // process that never holds the history key.
+            history_store_reader: ah_history_adapters::apple_messages::HelperCommand::current_ah()
+                .ok(),
+            // Account limits (AL3): `/api/v1/account-limits` lists this
+            // daemon's registry. Without it the endpoints still serve the
+            // stored observations.
+            credential_registry: crate::daemon::account_limits_import::daemon_credentials_config()
+                .inspect_err(|err| {
+                    tracing::warn!(
+                        error = %format!("{err:#}"),
+                        "account limits: no credential registry for the REST API"
+                    );
+                })
+                .ok(),
+            // Account limits (AL6): the registry's credential expiry facts
+            // are derived and kept current under this host's device id.
+            account_limits_device_id: crate::daemon::account_limits_import::daemon_device_id()
+                .inspect_err(|err| {
+                    tracing::warn!(
+                        error = %format!("{err:#}"),
+                        "account limits: no device id; credential facts are not derived"
+                    );
+                })
+                .ok(),
+            // Account limits (AL11): installed below once the scheduler runs.
+            account_limits_manual_refresh: account_limits_manual_refresh.clone(),
+            account_limits_sync: account_limits_sync.clone(),
+            // Account limits (AL40): a device daemon answers the account limits
+            // reads through its hub (the `sync-server`), with its own store as
+            // the marked fallback; a server (the hub itself) serves its store.
+            account_limits_hub: account_limits_hub_relay.clone(),
+            breakage_reports: breakage_reports.clone(),
+            fleet_upstream: fleet_upstream.clone(),
+            badge_observation_delivery: badge_observation_delivery.clone(),
+            // RSF-M1 stage 4: the `[repository-fetcher]` section of the user's
+            // own configuration (system, managed and user files only), over
+            // the daemon's defaults on a device daemon (5 minutes active,
+            // blob-less mirrors) and a server's for `ah server start`
+            // (`specs/Repository-State-Fetcher.md` § "Configuration"). The
+            // device daemon is the process that runs the account limits
+            // scheduler, as for the breakage-report outbox above.
+            repository_fetcher: crate::repository_fetcher_config::configured_fetcher_config(
+                if account_limits_scheduler {
+                    ah_repository_fetcher::FetcherConfig::daemon()
+                } else {
+                    ah_repository_fetcher::FetcherConfig::server()
+                },
+            ),
+            // Badge M6 (D7): the `[badges]` section of the same host files,
+            // for the device daemon and `ah server start` alike (one set of
+            // defaults); `None`, the detector off, when it is refused.
+            badge_merge_detector: crate::badges_config::configured_detector_settings(),
+            // VAM-M1: the `[vcs-activity-metrics]` section of the same host
+            // files (counting off by default); `None`, the consumer off, when
+            // it is refused.
+            vcs_activity_metrics: crate::vcs_activity_config::configured_settings(),
+            // VAM-M2: the daemon's host emitter, through which the consumer
+            // exports when `export = ["otlp"]` (never a session's table).
+            vcs_activity_telemetry: daemon_telemetry.emitter(),
+            ..ah_rest_server::ServerConfig::default()
+        }
+        .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())
+        // The inbound message API's adapter keys come from the same
+        // runtime-secret environment the standalone `ah-rest-server` reads.
+        .with_inbound_email_process_env()
+        .map_err(anyhow::Error::msg)
+        .context("reading the inbound message API keys")?;
+        // The server `[llm-proxy]` section reaches the REST stack through the
+        // same `ServerConfig` method `ah-rest-server --config` uses
+        // (decision Q29: `allow-plain-http` lifts `llm_proxy_plain_http_refused`).
+        let llm_proxy =
+            llm_proxy.unwrap_or_else(crate::llm_proxy_client::configured_server_llm_proxy_section);
+        server_config.apply_llm_proxy_section(&llm_proxy);
+        if server_config.llm_proxy_allow_plain_http {
+            warn!(
+                "[llm-proxy] allow-plain-http is on: device and service proxy tokens are issued \
                  to requests that reach this server over plain HTTP from another host, in clear \
                  text; only for a network that protects the traffic itself"
-                );
-            }
-            // Single-owner PostgreSQL mode: the REST server's own database is the
-            // selected PostgreSQL database, the owner principal replaces JWT
-            // tenancy (`DeploymentMode::SingleUser`), and the database is opened
-            // by `Database::open_single_owner_postgres`.
-            let single_owner_postgres = matches!(
-                hub_database,
-                super::hub_database::HubDatabase::SingleOwnerPostgres { .. }
             );
-            if let super::hub_database::HubDatabase::SingleOwnerPostgres { url } = &hub_database {
-                server_config = server_config
-                    .with_single_owner_postgres(url)
-                    .map_err(anyhow::Error::msg)
-                    .context("selecting single-owner PostgreSQL mode")?;
-                // The notification store is in that database too, the
-                // agent-notification queue included: the hub holds no state outside
-                // its database (FHA-M4, `specs/Durable-Execution-State-and-HA.md`
-                // § 10, FHA-AREQ3).
-            }
-            // Executor enrollment (including Fleet Connect M1's self-enroll mint)
-            // is configured through the same `AH_EXECUTOR_*` environment the
-            // standalone `ah-rest-server` binary reads, so a host configured once
-            // behaves the same under `ah server start`.
-            server_config.platform.apply_executor_env_overrides();
-            // The call engine's settings (`[voice.call]`), the same way.
-            server_config.voice_call.apply_env_overrides();
+        }
+        // Single-owner PostgreSQL mode: the REST server's own database is the
+        // selected PostgreSQL database, the owner principal replaces JWT
+        // tenancy (`DeploymentMode::SingleUser`), and the database is opened
+        // by `Database::open_single_owner_postgres`.
+        let single_owner_postgres = matches!(
+            hub_database,
+            super::hub_database::HubDatabase::SingleOwnerPostgres { .. }
+        );
+        if let super::hub_database::HubDatabase::SingleOwnerPostgres { url } = &hub_database {
+            server_config = server_config
+                .with_single_owner_postgres(url)
+                .map_err(anyhow::Error::msg)
+                .context("selecting single-owner PostgreSQL mode")?;
+            // The notification store is in that database too, the
+            // agent-notification queue included: the hub holds no state outside
+            // its database (FHA-M4, `specs/Durable-Execution-State-and-HA.md`
+            // § 10, FHA-AREQ3).
+        }
+        // Executor enrollment (including Fleet Connect M1's self-enroll mint)
+        // is configured through the same `AH_EXECUTOR_*` environment the
+        // standalone `ah-rest-server` binary reads, so a host configured once
+        // behaves the same under `ah server start`.
+        server_config.platform.apply_executor_env_overrides();
+        // The call engine's settings (`[voice.call]`), the same way.
+        server_config.voice_call.apply_env_overrides();
 
-            startup.step("REST server dependencies (database, background workers)");
-            // NSP10: the task executor's `cloud-vm-image` route launches through a
-            // backend installed once the cloud VM session launcher exists (below,
-            // just before the REST server is built).
-            let cloud_vm_image_backend =
-                ah_rest_server::cloud_vm_image_launcher::CloudVmImageBackendSlot::new();
-            // Agent Session Supervision §3.3: the `[supervision]` keys of the
-            // runners this daemon starts, from the host's own layers, once.
-            let runner_supervision =
-                crate::daemon::supervision_settings::runner_supervision_settings();
-            // In either mode: on a hub in the single-owner PostgreSQL mode,
-            // `server_config.single_owner_postgres` puts its state, the
-            // notification store included, in PostgreSQL (FHA-M4).
-            let deps = ah_rest_server::dependencies::DefaultServerDependencies::new_daemon(
-                server_config.clone(),
-                cloud_vm_image_backend.clone(),
-                runner_supervision,
-            )
-            .await
-            .context("constructing REST server dependencies")?;
-            let mut state = deps.into_state();
-            // ServerConfig already carries the concrete address assigned to the
-            // retained listener. Publish the same port through AppState so task
-            // callbacks and the scheduled-task dispatcher never fall back to 0.
-            state.server_port = Some(bound.port());
-            // SDS5: the control socket mints UI credentials into the same store
-            // the REST server's data endpoints check.
-            let ui_credential_minter =
-                ui_credential_minter_for(std::sync::Arc::clone(&state.ui_auth));
-            // Account Limits AL2c: and a capture wrapper's limit-ingest
-            // capability, signed by the issuer the session listener verifies.
-            let session_capability_minter = session_capability_minter_for(
-                std::sync::Arc::clone(&state.sdk_tokens),
-                session_bound,
-            );
-            // AQ6: and a directly launched sandboxed agent's browser session.
-            let browser_session_minter = browser_session_minter_for(state.clone(), session_bound);
-            // Agent Session Supervision §3.2: the control socket's supervised
-            // launch, performed by this REST stack's task executor.
-            supervised_launch_gate = Some(std::sync::Arc::new(
-                ah_server::supervised_launch::SupervisedLaunchGate::new(std::sync::Arc::new(
-                    ah_rest_server::supervised_launch::SupervisedLaunchService::new(state.clone()),
-                )),
-            ));
-            recording_index_db = Some(ah_local_db::Database::clone(&state.db));
-            // FHA-M4: on a hub whose queue is in PostgreSQL, viewers' forwarded
-            // queue writes are performed on that queue and the hub's own feed, not
-            // on the SQLite file beside the state directory, which no longer holds
-            // either (`super::queue_writer::DaemonQueueWriter::for_hub`).
-            let hub_queue = single_owner_postgres.then(|| {
-                state
-                    .notification_routes
-                    .as_ref()
-                    .filter(|store| store.queue_in_postgres())
-                    .map(|store| (store.queue_pool(), ah_local_db::Database::clone(&state.db)))
-            });
-            let hub_registry =
-                single_owner_postgres.then(|| Some(ah_local_db::Database::clone(&state.db)));
-            prompt_subscriber_controller = state.task_controller.clone();
-            state.tray_metrics = Some(tray_metrics.clone());
-            // The sessions whose launch narrowed the browser's network below
-            // their stored request keep it narrowed across a restart
-            // (`ah_rest_server::browser_network`). A ledger that cannot be read
-            // stops the daemon: without it those sessions' browsers would reach
-            // the network their sandboxes do not.
-            let narrowed_networks_ledger = std::path::Path::new(&lease_db_path)
-                .with_file_name("browser-session-networks.json");
+        startup.step("REST server dependencies (database, background workers)");
+        // NSP10: the task executor's `cloud-vm-image` route launches through a
+        // backend installed once the cloud VM session launcher exists (below,
+        // just before the REST server is built).
+        let cloud_vm_image_backend =
+            ah_rest_server::cloud_vm_image_launcher::CloudVmImageBackendSlot::new();
+        // Agent Session Supervision §3.3: the `[supervision]` keys of the
+        // runners this daemon starts, from the host's own layers, once.
+        let runner_supervision = crate::daemon::supervision_settings::runner_supervision_settings();
+        // In either mode: on a hub in the single-owner PostgreSQL mode,
+        // `server_config.single_owner_postgres` puts its state, the
+        // notification store included, in PostgreSQL (FHA-M4).
+        let deps = ah_rest_server::dependencies::DefaultServerDependencies::new_daemon(
+            server_config.clone(),
+            cloud_vm_image_backend.clone(),
+            runner_supervision,
+        )
+        .await
+        .context("constructing REST server dependencies")?;
+        let mut state = deps.into_state();
+        // ServerConfig already carries the concrete address assigned to the
+        // retained listener. Publish the same port through AppState so task
+        // callbacks and the scheduled-task dispatcher never fall back to 0.
+        state.server_port = Some(bound.port());
+        // SDS5: the control socket mints UI credentials into the same store
+        // the REST server's data endpoints check.
+        let ui_credential_minter = ui_credential_minter_for(std::sync::Arc::clone(&state.ui_auth));
+        // Account Limits AL2c: and a capture wrapper's limit-ingest
+        // capability, signed by the issuer the session listener verifies.
+        let session_capability_minter =
+            session_capability_minter_for(std::sync::Arc::clone(&state.sdk_tokens), session_bound);
+        // AQ6: and a directly launched sandboxed agent's browser session.
+        let browser_session_minter = browser_session_minter_for(state.clone(), session_bound);
+        // Agent Session Supervision §3.2: the control socket's supervised
+        // launch, performed by this REST stack's task executor.
+        supervised_launch_gate = Some(std::sync::Arc::new(
+            ah_server::supervised_launch::SupervisedLaunchGate::new(std::sync::Arc::new(
+                ah_rest_server::supervised_launch::SupervisedLaunchService::new(state.clone()),
+            )),
+        ));
+        recording_index_db = Some(ah_local_db::Database::clone(&state.db));
+        // FHA-M4: on a hub whose queue is in PostgreSQL, viewers' forwarded
+        // queue writes are performed on that queue and the hub's own feed, not
+        // on the SQLite file beside the state directory, which no longer holds
+        // either (`super::queue_writer::DaemonQueueWriter::for_hub`).
+        let hub_queue = single_owner_postgres.then(|| {
             state
-                .direct_sessions
-                .narrowed_networks()
-                .persist_at(narrowed_networks_ledger.clone())
-                .with_context(|| {
-                    format!(
-                        "reading the narrowed browser network ledger {}",
-                        narrowed_networks_ledger.display()
-                    )
-                })?;
-            // A session's `ah browser` runs its scripts in browser hosts this
-            // daemon starts outside the session's sandbox
-            // (`crate::browser_session`, `specs/Browser-Automation/Browser-Command.md`
-            // § "From inside a sandbox").
-            match std::env::current_exe() {
-                Ok(ah_binary) => {
-                    // Its browsers never reach this daemon's own ports
-                    // (`crate::browser_session::DAEMON_PORTS_ENV`).
-                    let mut hosts = crate::browser_session::DaemonBrowserHosts::new(
-                        ah_binary,
-                        std::path::PathBuf::from(&lease_db_path),
-                    )
-                    .with_daemon_ports([bound.port(), session_bound.port()])
-                    // The proxy of a handoff's view forwards only for a handoff
-                    // one of these helpers raised (`ah_rest_server::handoff_hosts`).
-                    .with_handoff_hosts(std::sync::Arc::clone(&state.handoff_hosts))
-                    // A session's kept instances are stopped when it ends, also
-                    // across a restart of this daemon.
-                    .with_ledger(
-                        std::path::Path::new(&lease_db_path)
-                            .with_file_name("browser-session-instances.json"),
-                    );
-                    if let Some(store) = state.notification_routes.clone() {
-                        hosts = hosts.with_store(store);
-                    }
-                    state.browser_hosts = Some(std::sync::Arc::new(hosts));
-                    let _ = ah_rest_server::browser_hosts::spawn_session_reaper(state.clone());
+                .notification_routes
+                .as_ref()
+                .filter(|store| store.queue_in_postgres())
+                .map(|store| (store.queue_pool(), ah_local_db::Database::clone(&state.db)))
+        });
+        hub_registry = single_owner_postgres.then(|| Some(ah_local_db::Database::clone(&state.db)));
+        prompt_subscriber_controller = state.task_controller.clone();
+        state.tray_metrics = Some(tray_metrics.clone());
+        // The sessions whose launch narrowed the browser's network below
+        // their stored request keep it narrowed across a restart
+        // (`ah_rest_server::browser_network`). A ledger that cannot be read
+        // stops the daemon: without it those sessions' browsers would reach
+        // the network their sandboxes do not.
+        let narrowed_networks_ledger =
+            std::path::Path::new(&lease_db_path).with_file_name("browser-session-networks.json");
+        state
+            .direct_sessions
+            .narrowed_networks()
+            .persist_at(narrowed_networks_ledger.clone())
+            .with_context(|| {
+                format!(
+                    "reading the narrowed browser network ledger {}",
+                    narrowed_networks_ledger.display()
+                )
+            })?;
+        // A session's `ah browser` runs its scripts in browser hosts this
+        // daemon starts outside the session's sandbox
+        // (`crate::browser_session`, `specs/Browser-Automation/Browser-Command.md`
+        // § "From inside a sandbox").
+        match std::env::current_exe() {
+            Ok(ah_binary) => {
+                // Its browsers never reach this daemon's own ports
+                // (`crate::browser_session::DAEMON_PORTS_ENV`).
+                let mut hosts = crate::browser_session::DaemonBrowserHosts::new(
+                    ah_binary,
+                    std::path::PathBuf::from(&lease_db_path),
+                )
+                .with_daemon_ports([bound.port(), session_bound.port()])
+                // The proxy of a handoff's view forwards only for a handoff
+                // one of these helpers raised (`ah_rest_server::handoff_hosts`).
+                .with_handoff_hosts(std::sync::Arc::clone(&state.handoff_hosts))
+                // A session's kept instances are stopped when it ends, also
+                // across a restart of this daemon.
+                .with_ledger(
+                    std::path::Path::new(&lease_db_path)
+                        .with_file_name("browser-session-instances.json"),
+                );
+                if let Some(store) = state.notification_routes.clone() {
+                    hosts = hosts.with_store(store);
                 }
-                Err(error) => tracing::warn!(
-                    %error,
-                    "the daemon cannot find its own executable; sessions' browser runs are unavailable"
-                ),
+                state.browser_hosts = Some(std::sync::Arc::new(hosts));
+                let _ = ah_rest_server::browser_hosts::spawn_session_reaper(state.clone());
             }
+            Err(error) => tracing::warn!(
+                %error,
+                "the daemon cannot find its own executable; sessions' browser runs are unavailable"
+            ),
+        }
 
-            // Remote-Mode M4: the resident daemon is the desktop tray's aggregator.
-            // Its loopback `GET /api/v1/metrics/tokens?scope=fleet` merges local
-            // activity with every enabled `[servers.<name>]` entry's frames.
-            //
-            // Federated-Remote-Daemon M1: those frames arrive on the upstream
-            // connection pool's one stream per server, so the subscriber is only
-            // the store here and never opens a subscription of its own; the pool
-            // keeps it configured and marks a dropped server offline. The pool is
-            // also what the `servers` config-reload subsystem reconciles after
-            // `ah servers add|remove`.
-            {
-                let subscriber =
-                    std::sync::Arc::new(ah_rest_server::tray_metrics::MultiServerSubscriber::new(
-                        ah_rest_server::tray_metrics::LOCAL_DEVICE_NAME,
-                    ));
-                server_pool.add_observer(std::sync::Arc::new(subscriber.aggregator().clone()));
-                state.multi_server_tray = Some(subscriber);
-                state.servers_catalog_observer = Some(std::sync::Arc::new(server_pool.clone()));
-            }
+        // Remote-Mode M4: the resident daemon is the desktop tray's aggregator.
+        // Its loopback `GET /api/v1/metrics/tokens?scope=fleet` merges local
+        // activity with every enabled `[servers.<name>]` entry's frames.
+        //
+        // Federated-Remote-Daemon M1: those frames arrive on the upstream
+        // connection pool's one stream per server, so the subscriber is only
+        // the store here and never opens a subscription of its own; the pool
+        // keeps it configured and marks a dropped server offline. The pool is
+        // also what the `servers` config-reload subsystem reconciles after
+        // `ah servers add|remove`.
+        {
+            let subscriber =
+                std::sync::Arc::new(ah_rest_server::tray_metrics::MultiServerSubscriber::new(
+                    ah_rest_server::tray_metrics::LOCAL_DEVICE_NAME,
+                ));
+            server_pool.add_observer(std::sync::Arc::new(subscriber.aggregator().clone()));
+            state.multi_server_tray = Some(subscriber);
+            state.servers_catalog_observer = Some(std::sync::Arc::new(server_pool.clone()));
+        }
 
-            // Fleet-Connect M6: the onboarding endpoints answer from the shared
-            // backend, and this is the only place that can supply one —
-            // `ah-rest-server` cannot reach the autostart engine, the enrollment
-            // registry or the fleet reconciler. Without this the endpoints exist
-            // and refuse every call, which is exactly how they shipped until this
-            // line was written.
-            state.onboarding = Some(std::sync::Arc::new(
-                crate::onboard::backend::CliOnboardingBackend::reloading(),
-            ));
+        // Fleet-Connect M6: the onboarding endpoints answer from the shared
+        // backend, and this is the only place that can supply one —
+        // `ah-rest-server` cannot reach the autostart engine, the enrollment
+        // registry or the fleet reconciler. Without this the endpoints exist
+        // and refuse every call, which is exactly how they shipped until this
+        // line was written.
+        state.onboarding = Some(std::sync::Arc::new(
+            crate::onboard::backend::CliOnboardingBackend::reloading(),
+        ));
 
-            // SC2: when the caller provided a shared SVID issuer (e.g.
-            // `ah server start` building the fleet QUIC service against
-            // the same in-process CA), swap the freshly-minted issuer
-            // inside the EnrollmentService for the shared one so leaf
-            // SVIDs handed out via `POST /api/v1/executors/enroll` chain
-            // to a CA the fleet QUIC side can validate.
-            if let Some(shared_issuer) = svid_issuer.clone() {
-                if let Some(enrollment) = state.enrollment_service.take() {
-                    state.enrollment_service = Some(enrollment.with_svid_issuer(shared_issuer));
-                }
+        // SC2: when the caller provided a shared SVID issuer (e.g.
+        // `ah server start` building the fleet QUIC service against
+        // the same in-process CA), swap the freshly-minted issuer
+        // inside the EnrollmentService for the shared one so leaf
+        // SVIDs handed out via `POST /api/v1/executors/enroll` chain
+        // to a CA the fleet QUIC side can validate.
+        if let Some(shared_issuer) = svid_issuer.clone() {
+            if let Some(enrollment) = state.enrollment_service.take() {
+                state.enrollment_service = Some(enrollment.with_svid_issuer(shared_issuer));
             }
-            // Self-Hosted-Fleet M3: sign bootstrap tokens with the hub's persistent
-            // key so a token minted before a restart still redeems after it.
-            if let Some(key) = token_signing_key.as_ref() {
-                if let Some(enrollment) = state.enrollment_service.take() {
-                    state.enrollment_service =
-                        Some(enrollment.with_token_issuer(Arc::new(key.bootstrap_token_issuer())));
-                }
+        }
+        // Self-Hosted-Fleet M3: sign bootstrap tokens with the hub's persistent
+        // key so a token minted before a restart still redeems after it.
+        if let Some(key) = token_signing_key.as_ref() {
+            if let Some(enrollment) = state.enrollment_service.take() {
+                state.enrollment_service =
+                    Some(enrollment.with_token_issuer(Arc::new(key.bootstrap_token_issuer())));
             }
+        }
 
-            // SC3 / LR4: when the caller provided a shared
-            // ExecutorPresenceRegistry (i.e. `ah server start` building the
-            // access-point's fleet QUIC service alongside the REST stack),
-            // swap the freshly-minted registry inside AppState for the
-            // shared one. Subsequent registrations from
-            // `handle_executor_connection` then land in the SAME registry
-            // the REST `/vm-sessions/launch` handler polls.
-            if let Some(shared_presence) = executor_presence.clone() {
-                state.executor_presence = shared_presence;
-            }
-            // Same for the assignment host registry, so an executor registered by
-            // `handle_executor_connection` is visible to the assignment path.
-            if let Some(shared_hosts) = host_registry.clone() {
-                state.host_registry = shared_hosts;
-            }
-            startup.step("executor presence and service activator");
-            let presence_tick_interval = resolve_presence_tick_interval();
-            let _presence_tick_loop = spawn_executor_presence_tick_loop(
-                state.executor_presence.clone(),
-                presence_tick_interval,
-            );
-            tracing::info!(
-                interval_ms = presence_tick_interval.as_millis(),
-                "executor presence tick loop running"
-            );
-            // LR1: install the platform-default service activator so the
-            // REST dispatch path can materialize a currently-offline
-            // enrolled executor before forwarding the request. Also share
-            // the activator with the presence registry so its
-            // `Lost → Reaped` transition tries to revive the executor
-            // before applying RestartPolicy.
-            let activator = crate::server::service_activator::platform_default();
-            state.executor_activator = activator.clone();
-            state.executor_presence.set_activator(activator).await;
+        // SC3 / LR4: when the caller provided a shared
+        // ExecutorPresenceRegistry (i.e. `ah server start` building the
+        // access-point's fleet QUIC service alongside the REST stack),
+        // swap the freshly-minted registry inside AppState for the
+        // shared one. Subsequent registrations from
+        // `handle_executor_connection` then land in the SAME registry
+        // the REST `/vm-sessions/launch` handler polls.
+        if let Some(shared_presence) = executor_presence.clone() {
+            state.executor_presence = shared_presence;
+        }
+        // Same for the assignment host registry, so an executor registered by
+        // `handle_executor_connection` is visible to the assignment path.
+        if let Some(shared_hosts) = host_registry.clone() {
+            state.host_registry = shared_hosts;
+        }
+        startup.step("executor presence and service activator");
+        let presence_tick_interval = resolve_presence_tick_interval();
+        let _presence_tick_loop = spawn_executor_presence_tick_loop(
+            state.executor_presence.clone(),
+            presence_tick_interval,
+        );
+        tracing::info!(
+            interval_ms = presence_tick_interval.as_millis(),
+            "executor presence tick loop running"
+        );
+        // LR1: install the platform-default service activator so the
+        // REST dispatch path can materialize a currently-offline
+        // enrolled executor before forwarding the request. Also share
+        // the activator with the presence registry so its
+        // `Lost → Reaped` transition tries to revive the executor
+        // before applying RestartPolicy.
+        let activator = crate::server::service_activator::platform_default();
+        state.executor_activator = activator.clone();
+        state.executor_presence.set_activator(activator).await;
 
-            // SC9: install a process-local `StaticExecutorRouter` so the
-            // `/vm-sessions/launch` handler can register routes for the
-            // sessions it dispatches `ExecuteAgent` against. Without this
-            // the router is `None` and `GET /sessions/{id}/diff` falls back
-            // to the host's local AgentHarborFS / git worktree instead of pulling
-            // the live workspace state over the executor's enrollment QUIC
-            // channel. The router is read by the REST handler via the
-            // `dyn ExecutorSessionRouter` cast; the trait's new
-            // `register_executor_route` default is a no-op, so the in-tree
-            // `StaticExecutorRouter` is the implementation that actually
-            // accepts writes.
-            //
-            // SC22 D1: prefer the caller-supplied router when one is set so
-            // the fleet-side `handle_executor_connection` can call
-            // `forget_routes_for_executor` against the SAME instance the
-            // REST handlers consult. The fallback path (no shared instance)
-            // still mints a private router so the legacy `ah daemon serve`
-            // entry point keeps working.
-            let session_router = executor_session_router.clone().unwrap_or_else(|| {
-                std::sync::Arc::new(ah_rest_server::executor_routing::StaticExecutorRouter::new())
-            });
-            state.executor_session_router = Some(
-                session_router
-                    as std::sync::Arc<dyn ah_rest_server::executor_routing::ExecutorSessionRouter>,
-            );
+        // SC9: install a process-local `StaticExecutorRouter` so the
+        // `/vm-sessions/launch` handler can register routes for the
+        // sessions it dispatches `ExecuteAgent` against. Without this
+        // the router is `None` and `GET /sessions/{id}/diff` falls back
+        // to the host's local AgentHarborFS / git worktree instead of pulling
+        // the live workspace state over the executor's enrollment QUIC
+        // channel. The router is read by the REST handler via the
+        // `dyn ExecutorSessionRouter` cast; the trait's new
+        // `register_executor_route` default is a no-op, so the in-tree
+        // `StaticExecutorRouter` is the implementation that actually
+        // accepts writes.
+        //
+        // SC22 D1: prefer the caller-supplied router when one is set so
+        // the fleet-side `handle_executor_connection` can call
+        // `forget_routes_for_executor` against the SAME instance the
+        // REST handlers consult. The fallback path (no shared instance)
+        // still mints a private router so the legacy `ah daemon serve`
+        // entry point keeps working.
+        let session_router = executor_session_router.clone().unwrap_or_else(|| {
+            std::sync::Arc::new(ah_rest_server::executor_routing::StaticExecutorRouter::new())
+        });
+        state.executor_session_router = Some(
+            session_router
+                as std::sync::Arc<dyn ah_rest_server::executor_routing::ExecutorSessionRouter>,
+        );
 
-            // Install the real `ah ask` fan-out behind `POST /api/v1/ask`. The
-            // ah-lib loops reach every provider through that endpoint, so that
-            // browser profiles, login acquisition and third-party agent session
-            // lifetime stay in this process and never cross the SDK boundary into
-            // the TypeScript. Without this, the endpoint keeps the unconfigured
-            // service and reports that no engine is installed.
-            // Local agent CLIs are pinned at the deployment's LLM proxy, the same
-            // endpoint spawned sessions use, so an ask carries no provider secret
-            // at any layer above this one. `AH_DEFAULT_LLM_PROVIDER_URL` is the env
-            // form of `execution.default_llm_provider_url`, for a daemon that was
-            // auto-started by a client rather than launched with a config file —
-            // which is how the loop-mode E2E matrix points every agent at its mock
-            // LLM server without handing the harness a single provider credential.
-            let ask_llm_provider_url = std::env::var("AH_DEFAULT_LLM_PROVIDER_URL")
-                .ok()
-                .filter(|url| !url.trim().is_empty())
-                .or_else(|| state.config.execution.default_llm_provider_url.clone());
-            // The env form means the SAME thing as the config option, so it has to
-            // reach the same places. `POST /tasks` injects
-            // `execution.default_llm_provider_url` as a task's `llmProvider` when
-            // the caller named none, which is how a SPAWNED SESSION is pinned at
-            // the deployment's proxy — and a daemon configured only through the
-            // environment left that half unset, so its asks were proxied while its
-            // sessions went to whatever provider the agent found for itself.
-            if let Some(ref url) = ask_llm_provider_url {
-                state.config.execution.default_llm_provider_url = Some(url.clone());
-            }
-            // …and the MODEL that endpoint serves, on the same two paths.
-            //
-            // `AH_DEFAULT_LLM_PROVIDER_MODEL` is the env form of
-            // `execution.default_model`, symmetric with the URL above and for the
-            // same reason: a daemon auto-started by a client is configured through
-            // the environment and has no config file to read. It reaches both the
-            // ask fan-out and, through `execution.default_model`, the `llmProvider`
-            // that `POST /tasks` injects into a spawned SESSION — because an agent
-            // that needs a model to start needs it whichever way it was launched.
-            let ask_llm_provider_model = std::env::var("AH_DEFAULT_LLM_PROVIDER_MODEL")
-                .ok()
-                .filter(|model| !model.trim().is_empty())
-                .or_else(|| state.config.execution.default_model.clone());
-            if let Some(ref model) = ask_llm_provider_model {
-                state.config.execution.default_model = Some(model.clone());
-            }
-            state.ask_service = std::sync::Arc::new(
-                crate::ask_engine::CliAskService::from_ambient_config_with_model(
-                    ask_llm_provider_url,
-                    ask_llm_provider_model,
-                ),
-            );
+        // Install the real `ah ask` fan-out behind `POST /api/v1/ask`. The
+        // ah-lib loops reach every provider through that endpoint, so that
+        // browser profiles, login acquisition and third-party agent session
+        // lifetime stay in this process and never cross the SDK boundary into
+        // the TypeScript. Without this, the endpoint keeps the unconfigured
+        // service and reports that no engine is installed.
+        // Local agent CLIs are pinned at the deployment's LLM proxy, the same
+        // endpoint spawned sessions use, so an ask carries no provider secret
+        // at any layer above this one. `AH_DEFAULT_LLM_PROVIDER_URL` is the env
+        // form of `execution.default_llm_provider_url`, for a daemon that was
+        // auto-started by a client rather than launched with a config file —
+        // which is how the loop-mode E2E matrix points every agent at its mock
+        // LLM server without handing the harness a single provider credential.
+        let ask_llm_provider_url = std::env::var("AH_DEFAULT_LLM_PROVIDER_URL")
+            .ok()
+            .filter(|url| !url.trim().is_empty())
+            .or_else(|| state.config.execution.default_llm_provider_url.clone());
+        // The env form means the SAME thing as the config option, so it has to
+        // reach the same places. `POST /tasks` injects
+        // `execution.default_llm_provider_url` as a task's `llmProvider` when
+        // the caller named none, which is how a SPAWNED SESSION is pinned at
+        // the deployment's proxy — and a daemon configured only through the
+        // environment left that half unset, so its asks were proxied while its
+        // sessions went to whatever provider the agent found for itself.
+        if let Some(ref url) = ask_llm_provider_url {
+            state.config.execution.default_llm_provider_url = Some(url.clone());
+        }
+        // …and the MODEL that endpoint serves, on the same two paths.
+        //
+        // `AH_DEFAULT_LLM_PROVIDER_MODEL` is the env form of
+        // `execution.default_model`, symmetric with the URL above and for the
+        // same reason: a daemon auto-started by a client is configured through
+        // the environment and has no config file to read. It reaches both the
+        // ask fan-out and, through `execution.default_model`, the `llmProvider`
+        // that `POST /tasks` injects into a spawned SESSION — because an agent
+        // that needs a model to start needs it whichever way it was launched.
+        let ask_llm_provider_model = std::env::var("AH_DEFAULT_LLM_PROVIDER_MODEL")
+            .ok()
+            .filter(|model| !model.trim().is_empty())
+            .or_else(|| state.config.execution.default_model.clone());
+        if let Some(ref model) = ask_llm_provider_model {
+            state.config.execution.default_model = Some(model.clone());
+        }
+        state.ask_service = std::sync::Arc::new(
+            crate::ask_engine::CliAskService::from_ambient_config_with_model(
+                ask_llm_provider_url,
+                ask_llm_provider_model,
+            ),
+        );
 
-            startup.step("VM and devcontainer session launchers");
-            // An image started by an in-place exec answers before this is done
-            // (`tart --version` alone can take its full 15 s): the launchers are
-            // set up in the background, and a VM launch waits for them
-            // (`DeferredVmSessionLauncher`). Every other start sets them up here.
-            let unconfigured_vm_launcher = state.vm_session_launcher.clone();
-            let vm_hub_database = hub_database.clone();
-            let vm_fleet_server_leaf = fleet_server_leaf.clone();
-            let vm_launchers = ready_or_deferred(
+        startup.step("VM and devcontainer session launchers");
+        // An image started by an in-place exec answers before this is done
+        // (`tart --version` alone can take its full 15 s): the launchers are
+        // set up in the background, and a VM launch waits for them
+        // (`DeferredVmSessionLauncher`). Every other start sets them up here.
+        let unconfigured_vm_launcher = state.vm_session_launcher.clone();
+        let vm_hub_database = hub_database.clone();
+        let vm_fleet_server_leaf = fleet_server_leaf.clone();
+        let vm_launchers = ready_or_deferred(
             defer_slow_startup,
             &database_ready,
             "VM and devcontainer session launchers",
@@ -3050,258 +3036,330 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             },
         )
         .await;
-            state.vm_session_launcher = vm_launchers.try_get().unwrap_or_else(|| {
-                ah_rest_server::vm_session_launcher::DeferredVmSessionLauncher::shared(vm_launchers)
-            });
+        state.vm_session_launcher = vm_launchers.try_get().unwrap_or_else(|| {
+            ah_rest_server::vm_session_launcher::DeferredVmSessionLauncher::shared(vm_launchers)
+        });
 
-            // AH2: direct (no-agent) sandbox jobs. Opening the manager runs the
-            // startup reconcile (R4: free every job a previous daemon instance
-            // left live) before the REST server accepts launches. A failure only
-            // disables the endpoints (501), never the daemon.
-            // An image started by an in-place exec opens it in the background
-            // (the snapshot-provider probe and the reconcile take tens of seconds
-            // on a loaded Mac) once it has committed; a sandbox-job request, and
-            // the in-use check of a starting point, wait for it, so no launch
-            // precedes the R4 reconcile.
-            startup.step("sandbox-job manager (frees jobs a previous daemon left live)");
-            let open_sandbox_jobs = async {
-                match crate::sandbox_jobs::open_daemon_manager().await {
-                    Ok(manager) => {
-                        tracing::info!(?manager, "AH2 sandbox-job manager installed");
-                        Some(manager)
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %format!("{err:#}"),
-                            "AH2 sandbox-job manager unavailable; /api/v1/sandbox-jobs will answer 501"
-                        );
-                        None
-                    }
+        // AH2: direct (no-agent) sandbox jobs. Opening the manager runs the
+        // startup reconcile (R4: free every job a previous daemon instance
+        // left live) before the REST server accepts launches. A failure only
+        // disables the endpoints (501), never the daemon.
+        // An image started by an in-place exec opens it in the background
+        // (the snapshot-provider probe and the reconcile take tens of seconds
+        // on a loaded Mac) once it has committed; a sandbox-job request, and
+        // the in-use check of a starting point, wait for it, so no launch
+        // precedes the R4 reconcile.
+        startup.step("sandbox-job manager (frees jobs a previous daemon left live)");
+        let open_sandbox_jobs = async {
+            match crate::sandbox_jobs::open_daemon_manager().await {
+                Ok(manager) => {
+                    tracing::info!(?manager, "AH2 sandbox-job manager installed");
+                    Some(manager)
                 }
-            };
-            state.sandbox_jobs = ready_or_deferred(
-                defer_slow_startup,
-                &database_ready,
-                "sandbox-job manager",
-                open_sandbox_jobs,
-            )
-            .await;
-
-            startup.step("durable-execution workers and the admission gate");
-            // Durable-Execution-State-and-HA M8 (§4): construct the per-workload DB
-            // connection budgets + the DB-saturation-keyed admission gate ONCE, and
-            // share them across the operations worker, command poller, reconciler,
-            // and the REST launch admission path. The budget partitions the shared
-            // DB pool into reserved shares (request/API, command worker, operations
-            // worker, reconciler, billing, admin) plus an emergency reserve, so one
-            // queue worker cannot starve the request path or the others. The gate
-            // reads occupancy from the budget's in-flight accounting and sheds NEW
-            // launches before the primary's connection budget is exhausted, while
-            // safety/control ops keep their reserved capacity.
-            let db_budget = std::sync::Arc::new(ah_local_db::ConnectionBudget::with_defaults(
-                ah_local_db::PoolConfig::default().max_connections,
-            ));
-            {
-                let gate = std::sync::Arc::new(
-                    ah_local_db::AdmissionController::new(state.db.pool().clone())
-                        .with_budget(db_budget.clone()),
-                );
-                state.admission = Some(gate);
-                tracing::info!(
-                    request_share = db_budget.share_of(ah_local_db::Workload::RequestApi),
-                    ops_share = db_budget.share_of(ah_local_db::Workload::OperationsWorker),
-                    command_share = db_budget.share_of(ah_local_db::Workload::CommandWorker),
-                    reconciler_share = db_budget.share_of(ah_local_db::Workload::Reconciler),
-                    emergency_reserve = db_budget.emergency_reserve(),
-                    "M8: per-workload DB connection budgets + admission gate installed"
-                );
+                Err(err) => {
+                    tracing::warn!(
+                        error = %format!("{err:#}"),
+                        "AH2 sandbox-job manager unavailable; /api/v1/sandbox-jobs will answer 501"
+                    );
+                    None
+                }
             }
+        };
+        state.sandbox_jobs = ready_or_deferred(
+            defer_slow_startup,
+            &database_ready,
+            "sandbox-job manager",
+            open_sandbox_jobs,
+        )
+        .await;
 
-            // Durable-Execution-State-and-HA M8b (§4 "Stop/terminate stays available
-            // → an independent safety-action store"): construct the emergency
-            // SafetyController, backed by the OLTP-independent FsSafetyActionStore on
-            // a configured durable path and the SAME provider orchestrators the M4
-            // operations worker uses (provider creds live ONLY in the controller).
-            // The production stop/terminate handler falls back to it when the normal
-            // OLTP control write fails because Postgres is unavailable, and its
-            // recorded actions import into the M4 operations ledger on recovery.
-            let safety_controller: Option<Arc<crate::server::safety_controller::SafetyController>> = {
-                let safety_dir = std::env::var("AH_SAFETY_ACTION_STORE_DIR")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| {
-                        daemon_db_path
-                            .parent()
-                            .map(|p| p.join("safety-action-store"))
-                            .unwrap_or_else(|| std::path::PathBuf::from("safety-action-store"))
-                    });
-                match ah_local_db::FsSafetyActionStore::open(&safety_dir) {
-                    Ok(store) => {
-                        // The capability-signing key is a fleet secret. Reuse the
-                        // server JWT secret when set (so the same fleet secret rotates
-                        // both), else a stable per-deployment fallback.
-                        let signing_key = nonempty_env("AH_JWT_SECRET")
-                            .unwrap_or_else(|| "ah-safety-capability-signing-key".to_string());
-                        // The descriptor sealing root is a separate controller-only
-                        // secret (encrypt-then-MAC the sealed projection).
-                        let sealer_root = nonempty_env("AH_SAFETY_DESCRIPTOR_KEY")
-                            .unwrap_or_else(|| format!("{signing_key}|safety-descriptor-root"));
-                        let signer = crate::server::safety_controller::CapabilitySigner::new(
-                            signing_key.into_bytes(),
-                        );
-                        let sealer = crate::server::safety_controller::DescriptorSealer::from_root(
-                            sealer_root.as_bytes(),
-                        );
-                        let orchestrators = resolve_operations_worker_orchestrators().await;
-                        let controller =
-                            Arc::new(crate::server::safety_controller::SafetyController::new(
-                                Arc::new(store),
-                                signer,
-                                sealer,
-                                orchestrators,
-                            ));
-                        // The fallback adapter pairs the controller with the OLTP
-                        // pool so the launch path can pre-mint capabilities while
-                        // Postgres is up; the outage stop path never touches the pool.
-                        let fallback = Arc::new(
-                            crate::server::safety_controller::SafetyControllerFallback::new(
-                                controller.clone(),
-                                state.db.pool().clone(),
-                            ),
-                        );
-                        state.safety_controller = Some(
-                            fallback
-                                as Arc<dyn ah_rest_server::safety_fallback::SessionStopFallback>,
-                        );
-                        tracing::info!(
-                            safety_dir = %safety_dir.display(),
-                            "M8b: emergency SafetyController installed (independent safety-action \
-                             store; stop/terminate stays available during a Postgres outage)"
-                        );
-                        Some(controller)
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            safety_dir = %safety_dir.display(),
-                            "M8b: could not open the safety-action store; emergency stop/terminate \
-                             fallback disabled (a stop during a Postgres outage will surface the DB error)"
-                        );
-                        None
-                    }
+        startup.step("durable-execution workers and the admission gate");
+        // Durable-Execution-State-and-HA M8 (§4): construct the per-workload DB
+        // connection budgets + the DB-saturation-keyed admission gate ONCE, and
+        // share them across the operations worker, command poller, reconciler,
+        // and the REST launch admission path. The budget partitions the shared
+        // DB pool into reserved shares (request/API, command worker, operations
+        // worker, reconciler, billing, admin) plus an emergency reserve, so one
+        // queue worker cannot starve the request path or the others. The gate
+        // reads occupancy from the budget's in-flight accounting and sheds NEW
+        // launches before the primary's connection budget is exhausted, while
+        // safety/control ops keep their reserved capacity.
+        let db_budget = std::sync::Arc::new(ah_local_db::ConnectionBudget::with_defaults(
+            ah_local_db::PoolConfig::default().max_connections,
+        ));
+        {
+            let gate = std::sync::Arc::new(
+                ah_local_db::AdmissionController::new(state.db.pool().clone())
+                    .with_budget(db_budget.clone()),
+            );
+            state.admission = Some(gate);
+            tracing::info!(
+                request_share = db_budget.share_of(ah_local_db::Workload::RequestApi),
+                ops_share = db_budget.share_of(ah_local_db::Workload::OperationsWorker),
+                command_share = db_budget.share_of(ah_local_db::Workload::CommandWorker),
+                reconciler_share = db_budget.share_of(ah_local_db::Workload::Reconciler),
+                emergency_reserve = db_budget.emergency_reserve(),
+                "M8: per-workload DB connection budgets + admission gate installed"
+            );
+        }
+
+        // Durable-Execution-State-and-HA M8b (§4 "Stop/terminate stays available
+        // → an independent safety-action store"): construct the emergency
+        // SafetyController, backed by the OLTP-independent FsSafetyActionStore on
+        // a configured durable path and the SAME provider orchestrators the M4
+        // operations worker uses (provider creds live ONLY in the controller).
+        // The production stop/terminate handler falls back to it when the normal
+        // OLTP control write fails because Postgres is unavailable, and its
+        // recorded actions import into the M4 operations ledger on recovery.
+        let safety_controller: Option<Arc<crate::server::safety_controller::SafetyController>> = {
+            let safety_dir = std::env::var("AH_SAFETY_ACTION_STORE_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    daemon_db_path
+                        .parent()
+                        .map(|p| p.join("safety-action-store"))
+                        .unwrap_or_else(|| std::path::PathBuf::from("safety-action-store"))
+                });
+            match ah_local_db::FsSafetyActionStore::open(&safety_dir) {
+                Ok(store) => {
+                    // The capability-signing key is a fleet secret. Reuse the
+                    // server JWT secret when set (so the same fleet secret rotates
+                    // both), else a stable per-deployment fallback.
+                    let signing_key = nonempty_env("AH_JWT_SECRET")
+                        .unwrap_or_else(|| "ah-safety-capability-signing-key".to_string());
+                    // The descriptor sealing root is a separate controller-only
+                    // secret (encrypt-then-MAC the sealed projection).
+                    let sealer_root = nonempty_env("AH_SAFETY_DESCRIPTOR_KEY")
+                        .unwrap_or_else(|| format!("{signing_key}|safety-descriptor-root"));
+                    let signer = crate::server::safety_controller::CapabilitySigner::new(
+                        signing_key.into_bytes(),
+                    );
+                    let sealer = crate::server::safety_controller::DescriptorSealer::from_root(
+                        sealer_root.as_bytes(),
+                    );
+                    let orchestrators = resolve_operations_worker_orchestrators().await;
+                    let controller =
+                        Arc::new(crate::server::safety_controller::SafetyController::new(
+                            Arc::new(store),
+                            signer,
+                            sealer,
+                            orchestrators,
+                        ));
+                    // The fallback adapter pairs the controller with the OLTP
+                    // pool so the launch path can pre-mint capabilities while
+                    // Postgres is up; the outage stop path never touches the pool.
+                    let fallback = Arc::new(
+                        crate::server::safety_controller::SafetyControllerFallback::new(
+                            controller.clone(),
+                            state.db.pool().clone(),
+                        ),
+                    );
+                    state.safety_controller = Some(
+                        fallback as Arc<dyn ah_rest_server::safety_fallback::SessionStopFallback>,
+                    );
+                    tracing::info!(
+                        safety_dir = %safety_dir.display(),
+                        "M8b: emergency SafetyController installed (independent safety-action \
+                         store; stop/terminate stays available during a Postgres outage)"
+                    );
+                    Some(controller)
                 }
-            };
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        safety_dir = %safety_dir.display(),
+                        "M8b: could not open the safety-action store; emergency stop/terminate \
+                         fallback disabled (a stop during a Postgres outage will surface the DB error)"
+                    );
+                    None
+                }
+            }
+        };
 
-            startup.step("cloud-lease reconciler startup pass");
-            // Durable-Execution-State-and-HA M3: run the reconciler/reaper
-            // STARTUP PASS before the REST server begins admitting new launches,
-            // then spawn the periodic loop. The startup pass re-establishes the
-            // durable lease state after a crash/restart/upgrade: it inventories
-            // each configured cloud orchestrator ONCE (filtered by
-            // `ah-owner=<deployment-id>`), diffs against `instance_leases`, reaps
-            // abandoned/orphaned resources, marks failed creates, drives managed
-            // executor host stop/start, and quarantines unknown resources. The
-            // liveness source is the SAME `ExecutorPresenceRegistry` the REST
-            // stack uses, so the salvage window (>= reattach_window) is honoured.
-            {
+        startup.step("cloud-lease reconciler startup pass");
+        // Durable-Execution-State-and-HA M3: run the reconciler/reaper
+        // STARTUP PASS before the REST server begins admitting new launches,
+        // then spawn the periodic loop. The startup pass re-establishes the
+        // durable lease state after a crash/restart/upgrade: it inventories
+        // each configured cloud orchestrator ONCE (filtered by
+        // `ah-owner=<deployment-id>`), diffs against `instance_leases`, reaps
+        // abandoned/orphaned resources, marks failed creates, drives managed
+        // executor host stop/start, and quarantines unknown resources. The
+        // liveness source is the SAME `ExecutorPresenceRegistry` the REST
+        // stack uses, so the salvage window (>= reattach_window) is honoured.
+        {
+            let presence = state.executor_presence.clone();
+            match hub_database.open().await {
+                Ok(db) => {
+                    let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
+                        .unwrap_or_else(|_| "ah-local".to_string());
+                    let interval_secs = std::env::var("AH_RECONCILE_INTERVAL_SECS")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(60);
+                    let _metrics = crate::agent::reconciler::spawn_reconciler(
+                        db.pool().clone(),
+                        deployment_id,
+                        presence,
+                        state.config.deployment_mode,
+                        Duration::from_secs(interval_secs.max(1)),
+                        Some(db_budget.clone()),
+                        state.sandbox_jobs.clone(),
+                        Duration::from_secs(state.config.platform.max_session_lifetime_secs()),
+                    )
+                    .await;
+                    tracing::info!(
+                        interval_secs,
+                        "M3: reconciler startup pass complete; periodic reaper running"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "M3: could not open the lease DB; reconciler/reaper not started"
+                    );
+                }
+            }
+        }
+
+        startup.step(
+            "durable-execution background workers (presence checkpoint, outbox, command dispatch)",
+        );
+        // Durable-Execution-State-and-HA M8d (§4): keep transient executor
+        // health OFF the OLTP hot path. Heartbeats only ever mutate the
+        // in-memory `ExecutorPresenceRegistry`; the ONLY presence write the
+        // primary sees is a PERIODIC minimum-durable-state checkpoint
+        // (`last_seen_at` per live executor). Install the checkpoint sink and
+        // spawn the slow checkpoint loop, decoupled from the heartbeat cadence,
+        // so a heartbeat burst never produces a write.
+        {
+            match hub_database.open().await {
+                Ok(db) => {
+                    let presence = state.executor_presence.clone();
+                    let sink = std::sync::Arc::new(
+                        ah_rest_server::executor_presence::LeaseLastSeenCheckpointSink::new(
+                            std::sync::Arc::new(db),
+                        ),
+                    );
+                    presence.set_checkpoint_sink(sink).await;
+                    let interval_secs = std::env::var("AH_PRESENCE_CHECKPOINT_INTERVAL_SECS")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(30);
+                    tokio::spawn(async move {
+                        let mut tick =
+                            tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
+                        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        loop {
+                            tick.tick().await;
+                            let n = presence.checkpoint_presence().await;
+                            if n > 0 {
+                                tracing::debug!(
+                                    checkpointed = n,
+                                    "M8d: periodic presence checkpoint wrote minimum durable state"
+                                );
+                            }
+                        }
+                    });
+                    tracing::info!(
+                        interval_secs,
+                        "M8d: presence checkpoint loop running (transient health stays in-memory)"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "M8d: could not open the lease DB; presence checkpoint loop not started"
+                    );
+                }
+            }
+        }
+
+        // Durable-Execution-State-and-HA M4: register this replica in
+        // `server_nodes` and spawn the operations-outbox worker. The worker
+        // drains `operations` rows (the §5 fenced create/delete effects),
+        // running each only while its shard epoch is current, with the stable
+        // provider idempotency token — so a stale-owner retry is a provider
+        // no-op. The shard coordinator (leaderless claim + DB-time renewal)
+        // and the worker are leaderless: any replica may run them.
+        {
+            match hub_database.open().await {
+                Ok(db) => {
+                    let pool = db.pool().clone();
+                    let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
+                        .unwrap_or_else(|_| "ah-local".to_string());
+                    let node_id = std::env::var("AH_NODE_ID").unwrap_or_else(|_| {
+                        format!(
+                            "{}-{}",
+                            gethostname::gethostname().to_string_lossy(),
+                            std::process::id()
+                        )
+                    });
+                    // Register the replica (DB-time heartbeat).
+                    let node_store = ah_local_db::ServerNodeStore::new(&pool);
+                    if let Err(e) =
+                        node_store.register(&node_id, env!("CARGO_PKG_VERSION"), "internal").await
+                    {
+                        tracing::warn!(error = %e, "M4: server_nodes registration failed");
+                    }
+
+                    let orchestrators = resolve_operations_worker_orchestrators().await;
+                    let interval_secs = std::env::var("AH_OPERATIONS_WORKER_INTERVAL_SECS")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(5);
+                    crate::agent::operations_worker::spawn_operations_worker(
+                        pool,
+                        orchestrators,
+                        node_id,
+                        deployment_id,
+                        Duration::from_secs(interval_secs.max(1)),
+                        Some(db_budget.clone()),
+                    );
+                    tracing::info!(
+                        interval_secs,
+                        "M4: operations-outbox worker running (fenced external effects via provider idempotency tokens)"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "M4: could not open the lease DB; operations worker not started"
+                    );
+                }
+            }
+        }
+
+        // Task-Resource-Management M12 (§9): spawn the LIVE non-cooperative
+        // crash-recovery loop. This closes M9's deferred live-wiring gap: it calls
+        // `take_over_crashed_shard` from a running daemon loop when a PEER's shard
+        // lease is observed expired in DB time (a crashed/partitioned replica that
+        // published no successor), bumps the shard epoch (fencing the revived owner
+        // at the executor-side accepted-epoch gate), runs the production
+        // reconcile/salvage pass under the returned window over the SAME presence
+        // registry (re-adopting agents that re-heartbeat within the window, reaping
+        // those unreachable past it), and triggers the §8 RestartCoordinator fence
+        // for each recovered session — durably bumping the session epoch so a
+        // revived owner's stale-epoch session outputs are rejected too. Leaderless:
+        // any replica runs it. Opt out via `AH_CRASH_RECOVERY_ENABLED=0`.
+        {
+            let crash_recovery_enabled = std::env::var("AH_CRASH_RECOVERY_ENABLED")
+                .ok()
+                .map(|v| !matches!(v.trim(), "0" | "false" | "no" | "off"))
+                .unwrap_or(true);
+            if !crash_recovery_enabled {
+                tracing::info!(
+                    "M12: non-cooperative crash-recovery loop disabled via AH_CRASH_RECOVERY_ENABLED"
+                );
+            } else {
                 let presence = state.executor_presence.clone();
                 match hub_database.open().await {
                     Ok(db) => {
-                        let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
-                            .unwrap_or_else(|_| "ah-local".to_string());
-                        let interval_secs = std::env::var("AH_RECONCILE_INTERVAL_SECS")
-                            .ok()
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .unwrap_or(60);
-                        let _metrics = crate::agent::reconciler::spawn_reconciler(
-                            db.pool().clone(),
-                            deployment_id,
-                            presence,
-                            state.config.deployment_mode,
-                            Duration::from_secs(interval_secs.max(1)),
-                            Some(db_budget.clone()),
-                            state.sandbox_jobs.clone(),
-                            Duration::from_secs(state.config.platform.max_session_lifetime_secs()),
-                        )
-                        .await;
-                        tracing::info!(
-                            interval_secs,
-                            "M3: reconciler startup pass complete; periodic reaper running"
-                        );
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            "M3: could not open the lease DB; reconciler/reaper not started"
-                        );
-                    }
-                }
-            }
-
-            startup.step(
-            "durable-execution background workers (presence checkpoint, outbox, command dispatch)",
-        );
-            // Durable-Execution-State-and-HA M8d (§4): keep transient executor
-            // health OFF the OLTP hot path. Heartbeats only ever mutate the
-            // in-memory `ExecutorPresenceRegistry`; the ONLY presence write the
-            // primary sees is a PERIODIC minimum-durable-state checkpoint
-            // (`last_seen_at` per live executor). Install the checkpoint sink and
-            // spawn the slow checkpoint loop, decoupled from the heartbeat cadence,
-            // so a heartbeat burst never produces a write.
-            {
-                match hub_database.open().await {
-                    Ok(db) => {
-                        let presence = state.executor_presence.clone();
-                        let sink = std::sync::Arc::new(
-                            ah_rest_server::executor_presence::LeaseLastSeenCheckpointSink::new(
-                                std::sync::Arc::new(db),
-                            ),
-                        );
-                        presence.set_checkpoint_sink(sink).await;
-                        let interval_secs = std::env::var("AH_PRESENCE_CHECKPOINT_INTERVAL_SECS")
-                            .ok()
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .unwrap_or(30);
-                        tokio::spawn(async move {
-                            let mut tick =
-                                tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
-                            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                            loop {
-                                tick.tick().await;
-                                let n = presence.checkpoint_presence().await;
-                                if n > 0 {
-                                    tracing::debug!(
-                                        checkpointed = n,
-                                        "M8d: periodic presence checkpoint wrote minimum durable state"
-                                    );
-                                }
-                            }
-                        });
-                        tracing::info!(
-                            interval_secs,
-                            "M8d: presence checkpoint loop running (transient health stays in-memory)"
-                        );
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            "M8d: could not open the lease DB; presence checkpoint loop not started"
-                        );
-                    }
-                }
-            }
-
-            // Durable-Execution-State-and-HA M4: register this replica in
-            // `server_nodes` and spawn the operations-outbox worker. The worker
-            // drains `operations` rows (the §5 fenced create/delete effects),
-            // running each only while its shard epoch is current, with the stable
-            // provider idempotency token — so a stale-owner retry is a provider
-            // no-op. The shard coordinator (leaderless claim + DB-time renewal)
-            // and the worker are leaderless: any replica may run them.
-            {
-                match hub_database.open().await {
-                    Ok(db) => {
+                        // The cloned pool is an Arc-backed handle that keeps the
+                        // file-backed connections alive after `db` drops — same
+                        // pattern the M4/M5/M7 workers use.
                         let pool = db.pool().clone();
                         let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
                             .unwrap_or_else(|_| "ah-local".to_string());
@@ -3312,396 +3370,318 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                                 std::process::id()
                             )
                         });
-                        // Register the replica (DB-time heartbeat).
-                        let node_store = ah_local_db::ServerNodeStore::new(&pool);
-                        if let Err(e) = node_store
-                            .register(&node_id, env!("CARGO_PKG_VERSION"), "internal")
-                            .await
-                        {
-                            tracing::warn!(error = %e, "M4: server_nodes registration failed");
-                        }
-
-                        let orchestrators = resolve_operations_worker_orchestrators().await;
-                        let interval_secs = std::env::var("AH_OPERATIONS_WORKER_INTERVAL_SECS")
+                        let interval_secs = std::env::var("AH_CRASH_RECOVERY_INTERVAL_SECS")
                             .ok()
                             .and_then(|s| s.parse::<u64>().ok())
-                            .unwrap_or(5);
-                        crate::agent::operations_worker::spawn_operations_worker(
+                            .unwrap_or(15);
+                        let lease_ttl_secs = std::env::var("AH_SHARD_LEASE_TTL_SECS")
+                            .ok()
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .filter(|s| *s > 0)
+                            .unwrap_or(300);
+                        // The non-cooperative crash takes over at the DEFAULT salvage
+                        // window == the presence reattach_window (the exact §9 rule).
+                        let default_salvage_window = presence.cfg().reattach_window;
+                        let orchestrators: std::collections::HashMap<
+                            String,
+                            Arc<dyn ah_cloud_vm::CloudOrchestrator>,
+                        > = resolve_operations_worker_orchestrators().await.into_iter().collect();
+                        crate::agent::crash_recovery::spawn_crash_recovery_loop(
                             pool,
-                            orchestrators,
+                            ah_local_db::DEFAULT_CELL_ID.to_string(),
                             node_id,
                             deployment_id,
+                            state.config.deployment_mode,
+                            presence,
+                            orchestrators,
+                            lease_ttl_secs,
+                            default_salvage_window,
                             Duration::from_secs(interval_secs.max(1)),
-                            Some(db_budget.clone()),
                         );
                         tracing::info!(
                             interval_secs,
-                            "M4: operations-outbox worker running (fenced external effects via provider idempotency tokens)"
+                            "M12: non-cooperative crash-recovery loop running (peer lease-expiry \
+                             takeover + reconcile/salvage + session-epoch fence)"
                         );
                     }
                     Err(err) => {
                         tracing::warn!(
                             error = %err,
-                            "M4: could not open the lease DB; operations worker not started"
+                            "M12: could not open the lease DB; crash-recovery loop not started"
                         );
                     }
                 }
             }
+        }
 
-            // Task-Resource-Management M12 (§9): spawn the LIVE non-cooperative
-            // crash-recovery loop. This closes M9's deferred live-wiring gap: it calls
-            // `take_over_crashed_shard` from a running daemon loop when a PEER's shard
-            // lease is observed expired in DB time (a crashed/partitioned replica that
-            // published no successor), bumps the shard epoch (fencing the revived owner
-            // at the executor-side accepted-epoch gate), runs the production
-            // reconcile/salvage pass under the returned window over the SAME presence
-            // registry (re-adopting agents that re-heartbeat within the window, reaping
-            // those unreachable past it), and triggers the §8 RestartCoordinator fence
-            // for each recovered session — durably bumping the session epoch so a
-            // revived owner's stale-epoch session outputs are rejected too. Leaderless:
-            // any replica runs it. Opt out via `AH_CRASH_RECOVERY_ENABLED=0`.
-            {
-                let crash_recovery_enabled = std::env::var("AH_CRASH_RECOVERY_ENABLED")
-                    .ok()
-                    .map(|v| !matches!(v.trim(), "0" | "false" | "no" | "off"))
-                    .unwrap_or(true);
-                if !crash_recovery_enabled {
-                    tracing::info!(
-                        "M12: non-cooperative crash-recovery loop disabled via AH_CRASH_RECOVERY_ENABLED"
+        // Durable-Execution-State-and-HA M5 (§4): spawn the command-dispatch
+        // worker. It is the gateway side of the durable command queue: it claims
+        // `commands` rows for the executors whose live QUIC connections THIS
+        // replica's access point terminates (gateway ownership, axis 2),
+        // dispatches each as a fenced RPC over that connection, and records the
+        // result. The worker is leaderless (any gateway runs one) and shares the
+        // SAME `ExecutorPresenceRegistry` the access point populates on Hello, so
+        // it dispatches exactly the executors this gateway owns. A command for a
+        // disconnected executor stays `queued` (backpressure), drained by
+        // whichever gateway owns its connection.
+        {
+            let presence = state.executor_presence.clone();
+            match hub_database.open().await {
+                Ok(db) => {
+                    let pool = db.pool().clone();
+                    let gateway_node = crate::agent::access_point::gateway_node_id();
+                    let interval_secs = std::env::var("AH_COMMAND_WORKER_INTERVAL_SECS")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(2);
+                    crate::agent::command_dispatch_worker::spawn_command_dispatch_worker(
+                        pool,
+                        presence,
+                        gateway_node,
+                        Duration::from_secs(interval_secs.max(1)),
+                        Some(db_budget.clone()),
                     );
-                } else {
-                    let presence = state.executor_presence.clone();
-                    match hub_database.open().await {
-                        Ok(db) => {
-                            // The cloned pool is an Arc-backed handle that keeps the
-                            // file-backed connections alive after `db` drops — same
-                            // pattern the M4/M5/M7 workers use.
-                            let pool = db.pool().clone();
-                            let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
-                                .unwrap_or_else(|_| "ah-local".to_string());
-                            let node_id = std::env::var("AH_NODE_ID").unwrap_or_else(|_| {
-                                format!(
-                                    "{}-{}",
-                                    gethostname::gethostname().to_string_lossy(),
-                                    std::process::id()
-                                )
-                            });
-                            let interval_secs = std::env::var("AH_CRASH_RECOVERY_INTERVAL_SECS")
-                                .ok()
-                                .and_then(|s| s.parse::<u64>().ok())
-                                .unwrap_or(15);
-                            let lease_ttl_secs = std::env::var("AH_SHARD_LEASE_TTL_SECS")
-                                .ok()
-                                .and_then(|s| s.parse::<i64>().ok())
-                                .filter(|s| *s > 0)
-                                .unwrap_or(300);
-                            // The non-cooperative crash takes over at the DEFAULT salvage
-                            // window == the presence reattach_window (the exact §9 rule).
-                            let default_salvage_window = presence.cfg().reattach_window;
-                            let orchestrators: std::collections::HashMap<
-                                String,
-                                Arc<dyn ah_cloud_vm::CloudOrchestrator>,
-                            > = resolve_operations_worker_orchestrators()
-                                .await
-                                .into_iter()
-                                .collect();
-                            crate::agent::crash_recovery::spawn_crash_recovery_loop(
-                                pool,
-                                ah_local_db::DEFAULT_CELL_ID.to_string(),
-                                node_id,
-                                deployment_id,
-                                state.config.deployment_mode,
-                                presence,
-                                orchestrators,
-                                lease_ttl_secs,
-                                default_salvage_window,
-                                Duration::from_secs(interval_secs.max(1)),
-                            );
+                    tracing::info!(
+                        interval_secs,
+                        "M5: command-dispatch worker running (durable command queue → owned executor connections)"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "M5: could not open the lease DB; command-dispatch worker not started"
+                    );
+                }
+            }
+        }
+
+        // Durable-Execution-State-and-HA M7 (§7): spawn the predictive
+        // pre-warm cadence loop. AH knows, from the Scheduled-Tasks queue, when
+        // a task will fire and therefore when it will need executor capacity;
+        // the PreWarmer reads that queue and warms a tagged idle VM ahead of
+        // each imminent fire (`now ∈ [fire - lead, fire)`), so the capacity is
+        // hot BEFORE the task runs. This loop is the production wiring that
+        // closes the library-only gap: the `PreWarmer` + `CloudWarmPool` were
+        // real + tested but NEVER spawned in `src/`, so no production pre-warm
+        // happened. The spawn mirrors the M3/M4/M5 workers above (detached
+        // task, fixed cadence, errors caught + logged at warn, never panics).
+        //
+        // Opt-in via `AH_PREWARM_ENABLED` (default ON: the M7 deliverable
+        // implies pre-warm runs in production). The warm pool drives ONE
+        // substrate — `AH_PREWARM_CLOUD` (default `aws-ec2`) — resolved from the
+        // SAME per-cloud env credentials the session launcher uses; if that
+        // cloud is not configured the loop is skipped with a clear log rather
+        // than failing startup.
+        //
+        // The whole setup runs in a DETACHED task so it never adds latency to
+        // the pre-PID-file critical startup path (resolving a cloud adapter can
+        // do blocking credential I/O, and opening the lease DB is async): the
+        // daemon must publish its PID file + accept loop promptly regardless of
+        // pre-warm. The orchestrator resolution itself is done on a blocking
+        // thread, matching the M4 operations-worker discipline.
+        {
+            let prewarm_enabled = std::env::var("AH_PREWARM_ENABLED")
+                .ok()
+                .map(|v| !matches!(v.trim(), "0" | "false" | "no" | "off"))
+                .unwrap_or(true);
+            if !prewarm_enabled {
+                tracing::info!(
+                    "M7: predictive pre-warm disabled via AH_PREWARM_ENABLED; the warm pool loop is not started"
+                );
+            } else {
+                let prewarm_database = hub_database.clone();
+                let server_url = format!("{rest_scheme}://{bound}");
+                tokio::spawn(async move {
+                    let prewarm_cloud = std::env::var("AH_PREWARM_CLOUD")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "aws-ec2".to_string());
+                    let resolve_cloud = prewarm_cloud.clone();
+                    let orchestrator = match tokio::task::spawn_blocking(move || {
+                        crate::agent::cloud_vm_session_launcher::resolve_cloud_orchestrator(
+                            &resolve_cloud,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(Ok(orch)) => orch,
+                        Ok(Err(err)) => {
                             tracing::info!(
-                                interval_secs,
-                                "M12: non-cooperative crash-recovery loop running (peer lease-expiry \
-                             takeover + reconcile/salvage + session-epoch fence)"
+                                cloud = %prewarm_cloud,
+                                reason = %err,
+                                "M7: pre-warm substrate not configured; predictive pre-warm loop not started"
                             );
+                            return;
                         }
                         Err(err) => {
                             tracing::warn!(
                                 error = %err,
-                                "M12: could not open the lease DB; crash-recovery loop not started"
+                                "M7: pre-warm orchestrator resolution task failed; pre-warm loop not started"
                             );
+                            return;
                         }
-                    }
-                }
-            }
-
-            // Durable-Execution-State-and-HA M5 (§4): spawn the command-dispatch
-            // worker. It is the gateway side of the durable command queue: it claims
-            // `commands` rows for the executors whose live QUIC connections THIS
-            // replica's access point terminates (gateway ownership, axis 2),
-            // dispatches each as a fenced RPC over that connection, and records the
-            // result. The worker is leaderless (any gateway runs one) and shares the
-            // SAME `ExecutorPresenceRegistry` the access point populates on Hello, so
-            // it dispatches exactly the executors this gateway owns. A command for a
-            // disconnected executor stays `queued` (backpressure), drained by
-            // whichever gateway owns its connection.
-            {
-                let presence = state.executor_presence.clone();
-                match hub_database.open().await {
-                    Ok(db) => {
-                        let pool = db.pool().clone();
-                        let gateway_node = crate::agent::access_point::gateway_node_id();
-                        let interval_secs = std::env::var("AH_COMMAND_WORKER_INTERVAL_SECS")
-                            .ok()
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .unwrap_or(2);
-                        crate::agent::command_dispatch_worker::spawn_command_dispatch_worker(
-                            pool,
-                            presence,
-                            gateway_node,
-                            Duration::from_secs(interval_secs.max(1)),
-                            Some(db_budget.clone()),
-                        );
-                        tracing::info!(
-                            interval_secs,
-                            "M5: command-dispatch worker running (durable command queue → owned executor connections)"
-                        );
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            "M5: could not open the lease DB; command-dispatch worker not started"
-                        );
-                    }
-                }
-            }
-
-            // Durable-Execution-State-and-HA M7 (§7): spawn the predictive
-            // pre-warm cadence loop. AH knows, from the Scheduled-Tasks queue, when
-            // a task will fire and therefore when it will need executor capacity;
-            // the PreWarmer reads that queue and warms a tagged idle VM ahead of
-            // each imminent fire (`now ∈ [fire - lead, fire)`), so the capacity is
-            // hot BEFORE the task runs. This loop is the production wiring that
-            // closes the library-only gap: the `PreWarmer` + `CloudWarmPool` were
-            // real + tested but NEVER spawned in `src/`, so no production pre-warm
-            // happened. The spawn mirrors the M3/M4/M5 workers above (detached
-            // task, fixed cadence, errors caught + logged at warn, never panics).
-            //
-            // Opt-in via `AH_PREWARM_ENABLED` (default ON: the M7 deliverable
-            // implies pre-warm runs in production). The warm pool drives ONE
-            // substrate — `AH_PREWARM_CLOUD` (default `aws-ec2`) — resolved from the
-            // SAME per-cloud env credentials the session launcher uses; if that
-            // cloud is not configured the loop is skipped with a clear log rather
-            // than failing startup.
-            //
-            // The whole setup runs in a DETACHED task so it never adds latency to
-            // the pre-PID-file critical startup path (resolving a cloud adapter can
-            // do blocking credential I/O, and opening the lease DB is async): the
-            // daemon must publish its PID file + accept loop promptly regardless of
-            // pre-warm. The orchestrator resolution itself is done on a blocking
-            // thread, matching the M4 operations-worker discipline.
-            {
-                let prewarm_enabled = std::env::var("AH_PREWARM_ENABLED")
-                    .ok()
-                    .map(|v| !matches!(v.trim(), "0" | "false" | "no" | "off"))
-                    .unwrap_or(true);
-                if !prewarm_enabled {
-                    tracing::info!(
-                        "M7: predictive pre-warm disabled via AH_PREWARM_ENABLED; the warm pool loop is not started"
+                    };
+                    let db = match prewarm_database.open().await {
+                        Ok(db) => db,
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "M7: could not open the lease DB; predictive pre-warm loop not started"
+                            );
+                            return;
+                        }
+                    };
+                    // The cloned pool is an Arc-backed handle that keeps the
+                    // file-backed connections alive after `db` drops — same
+                    // pattern as the M4/M5 workers.
+                    let pool = db.pool().clone();
+                    let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
+                        .unwrap_or_else(|_| "ah-local".to_string());
+                    // Deployment-wide enrollment coordinates the warm VM dials
+                    // once booted. `server_url` is this daemon's REST endpoint;
+                    // the leaf-cert pin is a deployment secret
+                    // (`AH_SERVER_CA_PIN_SHA256`), empty disables pinning
+                    // (mock-cloud / dev lanes).
+                    let ca_pin = std::env::var("AH_SERVER_CA_PIN_SHA256").unwrap_or_default();
+                    let warm_pool = crate::agent::prewarm::CloudWarmPool::new(
+                        orchestrator,
+                        deployment_id,
+                        server_url,
+                        ca_pin,
                     );
-                } else {
-                    let prewarm_database = hub_database.clone();
-                    let server_url = format!("{rest_scheme}://{bound}");
+                    let lead_secs = std::env::var("AH_PREWARM_LEAD_SECS")
+                        .ok()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .filter(|s| *s > 0);
+                    let config = match lead_secs {
+                        Some(secs) => crate::agent::prewarm::PreWarmConfig {
+                            lead: chrono::Duration::seconds(secs),
+                        },
+                        None => crate::agent::prewarm::PreWarmConfig::default(),
+                    };
+                    crate::agent::prewarm::spawn_prewarmer_with_system_clock(
+                        pool, warm_pool, config,
+                    );
+                    tracing::info!(
+                        cloud = %prewarm_cloud,
+                        "M7: predictive pre-warm loop running (warms capacity ahead of scheduled-task fires)"
+                    );
+                });
+            }
+        }
+
+        // Durable-Execution-State-and-HA M8b (§4): recovery import hook. On
+        // Postgres recovery, emergency safety actions recorded during an outage
+        // must land in the M4 operations ledger. Spawn a background loop that
+        // periodically calls `import_into_ledger` (idempotent: a no-op when the
+        // store is empty / records are already reconciled, and it simply skips
+        // when the primary is still unavailable). This mirrors how M4/M5 wired
+        // their pollers in this runtime. Any replica may run it (the import is
+        // conditional on `operation_id == action_id`).
+        if let Some(controller) = safety_controller.clone() {
+            match hub_database.open().await {
+                Ok(db) => {
+                    let pool = db.pool().clone();
+                    let interval_secs = std::env::var("AH_SAFETY_IMPORT_INTERVAL_SECS")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(15);
                     tokio::spawn(async move {
-                        let prewarm_cloud = std::env::var("AH_PREWARM_CLOUD")
-                            .ok()
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| "aws-ec2".to_string());
-                        let resolve_cloud = prewarm_cloud.clone();
-                        let orchestrator = match tokio::task::spawn_blocking(move || {
-                            crate::agent::cloud_vm_session_launcher::resolve_cloud_orchestrator(
-                                &resolve_cloud,
-                            )
-                        })
-                        .await
-                        {
-                            Ok(Ok(orch)) => orch,
-                            Ok(Err(err)) => {
-                                tracing::info!(
-                                    cloud = %prewarm_cloud,
-                                    reason = %err,
-                                    "M7: pre-warm substrate not configured; predictive pre-warm loop not started"
-                                );
-                                return;
+                        // Keep the DB handle alive for the lifetime of the loop.
+                        let _db = db;
+                        let mut tick =
+                            tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
+                        loop {
+                            tick.tick().await;
+                            match controller.import_into_ledger(&pool).await {
+                                Ok(0) => {}
+                                Ok(n) => tracing::info!(
+                                    imported = n,
+                                    "M8b: imported deferred safety actions into the operations ledger on recovery"
+                                ),
+                                Err(e) => tracing::debug!(
+                                    error = %e,
+                                    "M8b: safety-action ledger import skipped (primary unavailable or transient error)"
+                                ),
                             }
-                            Err(err) => {
-                                tracing::warn!(
-                                    error = %err,
-                                    "M7: pre-warm orchestrator resolution task failed; pre-warm loop not started"
-                                );
-                                return;
-                            }
-                        };
-                        let db = match prewarm_database.open().await {
-                            Ok(db) => db,
-                            Err(err) => {
-                                tracing::warn!(
-                                    error = %err,
-                                    "M7: could not open the lease DB; predictive pre-warm loop not started"
-                                );
-                                return;
-                            }
-                        };
-                        // The cloned pool is an Arc-backed handle that keeps the
-                        // file-backed connections alive after `db` drops — same
-                        // pattern as the M4/M5 workers.
-                        let pool = db.pool().clone();
-                        let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
-                            .unwrap_or_else(|_| "ah-local".to_string());
-                        // Deployment-wide enrollment coordinates the warm VM dials
-                        // once booted. `server_url` is this daemon's REST endpoint;
-                        // the leaf-cert pin is a deployment secret
-                        // (`AH_SERVER_CA_PIN_SHA256`), empty disables pinning
-                        // (mock-cloud / dev lanes).
-                        let ca_pin = std::env::var("AH_SERVER_CA_PIN_SHA256").unwrap_or_default();
-                        let warm_pool = crate::agent::prewarm::CloudWarmPool::new(
-                            orchestrator,
-                            deployment_id,
-                            server_url,
-                            ca_pin,
-                        );
-                        let lead_secs = std::env::var("AH_PREWARM_LEAD_SECS")
-                            .ok()
-                            .and_then(|s| s.parse::<i64>().ok())
-                            .filter(|s| *s > 0);
-                        let config = match lead_secs {
-                            Some(secs) => crate::agent::prewarm::PreWarmConfig {
-                                lead: chrono::Duration::seconds(secs),
-                            },
-                            None => crate::agent::prewarm::PreWarmConfig::default(),
-                        };
-                        crate::agent::prewarm::spawn_prewarmer_with_system_clock(
-                            pool, warm_pool, config,
-                        );
-                        tracing::info!(
-                            cloud = %prewarm_cloud,
-                            "M7: predictive pre-warm loop running (warms capacity ahead of scheduled-task fires)"
-                        );
+                        }
                     });
-                }
-            }
-
-            // Durable-Execution-State-and-HA M8b (§4): recovery import hook. On
-            // Postgres recovery, emergency safety actions recorded during an outage
-            // must land in the M4 operations ledger. Spawn a background loop that
-            // periodically calls `import_into_ledger` (idempotent: a no-op when the
-            // store is empty / records are already reconciled, and it simply skips
-            // when the primary is still unavailable). This mirrors how M4/M5 wired
-            // their pollers in this runtime. Any replica may run it (the import is
-            // conditional on `operation_id == action_id`).
-            if let Some(controller) = safety_controller.clone() {
-                match hub_database.open().await {
-                    Ok(db) => {
-                        let pool = db.pool().clone();
-                        let interval_secs = std::env::var("AH_SAFETY_IMPORT_INTERVAL_SECS")
-                            .ok()
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .unwrap_or(15);
-                        tokio::spawn(async move {
-                            // Keep the DB handle alive for the lifetime of the loop.
-                            let _db = db;
-                            let mut tick =
-                                tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
-                            loop {
-                                tick.tick().await;
-                                match controller.import_into_ledger(&pool).await {
-                                    Ok(0) => {}
-                                    Ok(n) => tracing::info!(
-                                        imported = n,
-                                        "M8b: imported deferred safety actions into the operations ledger on recovery"
-                                    ),
-                                    Err(e) => tracing::debug!(
-                                        error = %e,
-                                        "M8b: safety-action ledger import skipped (primary unavailable or transient error)"
-                                    ),
-                                }
-                            }
-                        });
-                        tracing::info!(
-                            interval_secs,
-                            "M8b: safety-action recovery import loop running (deferred emergency \
+                    tracing::info!(
+                        interval_secs,
+                        "M8b: safety-action recovery import loop running (deferred emergency \
                          actions reconcile into the M4 operations ledger on Postgres recovery)"
-                        );
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            "M8b: could not open the lease DB; safety-action recovery import loop not started"
-                        );
-                    }
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "M8b: could not open the lease DB; safety-action recovery import loop not started"
+                    );
                 }
             }
+        }
 
-            // Self-Hosted-Fleet M20: the daemon serves its sessions to every
-            // connected server from this same state (`direct_upstream`).
-            direct_upstream_state = Some(state.clone());
-            local_session_store = Some(Arc::clone(&state.session_store));
-            idle_session_controller = state.task_controller.clone();
-            idle_executor_presence = Some(state.executor_presence.clone());
-            // NSP10: REST tasks whose selected artifact is an `aws-ec2` cloud image
-            // launch through the cloud launcher installed above, by the same path
-            // as `vm-sessions/launch`. The backend holds this (final) state.
-            cloud_vm_image_backend.install(
-                crate::agent::cloud_image_task_backend::DaemonCloudImageTaskBackend::new(
-                    state.clone(),
-                    crate::agent::cloud_image_task_backend::DaemonEndpoints::PidFile(
-                        pid_file_path.clone(),
-                    ),
+        // Self-Hosted-Fleet M20: the daemon serves its sessions to every
+        // connected server from this same state (`direct_upstream`).
+        direct_upstream_state = Some(state.clone());
+        local_session_store = Some(Arc::clone(&state.session_store));
+        idle_session_controller = state.task_controller.clone();
+        idle_executor_presence = Some(state.executor_presence.clone());
+        // NSP10: REST tasks whose selected artifact is an `aws-ec2` cloud image
+        // launch through the cloud launcher installed above, by the same path
+        // as `vm-sessions/launch`. The backend holds this (final) state.
+        cloud_vm_image_backend.install(
+            crate::agent::cloud_image_task_backend::DaemonCloudImageTaskBackend::new(
+                state.clone(),
+                crate::agent::cloud_image_task_backend::DaemonEndpoints::PidFile(
+                    pid_file_path.clone(),
                 ),
-            );
-            startup.step("constructing the REST server");
-            let server = ah_rest_server::Server::with_state(server_config, state)
+            ),
+        );
+        startup.step("constructing the REST server");
+        let server = ah_rest_server::Server::with_state(server_config, state)
+            .await
+            .context("constructing ah_rest_server::Server")?
+            .with_request_activity(Arc::new(activity.clone()));
+        let rest_database_ready = database_ready.clone();
+        let join = tokio::spawn(async move {
+            // Connections wait in the listener's queue until the database is
+            // migrated (an image started by an in-place exec); a start that
+            // fails before that never serves.
+            if rest_database_ready.get().await.is_none() {
+                return Ok(());
+            }
+            let mut bound_server = server
+                .bind_with_listener(rest_listener)
                 .await
-                .context("constructing ah_rest_server::Server")?
-                .with_request_activity(Arc::new(activity.clone()));
-            let rest_database_ready = database_ready.clone();
-            let join = tokio::spawn(async move {
-                // Connections wait in the listener's queue until the database is
-                // migrated (an image started by an in-place exec); a start that
-                // fails before that never serves.
-                if rest_database_ready.get().await.is_none() {
-                    return Ok(());
-                }
-                let mut bound_server = server
-                    .bind_with_listener(rest_listener)
-                    .await
-                    .context("attaching retained REST listener to daemon-hosted server")?
-                    .with_session_listener(session_listener);
-                if let Some(tls) = rest_tls {
-                    bound_server = bound_server.with_tls(tls);
-                }
-                bound_server.serve().await.context("daemon REST server exited with error")
-            });
+                .context("attaching retained REST listener to daemon-hosted server")?
+                .with_session_listener(session_listener);
+            if let Some(tls) = rest_tls {
+                bound_server = bound_server.with_tls(tls);
+            }
+            bound_server.serve().await.context("daemon REST server exited with error")
+        });
 
-            info!(
-                host = %bound.ip(),
-                port = bound.port(),
-                "daemon REST server listening"
-            );
-            (
-                Some(RestEndpoint {
-                    host: bound.ip().to_string(),
-                    port: bound.port(),
-                }),
-                Some(join),
-                Some(started_at),
-                Some((
-                    ui_credential_minter,
-                    session_capability_minter,
-                    browser_session_minter,
-                )),
-                hub_queue,
-                hub_registry,
-            )
-        };
+        info!(
+            host = %bound.ip(),
+            port = bound.port(),
+            "daemon REST server listening"
+        );
+        (
+            Some(RestEndpoint {
+                host: bound.ip().to_string(),
+                port: bound.port(),
+            }),
+            Some(join),
+            Some(started_at),
+            Some((
+                ui_credential_minter,
+                session_capability_minter,
+                browser_session_minter,
+            )),
+            hub_queue,
+        )
+    };
 
     let pid_started_at = rest_started_at.clone().unwrap_or_else(|| Utc::now().to_rfc3339());
 
