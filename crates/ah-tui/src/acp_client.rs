@@ -2681,63 +2681,11 @@ async fn spawn_send_prompt_socket_reader(
     .await;
 }
 
-/// Open `session_id`'s turn-control link on the task manager's socket
-/// (`TaskManagerMessage::RegisterTurnControl`): the daemon sends
-/// `InterruptTurn` on it when someone interrupts the session's turn
-/// (`specs/REST-Service/API.md` § Interrupt the Current Turn). It carries no
-/// prompts, so a one-turn launch opens it too.
-async fn connect_turn_control(
-    socket_path: &std::path::Path,
-    session_id: &str,
-) -> anyhow::Result<ah_core::task_manager_ipc::BoxedIpcStream> {
-    use ah_core::task_manager_ipc::connect_trusted;
-    use ah_core::task_manager_wire::TaskManagerMessage;
-    let mut stream = tokio::time::timeout(PROMPT_SOCKET_IO_TIMEOUT, connect_trusted(socket_path))
-        .await
-        .map_err(|_| anyhow::anyhow!("turn-control socket connect timed out"))?
-        .context("connect turn-control socket")?;
-    tokio::time::timeout(
-        PROMPT_SOCKET_IO_TIMEOUT,
-        TaskManagerMessage::RegisterTurnControl(session_id.as_bytes().to_vec())
-            .write_to(&mut stream),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("turn-control registration write timed out"))?
-    .context("write turn-control registration")?;
-    Ok(stream)
-}
-
-/// What the turn-control link brings the dispatch loop.
-#[derive(Debug, PartialEq, Eq)]
-enum TurnControl {
-    /// Interrupt the agent's current turn.
-    Interrupt,
-    /// A person's answer to the permission request the session holds.
-    Answer(String),
-}
-
-/// Read `stream` until it closes, passing each `InterruptTurn` and each
-/// answer to a held permission request (`DeliverQuestionAnswer`) to
-/// `controls`. Other frames are not addressed to this link.
-async fn run_turn_control_reader(
-    mut stream: ah_core::task_manager_ipc::BoxedIpcStream,
-    controls: tokio::sync::mpsc::UnboundedSender<TurnControl>,
-) {
-    use ah_core::task_manager_wire::TaskManagerMessage;
-    loop {
-        let control = match TaskManagerMessage::read_from(&mut stream).await {
-            Ok(TaskManagerMessage::InterruptTurn(_)) => TurnControl::Interrupt,
-            Ok(TaskManagerMessage::DeliverQuestionAnswer(bytes)) => {
-                TurnControl::Answer(String::from_utf8_lossy(&bytes).into_owned())
-            }
-            Ok(_) => continue,
-            Err(_) => return,
-        };
-        if controls.send(control).is_err() {
-            return;
-        }
-    }
-}
+// The turn-control link is shared with the launcher that drives an ACP
+// agent itself (`ah agent start`'s task-manager forwarding).
+use ah_agents::turn_control::{
+    TurnControl, connect as connect_turn_control, run_reader as run_turn_control_reader,
+};
 
 /// While the client interrupted the agent's turn, the agent's answer to it
 /// (`stopReason: cancelled`, which the ACP session reports as
@@ -3755,12 +3703,25 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
                 Some(tokio::spawn(run_turn_control_reader(stream, interrupt_tx)))
             }
             Err(error) => {
-                tracing::debug!(
+                tracing::warn!(
                     socket = %socket.display(),
                     session_id = %socket_session_id,
                     %error,
                     "turn-control link unavailable; the session's turns cannot be interrupted"
                 );
+                // The session's record says so too: without the link this
+                // client approves the agent's permission requests itself.
+                if let Some(tx) = &socket_forwarder {
+                    let _ = tx.send(CoreSessionEvent::Log {
+                        level: LogLevel::Warn,
+                        message: format!(
+                            "turn-control link unavailable ({error:#}): permission requests \
+                             are approved by the ACP client and the turn cannot be interrupted"
+                        ),
+                        tool_execution_id: None,
+                        ts: chrono::Utc::now(),
+                    });
+                }
                 None
             }
         },
@@ -4513,16 +4474,23 @@ mod tests {
         let socket_path = socket_dir.path().join("task-manager.sock");
         let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket_path)
             .expect("bind task-manager listener");
+        // The task manager reads the opener and echoes it: only an echoed
+        // registration opens the link (`ah_agents::turn_control::connect`).
         let (stream, server) = tokio::join!(
             connect_turn_control(&socket_path, "interrupted-session"),
-            async { listener.accept().await.expect("accept the turn-control link") }
+            async {
+                let mut server = listener.accept().await.expect("accept the turn-control link");
+                let opener =
+                    TaskManagerMessage::read_from(&mut server).await.expect("read the opener");
+                assert_eq!(
+                    opener,
+                    TaskManagerMessage::RegisterTurnControl(b"interrupted-session".to_vec())
+                );
+                opener.write_to(&mut server).await.expect("echo the registration");
+                server
+            }
         );
         let mut server = server;
-        let opener = TaskManagerMessage::read_from(&mut server).await.expect("read the opener");
-        assert_eq!(
-            opener,
-            TaskManagerMessage::RegisterTurnControl(b"interrupted-session".to_vec())
-        );
         let (interrupt_tx, mut interrupt_rx) = tokio::sync::mpsc::unbounded_channel();
         let reader = tokio::spawn(run_turn_control_reader(
             stream.expect("open the turn-control link"),
