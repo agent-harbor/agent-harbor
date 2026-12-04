@@ -1215,8 +1215,8 @@ names (approved 2026-11-27), over the notes routes of
   focus as a link when there was one, and the transcript. A note whose
   transcription failed says "Couldn't transcribe this note" with the reason. A
   note with secrets removed says how many ("1 secret removed"). While its audio
-  is kept, a Play control plays it from the audio route; after
-  `retention_days` it says "Audio deleted after N days".
+  is kept, a Play control plays it from the audio route; once
+  `retention_days` have removed it, the note says "Audio no longer kept".
 - **Delete**, on each note, asks once ("Delete this note and its audio?") and
   removes it from the list; a failure says so on that note and keeps it.
 - **Nothing yet.** With no notes in the choice: "No unreviewed notes" (or
@@ -1227,7 +1227,7 @@ names (approved 2026-11-27), over the notes routes of
 - _Observed by:_ the page ViewModel's tests (the choice, the states, delete
   and its failure, over a stand-in notes API); Storybook stories of a list,
   an empty list, a failed transcription, a deleted audio and a phone width;
-  and Playwright on the phone profiles against a real hub, where a note
+  and Playwright on the Pixel 7 profile against a real hub, where a note
   captured at `/notes/new` is listed with its transcript and then deleted.
 
 #### Human Feedback System
