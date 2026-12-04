@@ -116,7 +116,9 @@ const settle = async () => {
   for (let i = 0; i < 12; i += 1) await Promise.resolve();
 };
 
-function mountAccount(options: { pinned?: boolean } = {}) {
+function mountAccount(
+  options: { pinned?: boolean; initialOpen?: 'cost' | 'context' | 'account' } = {},
+) {
   const sent: AccountSwitchRequest[] = [];
   const services: AccountPopupServices = {
     listAccountLimits: async () =>
@@ -148,6 +150,7 @@ function mountAccount(options: { pinned?: boolean } = {}) {
         costPopup={null}
         contextPopup={null}
         onShowRealCostChange={() => undefined}
+        {...(options.initialOpen ? { initialOpen: options.initialOpen } : {})}
         account={{
           segment: read(() => vm.segment()),
           rows: read(() => vm.rows()),
@@ -177,6 +180,18 @@ async function openPopup() {
 }
 
 describe('the runway chip and the account popup', () => {
+  // M9e, the app's fallback (`?panel=account`): the popup the page opens with is
+  // the account popup even though the runway chip arrives after the page mounts,
+  // once the account limits are read.
+  it('an account popup asked for with the page opens when the runway chip arrives', async () => {
+    mountAccount({ initialOpen: 'account' });
+    expect(screen.queryByTestId('status-chip-runway')).toBeNull();
+    await settle();
+    expect(screen.getByTestId('status-chip-runway')).toBeTruthy();
+    await settle();
+    expect(screen.getByTestId('account-popup')).toBeTruthy();
+  });
+
   it('draws the chip between the spend chips and the context chip, and opens the popup with a click', async () => {
     mountAccount();
     await settle();
