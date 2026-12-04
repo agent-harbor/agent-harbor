@@ -48,7 +48,7 @@ use std::time::Duration;
 use ah_badge_attribution::{PullRequestAttribution, RepoFingerprints, pull_request_event};
 use ah_config_types::server::{ServerAuthMode, ServerEntry};
 use ah_domain_types::telemetry_badge::{
-    BadgeOrgExclusions, BadgePullRequestAction, BadgePullRequestObservation, BadgePullRequestStatus,
+    BadgePullRequestAction, BadgePullRequestObservation, BadgePullRequestStatus,
 };
 use ah_local_db::{
     BadgeLedgerStore, BadgeObserver, CreateTaskParams, DEFAULT_TENANT_ID, SINGLE_OWNER_PRINCIPAL,
@@ -204,13 +204,11 @@ fn in_memory_config(recordings: Option<PathBuf>) -> ServerConfig {
 /// Give the local owner's ledger on `state` an opened row of the request
 /// (the server's own view of the session it received).
 async fn seed_row(state: &AppState, fingerprint: &str, head: &str) {
-    let exclusions = BadgeOrgExclusions::default();
     BadgeLedgerStore::new(state.badge_store_pool())
         .record_pull_request(
             &BadgeObserver {
                 user_id: SINGLE_OWNER_PRINCIPAL,
                 org_id: ORG,
-                exclusions: &exclusions,
             },
             &BadgePullRequestObservation {
                 session_id: "streamed-session".to_string(),

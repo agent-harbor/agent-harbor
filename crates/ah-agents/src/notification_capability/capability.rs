@@ -240,8 +240,9 @@ pub struct VerifiedStreamWatchContract {
     pub conversation: Option<ConversationRecord>,
     /// The tool the harness checks the stream-watching command's permission
     /// against, when it applies a shell tool's permission rules to it: the
-    /// launch then allows exactly the bootstrapped command under that tool's
-    /// rules (Claude Code: an exact `Bash(<command>)` allow rule).
+    /// launch then allows the bootstrapped command, alone or with further
+    /// arguments, under that tool's rules (Claude Code: a `Bash(<command>:*)`
+    /// prefix allow rule).
     pub permission_tool: Option<&'static str>,
     /// What the claim was checked against.
     pub evidence: &'static str,

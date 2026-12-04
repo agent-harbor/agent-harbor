@@ -109,8 +109,9 @@ async fn recording_redaction_policy(
 
 /// Outcome of resolving a session's recording on this server.
 enum LocalRecording {
-    /// The recording is held locally and its events were read.
-    Held(ReplayedRecording),
+    /// The recording is held locally and its events were read. Shared: the
+    /// front door's replays are cached ([`load_local_recording`]).
+    Held(std::sync::Arc<ReplayedRecording>),
     /// The server does not hold this recording (M15 executor-delegation case).
     NotHeld,
 }
@@ -193,10 +194,91 @@ fn load_recording_from_path(path: &Path) -> ServerResult<LocalRecording> {
             path.display()
         ))
     })?;
-    Ok(LocalRecording::Held(replay_recording(
+    Ok(LocalRecording::Held(std::sync::Arc::new(replay_recording(
         replay,
         RECORDING_RPC_SCROLLBACK,
-    )?))
+    )?)))
+}
+
+/// How many recorded bytes (PTY output, [`ReplayedRecording::total_bytes`])
+/// the front door's replay cache holds at most (HHP-M2 F11); a recording of
+/// more than half of it is replayed for each request and not kept, so one
+/// long recording never evicts the others or holds the RSS.
+const REPLAY_CACHE_BYTES: u64 = 256 << 20;
+
+/// One cached replay: the recording it was made from, identified by its path,
+/// length and modification time (a live recording that grew is replayed
+/// again).
+struct CachedReplay {
+    path: std::path::PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    replay: std::sync::Arc<ReplayedRecording>,
+}
+
+/// The front door's replays, most recently used last, within
+/// [`REPLAY_CACHE_BYTES`].
+static REPLAY_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::VecDeque<CachedReplay>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The paths [`load_recording_from_path_cached`] replayed, once per replay
+/// (tests: a cached replay replays nothing).
+#[cfg(test)]
+static REPLAYED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// [`load_recording_from_path`], from [`REPLAY_CACHE`] when the recording is
+/// the one replayed last time (same path, length and modification time).
+/// Blocking IO and CPU: run it on the blocking pool.
+fn load_recording_from_path_cached(path: &Path) -> ServerResult<LocalRecording> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LocalRecording::NotHeld);
+        }
+        Err(error) => {
+            return Err(ServerError::Internal(format!(
+                "failed to read recording {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    let (len, modified) = (metadata.len(), metadata.modified().ok());
+    {
+        let mut cache = REPLAY_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(position) = cache.iter().position(|cached| {
+            cached.path == path && cached.len == len && cached.modified == modified
+        }) {
+            let hit = cache.remove(position).expect("a cached replay");
+            let replay = std::sync::Arc::clone(&hit.replay);
+            cache.push_back(hit);
+            return Ok(LocalRecording::Held(replay));
+        }
+    }
+    #[cfg(test)]
+    REPLAYED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(path.to_path_buf());
+    let loaded = load_recording_from_path(path)?;
+    if let LocalRecording::Held(replay) = &loaded {
+        if replay.total_bytes <= REPLAY_CACHE_BYTES / 2 {
+            let mut cache = REPLAY_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.retain(|cached| cached.path != path);
+            cache.push_back(CachedReplay {
+                path: path.to_path_buf(),
+                len,
+                modified,
+                replay: std::sync::Arc::clone(replay),
+            });
+            while cache.iter().map(|cached| cached.replay.total_bytes).sum::<u64>()
+                > REPLAY_CACHE_BYTES
+            {
+                cache.pop_front();
+            }
+        }
+    }
+    Ok(loaded)
 }
 
 /// Scrollback held while replaying a recording for the follower RPCs: the cap
@@ -254,16 +336,22 @@ pub fn session_recording_on(
 
 /// Resolve a session's recording from the directories this server is
 /// configured with ([`session_recording_on`]).
-fn load_local_recording(state: &AppState, session_id: &str) -> ServerResult<LocalRecording> {
+/// HHP-M2 F11: the replay decodes the whole recording and runs it through a
+/// terminal emulator (seconds of CPU for a long one), so it runs on the
+/// blocking pool, and an unchanged recording is replayed once
+/// ([`load_recording_from_path_cached`]).
+async fn load_local_recording(state: &AppState, session_id: &str) -> ServerResult<LocalRecording> {
     if state.config.recordings_dir.is_none() && state.config.local_recordings_dir.is_none() {
         return Err(ServerError::NotImplemented(
             "recordings_dir not configured on this server".into(),
         ));
     }
-    match session_recording_on(state, session_id)? {
-        Some(path) => load_recording_from_path(&path),
-        None => Ok(LocalRecording::NotHeld),
-    }
+    let Some(path) = session_recording_on(state, session_id)? else {
+        return Ok(LocalRecording::NotHeld);
+    };
+    tokio::task::spawn_blocking(move || load_recording_from_path_cached(&path))
+        .await
+        .map_err(|error| ServerError::Internal(format!("replaying the recording: {error}")))?
 }
 
 /// Replay AHR events through a [`TerminalState`], recording each terminal
@@ -515,11 +603,12 @@ fn history_event(event: &AhrEvent) -> Option<RecordingHistoryEvent> {
 /// untouched.
 fn build_moment_index(
     session_id: String,
-    mut rec: ReplayedRecording,
+    rec: &ReplayedRecording,
     policy: RedactionPolicy,
 ) -> RecordingMomentIndexResponse {
+    let mut moments = rec.moments.iter().map(|(_, moment)| moment.clone()).collect::<Vec<_>>();
     if policy_redacts(policy) {
-        for (_, moment) in rec.moments.iter_mut() {
+        for moment in moments.iter_mut() {
             redact_moment_label(moment, policy);
         }
     }
@@ -528,7 +617,7 @@ fn build_moment_index(
         initial_cols: rec.initial_cols,
         initial_rows: rec.initial_rows,
         total_bytes: rec.total_bytes,
-        moments: rec.moments.into_iter().map(|(_, moment)| moment).collect(),
+        moments,
     }
 }
 
@@ -558,7 +647,7 @@ pub async fn recording_moments(
         params.get("st").map(String::as_str),
     )
     .await?;
-    let local = load_local_recording(&state, &session_id)?;
+    let local = load_local_recording(&state, &session_id).await?;
 
     if !answer_from_local_aggregate(&state, &session_id, &local).await {
         if let Some(route) = route_for_session(&state, &route_tenant, &session_id).await {
@@ -579,7 +668,7 @@ pub async fn recording_moments(
 
     match local {
         LocalRecording::Held(rec) => {
-            Ok(Json(build_moment_index(session_id, rec, policy)).into_response())
+            Ok(Json(build_moment_index(session_id, &rec, policy)).into_response())
         }
         LocalRecording::NotHeld => Err(recording_not_held(&session_id)),
     }
@@ -675,7 +764,7 @@ pub async fn recording_seek(
         params.get("st").map(String::as_str),
     )
     .await?;
-    let local = load_local_recording(&state, &session_id)?;
+    let local = load_local_recording(&state, &session_id).await?;
 
     if !answer_from_local_aggregate(&state, &session_id, &local).await {
         if let Some(route) = route_for_session(&state, &route_tenant, &session_id).await {
@@ -737,7 +826,7 @@ pub async fn recording_history(
     Query(query): Query<RecordingHistoryQuery>,
 ) -> ServerResult<Response> {
     require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
-    let local = load_local_recording(&state, &session_id)?;
+    let local = load_local_recording(&state, &session_id).await?;
 
     if !answer_from_local_aggregate(&state, &session_id, &local).await {
         if let Some(route) = route_for_session(&state, &tenant_ctx, &session_id).await {
@@ -784,7 +873,7 @@ pub fn render_moment_index_from_dir(
         // applies any external redaction on relay (see `relay_recording_body`).
         LocalRecording::Held(rec) => Ok(Some(build_moment_index(
             session_id.to_string(),
-            rec,
+            &rec,
             RedactionPolicy::None,
         ))),
         LocalRecording::NotHeld => Ok(None),
@@ -844,7 +933,7 @@ pub fn render_moment_index_from_file(
     match load_recording_from_path(recording_path)? {
         LocalRecording::Held(rec) => Ok(Some(build_moment_index(
             session_id.to_string(),
-            rec,
+            &rec,
             RedactionPolicy::None,
         ))),
         LocalRecording::NotHeld => Ok(None),
@@ -2068,6 +2157,73 @@ mod tests {
         );
     }
 
+    /// HHP-M2 F11: the recording RPCs replay an unchanged recording once:
+    /// a second load shares the first replay; a recording that changed (a
+    /// live one grew) is replayed again.
+    #[test]
+    fn an_unchanged_recording_is_replayed_once() {
+        use ah_recorder::format::{RecData, RecResize, Record};
+        use ah_recorder::writer::{AhrWriter, WriterConfig};
+        let write = |path: &Path, records: u64| {
+            let mut writer = AhrWriter::create(path, WriterConfig::default()).expect("AHR writer");
+            writer
+                .append_record(Record::Resize(RecResize::new(1, 80, 24)))
+                .expect("resize record");
+            let mut offset = 0u64;
+            for ts in 0..records {
+                let chunk = format!("line {ts}\r\n").into_bytes();
+                let len = chunk.len() as u64;
+                writer
+                    .append_record(Record::Data(RecData::new(ts + 2, offset, chunk)))
+                    .expect("data record");
+                offset += len;
+            }
+            writer.finalize().expect("finalize AHR");
+        };
+        let replays_of = |path: &Path| {
+            REPLAYED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|replayed| replayed.as_path() == path)
+                .count()
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("recording.ahr");
+        write(&path, 20);
+
+        let LocalRecording::Held(first) = load_recording_from_path_cached(&path).expect("loads")
+        else {
+            panic!("the recording is held");
+        };
+        let LocalRecording::Held(second) = load_recording_from_path_cached(&path).expect("loads")
+        else {
+            panic!("the recording is held");
+        };
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "the second load is the first replay"
+        );
+        assert_eq!(replays_of(&path), 1, "replayed once");
+
+        write(&path, 40);
+        let LocalRecording::Held(third) = load_recording_from_path_cached(&path).expect("loads")
+        else {
+            panic!("the recording is held");
+        };
+        assert!(
+            !std::sync::Arc::ptr_eq(&first, &third),
+            "a changed recording is replayed again"
+        );
+        assert!(third.total_bytes > first.total_bytes);
+        assert_eq!(replays_of(&path), 2);
+
+        assert!(matches!(
+            load_recording_from_path_cached(&dir.path().join("missing.ahr")).expect("loads"),
+            LocalRecording::NotHeld
+        ));
+    }
+
     /// TMUX-AREQ2 (`specs/Terminal-Multiplexers/tmux.md`): the moment index
     /// of a long recording answers within a fixed bound. The operator's
     /// report (2026-11-05): `GET .../recording/moments` of a long session
@@ -2103,7 +2259,7 @@ mod tests {
         let LocalRecording::Held(rec) = load_recording_from_path(&path).expect("loads") else {
             panic!("the recording is held");
         };
-        let index = build_moment_index("s".into(), rec, RedactionPolicy::None);
+        let index = build_moment_index("s".into(), &rec, RedactionPolicy::None);
         let took = started.elapsed();
         let log = write_test_log(
             "tmux-areq2-moments-cost-bounded",
