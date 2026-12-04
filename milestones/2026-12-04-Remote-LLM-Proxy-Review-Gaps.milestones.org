@@ -7,7 +7,7 @@
   :PROPERTIES:
   :next_steps: Nothing is started. Each milestone brings the remote proxy, the device relay or the daemon in line with a Remote-LLM-Proxy or Remote-Mode spec section; take them in any order, each beginning with its failing test.
   :last_updated: 2026-12-04
-  :executive_summary: Planned: gaps between the remote LLM proxy and remote-mode specs and the code (RLPG-M1 to RLPG-M5).
+  :executive_summary: Planned: gaps between the remote LLM proxy and remote-mode specs and the code (RLPG-M1 to RLPG-M6).
   :current_milestone: RLPG-M1
   :END:
 
@@ -131,3 +131,27 @@
 
 *** Outstanding Tasks
     - [ ] Write the test above first; it fails on today's code.
+
+** RLPG-M6: The Cloud Code API is an allowlist of the methods agy calls
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =CLOUD_CODE= in =llm_api_proxy::remote::path_policy= names the =/v1internal:<method>= methods agy 1.4.5 is observed to call, with that version, in place of the =/v1internal:*= namespace less =CLOUD_CODE_DENIED= ([[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]] § Remote proxy service, "Path allowlist"; [[file:../specs/Remote-LLM-Proxy-Held-Logins.md][Remote-LLM-Proxy-Held-Logins.md]] § Decisions, Q42).
+
+*** Verification
+    - test_name: an_unlisted_cloud_code_method_is_refused
+      description: A request to a Cloud Code host for /v1internal:someNewMethod, a method agy 1.4.5 does not call and the denylist does not name, is refused with remote_proxy_path_refused before any credential is looked up. Today it is forwarded. Control: /v1internal:streamGenerateContent is forwarded.
+      status: pending
+    - test_name: agy 1.4.5 real-binary session through the proxy
+      description: A real agy 1.4.5 session through the remote proxy completes a turn with no remote_proxy_path_refused, which shows the list covers what the release calls.
+      status: pending
+
+*** Key Source Files
+    - crates/llm-api-proxy/src/remote/path_policy.rs - =CLOUD_CODE=, =CLOUD_CODE_DENIED=.
+
+*** Outstanding Tasks
+    - [ ] Write the first test above; it fails on today's code.
+    - [ ] Observe the methods agy 1.4.5 calls (its bundle and a captured session) and write the list.
