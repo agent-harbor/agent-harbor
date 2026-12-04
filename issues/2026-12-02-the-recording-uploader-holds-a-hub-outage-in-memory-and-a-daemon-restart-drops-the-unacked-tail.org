@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-12-04
   :recorded: 2026-12-02
   :observed_in: code reading on =agents= (=4721a813035=), FHA-M5 (hub-ha-nixos), while classifying what a device sends its hub during a cutover
   :area: =crates/ah-server/src/uploader.rs= (=AhrUploader=), =crates/ah-server/src/recorder.rs= (=enqueue_upstream=), =crates/ah-rest-server/src/ahr_events.rs= (=events.ahr=)
@@ -72,3 +73,21 @@
   =[hub] cutover-buffer=, a visible stop past it) and documents the restart
   gap in the deployment guide ("avoid restarting device daemons during the
   cutover").
+
+* Resolution
+
+  FHA-M5's upload spool (=crates/ah-server/src/upload_spool.rs=,
+  =specs/Auto-Daemonization.md= § AHR streaming upstream, "The
+  =--remote-server= uploader"). Item 3's map is not rebuilt from
+  =events.ahr=. Instead the uploader appends each frame, exactly as it is sent
+  and under its producer sequence number, to a spool beside the recording
+  (=events.ahr.upload.<n>=) before queuing it. The =.uploaded= marker stays
+  the acknowledged boundary, and acknowledged segments are deleted. The queue
+  in memory is bounded (4096 frames or 16 MiB a session) and refills from the
+  spool. A daemon start sends every spool's unacknowledged tail, including
+  sessions whose recorder never reconnects. A torn last entry is dropped by
+  its checksum. One exception remains: a daemon under a third-party grant
+  keeps no spool, because its upload frames carry full payloads that its
+  recording keeps only as digests, so its queue stays in memory as before.
+  Tests: =crates/ah-server/tests/uploader_spool.rs= and the unit tests in
+  =upload_spool.rs=.

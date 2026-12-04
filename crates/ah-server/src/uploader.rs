@@ -30,6 +30,31 @@
 //! refusal ends the upload at once, the same visible way: that flush has a
 //! short deadline of its own, and retrying would hold a finished session's
 //! result past it (Self-Hosted-Fleet M4).
+//!
+//! The upload spool (FHA-M5, [`crate::upload_spool`]): every frame is
+//! appended to the session's spool (`<recordings>/<session>/events.ahr.upload.<n>`)
+//! before it is queued, so the queue in memory is bounded
+//! ([`SpoolConfig::max_pending_frames`], [`SpoolConfig::max_pending_bytes`]):
+//! past the bound the frames wait in the spool only and are read back, in
+//! order, as the queue drains. A daemon that starts with an unacknowledged
+//! tail in a session's spool sends it ([`AhrUploader::resume_spooled_sessions`],
+//! and whenever a session's state is first loaded), and a segment whose frames
+//! are all acknowledged is deleted. A stopped upload keeps its spool, and the
+//! upload-stopped marker names it. A session under a third-party grant has no
+//! spool: its frames carry its events in full, which that session may not keep
+//! on disk, so its queue stays in memory and is not bounded. When a spool
+//! cannot be written (a full disk, [`SpoolConfig::max_spool_bytes`]) the
+//! session's upload goes on from memory, logged at `error` once, and nothing
+//! is lost while the daemon runs, but a restart before the hub acknowledges
+//! the rest loses it. Memory stays bounded then too: while frames still wait
+//! in the spool, or the queue is at its bound, a frame the spool cannot take
+//! is dropped (the newest go, never the queued ones). Each run of drops is
+//! logged at `warn` when it starts and at `error` when it ends, with its count
+//! and first and last sequence numbers, and the running count and the dropped
+//! ranges are kept in `<events.ahr>.upload-dropped` ([`upload_dropped`]). A
+//! batch never spans a dropped number, since the hub numbers a batch's frames
+//! from its last one and refuses a batch whose events disagree; a hub that
+//! records gaps (`ah_hub_recording_seq_gaps_total`) then sees the jump.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -66,6 +91,8 @@ const DEFAULT_BATCH_SIZE: usize = 32;
 
 pub use crate::upload_refusal::{DEFAULT_CUTOVER_BUFFER, UploadStopped, upload_stopped};
 use crate::upload_refusal::{Failure, RefusalStreak, Refused, classify_failure};
+pub use crate::upload_spool::SpoolConfig;
+use crate::upload_spool::UploadSpool;
 
 /// How long a woken driver lingers before it flushes, to gather more frames
 /// (`AhrUploader::with_batch_params`). None by default: a frame queued to an
@@ -103,6 +130,20 @@ impl EncodedFrame {
 
 struct SessionUploadState {
     pending: VecDeque<EncodedFrame>,
+    /// The first frame that waits in the spool only (the queue was at its
+    /// bound, or a daemon start found an unacknowledged tail); `None` when
+    /// every unacknowledged frame is in `pending`.
+    spilled_from: Option<u64>,
+    /// The highest sequence number queued, spilled or acknowledged: a frame
+    /// at or below it is not queued again.
+    observed_through: u64,
+    /// The frames dropped because neither the spool nor the queue could take
+    /// them (see the module documentation), as recorded in
+    /// `<events.ahr>.upload-dropped`.
+    dropped: UploadDropped,
+    /// The current run of drops: its first and last sequence numbers and its
+    /// count.
+    drop_run: Option<(u64, u64, u64)>,
     acknowledged_seq: u64,
     backoff_step: usize,
     aborted: bool,
@@ -122,6 +163,96 @@ struct SessionUploadState {
     marker_path: PathBuf,
 }
 
+/// The frames of a session the uploader dropped because neither its spool
+/// nor its queue could take them: `<events.ahr>.upload-dropped`. The hub
+/// never received them.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct UploadDropped {
+    /// How many frames were dropped, in all.
+    pub dropped_frames: u64,
+    /// The dropped sequence numbers, as inclusive ranges in order.
+    pub ranges: Vec<[u64; 2]>,
+    /// More ranges were dropped than are listed ([`MAX_DROPPED_RANGES`]).
+    #[serde(default)]
+    pub ranges_truncated: bool,
+    /// When the last frame was dropped (RFC 3339).
+    #[serde(default)]
+    pub last_dropped_at: String,
+}
+
+/// The most ranges `<events.ahr>.upload-dropped` lists.
+pub const MAX_DROPPED_RANGES: usize = 256;
+
+impl UploadDropped {
+    fn add(&mut self, seq: u64) {
+        self.dropped_frames += 1;
+        if let Some(last) = self.ranges.last_mut().filter(|last| last[1] + 1 == seq) {
+            last[1] = seq;
+        } else if self.ranges.len() >= MAX_DROPPED_RANGES {
+            self.ranges_truncated = true;
+        } else {
+            self.ranges.push([seq, seq]);
+        }
+        self.last_dropped_at = chrono::Utc::now().to_rfc3339();
+    }
+}
+
+fn dropped_path_for(recordings_dir: &std::path::Path, session_id: &str) -> PathBuf {
+    let events = recordings_dir.join(session_id).join("events.ahr");
+    let mut s = events.into_os_string();
+    s.push(".upload-dropped");
+    PathBuf::from(s)
+}
+
+/// The frames of `session_id` the uploader dropped, if it dropped any
+/// (`<events.ahr>.upload-dropped`; see the module documentation).
+pub fn upload_dropped(recordings_dir: &std::path::Path, session_id: &str) -> Option<UploadDropped> {
+    if !ah_rest_server::ahr_events::is_safe_session_id_component(session_id) {
+        return None;
+    }
+    let raw = std::fs::read_to_string(dropped_path_for(recordings_dir, session_id)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Take a batch of at most `max` frames from the front of `pending`, ending
+/// before the first gap in their sequence numbers: the hub numbers a batch's
+/// frames from its last one, so one batch must hold consecutive numbers.
+fn take_batch(pending: &mut VecDeque<EncodedFrame>, max: usize) -> Vec<EncodedFrame> {
+    let mut batch: Vec<EncodedFrame> = Vec::with_capacity(max.min(pending.len()));
+    while batch.len() < max {
+        let Some(next) = pending.front() else { break };
+        if batch.last().is_some_and(|last| next.seq != last.seq + 1) {
+            break;
+        }
+        batch.push(pending.pop_front().expect("front exists"));
+    }
+    batch
+}
+
+/// A session's spool, as the uploader holds it.
+struct SessionSpool {
+    /// `None` when it could not be opened.
+    spool: Option<UploadSpool>,
+    /// An append failed: the session's frames are no longer spooled.
+    broken: bool,
+}
+
+/// The spool this process may keep: none for a session under a third-party
+/// grant, whose upload frames carry its events in full while its own
+/// recording keeps only digests (`ah_rest_server::ahr_events`, TPWI M29).
+fn default_spool() -> Option<SpoolConfig> {
+    match ah_config_types::session_trust::SessionTrustClass::from_env() {
+        ah_config_types::session_trust::SessionTrustClass::TrustedLocal(_) => {
+            Some(SpoolConfig::default())
+        }
+        ah_config_types::session_trust::SessionTrustClass::ThirdPartyNoStore(_) => None,
+    }
+}
+
+fn frames_bytes(frames: &VecDeque<EncodedFrame>) -> usize {
+    frames.iter().map(|frame| frame.record_bytes.len()).sum()
+}
+
 /// AHR upstream uploader.
 ///
 /// Cheap to clone: state is held inside `Arc<AsyncMutex<...>>`.
@@ -139,7 +270,15 @@ struct UploaderInner {
     /// task drains in FIFO order into `state[session].pending`. This is
     /// what guarantees frames sit in `pending` in producer-call order
     /// even when many tokio worker threads dispatch concurrently.
-    senders: std::sync::Mutex<HashMap<String, mpsc::UnboundedSender<EncodedFrame>>>,
+    /// Each frame goes with whether it reached the session's spool.
+    senders: std::sync::Mutex<HashMap<String, mpsc::UnboundedSender<(EncodedFrame, bool)>>>,
+    /// How sessions are spooled; `None`: not at all (a session under a
+    /// third-party grant; see the module documentation).
+    spool: Option<SpoolConfig>,
+    /// Each session's open spool.
+    spools: std::sync::Mutex<HashMap<String, SessionSpool>>,
+    /// Set by [`AhrUploader::stop`]: nothing more is queued or sent.
+    stopped: std::sync::atomic::AtomicBool,
     batch_size: usize,
     /// The linger before a flush ([`DEFAULT_BATCH_INTERVAL`]).
     batch_interval: Duration,
@@ -194,6 +333,9 @@ impl AhrUploader {
                 recordings_dir,
                 state: AsyncMutex::new(HashMap::new()),
                 senders: std::sync::Mutex::new(HashMap::new()),
+                spool: default_spool(),
+                spools: std::sync::Mutex::new(HashMap::new()),
+                stopped: std::sync::atomic::AtomicBool::new(false),
                 batch_size: DEFAULT_BATCH_SIZE,
                 batch_interval: DEFAULT_BATCH_INTERVAL,
                 cutover_buffer: DEFAULT_CUTOVER_BUFFER,
@@ -207,6 +349,16 @@ impl AhrUploader {
     pub fn with_cutover_buffer(mut self, window: Duration) -> Self {
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
             inner.cutover_buffer = window;
+        }
+        self
+    }
+
+    /// How sessions are spooled and bounded in memory; `None` keeps every
+    /// session's queue in memory only, unbounded, as for a session under a
+    /// third-party grant (the default is chosen by [`default_spool`]).
+    pub fn with_spool(mut self, spool: Option<SpoolConfig>) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.spool = spool;
         }
         self
     }
@@ -231,19 +383,346 @@ impl AhrUploader {
     /// in the same order producers called `enqueue` — even under a
     /// multi-threaded tokio runtime.
     pub fn enqueue(&self, session_id: &str, frame: EncodedFrame) {
+        if self.inner.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         let mut senders = match self.inner.senders.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
         let tx = senders.entry(session_id.to_string()).or_insert_with(|| {
-            let (tx, rx) = mpsc::unbounded_channel::<EncodedFrame>();
+            let (tx, rx) = mpsc::unbounded_channel::<(EncodedFrame, bool)>();
             self.spawn_ingest(session_id.to_string(), rx);
             tx
         });
+        // Spooled under the same lock as the send, so the spool holds the
+        // frames in the order the channel does.
+        let spooled = self.spool_frame(session_id, &frame);
         // Unbounded channel: send is non-blocking; only fails if the
         // ingest task has dropped its receiver, which we treat as
         // "session aborted" — silently drop.
-        let _ = tx.send(frame);
+        let _ = tx.send((frame, spooled));
+    }
+
+    /// Run `f` on `session_id`'s spool, opening it first if need be; `None`
+    /// when sessions are not spooled or this one's spool cannot be used.
+    fn with_session_spool<R>(
+        &self,
+        session_id: &str,
+        f: impl FnOnce(&mut UploadSpool, &SpoolConfig) -> R,
+    ) -> Option<R> {
+        let config = self.inner.spool.as_ref()?;
+        if !ah_rest_server::ahr_events::is_safe_session_id_component(session_id) {
+            return None;
+        }
+        let mut spools = match self.inner.spools.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let slot = spools.entry(session_id.to_string()).or_insert_with(|| {
+            let dir = self.inner.recordings_dir.join(session_id);
+            match UploadSpool::open(&dir, config) {
+                Ok(spool) => SessionSpool {
+                    spool: Some(spool),
+                    broken: false,
+                },
+                Err(err) => {
+                    tracing::error!(
+                        session_id,
+                        error = %err,
+                        "uploader: the session's upload spool cannot be opened; its upload goes on from memory"
+                    );
+                    SessionSpool {
+                        spool: None,
+                        broken: true,
+                    }
+                }
+            }
+        });
+        let spool = slot.spool.as_mut()?;
+        Some(f(spool, config))
+    }
+
+    /// Append `frame` to the session's spool. False when it is not spooled:
+    /// sessions are not spooled, or the spool cannot be written (logged at
+    /// `error` once per session; see the module documentation).
+    fn spool_frame(&self, session_id: &str, frame: &EncodedFrame) -> bool {
+        let broken = {
+            let spools = match self.inner.spools.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            spools.get(session_id).is_some_and(|slot| slot.broken)
+        };
+        if broken {
+            return false;
+        }
+        let appended = self.with_session_spool(session_id, |spool, config| {
+            (spool.append(frame, config), spool.total_bytes())
+        });
+        match appended {
+            None => false,
+            Some((Ok(passed), total_bytes)) => {
+                if let Some(passed) = passed {
+                    warn!(
+                        session_id,
+                        spool_bytes = total_bytes,
+                        passed_bytes = passed,
+                        "uploader: the session's upload spool keeps growing while the hub does not acknowledge it"
+                    );
+                }
+                true
+            }
+            Some((Err(err), total_bytes)) => {
+                tracing::error!(
+                    session_id,
+                    spool_bytes = total_bytes,
+                    error = %err,
+                    "uploader: the session's upload spool cannot be written; its upload goes on from memory, and a daemon restart before the hub acknowledges it loses the frames not yet sent"
+                );
+                let mut spools = match self.inner.spools.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if let Some(slot) = spools.get_mut(session_id) {
+                    slot.broken = true;
+                }
+                false
+            }
+        }
+    }
+
+    /// A session's state as it is first loaded: the acknowledged boundary
+    /// from the `.uploaded` marker, and, when the spool held frames past it
+    /// when this process opened it (a tail an earlier daemon did not get
+    /// acknowledged), those frames to be read back from the spool. Frames
+    /// this process appended before the state was loaded (`enqueue` spools
+    /// synchronously, the ingest loads the state later) are not a tail: their
+    /// messages are on their way to the ingest.
+    fn new_session_state(&self, session_id: &str) -> SessionUploadState {
+        let marker_path = marker_path_for(&self.inner.recordings_dir, session_id);
+        let acked = read_marker(&marker_path).unwrap_or(0);
+        let spool_last = self
+            .with_session_spool(session_id, |spool, _| spool.last_seq_at_open())
+            .flatten()
+            .filter(|last| *last > acked);
+        if let Some(last) = spool_last {
+            info!(
+                session_id,
+                acknowledged_seq = acked,
+                spooled_through = last,
+                "uploader: the spool holds frames the hub has not acknowledged; sending them"
+            );
+        }
+        SessionUploadState {
+            pending: VecDeque::new(),
+            spilled_from: spool_last.map(|_| acked + 1),
+            observed_through: spool_last.unwrap_or(acked).max(acked),
+            dropped: upload_dropped(&self.inner.recordings_dir, session_id).unwrap_or_default(),
+            drop_run: None,
+            acknowledged_seq: acked,
+            backoff_step: 0,
+            aborted: false,
+            refusal: RefusalStreak::default(),
+            resumed: false,
+            upload_task: None,
+            wake: Arc::new(tokio::sync::Notify::new()),
+            marker_path,
+        }
+    }
+
+    /// Whether the session's queue is at its memory bound.
+    fn at_bound(&self, entry: &SessionUploadState) -> bool {
+        self.inner.spool.as_ref().is_some_and(|config| {
+            entry.pending.len() >= config.max_pending_frames
+                || frames_bytes(&entry.pending) >= config.max_pending_bytes
+        })
+    }
+
+    /// Read spilled frames back from the spool into the queue, up to the
+    /// bound, once the queue has drained below half of it.
+    fn refill(&self, session_id: &str, entry: &mut SessionUploadState) {
+        let Some(from) = entry.spilled_from else {
+            return;
+        };
+        let (max_frames, max_bytes) = match &self.inner.spool {
+            Some(config) => {
+                let bytes = frames_bytes(&entry.pending);
+                if entry.pending.len() * 2 > config.max_pending_frames
+                    || bytes * 2 > config.max_pending_bytes
+                {
+                    return;
+                }
+                (
+                    config.max_pending_frames - entry.pending.len(),
+                    config.max_pending_bytes - bytes,
+                )
+            }
+            None => (usize::MAX, usize::MAX),
+        };
+        let read = self.with_session_spool(session_id, |spool, _| {
+            spool.read_from(from, max_frames, max_bytes)
+        });
+        match read {
+            Some(Ok((frames, reached_end))) => {
+                let mut next = from;
+                for frame in frames {
+                    next = frame.seq + 1;
+                    entry.observed_through = entry.observed_through.max(frame.seq);
+                    if frame.seq > entry.acknowledged_seq {
+                        entry.pending.push_back(frame);
+                    }
+                }
+                entry.spilled_from = (!reached_end).then_some(next);
+            }
+            Some(Err(err)) => {
+                warn!(
+                    session_id,
+                    error = %err,
+                    "uploader: the session's upload spool cannot be read; trying again"
+                );
+            }
+            None => {
+                // The spool went away (sessions are no longer spooled): what
+                // it held cannot be read back.
+                tracing::error!(
+                    session_id,
+                    spilled_from = from,
+                    "uploader: the session's spooled frames cannot be read back"
+                );
+                entry.spilled_from = None;
+            }
+        }
+    }
+
+    /// Delete the spool segments the hub has acknowledged in full.
+    fn acknowledge_spool(&self, session_id: &str, acked: u64) {
+        if let Some(Err(err)) =
+            self.with_session_spool(session_id, |spool, _| spool.acknowledge(acked))
+        {
+            warn!(session_id, error = %err, "uploader: cannot delete acknowledged spool segments");
+        }
+    }
+
+    /// Drop `seq`, the newest frame, which neither the spool nor the queue
+    /// can take (see the module documentation).
+    fn drop_frame(&self, session_id: &str, entry: &mut SessionUploadState, seq: u64) {
+        entry.dropped.add(seq);
+        let run = entry.drop_run.get_or_insert((seq, seq, 0));
+        run.1 = seq;
+        run.2 += 1;
+        if run.2 == 1 {
+            warn!(
+                session_id,
+                first_dropped_seq = seq,
+                "uploader: the spool is full and the upload queue at its bound; dropping the newest frames until the queue drains"
+            );
+        }
+        // The marker is kept current without a write per frame.
+        if run.2 == 1 || run.2.is_multiple_of(256) {
+            self.write_dropped(session_id, &entry.dropped);
+        }
+    }
+
+    /// A frame was queued again: end the current run of drops, if one is
+    /// running, with its error log and the marker brought up to date.
+    fn end_drop_run(&self, session_id: &str, entry: &mut SessionUploadState) {
+        let Some((first, last, count)) = entry.drop_run.take() else {
+            return;
+        };
+        tracing::error!(
+            session_id,
+            dropped_frames = count,
+            first_dropped_seq = first,
+            last_dropped_seq = last,
+            dropped_in_all = entry.dropped.dropped_frames,
+            "uploader: frames were dropped: the spool was full and the upload queue at its bound; the hub never receives them"
+        );
+        self.write_dropped(session_id, &entry.dropped);
+    }
+
+    fn write_dropped(&self, session_id: &str, dropped: &UploadDropped) {
+        let path = dropped_path_for(&self.inner.recordings_dir, session_id);
+        if let Err(err) = crate::upload_refusal::write_json_atomic(&path, dropped) {
+            warn!(session_id, error = %err, "uploader: cannot write the .upload-dropped marker");
+        }
+    }
+
+    /// Load every session whose spool holds frames the hub has not
+    /// acknowledged, and start sending them: a daemon's start, so a session
+    /// that ended while the hub was away is sent although its recorder never
+    /// reconnects. Returns how many sessions it found.
+    pub async fn resume_spooled_sessions(&self) -> usize {
+        if self.inner.spool.is_none() {
+            return 0;
+        }
+        let dir = self.inner.recordings_dir.clone();
+        let sessions = tokio::task::spawn_blocking(move || -> Vec<String> {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                return Vec::new();
+            };
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| UploadSpool::exists_in(&entry.path()))
+                .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+                .filter(|name| ah_rest_server::ahr_events::is_safe_session_id_component(name))
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+        let mut resumed = 0;
+        for session_id in sessions {
+            if self.load_and_drive(&session_id).await {
+                resumed += 1;
+            }
+        }
+        if resumed > 0 {
+            info!(
+                sessions = resumed,
+                "uploader: sending the spooled tails of sessions an earlier daemon left"
+            );
+        }
+        resumed
+    }
+
+    /// Load `session_id`'s state if it is not loaded, and start its driver
+    /// when it has frames to send. True when it has.
+    async fn load_and_drive(&self, session_id: &str) -> bool {
+        let mut guard = self.inner.state.lock().await;
+        let entry = guard
+            .entry(session_id.to_string())
+            .or_insert_with(|| self.new_session_state(session_id));
+        let owes = !entry.aborted && (entry.spilled_from.is_some() || !entry.pending.is_empty());
+        if owes {
+            if entry.upload_task.is_none() {
+                let driver = self.spawn_driver(session_id.to_string(), Arc::clone(&entry.wake));
+                entry.upload_task = Some(driver);
+            }
+            entry.wake.notify_one();
+        }
+        owes
+    }
+
+    /// Stop every session's driver and ingest, as a daemon that exits does:
+    /// what is not acknowledged stays in the spool for the next daemon.
+    pub async fn stop(&self) {
+        self.inner.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        match self.inner.senders.lock() {
+            Ok(mut senders) => senders.clear(),
+            Err(poisoned) => poisoned.into_inner().clear(),
+        }
+        let mut guard = self.inner.state.lock().await;
+        for entry in guard.values_mut() {
+            if let Some(task) = entry.upload_task.take() {
+                task.abort();
+            }
+        }
+        guard.clear();
+        drop(guard);
+        match self.inner.spools.lock() {
+            Ok(mut spools) => spools.clear(),
+            Err(poisoned) => poisoned.into_inner().clear(),
+        }
     }
 
     /// Spawn the per-session driver task. Each iteration waits for frames
@@ -256,6 +735,9 @@ impl AhrUploader {
         let this = self.clone();
         tokio::spawn(async move {
             loop {
+                if this.inner.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
                 if !this.has_pending(&session_id).await {
                     wake.notified().await;
                     continue;
@@ -274,14 +756,20 @@ impl AhrUploader {
     /// Whether `session_id` has frames waiting to be sent.
     async fn has_pending(&self, session_id: &str) -> bool {
         let guard = self.inner.state.lock().await;
-        guard.get(session_id).is_some_and(|entry| !entry.pending.is_empty())
+        guard
+            .get(session_id)
+            .is_some_and(|entry| !entry.pending.is_empty() || entry.spilled_from.is_some())
     }
 
     /// Spawn the per-session ingest task that drains the producer
     /// channel into `state[session].pending`. Lazily initializes the
     /// state row on the first received frame and spawns the upload
     /// driver. Exits when the channel closes.
-    fn spawn_ingest(&self, session_id: String, mut rx: mpsc::UnboundedReceiver<EncodedFrame>) {
+    fn spawn_ingest(
+        &self,
+        session_id: String,
+        mut rx: mpsc::UnboundedReceiver<(EncodedFrame, bool)>,
+    ) {
         let this = self.clone();
         tokio::spawn(async move {
             while let Some(first) = rx.recv().await {
@@ -290,30 +778,38 @@ impl AhrUploader {
                 while let Ok(more) = rx.try_recv() {
                     batch.push(more);
                 }
+                if this.inner.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
                 let mut guard = this.inner.state.lock().await;
-                let entry = guard.entry(session_id.clone()).or_insert_with(|| {
-                    let marker_path = marker_path_for(&this.inner.recordings_dir, &session_id);
-                    let acked = read_marker(&marker_path).unwrap_or(0);
-                    SessionUploadState {
-                        pending: VecDeque::new(),
-                        acknowledged_seq: acked,
-                        backoff_step: 0,
-                        aborted: false,
-                        refusal: RefusalStreak::default(),
-                        resumed: false,
-                        upload_task: None,
-                        wake: Arc::new(tokio::sync::Notify::new()),
-                        marker_path,
-                    }
-                });
+                let entry = guard
+                    .entry(session_id.clone())
+                    .or_insert_with(|| this.new_session_state(&session_id));
                 if entry.aborted {
                     continue;
                 }
-                for frame in batch {
-                    if frame.seq <= entry.acknowledged_seq {
+                for (frame, spooled) in batch {
+                    // Already queued (a refill read it from the spool before
+                    // its message arrived), spilled, or acknowledged.
+                    if frame.seq <= entry.observed_through.max(entry.acknowledged_seq) {
                         continue;
                     }
-                    entry.pending.push_back(frame);
+                    entry.observed_through = frame.seq;
+                    let full = entry.spilled_from.is_some() || this.at_bound(entry);
+                    if !spooled && this.inner.spool.is_some() && full {
+                        // Neither the spool nor the queue can take it, and it
+                        // may not go ahead of the frames waiting in the spool:
+                        // the newest frame is dropped, visibly.
+                        this.drop_frame(&session_id, entry, frame.seq);
+                    } else if spooled && full {
+                        // Past the bound: it waits in the spool, behind the
+                        // frames already waiting there.
+                        entry.spilled_from.get_or_insert(frame.seq);
+                        this.end_drop_run(&session_id, entry);
+                    } else {
+                        this.end_drop_run(&session_id, entry);
+                        entry.pending.push_back(frame);
+                    }
                 }
                 if entry.upload_task.is_none() {
                     let driver = this.spawn_driver(session_id.clone(), Arc::clone(&entry.wake));
@@ -337,7 +833,15 @@ impl AhrUploader {
             if entry.aborted {
                 return false;
             }
+            self.refill(session_id, entry);
             if entry.pending.is_empty() {
+                // Frames wait in a spool that could not be read just now: try
+                // again in a while rather than at once.
+                let unreadable = entry.spilled_from.is_some();
+                drop(guard);
+                if unreadable {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
                 return true;
             }
             // Apply backoff if previous attempt failed.
@@ -347,12 +851,7 @@ impl AhrUploader {
             if take_n == 0 {
                 take_n = entry.pending.len();
             }
-            let mut batch = Vec::with_capacity(take_n);
-            for _ in 0..take_n {
-                if let Some(f) = entry.pending.pop_front() {
-                    batch.push(f);
-                }
-            }
+            let batch = take_batch(&mut entry.pending, take_n);
             (Some(batch), Some(sleep_ms))
         };
 
@@ -411,6 +910,7 @@ impl AhrUploader {
                             warn!(session_id, error = %e, "uploader: failed to remove the .upload-stopped marker");
                         }
                     }
+                    self.acknowledge_spool(session_id, acked);
                 }
                 true
             }
@@ -473,9 +973,13 @@ impl AhrUploader {
                             session_id,
                             status,
                             reason = %reason,
-                            "uploader: the session's upload has stopped; its frames stay in events.ahr"
+                            "uploader: the session's upload has stopped; its frames stay in events.ahr and its upload spool"
                         );
-                        let marker = UploadStopped::now(status, reason, entry.acknowledged_seq);
+                        let mut marker = UploadStopped::now(status, reason, entry.acknowledged_seq);
+                        let session_dir = self.inner.recordings_dir.join(session_id);
+                        if UploadSpool::exists_in(&session_dir) {
+                            marker.spool = Some(UploadSpool::location(&session_dir));
+                        }
                         if let Err(e) = crate::upload_refusal::write_upload_stopped(
                             &self.inner.recordings_dir,
                             session_id,
@@ -485,6 +989,8 @@ impl AhrUploader {
                         }
                         entry.aborted = true;
                         entry.pending.clear();
+                        // The spool keeps them, for the next daemon.
+                        entry.spilled_from = None;
                         return false;
                     }
                     entry.backoff_step = (entry.backoff_step + 1).min(BACKOFF_LADDER.len() - 1);
@@ -510,7 +1016,9 @@ impl AhrUploader {
                 let guard = self.inner.state.lock().await;
                 guard
                     .iter()
-                    .filter(|(_, s)| !s.aborted && !s.pending.is_empty())
+                    .filter(|(_, s)| {
+                        !s.aborted && (!s.pending.is_empty() || s.spilled_from.is_some())
+                    })
                     .map(|(k, _)| k.clone())
                     .collect()
             };
@@ -590,7 +1098,8 @@ impl AhrUploader {
                 .back()
                 .map(|f| f.seq)
                 .unwrap_or(entry.acknowledged_seq)
-                .max(entry.acknowledged_seq);
+                .max(entry.acknowledged_seq)
+                .max(entry.observed_through);
             target_seq.unwrap_or(0).max(observed)
         };
 
@@ -653,6 +1162,7 @@ impl AhrUploader {
                      was aborted by a terminal server error"
                 );
             }
+            self.refill(session_id, entry);
             if entry.pending.is_empty() {
                 return Ok(false);
             }
@@ -661,13 +1171,7 @@ impl AhrUploader {
             } else {
                 self.inner.batch_size.min(entry.pending.len())
             };
-            let mut batch = Vec::with_capacity(take_n);
-            for _ in 0..take_n {
-                if let Some(f) = entry.pending.pop_front() {
-                    batch.push(f);
-                }
-            }
-            batch
+            take_batch(&mut entry.pending, take_n)
         };
 
         let last_seq = batch.last().map(|f| f.seq).unwrap_or(0);
@@ -695,6 +1199,7 @@ impl AhrUploader {
                 if let Err(e) = write_marker_atomic(&marker, acked) {
                     warn!(session_id, error = %e, "uploader: failed to write .uploaded marker");
                 }
+                self.acknowledge_spool(session_id, acked);
                 Ok(true)
             }
             Err(err) => {
@@ -710,6 +1215,7 @@ impl AhrUploader {
                 ) {
                     entry.aborted = true;
                     entry.pending.clear();
+                    entry.spilled_from = None;
                     anyhow::bail!(
                         "switch-os flush cannot complete: upstream upload for session {session_id} \
                          hit a terminal server error: {err}"
@@ -762,6 +1268,7 @@ impl AhrUploader {
                     .map(|frame| frame.seq)
                     .unwrap_or(s.acknowledged_seq)
                     .max(s.acknowledged_seq)
+                    .max(s.observed_through)
             })
             .unwrap_or(0)
     }
@@ -869,26 +1376,16 @@ pub fn server_holds_session(recordings_dir: &std::path::Path, session_id: &str) 
 /// on-disk `.uploaded` marker. The producer side calls this when
 /// adopting a partially-uploaded session after daemon restart.
 pub async fn ensure_session_loaded(uploader: &AhrUploader, session_id: &str) {
-    let mut guard = uploader.inner.state.lock().await;
-    if guard.contains_key(session_id) {
-        return;
+    {
+        let guard = uploader.inner.state.lock().await;
+        if guard.contains_key(session_id) {
+            return;
+        }
     }
-    let marker_path = marker_path_for(&uploader.inner.recordings_dir, session_id);
-    let acked = read_marker(&marker_path).unwrap_or(0);
-    guard.insert(
-        session_id.to_string(),
-        SessionUploadState {
-            pending: VecDeque::new(),
-            acknowledged_seq: acked,
-            backoff_step: 0,
-            aborted: false,
-            refusal: RefusalStreak::default(),
-            resumed: false,
-            upload_task: None,
-            wake: Arc::new(tokio::sync::Notify::new()),
-            marker_path,
-        },
-    );
+    // Loads the acknowledged boundary, and starts sending what the spool
+    // holds past it.
+    uploader.load_and_drive(session_id).await;
+    let acked = uploader.acknowledged_seq(session_id).await;
     if acked > 0 {
         info!(
             session_id,
@@ -939,6 +1436,36 @@ mod tests {
         let len2 = u32::from_le_bytes(body.frames[after_first..after_first + 4].try_into().unwrap())
             as usize;
         assert_eq!(len2, f2.record_bytes.len());
+    }
+
+    #[test]
+    fn a_batch_never_spans_a_gap_in_the_sequence_numbers() {
+        let frame = |seq: u64| EncodedFrame {
+            seq,
+            record_bytes: Vec::new(),
+        };
+        let mut pending: VecDeque<EncodedFrame> = [5, 6, 7, 10, 11, 13].map(frame).into();
+        let seqs = |batch: Vec<EncodedFrame>| batch.iter().map(|f| f.seq).collect::<Vec<_>>();
+        assert_eq!(seqs(take_batch(&mut pending, 32)), vec![5, 6, 7]);
+        assert_eq!(seqs(take_batch(&mut pending, 1)), vec![10]);
+        assert_eq!(seqs(take_batch(&mut pending, 32)), vec![11]);
+        assert_eq!(seqs(take_batch(&mut pending, 32)), vec![13]);
+        assert!(take_batch(&mut pending, 32).is_empty());
+    }
+
+    #[test]
+    fn the_dropped_marker_merges_consecutive_numbers_and_caps_its_ranges() {
+        let mut dropped = UploadDropped::default();
+        for seq in [3, 4, 5, 9, 10] {
+            dropped.add(seq);
+        }
+        assert_eq!(dropped.dropped_frames, 5);
+        assert_eq!(dropped.ranges, vec![[3, 5], [9, 10]]);
+        for seq in (100..).step_by(2).take(MAX_DROPPED_RANGES) {
+            dropped.add(seq);
+        }
+        assert_eq!(dropped.ranges.len(), MAX_DROPPED_RANGES);
+        assert!(dropped.ranges_truncated);
     }
 
     #[test]

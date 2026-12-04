@@ -2224,6 +2224,55 @@ AD-AREQ5):
    last acknowledged offset, after any registration still owed
    (step 0).
 
+**The `--remote-server` uploader** (FHA-M5). A daemon started with an
+explicit `--remote-server` (an ACP client given a remote server, an enrolled
+executor) also uploads each session through an uploader of its own, which
+numbers records by the producer's sequence number and sends records
+`events.ahr` does not hold in that form (a repeated checkpoint report is
+uploaded but not written; a session under a third-party grant keeps only a
+digest of each event). It cannot resume from `events.ahr`, so it keeps an
+**upload spool** beside the recording
+(`recordings_dir/{session_id}/events.ahr.upload.<n>`): each record is
+appended there, exactly as it will be sent and with a checksum, before it is
+queued.
+
+1. The queue in memory holds at most 4096 records or 16 MiB per session;
+   past that the records wait in the spool only and are read back, in
+   order, as the queue drains. A spool that passes 256 MiB is logged at
+   `warn`, and again at each further 256 MiB; nothing is dropped.
+2. Upon acknowledgement the `.uploaded` marker holds the highest
+   acknowledged sequence number, and the spool's segments that hold only
+   acknowledged records are deleted.
+3. On daemon start the uploader finds every session whose spool holds
+   records past its `.uploaded` marker and sends them, so a session whose
+   recorder never reconnects is sent too. A record cut short by a crash
+   during its write fails its length or checksum: it is dropped with what
+   follows it in that segment, and the producer, which never saw it
+   acknowledged, sends it again.
+4. A refusal that stops the session's upload (step 2's rules, with this
+   uploader's own: a `401` past the window stops it too) keeps the spool,
+   and the `<events.ahr>.upload-stopped` marker names it; the next daemon
+   start sends what it holds.
+5. A spool that cannot be written (a full disk) is logged at `error` once,
+   and the session's upload goes on from memory, so nothing is lost while
+   the daemon runs, but a restart before the hub acknowledges the rest loses
+   those records. The queue keeps its bound: while records still wait in the
+   spool, or the queue is full, a record the spool cannot take is dropped.
+   The newest records go, never the queued or spooled ones. Each run of drops
+   is logged at `warn` when it begins and at `error` when it ends, with its
+   count and its first and last sequence numbers, and the running count and
+   the dropped ranges are kept in `<events.ahr>.upload-dropped`. No upload
+   batch spans a dropped number, because the server numbers a batch's records
+   from its last one and refuses a batch whose events disagree; a server that
+   records gaps ([REST-Service/API.md](REST-Service/API.md), recording append)
+   counts the jump. An older server takes the jump without recording it, and
+   only the device's marker and log show the drop; an older daemon never
+   drops, so a newer server sees no gaps from it.
+6. A daemon under a third-party grant keeps no spool: the uploaded records
+   carry the session's events in full, which its recording keeps only as
+   digests. Its queue stays in memory, unbounded, and a restart during an
+   outage loses its unacknowledged tail.
+
 **Logged events of the daemon's startup and connections.** Why a server
 lists fewer sessions than its machines run must be answerable from the
 logs alone ([Logging-Guidelines.md](Logging-Guidelines.md)). Each event

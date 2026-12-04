@@ -45,6 +45,7 @@ pub mod supervised_launch;
 pub mod test_support;
 pub mod upgrade_frames;
 pub mod upload_refusal;
+pub mod upload_spool;
 pub mod uploader;
 pub mod upstream;
 pub mod vault_sync;

@@ -134,6 +134,11 @@ pub struct UploadStopped {
     /// for the `--remote-server` uploader.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
+    /// Where the `--remote-server` uploader's spool keeps the frames the hub
+    /// has not acknowledged (`<recordings>/<session>/events.ahr.upload.*`;
+    /// `crate::upload_spool`), when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spool: Option<String>,
 }
 
 impl UploadStopped {
@@ -145,6 +150,7 @@ impl UploadStopped {
             stopped_at: chrono::Utc::now().to_rfc3339(),
             acknowledged_seq,
             server: None,
+            spool: None,
         }
     }
 }

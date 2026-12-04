@@ -4165,6 +4165,14 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             );
         }
         shutdown_uploader = uploader.clone();
+        // FHA-M5: send what an earlier daemon's uploader spooled and the hub
+        // has not acknowledged, including sessions whose recorder will not
+        // reconnect (ah_server::upload_spool).
+        if let Some(uploader) = uploader.clone() {
+            tokio::spawn(async move {
+                uploader.resume_spooled_sessions().await;
+            });
+        }
         // Where the upload state of each session is kept, for the marks of the
         // sessions a server has not accepted yet (below).
         let upstream_recordings_dir = recordings_dir.clone();
