@@ -1739,8 +1739,8 @@ the last, lowest-priority entry — it is never implicit.
 [§ CA trust and key custody](#-ca-trust-and-key-custody) already describes,
 unchanged: [`remote::state::CaStateDir`] generates, loads, checks and
 rotates it exactly as the fleet or device CA, through the same `CaKeyStore`
-trait (the OS secret store, the systemd credential, or the key-file
-fallback), keyed by its own SHA-256 fingerprint like any other CA under
+trait (the OS secret store or the key-file fallback; the systemd credential
+is the fleet CA's alone, Q62), keyed by its own SHA-256 fingerprint like any other CA under
 service `agent-harbor.llm-proxy-ca` — there is no second, parallel secret
 scheme. The one addition is
 [`CaStateDir::with_scoped_hosts`](../crates/llm-api-proxy/src/remote/state.rs):
