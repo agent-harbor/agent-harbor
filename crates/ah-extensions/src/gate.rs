@@ -35,6 +35,14 @@ pub const MAX_GATE_ROUTES: usize = 2_000;
 pub const MAX_GATE_COMMANDS: usize = 500;
 /// Rule 7: the most wrapped-tool entries.
 pub const MAX_GATE_MCP_TOOLS: usize = 500;
+/// Rule 7: the most `[[gate_graphql]]` tables (one per GraphQL endpoint).
+pub const MAX_GATE_GRAPHQL: usize = 50;
+/// Rule 7: the most root fields one `[[gate_graphql]]` table may map.
+pub const MAX_GATE_GRAPHQL_FIELDS: usize = 500;
+/// Rule 7: the most persisted queries one `[[gate_graphql]]` table may list.
+pub const MAX_GATE_PERSISTED: usize = 2_000;
+/// Rule 7: the most `[[gate_batches]]` tables (one per batch endpoint).
+pub const MAX_GATE_BATCHES: usize = 50;
 /// The most items a batch endpoint may carry in one request.
 pub const MAX_BATCH_ITEMS: u32 = 100;
 
@@ -587,6 +595,8 @@ impl ExtensionManifest {
                 self.gate_mcp_tools.len(),
                 MAX_GATE_MCP_TOOLS,
             ),
+            ("gate_graphql", self.gate_graphql.len(), MAX_GATE_GRAPHQL),
+            ("gate_batches", self.gate_batches.len(), MAX_GATE_BATCHES),
         ] {
             if count > max {
                 return fail(format!(
@@ -628,6 +638,21 @@ impl ExtensionManifest {
         }
         for (i, graphql) in self.gate_graphql.iter().enumerate() {
             check_host("gate_graphql", i, &graphql.host)?;
+            for (what, count, max) in [
+                ("fields", graphql.fields.len(), MAX_GATE_GRAPHQL_FIELDS),
+                (
+                    "persisted queries",
+                    graphql.persisted.len(),
+                    MAX_GATE_PERSISTED,
+                ),
+            ] {
+                if count > max {
+                    return fail(format!(
+                        "gate_graphql[{i}] lists {count} {what}, at most {max} are allowed so \
+                         matching cost stays bounded"
+                    ));
+                }
+            }
             if let Err(reason) = parse_path(&graphql.path) {
                 return fail(format!(
                     "gate_graphql[{i}] path '{}' {reason}",
@@ -665,6 +690,23 @@ impl ExtensionManifest {
             check_host("gate_batches", i, &batch.host)?;
             if let Err(reason) = parse_path(&batch.path) {
                 return fail(format!("gate_batches[{i}] path '{}' {reason}", batch.path));
+            }
+            if !batch.items.starts_with('$') {
+                return fail(format!(
+                    "gate_batches[{i}] items '{}' is not a JSONPath (it starts with '$')",
+                    batch.items
+                ));
+            }
+            for (member, pointer) in [
+                ("method", &batch.item_route.method),
+                ("path", &batch.item_route.path),
+                ("body", &batch.item_route.body),
+            ] {
+                if let Err(reason) = check_json_pointer(pointer) {
+                    return fail(format!(
+                        "gate_batches[{i}] item_route.{member} '{pointer}' {reason}"
+                    ));
+                }
             }
             if batch.max_items == 0 || batch.max_items > MAX_BATCH_ITEMS {
                 return fail(format!(
@@ -940,6 +982,22 @@ impl ExtensionManifest {
                     route.operation
                 ));
             }
+            for selector in &route.body_match {
+                if let Err(reason) = check_json_pointer(&selector.pointer) {
+                    return fail(format!(
+                        "gate_routes[{i}] ({}) body_match pointer '{}' {reason}",
+                        route.path, selector.pointer
+                    ));
+                }
+            }
+            if let Some(pointer) = &route.failure_when {
+                if let Err(reason) = check_json_pointer(pointer) {
+                    return fail(format!(
+                        "gate_routes[{i}] ({}) failure_when '{pointer}' {reason}",
+                        route.path
+                    ));
+                }
+            }
             if !route.body_match.is_empty()
                 && matches!(route.body_format, BodyFormat::Multipart | BodyFormat::None)
             {
@@ -1156,4 +1214,14 @@ fn check_template_syntax(template: &str) -> Result<(), String> {
         rest = &after[end + 1..];
     }
     Ok(())
+}
+
+/// Whether `pointer` is a JSON pointer ([RFC 6901](https://www.rfc-editor.org/rfc/rfc6901)):
+/// empty (the whole document) or starting with `/`.
+fn check_json_pointer(pointer: &str) -> Result<(), String> {
+    if pointer.is_empty() || pointer.starts_with('/') {
+        Ok(())
+    } else {
+        Err("is not a JSON pointer (it starts with '/')".to_string())
+    }
 }
