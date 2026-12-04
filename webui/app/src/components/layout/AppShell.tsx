@@ -18,7 +18,16 @@
  */
 
 import { useNavigate } from '@solidjs/router';
-import { createEffect, createSignal, on, onCleanup, Show, untrack, type JSX } from 'solid-js';
+import {
+  createEffect,
+  createSignal,
+  on,
+  onCleanup,
+  Show,
+  untrack,
+  type Accessor,
+  type JSX,
+} from 'solid-js';
 
 import {
   NO_SIDE_PANEL_REASON,
@@ -52,7 +61,13 @@ import { RingToast } from '../calls/RingToast';
 import { ActiveCall } from '../calls/ActiveCall';
 import { createLiveCallsServices } from '../calls/live-services';
 import type { AnsweredCallServices } from '../../lib/voice/calls/answered';
-import { createRingsVM, type AnsweredCall, type CallsServices } from '../../lib/voice/calls/rings';
+import {
+  createRingsVM,
+  stillRinging,
+  type AnsweredCall,
+  type CallsServices,
+  type Ring,
+} from '../../lib/voice/calls/rings';
 
 export interface AppShellViewProps {
   /** False for a page that carries its own top bar (default: the shell's bar). */
@@ -88,6 +103,13 @@ export interface AppShellViewProps {
   answeredCalls?: AnsweredCallServices | undefined;
   /** Called with the call an answer from this tab opened. */
   onCallAnswered?: ((call: AnsweredCall) => void) | undefined;
+  /**
+   * The ring's tone and system notifications, started with the rings that
+   * still ring (WCALL-AREQ2: one tab per browser rings aloud). The live shell
+   * passes the browser's (lib/voice/calls/ring-alert-browser.ts); absent, as
+   * in stories and tests, the ring is shown and silent.
+   */
+  ringAlert?: ((rings: Accessor<Ring[]>) => void) | undefined;
   children: JSX.Element;
 }
 
@@ -104,6 +126,7 @@ function ShellRings(props: {
   panelPlace?: () => HTMLElement | undefined;
   onPanelOpen?: (open: boolean) => void;
   onCallAnswered?: ((call: AnsweredCall) => void) | undefined;
+  ringAlert?: ((rings: Accessor<Ring[]>) => void) | undefined;
 }): JSX.Element {
   const [active, setActive] = createSignal<AnsweredCall | undefined>();
   const vm = createRingsVM(props.services, {
@@ -114,6 +137,12 @@ function ShellRings(props: {
     },
   });
   onCleanup(() => vm.dispose());
+  props.ringAlert?.(() =>
+    vm
+      .shown()
+      .filter(stillRinging)
+      .map(item => item.ring),
+  );
   return (
     <>
       <RingToast vm={vm} />
@@ -163,6 +192,7 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
   // The calls' services, likewise once: one ring stream per tab.
   const calls = untrack(() => props.calls);
   const answeredCalls = untrack(() => props.answeredCalls);
+  const ringAlert = untrack(() => props.ringAlert);
   // The bottom band's element: the collapsed call bar is portalled into it,
   // so it is a row above the status bar on every page (WCALL-AREQ4).
   const [band, setBand] = createSignal<HTMLElement | undefined>();
@@ -316,6 +346,7 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
               panelPlace={callPlace.place}
               onPanelOpen={setCallPanelOpen}
               onCallAnswered={props.onCallAnswered}
+              ringAlert={ringAlert}
             />
           )}
         </Show>
