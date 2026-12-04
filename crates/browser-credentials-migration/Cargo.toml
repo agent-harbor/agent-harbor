@@ -19,6 +19,7 @@ aes = "0.8"
 # (never a bespoke crypto path); serde/serde_json/chrono model the portable
 # SessionBundle and its provenance timestamps.
 ah-credentials = { workspace = true }
+ah-domain-types = { workspace = true }
 # SDS2: the source cookie stores are opened with the untrusted-database
 # hardening (read-only, trusted_schema off, cell_size_check, defensive,
 # quick_check).

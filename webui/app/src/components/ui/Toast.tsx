@@ -124,7 +124,7 @@ const ToastItem = (props: ToastItemProps) => {
           class={`
             flex-shrink-0 rounded p-1 text-current transition-opacity
             hover:opacity-75
-            focus-visible:ring-2 focus-visible:ring-brand-primary
+            focus-ring
             focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page
           `}
           aria-label="Dismiss notification"

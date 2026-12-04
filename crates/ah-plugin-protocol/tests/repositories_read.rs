@@ -10,7 +10,9 @@
 //! full commit id passes as one, and the grant is its own manifest
 //! declaration: prompted for at install, never implied by `data.read` or
 //! `sessions.read`, denied to a shared-tier context and absent for another
-//! tenant.
+//! tenant. Protocol 1.8 (RSF-M4): the prefixed query, the comparison and the
+//! change notice goldens round-trip the same way, and a comparison names its
+//! heads or a branch prefix, never both or neither.
 
 mod common;
 
@@ -21,10 +23,13 @@ use ah_plugin_protocol::marketplace::requested_capabilities;
 use ah_plugin_protocol::messages::Message;
 use ah_plugin_protocol::plugin_options::{declared_options, repository_url_values};
 use ah_plugin_protocol::repositories::{
-    REPOSITORIES_ERROR_LIMIT, REPOSITORIES_ERROR_NOT_GRANTED, REPOSITORIES_ERROR_SHARED_TIER,
-    REPOSITORIES_QUERY_METHOD, REPOSITORIES_REGISTER_METHOD, REPOSITORIES_REGISTER_RESULT_METHOD,
-    REPOSITORIES_RESULT_METHOD, RelationAnswer, RelationQuery, RepositoriesQueryParams,
-    RepositoriesRegisterParams, RepositoriesRegisterResultParams, RepositoriesResultParams,
+    CompareHead, REPOSITORIES_CHANGED_METHOD, REPOSITORIES_COMPARE_METHOD,
+    REPOSITORIES_COMPARE_RESULT_METHOD, REPOSITORIES_ERROR_INVALID, REPOSITORIES_ERROR_LIMIT,
+    REPOSITORIES_ERROR_NOT_GRANTED, REPOSITORIES_ERROR_SHARED_TIER, REPOSITORIES_QUERY_METHOD,
+    REPOSITORIES_REGISTER_METHOD, REPOSITORIES_REGISTER_RESULT_METHOD, REPOSITORIES_RESULT_METHOD,
+    RelationAnswer, RelationQuery, RepositoriesChangedParams, RepositoriesCompareParams,
+    RepositoriesCompareResultParams, RepositoriesQueryParams, RepositoriesRegisterParams,
+    RepositoriesRegisterResultParams, RepositoriesResultParams, check_branch_prefix,
     is_full_commit_id,
 };
 use serde_json::json;
@@ -331,14 +336,17 @@ fn only_fields_marked_repository_url_name_repositories() {
         urls("repos", json!(["https://h/a", "git@h:b"])),
         ["https://h/a", "git@h:b"]
     );
-    assert_eq!(
-        urls(
-            "campaigns",
-            json!({ "home": "https://h/home", "c1": ["https://h/c"] })
-        ),
-        // In the object's key order (`c1` before `home`).
-        ["https://h/c", "https://h/home"]
+    // The object's key order is serde_json's map order: sorted by default,
+    // insertion order when a crate built alongside enables its
+    // `preserve_order` feature (schemars does, for several workspace
+    // crates), so the order is not asserted; the core collects the
+    // canonical forms into a set anyway.
+    let mut campaigns = urls(
+        "campaigns",
+        json!({ "home": "https://h/home", "c1": ["https://h/c"] }),
     );
+    campaigns.sort();
+    assert_eq!(campaigns, ["https://h/c", "https://h/home"]);
     assert_eq!(
         urls("pinned", json!(["https://h/first", "https://h/second"])),
         ["https://h/first"]
@@ -351,5 +359,135 @@ fn only_fields_marked_repository_url_name_repositories() {
     assert!(
         urls("plain", json!("https://h/a")).is_empty(),
         "a string option has no schema"
+    );
+}
+
+/// Protocol 1.8: each new golden parses into its typed params with nothing
+/// left over, and serializes back byte-for-byte as the same JSON.
+#[test]
+fn the_1_8_goldens_round_trip() {
+    let golden = common::load_golden("repositories_query_prefix");
+    let query: RepositoriesQueryParams = serde_json::from_value(golden["params"].clone()).unwrap();
+    assert_eq!(query.branch_prefix.as_deref(), Some("agents-to-dev-"));
+    assert!(query.relations.is_empty() && query.extra.is_empty());
+    assert_eq!(serde_json::to_value(&query).unwrap(), golden["params"]);
+
+    let golden = common::load_golden("repositories_compare");
+    let msg: Message = serde_json::from_value(golden.clone()).unwrap();
+    assert_eq!(msg.method, REPOSITORIES_COMPARE_METHOD);
+    let compare: RepositoriesCompareParams = msg.params_as().unwrap();
+    assert_eq!(compare.base, "dev");
+    assert_eq!(compare.check(), Ok(()));
+    assert!(compare.extra.is_empty());
+    assert_eq!(
+        serde_json::to_value(Message::notification(REPOSITORIES_COMPARE_METHOD, &compare)).unwrap(),
+        golden
+    );
+
+    let golden = common::load_golden("repositories_compare_result");
+    assert_eq!(golden["method"], REPOSITORIES_COMPARE_RESULT_METHOD);
+    let result: RepositoriesCompareResultParams =
+        serde_json::from_value(golden["params"].clone()).unwrap();
+    assert_eq!(
+        result.request_id, compare.request_id,
+        "the reply echoes the request"
+    );
+    let remote = &result.remotes.as_ref().expect("an answer carries remotes")[0];
+    assert_eq!(
+        remote.heads,
+        [
+            CompareHead::known(
+                "agents-to-dev-2026-11-30",
+                4,
+                0,
+                "2026-11-30T17:42:10+02:00".into()
+            ),
+            CompareHead::unknown("agents-to-dev-2026-12-01"),
+        ]
+    );
+    assert!(!remote.truncated);
+    assert_eq!(
+        serde_json::to_value(&result).unwrap(),
+        golden["params"],
+        "unknown is neither ahead, behind nor a date"
+    );
+    let built = RepositoriesCompareResultParams::answered(
+        &compare,
+        "github.com/metacraft-labs/nim-shm-queue",
+        true,
+        result.remotes.clone().unwrap(),
+    );
+    assert_eq!(built, result);
+
+    let golden = common::load_golden("repositories_compare_result_refused");
+    let refused: RepositoriesCompareResultParams =
+        serde_json::from_value(golden["params"].clone()).unwrap();
+    assert!(refused.remotes.is_none() && refused.fetched.is_none() && refused.canonical.is_none());
+    assert_eq!(
+        refused.error.as_ref().map(|e| e.code.as_str()),
+        Some(REPOSITORIES_ERROR_INVALID)
+    );
+    assert_eq!(serde_json::to_value(&refused).unwrap(), golden["params"]);
+
+    let golden = common::load_golden("repositories_changed");
+    assert_eq!(golden["method"], REPOSITORIES_CHANGED_METHOD);
+    let changed: RepositoriesChangedParams =
+        serde_json::from_value(golden["params"].clone()).unwrap();
+    assert_eq!(changed.generation, 42);
+    assert_eq!(changed.branches.len(), 2);
+    assert_eq!(
+        changed.branches[0].old, None,
+        "a created branch has no old tip"
+    );
+    assert!(!changed.default_changed && changed.state.is_none());
+    assert_eq!(serde_json::to_value(&changed).unwrap(), golden["params"]);
+}
+
+#[test]
+fn a_comparison_names_its_heads_or_a_prefix() {
+    let compare = |heads: Option<Vec<&str>>, prefix: Option<&str>, base: &str| {
+        RepositoriesCompareParams {
+            request_id: "r".into(),
+            plugin: "p".into(),
+            url: "https://h/o/r".into(),
+            base: base.into(),
+            heads: heads.map(|h| h.into_iter().map(String::from).collect()),
+            branch_prefix: prefix.map(String::from),
+            extra: Default::default(),
+        }
+        .check()
+    };
+    assert_eq!(compare(Some(vec!["a", "b"]), None, "main"), Ok(()));
+    assert_eq!(compare(None, Some("agents-to-dev-"), "main"), Ok(()));
+    assert_eq!(
+        compare(Some(vec![]), None, "main"),
+        Ok(()),
+        "no heads asks for none"
+    );
+    assert!(compare(Some(vec!["a"]), Some("a"), "main").is_err(), "both");
+    assert!(compare(None, None, "main").is_err(), "neither");
+    assert!(
+        compare(Some(vec!["a"; 65]), None, "main").is_err(),
+        "65 heads"
+    );
+    assert_eq!(
+        compare(Some(vec!["a"; 64]), None, "main"),
+        Ok(()),
+        "64 heads"
+    );
+    assert!(
+        compare(Some(vec![""]), None, "main").is_err(),
+        "an empty head"
+    );
+    assert!(compare(Some(vec!["a"]), None, "").is_err(), "an empty base");
+    assert!(
+        compare(None, Some(&"p".repeat(256)), "main").is_err(),
+        "a long prefix"
+    );
+    assert_eq!(check_branch_prefix(&"p".repeat(255)), Ok(()));
+    assert_eq!(
+        check_branch_prefix(""),
+        Ok(()),
+        "the empty prefix matches every branch"
     );
 }

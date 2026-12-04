@@ -6,9 +6,9 @@
 //! (`specs/Session-Viewer-Status-Bar.md` § Configuration, SVSB-AREQ8 and
 //! SVSB-AREQ9; decided by the operator on 2026-11-23).
 //!
-//! A template (`[tui.status-bar] template`, `template-<view>`), the
-//! `drop-order` and the `tiers` may name a contributed widget as
-//! `<plugin-id>.<widget-id>`. The configuration loader checks only the name's
+//! A template (`[tui.status-bar] template`, `template-<view>`) may name a
+//! contributed widget as `<plugin-id>.<widget-id>`, with or without a
+//! priority (SVSB-AREQ15). The configuration loader checks only the name's
 //! shape: it does not know which Extensions are installed. `ah config` checks
 //! the rest here: it reads each enabled Extension's `[[ui_plugins]]`
 //! `ah-plugin.json` (the manifest [`crate::payload`] already validates at
@@ -24,9 +24,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use ah_config_types::status_bar_template::{
-    DROP_ORDER_KEY, TEMPLATE_KEYS, TIERS_KEY, TemplateEntry, is_contributed_name, parse_template,
-};
+use ah_config_types::status_bar_template::{TEMPLATE_KEYS, TemplateEntry, parse_template};
 use serde_json::Value as J;
 
 use crate::fragment::{disabled_extensions, enabled_flags};
@@ -118,9 +116,9 @@ impl UndeclaredWidget {
 }
 
 /// The contributed widgets the `[tui.status-bar]` keys of `layer` (one
-/// configuration layer's document) name that are not in `declared`, in key
-/// order (the template keys, then `drop-order`, then `tiers`), each key's
-/// names in their order, a name once per key. A key whose value does not
+/// configuration layer's document) name that are not in `declared`, in the
+/// order of the template keys, each key's names in their order, a name once
+/// per key. A key whose value does not
 /// parse is skipped: the loader already reports it as a fault.
 pub fn undeclared_status_bar_widgets(
     layer: &J,
@@ -157,19 +155,6 @@ pub fn undeclared_status_bar_widgets(
             .collect();
         report(key, names);
     }
-    if let Some(order) = section.get(DROP_ORDER_KEY).and_then(J::as_array) {
-        let names = order
-            .iter()
-            .filter_map(J::as_str)
-            .filter(|name| is_contributed_name(name))
-            .map(str::to_string)
-            .collect();
-        report(DROP_ORDER_KEY, names);
-    }
-    if let Some(tiers) = section.get(TIERS_KEY).and_then(J::as_object) {
-        let names = tiers.keys().filter(|name| is_contributed_name(name)).cloned().collect();
-        report(TIERS_KEY, names);
-    }
     out
 }
 
@@ -195,11 +180,9 @@ mod tests {
     #[test]
     fn each_key_names_its_undeclared_widgets_once() {
         let layer = json!({ "tui": { "status-bar": {
-            "template": "{halts} {ci-status.ci} {nobody.nothing} {spacer} {nobody.nothing}",
-            "template-activity": "{cost} {spacer} {context}",
+            "template": "{halts} {ci-status.ci:3} {nobody.nothing} {spacer} {nobody.nothing:9}",
+            "template-activity": "{cost} {spacer} {context} {nobody.else:1}",
             "template-post-record": "{halts} {bad",
-            "drop-order": ["nobody.else", "cost", "ci-status.ci"],
-            "tiers": { "nobody.tier": 2, "tools": 1 },
         } } });
         let declared = BTreeSet::from(["ci-status.ci".to_string()]);
         let found = undeclared_status_bar_widgets(&layer, &declared);
@@ -209,8 +192,7 @@ mod tests {
             pairs,
             [
                 ("tui.status-bar.template", "nobody.nothing"),
-                ("tui.status-bar.drop-order", "nobody.else"),
-                ("tui.status-bar.tiers", "nobody.tier"),
+                ("tui.status-bar.template-activity", "nobody.else"),
             ]
         );
         assert_eq!(

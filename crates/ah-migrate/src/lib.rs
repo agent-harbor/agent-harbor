@@ -885,9 +885,16 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `extension_owner_grants`: one organization's approvals and install
 ///   records.
 ///
+/// The inbox cursors (REST-Service/API.md "Inbox cursors"; migration
+/// `20261202000200_inbox_cursors`), each user's walk through the inbox. They
+/// walk the inbox `session_wait_state` lists, which no hosted path serves, and
+/// the cursor routes answer 404 on a multi-tenant server:
+///
+/// * `inbox_cursors`: each cursor's item, visited stack and version.
+///
 /// The GitHub-Channel project bindings (External-Conversation-Routing.md
 /// "chat_project_bindings"; migration
-/// `20261201000100_github_channel_postgres_stores`, FHA-M4), which a
+/// `20261204000100_github_channel_postgres_stores`, FHA-M4), which a
 /// single-owner server on PostgreSQL reads and writes on its main database.
 /// No hosted path serves GitHub-Channel yet, so none reads or writes them:
 ///
@@ -901,7 +908,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 55] = [
+const UNSERVED_TENANT_TABLES: [&str; 56] = [
     "agents",
     "runtimes",
     "operations",
@@ -956,6 +963,7 @@ const UNSERVED_TENANT_TABLES: [&str; 55] = [
     "vcs_author_features",
     "vcs_forge_lookups",
     "extension_owner_grants",
+    "inbox_cursors",
     "chat_project_bindings",
 ];
 
@@ -969,7 +977,7 @@ const UNSERVED_TENANT_TABLES: [&str; 55] = [
 /// (`validate_real_hosted_unserved_tenantless_relation`) asserts the same.
 ///
 /// * `chat_webhook_deliveries`: the GitHub-Channel webhook delivery claims
-///   (migration `20261201000100_github_channel_postgres_stores`, FHA-M4). A
+///   (migration `20261204000100_github_channel_postgres_stores`, FHA-M4). A
 ///   delivery is claimed before it is routed to any organization, so the
 ///   relation has no tenant column.
 ///

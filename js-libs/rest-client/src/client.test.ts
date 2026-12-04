@@ -93,6 +93,58 @@ describe('ApiClient', () => {
     );
   });
 
+  // HSS4 (specs/Hub-Synced-Session-Search.md): the search box sends the query
+  // text as `q` and its limit; the request carries the caller's abort signal so
+  // a newer query can cancel an older one.
+  it('searches sessions with q and limit, passing the abort signal', async () => {
+    const body = { query: 'agent:codex flaky', hits: [], total_hits: 0, elapsed_ms: 3 };
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () => JSON.stringify(body),
+    });
+    const client = new ApiClient({
+      baseUrl: 'http://example.test/api/v1',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+    const controller = new AbortController();
+
+    const response = await client.searchSessions(
+      { q: 'agent:codex "flaky test"', limit: 20 },
+      controller.signal,
+    );
+    await client.searchSessions({ q: 'x', agent: 'codex' });
+
+    expect(response).toEqual(body);
+    const [url, init] = fetchMock.mock.calls[0] ?? [];
+    expect(url).toBe(
+      'http://example.test/api/v1/search/sessions?q=agent%3Acodex+%22flaky+test%22&limit=20',
+    );
+    expect(init?.signal).toBe(controller.signal);
+    const [agentUrl] = fetchMock.mock.calls[1] ?? [];
+    expect(agentUrl).toBe('http://example.test/api/v1/search/sessions?q=x&agent=codex');
+  });
+
+  it('lists the registered executors from GET /executors', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () => JSON.stringify({ items: [{ id: 'gpu-server-002' }], total: 1 }),
+    });
+    const client = new ApiClient({
+      baseUrl: 'http://example.test/api/v1',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    const executors = await client.listRegisteredExecutors();
+
+    expect(executors.items.map(e => e.id)).toEqual(['gpu-server-002']);
+    const [url] = fetchMock.mock.calls[0] ?? [];
+    expect(url).toBe('http://example.test/api/v1/executors');
+  });
+
   // NI-OD6 (specs/Session-Activity-States.md § Abandoning a session is
   // deleting it): the deletion carries the operator's reason as its JSON body,
   // and sends no body without one.

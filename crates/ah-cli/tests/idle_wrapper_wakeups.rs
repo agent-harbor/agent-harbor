@@ -22,15 +22,13 @@
 //! `/proc/<pid>/task/*/status` over a minute of idleness.
 //!
 //! **The budget is interim.** The plan's target is fewer than two a second in
-//! total ([`TARGET_WAKEUPS_PER_SECOND`]). RA-M4 reaches about six: what is
-//! left is one 1 Hz wake of the recorder loop (the relay heartbeat, which
-//! lets the watchdog tell a wedged loop from an idle one, and the account
-//! tick), at about four context switches a wake, and the 15 s checkpoint
-//! heartbeat. RA-M4b removes the heartbeat (the loop is marked parked while
-//! it waits; the watchdog flags a stall only when it is not), after RA-M3 and
-//! RA-M11 have made the account tick a deadline, and tightens
-//! [`INTERIM_WAKEUPS_PER_SECOND`] to the target. Until then this test holds
-//! the gain: the budget is well under the 29 a second it replaced.
+//! total ([`TARGET_WAKEUPS_PER_SECOND`]). RA-M4 reached about six; RA-M4b (the
+//! recorder loop marked parked while it waits, the account row on its model's
+//! deadline) reaches about 2.8. What is left is the watchdog's two wakes around
+//! each event of the loop (it sleeps on a gate while the loop is parked, is
+//! woken when the loop runs and looks once at its stall deadline), the
+//! 5 s idle fusion flush and the 15 s checkpoint heartbeat. The budget stays
+//! [`INTERIM_WAKEUPS_PER_SECOND`] until those are brought under the target.
 //!
 //! The 50 ms transcript poll (R3, `ingest-watch`) is a thread of the
 //! wrapper's own and is not RA-M4's: while it is there, its threads are
@@ -73,9 +71,9 @@ const WINDOW: Duration = Duration::from_secs(60);
 /// per second, all threads of the wrapper.
 const TARGET_WAKEUPS_PER_SECOND: f64 = 2.0;
 
-/// The budget this test holds today (RA-M4): measured 5.4 to 6.0 on a quiet
-/// host and up to 7.5 under a load of 30, against 28.6 before RA-M4.
-const INTERIM_WAKEUPS_PER_SECOND: f64 = 9.0;
+/// The budget this test holds today (RA-M4b): measured 2.8 on a quiet host,
+/// against 5.95 after RA-M4 and 28.6 before it.
+const INTERIM_WAKEUPS_PER_SECOND: f64 = 4.5;
 
 /// Thread names (the start of `comm`) of R3's transcript poll, not counted
 /// while R3 is still there.

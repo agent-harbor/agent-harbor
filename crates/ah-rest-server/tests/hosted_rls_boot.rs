@@ -6441,7 +6441,7 @@ async fn hosted_public_badge_reads_sessions_per_org_through_the_badge_service_po
 }
 
 /// The GitHub-Channel tables a single-owner hub keeps on PostgreSQL (FHA-M4,
-/// migration `20261201000100_github_channel_postgres_stores`) are served by no
+/// migration `20261204000100_github_channel_postgres_stores`) are served by no
 /// hosted path, and ah-migrate converges them so none can reach them:
 /// `chat_project_bindings` takes the forced tenant floor on `org_id` with no
 /// serving authority (`UNSERVED_TENANT_TABLES`), and `chat_webhook_deliveries`,

@@ -228,6 +228,60 @@ export const ForkedSession: Story = {
 };
 
 /**
+ * A session holding a handle (SH-AREQ6; operator, 2026-11-30): the header's
+ * title is the full `host:name`, with the prompt's title in its tooltip; the
+ * sidebar's rows are titled by their handles' name part (the stand-in tree's
+ * `oauth2`), never truncated, with the host in the tooltip. `Default` is the
+ * same page for a session without one, which keeps its prompt's title.
+ */
+export const NamedSession: Story = {
+  render: () => {
+    const base = defaultTaskDetailsFixture();
+    return page({
+      ...base,
+      session: {
+        ...base.session,
+        handle: {
+          scope: 'host',
+          qualifier: 'nixos-ci-bare-003',
+          name: 'session-handles@agent-upgrades',
+          display: 'nixos-ci-bare-003:session-handles@agent-upgrades',
+        },
+      } as typeof base.session,
+    });
+  },
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const crumbs = await screen.findByTestId('session-breadcrumbs');
+    await expect(crumbs).toHaveTextContent('nixos-ci-bare-003:session-handles@agent-upgrades');
+  },
+};
+
+/**
+ * A session whose handle moved to another session (`--replace`): it is not
+ * the session's name any more, so the header keeps the prompt's title and the
+ * status bar's chip shows the handle struck through.
+ */
+export const SupersededHandle: Story = {
+  render: () => {
+    const base = defaultTaskDetailsFixture();
+    return page({
+      ...base,
+      session: {
+        ...base.session,
+        handle: {
+          scope: 'host',
+          qualifier: 'nixos-ci-bare-003',
+          name: 'session-handles@agent-upgrades',
+          display: 'nixos-ci-bare-003:session-handles@agent-upgrades',
+          superseded: true,
+        },
+      } as typeof base.session,
+    });
+  },
+};
+
+/**
  * The usage summary's spend split over the session's own model and `others`
  * (70/20/10 % of the total; all of it for the session's alone): the cost
  * popup's "By model".
@@ -1257,7 +1311,10 @@ export const RingMicrophoneBlocked: Story = {
   },
 };
 
-/** Answered here: the call panel opens over the page, and collapses into the call bar (WCALL-AREQ4). */
+/**
+ * Answered here: the call panel takes the right sidebar's place, and collapses
+ * into the call bar, giving the sidebar back (WCALL-AREQ4).
+ */
 export const RingAnsweredCallPanel: Story = {
   tags: ['calls'],
   render: () =>
@@ -1272,8 +1329,12 @@ export const RingAnsweredCallPanel: Story = {
   play: async () => {
     const toast = await screen.findByTestId('call-ring-toast', {}, SLOW);
     await userEvent.click(within(toast).getByRole('button', { name: /^Answer/ }));
-    await expect(await screen.findByTestId('active-call-panel', {}, SLOW)).toBeVisible();
+    const panel = await screen.findByTestId('active-call-panel', {}, SLOW);
+    await expect(panel).toBeVisible();
+    await expect(screen.getByTestId('task-details-files-panel')).toContainElement(panel);
+    await expect(screen.getByTestId('task-details-review-sidebar')).not.toBeVisible();
     await userEvent.click(screen.getByTestId('call-collapse'));
     await expect(await screen.findByTestId('call-bar', {}, SLOW)).toBeVisible();
+    await expect(screen.getByTestId('task-details-review-sidebar')).toBeVisible();
   },
 };

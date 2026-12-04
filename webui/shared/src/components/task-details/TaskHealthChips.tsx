@@ -41,7 +41,7 @@ export interface TaskHealthChipsProps {
 
 export const TaskHealthChips = (props: TaskHealthChipsProps) => {
   const chipClass =
-    'inline-flex min-w-0 items-center gap-1 rounded-full border border-bdr-subtle bg-surface-hover px-2 py-0.5 text-xs text-secondary transition-colors hover:border-brand-primary/50 hover:text-heading focus:outline-none focus:ring-1 focus:ring-brand-primary';
+    'inline-flex min-w-0 items-center gap-1 rounded-full border border-bdr-subtle bg-surface-hover px-2 py-0.5 text-xs text-secondary transition-colors hover:border-brand-primary/50 hover:text-heading focus:outline-none focus-ring';
 
   return (
     <div

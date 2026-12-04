@@ -1,0 +1,41 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# A fleet scenario (specs/Scenario-Format.md § Fleet scenarios) for walking the
+# inbox with server cursors (specs/REST-Service/API.md § Inbox cursors; FES-M13
+# of milestones/2026-11-03-Front-End-Surfaces.milestones.org): three sessions
+# ask a question each, one after another, and the second session is removed
+# much later, so a front-end's tests can press Next and Prev over the three
+# items and then see one of them leave.
+#
+# The removal comes at 120 s because the fleet clock starts while the mock
+# server is still being built, which takes tens of seconds on a loaded host;
+# a test reads GET /__mock__/state to confirm it pressed before the removal.
+# The item leaves by `sessionRemoved` rather than `inboxItemAnswered`, which
+# sets the session running but leaves its question waiting (a question
+# outlives the agent's run; only a cancel or a removal ends it).
+name: inbox_walk
+description: >-
+  Three sessions, started from the WebUI, the TUI and the CLI, each ask a
+  question (at 1 s, 1.5 s and 2 s); the TUI session is removed at 120 s.
+sessions:
+  - id: s-webui
+    originFrontEnd: webui
+    startAtMs: 0
+    agent: claude
+    timeline: []
+  - id: s-tui
+    originFrontEnd: tui
+    startAtMs: 0
+    agent: codex
+    timeline: []
+  - id: s-cli
+    originFrontEnd: cli
+    startAtMs: 0
+    agent: claude
+    timeline: []
+fleet:
+  - [1000, { inboxItem: { session: s-webui, kind: agent_question, text: 'Keep the old flag?' } }]
+  - [1500, { inboxItem: { session: s-tui, kind: agent_question, text: 'Use the v2 API?' } }]
+  - [2000, { inboxItem: { session: s-cli, kind: agent_question, text: 'Rename the crate?' } }]
+  - [120000, { sessionRemoved: { session: s-tui } }]
