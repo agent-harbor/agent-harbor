@@ -9,6 +9,10 @@ use crate::config::AcpConfig;
 use crate::dependencies::DefaultServerDependencies;
 use crate::error::ServerResult;
 use crate::handlers;
+use crate::middleware::session_import_rate_limit::{
+    SessionImportRateLimiter, SessionImportRoute, SessionImportRouteLimit,
+    session_import_rate_limit,
+};
 use crate::middleware::{
     RateLimitState, TenantMiddlewareConfig, create_tenant_layer, rate_limit_middleware,
     tenant_middleware,
@@ -24,6 +28,7 @@ use axum::{
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use tokio::net::TcpListener;
 use tower_http::{
     compression::CompressionLayer,
@@ -1381,6 +1386,11 @@ impl Server {
         config: &ServerConfig,
         hosted_cell: Option<&ah_platform_api::hosted_cell::HostedCell>,
     ) -> (Router, AppState, AppState) {
+        // The per-credential limits of the two session-import routes, shared
+        // by their route layers.
+        let import_limiter = Arc::new(SessionImportRateLimiter::new(
+            config.session_import_rate_limit.clone(),
+        ));
         // API routes
         let api_routes = Router::new()
             // Health and status endpoints
@@ -2758,15 +2768,33 @@ impl Server {
             )
             // Fleet-Session-Archive FSA4 — register an imported session; its
             // recording uploads through the two routes below.
+            // Both import routes are limited per credential (§3 "Request
+            // limits of the import routes").
             .route(
                 "/sessions/import",
-                post(handlers::session_import::import_session),
+                post(handlers::session_import::import_session).layer(
+                    axum::middleware::from_fn_with_state(
+                        SessionImportRouteLimit {
+                            limiter: Arc::clone(&import_limiter),
+                            route: SessionImportRoute::Register,
+                        },
+                        session_import_rate_limit,
+                    ),
+                ),
             )
             // Fleet-Session-Archive §3 "Which of a host's sessions the server
             // holds" (HSS1) — read-only, bounded per request.
             .route(
                 "/sessions/import/held",
-                post(handlers::session_import::held_sessions),
+                post(handlers::session_import::held_sessions).layer(
+                    axum::middleware::from_fn_with_state(
+                        SessionImportRouteLimit {
+                            limiter: Arc::clone(&import_limiter),
+                            route: SessionImportRoute::Held,
+                        },
+                        session_import_rate_limit,
+                    ),
+                ),
             )
             // Fleet-Session-Archive FSA7 — register the continuation of a
             // session resumed from its archived recording; the recording
