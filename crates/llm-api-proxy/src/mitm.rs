@@ -3538,23 +3538,27 @@ where
     };
     traffic_response_head(&mut traffic, status, &headers);
     let note_stage = note_stage_for(&context, note_wire, status, &headers);
-    let (response_body_bytes, response_summary, first_usage_at_ns) =
-        write_http11_upstream_response_stream(
-            stream,
-            status,
-            &headers,
-            response,
-            plaintext_response_body.as_mut(),
-            traffic.as_mut(),
-            note_stage,
-            inference_endpoint && response_is_event_stream(&headers),
-            rehydrator_for(&context, inference_endpoint),
-            context.allowlist.as_ref().filter(|_| inference_endpoint),
-            &context,
-            &origin_host,
-            content_tap.as_mut(),
-        )
-        .await?;
+    let StreamedResponse {
+        body_bytes: response_body_bytes,
+        summary: response_summary,
+        first_usage_at_ns,
+        cut,
+    } = write_http11_upstream_response_stream(
+        stream,
+        status,
+        &headers,
+        response,
+        plaintext_response_body.as_mut(),
+        traffic.as_mut(),
+        note_stage,
+        inference_endpoint && response_is_event_stream(&headers),
+        rehydrator_for(&context, inference_endpoint),
+        context.allowlist.as_ref().filter(|_| inference_endpoint),
+        &context,
+        &origin_host,
+        content_tap.as_mut(),
+    )
+    .await?;
     let latency_ms = request_started.elapsed().as_millis() as u64;
 
     let capture = MitmCapture {
@@ -3663,6 +3667,12 @@ where
         &capture.origin_host,
         &request_body,
     );
+    // A cut stream was published above as the exchange it was; its traffic
+    // capture is left to publish itself incomplete, and the error ends the
+    // connection as it always did.
+    if let Some(cut) = cut {
+        return Err(cut);
+    }
     if let Some(traffic) = traffic {
         traffic.complete();
     }
@@ -4017,21 +4027,25 @@ async fn handle_h2_request(
     };
     traffic_response_head(&mut traffic, status, &headers);
     let note_stage = note_stage_for(&context, note_wire, status, &headers);
-    let (response_body_bytes, response_summary, first_usage_at_ns) =
-        send_h2_upstream_response_stream(
-            &mut send_stream,
-            response,
-            plaintext_response_body.as_mut(),
-            traffic.as_mut(),
-            note_stage,
-            inference_endpoint && response_is_event_stream(&headers),
-            rehydrator_for(&context, inference_endpoint),
-            context.allowlist.as_ref().filter(|_| inference_endpoint),
-            &context,
-            &origin_host,
-            content_tap.as_mut(),
-        )
-        .await?;
+    let StreamedResponse {
+        body_bytes: response_body_bytes,
+        summary: response_summary,
+        first_usage_at_ns,
+        cut,
+    } = send_h2_upstream_response_stream(
+        &mut send_stream,
+        response,
+        plaintext_response_body.as_mut(),
+        traffic.as_mut(),
+        note_stage,
+        inference_endpoint && response_is_event_stream(&headers),
+        rehydrator_for(&context, inference_endpoint),
+        context.allowlist.as_ref().filter(|_| inference_endpoint),
+        &context,
+        &origin_host,
+        content_tap.as_mut(),
+    )
+    .await?;
     let latency_ms = request_started.elapsed().as_millis() as u64;
 
     let capture = MitmCapture {
@@ -4139,6 +4153,12 @@ async fn handle_h2_request(
         &capture.origin_host,
         &request_body,
     );
+    // A cut stream was published above as the exchange it was; its traffic
+    // capture is left to publish itself incomplete, and the error ends the
+    // connection as it always did.
+    if let Some(cut) = cut {
+        return Err(cut);
+    }
     if let Some(traffic) = traffic {
         traffic.complete();
     }
@@ -4355,6 +4375,47 @@ where
     // LRC-AREQ1: when the turn in flight's `response.create` was relayed,
     // for its usage record's timing.
     let mut ws_turn_started_at_ns: u64 = 0;
+    // RUM-AREQ2: the frames of the turn in flight, each as one SSE `data:`
+    // event (the form the Responses stream has over HTTP), for the usage
+    // record of a turn the socket ends on before its billed frame.
+    let mut ws_turn_frames: Vec<u8> = Vec::new();
+    // One turn of this socket as a `200` exchange, timed from its
+    // `response.create` (`started_at_ns`; one the relay did not see is timed
+    // as instantaneous, not from 1970) to now. A billed turn's usage arrives
+    // whole in its last frame, so `usage_seen` dates the first usage now; a
+    // cut turn saw none (0, as `ResponseSummary::first_usage_at_ns`).
+    let turn_capture_of = |started_at_ns: u64,
+                           request_body_bytes: usize,
+                           response_body_bytes: usize,
+                           waited: std::time::Duration,
+                           usage_seen: bool| {
+        let finished_at_ns = now_unix_nanos();
+        let started_at_ns = if started_at_ns == 0 {
+            finished_at_ns
+        } else {
+            started_at_ns
+        };
+        MitmCapture {
+            origin_host: origin_host.clone(),
+            upstream_url: ws_url.clone(),
+            method: request.method.clone(),
+            path: path.clone(),
+            status: reqwest::StatusCode::OK.as_u16(),
+            request_body_bytes,
+            response_body_bytes,
+            timing: RequestTiming {
+                request_started_at_ns: started_at_ns,
+                latency_ms: finished_at_ns.saturating_sub(started_at_ns) / 1_000_000,
+                credential_wait_ms: 0,
+                // The turn's overload absorption, as the HTTP paths report
+                // theirs.
+                rate_limit_wait_ms: waited.as_millis() as u64,
+                first_usage_at_ns: if usage_seen { finished_at_ns } else { 0 },
+            },
+            usage_headers: ws_usage_headers.clone(),
+            local_answer: false,
+        }
+    };
 
     'relay: loop {
         tokio::select! {
@@ -4432,6 +4493,7 @@ where
                 );
                 if websocket_response_create(&message) {
                     ws_turn_started_at_ns = now_unix_nanos();
+                    ws_turn_frames.clear();
                     latest_request_payload = websocket_payload_bytes(&message);
                     // A turn the socket moved past without completing ends
                     // its span unfinished.
@@ -4626,6 +4688,9 @@ where
                         &mut response_body_bytes,
                         &mut response_summary,
                     );
+                    if inference_endpoint && ws_turn_started_at_ns != 0 {
+                        append_websocket_turn_frame(&mut ws_turn_frames, &message);
+                    }
                     if inference_endpoint {
                         emit_websocket_response_events(
                             context.event_tx.as_ref(),
@@ -4645,38 +4710,17 @@ where
                         // `response.create`. Its usage arrives whole in this
                         // frame, so that is also when usage was first seen.
                         let turn_capture = websocket_response_billed(&message).then(|| {
-                            let finished_at_ns = now_unix_nanos();
-                            // A turn whose `response.create` this relay did
-                            // not see is timed as instantaneous, not from 1970.
-                            let started_at_ns = if ws_turn_started_at_ns == 0 {
-                                finished_at_ns
-                            } else {
-                                ws_turn_started_at_ns
-                            };
-                            MitmCapture {
-                                origin_host: origin_host.clone(),
-                                upstream_url: ws_url.clone(),
-                                method: request.method.clone(),
-                                path: path.clone(),
-                                status: reqwest::StatusCode::OK.as_u16(),
-                                request_body_bytes: turn_request.len(),
-                                response_body_bytes: websocket_payload_bytes(&message).len(),
-                                timing: RequestTiming {
-                                    request_started_at_ns: started_at_ns,
-                                    latency_ms: finished_at_ns.saturating_sub(started_at_ns)
-                                        / 1_000_000,
-                                    credential_wait_ms: 0,
-                                    // The turn's overload absorption, as the
-                                    // HTTP paths report theirs.
-                                    rate_limit_wait_ms: ws_waited.as_millis() as u64,
-                                    first_usage_at_ns: finished_at_ns,
-                                },
-                                usage_headers: ws_usage_headers.clone(),
-                                local_answer: false,
-                            }
+                            turn_capture_of(
+                                ws_turn_started_at_ns,
+                                turn_request.len(),
+                                websocket_payload_bytes(&message).len(),
+                                ws_waited,
+                                true,
+                            )
                         });
                         if let Some(capture) = &turn_capture {
                             ws_turn_started_at_ns = 0;
+                            ws_turn_frames.clear();
                             // LRC-AREQ1: the turn's usage record, as the HTTP
                             // paths publish theirs; none for Codex's connection
                             // warm-up, which is no inference request.
@@ -4786,6 +4830,31 @@ where
         }
     }
 
+    // RUM-AREQ2: a turn the socket ended on before its billed frame (the
+    // agent closed it, or the provider did) still was an exchange: the
+    // provider billed what it generated. Its usage record carries the frames
+    // the turn had, so it reads as a cut stream; none for Codex's connection
+    // warm-up, which is no inference request.
+    if inference_endpoint
+        && ws_turn_started_at_ns != 0
+        && !websocket_create_is_warmup(&latest_request_payload)
+    {
+        let capture = turn_capture_of(
+            ws_turn_started_at_ns,
+            latest_request_payload.len(),
+            ws_turn_frames.len(),
+            ws_waited,
+            false,
+        );
+        publish_usage(
+            &context,
+            inference_endpoint,
+            &capture,
+            &latest_request_payload,
+            &ws_turn_frames,
+            None,
+        );
+    }
     // A turn the socket closed on before it completed ends its span
     // unfinished.
     if let Some(turn) = ws_otel.take() {
@@ -4998,6 +5067,22 @@ fn track_websocket_payload(message: &WsMessage, total_bytes: &mut usize, summary
         }
         _ => {}
     }
+}
+
+/// Append a server frame of a Responses WebSocket turn to `frames` as one
+/// SSE event (`data: <frame>` and a blank line,
+/// <https://html.spec.whatwg.org/multipage/server-sent-events.html#parsing-an-event-stream>),
+/// the form the same events have on the HTTP transport, which the usage
+/// readers parse. A non-data frame (ping, close) adds nothing.
+fn append_websocket_turn_frame(frames: &mut Vec<u8>, message: &WsMessage) {
+    let payload: &[u8] = match message {
+        WsMessage::Text(text) => text.as_bytes(),
+        WsMessage::Binary(bytes) => bytes,
+        _ => return,
+    };
+    frames.extend_from_slice(b"data: ");
+    frames.extend_from_slice(payload);
+    frames.extend_from_slice(b"\n\n");
 }
 
 fn websocket_payload_json(message: &WsMessage) -> Option<serde_json::Value> {
@@ -5746,6 +5831,25 @@ fn response_is_event_stream(headers: &reqwest::header::HeaderMap) -> bool {
         .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"))
 }
 
+/// What a relayed response stream delivered, and why it stopped early if it
+/// did.
+///
+/// A stream the agent cancelled, or one the provider broke off, still was an
+/// exchange: the provider billed what it generated. Its caller publishes it
+/// as one, with the partial body (whose usage then reads `estimated`,
+/// RUM-AREQ2 of `specs/Remote-LLM-Proxy-Usage-Metrics.md`), and only then
+/// returns [`Self::cut`] to end the connection as before.
+struct StreamedResponse {
+    body_bytes: usize,
+    /// The response summary of what the provider sent (`ResponseSummary`).
+    summary: Vec<u8>,
+    first_usage_at_ns: u64,
+    /// Why the stream ended before its end: the agent went away (a failed
+    /// write or a reset) or the provider's stream failed (a failed read).
+    /// Nothing more is read from the provider then, so it stops generating.
+    cut: Option<anyhow::Error>,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn write_http11_upstream_response_stream<W>(
     writer: &mut W,
@@ -5761,7 +5865,7 @@ async fn write_http11_upstream_response_stream<W>(
     context: &MitmProxyContext,
     session_id: &str,
     content_tap: Option<&mut crate::secret_shielding::ResponseContentTap>,
-) -> Result<(usize, Vec<u8>, u64)>
+) -> Result<StreamedResponse>
 where
     W: AsyncWrite + Unpin,
 {
@@ -5794,8 +5898,15 @@ where
     let mut terminal_detector = terminate_on_sse_terminal.then(SseTerminalDetector::default);
     let mut allowlist_scan = allowlist.map(|list| AllowlistPopulator::new(list.clone()));
     let mut saw_sse_terminal = false;
+    let mut cut = None;
     while let Some(chunk) = upstream_stream.next().await {
-        let chunk = chunk.context("read upstream response chunk")?;
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                cut = Some(anyhow::Error::new(error).context("read upstream response chunk"));
+                break;
+            }
+        };
         response_body_bytes += chunk.len();
         response_summary.append(&chunk);
         // Happens-before handshake: before releasing this chunk to the agent,
@@ -5820,8 +5931,10 @@ where
             if let Err(error) = write_http11_chunk(writer, &outbound).await {
                 // The agent may close as soon as it has read the terminal
                 // event, before this chunk's flush returns (see below).
+                // Before it, the agent cancelled the stream.
                 if !chunk_has_sse_terminal {
-                    return Err(error);
+                    cut = Some(error);
+                    break;
                 }
                 tracing::debug!(
                     error = %format!("{error:#}"),
@@ -5834,45 +5947,54 @@ where
             break;
         }
     }
-    // Once the SSE terminal event has reached the agent, the response is
-    // complete from its side: Codex `exec` closes the connection as soon as it
-    // has read `response.completed` and exits, so the held tail, the chunked
-    // terminator and the shutdown below may find the connection gone. That is
-    // no failure of the exchange, which is still recorded (the HTTP/2 path,
-    // `send_h2_upstream_response_stream`, tolerates the same reset).
-    let tolerate_agent_close = |error: anyhow::Error, step: &str| -> Result<()> {
-        if !saw_sse_terminal {
-            return Err(error);
+    // A cut stream ends here: the agent is gone, or it must see its stream
+    // end without the chunked terminator, which would tell it the body was
+    // whole.
+    if cut.is_none() {
+        // Once the SSE terminal event has reached the agent, the response is
+        // complete from its side: Codex `exec` closes the connection as soon
+        // as it has read `response.completed` and exits, so the held tail,
+        // the chunked terminator and the shutdown below may find the
+        // connection gone. That is no failure of the exchange (the HTTP/2
+        // path, `send_h2_upstream_response_stream`, tolerates the same
+        // reset). Before the terminal event, the agent cancelled.
+        let mut agent_closed = |error: anyhow::Error, step: &str| {
+            if saw_sse_terminal {
+                tracing::debug!(
+                    error = %format!("{error:#}"),
+                    step,
+                    "the agent closed its HTTP/1.1 connection after the SSE terminal event"
+                );
+            } else {
+                if cut.is_none() {
+                    cut = Some(error);
+                }
+            }
+        };
+        let (tail, outcome) = transform.finish().await;
+        if !tail.is_empty() {
+            if let Err(error) = write_http11_chunk(writer, &tail).await {
+                agent_closed(error, "held response tail");
+            }
         }
-        tracing::debug!(
-            error = %format!("{error:#}"),
-            step,
-            "the agent closed its HTTP/1.1 connection after the SSE terminal event"
-        );
-        Ok(())
-    };
-    let (tail, outcome) = transform.finish().await;
-    if !tail.is_empty() {
-        if let Err(error) = write_http11_chunk(writer, &tail).await {
-            tolerate_agent_close(error, "held response tail")?;
+        if let Some(outcome) = outcome {
+            emit_rehydration_events(context, session_id, &outcome);
         }
-    }
-    if let Some(outcome) = outcome {
-        emit_rehydration_events(context, session_id, &outcome);
-    }
-    let terminator = async {
-        writer.write_all(b"0\r\n\r\n").await?;
-        writer.shutdown().await
-    };
-    if let Err(error) = terminator.await {
-        tolerate_agent_close(error.into(), "chunked terminator")?;
+        let terminator = async {
+            writer.write_all(b"0\r\n\r\n").await?;
+            writer.shutdown().await
+        };
+        if let Err(error) = terminator.await {
+            agent_closed(error.into(), "chunked terminator");
+        }
     }
     let first_usage_at_ns = response_summary.first_usage_at_ns();
-    Ok((
-        response_body_bytes,
-        response_summary.finish(),
+    Ok(StreamedResponse {
+        body_bytes: response_body_bytes,
+        summary: response_summary.finish(),
         first_usage_at_ns,
-    ))
+        cut,
+    })
 }
 
 /// Write `data` to an HTTP/1.1 agent as one chunk of a chunked body, flushed.
@@ -5900,7 +6022,7 @@ async fn send_h2_upstream_response_stream(
     context: &MitmProxyContext,
     session_id: &str,
     content_tap: Option<&mut crate::secret_shielding::ResponseContentTap>,
-) -> Result<(usize, Vec<u8>, u64)> {
+) -> Result<StreamedResponse> {
     let mut response_body_bytes = 0_usize;
     let mut response_summary = ResponseSummary::default();
     let mut upstream_stream = response.bytes_stream();
@@ -5911,6 +6033,7 @@ async fn send_h2_upstream_response_stream(
     let mut saw_sse_terminal = false;
     let mut saw_complete_responses_tool_call = false;
     let mut saw_responses_tool_call_identity = false;
+    let mut cut = None;
     while let Some(chunk_result) = upstream_stream.next().await {
         let chunk = match chunk_result {
             Ok(chunk) => chunk,
@@ -5921,7 +6044,10 @@ async fn send_h2_upstream_response_stream(
                 );
                 break;
             }
-            Err(error) => return Err(error).context("read upstream response chunk"),
+            Err(error) => {
+                cut = Some(anyhow::Error::new(error).context("read upstream response chunk"));
+                break;
+            }
         };
         response_body_bytes += chunk.len();
         response_summary.append(&chunk);
@@ -5957,7 +6083,9 @@ async fn send_h2_upstream_response_stream(
                     && !saw_complete_responses_tool_call
                     && !saw_responses_tool_call_identity
                 {
-                    return Err(error);
+                    // The agent cancelled the stream.
+                    cut = Some(error);
+                    break;
                 }
                 // Codex treats the Responses API's `[DONE]` marker as the
                 // authoritative end of an SSE turn and may reset the HTTP/2
@@ -5988,36 +6116,44 @@ async fn send_h2_upstream_response_stream(
     // stream reset wins that race.
     let has_terminal_capture_evidence =
         saw_sse_terminal || saw_complete_responses_tool_call || saw_responses_tool_call_identity;
-    let (tail, outcome) = transform.finish().await;
-    if !tail.is_empty() {
-        if let Err(error) = send_h2_data(send_stream, Bytes::from(tail), false).await {
-            if !has_terminal_capture_evidence {
-                return Err(error);
+    // A cut stream ends here: the agent is gone, or it must see its stream
+    // reset rather than ended, which would tell it the body was whole.
+    if cut.is_none() {
+        let mut agent_reset = |error: anyhow::Error, message: &str| {
+            if has_terminal_capture_evidence {
+                tracing::debug!(error = %format!("{error:#}"), "{message}");
+            } else {
+                if cut.is_none() {
+                    cut = Some(error);
+                }
             }
-            tracing::debug!(
-                %error,
-                "downstream reset HTTP/2 stream while flushing the held response tail"
+        };
+        let (tail, outcome) = transform.finish().await;
+        if !tail.is_empty() {
+            if let Err(error) = send_h2_data(send_stream, Bytes::from(tail), false).await {
+                agent_reset(
+                    error,
+                    "downstream reset HTTP/2 stream while flushing the held response tail",
+                );
+            }
+        }
+        if let Some(outcome) = outcome {
+            emit_rehydration_events(context, session_id, &outcome);
+        }
+        if let Err(error) = send_h2_data(send_stream, Bytes::new(), true).await {
+            agent_reset(
+                error,
+                "downstream reset HTTP/2 stream before redundant terminal END_STREAM",
             );
         }
     }
-    if let Some(outcome) = outcome {
-        emit_rehydration_events(context, session_id, &outcome);
-    }
-    if let Err(error) = send_h2_data(send_stream, Bytes::new(), true).await {
-        if !has_terminal_capture_evidence {
-            return Err(error);
-        }
-        tracing::debug!(
-            %error,
-            "downstream reset HTTP/2 stream before redundant terminal END_STREAM"
-        );
-    }
     let first_usage_at_ns = response_summary.first_usage_at_ns();
-    Ok((
-        response_body_bytes,
-        response_summary.finish(),
+    Ok(StreamedResponse {
+        body_bytes: response_body_bytes,
+        summary: response_summary.finish(),
         first_usage_at_ns,
-    ))
+        cut,
+    })
 }
 
 /// OpenTelemetry (M1): start the LLM span of one inference exchange, and the
@@ -13280,10 +13416,21 @@ data: [DONE]
             None,
         )
         .await;
-        log.record("result", &result.as_ref().map(|(bytes, _, _)| *bytes));
+        log.record(
+            "result",
+            &result.as_ref().map(|streamed| (streamed.body_bytes, streamed.cut.is_some())),
+        );
         log.record("agent_saw", &String::from_utf8_lossy(&agent.written));
-        let (response_body_bytes, summary, _) =
-            result.expect("an agent closing after the SSE terminal keeps the exchange");
+        let StreamedResponse {
+            body_bytes: response_body_bytes,
+            summary,
+            cut,
+            ..
+        } = result.expect("an agent closing after the SSE terminal keeps the exchange");
+        assert!(
+            cut.is_none(),
+            "a close after the SSE terminal is no cut: {cut:?}"
+        );
         assert_eq!(response_body_bytes, sse.len());
         assert!(
             String::from_utf8_lossy(&summary).contains("response.completed"),
@@ -13291,8 +13438,10 @@ data: [DONE]
         );
     }
 
-    /// The counterpart: an agent that closes before the SSE terminal reached
-    /// it still fails the exchange, as an interrupted response.
+    /// The counterpart: an agent gone before even the response head reached
+    /// it fails the exchange, as an interrupted response. (One that leaves
+    /// after the stream began is a cut stream, still published:
+    /// `tests/remote_cancelled_streams.rs`.)
     #[tokio::test]
     async fn http11_agent_closing_before_the_sse_terminal_fails_the_exchange() {
         let mut log = TestLog::new("http11_agent_closing_before_the_sse_terminal");

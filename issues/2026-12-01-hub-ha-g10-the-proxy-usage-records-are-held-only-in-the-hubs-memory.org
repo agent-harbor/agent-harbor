@@ -48,10 +48,13 @@
 * Plan
 
   [[file:../milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org][Hub-HA-On-PostgreSQL]], FHA-M10. selection-and-accounts (the proxy is
-  the feed's sending side) chose option 1 on 2026-12-01. Its four conditions
-  for the proxy's sender are in FHA-M10: a duplicate key is answered as taken;
-  a busy hub answers 503 or 429, never a final 4xx; one batched insert per
-  post; no 200 for an uncommitted tail. The options were:
+  the feed's sending side) chose option 1 on 2026-12-01. On 2026-12-02 the
+  operator made the store optional and off by default: it is defined by
+  [[file:../specs/LLM-Request-Capture.md::LRC-AREQ7][LRC-AREQ7]] (landed 0a25fa788d6d) and implemented by the agent-harbor
+  Status Row plan's M2g (owner ah-status-row). LRC-AREQ7 carries the sender
+  conditions that were in FHA-M10. FHA-M10 keeps its own requirement that an
+  HA deployment turns the store on: the HA NixOS module sets it, and an HA hub
+  with it off warns at start. The options were:
 
   1. Recommended: *persisted usage rows.* The posting handler commits each
      record as a row, unique on =(org, session, request_id)=, before it
@@ -69,4 +72,4 @@
      doesn't have today.
 
   Requirements: =specs/Durable-Execution-State-and-HA.md= § 10 (FHA-AREQ3);
-  =specs/LLM-Request-Capture.md= LRC-AREQ1.
+  =specs/LLM-Request-Capture.md= LRC-AREQ1 and LRC-AREQ7.

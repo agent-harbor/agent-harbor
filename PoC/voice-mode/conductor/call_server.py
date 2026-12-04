@@ -89,7 +89,10 @@ the loopback only. One call at a time, labs or engine.
                                         recorded); no talker: the cascade
       {"type": "answer"}                the call starts; audio is taken only after it
       binary: microphone PCM16 mono at 16 kHz
-      {"type": "hangup"}                before the answer it ends the ring; after, the call (client_closed)
+      {"type": "hangup", "reason"?}     before the answer it ends the ring; after, the call, with
+                                        "reason" when it is one of the call's end reasons (the hub
+                                        sends user_requested for the user's Hang up, API.md), else
+                                        client_closed
       {"type": "ping", "id", "t"} | {"type": "player_stats", ...}   the answering surface's, as the page's
       {"type": "verdict_answer", "n", "action": "confirm"|"discard", "text"?}   kept in the record
       {"type": "next"|"back"|"skip"}    the inbox commands, ignored until approved (call-surfaces question 2)
@@ -128,7 +131,7 @@ from typing import Awaitable, Callable
 from aiohttp import WSCloseCode, WSMsgType, web
 
 from audio_io import FRAME_BYTES
-from call_mode import LANGUAGES, KINDS, CallConductor, WsOutput, item_context, talker_is_shared
+from call_mode import END_REASONS, LANGUAGES, KINDS, CallConductor, WsOutput, item_context, talker_is_shared
 from talker_prompts import brief_item
 from call_record import CallRecord
 from talker_choices import BUILT_IN, find, public
@@ -721,7 +724,7 @@ class CallServer:
             elif kind == "hangup":
                 if self.ring is ring:
                     if ring.answered_by is ws:
-                        await self._finish("client_closed")
+                        await self._finish(_hangup_reason(m))
                     else:
                         await self._end_ring("hub_hangup")
             elif kind == "verdict_answer":
@@ -1165,6 +1168,17 @@ def _is_loopback(remote) -> bool:
         return ipaddress.ip_address((remote or "").split("%")[0]).is_loopback
     except ValueError:
         return False
+
+
+def _hangup_reason(m) -> str:
+    """The end reason of the hub's `hangup` after the answer: the frame's `reason`
+    when it is one of the call's end reasons (call_mode.END_REASONS), else
+    client_closed. The hub sends user_requested for the user's Hang up
+    (specs/REST-Service/API.md, `POST /api/v1/voice/calls/{callId}/hangup`); a
+    frame without a reason, or with one the call does not know, keeps the
+    behaviour before reasons were read, so a hang-up always ends the call."""
+    reason = m.get("reason")
+    return reason if isinstance(reason, str) and reason in END_REASONS else "client_closed"
 
 
 def _engine_brief(m, kind, where) -> Brief:

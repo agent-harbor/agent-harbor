@@ -708,17 +708,20 @@ pub(crate) fn manager_feed_fork_check(
 
 /// `--acp-stdio` hands the agent's stdio to the caller (`specs/Manager-Agent.md`
 /// § "The long-lived ACP agent host", "Start"), so it needs an ACP agent to
-/// hand over, has no prompt of its own to send, and must run where its
+/// hand over, has no prompt of its own to send nor a model to select (the
+/// caller opens the sessions and chooses their models), and must run where its
 /// caller's pipes are: not handed to a server, not in a devcontainer or VM.
 /// A `--manager-feed` of role `host` (`feed_host`) is the long-lived ACP
 /// host's launch, whose stdio the host must be handed, so it needs
 /// `--acp-stdio`.
+#[allow(clippy::too_many_arguments)] // one flag per refusal, as the call site reads them
 pub(crate) fn acp_stdio_launch_check(
     acp_stdio: bool,
     feed_host: bool,
     agent: AgentSoftware,
     acp_agent_cmd: Option<&str>,
     has_prompt: bool,
+    has_model: bool,
     handed_to_server: bool,
     in_container: bool,
 ) -> anyhow::Result<()> {
@@ -741,6 +744,15 @@ pub(crate) fn acp_stdio_launch_check(
         anyhow::bail!(
             "--acp-stdio takes no --prompt: the caller is the agent's ACP client and sends its \
              own prompts"
+        );
+    }
+    if has_model {
+        // The bridge opens no ACP session, so a model would be dropped in
+        // silence: the caller chooses each session's model with
+        // `session/set_model` (specs/CLI/server.md, "ACP stdio").
+        anyhow::bail!(
+            "--acp-stdio takes no --model: the caller is the agent's ACP client and chooses each \
+             session's model itself (session/set_model)"
         );
     }
     if handed_to_server {
@@ -9710,6 +9722,7 @@ impl AgentStartArgs {
             self.agent,
             self.acp_agent_cmd.as_deref(),
             self.prompt.is_some(),
+            self.model.is_some(),
             self.direct_remote_base_url().is_some(),
             self.skips_host_workspace_prep_for_remote_sandbox(),
         )?;
@@ -20353,15 +20366,14 @@ impl AgentStartArgs {
             // credentials; richer credential discovery (file + IMDS)
             // is in the per-adapter `CloudCredentials` impl.
             "aws-ec2" => {
-                use ah_cloud_vm::aws::AwsEc2Orchestrator;
                 // `AWS_EC2_ENDPOINT` points the adapter at a mock EC2
                 // server (Moto in the SC15 mock-cloud lane); unset in
                 // production, where the regional endpoint is computed
                 // from the resolved credentials' region.
                 // `[cloud.aws]` supplies the launch parameters.
                 let config = crate::agent::cloud_vm_session_launcher::aws_ec2_config_from_host()?;
-                let orch =
-                    AwsEc2Orchestrator::from_default_chain_with_config(config).map_err(|e| {
+                let orch = crate::agent::cloud_vm_session_launcher::aws_ec2_orchestrator(config)
+                    .map_err(|e| {
                         anyhow::anyhow!(
                             "AWS EC2 orchestrator failed to initialize: {}. \
                          Provide credentials through AWS_ACCESS_KEY_ID + \

@@ -571,6 +571,14 @@ pub struct SwitchableSession {
     /// How the status row and the palette name the leader in this host
     /// (LRK-AREQ2); the recorder sets it from the terminal it runs in.
     leader_form: LeaderForm,
+    /// Whether the session runs inside Agent Harbor's own multiplexer, the
+    /// one New conversation opens its session in: with the session's
+    /// snapshots, what decides whether New conversation is offered
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ18). The live recorder
+    /// sets it from `$TMUX` ([`Self::set_multiplexer_is_agent_harbors`]);
+    /// `true` until it does, so a session built without a recorder (a test)
+    /// keeps the command.
+    multiplexer_is_agent_harbors: bool,
     /// The open command palette (LRK-AREQ4).
     palette: Option<CommandPalette>,
     /// Where the palette was drawn by the last render, for click-outside.
@@ -783,7 +791,7 @@ impl SwitchableSession {
         // The native views' gutter is measured or configured
         // (`tui.status-bar.gutter`, SVSB-AREQ5).
         native.set_status_row_gutter_setting(settings.status_bar_gutter());
-        // The configured templates and drop order (SVSB-AREQ8).
+        // The configured templates, with their priorities (SVSB-AREQ8, SVSB-AREQ15).
         native.set_status_bar_layout(settings.status_bar_layout.clone());
         activity.set_status_bar_layout(settings.status_bar_layout.clone());
         let mut session = Self {
@@ -823,6 +831,7 @@ impl SwitchableSession {
             live: false,
             leader_pending: false,
             leader_form: LeaderForm::default(),
+            multiplexer_is_agent_harbors: true,
             palette: None,
             palette_rect: None,
             status_popup: None,
@@ -976,6 +985,12 @@ impl SwitchableSession {
     /// (0: the cost, 1: the spending rate): the one that was clicked.
     fn open_cost_popup_at(&mut self, anchor_index: usize) {
         self.status_popup = Some(crate::view::cost_popup::cost_popup_at(anchor_index));
+        // The popup names the account and its limits (SVSB-AREQ17): read them
+        // once more as it opens, as the account popup does.
+        let usage = self.activity.session_usage();
+        if usage.account_popup_offered() {
+            usage.open_account();
+        }
     }
 
     /// Whether the version popup is open (`specs/Session-Viewer-Status-Bar.md`
@@ -1061,6 +1076,19 @@ impl SwitchableSession {
         self.activity.session_usage_mut().tick_account()
     }
 
+    /// The signal the account answers set; the live loop awaits it instead of
+    /// ticking every second (RA-M4b).
+    pub fn account_answers(&self) -> std::sync::Arc<crate::view_model::account_popup::Changed> {
+        self.activity.session_usage().account_answers()
+    }
+
+    /// How long until [`Self::tick_account`] next has something to do on its
+    /// own: the poll's deadline or the countdown's next minute; `None` when
+    /// nothing is timed.
+    pub fn account_next_look(&self) -> Option<std::time::Duration> {
+        self.activity.session_usage().account_next_look()
+    }
+
     /// Close the open status-row popup; the version popup's requests still
     /// awaited are not asked for any more.
     fn close_status_popup(&mut self) {
@@ -1079,6 +1107,12 @@ impl SwitchableSession {
             PopupAction::OpenInboxItem(index) => {
                 self.close_status_popup();
                 self.go_to_inbox_item(index);
+            }
+            // The cost popup's `Account` row: one status-row popup is open at
+            // a time (SVSB-AREQ11), so the account popup replaces it.
+            PopupAction::OpenAccountPopup => {
+                self.close_status_popup();
+                self.open_account_popup();
             }
         }
     }
@@ -1484,6 +1518,21 @@ impl SwitchableSession {
     ) {
         self.native.set_fs_snapshot_mode(mode);
         self.activity.set_fs_snapshot_mode(mode);
+        // New conversation follows the snapshot mode too (SVSB-AREQ18).
+        self.refresh_live_status();
+    }
+
+    /// Set the status-row facts the session's agent shows on its own screen
+    /// (`specs/Agent-Capability-Model.md` ACM-AREQ2,
+    /// [`crate::view::status_bar::agent_screen_facts`]). Only the native view,
+    /// which draws the agent's own screen above its row, leaves their widgets
+    /// out; the Agent Activity view keeps every widget
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ16).
+    pub fn set_agent_screen_facts(
+        &mut self,
+        facts: &'static [ah_scenario_format::agent_question::ScreenFact],
+    ) {
+        self.native.set_agent_screen_facts(facts);
     }
 
     /// Set the session's third-party agent, whose inset in the gutter table
@@ -2886,6 +2935,25 @@ impl SwitchableSession {
         self.refresh_live_status();
     }
 
+    /// Say whether the session runs inside Agent Harbor's own multiplexer
+    /// (`ah_mux::tmux::is_in_ah_tmux`). Outside it New conversation is not
+    /// offered: its status-row widget, its follower and its palette row are
+    /// withheld, because the session it starts would open in Agent Harbor's
+    /// own tmux, not in the operator's (`specs/Session-Viewer-Status-Bar.md`
+    /// SVSB-AREQ18, the operator's decision of 2026-12-02).
+    pub fn set_multiplexer_is_agent_harbors(&mut self, own: bool) {
+        self.multiplexer_is_agent_harbors = own;
+        self.refresh_live_status();
+    }
+
+    /// Whether New conversation is offered (SVSB-AREQ18): inside Agent
+    /// Harbor's own multiplexer, while the session records filesystem
+    /// snapshots (the command starts from the latest snapshot moment and does
+    /// nothing without one).
+    pub fn new_conversation_offered(&self) -> bool {
+        self.multiplexer_is_agent_harbors && self.native.fs_snapshot_mode().records_changes()
+    }
+
     /// Attach (or detach) the inbox order the viewer navigates (LRK-AREQ7).
     /// While one is attached `keys:inbox-next`/`keys:inbox-prev` act without
     /// the leader, the palette lists them and the status row shows `‹ N ›`.
@@ -2964,6 +3032,11 @@ impl SwitchableSession {
             self.inbox.as_ref().map(|inbox| inbox.count()),
         );
         shortcuts.tools = crate::live_keys::live_tool_chips(&keymap, &configured);
+        // New conversation's widget only where the command can act
+        // (SVSB-AREQ18).
+        if !self.new_conversation_offered() {
+            shortcuts.new = None;
+        }
         self.activity.set_status_shortcuts(shortcuts.clone());
         self.native.status_shortcuts = shortcuts;
     }
@@ -2972,6 +3045,11 @@ impl SwitchableSession {
     /// native view's instruction overlay, as `keys:draft-new-task` opens it,
     /// shown over the Agent Activity view first.
     fn new_conversation<S: TerminalModeSwitch>(&mut self, switch: &mut S) -> io::Result<()> {
+        // The widget is not drawn where the command is not offered
+        // (SVSB-AREQ18); a stale hit zone acts no more than the key would.
+        if !self.new_conversation_offered() {
+            return Ok(());
+        }
         if self.active.is_activity() {
             self.set_active(ActiveUi::Native, switch)?;
         }
@@ -3078,6 +3156,7 @@ impl SwitchableSession {
             inbox: self.inbox.is_some(),
             recorded_changes: self.native.fs_snapshot_mode().records_changes(),
             account_popup: self.activity.session_usage().account_popup_offered(),
+            new_conversation: self.new_conversation_offered(),
         }
     }
 
@@ -3286,8 +3365,11 @@ impl SwitchableSession {
             return self.run_live_command(cmd.operation, switch);
         }
         // New conversation's post-leader key acts over either view, as its
-        // widget says in both (SVSB-AREQ14).
-        if keymap.matches(KeyboardOperation::NewConversation, &key) {
+        // widget says in both (SVSB-AREQ14), where it is offered at all
+        // (SVSB-AREQ18); elsewhere the key is no follower.
+        if keymap.matches(KeyboardOperation::NewConversation, &key)
+            && self.new_conversation_offered()
+        {
             return self.run_live_command(KeyboardOperation::NewConversation, switch);
         }
         if self.active.is_activity() {

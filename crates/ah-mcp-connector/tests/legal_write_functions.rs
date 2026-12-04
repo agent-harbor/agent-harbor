@@ -8,9 +8,14 @@
 //! them, that a session-side call of one is never executed, and that an
 //! approved execution sends exactly the specified request.
 //!
-//! This slice (S1) covers the `notion` connector. Each test is a table over
-//! connectors, so the Google Workspace and PandaDoc slices add their rows and
-//! cases to the same tests rather than writing new ones.
+//! Slice S1 covers the `notion` connector, slice S2 the PandaDoc tools of
+//! `docusign-pandadoc` and slice S3a its DocuSign tools. The shared tests are
+//! tables over connectors, so the Google Workspace slice adds its rows and
+//! cases to the same tests rather than writing new ones. The DocuSign
+//! writes' exact requests are shown in process
+//! (`legal_docusign_in_process.rs`), because no production build can reach
+//! DocuSign until the per-tenant host template exists; here they are listed
+//! by mode and never run from the session.
 //!
 //! An approved execution is driven the way the approved-call executor
 //! (`ah extensions connector-call`) drives it: the process is started with
@@ -24,7 +29,8 @@
 //! What is a stand-in, and why:
 //!
 //! - **The SaaS APIs are fixture replays** inside an `InterceptingProxy`. A
-//!   test cannot hold a live Notion integration, and the claims are about
+//!   test cannot hold a live Notion integration or PandaDoc account, and
+//!   the claims are about
 //!   the exact request that reaches the provider (method, host, path, query,
 //!   headers, body) and that a refused call sends none, which only a
 //!   recorder at the receiving end can show. The answers are
@@ -41,7 +47,7 @@
 
 mod common;
 
-use ah_mcp_connector::connectors::notion;
+use ah_mcp_connector::connectors::{docusign_pandadoc, notion};
 use ah_mcp_connector::test_support::{FixtureSet, RecordedRequest};
 use common::{Session, legal_fixtures, manifest_idempotent_tools, manifest_tiers};
 use serde_json::{Map, Value, json};
@@ -56,34 +62,79 @@ const KEY: &str = "prop_01JE6N0T10N000000000000001";
 const NOTION_WRITE_TOKEN: &str = "ah_broker_ref:notion:notion-write-token";
 const NOTION_SESSION_TOKEN: &str = "ah_broker_ref:notion:notion-integration-token";
 
+/// The executor's PandaDoc credential (`pandadoc-write-oauth`, scopes `read`
+/// and `write`) and the session's read-only one (`pandadoc-oauth`).
+const PANDADOC_WRITE_TOKEN: &str = "ah_broker_ref:pandadoc:pandadoc-write-oauth";
+const PANDADOC_SESSION_TOKEN: &str = "ah_broker_ref:pandadoc:pandadoc-oauth";
+
+/// The session's DocuSign credential (`docusign-oauth`, scope `signature`,
+/// which operator decision (a) removes in M6 S3b). The executor has no
+/// DocuSign credential until S3b.
+const DOCUSIGN_SESSION_TOKEN: &str = "ah_broker_ref:docusign:docusign-oauth";
+const DOCUSIGN_ACCOUNT: &str = "8f1c2d3e-4a5b-4c6d-8e7f-9a0b1c2d3e4f";
+const DOCUSIGN_DRAFT: &str = "93be49ab-afa0-4adf-933c-f752070d71ec";
+
+const PANDADOC_TEMPLATE: &str = "hryJY9mqYZHjQCYQuSjRQg";
+const PANDADOC_FOLDER: &str = "QMDSzwabfFzTgjW4kUijqQ";
+const PANDADOC_NEW_DOCUMENT: &str = "D3okRfgHRX7NEhavcACReB";
+/// A document in `document.draft`, the one status PandaDoc sends from.
+const PANDADOC_DRAFT: &str = "msFYActMfJHqNTKH8YSvF1";
+/// A draft whose template has an approval workflow: a send moves it to
+/// `document.waiting_approval`.
+const PANDADOC_DRAFT_WITH_APPROVAL: &str = "cKbJ7ptXgMLz3Mo7nTwMyF";
+/// A document PandaDoc is still creating (`document.uploaded`).
+const PANDADOC_UPLOADED: &str = "mXpGsEBHdSFW97zKXq75hm";
+/// A document already sent: what a send repeated after a lost answer finds.
+const PANDADOC_SENT: &str = "qhHUDZkpyTwqoxjfsJdeVP";
+
 const NOTION_ROW: &str = "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
 const NOTION_NEW_ROW: &str = "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f";
 const NOTION_MISSING_PAGE: &str = "1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e";
 const NOTION_DATABASE: &str = "0f1e2d3c-4b5a-4968-8776-5a4b3c2d1e0f";
 
 /// One connector's write tools as this suite drives them: the handler, its
-/// packaged Extension, the variable its credential is injected as, the
-/// executor's value of it, and valid arguments for each write tool.
+/// packaged Extension, the variables its executor credentials are injected
+/// as with the executor's values of them, and valid arguments for each write
+/// tool.
 struct WriteConnector {
     handler: &'static str,
     extension: &'static str,
-    credential_env: &'static str,
-    executor_token: &'static str,
+    executor_env: &'static [(&'static str, &'static str)],
     valid_arguments: fn(&str) -> Value,
 }
 
-/// The connectors whose write tier is built. Later slices add theirs.
-const WRITE_CONNECTORS: &[WriteConnector] = &[WriteConnector {
-    handler: "notion",
-    extension: "notion-knowledge",
-    credential_env: notion::CREDENTIAL_ENV,
-    executor_token: NOTION_WRITE_TOKEN,
-    valid_arguments: |tool| match tool {
-        "notion.pages.update" => notion_update_arguments(),
-        "notion.databases.create_row" => notion_row_arguments(),
-        other => panic!("no arguments for {other}"),
+/// The connectors whose write tier is built: Notion (S1), and PandaDoc (S2)
+/// with DocuSign (S3a), which share `docusign-pandadoc`. Its executor holds
+/// only `pandadoc-write-oauth`: `docusign-write-oauth` is declared with M6
+/// S3b, so the executor's environment has no DocuSign variable. Later
+/// slices add theirs.
+const WRITE_CONNECTORS: &[WriteConnector] = &[
+    WriteConnector {
+        handler: "notion",
+        extension: "notion-knowledge",
+        executor_env: &[(notion::CREDENTIAL_ENV, NOTION_WRITE_TOKEN)],
+        valid_arguments: |tool| match tool {
+            "notion.pages.update" => notion_update_arguments(),
+            "notion.databases.create_row" => notion_row_arguments(),
+            other => panic!("no arguments for {other}"),
+        },
     },
-}];
+    WriteConnector {
+        handler: "docusign-pandadoc",
+        extension: "docusign-pandadoc-legal",
+        executor_env: &[(
+            docusign_pandadoc::PANDADOC_CREDENTIAL_ENV,
+            PANDADOC_WRITE_TOKEN,
+        )],
+        valid_arguments: |tool| match tool {
+            "pandadoc.documents.create_from_template" => pandadoc_create_arguments(),
+            "pandadoc.documents.send" => pandadoc_send_arguments(),
+            "docusign.envelopes.create_draft" => docusign_draft_arguments(),
+            "docusign.envelopes.send" => docusign_send_arguments(),
+            other => panic!("no arguments for {other}"),
+        },
+    },
+];
 
 fn notion_update_arguments() -> Value {
     json!({"page_id": NOTION_ROW, "properties": {
@@ -97,6 +148,49 @@ fn notion_row_arguments() -> Value {
         "Name": {"title": [{"text": {"content": "Initech"}}]},
         "Status": {"status": {"name": "Onboarding"}},
     }})
+}
+
+/// A draft from the template with every optional field: two recipients (one
+/// with names), two template variables and a folder.
+fn pandadoc_create_arguments() -> Value {
+    json!({
+        "template_id": PANDADOC_TEMPLATE,
+        "name": "Initech MSA",
+        "recipients": [
+            {"email": "peter@initech.example", "role": "Client", "first_name": "Peter", "last_name": "Gibbons"},
+            {"email": "legal@agent-harbor.example", "role": "Vendor"},
+        ],
+        "tokens": [
+            {"name": "Client.Company", "value": "Initech LLC"},
+            {"name": "Term.Months", "value": "24"},
+        ],
+        "folder_id": PANDADOC_FOLDER,
+    })
+}
+
+/// A send of the draft with a subject and a message.
+fn pandadoc_send_arguments() -> Value {
+    json!({
+        "document_id": PANDADOC_DRAFT,
+        "subject": "Please sign: Acme MSA",
+        "message": "Hello Jordan,\nthe MSA is ready for your signature.",
+    })
+}
+
+/// A DocuSign draft envelope from a template, with an email message.
+fn docusign_draft_arguments() -> Value {
+    json!({
+        "account_id": DOCUSIGN_ACCOUNT,
+        "template_id": "b7c1d2e3-f4a5-4b6c-8d7e-9f0a1b2c3d4e",
+        "email_subject": "Please sign: Initech NDA",
+        "email_blurb": "Hello Peter,\nthe NDA is ready for your signature.",
+        "template_roles": [{"role_name": "Client", "name": "Peter Gibbons", "email": "peter@initech.example"}],
+    })
+}
+
+/// A send of the DocuSign draft envelope.
+fn docusign_send_arguments() -> Value {
+    json!({"account_id": DOCUSIGN_ACCOUNT, "envelope_id": DOCUSIGN_DRAFT})
 }
 
 fn invalid(answer: &Value) -> bool {
@@ -147,22 +241,38 @@ async fn each_legal_tool_is_listed_by_mode_and_runs_only_as_an_approved_executio
             "{} has a write tier",
             connector.extension
         );
-        if connector.handler == "notion" {
-            assert_eq!(write, notion::WRITE_TOOLS);
-            assert_eq!(
-                manifest_idempotent_tools(connector.extension),
-                notion::IDEMPOTENT_WRITE_TOOLS,
-                "the handler's idempotent writes are the manifest's"
-            );
+        match connector.handler {
+            "notion" => {
+                assert_eq!(write, notion::WRITE_TOOLS);
+                assert_eq!(
+                    manifest_idempotent_tools(connector.extension),
+                    notion::IDEMPOTENT_WRITE_TOOLS,
+                    "the handler's idempotent writes are the manifest's"
+                );
+            }
+            "docusign-pandadoc" => {
+                assert_eq!(write, docusign_pandadoc::WRITE_TOOLS);
+                // No write is idempotent: a second PandaDoc create adds a
+                // second document and what a second send answers is not
+                // documented; a second DocuSign draft adds a second envelope,
+                // and its send's status read and `PUT` are two requests. So
+                // the executor never re-sends any of them.
+                assert!(
+                    manifest_idempotent_tools(connector.extension).is_empty(),
+                    "{}",
+                    connector.extension
+                );
+            }
+            other => panic!("no write tier expected for {other}"),
         }
-        let env = [(connector.credential_env, connector.executor_token)];
+        let env = connector.executor_env;
         for mode in ["read-only", "write-gated"] {
             let mut session = Session::start(
                 SUITE,
                 &format!("modes-{}-{mode}", connector.handler),
                 &[connector.handler, "--mode", mode],
                 FixtureSet::default(),
-                &env,
+                env,
             )
             .await;
             let listed = session.list().await;
@@ -193,7 +303,7 @@ async fn each_legal_tool_is_listed_by_mode_and_runs_only_as_an_approved_executio
                 connector.handler,
                 "read-only",
                 FixtureSet::default(),
-                &env,
+                env,
                 tool,
                 (connector.valid_arguments)(tool),
             )
@@ -252,6 +362,9 @@ fn the_notion_write(requests: &[RecordedRequest], method: &str, path: &str) -> V
 /// id, an empty, oversized or non-object `properties`, a property name out of
 /// bounds or blank, a value of a forbidden or unknown type, a value with more
 /// than one key or that is not an object.
+///
+/// The PandaDoc writes (S2) are the same claims for their requests and run
+/// at the end, from [`pandadoc_writes_send_exactly_the_specified_requests`].
 #[tokio::test]
 async fn legal_write_functions_send_exactly_the_specified_requests() {
     let env = [(notion::CREDENTIAL_ENV, NOTION_WRITE_TOKEN)];
@@ -498,6 +611,8 @@ async fn legal_write_functions_send_exactly_the_specified_requests() {
         let body = the_notion_write(&requests, "PATCH", &format!("/v1/pages/{NOTION_ROW}"));
         assert_eq!(body, json!({"properties": properties}));
     }
+
+    pandadoc_writes_send_exactly_the_specified_requests().await;
 }
 
 /// The session's own credential never runs a write: a session-side call in
@@ -523,4 +638,584 @@ async fn a_session_side_notion_write_sends_nothing_with_the_session_credential()
     }
     let requests = session.finish().await;
     assert!(requests.is_empty(), "{requests:?}");
+}
+
+/// The one request an approved PandaDoc write sent: to `api.pandadoc.com`
+/// through the tunnel, with the executor's `pandadoc-write-oauth` as a bearer
+/// token (never the session's `pandadoc-oauth`), a JSON body and no
+/// idempotency key (PandaDoc takes none). Returns its body as an object.
+fn the_pandadoc_write(requests: &[RecordedRequest], path: &str) -> Map<String, Value> {
+    assert_eq!(requests.len(), 1, "exactly one request: {requests:#?}");
+    let request = &requests[0];
+    assert_eq!(
+        (request.method.as_str(), request.path.as_str()),
+        ("POST", path),
+        "{request:#?}"
+    );
+    assert_eq!(request.tunnel.as_deref(), Some("api.pandadoc.com:443"));
+    assert_eq!(request.header("host"), Some("api.pandadoc.com"));
+    assert_eq!(
+        request.header("authorization"),
+        Some(format!("Bearer {PANDADOC_WRITE_TOKEN}").as_str())
+    );
+    assert_eq!(request.header("content-type"), Some("application/json"));
+    assert_eq!(request.header("accept"), Some("application/json"));
+    for (name, _) in &request.headers {
+        assert!(
+            !name.contains("idempotency"),
+            "no idempotency key is sent: {name}"
+        );
+    }
+    match serde_json::from_slice(&request.body).expect("a JSON body") {
+        Value::Object(body) => body,
+        other => panic!("the body is a JSON object: {other}"),
+    }
+}
+
+/// Run a PandaDoc write as one approved call with the executor's
+/// `pandadoc-write-oauth`, in `write-gated` mode, behind a proxy replaying
+/// `pandadoc-writes.json` when `fixtures` is set (and answering nothing
+/// otherwise).
+async fn pandadoc_call(
+    name: &str,
+    tool: &str,
+    arguments: Value,
+    fixtures: bool,
+) -> (Value, Vec<RecordedRequest>) {
+    let fixtures = if fixtures {
+        legal_fixtures("pandadoc-writes.json")
+    } else {
+        FixtureSet::default()
+    };
+    approved_call(
+        name,
+        "docusign-pandadoc",
+        "write-gated",
+        fixtures,
+        &[(
+            docusign_pandadoc::PANDADOC_CREDENTIAL_ENV,
+            PANDADOC_WRITE_TOKEN,
+        )],
+        tool,
+        arguments,
+    )
+    .await
+}
+
+/// Whether `value` holds a key `key` at any depth.
+fn holds_key(value: &Value, key: &str) -> bool {
+    match value {
+        Value::Object(map) => map.contains_key(key) || map.values().any(|v| holds_key(v, key)),
+        Value::Array(items) => items.iter().any(|v| holds_key(v, key)),
+        _ => false,
+    }
+}
+
+/// As an approved execution, through the binary and the TLS-intercepting
+/// proxy, each PandaDoc write sends exactly the specified request and
+/// returns the specified `contract` record
+/// (`specs/Department-SaaS-Connectors.md` § Legal and knowledge connector
+/// handlers, "Write tools"):
+///
+/// - `pandadoc.documents.create_from_template`: `POST /public/v1/documents`
+///   whose body is `name`, `template_uuid`, `recipients` (`email`, `role`
+///   and only the names given), `tokens` and `folder_uuid` only when given,
+///   and nothing else (no pricing tables, fields, images, content
+///   placeholders or metadata). The record is the listing's, status
+///   `uploaded`.
+/// - `pandadoc.documents.send`: `POST /public/v1/documents/{id}/send` whose
+///   body is `subject` and `message` only when given (`{}` with neither),
+///   never `silent`, `sender`, `reply_to`, `forwarding_settings` or
+///   `selected_approvers`. The record is the listing's plus `recipients` as
+///   `{signer_name, email}`, and no recipient's `shared_link` (the signing
+///   link PandaDoc returns) reaches the result, in the record or the raw
+///   answer. A template with an approval workflow answers
+///   `document.waiting_approval`, which the record reports as it is.
+///
+/// PandaDoc sends only a document in `document.draft`, and the function does
+/// not read the status first: a document still `uploaded`, and one already
+/// `sent` (what a send repeated after a lost answer finds), is PandaDoc's
+/// refusal, a tool error carrying its status and body, after the one send
+/// and nothing else. (The page documents `409` for the first; what it
+/// answers for the second is not documented, so its `409` here is
+/// hand-authored, and the claim does not depend on the code.)
+///
+/// Each result carries the proposal id with `provider_deduplicates: false`.
+/// Malformed arguments are `-32602` and send nothing; the bounds themselves
+/// are accepted.
+///
+/// Part of `legal_write_functions_send_exactly_the_specified_requests`, the
+/// one test of every connector's write requests (the module documentation).
+async fn pandadoc_writes_send_exactly_the_specified_requests() {
+    let create = "pandadoc.documents.create_from_template";
+    let send = "pandadoc.documents.send";
+
+    // create_from_template, with every optional field.
+    let (answer, requests) =
+        pandadoc_call("pandadoc-create", create, pandadoc_create_arguments(), true).await;
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    let body = the_pandadoc_write(&requests, "/public/v1/documents");
+    assert_eq!(
+        Value::Object(body),
+        json!({
+            "name": "Initech MSA",
+            "template_uuid": PANDADOC_TEMPLATE,
+            "recipients": [
+                {"email": "peter@initech.example", "role": "Client", "first_name": "Peter", "last_name": "Gibbons"},
+                {"email": "legal@agent-harbor.example", "role": "Vendor"},
+            ],
+            "tokens": [
+                {"name": "Client.Company", "value": "Initech LLC"},
+                {"name": "Term.Months", "value": "24"},
+            ],
+            "folder_uuid": PANDADOC_FOLDER,
+        })
+    );
+    let output = &answer["result"]["structuredContent"];
+    assert_eq!(output["connector"], "docusign-pandadoc");
+    assert_eq!(output["kind"], "contract");
+    assert_eq!(
+        output["record"],
+        json!({"source": "pandadoc", "kind": "contract", "source_id": PANDADOC_NEW_DOCUMENT,
+               "name": "Initech MSA", "status": "uploaded",
+               "created_at": "2026-11-29T10:00:00.000000Z",
+               "modified_at": "2026-11-29T10:00:00.000000Z", "expires_at": null})
+    );
+    assert_eq!(output["raw"]["status"], "document.uploaded");
+    assert_eq!(
+        output["idempotency"],
+        json!({"key": KEY, "provider_deduplicates": false})
+    );
+
+    // create_from_template, with only the required fields: no `tokens`,
+    // `folder_uuid` or recipient names are sent.
+    let (answer, requests) = pandadoc_call(
+        "pandadoc-create-minimal",
+        create,
+        json!({"template_id": PANDADOC_TEMPLATE, "name": "Globex NDA",
+               "recipients": [{"email": "bill@globex.example", "role": "Client"}]}),
+        true,
+    )
+    .await;
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    let body = the_pandadoc_write(&requests, "/public/v1/documents");
+    assert_eq!(
+        Value::Object(body),
+        json!({"name": "Globex NDA", "template_uuid": PANDADOC_TEMPLATE,
+               "recipients": [{"email": "bill@globex.example", "role": "Client"}]})
+    );
+    assert_eq!(
+        answer["result"]["structuredContent"]["record"]["source_id"],
+        "Fq8nWm2LkP4rTx6yZa9bCd"
+    );
+
+    // send, with a subject and a message.
+    let (answer, requests) =
+        pandadoc_call("pandadoc-send", send, pandadoc_send_arguments(), true).await;
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    let body = the_pandadoc_write(
+        &requests,
+        &format!("/public/v1/documents/{PANDADOC_DRAFT}/send"),
+    );
+    for never in [
+        "silent",
+        "sender",
+        "reply_to",
+        "forwarding_settings",
+        "selected_approvers",
+    ] {
+        assert!(!body.contains_key(never), "{never} is never sent: {body:?}");
+    }
+    assert_eq!(
+        Value::Object(body),
+        json!({"subject": "Please sign: Acme MSA",
+               "message": "Hello Jordan,\nthe MSA is ready for your signature."})
+    );
+    let output = &answer["result"]["structuredContent"];
+    assert_eq!(output["kind"], "contract");
+    assert_eq!(
+        output["record"],
+        json!({"source": "pandadoc", "kind": "contract", "source_id": PANDADOC_DRAFT,
+        "name": "Acme MSA", "status": "sent",
+        "created_at": "2026-11-10T10:00:00.000000Z",
+        "modified_at": "2026-11-29T11:00:00.000000Z",
+        "expires_at": "2027-01-28T11:00:00.000000Z",
+        "recipients": [
+            {"signer_name": "Jordan Blake", "email": "jordan@acme.example"},
+            {"signer_name": "Dana", "email": "dana@example.com"},
+        ]})
+    );
+    assert_eq!(output["raw"]["status"], "document.sent");
+    assert_eq!(
+        output["raw"]["recipients"][0]["email"],
+        "jordan@acme.example"
+    );
+    assert!(
+        !holds_key(output, "shared_link") && !answer.to_string().contains("token=a1b2"),
+        "no signing link reaches the session: {answer}"
+    );
+    assert_eq!(
+        output["idempotency"],
+        json!({"key": KEY, "provider_deduplicates": false})
+    );
+
+    // send with neither subject nor message: the body is `{}`, so PandaDoc
+    // uses its defaults and still emails the recipients.
+    let (answer, requests) = pandadoc_call(
+        "pandadoc-send-defaults",
+        send,
+        json!({"document_id": PANDADOC_DRAFT_WITH_APPROVAL}),
+        true,
+    )
+    .await;
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    let body = the_pandadoc_write(
+        &requests,
+        &format!("/public/v1/documents/{PANDADOC_DRAFT_WITH_APPROVAL}/send"),
+    );
+    assert!(body.is_empty(), "{body:?}");
+    let record = &answer["result"]["structuredContent"]["record"];
+    assert_eq!(record["status"], "waiting_approval");
+    assert_eq!(
+        record["recipients"],
+        json!([{"signer_name": "Bill Lumbergh", "email": "bill@globex.example"}])
+    );
+    assert!(!holds_key(&answer, "shared_link"), "{answer}");
+
+    // PandaDoc's refusals: a status other than draft (still uploaded; already
+    // sent, as a repeat after a lost answer finds it) and a role the template
+    // does not define. One request each, then a tool error with its status.
+    for (name, tool, arguments, path, status) in [
+        (
+            "pandadoc-send-uploaded",
+            send,
+            json!({"document_id": PANDADOC_UPLOADED}),
+            format!("/public/v1/documents/{PANDADOC_UPLOADED}/send"),
+            409,
+        ),
+        (
+            "pandadoc-send-repeated",
+            send,
+            json!({"document_id": PANDADOC_SENT, "message": "Please sign"}),
+            format!("/public/v1/documents/{PANDADOC_SENT}/send"),
+            409,
+        ),
+        (
+            "pandadoc-create-unknown-role",
+            create,
+            json!({"template_id": PANDADOC_TEMPLATE, "name": "Initech MSA",
+                   "recipients": [{"email": "peter@initech.example", "role": "Signer"}]}),
+            "/public/v1/documents".to_string(),
+            400,
+        ),
+    ] {
+        let (answer, requests) = pandadoc_call(name, tool, arguments, true).await;
+        assert_eq!(answer["result"]["isError"], true, "{name}: {answer}");
+        let details = &answer["result"]["structuredContent"]["details"];
+        assert_eq!(details["status"], status, "{name}: {answer}");
+        assert!(details["body"].is_object(), "{name}: {answer}");
+        the_pandadoc_write(&requests, &path);
+    }
+
+    // Malformed arguments: -32602, nothing sent.
+    let recipient = json!({"email": "peter@initech.example", "role": "Client"});
+    let with = |key: &str, value: Value| {
+        let mut arguments = pandadoc_create_arguments();
+        arguments[key] = value;
+        arguments
+    };
+    let with_recipient = |recipient: Value| with("recipients", json!([recipient]));
+    let with_token = |token: Value| with("tokens", json!([token]));
+    let without = |key: &str| {
+        let mut arguments = pandadoc_create_arguments();
+        arguments.as_object_mut().unwrap().remove(key);
+        arguments
+    };
+    let tokens = |count: usize| -> Value {
+        (0..count).map(|i| json!({"name": format!("Var.{i}"), "value": "x"})).collect()
+    };
+    let recipients = |count: usize| -> Value {
+        (0..count)
+            .map(|i| json!({"email": format!("r{i}@initech.example"), "role": format!("Role {i}")}))
+            .collect()
+    };
+    let mut malformed: Vec<(&str, Value)> = vec![
+        // Required fields missing.
+        (create, without("template_id")),
+        (create, without("name")),
+        (create, without("recipients")),
+        // Ids.
+        (create, with("template_id", json!("a/b"))),
+        (create, with("template_id", json!("x".repeat(256)))),
+        (create, with("folder_id", json!("../folders"))),
+        // `name`: blank, over 255 characters, a control character, not text.
+        (create, with("name", json!(""))),
+        (create, with("name", json!("   "))),
+        (create, with("name", json!("é".repeat(256)))),
+        (create, with("name", json!("MSA\u{7}"))),
+        (create, with("name", json!(5))),
+        // `recipients`: not an array, empty, over 50, an entry not an object.
+        (create, with("recipients", recipient.clone())),
+        (create, with("recipients", json!([]))),
+        (create, with("recipients", recipients(51))),
+        (create, with("recipients", json!(["peter@initech.example"]))),
+        // A recipient: no address, not a plain address, no role (PandaDoc
+        // would add it as a CC), a blank or overlong role, a blank or
+        // overlong name, a field the tool never sends.
+        (create, with_recipient(json!({"role": "Client"}))),
+        (
+            create,
+            with_recipient(json!({"email": "peter@initech", "role": "Client"})),
+        ),
+        (
+            create,
+            with_recipient(json!({"email": "Peter <peter@initech.example>", "role": "Client"})),
+        ),
+        (
+            create,
+            with_recipient(json!({"email": "peter@initech.example"})),
+        ),
+        (
+            create,
+            with_recipient(json!({"email": "peter@initech.example", "role": null})),
+        ),
+        (
+            create,
+            with_recipient(json!({"email": "peter@initech.example", "role": " "})),
+        ),
+        (
+            create,
+            with_recipient(json!({"email": "peter@initech.example", "role": "r".repeat(101)})),
+        ),
+        (
+            create,
+            with_recipient(
+                json!({"email": "peter@initech.example", "role": "Client", "first_name": ""}),
+            ),
+        ),
+        (
+            create,
+            with_recipient(
+                json!({"email": "peter@initech.example", "role": "Client", "last_name": "é".repeat(101)}),
+            ),
+        ),
+        (
+            create,
+            with_recipient(
+                json!({"email": "peter@initech.example", "role": "Client", "signing_order": 1}),
+            ),
+        ),
+        (
+            create,
+            with_recipient(
+                json!({"email": "peter@initech.example", "role": "Client", "phone": "+15550100"}),
+            ),
+        ),
+        // `tokens`: not an array, over 100, an entry not an object, a
+        // missing, blank, overlong or repeated name, a missing, blank,
+        // overlong or non-text value, a field the tool never sends.
+        (create, with("tokens", json!({"name": "A", "value": "b"}))),
+        (create, with("tokens", tokens(101))),
+        (create, with("tokens", json!(["Client.Company"]))),
+        (create, with_token(json!({"value": "x"}))),
+        (create, with_token(json!({"name": " ", "value": "x"}))),
+        (
+            create,
+            with_token(json!({"name": "n".repeat(101), "value": "x"})),
+        ),
+        (
+            create,
+            with(
+                "tokens",
+                json!([{"name": "A", "value": "1"}, {"name": "A", "value": "2"}]),
+            ),
+        ),
+        (create, with_token(json!({"name": "A"}))),
+        (create, with_token(json!({"name": "A", "value": "  "}))),
+        (
+            create,
+            with_token(json!({"name": "A", "value": "v".repeat(4001)})),
+        ),
+        (create, with_token(json!({"name": "A", "value": 24}))),
+        (
+            create,
+            with_token(json!({"name": "A", "value": "b", "type": "text"})),
+        ),
+    ];
+    // Unknown keys: the document fields the tool never sends, and the
+    // provider's own spelling of the fields it does.
+    for key in [
+        "pricing_tables",
+        "fields",
+        "images",
+        "content_placeholders",
+        "metadata",
+        "owner",
+        "tags",
+        "template_uuid",
+        "folder_uuid",
+    ] {
+        malformed.push((create, with(key, json!({}))));
+    }
+    // send: the id, the text bounds, and every field the tool never sends.
+    for arguments in [
+        json!({}),
+        json!({"document_id": "../documents"}),
+        json!({"document_id": PANDADOC_DRAFT, "subject": ""}),
+        json!({"document_id": PANDADOC_DRAFT, "subject": "  "}),
+        json!({"document_id": PANDADOC_DRAFT, "subject": "s".repeat(256)}),
+        json!({"document_id": PANDADOC_DRAFT, "subject": 1}),
+        json!({"document_id": PANDADOC_DRAFT, "message": ""}),
+        json!({"document_id": PANDADOC_DRAFT, "message": "m".repeat(5001)}),
+        json!({"document_id": PANDADOC_DRAFT, "message": "a\u{0}b"}),
+        json!({"document_id": PANDADOC_DRAFT, "silent": true}),
+        json!({"document_id": PANDADOC_DRAFT, "silent": false}),
+        json!({"document_id": PANDADOC_DRAFT, "sender": {"email": "ceo@agent-harbor.example"}}),
+        json!({"document_id": PANDADOC_DRAFT, "reply_to": "ceo@agent-harbor.example"}),
+        json!({"document_id": PANDADOC_DRAFT, "forwarding_settings": {"forwarding_allowed": true}}),
+        json!({"document_id": PANDADOC_DRAFT, "selected_approvers": {"steps": []}}),
+    ] {
+        malformed.push((send, arguments));
+    }
+    for (i, (tool, arguments)) in malformed.into_iter().enumerate() {
+        let (answer, requests) = pandadoc_call(
+            &format!("pandadoc-malformed-{i}"),
+            tool,
+            arguments.clone(),
+            false,
+        )
+        .await;
+        assert!(invalid(&answer), "{tool} {arguments}: {answer}");
+        assert!(requests.is_empty(), "{tool} {arguments}: {requests:?}");
+    }
+
+    // The bounds themselves are accepted and reach PandaDoc (which has no
+    // fixture for them and answers 404, a provider error), sent as given.
+    let at_most = json!({
+        "template_id": PANDADOC_TEMPLATE,
+        "name": "é".repeat(255),
+        "recipients": recipients(49).as_array().unwrap().iter().cloned().chain([json!({
+            "email": "last@initech.example", "role": "r".repeat(100),
+            "first_name": "f".repeat(100), "last_name": "é".repeat(100)})]).collect::<Vec<_>>(),
+        "tokens": tokens(99).as_array().unwrap().iter().cloned()
+            .chain([json!({"name": "n".repeat(100), "value": "v".repeat(4000)})]).collect::<Vec<_>>(),
+        "folder_id": "f".repeat(255),
+    });
+    let (answer, requests) =
+        pandadoc_call("pandadoc-create-bounds", create, at_most.clone(), false).await;
+    assert_eq!(answer["result"]["isError"], true, "{answer}");
+    assert_eq!(
+        answer["result"]["structuredContent"]["details"]["status"], 404,
+        "{answer}"
+    );
+    let body = the_pandadoc_write(&requests, "/public/v1/documents");
+    assert_eq!(body["name"], at_most["name"]);
+    assert_eq!(body["recipients"], at_most["recipients"]);
+    assert_eq!(body["tokens"], at_most["tokens"]);
+    assert_eq!(body["folder_uuid"], at_most["folder_id"]);
+    let subject = "s".repeat(255);
+    let message = "m".repeat(5000);
+    let (answer, requests) = pandadoc_call(
+        "pandadoc-send-bounds",
+        send,
+        json!({"document_id": "d".repeat(255), "subject": subject, "message": message}),
+        false,
+    )
+    .await;
+    assert_eq!(
+        answer["result"]["structuredContent"]["details"]["status"], 404,
+        "{answer}"
+    );
+    let path = format!("/public/v1/documents/{}/send", "d".repeat(255));
+    let body = the_pandadoc_write(&requests, &path);
+    assert_eq!(
+        Value::Object(body),
+        json!({"subject": subject, "message": message})
+    );
+}
+
+/// The session's own credential never runs a PandaDoc write: a session-side
+/// call in `write-gated` mode with only the session's read-only
+/// `pandadoc-oauth` present is the not-executed tool error and sends nothing,
+/// whatever its arguments, even with every fixture ready to answer.
+#[tokio::test]
+async fn a_session_side_pandadoc_write_sends_nothing_with_the_session_credential() {
+    let mut session = Session::start(
+        SUITE,
+        "pandadoc-session-side",
+        &["docusign-pandadoc", "--mode", "write-gated"],
+        legal_fixtures("pandadoc-writes.json"),
+        &[(
+            docusign_pandadoc::PANDADOC_CREDENTIAL_ENV,
+            PANDADOC_SESSION_TOKEN,
+        )],
+    )
+    .await;
+    for (tool, arguments) in [
+        (
+            "pandadoc.documents.create_from_template",
+            pandadoc_create_arguments(),
+        ),
+        ("pandadoc.documents.send", pandadoc_send_arguments()),
+        (
+            "pandadoc.documents.send",
+            json!({"document_id": PANDADOC_DRAFT, "silent": true}),
+        ),
+    ] {
+        let answer = session.call(tool, arguments.clone()).await;
+        assert!(not_executed(&answer), "{tool} {arguments}: {answer}");
+        let keyed = session.call_keyed(tool, arguments.clone(), KEY).await;
+        assert!(not_executed(&keyed), "{tool} {arguments}: {keyed}");
+    }
+    let requests = session.finish().await;
+    assert!(requests.is_empty(), "{requests:?}");
+}
+
+/// The session's own DocuSign credential never runs a DocuSign write (M6
+/// S3a): a session-side call in `write-gated` mode with only the session's
+/// `docusign-oauth` present (and the PandaDoc one) is the not-executed tool
+/// error and sends nothing, plain or carrying an idempotency key in a
+/// process the executor did not start, valid or not. (The production build
+/// has no DocuSign client in any case; the claim is that the session's call
+/// is refused before the write function, as the in-process handler test
+/// shows with a client present.)
+#[tokio::test]
+async fn a_session_side_docusign_write_sends_nothing_with_the_session_credential() {
+    let mut session = Session::start(
+        SUITE,
+        "docusign-session-side",
+        &["docusign-pandadoc", "--mode", "write-gated"],
+        FixtureSet::default(),
+        &[
+            (
+                docusign_pandadoc::DOCUSIGN_CREDENTIAL_ENV,
+                DOCUSIGN_SESSION_TOKEN,
+            ),
+            (
+                docusign_pandadoc::PANDADOC_CREDENTIAL_ENV,
+                PANDADOC_SESSION_TOKEN,
+            ),
+        ],
+    )
+    .await;
+    for (tool, arguments) in [
+        (
+            "docusign.envelopes.create_draft",
+            docusign_draft_arguments(),
+        ),
+        ("docusign.envelopes.send", docusign_send_arguments()),
+        (
+            "docusign.envelopes.send",
+            json!({"account_id": DOCUSIGN_ACCOUNT, "envelope_id": "../e"}),
+        ),
+    ] {
+        let answer = session.call(tool, arguments.clone()).await;
+        assert!(not_executed(&answer), "{tool} {arguments}: {answer}");
+        let keyed = session.call_keyed(tool, arguments.clone(), KEY).await;
+        assert!(not_executed(&keyed), "{tool} {arguments}: {keyed}");
+    }
+    let connects = session.proxy.connects();
+    let requests = session.finish().await;
+    assert!(requests.is_empty(), "{requests:?}");
+    assert!(connects.is_empty(), "{connects:?}");
 }

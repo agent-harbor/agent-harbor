@@ -14,8 +14,14 @@
 //! `pull_request_review_comment` / `discussion_comment` resolves
 //! `(channel_type = "github", platform_project_id = <repo_id>)` here
 //! before deciding whether to dispatch.
+//!
+//! The store runs on SQLite and on PostgreSQL (a hub on PostgreSQL builds it
+//! on its main database): every statement passes through
+//! [`ah_local_db::dialect::portable`], which numbers the placeholders for
+//! PostgreSQL.
 
 use ah_local_db::Database;
+use ah_local_db::dialect::portable;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -99,7 +105,8 @@ impl ChatProjectBindingStore {
         params: CreateProjectBindingParams,
     ) -> Result<ChatProjectBinding, ChatProjectBindingError> {
         let now = Utc::now().to_rfc3339();
-        sqlx::query(
+        let sql = portable(
+            self.db.pool(),
             r#"
             INSERT INTO chat_project_bindings
                 (channel_type, platform_project_id, platform_project_path,
@@ -107,15 +114,17 @@ impl ChatProjectBindingStore {
             VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
             "#,
         )
-        .bind(&params.channel_type)
-        .bind(&params.platform_project_id)
-        .bind(params.platform_project_path.as_deref())
-        .bind(&params.org_id)
-        .bind(&params.workspace_id)
-        .bind(&params.bound_by_ah_user_id)
-        .bind(&now)
-        .execute(self.db.pool())
         .await?;
+        sqlx::query(&sql)
+            .bind(&params.channel_type)
+            .bind(&params.platform_project_id)
+            .bind(params.platform_project_path.as_deref())
+            .bind(&params.org_id)
+            .bind(&params.workspace_id)
+            .bind(&params.bound_by_ah_user_id)
+            .bind(&now)
+            .execute(self.db.pool())
+            .await?;
 
         self.get_active(&params.channel_type, &params.platform_project_id)
             .await?
@@ -129,7 +138,8 @@ impl ChatProjectBindingStore {
         channel_type: &str,
         platform_project_id: &str,
     ) -> Result<Option<ChatProjectBinding>, ChatProjectBindingError> {
-        let row = sqlx::query(
+        let sql = portable(
+            self.db.pool(),
             r#"
             SELECT id, channel_type, platform_project_id, platform_project_path,
                    org_id, workspace_id, bound_by_ah_user_id, bound_at, revoked_at
@@ -138,10 +148,12 @@ impl ChatProjectBindingStore {
               AND revoked_at IS NULL
             "#,
         )
-        .bind(channel_type)
-        .bind(platform_project_id)
-        .fetch_optional(self.db.pool())
         .await?;
+        let row = sqlx::query(&sql)
+            .bind(channel_type)
+            .bind(platform_project_id)
+            .fetch_optional(self.db.pool())
+            .await?;
         Ok(row.map(row_to_binding))
     }
 
@@ -154,7 +166,8 @@ impl ChatProjectBindingStore {
         platform_project_id: &str,
     ) -> Result<(), ChatProjectBindingError> {
         let now = Utc::now().to_rfc3339();
-        sqlx::query(
+        let sql = portable(
+            self.db.pool(),
             r#"
             UPDATE chat_project_bindings
             SET revoked_at = ?
@@ -162,11 +175,13 @@ impl ChatProjectBindingStore {
               AND revoked_at IS NULL
             "#,
         )
-        .bind(&now)
-        .bind(channel_type)
-        .bind(platform_project_id)
-        .execute(self.db.pool())
         .await?;
+        sqlx::query(&sql)
+            .bind(&now)
+            .bind(channel_type)
+            .bind(platform_project_id)
+            .execute(self.db.pool())
+            .await?;
         Ok(())
     }
 
@@ -194,7 +209,8 @@ impl ChatProjectBindingStore {
         platform_project_id: &str,
         new_path: &str,
     ) -> Result<(), ChatProjectBindingError> {
-        sqlx::query(
+        let sql = portable(
+            self.db.pool(),
             r#"
             UPDATE chat_project_bindings
             SET platform_project_path = ?
@@ -202,11 +218,13 @@ impl ChatProjectBindingStore {
               AND revoked_at IS NULL
             "#,
         )
-        .bind(new_path)
-        .bind(channel_type)
-        .bind(platform_project_id)
-        .execute(self.db.pool())
         .await?;
+        sqlx::query(&sql)
+            .bind(new_path)
+            .bind(channel_type)
+            .bind(platform_project_id)
+            .execute(self.db.pool())
+            .await?;
         Ok(())
     }
 }

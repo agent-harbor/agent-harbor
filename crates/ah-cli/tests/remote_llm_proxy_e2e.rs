@@ -1289,7 +1289,20 @@ fn device_ah_with(device: &Device, host_names: Option<&HostNames>) -> tokio::pro
             // Claude Code's auto-updater switch: a remote-mode launch sets
             // it itself (decision Q104), which a test must see.
             || name == "DISABLE_AUTOUPDATER";
-        if ambient && !["AH_DEV_MODE", "AH_SANDBOX_TOOLS_DIR"].contains(&name) {
+        // The test run's own isolation stays: the suite identity binds the
+        // daemon this launch starts to the run (it ends with the run, and the
+        // suite guard sees it), and `AH_MANAGED_CONFIG` keeps the host's
+        // managed configuration, which declares the production server, out
+        // of it. Without them, test daemons of this file signed in to the
+        // production hub and outlived their run (issues/2026-12-03-test-
+        // daemons-signed-in-to-the-production-hub-through-the-hosts-managed-
+        // config-security.org).
+        let test_run_isolation = name.starts_with("AH_TEST_SUITE_")
+            || ["AH_TEST_HARNESS", "AH_MANAGED_CONFIG"].contains(&name);
+        if ambient
+            && !test_run_isolation
+            && !["AH_DEV_MODE", "AH_SANDBOX_TOOLS_DIR"].contains(&name)
+        {
             command.env_remove(name);
         }
     }

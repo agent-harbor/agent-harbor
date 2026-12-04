@@ -1,0 +1,52 @@
+#+TITLE: An executor-only connector test fails on origin/agents: its derived capability breaks the registry's naming
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: agent-harbor @ a09e7f9912 (origin/agents), host high-mem-server, found by the AWP1 (AWS Provisioning Contract) re-test after its rebase
+  :area: crates/ah-cli/src/agent/extensions_launch.rs (agent::extensions_launch::tests::an_executor_only_connector_is_refused_in_a_third_party_no_store_session); the connector-policy capability naming check
+  :END:
+
+* Observed
+
+  On a clean worktree of =origin/agents= at =a09e7f9912= (no local
+  changes), run alone with
+
+  #+begin_example
+  just test-rust-package-focused ah-cli -E "binary_id(=ah-cli) & test(=agent::extensions_launch::tests::an_executor_only_connector_is_refused_in_a_third_party_no_store_session)"
+  #+end_example
+
+  the test fails (exit 100, 1 run, 0 passed):
+
+  #+begin_example
+  panicked at crates/ah-cli/src/agent/extensions_launch.rs:3437:87:
+  called `Result::unwrap()` on an `Err` value: refusing to launch: Extension 'ledger-executor' is unresolvable (fail-closed)
+
+  Caused by:
+      extra validation error: extra 'ledger-executor': connector_policy: connector 'ledger-executor': derived capability 'ledger.categorize.ledger_executor.ledger-executor_bills_categorize' breaks the registry's naming
+  #+end_example
+
+  The same failure, with the same message, appears on the AWP1 branch on
+  the same base (line 3492 there; the branch adds lines above it), where
+  it was selected by a =test(extensions_launch)= filter term. AWP1 does
+  not touch the connector policy or the registry naming.
+
+* Expected
+
+  The test resolves its fixture manifest and asserts that, under a
+  third-party grant, an executor-only connector is refused before
+  anything is materialized. =milestones/2026-10-22-Department-SaaS-Connectors.milestones.org=
+  records it as =passing= (under its former file, =extras_launch.rs=).
+
+* Notes
+
+  - The derived capability joins the tool prefix (=ledger_executor=, the
+    connector name with =-= turned into =_=) with the raw connector name
+    (=ledger-executor=), so it carries a =-= the registry's naming rule
+    refuses. Either the fixture's connector name or the derivation no
+    longer matches that rule; which of the two changed is not established
+    here.
+  - Not bisected. Candidates on =origin/agents= are the M9g
+    extras-to-extensions rename (=a96f23fa46=) and any later change to the
+    capability naming rule.

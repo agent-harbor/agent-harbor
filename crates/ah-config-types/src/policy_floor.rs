@@ -330,6 +330,13 @@ pub enum FloorRefusalKind {
     /// risks the account it is sent for, and under a grant that account is not
     /// the invoking user's to risk, so the opt-in is refused whoever asks.
     ThirdPartyCloakingForbidden,
+    /// SAC-M1: a security-critical `agent-config` value (an allow rule, a
+    /// looser approval mode, an environment variable, an MCP server's command
+    /// or URL, a shell-expanding command template) from a repository or
+    /// workspace layer, or from the invoking user's own input, under a grant.
+    /// Consent cannot admit it (`specs/Shared-Agent-Configuration/README.md`
+    /// § Security).
+    ThirdPartyRepoAgentConfigForbidden,
 }
 
 impl FloorRefusalKind {
@@ -349,6 +356,7 @@ impl FloorRefusalKind {
         Self::ThirdPartySingleUidLaunchForbidden,
         Self::ThirdPartyNativeCredentialProjectionForbidden,
         Self::ThirdPartyCloakingForbidden,
+        Self::ThirdPartyRepoAgentConfigForbidden,
     ];
 
     /// The stable, greppable identifier. Exhaustive `match`: a new kind without an
@@ -375,6 +383,7 @@ impl FloorRefusalKind {
                 "third_party_native_credential_projection_forbidden"
             }
             Self::ThirdPartyCloakingForbidden => "third_party_cloaking_forbidden",
+            Self::ThirdPartyRepoAgentConfigForbidden => "third_party_repo_agent_config_forbidden",
         }
     }
 }
@@ -1783,6 +1792,95 @@ security_critical_keys! {
         AbsentFloor::LowerScopeStands,
         // Opening a popup is the user's own UI; a grant adds nothing.
         GrantFloor::LatticeOnly;
+    /// `[[agent-config.hooks]]` (SAC-M1;
+    /// `specs/Shared-Agent-Configuration/Hooks.md`): commands a launched
+    /// agent runs on its lifecycle events — arbitrary code, as
+    /// `branch.post-create` is. The merge (concatenation by layer) and the
+    /// per-entry consent for a repository or workspace layer's entries are
+    /// `crate::agent_config::resolve`'s; the floor contributes the grant rule,
+    /// which the launch gate applies to the merged array.
+    AgentConfigHooks => "agent-config.hooks",
+        Monotonicity::Unordered,
+        // absent floor: no ordering over commands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly { refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden };
+    /// `agent-config.permissions.allow` (`Permissions.md` § Merge and trust):
+    /// rules that let the agent act without asking. Each rule a repository
+    /// or workspace layer adds needs consent (`crate::agent_config`).
+    AgentConfigPermissionsAllow => "agent-config.permissions.allow",
+        Monotonicity::Unordered,
+        // absent floor: no allow rule is the default and nothing is clamped to.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// `agent-config.permissions.ask`: a union over every layer; any layer
+    /// may add a rule.
+    AgentConfigPermissionsAsk => "agent-config.permissions.ask",
+        Monotonicity::GrowIsTightening,
+        // absent floor: adding a rule only tightens.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `agent-config.permissions.deny`: a union over every layer.
+    AgentConfigPermissionsDeny => "agent-config.permissions.deny",
+        Monotonicity::GrowIsTightening,
+        // absent floor: adding a rule only tightens.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `agent-config.permissions.approval-mode`, loosest first. A
+    /// repository or workspace layer may choose a stricter mode freely; a
+    /// looser one needs consent (`crate::agent_config`), and under a grant is
+    /// refused.
+    AgentConfigPermissionsApprovalMode => "agent-config.permissions.approval-mode",
+        Monotonicity::Ladder(&["never-ask", "auto", "accept-edits", "plan", "ask"]),
+        // absent floor: absent is the launcher's own choice, not a rung.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `agent-config.permissions.strict`: a repository or workspace layer may
+    /// turn it on, not off.
+    AgentConfigPermissionsStrict => "agent-config.permissions.strict",
+        Monotonicity::BoolSafe(true),
+        // absent floor: the default `false` is the weaker value and stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `agent-config.env` (`Session-Settings.md` § Session environment): a
+    /// table of variables, each of which can redirect the agent's API
+    /// endpoint or preload code. Each variable a repository or workspace
+    /// layer sets needs consent.
+    AgentConfigEnv => "agent-config.env",
+        Monotonicity::Unordered,
+        // absent floor: no ordering over variables.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// `agent-config.mcp-servers.<name>.command`: a program the agent starts.
+    AgentConfigMcpServerCommand => "agent-config.mcp-servers.*.command",
+        Monotonicity::Unordered,
+        // absent floor: no ordering over commands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// `agent-config.mcp-servers.<name>.url`: an endpoint the agent reaches.
+    AgentConfigMcpServerUrl => "agent-config.mcp-servers.*.url",
+        Monotonicity::Unordered,
+        // absent floor: no ordering over URLs.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// `agent-config.commands.<name>.prompt`: security-critical when the
+    /// template runs a shell command (`!{…}`). The key is classified whole,
+    /// so a repository layer cannot pin any command template; the consent
+    /// gate asks only about templates that use `!{…}`.
+    AgentConfigCommandShellTemplate => "agent-config.commands.*.prompt",
+        Monotonicity::Unordered,
+        // absent floor: no ordering over templates.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
 }
 
 /// The fields of a `[data-sources.<source>]` table that are security-critical
@@ -1900,6 +1998,38 @@ pub fn vcs_activity_authors_key(dotted: &str) -> Option<SecurityCriticalKey> {
         .strip_prefix("vcs-activity-metrics.authors.")
         .filter(|rest| !rest.is_empty())
         .map(|_| SecurityCriticalKey::VcsActivityMetricsAuthors)
+}
+
+/// The templated `agent-config` key a concrete dotted path names
+/// (`agent-config.mcp-servers.issues.command`,
+/// `agent-config.commands.git:summary.prompt`), if any. The item name is the
+/// one segment between the table and the field; it is not empty and holds no
+/// `.` (item names never do: `crate::agent_config::validate`).
+pub fn agent_config_key(dotted: &str) -> Option<SecurityCriticalKey> {
+    const FIELDS: &[(&str, &str, SecurityCriticalKey)] = &[
+        (
+            "agent-config.mcp-servers.",
+            ".command",
+            SecurityCriticalKey::AgentConfigMcpServerCommand,
+        ),
+        (
+            "agent-config.mcp-servers.",
+            ".url",
+            SecurityCriticalKey::AgentConfigMcpServerUrl,
+        ),
+        (
+            "agent-config.commands.",
+            ".prompt",
+            SecurityCriticalKey::AgentConfigCommandShellTemplate,
+        ),
+    ];
+    FIELDS.iter().find_map(|(prefix, suffix, key)| {
+        dotted
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(suffix))
+            .filter(|name| !name.is_empty() && !name.contains('.'))
+            .map(|_| *key)
+    })
 }
 
 /// Scope tags of the **repository and workspace** configuration layers: the
@@ -2078,6 +2208,7 @@ pub fn classify_key(dotted: &str) -> KeyClass {
         .or_else(|| account_policy_key(dotted))
         .or_else(|| passkey_unattended_key(dotted))
         .or_else(|| vcs_activity_authors_key(dotted))
+        .or_else(|| agent_config_key(dotted))
     {
         Some(key) => KeyClass::SecurityCritical(key),
         None => KeyClass::OrdinaryPreference,
@@ -3239,7 +3370,10 @@ mod tests {
         // VAM-M1 and VAM-M2 read, VAM-M3's templated `authors.*`, and
         // VAM-M4's eight forge import keys) and 3 semantic index keys (the
         // embeddings endpoint and its two key references — Semantic-Index
-        // SI-AREQ6, SIE3).
+        // SI-AREQ6, SIE3) and 10 agent-config keys (hooks; permissions
+        // allow, ask, deny, approval-mode and strict; env; an MCP server's
+        // command and url; a command's template — Shared Agent Configuration
+        // SAC-M1).
         assert_eq!(
             10 + 3
                 + 5
@@ -3267,10 +3401,11 @@ mod tests {
                 + 2
                 + 1
                 + 20
-                + 3,
-            136
+                + 3
+                + 10,
+            146
         );
-        assert_eq!(SecurityCriticalKey::ALL.len(), 136);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 146);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -4157,6 +4292,33 @@ mod tests {
                 K::IntentsFromLinksSessionPopup,
                 AbsentFloor::LowerScopeStands,
             ),
+            // SAC-M1: the agent-config keys are consent-gated by the
+            // section's own resolver; the floor clamps nothing on its own.
+            (K::AgentConfigHooks, AbsentFloor::LowerScopeStands),
+            (
+                K::AgentConfigPermissionsAllow,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (K::AgentConfigPermissionsAsk, AbsentFloor::LowerScopeStands),
+            (K::AgentConfigPermissionsDeny, AbsentFloor::LowerScopeStands),
+            (
+                K::AgentConfigPermissionsApprovalMode,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::AgentConfigPermissionsStrict,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (K::AgentConfigEnv, AbsentFloor::LowerScopeStands),
+            (
+                K::AgentConfigMcpServerCommand,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (K::AgentConfigMcpServerUrl, AbsentFloor::LowerScopeStands),
+            (
+                K::AgentConfigCommandShellTemplate,
+                AbsentFloor::LowerScopeStands,
+            ),
         ];
         assert_eq!(expected.len(), SecurityCriticalKey::ALL.len());
         for (key, want) in expected {
@@ -4666,9 +4828,10 @@ mod tests {
         // Independently transcribed: the ledger names one id normatively, M17
         // added nine more (one per distinct floor item), and TPWI M18 adds three
         // — plaintext credential storage, the single-UID launch, and native
-        // credential projection, and ACS-M2 adds the cloaking opt-in.
-        assert_eq!(1 + 9 + 3 + 1, 14);
-        assert_eq!(FloorRefusalKind::ALL.len(), 14);
+        // credential projection, and ACS-M2 adds the cloaking opt-in, and
+        // SAC-M1 the repository's security-critical agent-config values.
+        assert_eq!(1 + 9 + 3 + 1 + 1, 15);
+        assert_eq!(FloorRefusalKind::ALL.len(), 15);
         let mut ids: Vec<&str> = FloorRefusalKind::ALL.iter().map(|k| k.id()).collect();
         let before = ids.len();
         ids.sort_unstable();
@@ -5838,6 +6001,78 @@ tags = ["oss"]
             started.elapsed() < std::time::Duration::from_secs(5),
             "intersection must not be quadratic: {:?}",
             started.elapsed()
+        );
+    }
+
+    /// SAC-M1: a concrete `agent-config` path classifies by its templated
+    /// key, and nothing else under the section does by accident.
+    #[test]
+    fn t_agent_config_paths_classify_by_their_field() {
+        for (path, key) in [
+            (
+                "agent-config.mcp-servers.issues.command",
+                SecurityCriticalKey::AgentConfigMcpServerCommand,
+            ),
+            (
+                "agent-config.mcp-servers.issues.url",
+                SecurityCriticalKey::AgentConfigMcpServerUrl,
+            ),
+            (
+                "agent-config.commands.git:summary.prompt",
+                SecurityCriticalKey::AgentConfigCommandShellTemplate,
+            ),
+            ("agent-config.hooks", SecurityCriticalKey::AgentConfigHooks),
+            (
+                "agent-config.permissions.allow",
+                SecurityCriticalKey::AgentConfigPermissionsAllow,
+            ),
+            ("agent-config.env", SecurityCriticalKey::AgentConfigEnv),
+        ] {
+            assert_eq!(
+                classify_key(path),
+                KeyClass::SecurityCritical(key),
+                "{path}"
+            );
+        }
+        for ordinary in [
+            "agent-config.mcp-servers.issues.args",
+            "agent-config.mcp-servers..command",
+            "agent-config.mcp-servers.a.b.command",
+            "agent-config.commands.review.description",
+            "agent-config.commands.review.prompt-file",
+            "agent-config.effort",
+            "agent-config.skills.x.path",
+        ] {
+            assert_eq!(
+                classify_key(ordinary),
+                KeyClass::OrdinaryPreference,
+                "{ordinary}"
+            );
+        }
+        // Under a grant the floor refuses an untrusted hook and an
+        // invoking-user allow rule, and admits a configured one.
+        let refused = |key, scope| {
+            apply_policy_floor(
+                &[KeyRequest::single(key, scope, SecurityValue::text("x"))],
+                SessionPolicy::THIRD_PARTY,
+            )
+            .first_refusal()
+            .map(|refusal| refusal.kind)
+        };
+        assert_eq!(
+            refused(SecurityCriticalKey::AgentConfigHooks, untrusted("repo")),
+            Some(FloorRefusalKind::ThirdPartyRepoHookForbidden)
+        );
+        assert_eq!(
+            refused(
+                SecurityCriticalKey::AgentConfigPermissionsAllow,
+                user_input("command-line")
+            ),
+            Some(FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden)
+        );
+        assert_eq!(
+            refused(SecurityCriticalKey::AgentConfigEnv, configured("user")),
+            None
         );
     }
 }

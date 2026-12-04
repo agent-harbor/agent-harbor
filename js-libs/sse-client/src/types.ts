@@ -204,6 +204,10 @@ export interface SSEClientOptions {
 // on every terminal list: a waiter that does not know them keeps waiting on a
 // session that will never change again. Mirrors
 // `SessionStatus::is_terminal` in `crates/ah-rest-api-contract/src/types.rs`.
+// It is also the web UI's one definition of an ended session (no live agent:
+// its terminal can only be watched, and plays as the recording). There is no
+// `canceled`: the server spells the status `cancelled` (`rename_all =
+// "lowercase"` on `Cancelled`) and never sends the other spelling.
 export const TERMINAL_SESSION_STATES = new Set([
   'completed',
   'failed',

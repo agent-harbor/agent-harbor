@@ -42,11 +42,12 @@ set windows-shell := ["repro", "exec", "--", "bash", "-euo", "pipefail", "-c"]
 #
 # Recipes that forward `*args` therefore take `[positional-arguments]` and
 # pass `"$@"` (or `"${@:N}"` past their named parameters) to the command they
-# run. When the command is a `bash -c` STRING, `"$@"` cannot be passed as that
-# shell's arguments: `scripts/run-test-suite.sh` extracts the string and `eval`s
-# it with `--no-run` to pre-build outside its memory cgroup, where "$@" would
-# mean its own arguments. Such recipes append `"$({{quote-args}})"` to the
-# string instead (after `shift N;` inside the substitution to drop named
+# run. When the command is a `bash -c` STRING, the arguments go into the string
+# itself rather than after it as that shell's `"$@"`, so the whole cargo
+# command is one string that reads as it runs (scripts/run-test-suite.sh once
+# extracted that string and `eval`ed it to pre-build outside a memory cgroup,
+# where "$@" would have meant its own arguments). Such recipes append
+# `"$({{quote-args}})"` to the string instead (after `shift N;` inside the substitution to drop named
 # parameters). It prints every positional argument re-quoted with `printf %q`,
 # whose output is valid bash input, each preceded by one space, and prints
 # nothing at all when there are none, so a bare run gains no `''` argument.
@@ -57,6 +58,30 @@ set windows-shell := ["repro", "exec", "--", "bash", "-euo", "pipefail", "-c"]
 # recording stand-ins and fails if a multi-word argument reaches the final
 # command as anything but one word.
 quote-args := 'for a in "$@"; do printf " %q" "$a"; done'
+
+# RunQuota bridges: put the heavy command under a lease from the host's shared
+# CPU and memory budget (reprobuild docs/user-guide/runquota-in-justfiles.md).
+# `{{rqj}}` serves a GNU make jobserver of the granted width (cargo and the
+# rustc it starts follow it); `{{rq-webui}}` runs Playwright with
+# RUNQUOTA_RUN_WIDTH, which webui/e2e-tests/playwright.config.ts caps its
+# workers by. scripts/runquota-bridge.sh probes for the verb and runs the
+# command unchanged where RunQuota is not available, so no recipe needs a
+# fallback. It is a script rather than a backtick probe because `just`
+# evaluates every variable up front, and this Justfile's shell enters the dev
+# environment.
+#
+#   RQ unset   the bridge (auto)
+#   RQ=        off: every bridged command runs without a lease
+#   RQ="..."   any other value is the prefix, e.g. RQ="runquota jobserver --width 4 --"
+#
+# Put it after any `VAR=value` words, in front of the program
+# (`VAR=1 {{rqj}} cargo build`), and once per command chain: a bridge nested
+# inside another asks the host's ledger again and can queue behind its own
+# parent. Test runs do not use these: scripts/run-test-suite.sh takes its own
+# `jobserver` lease for every nextest recipe. tests/runquota_bridge_test.py
+# (`just test-runquota-bridge`) checks the recipes that carry them.
+rqj := env_var_or_default("RQ", '"' + justfile_directory() + '/scripts/runquota-bridge.sh" jobserver --')
+rq-webui := env_var_or_default("RQ", '"' + justfile_directory() + '/scripts/runquota-bridge.sh" run --width 1:2 --')
 
 # Define REPOMIX_OUT_DIR with a default value
 REPOMIX_OUT_DIR := env('REPOMIX_OUT_DIR', 'repomix')
@@ -647,6 +672,22 @@ test-nixos-fleet-hub-volume:
 test-nixos-oss-hub-appliance:
     {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh appliance
 
+# The hub's PostgreSQL pair (FHA-M6): Patroni with etcd, synchronous
+# replication and the router; the primary is powered off (t_hub_pg_failover).
+test-nixos-hub-pg-failover:
+    {{nix}} build -L ".#checks.$({{nix}} eval --impure --expr builtins.currentSystem --raw).ah-hub-pg-failover-test"
+
+# The hub database's backups (FHA-M6): LUKS volumes, an encrypted SFTP
+# repository, the restore drill, and a point-in-time restore behind the
+# restore-barrier hook (t_hub_pg_backup_restore).
+test-nixos-hub-pg-backup-restore:
+    {{nix}} build -L ".#checks.$({{nix}} eval --impure --expr builtins.currentSystem --raw).ah-hub-pg-backup-restore-test"
+
+# The hub database modules without a VM: their evaluation and refusals, and
+# the alert rules' promtool unit tests (FHA-M6).
+test-hub-database-modules-nix:
+    system=$({{nix}} eval --impure --expr builtins.currentSystem --raw) && {{nix}} build -L ".#checks.${system}.ah-hub-database-eval-test" ".#checks.${system}.ah-hub-database-alerts-test"
+
 # Exercise the exact SC28 devcontainer entrypoint in a NixOS VM, including
 # AgentHarborFS socket permissions, readiness failures, and process cleanup.
 test-devcontainer-agentharborfs-entrypoint:
@@ -974,11 +1015,11 @@ validate-cloud-launchers:
 # the set (see the warning above those variables). It therefore needs its own
 # cargo call.
 build-mock-agent-acp-example:
-    {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_JOBS}} -p mock-agent --example acp_client
+    {{CARGO_DEBUG_ENV}} {{rqj}} cargo build {{CARGO_BUILD_JOBS}} -p mock-agent --example acp_client
 
 # Build all test binaries needed for Rust workspace tests
 build-rust-test-binaries: build-fuse-test-binaries build-mock-agent-acp-example
-    {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_JOBS}} {{CARGO_BUILD_RUST_TEST_BINARIES_PLATFORM}}
+    {{CARGO_DEBUG_ENV}} {{rqj}} cargo build {{CARGO_BUILD_JOBS}} {{CARGO_BUILD_RUST_TEST_BINARIES_PLATFORM}}
 
 # Clean up the CI skipped tests directory before running tests
 # This ensures we start with a fresh slate for tracking skipped tests
@@ -1318,7 +1359,7 @@ test-incremental-migration-embedding *args:
 # matching `--test`/`--lib`/`--bin` options, so only those are built
 # (scripts/focused_test_targets.py says which filters it can bound, and
 # prints what it did). They precede the caller's arguments, inside the
-# `bash -c` string, so run-test-suite.sh's `--no-run` pre-build is bounded too.
+# `bash -c` string.
 [doc("Run one package's tests, building only that package (the fastest single-test loop)")]
 [positional-arguments]
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
@@ -1598,7 +1639,7 @@ test-vm-recipe-live-nix-context:
 #
 # Unlike `just -f platform/Justfile test-platform-pg` (which sets
 # AH_TEST_RESOURCE_GUARD=1 to bypass it), these route through
-# scripts/run-test-suite.sh, so platform tests get the same cgroup memory cap
+# scripts/run-test-suite.sh, so platform tests get the same RunQuota lease
 # and per-worktree tmux socket as every other suite in the repo.
 
 # Verify that missing PostgreSQL tooling cannot turn platform coverage green.
@@ -2628,7 +2669,7 @@ record-agent-archive tool version:
 #
 # Routed through run-test-suite.sh — NOT bare cargo. The capture runs the full
 # agreement suite per version, so it needs the per-worktree tmux socket and the
-# cgroup cap exactly as much as any other test run; the script refuses to start
+# RunQuota lease exactly as much as any other test run; the script refuses to start
 # otherwise. The wrapper also makes the capture mark itself
 # (AH_AGENT_ARCHIVE_CAPTURE), which is what roots the agent workspace outside
 # $HOME so the recording cannot pick up personal instruction files — see
@@ -3738,8 +3779,9 @@ build-tui-test-binaries:
     cargo build {{CARGO_BUILD_TUI_TESTING}}
 
 # Build FUSE test binaries (requires FUSE support)
+# One lease for the script's six cargo builds, which run one after another.
 build-fuse-test-binaries:
-    {{ if os_family() == "windows" { "echo 'Skipping FUSE test binary build on Windows'" } else { "./scripts/build-fuse-test-binaries.sh" } }}
+    {{ if os_family() == "windows" { "echo 'Skipping FUSE test binary build on Windows'" } else { rqj + " ./scripts/build-fuse-test-binaries.sh" } }}
 
 # Build FUSE host binary (requires FUSE support)
 build-fuse-host:
@@ -4549,7 +4591,7 @@ webui-test-unit: webui-build-libs
 
 [positional-arguments]
 webui-test *args: webui-build-libs webui-build-mock
-    cd webui/e2e-tests && ./start-servers.sh "$@"
+    cd webui/e2e-tests && {{rq-webui}} ./start-servers.sh "$@"
 
 # Run WebUI E2E tests in headless X11 (Xvfb)
 # Uses virtual framebuffer for running Playwright tests without a display
@@ -4559,7 +4601,7 @@ webui-test *args: webui-build-libs webui-build-mock
 #        just webui-test-xvfb --stream           # Run tests with live streaming to mpv
 [positional-arguments]
 webui-test-xvfb *args: webui-build-libs webui-build-mock
-    ./scripts/xvfb-run-test.sh "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
+    {{rq-webui}} ./scripts/xvfb-run-test.sh "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
 # Run WebUI E2E tests in headless Wayland
 # Uses nested Wayland compositor (Weston/Sway/Cage) for running Playwright tests
@@ -4570,7 +4612,7 @@ webui-test-xvfb *args: webui-build-libs webui-build-mock
 #        just webui-test-wayland --compositor cage  # Force Cage compositor
 [positional-arguments]
 webui-test-wayland *args: webui-build-libs webui-build-mock
-    ./scripts/wayland-run-test.sh "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
+    {{rq-webui}} ./scripts/wayland-run-test.sh "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
 # Run WebUI tests in Wayland with specific compositor (convenience targets)
 # Sway: Has active render loop, best for recording (uses wlr-screencopy)
@@ -4578,29 +4620,29 @@ webui-test-wayland *args: webui-build-libs webui-build-mock
 # Cage: Kiosk mode, has damage-based rendering issues in headless mode
 [positional-arguments]
 webui-test-wayland-sway *args: webui-build-libs webui-build-mock
-    ./scripts/wayland-run-test.sh --compositor sway "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
+    {{rq-webui}} ./scripts/wayland-run-test.sh --compositor sway "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
 [positional-arguments]
 webui-test-wayland-weston *args: webui-build-libs webui-build-mock
-    ./scripts/wayland-run-test.sh --compositor weston "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
+    {{rq-webui}} ./scripts/wayland-run-test.sh --compositor weston "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
 [positional-arguments]
 webui-test-wayland-cage *args: webui-build-libs webui-build-mock
-    ./scripts/wayland-run-test.sh --compositor cage "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
+    {{rq-webui}} ./scripts/wayland-run-test.sh --compositor cage "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
 # Run WebUI E2E tests with video recording (default: Xvfb)
 # Automatically enables recording and saves video to test-output/
 # Useful for debugging test failures and visual regression testing
 [positional-arguments]
 webui-test-headless-record *args: webui-build-libs webui-build-mock
-    ./scripts/xvfb-run-test.sh --record "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
+    {{rq-webui}} ./scripts/xvfb-run-test.sh --record "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
 # Run WebUI E2E tests in CI mode (headless with recording on failure)
 # This is the recommended target for CI/CD pipelines
 # Records video automatically for failed tests, keeps logs minimal on success
 [positional-arguments]
 webui-test-ci *args: webui-build-libs webui-build-mock
-    ./scripts/xvfb-run-test.sh --record "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
+    {{rq-webui}} ./scripts/xvfb-run-test.sh --record "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
 # Run only API contract tests (mock server only)
 webui-test-api: webui-build-mock
@@ -4664,7 +4706,7 @@ webui-test-scenario:
 # fix removes. `webui-test` already declared these deps; the e2e/perf/display
 # variants did not, despite launching the same servers.
 webui-test-e2e: webui-build-libs webui-build-mock
-    cd webui/e2e-tests && ./start-servers.sh
+    cd webui/e2e-tests && {{rq-webui}} ./start-servers.sh
 
 # Run WebUI accessibility tests only
 webui-test-a11y:
@@ -4672,7 +4714,7 @@ webui-test-a11y:
 
 # Run WebUI performance tests only
 webui-test-perf: webui-build-libs webui-build-mock
-    cd webui/e2e-tests && ./start-servers.sh tests/performance-tests.spec.ts
+    cd webui/e2e-tests && {{rq-webui}} ./start-servers.sh tests/performance-tests.spec.ts
 
 # Run all WebUI test suites (unit, scenario, Storybook stories, E2E).
 # a11y and perf are NOT included — run `just webui-test-a11y` /
@@ -5535,8 +5577,9 @@ test-private-submodule-checkout-contract:
 test-workflow-reprobuild-paths-contract:
     @bash "{{root-dir}}/tests/workflow-reprobuild-paths-contract-test"
 
-# Validate that every workflow runs metacraft-github-actions at a full commit
-# SHA, and that setup-dev-env's pin names the ref it was taken from.
+# Validate that every workflow runs metacraft-github-actions' setup-reprobuild
+# and setup-dev-env from a checkout at the `mga-ref` dispatch input (default
+# `dev`), so a failed run can be replayed at the revision it used.
 test-workflow-action-pins-contract:
     @python3 "{{root-dir}}/tests/workflow_action_pins_contract.py"
 
@@ -5583,6 +5626,24 @@ test-git-hook-install:
 # race that reuses the passed tree).
 test-land-queue:
     cd "{{root-dir}}" && python3 -m unittest -q scripts.test_land_queue
+
+# RunQuota is the only CPU and memory authority of a test run
+# (tests/runquota_bridge_test.py): the real scripts/run-test-suite.sh,
+# runquota-bridge.sh and nextest guard over a 12-crate fixture workspace,
+# against a private runquotad with 3 slots; sampled peaks of rustc and test
+# processes within the grant, no systemd-run scope, the AH_TEST_MEMORY_LIMIT
+# reservation on the lease, `--profile single` still serial, and the bridges
+# on the Justfile's cargo-build and Playwright recipes. `--mutate NAME`
+# (restore-cgroup, bridge-off, justfile-no-bridge, serial-profile-ignored)
+# must print MUTATION KILLED.
+#
+# NOT RUN IN CI: CI's dev shell has no `runquota` with the `run` and
+# `jobserver` verbs, and the test exits 3 ("not run") without one rather than
+# passing. Run it locally after changing the wrapper, the bridge or the
+# recipes that carry it.
+[positional-arguments]
+test-runquota-bridge *args:
+    python3 -I "{{root-dir}}/tests/runquota_bridge_test.py" "$@"
 
 # The landing queue's own health (gate host, user unit, running since,
 # heartbeat, depth, last landing) and, per registered branch, its last landing

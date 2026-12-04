@@ -40,6 +40,7 @@
 //! disk.
 
 pub mod declared;
+pub mod test_isolation;
 pub mod vault_join;
 
 use std::path::PathBuf;
@@ -158,6 +159,9 @@ impl FleetContext {
         // directory two registries instead of the one the split assumes.
         let paths = EnrollmentPaths::resolve_for_host(resolved_json, None, None)
             .context("resolve enrollment-daemon paths for fleet reconciliation")?;
+        // The hold rule (`active_hold`) dates this process from its first
+        // context, before any pass could record a hold.
+        let _ = process_started();
         Ok(Self {
             paths,
             session_path: SessionStore::path_in(credentials_dir),
@@ -455,6 +459,12 @@ pub async fn reconcile_once(ctx: &FleetContext) -> Result<(ReconcileSummary, Enr
 
     let mut desired: Vec<(String, &SessionEntry)> = Vec::with_capacity(sessions.len());
     for session in sessions {
+        // A test run's daemon never enrolls with a server off this host
+        // (`test_isolation`), whatever session its store holds.
+        if let Some(refusal) = test_isolation::refusal_under_test(&session.server) {
+            warn!(component = "ah-fleet-reconcile", server = %session.server, "{refusal}");
+            continue;
+        }
         match derive_name_from_server(&session.server) {
             Ok(name) => desired.push((name, session)),
             Err(err) => {
@@ -778,7 +788,17 @@ async fn ensure_auto_row(
             last_error: None,
             ..row
         });
+        clear_hold(&ctx.paths, name);
         return Ok(EnsureOutcome::Kept);
+    }
+
+    // The hub refused the last mint because another identity of this device
+    // holds the enrollment, and nothing re-armed it since: asking again would
+    // get the same 409 (§2.4.2). The refusal stays on the row.
+    if let Some(executor_id) = active_hold(ctx, name) {
+        return Err(anyhow::Error::new(RemintRefusal::EnrollmentHeld {
+            executor_id,
+        }));
     }
 
     // No identity yet. Mint one with the platform session we already hold —
@@ -797,7 +817,16 @@ async fn ensure_auto_row(
     // here. `RemintRefusal`'s `Display` still names the withholding policy, and
     // §2.4.2 wants that recorded on the row and surfaced by `ah login status`,
     // which is exactly what the caller does with this error.
-    let mint = mint_self_enroll_token(session, device_id.as_str(), &device_name).await?;
+    let mint = match mint_self_enroll_token(session, device_id.as_str(), &device_name).await {
+        Ok(mint) => mint,
+        Err(refusal) => {
+            if let RemintRefusal::EnrollmentHeld { executor_id } = &refusal {
+                record_hold(&ctx.paths, name, executor_id);
+            }
+            return Err(anyhow::Error::new(refusal));
+        }
+    };
+    clear_hold(&ctx.paths, name);
 
     // We only get here when the stored SVID, if any, is unusable (expired,
     // unreadable or about to expire). It must not outlive the mint that
@@ -1164,7 +1193,9 @@ async fn mint_self_enroll_token(
         // the outstanding enrollment; both are exactly what an operator needs
         // in `ah login status`, so carry the server's own words rather than
         // paraphrasing them.
-        if let Some(refusal) = policy_denial(status, &body) {
+        if let Some(refusal) =
+            policy_denial(status, &body).or_else(|| enrollment_held(status, &body))
+        {
             return Err(refusal);
         }
         return Err(RemintRefusal::Transient(anyhow::anyhow!(
@@ -1221,6 +1252,116 @@ fn policy_denial(status: reqwest::StatusCode, body: &[u8]) -> Option<RemintRefus
             detail
         },
     })
+}
+
+/// The wire code of the self-enroll route's `409`: the hub holds a live
+/// enrollment of this `(user, device_id)` (API.md § `POST
+/// /api/v1/executors/self-enroll`, "Idempotency").
+const ENROLLMENT_ALREADY_ACTIVE: &str = "enrollment_already_active";
+
+/// Classify a failed mint response as "another identity of this device holds
+/// the enrollment" (Executor-Enrollment.md §2.4.2, "A device whose enrollment
+/// is held elsewhere"), or not.
+///
+/// As for [`policy_denial`], both the status and the body's `error` must say
+/// so: a 409 from anything else is not evidence that the hub holds this
+/// device, and stays retryable.
+fn enrollment_held(status: reqwest::StatusCode, body: &[u8]) -> Option<RemintRefusal> {
+    if status != reqwest::StatusCode::CONFLICT {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(body).ok()?;
+    if parsed.get("error").and_then(serde_json::Value::as_str)? != ENROLLMENT_ALREADY_ACTIVE {
+        return None;
+    }
+    let executor_id = parsed
+        .get("executor_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty())
+        .unwrap_or("(the hub did not name it)")
+        .to_string();
+    Some(RemintRefusal::EnrollmentHeld { executor_id })
+}
+
+/// How long a hold stands without a sign-in or a daemon start: after it, a
+/// pass asks the hub once more. The other identity may have gone by then (the
+/// presence reaper revokes an executor that stays away, Executor-Enrollment.md
+/// §2.4.2), so a device recovers on its own, at one request an hour instead of
+/// one a minute.
+const HOLD_RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
+
+/// When this process started, as far as the hold rule is concerned: the first
+/// time it built a [`FleetContext`] or read a hold. A daemon start is a new
+/// process, so a hold recorded by an earlier daemon is older than this.
+fn process_started() -> std::time::SystemTime {
+    static STARTED: std::sync::OnceLock<std::time::SystemTime> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(std::time::SystemTime::now)
+}
+
+/// A refusal recorded for one enrollment: the hub said another identity of
+/// this device holds the enrollment (`$STATE/<name>/held.json`).
+#[derive(Debug, Serialize, Deserialize)]
+struct EnrollmentHold {
+    executor_id: String,
+    /// Milliseconds since the Unix epoch: finer than the session store's
+    /// modification time needs, so a sign-in just before the hold is not
+    /// taken for one after it.
+    since_unix_ms: u64,
+}
+
+fn hold_path(paths: &EnrollmentPaths, name: &str) -> PathBuf {
+    paths.per_enrollment_dir(name).join("held.json")
+}
+
+/// Record that the hub refused to mint for `name` because `executor_id` holds
+/// this device. Best-effort: a hold that cannot be written costs only a mint
+/// per pass, as before.
+fn record_hold(paths: &EnrollmentPaths, name: &str, executor_id: &str) {
+    let since_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or_default();
+    let hold = EnrollmentHold {
+        executor_id: executor_id.to_string(),
+        since_unix_ms,
+    };
+    let path = hold_path(paths, name);
+    let written = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&path, serde_json::to_vec(&hold).unwrap_or_default()));
+    if let Err(error) = written {
+        warn!(
+            component = "ah-fleet-reconcile",
+            enrollment = %name,
+            error = %error,
+            "could not record that this device's enrollment is held elsewhere"
+        );
+    }
+}
+
+fn clear_hold(paths: &EnrollmentPaths, name: &str) {
+    let _ = std::fs::remove_file(hold_path(paths, name));
+}
+
+/// The executor holding `name`'s enrollment, while the hold stands: until a
+/// sign-in rewrites the session store, a new process (a daemon start)
+/// reconciles, or [`HOLD_RETRY_AFTER`] passes. The daemon's own passes and the declared loop run in the process
+/// that recorded the hold, so they do not mint again; each would get the same
+/// 409 (Executor-Enrollment.md §2.4.2). A token refresh that rewrites the
+/// session store also re-arms, at most once per refresh.
+fn active_hold(ctx: &FleetContext, name: &str) -> Option<String> {
+    let started = process_started();
+    let bytes = std::fs::read(hold_path(&ctx.paths, name)).ok()?;
+    let hold: EnrollmentHold = serde_json::from_slice(&bytes).ok()?;
+    let since = std::time::UNIX_EPOCH + Duration::from_millis(hold.since_unix_ms);
+    let session_written = std::fs::metadata(&ctx.session_path)
+        .and_then(|metadata| metadata.modified())
+        .ok();
+    let expired = since.elapsed().is_ok_and(|elapsed| elapsed >= HOLD_RETRY_AFTER);
+    let rearmed =
+        expired || since < started || session_written.is_some_and(|written| written > since);
+    (!rearmed).then_some(hold.executor_id)
 }
 
 /// The subset of `MintBootstrapTokenResponse` (API.md §Executor Fleet) the
@@ -1571,12 +1712,23 @@ async fn remint_auto_enrollment(
         .clone()
         .unwrap_or_else(|| ah_device_id::resolve_device_name(None));
 
+    // A hold that stands is answered without asking the hub (§2.4.2).
+    let held =
+        active_hold(ctx, name).map(|executor_id| RemintRefusal::EnrollmentHeld { executor_id });
+
     // NOT wrapped in a `context`: doing so would flatten the refusal into an
     // opaque `anyhow::Error` and the episode would retry a policy denial
     // forever, which is the exact failure §2.4.5 names.
-    let mint = match mint_self_enroll_token(&session, device_id.as_str(), &device_name).await {
+    let minted = match held {
+        Some(refusal) => Err(refusal),
+        None => mint_self_enroll_token(&session, device_id.as_str(), &device_name).await,
+    };
+    let mint = match minted {
         Ok(mint) => mint,
         Err(refusal) => {
+            if let RemintRefusal::EnrollmentHeld { executor_id } = &refusal {
+                record_hold(&ctx.paths, name, executor_id);
+            }
             // The diagnostic belongs on the row as well as in the runtime
             // status: the row survives the daemon that observed the refusal, so
             // `ah login status` can still explain a machine that is not
@@ -1595,6 +1747,7 @@ async fn remint_auto_enrollment(
     };
 
     // The replacement capability is in hand, so the refused material can go.
+    clear_hold(&ctx.paths, name);
     retire_superseded_identity(&ctx.paths, name)?;
 
     let bootstrap_path =
@@ -2026,6 +2179,40 @@ mod tests {
             assert!(
                 super::policy_denial(status, forbidden).is_none(),
                 "only a 403 carries this route's policy refusal; {status} must stay transient"
+            );
+        }
+    }
+
+    /// A `409 enrollment_already_active` names the executor that holds this
+    /// device and is terminal (§2.4.2); a 409 with any other body, and the
+    /// same body under another status, stay transient.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_held_enrollment_is_classified_terminal_naming_the_executor() {
+        use reqwest::StatusCode;
+
+        let held = br#"{"error":"enrollment_already_active","detail":"an enrollment of this device is active","executor_id":"exec-7f3a"}"#;
+        match super::enrollment_held(StatusCode::CONFLICT, held) {
+            Some(RemintRefusal::EnrollmentHeld { executor_id }) => {
+                assert_eq!(executor_id, "exec-7f3a");
+            }
+            other => panic!("a 409 enrollment_already_active is terminal, got {other:?}"),
+        }
+        let rendered = super::enrollment_held(StatusCode::CONFLICT, held)
+            .map(|refusal| refusal.to_string())
+            .unwrap_or_default();
+        assert!(
+            rendered.contains("exec-7f3a") && rendered.contains("revoke"),
+            "the diagnostic names the executor and the remedy: {rendered}"
+        );
+        assert!(
+            super::enrollment_held(StatusCode::CONFLICT, br#"{"error":"conflict"}"#).is_none(),
+            "another 409 says nothing about this device's enrollment"
+        );
+        for status in [StatusCode::FORBIDDEN, StatusCode::INTERNAL_SERVER_ERROR] {
+            assert!(
+                super::enrollment_held(status, held).is_none(),
+                "only a 409 carries this refusal; {status} must stay transient"
             );
         }
     }

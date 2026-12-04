@@ -17,7 +17,8 @@ use tracing::{error, info, warn};
 
 mod process;
 pub use process::{
-    AgentProcessHandle, ContainedCommand, ContainedOutcome, SpawnObserver, SpawnedRoot,
+    AgentProcessHandle, ContainedCommand, ContainedOutcome, RunnerPlacement, SpawnObserver,
+    SpawnedRoot, UserUnitRunner,
 };
 
 const AGENT_PROCESS_OUTPUT_TAIL_BYTES: usize = 8192;
@@ -1496,6 +1497,66 @@ impl AgentExecutor {
         on_spawned: Option<SpawnObserver>,
         secrets: ah_proc_contain::launch_secrets::LaunchSecrets,
     ) -> Result<AgentProcessHandle> {
+        self.spawn_agent_process_observed_with_runner_args(
+            session_id,
+            agent_type,
+            model,
+            prompt,
+            working_copy_mode,
+            cwd,
+            snapshot_id,
+            task_manager_socket_path,
+            session_socket_path,
+            env_vars,
+            env_remove,
+            extra_cli_args,
+            headless,
+            on_spawned,
+            secrets,
+            Vec::new(),
+            RunnerPlacement::Child,
+        )
+        .await
+    }
+
+    /// [`Self::spawn_agent_process_observed`] that also hands the runner (the
+    /// outer `ah agent record`) `runner_args`, inserted among its own options:
+    /// the supervision flags of a supervised launch (the execution epoch of
+    /// the consumed launch fence and the `[supervision]` settings,
+    /// `ah_session_supervision::runner_settings`; Agent Session Supervision
+    /// §3.3).
+    ///
+    /// They are the execution's, not the launch's, and are not part of the
+    /// command [`Self::prepare_launch_command`] projects into the launch
+    /// capsule: the capsule is attested before the fence that carries the
+    /// epoch is consumed (§3.1 rule 4), and a relaunch under a later epoch
+    /// reuses the same capsule.
+    ///
+    /// `placement` is where the runner runs: this process's child, or a
+    /// transient systemd user service of its own
+    /// ([`RunnerPlacement::UserUnit`], `specs/Live-Upgrades.md` § Who starts
+    /// the runner), whose main process is then the root `on_spawned` is told.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_agent_process_observed_with_runner_args(
+        &self,
+        session_id: &str,
+        agent_type: &str,
+        model: &str,
+        prompt: &str,
+        working_copy_mode: WorkingCopyMode,
+        cwd: Option<&Path>,
+        snapshot_id: Option<String>,
+        task_manager_socket_path: Option<std::path::PathBuf>,
+        session_socket_path: Option<std::path::PathBuf>,
+        env_vars: Vec<(String, String)>,
+        env_remove: Vec<String>,
+        extra_cli_args: Vec<String>,
+        headless: bool,
+        on_spawned: Option<SpawnObserver>,
+        secrets: ah_proc_contain::launch_secrets::LaunchSecrets,
+        runner_args: Vec<String>,
+        placement: RunnerPlacement,
+    ) -> Result<AgentProcessHandle> {
         let env_remove = with_server_only_env_vars(env_remove);
         let session_id = session_id.to_string();
         let agent_type = agent_type.to_string();
@@ -1517,7 +1578,7 @@ impl AgentExecutor {
             info!("Spawning agent process for session {}", session_id);
 
             // The one command assembly the supervision capsule projects too.
-            let command_args = match assemble_launch_command(
+            let mut command_args = match assemble_launch_command(
                 config_file,
                 mcp_config_path,
                 &session_id,
@@ -1540,6 +1601,10 @@ impl AgentExecutor {
                 }
             };
 
+            // The runner's supervision flags go among the outer recorder's own
+            // options, before the `--` that starts the recorded command.
+            insert_outer_recorder_args(&mut command_args, runner_args);
+
             info!(
                 "Executing command: {}",
                 redact_cli_args_for_diagnostics(&command_args).join(" ")
@@ -1556,6 +1621,7 @@ impl AgentExecutor {
                 env_remove,
                 on_spawned,
                 secrets,
+                placement,
                 cancel,
                 #[cfg(test)]
                 worker_phase,

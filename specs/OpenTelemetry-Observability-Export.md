@@ -462,7 +462,7 @@ over OTLP (and optional Prometheus `/metrics` scrape on the daemon/server):
 | `ah.spend.budget.utilization`      | `Gauge`     | `1` (ratio)  | `ah.spend.scope`, `ah.spend.window`, `ah.spend.unit`                                                                                                                                   |
 | `ah.session.cpu.utilization`       | `Gauge`     | `1`          | `ah.session_id`, `ah.role`, `ah.sandbox_type`                                                                                                                                          |
 | `ah.session.io.bytes`              | `Counter`   | `By`         | `ah.session_id`, `ah.io.direction` (`read`, `write`)                                                                                                                                   |
-| `ah.otel.exporter.dropped_items`   | `Counter`   | `{item}`     | `ah.otel.signal` (`spans`, `metrics`), `ah.otel.reason` (`queue_full`, `timeout`, `upstream_error`)                                                                                    |
+| `ah.otel.exporter.dropped_items`   | `Counter`   | `{item}`     | `ah.otel.signal` (`spans`, `metrics`), `ah.otel.reason` (`queue_full`, `timeout`, `upstream_error`, `rejected`)                                                                        |
 
 How the metrics are derived (`crates/ah-analytics/src/otel.rs`,
 `SessionMetricsBridge`, behind the crate's optional `otel` feature — which the
@@ -1042,6 +1042,11 @@ thread with its own runtime, in batches of at most `max_export_batch_size` every
 (`upstream_error`, or `timeout` past `export_timeout_ms`), and the worker backs off
 exponentially (from `scheduled_delay_ms`, capped at 60 s) while the queue keeps
 absorbing and dropping; the next accepted export ends the back-off.
+A transport success (2xx, gRPC `OK`) whose response carries an OTLP
+`partial_success` with `rejected_spans` (`rejected_data_points` for metrics) above
+zero is accepted only in part: the rejected count is dropped and counted
+(`ah.otel.reason = "rejected"`), the collector's `error_message` is logged and kept
+as the status file's last error, and only the rest count as exported.
 `ah.otel.exporter.dropped_items` is exported as a cumulative, monotonic OTLP `Sum`
 whenever it changed. The worker also wakes at least once a second to refresh the
 process's status file (see "CLI Diagnostic Surface"); the hot path never touches it.
@@ -1148,7 +1153,10 @@ shields the trace with a scanner that knows the canary as a session secret
 (replacement `[REDACTED]`); exports the prompt event for this trace only, so the
 replacement is visible at the collector; records the token and cost metrics inside
 the LLM span; flushes; and succeeds when the shield replaced the canary and the
-collector accepted all three spans with nothing dropped. The self-test is
+collector accepted all three spans: every export of the self-test's own pipeline
+was a transport success with no spans rejected in its `partial_success`, and
+nothing was dropped. A partial rejection fails the self-test with the collector's
+message. The self-test is
 `ah_otel::self_test::test_export`, which the REST route below runs too.
 
 ### REST and WebUI Diagnostic Surface

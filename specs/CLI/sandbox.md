@@ -219,8 +219,10 @@ as `ah sandbox` documents them.
   Enable rootless container runtime device access inside the sandbox (`/dev/fuse`, container storage directories). Host Docker sockets are never exposed.
 - `--allow-vms <BOOL>`:
   Permit nested virtual machine workloads inside the sandbox using user-mode networking.
+- `--docker-api <BOOL>` `[status:approved]`:
+  Start a Docker-compatible API for the sandbox (Linux, default `no`): a per-launch `podman system service` at `/run/docker.sock`. The workload gets `DOCKER_HOST`, `CONTAINER_HOST` and `DOCKER_CONFIG` pointing at it ([Local-Sandboxing-on-Linux § 23.1](../Sandboxing/Local-Sandboxing-on-Linux.md#231-a-docker-compatible-api-in-a-static-mode-sandbox-statusproposed)). It requires `--allow-containers yes`, and with `--allow-containers no` it fails with exit code `2`. On a host without podman, `newuidmap`/`newgidmap`, or a subordinate id range for the caller, the launch fails with exit code `1`, naming what is missing. Its container state lives in a fresh directory under `$XDG_STATE_HOME/agent-harbor/sandbox-containers/`, which is removed when the sandbox exits. With `--via-daemon` it is forwarded as the job's `sandbox.dockerApi`, and the state lives in the job's directory instead. The hidden `--container-state-dir <DIR>` flag, through which the daemon names that directory, is written only by the daemon and refused with `--via-daemon`, like the `--notification-drain-*` flags.
 - `--allow-kvm <BOOL>`:
-  Expose `/dev/kvm` hardware acceleration device nodes when permitted (Linux). Off unless the profile, the configuration or this flag turns it on (`sandbox.allow-kvm` defaults to `false`); it implies `--allow-vms yes`.
+  Expose `/dev/kvm` hardware acceleration device nodes when permitted (Linux). `[status:approved]`, offered once the host-`/dev` exposure is fixed ([issue](../../issues/2026-12-01-ah-sandbox-keeps-the-hosts-dev-so-kvm-tun-vsock-gpu-and-the-callers-terminals-are-reachable.org)). Off unless the profile, the configuration or this flag turns it on (`sandbox.allow-kvm` defaults to `false`); it implies `--allow-vms yes`. With `no`, `/dev/kvm` is hidden, and opening it in the sandbox fails. Today `no` hides nothing ([Local-Sandboxing-on-Linux § 23.2](../Sandboxing/Local-Sandboxing-on-Linux.md#232-devkvm-in-a-static-mode-sandbox-statusproposed)). Neither value exposes `vhost` or `vsock` devices. For `--via-daemon` jobs, an omitted value means `no`.
 - `--seccomp <BOOL>`:
   Accepted for compatibility and has no effect: seccomp-based file access
   gating is the dynamic mode (`--mode dynamic`), which enables it
@@ -340,6 +342,7 @@ with the legacy `[[sandbox-profile]]` list. Booleans take the flags' spellings.
 | `AH_SANDBOX_CONTAINERS`         | `sandbox.containers`         | Boolean toggle for rootless containers |
 | `AH_SANDBOX_VM`                 | `sandbox.vm`                 | Boolean toggle for nested VMs          |
 | `AH_SANDBOX_ALLOW_KVM`          | `sandbox.allow-kvm`          | Boolean toggle for `/dev/kvm`          |
+| `AH_SANDBOX_DOCKER_API`         | `sandbox.docker-api`         | Docker API (proposed, §23.1)           |
 | `AH_SANDBOX_TMPFS_SIZE`         | `sandbox.tmpfs-size`         | tmpfs ceiling (e.g. `1G`)              |
 | `AH_SANDBOX_LIMITS_PIDS_MAX`    | `sandbox.limits.pids-max`    | Maximum PID count                      |
 | `AH_SANDBOX_LIMITS_MEMORY_MAX`  | `sandbox.limits.memory-max`  | Maximum memory limit                   |

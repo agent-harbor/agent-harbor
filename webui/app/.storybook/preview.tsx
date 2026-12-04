@@ -9,6 +9,7 @@
  * from @solidjs/router for navigation.
  */
 
+import { MINIMAL_VIEWPORTS } from 'storybook/viewport';
 import type { Preview } from 'storybook-solidjs-vite';
 import { Router, Route } from '@solidjs/router';
 import { MetaProvider } from '@solidjs/meta';
@@ -245,6 +246,30 @@ const preview: Preview = {
       },
     },
     layout: 'centered',
+    // Storybook's own sizes plus the phones of the phone stories
+    // (WebUI-PRD.md WUI-PHONE-AREQ1): an iPhone 13, a Pixel 7 and a 360 px phone.
+    viewport: {
+      options: {
+        ...MINIMAL_VIEWPORTS,
+        iphone13: {
+          name: 'iPhone 13 (390 × 844)',
+          styles: { width: '390px', height: '844px' },
+          type: 'mobile',
+        },
+        pixel7: {
+          name: 'Pixel 7 (412 × 915)',
+          styles: { width: '412px', height: '915px' },
+          type: 'mobile',
+        },
+        // A small Android, for keyboard-up phone stories only, where the small
+        // height is the point (WUI-PHONE-AREQ1); the rest use iphone13/pixel7.
+        phone360: {
+          name: 'Small Android (360 × 640)',
+          styles: { width: '360px', height: '640px' },
+          type: 'mobile',
+        },
+      },
+    },
     backgrounds: {
       options: {
         // The page colour of the selected theme (the `theme` global), so a
