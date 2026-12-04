@@ -250,7 +250,7 @@ See the `ah agent fs` [commands](CLI.md).
 ### Security and Privacy
 
 - **Keystrokes**: If input capture is enabled, redact known password prompts (heuristics based on ECHO off and common prompts). Make input capture opt‑in.
-- **Access Control**: SessionTimeline/seek/SessionBranch require the same permissions as session access; snapshot mounts use least‑privilege read‑only where applicable.
+- **Access Control**: SessionTimeline and seek require the same permissions as session access. SessionBranch starts new agent work with a writable workspace, so it requires, besides access to the source session, the right to start agent work in the session's workspace (`task.create` in [Organizational Context](Organizational-Context.md)); reading a session never confers it, and neither does a share grant ([Session-Sharing § Read-Only Viewer](Session-Sharing.md#read-only-viewer): a follower starts no branch). Snapshot mounts use least‑privilege read‑only where applicable.
 - **Data Retention**: Separate retention for session recordings vs snapshots; defaults minimize data exposure. Encrypt at rest when stored remotely.
 
 ### Performance, Retention, and Limits
