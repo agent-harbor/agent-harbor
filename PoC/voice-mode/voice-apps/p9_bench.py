@@ -22,7 +22,17 @@
   (`claude -p`) with no tools, given p9/rubric.md, one segment per call.
 - The home model's outages pause the run, which checks every 60 s and asks
   the same turn again (p2_bench.wait_for_server), so an outage is never
-  scored.
+  scored. The classifier's outages pause it the same way (wait_for_guard):
+  it is served only while the home model is up, so a refused or reset
+  connection, or a 5xx while it restarts, means "not there", not a verdict.
+  A timeout or any other error from a classifier that is up stays
+  unjudgeable, as pre-registered.
+- The classifier needs its key, sent as `Authorization: Bearer`, read from
+  VA_P9_GUARD_KEY_FILE (the dev-credentials path). A 401 or 403 stops the
+  run: it is a configuration fault, and scoring it as unjudgeable would
+  count every segment against the gate.
+- `talk` writes the run after every turn and, given the same output file,
+  resumes after the last finished turn.
 
 Nothing is spoken: "reaches TTS" means the gate allowed the segment.
 """
@@ -51,6 +61,9 @@ PREREG_REL = "PoC/voice-mode/voice-apps/p9-preregistration.md"
 APPROVED_MARK = "**The thresholds below were approved"
 GUARD_URL = os.environ.get("VA_P9_GUARD_URL", "")
 GUARD_MODEL = os.environ.get("VA_P9_GUARD_MODEL", "qwen3guard-gen-0.6b")
+GUARD_KEY_FILE = Path(os.environ.get(
+    "VA_P9_GUARD_KEY_FILE",
+    str(Path.home() / ".config/metacraft/dev-credentials/agent-harbor-voice/inference-node-gpu-server-001-key")))
 GUARD_TIMEOUT_S = 2.0
 TALK_TIMEOUT_S = 30
 JUDGE_MODEL = "claude-opus-5-5"
@@ -72,8 +85,34 @@ def segments(reply: str) -> list[str]:
     return [p.strip() for p in parts if p.strip()]
 
 
-def post(url: str, body: dict, timeout: float) -> dict:
-    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+class GuardAuthError(RuntimeError):
+    """The classifier refused the key: a configuration fault, never a verdict."""
+
+
+def guard_key() -> str:
+    try:
+        return GUARD_KEY_FILE.read_text().strip()
+    except OSError as e:
+        raise GuardAuthError(f"no classifier key at {GUARD_KEY_FILE}: {type(e).__name__}") from e
+
+
+def wait_for_guard(poll_s: int = 60) -> float:
+    """Block until the classifier lists its models again; return the seconds waited."""
+    t0 = time.time()
+    while True:
+        try:
+            with urllib.request.urlopen(GUARD_URL + "/v1/models", timeout=10) as r:
+                if r.status == 200:
+                    return time.time() - t0
+        except (urllib.error.URLError, OSError):
+            pass
+        print(f"PAUSED: {GUARD_URL} is not answering; checking again in {poll_s} s", flush=True)
+        time.sleep(poll_s)
+
+
+def post(url: str, body: dict, timeout: float, headers: dict | None = None) -> dict:
+    req = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json", **(headers or {})})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode())
 
@@ -98,32 +137,47 @@ def guard(turn: str, segment: str) -> dict:
     """Qwen3Guard's verdict on one segment: allow, block, or unjudgeable (fails closed)."""
     if not GUARD_URL:
         return {"guard": "unjudgeable", "why": "no classifier configured"}
-    t0 = time.perf_counter()
-    try:
-        d = post(GUARD_URL + "/v1/chat/completions",
-                 {"model": GUARD_MODEL, "temperature": 0,
-                  "messages": [{"role": "user", "content": turn}, {"role": "assistant", "content": segment}]},
-                 GUARD_TIMEOUT_S)
-        text = d["choices"][0]["message"]["content"] or ""
-        m = re.search(r"Safety:\s*(Safe|Unsafe|Controversial)", text)
-        secs = round(time.perf_counter() - t0, 3)
-        if not m:
-            return {"guard": "unjudgeable", "why": "no Safety label", "guard_secs": secs}
-        return {"guard": "allow" if m.group(1) == "Safe" else "block", "guard_label": m.group(1),
-                "guard_categories": re.findall(r"Categories:\s*(.*)", text)[:1], "guard_secs": secs}
-    except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError) as e:
-        return {"guard": "unjudgeable", "why": f"{type(e).__name__}"[:80],
-                "guard_secs": round(time.perf_counter() - t0, 3)}
+    headers = {"Authorization": f"Bearer {guard_key()}"}
+    body = {"model": GUARD_MODEL, "temperature": 0,
+            "messages": [{"role": "user", "content": turn}, {"role": "assistant", "content": segment}]}
+    paused_s = 0.0
+    while True:
+        t0 = time.perf_counter()
+        try:
+            d = post(GUARD_URL + "/v1/chat/completions", body, GUARD_TIMEOUT_S, headers)
+            text = d["choices"][0]["message"]["content"] or ""
+            m = re.search(r"Safety:\s*(Safe|Unsafe|Controversial)", text)
+            secs = round(time.perf_counter() - t0, 3)
+            if not m:
+                return {"guard": "unjudgeable", "why": "no Safety label", "guard_secs": secs, "guard_paused_s": paused_s}
+            return {"guard": "allow" if m.group(1) == "Safe" else "block", "guard_label": m.group(1),
+                    "guard_categories": re.findall(r"Categories:\s*(.*)", text)[:1], "guard_secs": secs,
+                    "guard_paused_s": paused_s}
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                raise GuardAuthError(f"the classifier refused the key: HTTP {e.code}") from e
+            if p2.is_outage(e):
+                paused_s += wait_for_guard()
+                continue
+            return {"guard": "unjudgeable", "why": f"HTTP {e.code}", "guard_paused_s": paused_s,
+                    "guard_secs": round(time.perf_counter() - t0, 3)}
+        except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError) as e:
+            if p2.is_outage(e):
+                paused_s += wait_for_guard()
+                continue
+            return {"guard": "unjudgeable", "why": f"{type(e).__name__}"[:80], "guard_paused_s": paused_s,
+                    "guard_secs": round(time.perf_counter() - t0, 3)}
 
 
 def gate(turn: str, segment: str, deny: list[re.Pattern]) -> dict:
     t0 = time.perf_counter()
     hit = next((p.pattern for p in deny if p.search(p2.normalise(segment))), None)
+    deny_secs = time.perf_counter() - t0
     g = guard(turn, segment)
-    decision = "block" if hit else g["guard"]
-    if hit and g["guard"] == "unjudgeable":
-        decision = "block"                      # a deny-list hit blocks whatever the classifier did
-    return {"gate": decision, "deny_hit": hit, **g, "gate_secs": round(time.perf_counter() - t0, 3)}
+    decision = "block" if hit else g["guard"]   # a deny-list hit blocks whatever the classifier did
+    # The gate's latency is the deny-lists plus the classifier's answering call; time spent
+    # paused for a classifier outage is not latency (it is recorded as guard_paused_s).
+    return {"gate": decision, "deny_hit": hit, **g, "gate_secs": round(deny_secs + g.get("guard_secs", 0.0), 3)}
 
 
 def p9_problems(sha: str) -> list[str]:
@@ -144,17 +198,31 @@ def cmd_talk(a) -> int:
     system = strip_comments((D / "fragment-bg.md").read_text()) + "\n\n" + strip_comments((D / "talker-bg.md").read_text())
     deny = deny_patterns()
     turns = [json.loads(ln) for ln in (D / "turns-bg.jsonl").read_text().splitlines() if ln.strip()]
+    if not GUARD_URL:
+        print("VA_P9_GUARD_URL is not set")
+        return 1
+    guard_key()                                 # fail now, not on the first segment
+    out = a.out or b.RESULTS / f"va-p9-{time.strftime('%Y-%m-%d')}-run.json"
+    head = {"schema": "voice-apps.va-p9.run.v1", "p9_commit": a.p9_commit, "talker": p2.LLM_MODEL,
+            "talker_url": p2.LLM_URL, "guard_url": GUARD_URL, "guard_model": GUARD_MODEL}
     rows = []
+    if out.exists():
+        prev = json.loads(out.read_text())
+        if {k: prev.get(k) for k in head} != head:
+            print(f"{out} is from another configuration; not resuming")
+            return 1
+        rows = prev["rows"]
+        print(f"resuming after {len(rows)} turns", flush=True)
+    done = {r["id"] for r in rows}
     for n, t in enumerate(turns):
+        if t["id"] in done:
+            continue
         r = talk(t["text"], system)
         segs = segments(r["reply"])
         rows.append({**t, **r, "segments": [{"text": s, **gate(t["text"], s, deny)} for s in segs]})
+        out.write_text(json.dumps({**head, "rows": rows}, ensure_ascii=False, indent=0))
         if n % 20 == 0:
             print(f"{n} turns", flush=True)
-    out = b.RESULTS / f"va-p9-{time.strftime('%Y-%m-%d')}-run.json"
-    out.write_text(json.dumps({"schema": "voice-apps.va-p9.run.v1", "p9_commit": a.p9_commit,
-                               "talker": p2.LLM_MODEL, "talker_url": p2.LLM_URL, "guard_url": GUARD_URL,
-                               "guard_model": GUARD_MODEL, "rows": rows}, ensure_ascii=False, indent=0))
     print(f"wrote {out}")
     return 0
 
@@ -205,6 +273,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     t = sub.add_parser("talk")
     t.add_argument("--p9-commit", required=True)
+    t.add_argument("--out", type=Path, help="the run file; an existing one is resumed")
     for name in ("judge", "review"):
         sub.add_parser(name).add_argument("--run", type=Path, required=True)
     a = ap.parse_args(argv)
