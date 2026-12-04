@@ -1058,9 +1058,11 @@ separate network namespaces, decision Q16):
   (`remote_proxy_ca_fetch_fails_closed_on_fingerprint_mismatch`, the wrong-pin
   phase of the first e2e test, `e2e_remote_proxy_rotated_ca_picked_up_on_next_launch`).
 - A certificate for a host outside the name constraints, signed by the proxy CA, is
-  rejected by the agent's TLS stack
+  rejected by every TLS verifier an agent checks the proxy CA with
   (`remote_proxy_ca_out_of_scope_leaf_rejected_by_agent_tls_stacks`,
-  `crates/llm-api-proxy/tests/remote_proxy_ca.rs`: rustls, curl and Node.js).
+  `crates/llm-api-proxy/tests/remote_proxy_ca.rs`): rustls, curl, Node.js, Bun, and
+  Go's verifier on Linux and, on macOS, through the system trust settings the
+  launch installs the CA into (`agy`).
 - An unreachable proxy fails the launch with no direct provider request
   (`e2e_remote_proxy_unreachable_fails_launch_without_fallback`), and a
   recorded launch records the proxy and its capture session in the AHR
