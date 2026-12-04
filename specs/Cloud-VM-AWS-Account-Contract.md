@@ -364,6 +364,53 @@ masked id and its age**, and the launch proceeds with the old key, which still w
 not stop work. The next mint tries again. Log lines name a key only masked (`AKIA…WXYZ`). Only the static key
 rotates this way; a Roles Anywhere credential is renewed by issuing a new certificate and adding it again.
 
+## Tags and the deadline
+
+AWP2 recorded these details while it put the tags of AWC-AREQ4 on what the adapter creates and enforced the
+longest deadline of AWC-AREQ5 L5. They refine those requirements and change none of them.
+
+- **Which create calls tag what.** Every resource is tagged in the call that creates it (`TagSpecification.N`),
+  never by a later `CreateTags`. `RunInstances` tags the `instance`, its `volume`s and its
+  `network-interface`; `CreateImage` tags the `image` and its `snapshot`s. These are all the adapter creates
+  today: the security group, key pair and subnet a launch uses are configured ones it only references. A
+  resource kind the adapter later creates (the per-run security group of AWP2's launch parameters) is tagged
+  the same way.
+- **The values.** `managed` is `true`; `run` is the run id the launch's session is narrowed to (the launch's
+  instance lease id, see "The minted session"); `session` is the session id the STS session is named after;
+  `owner`, "the minting principal", is the principal STS returned for the launch's session
+  (`AssumedRoleUser/Arn`, `arn:aws:sts::<account>:assumed-role/<role>/ah-<session id>`); `deadline` is the
+  deadline described in the next three items, in the fixed form of "The deadline tag's form", its sub-second part dropped. A tag the caller passes under the contract's prefix is
+  replaced by the contract's value, so no key appears twice.
+- **Only minted sessions.** The tags and the cap below apply on an adapter that mints sessions. The legacy
+  chain (`legacy-ambient`) names no run and tags nothing of the contract's, as before: it is not
+  contract-conformant (AWC-AREQ2). A `profile` or `ambient` source without `credential.role_arn` passes the
+  identity's own credentials through without an `AssumeRole`, so it has no session principal and its creates
+  carry no `owner` tag.
+- **The longest deadline.** A deadline a caller explicitly requests that is later than the request time
+  plus `limits.max_deadline` is refused, with a diagnostic naming `limits.max_deadline`, the latest deadline
+  it allows and the request time, when the shared adapter is narrowed to the launch: before any STS or EC2
+  call of that launch. A deadline exactly at the cap is accepted. The request time is when the launch is
+  narrowed (the operations worker's create, or the launcher's inline create), never an earlier session start.
+  No caller requests an explicit deadline today (the adapter's `with_deadline`); the REST launch passes the
+  session's lifetime deadline, already clamped, instead (next item), and the adapter clamps it again as a
+  defence in depth. `limits.max_deadline` is `[cloud.aws.limits] max-deadline`
+  in the host's configuration (`Configuration.md`).
+- **A session's lifetime deadline** (its launch plus the deployment's maximum session lifetime, 24 hours by
+  default; Executor-Enrollment §3.1.1 D5) beyond the cap is clamped to the request time plus
+  `limits.max_deadline` (4 hours by default, `[cloud.aws.limits] max-deadline`) where it is decided, before the
+  session's instance lease and token are recorded, and that effective deadline is what the launch log (`the
+session's lifetime deadline is beyond what its substrate admits`, with both values), the instance lease's
+  `expires_at`, the session's token and SVID, the REST launch response (`session_deadline_unix`) and the
+  `ah:deadline` tag report, so no caller is told 24 hours while the instance is terminated at 4; only a
+  deadline a caller explicitly requests above the cap is refused (the manager's decisions of 2026-12-04; no
+  `ah` command shows a session's deadline today).
+- **A launch that names no deadline** takes the request time plus `limits.max_deadline` as its deadline (the
+  manager's decision of 2026-12-03), so callers that set none keep working on a conformant account while nothing
+  outlives the cap, whereas refusing them would break existing callers for no safety gain and the lease's own
+  fallback (creation plus the maximum session lifetime, 24 hours by default) exceeds the cap; the launch log
+  says so (`the launch requested no deadline: its deadline defaults to the request time plus
+limits.max_deadline`, with the run and the deadline) and the `ah:deadline` tag carries that value.
+
 ## Reference module decisions
 
 AWP4 recorded these details while it built the reference module
