@@ -51,7 +51,7 @@ repository-aware build caching, selection, and lifecycle logic.
 
 Clean mode maintains **two snapshots per commit**:
 
-1. **Clean clone snapshot** — A pristine VCS checkout at commit X with no build artifacts, editor configs, or developer state. Created by branching from the current filesystem state (snapshot + writable clone), then running an aggressive VCS cleanup command (e.g., `git clean -fdx && git checkout .`) to strip everything not tracked by the VCS.
+1. **Clean clone snapshot** — A pristine VCS checkout at commit X with no build artifacts, editor configs, or developer state. Created by branching from the current filesystem state (snapshot + writable clone), then resetting the clone's index and working tree to commit X, which discards staged and unstaged changes alike (`git checkout --detach --force X`), and removing everything not tracked at X (`git clean -fdx`).
 
 2. **Clean build snapshot** — The result of running the configured `build-command` on top of the clean clone. This is the snapshot that agent sessions actually start from.
 
