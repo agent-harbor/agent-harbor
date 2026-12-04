@@ -343,8 +343,7 @@ one such tool. The command-trace shim is then loaded beside the monitor in
 every traced process. The two coordinate in two ways:
 
 - **Shared hooks.** Both hook through one registry
-  ([Stackable-Hooks-Coordination-ABI.md](Stackable-Hooks-Coordination-ABI.md),
-  proposed).
+  ([Stackable-Hooks-Coordination-ABI.md](Stackable-Hooks-Coordination-ABI.md)).
 - **A blessed endpoint.** The monitor still observes what the shim does from
   inside its own hooks (that document, § 3). This includes connecting to the
   command-trace server and reading its configuration variables. The monitor
@@ -361,10 +360,21 @@ REPRO_MONITOR_BLESSED_DAEMON=endpoint=unix:<AH_CMDTRACE_SOCKET's absolute path>;
 
 - **One endpoint:** the command-trace socket the same launch sets as
   `AH_CMDTRACE_SOCKET`.
-- **The clients:** one `client` entry for each library Agent Harbor puts in
-  `LD_PRELOAD` or `DYLD_INSERT_LIBRARIES` for that launch. This means the
-  shim, and the AgentHarborFS interpose shim where a branch is bound. The
-  paths are the files as preloaded, made absolute.
+- **The clients:** one `client` entry for each distinct library Agent Harbor
+  puts in `LD_PRELOAD` or `DYLD_INSERT_LIBRARIES` for that launch, in preload
+  order and without repeats. Agent Harbor injects at most three: the
+  command-trace shim, the sandbox interpose shim and the AgentHarborFS
+  interpose shim where a branch is bound. The paths are the files as
+  preloaded, made absolute. The monitor refuses a value with more than three
+  clients, so a launch that would name more, for example because a process
+  carries two files of the command-trace shim, does not set the variable and
+  logs why.
+- **The endpoint's identity:** the command-trace socket is created by, owned
+  by and served by the account that the traced command runs as. In a sandbox
+  that maps user namespaces, the socket's owner and the server's credentials
+  map to the command's own uid inside the namespace. The monitor checks both
+  at connect time against the command's `getuid()`. A launch whose socket is
+  served by another account does not set the variable.
 - **What Agent Harbor guarantees:** no path in the value contains `;` or
   `=`, and there are no patterns. A launch whose paths would break this does
   not set the variable, and logs why. It never sets a malformed value.
@@ -391,13 +401,35 @@ spelled by hand. Those places are:
   started from a session does not inherit it.
 - The shim declares it **overridable** in `latched_env` (§ 8). A child whose
   caller removed or emptied it gets the value back, as it gets the shim back.
-- A caller's own non-empty value stands. A monitor that does not trust it is
-  free to refuse it.
+- A caller's own non-empty value stands, and Agent Harbor does not rewrite it.
+
+**Who decides whether the blessing holds.** Agent Harbor only sets the
+variable. The monitor decides whether to honour it, and it fails closed:
+
+- The monitor's host writes a pin from the value in the environment it
+  starts an action with, before that action's root runs. Agent Harbor
+  writes no pin and reads none.
+- A process whose own value differs from its action's pin is not blessed,
+  and the monitor records the difference. A pin the monitor cannot verify
+  blesses nothing.
+- The override above therefore serves the monitor's rule: a child whose
+  caller dropped the variable gets back the launch's value, which is the
+  value its action's root started with, so it still matches the pin. A
+  caller that changes the value diverges from the pin, and the monitor
+  refuses it. An Agent Harbor session started inside a monitored action
+  sets a new value, and the monitor refuses that value too. Agent Harbor
+  does not work around either refusal: both are the outcome the monitor's
+  rules require.
+- Nothing in Agent Harbor depends on the blessing. Without it the shim's
+  connection is counted as the command's own, which costs the build tool a
+  cache entry and nothing else.
 
 **Tests:**
 
 - `monitor_blessing::tests::value_names_the_endpoint_and_every_client`;
 - `…::tests::a_path_with_a_separator_sets_no_value`;
+- `…::tests::more_than_three_clients_set_no_value` (and its control,
+  `…::tests::three_clients_set_a_value`);
 - `crates/ah-command-trace-e2e-tests/tests/monitor_blessing.rs`: a traced
   `sh -c 'env -i sh -c "printenv REPRO_MONITOR_BLESSED_DAEMON"'` prints the
   launch's value, on Linux and macOS;
