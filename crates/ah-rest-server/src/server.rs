@@ -4550,6 +4550,44 @@ impl Server {
         )
         .await
     }
+
+    /// A reader of the included-organizations list of the badge settings
+    /// on this instance ([`BadgeOrgInclusionsReader`]), which keeps working
+    /// after the server is bound and serving.
+    pub fn badge_org_inclusions_reader(&self) -> BadgeOrgInclusionsReader {
+        BadgeOrgInclusionsReader {
+            state: self.pending_state.clone(),
+        }
+    }
+}
+
+/// Reads the included-organizations list of a user's badge settings exactly
+/// as `GET /api/v1/user/telemetry-badge-config` answers it
+/// ([`crate::telemetry_badges::badge_org_inclusions_on`]), without a signed-in
+/// request: on the real-hosted plane the owner's badge projection and ledger
+/// organizations, a former membership marked as such. It holds a clone of the
+/// server's state, so it outlives [`Server::bind`].
+#[derive(Clone)]
+pub struct BadgeOrgInclusionsReader {
+    state: AppState,
+}
+
+impl BadgeOrgInclusionsReader {
+    /// The list of `user_id`'s badge settings.
+    pub async fn read(
+        &self,
+        user_id: &str,
+    ) -> anyhow::Result<Vec<ah_domain_types::telemetry_badge::BadgeOrgInclusion>> {
+        let owner = crate::telemetry_badges::BadgeOwner::for_user(
+            self.state.config.deployment_mode,
+            user_id,
+        );
+        crate::telemetry_badges::badge_org_inclusions_on(
+            crate::telemetry_badges::BadgeService::of(&self.state),
+            &owner,
+        )
+        .await
+    }
 }
 
 /// Build the front-door policy used by the real unified hosted server.
