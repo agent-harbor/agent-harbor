@@ -33,7 +33,9 @@ pub struct ClientAttentionReport {
     pub front_end_id: String,
     pub visible: bool,
     pub focused: bool,
-    pub last_input_at: DateTime<Utc>,
+    /// `None` (`null`) where the client cannot tell, as ah-background sends
+    /// when the OS cannot report the idle time.
+    pub last_input_at: Option<DateTime<Utc>>,
     /// `None` where the client cannot tell.
     pub locked: Option<bool>,
     pub push_subscription_id: Option<String>,
