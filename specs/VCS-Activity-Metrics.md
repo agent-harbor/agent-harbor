@@ -439,11 +439,13 @@ Attributes are read from the commit's own tree with
 `git check-attr --source=<commit> linguist-generated linguist-vendored linguist-documentation -- <paths>`
 (<https://git-scm.com/docs/git-check-attr>, Git 2.40 or later), so they are
 the repository's at that commit. `check-attr` is a read-only command that
-`MirrorReader` does not list today; VAM-M1 adds it. As implemented
-(amended in VAM-M1, approved 2026-11-29 by operator, relayed by fm-mgr): `check-attr` also reads the mirror's `info/attributes` (empty)
-and the user's global `core.attributesFile`, as Git always does; the
-reader cannot pin the latter, so a user who sets `linguist-*` attributes
-globally changes their own classification. An attribute is set when
+`MirrorReader` does not list today; VAM-M1 adds it. `check-attr` runs with
+`-c core.attributesFile=/dev/null` and `GIT_ATTR_NOSYSTEM=1`, and the
+mirror's `info/attributes` is empty, so only the commit's `.gitattributes`
+decide a path's class, and two machines classify alike
+([VAM-AREQ2](#vam-areq2-aggregation-in-grafana-is-easy-and-cheap-statusapproved)).
+☐ Not implemented: [VAM-M7](../milestones/2026-11-24-VCS-Activity-Metrics.milestones.org).
+An attribute is set when
 `check-attr` prints `set` or `true`; `linguist-vendored=false` does not
 undo a vendored path component.
 
