@@ -3886,3 +3886,50 @@
       dependencies (metacraft-dev-guidelines
       =policies/deployment-security-architecture.md= § 4.8). The SBOM tool is
       named for review when it is chosen.
+
+** BPP-M7: ah-background reports the OS lock and idle state (A.12)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: BPP-M3
+   :complexity: medium
+   :requires: linux, macos, windows
+   :next_steps: Wait for notif-routing's =ah-os-attention= crate (branch notif-routing-a12-os-attention) to land on agents, and for its answer to BPP's two API requests (bpp-to-notif-routing-2026-12-04-os-attention.md). Then write the tests in deliverables 1 to 3 first, on a research branch.
+   :END:
+
+   Notification Routing's A.12 (§ Whereabouts and UI-Broker; text by
+   notif-routing, approved by ZK with BPP's lock refinement, relayed by
+   voice-mgr on 2026-12-04) makes ah-background, the per-user desktop
+   process, the reporter of the OS lock and idle state to the hub's presence
+   tracker. BPP owns ah-background, so its adoption is planned here; the
+   crate, the report's schema and the tracker are notif-routing's.
+
+*** Deliverables
+    - [ ] ah-background obtains its OS attention source from =ah-os-attention= (logind on Linux, reading the session from =$XDG_SESSION_ID= or logind's "auto") and reports surface "background" with the OS session id, =locked= and =last_input_at=, on start and on every change the crate's stream yields.
+    - [ ] Unknown stays unknown: where the OS exposes no lock state, =locked= is null, never false; where idle is unknown (Wayland, or a backend that has none yet), the report never claims recent input.
+    - [ ] The same-session rule: ah-background hands its OS session id to the local clients A.12 names (the desktop app; a TUI not over SSH; the WebUI only when the local daemon serves it), and a client it cannot link keeps today's behaviour.
+    - [ ] A missing system bus or logind leaves ah-background running and reporting unknown; it is logged once, not per change.
+
+*** Spec Changes
+    - spec: specs/Notification-Routing.md
+      sections: Whereabouts; UI-Broker (A.12)
+      summary: None by BPP. notif-routing writes A.12; Packaging.md is unchanged, because the reporting behaviour is Notification Routing's.
+      approval: A.12 approved by ZK (relayed by voice-mgr, 2026-12-04); this milestone pending operator
+
+*** Verification
+    - test_name: test_background_reports_os_attention_from_logind
+      file: crates/ah-background/tests/os_attention.rs
+      description: Against a private D-Bus system bus with a logind stand-in, locking and idling the session produces reports with the session id, =locked= true and an =last_input_at= that matches the idle hint; unlocking reports false.
+      status: planned
+      allowed_mocks: the logind stand-in on a private bus (no test may lock the developer's real session); justified in the file header.
+    - test_name: test_background_reports_unknown_lock_and_idle_as_null
+      file: crates/ah-background/tests/os_attention.rs
+      description: With a source that knows neither state, the report has =locked= null and claims no recent input; a source stuck at idle 0 on Wayland counts as unknown (N2).
+      status: planned
+    - test_name: test_background_survives_a_missing_logind
+      file: crates/ah-background/tests/os_attention.rs
+      description: With no system bus, ah-background starts, reports unknown and logs the cause once.
+      status: planned
+
+*** Key Source Files
+    - crates/ah-background/ - The reporter and the session-id hand-off.
+    - crates/ah-os-attention/ - notif-routing's crate (not BPP's).
