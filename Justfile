@@ -1648,6 +1648,15 @@ test-platform-runner:
     set -euo pipefail
     AH_TEST_JUST="{{just_executable()}}" python3 "{{root-dir}}/scripts/test_platform_runner.py"
 
+# The clippy hook's dep-info workaround (scripts/hooks/clippy-lint-args.sh) and
+# its detector (scripts/hooks/check-clippy-depinfo-workaround.sh): the value
+# matches what the pinned toolchain records, the hook takes its arguments from
+# the helper, and the detector stays quiet with the workaround and warns for a
+# wrong value and for a dep-info that records CLIPPY_ARGS. Runs the real
+# toolchain on a two-crate probe workspace.
+test-clippy-depinfo-workaround:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_check_clippy_depinfo_workaround
+
 # Verify that every test recipe forwards its `*args` with the caller's quoting
 # intact (see `quote-args` at the top of this file).
 test-just-variadic-args:
