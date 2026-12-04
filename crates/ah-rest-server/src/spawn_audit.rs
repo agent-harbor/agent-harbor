@@ -38,6 +38,9 @@ mod tests {
         "ah-agents/src/installed_version.rs",
         "ah-agents/src/agent_init.rs",
         "ah-agents/src/binary_resolver.rs",
+        // The Manager's ACP agent (`ah agent start`), launched from a
+        // configuration's removals rather than a scrub where it is built.
+        "ah-agents/src/agent_fork/acp_host.rs",
     ];
 
     /// The spawn sites left unscrubbed, as (file under `src/`, enclosing
@@ -54,6 +57,16 @@ mod tests {
             "ah-agents/src/binary_resolver.rs",
             "agent_command",
             "an agent launch builder; its server-run callers scrub (see above)",
+        ),
+        // A launcher that builds its command from a configuration
+        // (`AcpHostConfig::env_remove`): the server's caller, the Manager's
+        // `AhAgentStartStarter::host_config`, fills the removals with the
+        // allow-list's and the scrub's (`allow_list_removals`).
+        (
+            "ah-agents/src/agent_fork/acp_host.rs",
+            "start",
+            "its server-run caller fills env_remove with allow_list_removals \
+             (`the_managers_agent_gets_only_the_allow_listed_environment`)",
         ),
         // Fixed host tools the server vouches for, run on paths it chose.
         (

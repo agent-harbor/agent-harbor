@@ -189,13 +189,19 @@ fn manager_origin_env(env: &[(String, String)]) -> Vec<(String, String)> {
 }
 
 impl AhAgentStartStarter {
-    /// How the process whose Manager session is `session` is started.
+    /// How the process whose Manager session is `session` is started: this
+    /// server's `ah agent start`, which runs the agent and the commands it
+    /// chooses in the Manager's directory. It gets only the allow-listed part
+    /// of the server's environment (`server_secrets::allow_list_removals`),
+    /// then the server's agent environment overrides and the Manager origin,
+    /// which the allow-list does not limit. The removals are taken here, right
+    /// before [`AcpForkHost::start`].
     fn host_config(&self, session: &str) -> AcpHostConfig {
         AcpHostConfig {
             program: self.ah.clone(),
             args: self.args(session),
             env: manager_origin_env(&self.env),
-            env_remove: Vec::new(),
+            env_remove: ah_core::server_secrets::allow_list_removals(),
             working_dir: self.workdir.clone(),
             stderr_log: Some(self.log_dir.join(format!("{session}.stderr.log"))),
             request_timeout: self.request_timeout,
@@ -362,6 +368,122 @@ mod tests {
             recorder: None,
             env: vec![("AH_HOME".into(), "/srv/ah-home".into())],
         }
+    }
+
+    /// The Manager's agent gets only the allow-listed part of the server's
+    /// environment: no server secret (one the start-up removal left in place
+    /// too), no host variable outside the list, no `AH_*` name that only looks
+    /// like a secret's, and not systemd's `CREDENTIALS_DIRECTORY`. It does get
+    /// what its `ah` reads to find the hub's state (`PATH`, `HOME`, ordinary
+    /// `AH_*` settings such as `AH_HUB_STATE_DIR` and `AH_SOCKET_DIR`), the Nix
+    /// locale and time-zone paths (`LOCALE_ARCHIVE`, `TZDIR`), and the
+    /// server's agent environment overrides with the Manager origin. A
+    /// stand-in agent records its environment. Revert check: without the
+    /// removals it fails.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn the_managers_agent_gets_only_the_allow_listed_environment() {
+        use std::os::unix::fs::PermissionsExt as _;
+        const PLANTED: &[(&str, &str)] = &[
+            ("AH_VAULT_PASSPHRASE", "planted-server-secret-9a3f"),
+            ("AH_FUTURE_SECRET_TOKEN", "planted-future-token-9a3f"),
+            ("HUB_HOST_ONLY_SETTING", "planted-host-setting-9a3f"),
+            ("CREDENTIALS_DIRECTORY", "/planted/credentials-9a3f"),
+            // Secret-looking but unclassified on this line (the base scan
+            // lists it): the allow-list keeps it out all the same.
+            ("MCODE_PROVIDER_API_KEY", "planted-provider-key-9a3f"),
+            ("AH_HUB_STATE_DIR", "/planted/hub-state-9a3f"),
+            ("AH_SOCKET_DIR", "/planted/sockets-9a3f"),
+            ("LOCALE_ARCHIVE", "/planted/locale-archive-9a3f"),
+            ("TZDIR", "/planted/zoneinfo-9a3f"),
+        ];
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let record = dir.path().join("environment");
+        let agent = dir.path().join("agent.sh");
+        std::fs::write(&agent, format!("#!/bin/sh\nenv > '{}'\n", record.display()))
+            .expect("write the stand-in agent");
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755))
+            .expect("make the stand-in agent executable");
+        let mut starter = starter(ManagerAcpAgentKind::ClaudeCodeAcp);
+        starter.ah = agent;
+        starter.workdir = dir.path().to_path_buf();
+        starter.log_dir = dir.path().to_path_buf();
+        starter.request_timeout = Duration::from_secs(10);
+        let previous: Vec<_> = PLANTED
+            .iter()
+            .map(|(name, _)| (*name, ah_proc_contain::server_secrets::var_os(name)))
+            .collect();
+        for (name, value) in PLANTED {
+            // SAFETY: `serial(env)`; restored below.
+            unsafe { std::env::set_var(name, value) };
+        }
+        // The stand-in exits after recording, so the ACP handshake fails; only
+        // the record matters.
+        let started = AcpForkHost::start(starter.host_config("m-env")).await;
+        for (name, value) in previous {
+            // SAFETY: as above.
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+        drop(started);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let environment = loop {
+            match std::fs::read_to_string(&record) {
+                Ok(text) if !text.is_empty() => break text,
+                _ if std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                other => panic!("the stand-in agent recorded no environment: {other:?}"),
+            }
+        };
+        let has =
+            |name: &str| environment.lines().any(|line| line.starts_with(&format!("{name}=")));
+        for name in [
+            "AH_VAULT_PASSPHRASE",
+            "AH_FUTURE_SECRET_TOKEN",
+            "HUB_HOST_ONLY_SETTING",
+            "CREDENTIALS_DIRECTORY",
+            "MCODE_PROVIDER_API_KEY",
+        ] {
+            assert!(
+                !has(name),
+                "the Manager's agent gets only the allow-listed environment, not {name}: \
+                 {environment}"
+            );
+        }
+        assert!(
+            has("PATH"),
+            "PATH reaches the Manager's agent: {environment}"
+        );
+        if std::env::var_os("HOME").is_some() {
+            assert!(
+                has("HOME"),
+                "HOME reaches the Manager's agent: {environment}"
+            );
+        }
+        for line in [
+            "AH_HUB_STATE_DIR=/planted/hub-state-9a3f",
+            "AH_SOCKET_DIR=/planted/sockets-9a3f",
+            "LOCALE_ARCHIVE=/planted/locale-archive-9a3f",
+            "TZDIR=/planted/zoneinfo-9a3f",
+            "AH_HOME=/srv/ah-home",
+        ] {
+            assert!(
+                environment.lines().any(|have| have == line),
+                "the Manager's agent gets {line}: {environment}"
+            );
+        }
+        assert!(
+            environment
+                .lines()
+                .any(|line| line == format!("{}=manager", ah_domain_types::ORIGIN_FRONT_END_ENV)),
+            "the Manager origin reaches the Manager's agent: {environment}"
+        );
     }
 
     /// The process gets the server's agent environment overrides, as every

@@ -384,6 +384,105 @@ pub fn scrub_tokio(command: &mut tokio::process::Command) {
     }
 }
 
+/// The words that make an `AH_*` name look like a secret's to the
+/// allow-list ([`child_env_allowed`]), whatever [`is_server_secret`] says of
+/// it: a variable added later under such a name stays out of an allow-listed
+/// child by default.
+pub const SECRET_LOOKING_WORDS: &[&str] = &[
+    "KEY",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "CREDENTIAL",
+    "PRIVATE",
+];
+
+/// `AH_*` names that look like a secret's ([`name_looks_secret`]) but that
+/// an allow-listed child receives all the same, each by its exact name, with
+/// why. Every other look-alike stays out.
+pub const ALLOWED_SECRET_LOOKING_AH_VARS: &[(&str, &str)] = &[(
+    "AH_CHAT_HISTORY_KEY_FILE",
+    "a path, not a key: `ah` reads it to know which file the sandboxes it builds must hide",
+)];
+
+/// The variables, other than `AH_*` ones, that an allow-listed child
+/// receives ([`allow_list_removals`]): what `ah` needs to run, find its
+/// configuration and write in the right locale and time zone.
+/// `LOCALE_ARCHIVE` and `TZDIR` are where a Nix-built program finds its
+/// locales and time zones (the hub's unit sets both).
+pub const ALLOWED_CHILD_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "LOCALE_ARCHIVE",
+    "TZDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NIX_SSL_CERT_FILE",
+    "RUST_LOG",
+    "RUST_BACKTRACE",
+];
+
+/// The prefixes of the other variables such a child receives: the locale
+/// categories and Git's author and committer identity.
+pub const ALLOWED_CHILD_ENV_PREFIXES: &[&str] = &["LC_", "GIT_AUTHOR_", "GIT_COMMITTER_"];
+
+/// Whether `name` contains one of [`SECRET_LOOKING_WORDS`], in any case (as a
+/// substring: `AH_HOTKEY_MAP` counts too, and stays out).
+pub fn name_looks_secret(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    SECRET_LOOKING_WORDS.iter().any(|word| upper.contains(word))
+}
+
+/// Whether an allow-listed child may receive `name`
+/// ([`allow_list_removals`]): an `AH_*` name that is neither a server's secret
+/// ([`is_server_secret`]) nor looks like one ([`name_looks_secret`]), or a name of
+/// [`ALLOWED_CHILD_ENV_VARS`] / [`ALLOWED_CHILD_ENV_PREFIXES`].
+pub fn child_env_allowed(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    if name.starts_with("AH_") {
+        return !is_server_secret(name)
+            && (!name_looks_secret(name)
+                || ALLOWED_SECRET_LOOKING_AH_VARS.iter().any(|(allowed, _)| *allowed == name));
+    }
+    ALLOWED_CHILD_ENV_VARS.contains(&name)
+        || ALLOWED_CHILD_ENV_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// The variables a launcher that builds its own command from a
+/// configuration's removals must remove (the Manager's ACP agent:
+/// `ah_agents`' `AcpHostConfig::env_remove`), so its child gets only the
+/// allow-listed part of this process's environment: every variable this
+/// process has now that [`child_env_allowed`] refuses (a name that is not
+/// UTF-8 too) and every server secret ([`server_secret_names`]), so the scrub
+/// still holds where [`take_at_server_start`] left the secrets in place. It
+/// reads the environment as it is now: take the list right before the launch.
+pub fn allow_list_removals() -> Vec<OsString> {
+    let mut names: Vec<OsString> = std::env::vars_os()
+        .map(|(name, _)| name)
+        .filter(|name| !child_env_allowed(name))
+        .collect();
+    for name in server_secret_names() {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 /// A test's own switch, which guards nothing of a server's: a name with the
 /// word `TEST` or `TESTS` in it (`AH_TEST_HOME`,
 /// `_AH_ALLOW_REAL_CREDENTIAL_STORE_IN_TEST`). A word, not a substring: an
@@ -645,6 +744,59 @@ mod tests {
     use ah_process_output::ReliableOutput as _;
     use std::collections::BTreeSet;
     use std::path::Path;
+
+    /// The allow-list for the Manager's agent: what `ah` needs passes, the
+    /// server's secrets do not, and neither does an `AH_*` name that only
+    /// looks like a secret's (one added later, or one [`CHILD_NEEDS_ENV_VARS`]
+    /// lets through the scrub), nor any other name.
+    #[test]
+    fn the_allow_list_keeps_what_a_child_needs_and_nothing_secret_looking() {
+        let allowed = |name: &str| child_env_allowed(std::ffi::OsStr::new(name));
+        for name in [
+            "PATH",
+            "HOME",
+            "LANG",
+            "LC_ALL",
+            "LOCALE_ARCHIVE",
+            "TZDIR",
+            "XDG_RUNTIME_DIR",
+            "RUST_LOG",
+            "GIT_AUTHOR_NAME",
+            "GIT_COMMITTER_EMAIL",
+            "AH_HOME",
+            "AH_DAEMON_DB_PATH",
+            "AH_SNAPSHOT_PROVIDER",
+        ] {
+            assert!(allowed(name), "{name} reaches the child");
+        }
+        for name in [
+            "AH_VAULT_PASSPHRASE",
+            "AH_API_KEY_FILE",
+            "AH_API_KEYS_DIR",
+            "CREDENTIALS_DIRECTORY",
+            "AH_FUTURE_SECRET_TOKEN",
+            "AH_SIGNING_PRIVATE_PEM",
+            "AH_HUB_POSTGRES_URL_PASSWORD",
+            "RUNTIME_DIRECTORY",
+            "GIT_SSH_COMMAND",
+            "SOME_HOST_SETTING",
+        ] {
+            assert!(!allowed(name), "{name} stays out of the child");
+        }
+        // Each exact exception passes; any other look-alike, including one
+        // that only extends an exception's name, stays out.
+        for (name, _) in ALLOWED_SECRET_LOOKING_AH_VARS {
+            assert!(allowed(name), "{name} is allowed by its exact name");
+            assert!(!allowed(&format!("{name}_2")), "{name}_2 is not");
+        }
+        for (name, _) in CHILD_NEEDS_ENV_VARS {
+            let excepted =
+                ALLOWED_SECRET_LOOKING_AH_VARS.iter().any(|(allowed, _)| allowed == name);
+            if name.starts_with("AH_") && name_looks_secret(name) && !excepted {
+                assert!(!allowed(name), "{name} looks secret and stays out");
+            }
+        }
+    }
 
     /// Outside `AH_*`, a name looks secret when it has a secret word as a word,
     /// singular or plural, so `HOTKEY` and `KEYCHAIN` do not count there.
