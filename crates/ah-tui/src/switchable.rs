@@ -985,6 +985,12 @@ impl SwitchableSession {
     /// (0: the cost, 1: the spending rate): the one that was clicked.
     fn open_cost_popup_at(&mut self, anchor_index: usize) {
         self.status_popup = Some(crate::view::cost_popup::cost_popup_at(anchor_index));
+        // The popup names the account and its limits (SVSB-AREQ17): read them
+        // once more as it opens, as the account popup does.
+        let usage = self.activity.session_usage();
+        if usage.account_popup_offered() {
+            usage.open_account();
+        }
     }
 
     /// Whether the version popup is open (`specs/Session-Viewer-Status-Bar.md`
@@ -1101,6 +1107,12 @@ impl SwitchableSession {
             PopupAction::OpenInboxItem(index) => {
                 self.close_status_popup();
                 self.go_to_inbox_item(index);
+            }
+            // The cost popup's `Account` row: one status-row popup is open at
+            // a time (SVSB-AREQ11), so the account popup replaces it.
+            PopupAction::OpenAccountPopup => {
+                self.close_status_popup();
+                self.open_account_popup();
             }
         }
     }

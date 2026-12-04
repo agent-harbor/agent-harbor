@@ -1153,7 +1153,9 @@ tier` when the plan-tier mapping is not confirmed and `unrescaled` when the
 resets 3d 4h`), the durations in the account limits page's form; a
     window that is limited reads `<window> limited, resets <duration>` in
     `color:error`. The daily and monthly windows are left to the account
-    popup. While the hub's first answer is awaited the value is `checking…`;
+    popup. A value too wide for the popup's row puts each window on its own
+    row, right-aligned, the later ones without a label. While the hub's first
+    answer is awaited the value is `checking…`;
     when the hub has not answered and holds no earlier answer it is
     `unknown`; a later failure keeps the last answer, as the runway does.
   - Before a request names the account there are no account rows. With no
