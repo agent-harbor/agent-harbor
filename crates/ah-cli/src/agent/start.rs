@@ -10371,8 +10371,9 @@ impl AgentStartArgs {
         // to the proxy below (managed proxy) or by the capture wrapper.
         //
         // The agent is launched for it too: the adapter starts the conversation
-        // under the id the spec pinned and allows exactly the bootstrapped
-        // command (`AgentLaunchConfig::monitor_bootstrap`). A remote-mode
+        // under the id the spec pinned and allows the bootstrapped command,
+        // alone or with further arguments such as the re-arm's `--since`
+        // (`AgentLaunchConfig::monitor_bootstrap`). A remote-mode
         // launch (decided above) has no local MITM to start it.
         let proxied = self.remote_llm_proxy.is_none()
             && (self.llm_api_proxy_url.is_some()

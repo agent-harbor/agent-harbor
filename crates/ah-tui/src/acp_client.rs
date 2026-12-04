@@ -563,6 +563,14 @@ pub struct AcpClientConfig {
 /// The agent gets the session home as `HOME`, as a driven agent does; the
 /// command-trace bridge and the viewer are for a driven session, so neither
 /// runs. Fails when the agent exits unsuccessfully, so the launch reports it.
+///
+/// The agent's group gets a watchdog, as an access point's adapters do: the
+/// caller may stop this process with `SIGKILL` (the Manager's host kills
+/// the launch's process group), which runs no code here, and an agent that
+/// does not act on the end of its input would then keep running with its
+/// helpers. The watchdog is served by this executable, so this runs only
+/// in one whose `main` serves it (`ah`, which calls
+/// `ah_agents::agent_process_group::watchdog::main_if_requested`).
 async fn run_stdio_bridge(config: &AcpClientConfig) -> anyhow::Result<()> {
     if config.task_manager_socket.is_some() {
         tracing::warn!(
@@ -573,6 +581,13 @@ async fn run_stdio_bridge(config: &AcpClientConfig) -> anyhow::Result<()> {
     let env_vars = agent_env_vars_with_session_home(Vec::new(), config.session_home.as_deref());
     let mut init = ah_agents::agent_init::AgentInitConfig::new().env_vars(env_vars);
     init.working_dir = Some(std::env::current_dir().context("read the working directory")?);
+    #[cfg(unix)]
+    {
+        init = init.group_watchdog(
+            ah_proc_contain::command_supervisor::executable()
+                .context("locate this executable to serve the agent's group watchdog")?,
+        );
+    }
     let status =
         ah_agents::agent_init::run_agent_with_inherited_stdio(&config.acp_command, &init).await?;
     if !status.success() {

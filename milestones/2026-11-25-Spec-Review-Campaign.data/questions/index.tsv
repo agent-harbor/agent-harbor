@@ -418,7 +418,7 @@ Q-1017	reprobuild-pm	inbox ed028/N2	(from Q-619): macOS teardown of a run that i
 Q-1018	reprobuild-pm	inbox ed028/N3	(from Q-629): the export marker for build-body bindings	answered	needs-operator	2026-12-03	2026-12-03
 Q-1019	reprobuild-pm	inbox ed029/N1	(from Q-638): may a host be admitted through the full engine's agent before A20 lands?	answered	needs-operator	2026-12-03	2026-12-03
 Q-1020	runquota	inbox ed029/N2	(from Q-670): does "never a host lease" cover a stale or unsupported parent?	answered	needs-operator	2026-12-03	2026-12-03
-Q-1021	reprobuild-pm	inbox ed030/N1	(from Q-954): Where does an add-on agent that lost its sequence floor get the host's minimum sequence?	open	needs-operator	2026-12-03	
+Q-1021	reprobuild-pm	inbox ed030/N1	(from Q-954): Where does an add-on agent that lost its sequence floor get the host's minimum sequence?	answered	needs-operator	2026-12-03	2026-12-04
 Q-1022	reprobuild-pm	inbox ed031/N1	(from Q-968): How does the operator acknowledge the new plan id when the remote Anywhere apply stops after bootstrap?	answered	needs-operator	2026-12-03	2026-12-03
 Q-1023	reprobuild-pm	inbox ed032/N-503a	Secrets on argv (`@FILE:`) under the trust-profile rule	open	needs-operator		
 Q-1024	reprobuild-pm	inbox ed032/N-503b	Attestation provisioning: broker signature vs authenticated HPKE (rb-b8 F0)	open	needs-operator		
@@ -614,9 +614,9 @@ Q-1308	reproos	reprobuild-pm spec/ReproOS-Personal-Cloud.md § Domain names	Does
 Q-1309	reproos	reprobuild-pm spec/ReproOS-Roaming-Profiles.md § Group connectivity modes	Who chooses the decentralised group VPN technology, and by when?	answered	needs-operator	2026-12-01	2026-12-01
 Q-1310	codetracer-pm	inbox/d075.md Q1	Does `ct-mcr replay-worker --verify` certify a faithful replay or a successful program?	answered	needs-operator	2026-12-03	2026-12-03
 Q-1311	codetracer-pm	inbox/d075.md Q2	Should a per-object (non-total-order) recording of a Go program be refused?	open	needs-operator	2026-12-03	
-Q-1312	codetracer-pm	inbox/d075.md Q3	May an acceptance run use an inherited `BB_BINARY_PATH`?	open	needs-operator		
-Q-1313	codetracer-pm	inbox/d075.md Q4	Must a caption's number agree with the engine even when a valid mark is shown?	open	needs-operator		
-Q-1314	codetracer-pm	inbox/d075.md Q5	What counts as a divergence in continuous production sampling?	open	needs-operator		
+Q-1312	codetracer-pm	inbox/d075.md Q3	May an acceptance run use an inherited `BB_BINARY_PATH`?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1313	codetracer-pm	inbox/d075.md Q4	Must a caption's number agree with the engine even when a valid mark is shown?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1314	codetracer-pm	inbox/d075.md Q5	What counts as a divergence in continuous production sampling?	open	needs-operator	2026-12-04	
 Q-1315	codetracer-pm	inbox/d075.md Q6	How long may the GPUI capture lane wait for the app to quit?	open	needs-operator		
 Q-1316	agent-harbor	inbox/d085.md Q1	(F0): Which glibc must the portable Linux tarball support?	open	needs-operator		
 Q-1317	metacraft-dev-guidelines	inbox/d115.md Q-d115-1	Is a test that fails on only one host exempt from regression investigation?	open	needs-operator		
