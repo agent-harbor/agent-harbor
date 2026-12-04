@@ -401,6 +401,7 @@ fn item(
         request_id: None,
         manager: None,
         manager_role: None,
+        manager_composing: None,
     }
 }
 

@@ -51,7 +51,7 @@ repository-aware build caching, selection, and lifecycle logic.
 
 Clean mode maintains **two snapshots per commit**:
 
-1. **Clean clone snapshot** — A pristine VCS checkout at commit X with no build artifacts, editor configs, or developer state. Created by branching from the current filesystem state (snapshot + writable clone), then running an aggressive VCS cleanup command (e.g., `git clean -fdx && git checkout .`) to strip everything not tracked by the VCS.
+1. **Clean clone snapshot** — A pristine VCS checkout at commit X with no build artifacts, editor configs, or developer state. Created by branching from the current filesystem state (snapshot + writable clone), then resetting the clone's index and working tree to commit X, which discards staged and unstaged changes alike (`git checkout --detach --force X`), and removing everything not tracked at X (`git clean -fdx`).
 
 2. **Clean build snapshot** — The result of running the configured `build-command` on top of the clean clone. This is the snapshot that agent sessions actually start from.
 
@@ -861,6 +861,14 @@ pub struct StartingPoint {
     /// and optionally untracked files not ignored by the VCS).
     pub working_copy_patch: Option<Vec<u8>>,
 
+    /// For dirty starting points: the SHA-256 of `working_copy_patch`, which
+    /// tells two captures at the same `base_commit` apart.
+    pub working_copy_digest: Option<Sha256Digest>,
+
+    /// For clean build starting points: the digest of the `BuildConfig` the
+    /// build ran (its command and every input it declares).
+    pub build_config_digest: Option<Sha256Digest>,
+
     /// Storage backend metadata.
     pub storage: StorageBackend,
 
@@ -886,6 +894,18 @@ pub enum StartingPointKind {
     Dirty,
 }
 
+/// What a lookup asks for. Platform and environment are the provider's own:
+/// each environment runs its own provider instance.
+pub struct StartingPointSelector {
+    pub repo_url: String,
+    pub commit: String,
+    pub kind: StartingPointKind,
+    /// Required for `Dirty`.
+    pub working_copy_digest: Option<Sha256Digest>,
+    /// Required for `CleanBuild`.
+    pub build_config_digest: Option<Sha256Digest>,
+}
+
 pub enum StorageBackend {
     /// Filesystem snapshot (ZFS, Btrfs, AgentHarborFS, Git).
     /// The same backend is used in every execution context (local host,
@@ -902,12 +922,14 @@ pub trait StartingPointProvider: Send + Sync {
     /// List available starting points for a repository.
     async fn list(&self, repo_url: &str) -> Result<Vec<StartingPoint>>;
 
-    /// Find a starting point matching the given criteria.
+    /// Find the starting point that matches every field of the selector.
+    /// A selector names exactly one content: `Dirty` requires
+    /// `working_copy_digest` and `CleanBuild` requires `build_config_digest`,
+    /// and a selector missing the field its kind requires is an error, never
+    /// a match on the remaining fields.
     async fn find(
         &self,
-        repo_url: &str,
-        commit: &str,
-        kind: Option<StartingPointKind>,
+        selector: &StartingPointSelector,
     ) -> Result<Option<StartingPoint>>;
 
     /// Get a specific starting point by ID. Returns an error if not found.
@@ -975,15 +997,23 @@ impl TaskExecutor {
 
         let starting_point = match mode {
             StartingPointMode::Clean => {
-                // Find existing clean build, or create one (clone + build)
-                provider.find(&session.repo_url, &session.commit, Some(StartingPointKind::CleanBuild))
-                    .await?
-                    .unwrap_or(provider.create_clean_build(&session.repo_url, &session.commit, &build_config).await?)
+                // Find the clean build of this commit made with this build
+                // config, or create one (clone + build)
+                let selector = StartingPointSelector::clean_build(
+                    &session.repo_url, &session.commit, build_config.digest());
+                match provider.find(&selector).await? {
+                    Some(found) => found,
+                    None => provider.create_clean_build(&session.repo_url, &session.commit, &build_config).await?,
+                }
             }
             StartingPointMode::Dirty => {
-                provider.find(&session.repo_url, &session.commit, Some(StartingPointKind::Dirty))
+                // The capture of the working copy the session was launched
+                // from, never another capture at the same commit
+                let selector = StartingPointSelector::dirty(
+                    &session.repo_url, &session.commit, session.working_copy_digest()?);
+                provider.find(&selector)
                     .await?
-                    .ok_or_else(|| anyhow!("No dirty starting point available"))?
+                    .ok_or_else(|| anyhow!("No dirty starting point for this working copy"))?
             }
             StartingPointMode::Auto => {
                 self.select_starting_point_by_cost(&session).await?
@@ -1002,7 +1032,7 @@ impl TaskExecutor {
 
 Long-horizon sessions use dirty starting points for session branching and review workflows:
 
-- When forking a session at a specific moment, the current workspace state becomes a dirty starting point
+- When forking a session at a specific moment, the workspace state of the snapshot that moment resolves to ([Agent-Time-Travel.md](Agent-Time-Travel.md)) becomes a dirty starting point
 - The forked session starts from that dirty starting point with the injected message
 - **Review agents**: When an implementer agent completes its work, review agents are launched using the implementer's final workspace state as their starting point. This ensures reviewers see exactly the code changes the implementer produced.
 - See [Agent-Time-Travel.md](Agent-Time-Travel.md) for session branching details
