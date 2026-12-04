@@ -3670,8 +3670,8 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   capability is its tool capability, a member of a connector and a family
   capability; `GET /api/v1/capabilities` gives each connector entry its
   `level` (`top`, `connector` or `tool`), `memberOf` and `members`
-  (spelling amended 2026-12-01 to the contract's camelCase, agent-proposed,
-  approval pending); a
+  (spelling amended 2026-12-01 to the contract's camelCase, _Approved
+  2026-12-04 by ZK (slice 7 amendments: the `memberOf` spelling)._); a
   workspace policy entry keyed by a capability set (a top-level or connector
   capability) takes `exclude` and `admitted`; a held call
   whose `escalate` conditions the server cannot evaluate routes to the bundle

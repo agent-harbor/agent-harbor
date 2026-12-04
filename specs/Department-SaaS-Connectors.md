@@ -3669,10 +3669,11 @@ L, innermost first:
    step 2 found, when the walk ended in rules 2 to 5, which carry no
    limits); when neither is, because each is stricter in some limit, the
    step is `approval` and goes to a person;
-   _(The tie sentence, and the rule below for a webhook dispatch, are
-   agent-proposed 2026-12-01, approval pending: the slice 7 review found
-   that "stricter" did not say whose limits a tie keeps, and that a
-   connector's own entry decided a dispatch nobody admitted.)_
+   _(The tie sentence and the rule below for a webhook dispatch were added
+   2026-12-01: the slice 7 review found that "stricter" did not say whose
+   limits a tie keeps, and that a connector's own entry decided a dispatch
+   nobody admitted. Approved 2026-12-04 by ZK (slice 7 amendments: the
+   step-3 tie and the webhook dispatch).)_
    A **webhook dispatch** has its connector capability as L, so the entry
    keyed by L is also the connector's set entry. For the dispatch that entry
    is treated as step 2 finds it: unless its `admitted` lists L, step 3
@@ -4539,7 +4540,8 @@ adds:
   `tools` (`{ extension, tool, tier }`) and `adapters`. It also gives its
   `level` (`top`, `connector` or `tool`), the set it is a member of
   (`memberOf`) and, for a set, its `members`. _(Spelling amended
-  2026-12-01 to the contract's camelCase, agent-proposed, approval pending.)_ With `?workspace=`
+  2026-12-01 to the contract's camelCase. Approved 2026-12-04 by ZK (slice 7
+  amendments: the `memberOf` spelling).)_ With `?workspace=`
   its effective effect is given per tier, with `enforcement` (`credential` or
   `gateway`) for read-tier tools, and a set's entry gives its `exclude` and
   the members it has not admitted.
