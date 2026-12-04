@@ -2674,7 +2674,16 @@ compaction delivers each record once, live.
     proxies that send it; both go in one pin. The previous rule keeps a proxy
     that reaches an older hub from losing records, at the cost of the numbers.
   - **The hub** stores and forwards `seq` with the record and keeps no other
-    state for it.
+    state for it. On its session event stream the record carries `seq` and the
+    capture session that scopes it (`captureSessionId`), both copied from the
+    post's item (what a proxy put in those fields of the record itself is
+    replaced). The two are keys of the record's JSON form only, like
+    `contextWindowTokens`: the record's SSZ layout is frozen
+    ([Session-Events.md § Wire compatibility of the SSZ union](Session-Events.md#wire-compatibility-of-the-ssz-union),
+    rule 2), and no SSZ path needs them, because the reader of the
+    numbers is the recorder, which takes the hub's JSON stream and passes on
+    only records and `gap` markers. The recording, the daemon and the live
+    view see no numbers.
   - **The reader**, per capture session:
     - a `seq` past the next one expected is a hole: it records the missing
       range and marks the session's figures partial (`source: gap`) from the
