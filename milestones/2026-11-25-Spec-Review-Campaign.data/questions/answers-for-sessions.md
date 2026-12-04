@@ -2613,3 +2613,28 @@ Invalidation.md` (a loss-class row for a set in-flight word), the shim, the fina
   exits with the child's code.
 - Applies to: codetracer `MCR-Emulator-Replay-Contract-Windows.md` § "The `--verify` replay verdict" and
   `ct_cli/src/ct_cli/replay_verdict.nim`, with a test for a recorded nonzero exit replayed faithfully.
+
+### Q-1021 — a lost floor is recovered from the sink, else the producer (2026-12-04)
+
+- Decision: the evidence sink's applied-sequence record first; when it has none, a producer-signed, nonce-bound
+  recovery response. A19 builds both; nothing is applied until one answers (follow-up of Q-954).
+- Applies to: reprobuild-pm `spec/ReproOS-Add-On-Mode.md` (the floor-recovery rule) and milestone A19. Drafted
+  wording: in `Q-1021.md`.
+
+### Q-1312 — acceptance runs refuse a `bb` override (2026-12-04)
+
+- Decision: developer precedence is unchanged; the acceptance entry point refuses an effective `bb` that is not the
+  locked wrapper and records what it ran; a control supplies a protocol-compatible wrong binary.
+- Applies to: the codetracer-pm spec named in `Q-1312.md` (inbox `d075/Q3`) and its acceptance tests.
+
+### Q-1313 — every caption number must agree (2026-12-04)
+
+- Decision: every displayed number agrees with the data; source-present positioned subjects get an exact census
+  from the engine's arrivals, not the DOM.
+- Applies to: the codetracer-pm spec named in `Q-1313.md` (inbox `d075/Q4`).
+
+### Q-1314 — divergence sampling takes final blocks only (partial, 2026-12-04)
+
+- Decided: sample only final blocks (at or below the family's finality depth).
+- Open (do not apply yet): the operator said "Blocks have hashes. We should not key anything on block height"; a fork
+  checks whether the sampler or corpus keys on height. The pinning and sample-class parts wait for that result.

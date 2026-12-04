@@ -190,9 +190,10 @@ pub struct AgentLaunchConfig {
     ///
     /// Claude Code starts its conversation under the pinned id
     /// (`--session-id`), which is how the proxy recognises the session's own
-    /// top-level conversation, and is allowed to run exactly the bootstrapped
-    /// command under its Bash permission rules, which is what the harness
-    /// checks a `Monitor` command against — nothing broader. Every other
+    /// top-level conversation, and is allowed to run the bootstrapped command,
+    /// alone or with further arguments (the proxy's re-arm appends
+    /// `--since <id>`), under its Bash permission rules, which is what the
+    /// harness checks a `Monitor` command against — nothing broader. Every other
     /// adapter **ignores this field**; only Claude Code has a verified
     /// background stream-watching tool.
     pub monitor_bootstrap: Option<crate::notification_capability::MonitorBootstrapLaunch>,

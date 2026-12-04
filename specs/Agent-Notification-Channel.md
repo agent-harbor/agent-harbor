@@ -1117,7 +1117,12 @@ ah agent monitor [--session <id>] [--database <path>] [--since <event-id>] [--fo
   Before every write the own monitor records how far it is about to get
   (`monitor-delivered`), so the note never delivers those events again, and in
   the same write transaction reads the note's position: an event the note has
-  already delivered is not written, with or without `--since`.
+  already delivered is not written, with or without `--since`. The proxy's
+  re-arm of an ended watch resumes the session's own monitor this way, with
+  `--since <the last event the monitor delivered>`
+  (§ "Keeping the monitor armed: proxy re-arm after expiry"), and the launch's
+  allow rule admits the bound command with that argument appended
+  (§ "Launching the agent for it").
 - Exits when the session ends, so a supervising reader sees termination as
   end-of-stream rather than silence.
 - Writes **only** events to stdout. Diagnostics go to the log file per
@@ -1394,15 +1399,24 @@ session with two additions, and nothing broader:
 
 - `--session-id <uuid>`, a fresh id the launcher mints and puts in the spec, so
   the proxy knows the session's own conversation before its first request.
-- One allow rule, `Bash(<the bound command>)`, passed for the agent process
+- One allow rule, `Bash(<the bound command>:*)`, passed for the agent process
   only, through `--settings`, and never written into a settings file. Claude
   Code checks a `Monitor` command against its Bash permission rules, so in the
   default permission mode the synthesized call would ask, and under `--print`
-  would be denied ("This command requires approval"). The rule is an exact
-  match with no `:*` wildcard, so it admits that one command string and no
-  other. Its content is escaped as Claude Code serializes rules (`\` `\(`
-  `\)`). It travels in a settings document because the `--allowedTools` list
-  parser cuts a rule at a `)` inside its content. A `Monitor(...)` rule is not
+  would be denied ("This command requires approval"). The rule is a **prefix**
+  rule whose prefix is the whole bound command: Claude Code admits under it
+  the bound command itself, and the bound command followed by a space and
+  further arguments, which is how the proxy's re-arm resumes the stream
+  (`--since <id>`, § "Keeping the monitor armed: proxy re-arm after expiry").
+  It admits nothing broader: not another subcommand, another `ah` binary,
+  another session or database (a repeated `--session` or `--database` is
+  refused by `ah agent monitor` itself), and not a compound command, which
+  Claude Code splits and checks part by part. Any other appended argument is
+  one of `ah agent monitor`'s own options or `ah`'s global ones, and none of
+  them changes which session's queue the monitor reads. Its content is escaped
+  as Claude Code serializes rules (`\` `\(` `\)`). It travels in a settings
+  document because the `--allowedTools` list parser cuts a rule at a `)` inside
+  its content. A `Monitor(...)` rule is not
   consulted. No file holds it because neither HOME is the session's own: an
   isolated launch runs in the Agent Harbor-managed agent home that every
   isolated session of that agent shares, where a written rule would outlive the
@@ -1513,9 +1527,9 @@ router fails over, and a replacement monitor may attach later with `--since`.
 
 #### ✓ Keeping the monitor armed: proxy re-arm after expiry
 
-Proposed 2026-10-23; approved by the operator 2026-11-27 (relayed by fm-mgr), except
-the open question at the end of this section and the allow-rule remedy proposed
-below (FM2 Spec Changes record 16), which are still pending and not built. Implemented in FM2 (slice S2): `crates/llm-api-proxy/src/monitor_bootstrap.rs`
+Proposed 2026-10-23; approved by the operator 2026-11-27, except the open
+question at the end of this section (a blocking wait instead of a watch), which
+is still pending and not built. Implemented in FM2 (slice S2): `crates/llm-api-proxy/src/monitor_bootstrap.rs`
 (`consider_rearm`, `watch_history`), the bounds in
 `ah_domain_types::monitor_bootstrap::MonitorRearmBounds`, resolved by `ah agent
 start` from the two `[notifications]` keys
@@ -1591,40 +1605,30 @@ slice S2b), against claude-code 2.1.300's shipped bundle:
   monitor may deliver again what the ended one delivered. Only the end-of-watch
   notice keys such a re-arm, since no presence record can be read, and the
   bounds above still apply.
-- Open question (FM2 S2): the launch's one allow rule
-  (§ "Launching the agent for it") admits the bound command exactly, so it
-  does not admit a re-arm's command that adds `--since <id>`. Today's launch
-  also passes `--dangerously-skip-permissions`, so the re-arm runs; a launch
-  whose managed settings disable bypass mode would ask for it, or deny it
-  under `--print`. A remedy is proposed below.
 
-**Pending operator approval (FM2 slice S2b, 2026-11-29).** FM2 Spec Changes record
-16 proposes this remedy for the open question above. It is not approved and not
-built, and an operator ruling replaces it. The re-arm repeats the bound command
-exactly, with no `--since`, and the session's own monitor, started without
-`--since`, starts after the later of the note's position and the session's
-`monitor-delivered` row. That would amend step 3 above ("with
-`--since <the last event id the monitor delivered>`"), the `--since` bullet of
-§ "The command" (today the own monitor "starts after the events the session's
-Active Proxy note has already delivered"), and the last item of § "Active Proxy
-delivery (`proxy-inject`)", "No event twice, between the note and the monitor"
-("the session's own monitor, started without `--since`, starts after the note's
-position"). Why:
+**The re-arm's permission.** The re-arm's call is the bound command followed by
+`--since <id>`, and the launch's one allow rule is a prefix rule on the bound
+command (§ "Launching the agent for it"), so the call runs without a prompt in
+the default permission mode, under `--print`, and where managed settings
+disable bypass mode. The rule admits the bound command with further arguments
+and nothing broader. The resume position travels on the command line, as for
+any reader that restarts (§ "The command"); the monitor also skips, in the
+same write transaction as its delivery record, whatever the note has already
+delivered, so naming a position the note has passed delivers nothing twice
+(§ "Active Proxy delivery (`proxy-inject`)", "No event twice, between the note
+and the monitor"). A re-arm made without the database repeats the bound command
+exactly, which the same rule admits. Considered and rejected:
 
-- the launch's exact allow rule then admits the re-arm unchanged, with no `:*`
-  wildcard widening what the model may run;
-- it holds under managed settings that disable bypass mode, and under
-  `--print`, where no terminal UI can be driven to approve anything;
-- the resume position lives in the daemon, where the monitor already records
-  it (`monitor-delivered`), rather than in the command line.
+- an exact allow rule and a re-arm that repeats the bound command exactly, with
+  no `--since`, the monitor taking its start position from the daemon's
+  `monitor-delivered` row instead of the command line. It keeps the rule
+  exact, but gives the session's own monitor a resume mechanism of its own,
+  where every other reader that restarts names its position with `--since`;
+- driving the agent's terminal UI to approve the call, which needs an
+  interactive UI (there is none under `--print`) and approves on the user's
+  behalf.
 
-Considered and not chosen: admitting `--since <id>` in the permission rule, since
-a prefix rule admits any suffix; and driving the agent's terminal UI to approve
-the call, which needs an interactive UI and approves on the user's behalf. It
-does not change the database rule above: without the database, the monitor's
-start position is what it is today (the note's position, or the start of the
-queue), so a re-arm made without the database may still deliver again what the
-ended monitor delivered.
+_Approved 2026-12-01 by ZK (record 16)._
 
 **Open question — a blocking wait instead of a watch.** An alternative to
 re-arming a watch is to make each wait finite on purpose:
@@ -2642,7 +2646,10 @@ the same agent, so they share positions in `agent_session_reader_cursors`:
   that refuses its every write — streams on the note's position read on its
   own, and such a session gets no note (below);
 - the session's own monitor, started without `--since`, starts after the note's
-  position, read the same way.
+  position, read the same way; started with `--since` (the proxy's re-arm,
+  § "Keeping the monitor armed: proxy re-arm after expiry"), it starts after
+  that id, and the delivery record above still keeps it from writing what the
+  note has already delivered.
 
 All of it rests on the monitor being able to write its rows, and the monitor
 runs inside the agent's sandbox, which may deny it the database write. So the

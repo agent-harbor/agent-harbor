@@ -5089,6 +5089,12 @@ test-nix-bundler-release-outputs:
 test-appimage-activation-channel-retired:
     @python3 -I "{{root-dir}}/tests/appimage_activation_channel_retired_test.py"
 
+# Validate scripts/pin_staging_check.py (the staging-hub check before a
+# proxy-only pin from agents) against a loopback stub hub: each row's verdict,
+# that the token is only ever the Authorization header, synthetic ids only.
+test-pin-staging-check:
+    @python3 -I "{{root-dir}}/tests/pin_staging_check_test.py"
+
 # The Windows install script, install/install.ps1 (IS-M11): Pester 5 under pwsh
 # on Linux, with the Windows-only commands mocked behind the script's seams.
 # Needs the dev shell (pwsh, and AH_PESTER_MODULE from nix/pester.nix).

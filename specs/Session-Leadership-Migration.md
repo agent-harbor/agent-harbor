@@ -176,12 +176,7 @@ the server performs the executor management.
    permitted alternate the target can materialize is bound on the session row and recorded as
    `SessionAccountSwitched(reason = "executor_migration")`. The target lease's attributes
    and the `SessionLeadershipMigrated` event name the bound account, and the continuation's
-   `ah agent start` re-binds it from the session row. The server builds the handoff from the
-   session row in one place (`recorded_account_handoff`), which also serves it as
-   `GET /api/v1/sessions/{id}/account-handoff`, authorized as the session's AHR download: a
-   seed from a parent on this server inherits the same account and history exposure
-   ([Persistent-Agents.md](Persistent-Agents.md#seeding-a-session), "A seeded parent's
-   history exposure").
+   `ah agent start` re-binds it from the session row.
 
 7. **Emit a handoff event.** A session-leadership-migration event is recorded (source executor,
    target executor + OS, the flushed sequence high-water-mark, and the preserved
