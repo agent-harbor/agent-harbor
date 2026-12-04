@@ -517,12 +517,19 @@ rather than adding a parallel one:
 2. An approver resolves it: **Approve** → deliver verbatim; **Edit & approve** →
    deliver the edited text; **Dismiss** → record the rejection (with an optional
    reason returned to the suggester). Batch approve/dismiss is available when
-   proposals pile up.
+   proposals pile up. A proposal takes exactly one decision: the first to commit
+   moves it from pending to approved or dismissed, and a later decision on it is
+   refused as a conflict (`409`) naming the decision that won.
 3. On approval, the message is delivered through
    [`Session::deliver`](Session-Lifecycle.md#unified-delivery) with **nested
    attribution** that preserves the originator and names the approver — e.g.
    `[from: Carol (suggested), approved by Alice]` — so the agent and the audit log
-   both see who proposed it and who let it through.
+   both see who proposed it and who let it through. The decision (its approver,
+   the text approved, verbatim or edited) and the message's entry in the
+   session's durable inbox are committed in one transaction, with the
+   suggestion's id as the inbox entry's idempotency key: a crash leaves either
+   an undecided proposal or an approved message that will be delivered, never
+   one without the other, and a retried approval delivers nothing twice.
 
 ### Approval as a trust gate
 
