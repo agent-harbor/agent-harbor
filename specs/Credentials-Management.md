@@ -6657,10 +6657,14 @@ session's history exposure is the set of additional permissions it obtained dyna
 while it ran: access to sensitive data resources that are gated on accounts. A
 repository is one such resource and a governing data source is another;
 $\text{HistoryExposedRepos}(S)$ is the repository part of it, and the rules here apply
-to every gated resource the same way. The session's initial workspace configuration
-seeds its exposure record (the repositories of its workspace view and the data sources
-that govern them); the record only grows while the session runs, and it travels with
-the session in its `.ahr` recording (§ Durable Persistence and Lifecycle Preservation).
+to every gated resource the same way. The workspace metadata seeds the session's
+exposure record at session start (the repositories the workspace includes, whether the
+session's view is a subset of it, and the data sources that govern them); the record
+grows during the session through dynamic requests, such as a granted access to a
+sensitive resource, and never shrinks. It travels with the session in its `.ahr`
+recording (§ Durable Persistence and Lifecycle Preservation), and it decides which
+accounts may take the session over when its account pin breaks (§ Session-to-Account
+Affinity and Persistence).
 
 1. **Per-repository effective policy**: For each repository $r \in \text{GovernedRepos}(S)$,
    intersect the trusted routing rule match (if any), trusted workspace/DB metadata, and in-tree
@@ -6786,11 +6790,12 @@ cache-compatible.
 pending.) The session-to-account pin is a performance optimisation, kept for the warm
 prompt cache; it is not a permission. It survives every move of the session between
 machines (a leadership migration, a resume on another host), and it may be broken when
-the pinned account reaches a limit (§ Runtime Credential Switching). In every such
-rotation, of a seeded, a migrated or a local session alike, the eligible accounts are
-chosen from the workspace metadata: the policy of the repositories the session's
-workspace includes, and whether its view is a subset of the workspace, together with
-the exposure record the session carries.
+the pinned account reaches a limit (§ Runtime Credential Switching). When it breaks, in
+a rotation of a seeded, a migrated or a local session alike, the session's exposure set
+decides which accounts may take it over: an account is eligible only when every resource
+in the set permits it. The workspace metadata does not decide this directly; it seeds the
+exposure record at session start, and the record grows from there (§ Repository-Scoped
+Provider and Account Routing & Restrictions, "History exposure, in general").
 
 ### Durable Persistence and Lifecycle Preservation ✓
 

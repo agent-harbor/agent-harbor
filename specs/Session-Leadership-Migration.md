@@ -182,8 +182,9 @@ the server performs the executor management.
    and the `SessionLeadershipMigrated` event name the bound account, and the continuation's
    `ah agent start` re-binds it from the session row. ☐ Under FM2 Spec Changes record 20
    (approval pending), the handoff is the one the flushed recording carries (step 1), not
-   one read from the session row, and the session-to-account pin it names survives the move
-   as a performance optimisation; a seed from the session takes the same handoff from the
+   one read from the session row; the session-to-account pin it names survives the move as a
+   performance optimisation, and if a rotation later breaks it, the exposure record decides
+   which accounts may take the session over; a seed from the session takes the same handoff from the
    recording it imports, so no REST read of the handoff exists
    ([Persistent-Agents.md](Persistent-Agents.md#seeding-a-session), "A seeded parent's
    history exposure").

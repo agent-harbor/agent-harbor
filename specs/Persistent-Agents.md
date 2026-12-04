@@ -250,11 +250,15 @@ A session's **history exposure** is the set of additional permissions it obtaine
 while it ran: access to sensitive data resources that are gated on accounts. A
 repository whose code or history entered the session's context is one such
 resource, and a governing data source is another; nothing in the rules below
-treats repositories specially. The session's initial workspace configuration
-seeds its **exposure record** (the repositories of its workspace view and the data
-sources that govern them), and the record only grows while the session runs
-([Credentials Management](Credentials-Management.md) § Repository-Scoped Provider
-and Account Routing & Restrictions).
+treats repositories specially. The workspace metadata seeds the session's
+**exposure record** at session start (the repositories the workspace includes,
+whether the session's view is a subset of it, and the data sources that govern
+them), and the record grows during the session through dynamic requests, such as a
+granted access to a sensitive resource. The exposure set is also what decides which
+accounts may continue the session when its account pin breaks during a credential
+rotation ([Credentials Management](Credentials-Management.md) § Repository-Scoped
+Provider and Account Routing & Restrictions, and § Session-to-Account Affinity and
+Persistence).
 
 The exposure travels with the session. The session's recording (its AHR) carries
 its **account handoff**: the associated account and provider, the effective
