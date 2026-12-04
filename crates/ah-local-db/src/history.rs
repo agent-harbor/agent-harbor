@@ -65,7 +65,8 @@ pub use fts_segment_upgrade::{
     whole_record_rebuilds_for_tests,
 };
 pub use fts_segments::{
-    DEFAULT_REINDEX_PACING, DEFAULT_REINDEX_RETRY, ReindexPacing, ReindexRetry, SegmentIndexReport,
+    DEFAULT_REINDEX_PACING, DEFAULT_REINDEX_RETRY, ReindexPacing, ReindexRetry, ReindexWindow,
+    SegmentIndexReport,
     begin_write_transaction_for_tests, fail_next_rebuild_drop_for_tests,
     fail_next_reindex_batches_for_tests, is_transient_reindex_error, rebuild_drops_for_tests,
     reindex_decodes_for_tests, reindex_pacing, set_reindex_pacing,

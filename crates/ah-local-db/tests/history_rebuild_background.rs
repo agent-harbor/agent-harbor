@@ -191,12 +191,30 @@ async fn pending_store(
     word: &str,
     rows: i64,
 ) -> Fts5HistoryStore {
+    pending_store_of(dir, conn, word, rows, RECORDS).await
+}
+
+/// The word only record `n` holds: zero-padded, since a search matches a
+/// word's prefix (`mark6` would find `mark60`).
+fn mark(n: usize) -> String {
+    format!("mark{n:03}")
+}
+
+/// [`pending_store`] with `records` records, created in the order of their
+/// ids, each also holding the word [`mark`]`(n)`.
+async fn pending_store_of(
+    dir: &std::path::Path,
+    conn: &mut sqlx::pool::PoolConnection<sqlx::Any>,
+    word: &str,
+    rows: i64,
+    records: usize,
+) -> Fts5HistoryStore {
     let path = dir.join("history.sqlite");
     let store = Fts5HistoryStore::open(&path, SymmetricKey::from_bytes(KEY))
         .await
         .expect("open");
-    for n in 0..RECORDS {
-        let doc = document(&session(n), format!("the {word} came at dawn {n}"));
+    for n in 0..records {
+        let doc = document(&session(n), format!("the {word} came at dawn {n} {}", mark(n)));
         store.replace_session_index(&mut *conn, &doc).await.expect("a record");
     }
     sqlx::query("CREATE TABLE history_words_v2 (body BLOB NOT NULL)")
@@ -490,6 +508,7 @@ async fn the_reindex_honours_the_pacing_a_server_sets() {
     ah_local_db::history::set_reindex_pacing(ah_local_db::history::ReindexPacing {
         duty: 0,
         records_per_sec: Some(4.0),
+        window: None,
     });
     let started = std::time::Instant::now();
     let report = store
@@ -637,4 +656,241 @@ async fn a_cancelled_begin_leaves_no_pooled_connection_in_a_transaction() {
     .await
     .expect("the write lock is free")
     .expect("a write transaction");
+}
+
+/// The rebuild's records batch (`REBUILD_BATCH_RECORDS`).
+const BATCH: usize = 64;
+
+/// 0.6.18 HF-reindex-order (hub-perf-lead, Build G (c)): a rebuild walks the
+/// records newest first, by creation order (descending rowid), so the
+/// sessions created last are searchable first. Production's 10,500-record
+/// walk went by session id, an order unrelated to age.
+///
+/// Here 70 records are created in the order of their ids; the first batch
+/// after the table phase indexes the 64 created last and none of the 6
+/// created first, and the rebuild then finishes with every record.
+///
+/// Revert check: the new walk's cursor starts as an ascending one, and the
+/// first batch holds the OLDEST records.
+/// @tag hub-perf
+#[tokio::test]
+async fn a_rebuild_indexes_the_newest_records_first() {
+    const MANY: usize = BATCH + 6;
+    let _counters = COUNTERS.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon =
+        Database::open_sqlite_path(&dir.path().join("daemon.sqlite"), &PoolConfig::default())
+            .await
+            .expect("daemon.sqlite");
+    let mut conn = daemon.pool().acquire().await.expect("conn");
+    let store = pending_store_of(dir.path(), &mut conn, "plover", 10, MANY).await;
+    store.reindex_step().await.expect("a step").expect("the table phase ran");
+    assert_eq!(
+        meta(&store, "segment-index-rebuild-cursor").await.as_deref(),
+        Some("n:"),
+        "a new rebuild starts its walk at the newest record"
+    );
+    assert_eq!(store.reindex_records_left().await.expect("left"), MANY as u64);
+
+    let first = store.reindex_step().await.expect("a batch").expect("a batch ran");
+    assert_eq!(first.records, BATCH as u64, "{first:?}");
+    let newest = hits(&store, &mut conn, &mark(MANY - 1)).await;
+    let last_in_batch = hits(&store, &mut conn, &mark(MANY - BATCH)).await;
+    let oldest = hits(&store, &mut conn, &mark(0)).await;
+    let just_before = hits(&store, &mut conn, &mark(MANY - BATCH - 1)).await;
+    assert_eq!(
+        (newest, last_in_batch, oldest, just_before),
+        (1, 1, 0, 0),
+        "the first batch holds the {BATCH} newest records, newest first (hits for the newest, \
+         the batch's oldest, the oldest record, the one just before the batch)"
+    );
+    let cursor = meta(&store, "segment-index-rebuild-cursor").await.expect("cursor");
+    assert!(cursor.starts_with("n:") && cursor.len() > 2, "{cursor}");
+    assert_eq!(store.reindex_records_left().await.expect("left"), (MANY - BATCH) as u64);
+
+    let rest = store
+        .finish_reindex_in_turns(|| std::future::ready(()), |_| {})
+        .await
+        .expect("the rest");
+    assert_eq!(rest.records, (MANY - BATCH) as u64, "{rest:?}");
+    assert!(!store.reindex_pending().await.expect("pending"));
+    for n in [0, MANY - BATCH - 1, MANY - 1] {
+        assert_eq!(hits(&store, &mut conn, &mark(n)).await, 1, "{}", mark(n));
+    }
+    assert_eq!(hits(&store, &mut conn, "plover").await, MANY);
+}
+
+/// 0.6.18 HF-reindex-order: a rebuild an older build started (cursor
+/// `r:<session id>`, ascending session id) resumes in its own order,
+/// unchanged: production's rebuild in progress keeps its place.
+///
+/// Here the cursor is set past the first 10 of 70 records: the next batch
+/// indexes the 60 after it, in id order, and none before it; the cursor
+/// stays an ascending one.
+///
+/// Revert check: an `r:` cursor read as a newest-first one, and the
+/// records before it are indexed.
+/// @tag hub-perf
+#[tokio::test]
+async fn a_rebuild_an_older_build_started_resumes_in_its_own_order() {
+    const MANY: usize = BATCH + 6;
+    let _counters = COUNTERS.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon =
+        Database::open_sqlite_path(&dir.path().join("daemon.sqlite"), &PoolConfig::default())
+            .await
+            .expect("daemon.sqlite");
+    let mut conn = daemon.pool().acquire().await.expect("conn");
+    let store = pending_store_of(dir.path(), &mut conn, "avocet", 10, MANY).await;
+    store.reindex_step().await.expect("a step").expect("the table phase ran");
+    let resume_after = session(9);
+    sqlx::query("UPDATE history_meta SET value = ? WHERE key = 'segment-index-rebuild-cursor'")
+        .bind(format!("r:{resume_after}"))
+        .execute(store.pool())
+        .await
+        .expect("an older build's cursor");
+    assert_eq!(
+        store.reindex_records_left().await.expect("left"),
+        (MANY - 10) as u64,
+        "records left after an older build's cursor"
+    );
+
+    let batch = store.reindex_step().await.expect("a batch").expect("a batch ran");
+    assert_eq!(
+        batch.records,
+        (MANY - 10) as u64,
+        "the batch resumes after the cursor: {batch:?}"
+    );
+    assert_eq!(
+        meta(&store, "segment-index-rebuild-cursor").await.as_deref(),
+        Some(format!("r:{}", session(MANY - 1)).as_str()),
+        "the walk stays ascending by session id"
+    );
+    assert_eq!(hits(&store, &mut conn, &mark(9)).await, 0, "a record before the cursor");
+    assert_eq!(hits(&store, &mut conn, &mark(10)).await, 1, "the first after it");
+    assert_eq!(hits(&store, &mut conn, &mark(MANY - 1)).await, 1);
+}
+
+/// 0.6.18 HF-reindex-window (hub-perf-lead, Build G (e)): with a window set
+/// (`window=HH:MM-HH:MM`, UTC), the background reindex starts no batch
+/// outside it, the table phase included, and goes on once the window
+/// allows.
+///
+/// Here the window opens two hours from now: for two seconds nothing runs;
+/// once the pacing has no window the rebuild finishes.
+///
+/// Revert check: the reindex loop does not wait for the window, and the
+/// rebuild runs at once.
+/// @tag hub-perf
+#[tokio::test]
+async fn the_reindex_waits_for_its_window() {
+    use chrono::Timelike as _;
+    let _counters = COUNTERS.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon =
+        Database::open_sqlite_path(&dir.path().join("daemon.sqlite"), &PoolConfig::default())
+            .await
+            .expect("daemon.sqlite");
+    let mut conn = daemon.pool().acquire().await.expect("conn");
+    let store = std::sync::Arc::new(pending_store(dir.path(), &mut conn, "stilt", 10).await);
+    let now = chrono::Utc::now();
+    let minute = now.hour() * 60 + now.minute();
+    let window = ah_local_db::history::ReindexWindow {
+        start: u16::try_from((minute + 120) % 1440).expect("minute"),
+        end: u16::try_from((minute + 180) % 1440).expect("minute"),
+    };
+    assert!(!window.wait_now().is_zero(), "now is outside {}", window.render());
+    ah_local_db::history::set_reindex_pacing(ah_local_db::history::ReindexPacing {
+        window: Some(window),
+        ..ah_local_db::history::DEFAULT_REINDEX_PACING
+    });
+    let steps = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let task = {
+        let store = std::sync::Arc::clone(&store);
+        let steps = std::sync::Arc::clone(&steps);
+        tokio::spawn(async move {
+            store
+                .finish_reindex_in_turns(
+                    || std::future::ready(()),
+                    move |_| {
+                        steps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    },
+                )
+                .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let outside = steps.load(std::sync::atomic::Ordering::SeqCst);
+    let pending_outside = meta(&store, "segment-index-rebuild-pending").await.is_some();
+    ah_local_db::history::set_reindex_pacing(ah_local_db::history::DEFAULT_REINDEX_PACING);
+    let report = tokio::time::timeout(std::time::Duration::from_secs(60), task)
+        .await
+        .expect("the rebuild goes on once the window allows")
+        .expect("the task")
+        .expect("the rebuild");
+    assert_eq!(
+        (outside, pending_outside),
+        (0, true),
+        "outside its window the reindex started no step (steps, the table phase still pending)"
+    );
+    assert_eq!(report.records, RECORDS as u64);
+    assert_eq!(hits(&store, &mut conn, "stilt").await, RECORDS);
+}
+
+/// 0.6.18 HF-reindex-order, opt-in (hub-perf-lead, 2026-12-04): a server
+/// started with `restart=newest` restarts a rebuild an older build left
+/// ascending (`r:`) as a newest-first walk from the top; the records it had
+/// passed are indexed again. A walk newest first already is left as it is.
+/// Without the opt-in the `r:` walk resumes unchanged
+/// (`a_rebuild_an_older_build_started_resumes_in_its_own_order`).
+///
+/// Revert check: the restart keeps the old cursor, and the walk goes on
+/// ascending.
+/// @tag hub-perf
+#[tokio::test]
+async fn the_newest_first_opt_in_restarts_an_older_builds_walk_from_the_top() {
+    const MANY: usize = BATCH + 6;
+    let _counters = COUNTERS.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon =
+        Database::open_sqlite_path(&dir.path().join("daemon.sqlite"), &PoolConfig::default())
+            .await
+            .expect("daemon.sqlite");
+    let mut conn = daemon.pool().acquire().await.expect("conn");
+    let store = pending_store_of(dir.path(), &mut conn, "godwit", 10, MANY).await;
+    store.reindex_step().await.expect("a step").expect("the table phase ran");
+    let old = format!("r:{}", session(9));
+    sqlx::query("UPDATE history_meta SET value = ? WHERE key = 'segment-index-rebuild-cursor'")
+        .bind(&old)
+        .execute(store.pool())
+        .await
+        .expect("an older build's cursor");
+
+    let restarted = store.restart_reindex_newest_first().await.expect("the restart");
+    assert_eq!(
+        meta(&store, "segment-index-rebuild-cursor").await.as_deref(),
+        Some("n:"),
+        "the opt-in restarts the walk at the newest record"
+    );
+    assert_eq!(restarted, Some((old, 10)), "the old cursor and the records it had passed");
+    let first = store.reindex_step().await.expect("a batch").expect("a batch ran");
+    assert_eq!(first.records, BATCH as u64, "{first:?}");
+    assert_eq!(
+        (
+            hits(&store, &mut conn, &mark(MANY - 1)).await,
+            hits(&store, &mut conn, &mark(0)).await,
+        ),
+        (1, 0),
+        "the restarted walk indexes the newest first"
+    );
+    // Newest first already: nothing changes.
+    let cursor = meta(&store, "segment-index-rebuild-cursor").await;
+    assert_eq!(store.restart_reindex_newest_first().await.expect("again"), None);
+    assert_eq!(meta(&store, "segment-index-rebuild-cursor").await, cursor);
+    store
+        .finish_reindex_in_turns(|| std::future::ready(()), |_| {})
+        .await
+        .expect("the rest");
+    assert_eq!(hits(&store, &mut conn, "godwit").await, MANY);
+    assert_eq!(store.restart_reindex_newest_first().await.expect("finished"), None);
 }

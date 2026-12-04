@@ -2428,7 +2428,34 @@ list`, `search`, `show` and `status` (its record counts, storage totals
           connection under its guard before `BEGIN IMMEDIATE` runs, so a
           caller cancelled while the `BEGIN` waits for the write lock
           closes that connection instead of returning it to the pool with
-          the transaction the `BEGIN` then opens (0.6.18 HF-tx-leak). Deferred records are counted
+          the transaction the `BEGIN` then opens (0.6.18 HF-tx-leak).
+          The reindex walks the records newest first, by creation order:
+          descending `rowid` of `chat_sessions` (cursor `n:<rowid>`), which
+          no update changes, so a record written during the walk is never
+          skipped; not by `updated_at`, which a write moves past the cursor.
+          `chat_sessions` has no INTEGER PRIMARY KEY, so a `VACUUM` may
+          renumber its rowids: a maintenance window that vacuums while a
+          newest-first walk is in progress sets its cursor back to `n:`
+          (indexing a record again is idempotent).
+          A record's recency of creation is the nearest stable proxy for
+          the sessions people search first. A cursor written by an older
+          build (`r:<session_id>`, ascending session id) resumes in its own
+          order unchanged, unless the server is started with
+          `AH_HUB_SEGMENT_UPGRADE` `restart=newest` (opt-in): then its open
+          restarts such a walk newest first from the top, logged at INFO
+          with the old cursor and the records it had passed (indexed again,
+          which is idempotent); a walk newest first already, or finished, is
+          left as it is. The adapter conversations follow either walk
+          (`c:<seq>`) (0.6.18 HF-reindex-order). `AH_HUB_SEGMENT_UPGRADE`
+          also takes `window=HH:MM-HH:MM` (UTC; it may wrap midnight): when
+          set, the background reindex and the segment-format upgrade start
+          a batch only inside the window and sleep until it opens otherwise,
+          so the backlog runs while the fleet is idle; a batch in progress
+          finishes. Unset, they run at any time. The window in force is part
+          of the pacing's INFO line (0.6.18 HF-reindex-window). Each
+          reindex batch is logged at INFO (records, deferred, payload bytes,
+          its time, records left) on target `ah_rest_server::session_index`
+          (0.6.18 HF-reindex-log). Deferred records are counted
           (`ah_hub_history_segment_upgrade_records` /
           `ah_hub_history_segment_reindex_records` and
           `ah_hub_history_segment_reindex_bytes`, state `deferred`) and each

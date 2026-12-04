@@ -43,7 +43,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ah_local_db::chat_history::session_index::{
-    SESSION_INDEX_MAX_TEXT_BYTES, SESSION_INDEX_WRITE_BATCH_ROWS, extract_urls, truncate_for_index,
+    SESSION_INDEX_MAX_TEXT_BYTES, SESSION_INDEX_MAX_URLS, SESSION_INDEX_WRITE_BATCH_ROWS,
+    extract_urls, truncate_for_index,
 };
 use ah_local_db::history::SessionIndexStore;
 use ah_local_db::{
@@ -107,7 +108,11 @@ pub const ENV_INDEX_CATCHUP: &str = "AH_HUB_INDEX_CATCHUP";
 /// The environment variable that paces the background reindex and segment
 /// upgrade (0.6.18 HF-pacing): `duty=<n>` (the pause after a batch, as a
 /// multiple of the batch's own time; default 3) and `records-per-sec=<r>`
-/// (a rate limit; default none), comma separated, either may be left out
+/// (a rate limit; default none) and `window=HH:MM-HH:MM` (UTC, may wrap
+/// midnight: batches start only inside it; default always, 0.6.18
+/// HF-reindex-window) and `restart=newest` (restart a rebuild an older build
+/// left ascending as a newest-first walk; opt-in), comma separated, each may
+/// be left out
 /// (`ah_local_db::history::ReindexPacing`). Read once, when the store opens.
 pub const ENV_SEGMENT_UPGRADE: &str = "AH_HUB_SEGMENT_UPGRADE";
 
@@ -148,11 +153,38 @@ fn parse_segment_upgrade_pacing(
                 }
                 pacing.records_per_sec = Some(rate);
             }
+            // Read by `restart_newest_requested`: validated here.
+            "restart" => {
+                if raw.trim() != "newest" {
+                    return Err(format!("{ENV_SEGMENT_UPGRADE}: restart takes only 'newest'"));
+                }
+            }
+            "window" => {
+                pacing.window = Some(
+                    ah_local_db::history::ReindexWindow::parse(raw.trim())
+                        .map_err(|error| format!("{ENV_SEGMENT_UPGRADE}: {error}"))?,
+                );
+            }
             other => return Err(format!("{ENV_SEGMENT_UPGRADE}: unknown key '{other}'")),
         }
     }
     Ok(pacing)
 }
+
+/// Whether `value` (of [`ENV_SEGMENT_UPGRADE`]) asks to restart a rebuild
+/// an older build left ascending as a newest-first walk (`restart=newest`,
+/// 0.6.18 HF-reindex-order). Opt-in, so a hub with a long walk done keeps
+/// it.
+fn restart_newest_requested(value: &str) -> bool {
+    value
+        .split(',')
+        .filter_map(|part| part.split_once('='))
+        .any(|(key, raw)| key.trim() == "restart" && raw.trim() == "newest")
+}
+
+/// Whether the environment asked for [`restart_newest_requested`]; set by
+/// [`apply_pacing_from_env`] when the whole value parses.
+static RESTART_NEWEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Apply the pacing the environment sets ([`ENV_INDEX_CATCHUP`],
 /// [`ENV_SEGMENT_UPGRADE`]), keeping the defaults for a value that does not
@@ -166,7 +198,13 @@ fn apply_pacing_from_env() {
     }
     if let Ok(value) = std::env::var(ENV_SEGMENT_UPGRADE) {
         match parse_segment_upgrade_pacing(&value) {
-            Ok(pacing) => ah_local_db::history::set_reindex_pacing(pacing),
+            Ok(pacing) => {
+                ah_local_db::history::set_reindex_pacing(pacing);
+                RESTART_NEWEST.store(
+                    restart_newest_requested(&value),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
             Err(error) => {
                 warn!(error = %error, "session index: reindex pacing left at its default")
             }
@@ -177,6 +215,8 @@ fn apply_pacing_from_env() {
         catch_up_bytes_per_sec = CATCH_UP_RATE.load(std::sync::atomic::Ordering::Relaxed),
         reindex_duty = pacing.duty,
         reindex_records_per_sec = pacing.records_per_sec.unwrap_or(0.0),
+        reindex_window_utc = pacing.window.map_or_else(|| "always".to_string(), |w| w.render()),
+        reindex_restart_newest = RESTART_NEWEST.load(std::sync::atomic::Ordering::Relaxed),
         "session index: background pacing"
     );
 }
@@ -287,6 +327,12 @@ pub struct SessionIndexService {
     /// ([`queue_appended_frames`]). A session has an entry here exactly while
     /// its one flusher is scheduled or running.
     append_queue: Mutex<HashMap<String, QueuedAppend>>,
+    /// Payload bytes of every frame in [`Self::append_queue`], changed only
+    /// under its lock ([`APPEND_QUEUE_MAX_BYTES`]).
+    append_queue_bytes: std::sync::atomic::AtomicUsize,
+    /// Sessions whose queued frames were dropped at the queue's bound since
+    /// their scheduled rebuild last took its snapshot: it rebuilds again.
+    queue_overflowed: Mutex<HashSet<String>>,
     #[cfg(feature = "test-support")]
     hooks: Mutex<test_hooks::Hooks>,
 }
@@ -325,6 +371,39 @@ struct QueuedAppend {
     org_id: String,
     frames: Vec<IndexedFrame>,
     acknowledged_seq: u64,
+    /// Payload bytes of `frames`.
+    bytes: usize,
+}
+
+impl QueuedAppend {
+    /// Take the frames out, giving their bytes back to the queue's total.
+    fn take_frames(&mut self, total: &std::sync::atomic::AtomicUsize) -> Vec<IndexedFrame> {
+        total.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+        self.bytes = 0;
+        std::mem::take(&mut self.frames)
+    }
+}
+
+/// Payload bytes of `frames`.
+fn frames_bytes(frames: &[IndexedFrame]) -> usize {
+    frames.iter().map(|frame| frame.payload.len()).sum()
+}
+
+/// The most frame payload the live-append queue holds across all sessions
+/// (0.6.18 HF-append-queue-cap; Fleet-Session-Archive.md §4). The frames of
+/// a session being rebuilt wait there until its entry is written, and a
+/// rebuild of a giant session can take minutes: unbounded, the queue grew
+/// with every live append meanwhile.
+pub const APPEND_QUEUE_MAX_BYTES: usize = 256 << 20;
+
+/// The queue bound in force ([`APPEND_QUEUE_MAX_BYTES`]; tests lower it).
+static APPEND_QUEUE_MAX: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(APPEND_QUEUE_MAX_BYTES);
+
+/// Tests only: set the live-append queue's bound.
+#[doc(hidden)]
+pub fn set_append_queue_max_bytes_for_tests(bytes: usize) {
+    APPEND_QUEUE_MAX.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
 impl Default for SessionIndexService {
@@ -340,6 +419,8 @@ impl Default for SessionIndexService {
             rebuild_pending: Mutex::default(),
             rebuilding: Mutex::default(),
             append_queue: Mutex::default(),
+            append_queue_bytes: std::sync::atomic::AtomicUsize::new(0),
+            queue_overflowed: Mutex::default(),
             #[cfg(feature = "test-support")]
             hooks: Mutex::default(),
         }
@@ -853,6 +934,20 @@ async fn run_segment_reindex(
             return;
         }
     }
+    if RESTART_NEWEST.load(std::sync::atomic::Ordering::Relaxed) {
+        match store.restart_reindex_newest_first().await {
+            Ok(Some((old_cursor, done))) => info!(
+                old_cursor = %old_cursor,
+                done,
+                "session index: the rebuild of the index restarts newest first (restart=newest)"
+            ),
+            Ok(None) => {}
+            Err(error) => warn!(
+                error = %error,
+                "session index: could not restart the rebuild newest first; it goes on as it was"
+            ),
+        }
+    }
     let started = Instant::now();
     info!("session index: finishing the interrupted rebuild of the index");
     let gauge = &ah_hub_metrics::hub().history_segment_reindex_records;
@@ -862,12 +957,25 @@ async fn run_segment_reindex(
     gauge.with(&["deferred"]).set(0.0);
     let bytes = &ah_hub_metrics::hub().history_segment_reindex_bytes;
     bytes.with(&["deferred"]).set(0.0);
-    let progress = |total: &ah_local_db::history::SegmentIndexReport| {
+    let mut before = ah_local_db::history::SegmentIndexReport::default();
+    let progress = move |total: &ah_local_db::history::SegmentIndexReport| {
         gauge.with(&["done"]).set(total.records as f64);
         gauge.with(&["deferred"]).set(total.deferred as f64);
         bytes.with(&["deferred"]).set(total.deferred_bytes as f64);
         let left = left_at_start.saturating_sub(total.records + total.deferred);
         gauge.with(&["left"]).set(left as f64);
+        // Each batch at INFO (0.6.18 HF-reindex-log): the totals carry across
+        // retries, so a batch is the change since the last call.
+        info!(
+            records = total.records.saturating_sub(before.records),
+            deferred = total.deferred.saturating_sub(before.deferred),
+            bytes = total.bytes.saturating_sub(before.bytes),
+            elapsed_ms = total.work_ms.saturating_sub(before.work_ms),
+            done = total.records,
+            left,
+            "session index: a rebuild batch of the index committed"
+        );
+        before = *total;
     };
     let turn = move || async move { (service.rebuild_turn().await, service.index_work.enter()) };
     // A transient failure (a pool timeout, busy, locked) is retried with a
@@ -1017,6 +1125,13 @@ pub struct IndexedFrame {
 }
 
 /// What a recording says, rendered for the index.
+///
+/// It holds at most what the entry keeps (0.6.18 HF-rebuild-bound): past
+/// the entry's text bound ([`SESSION_INDEX_MAX_TEXT_BYTES`]) one item with no
+/// text carries the newest event (all the store reads of such events), and
+/// it stops collecting URLs at the entry's [`SESSION_INDEX_MAX_URLS`]. It kept
+/// an item per event and every URL before, about 110 bytes per event of a
+/// giant recording, until the entry was written.
 #[derive(Debug, Default)]
 pub struct IndexAccumulator {
     metadata: SessionIndexMetadata,
@@ -1025,6 +1140,13 @@ pub struct IndexAccumulator {
     url_set: HashSet<String>,
     text_bytes: usize,
     first_user_message: Option<String>,
+    /// Events with text past the text bound (the last entry carries the
+    /// newest of them).
+    events_past_bound: u64,
+    /// Tests only: keep an item per event past the bound and every URL, as
+    /// before HF-rebuild-bound (the golden test's reference).
+    #[cfg(test)]
+    unbounded_for_tests: bool,
 }
 
 impl IndexAccumulator {
@@ -1056,6 +1178,9 @@ impl IndexAccumulator {
             collect_strings(raw, &mut strings);
             for text in strings {
                 for url in extract_urls(text) {
+                    if !self.keeps_another_url() {
+                        break;
+                    }
                     if self.url_set.insert(url.clone()) {
                         self.urls.push(url);
                     }
@@ -1106,6 +1231,27 @@ impl IndexAccumulator {
             return;
         }
         // The store bounds the entry; stop holding text it would drop anyway.
+        // Past the bound the store reads only an event's index (the newest
+        // event the entry holds), so one item carries the newest.
+        let past_bound = self.text_bytes > SESSION_INDEX_MAX_TEXT_BYTES;
+        #[cfg(test)]
+        let past_bound = past_bound && !self.unbounded_for_tests;
+        if past_bound {
+            self.events_past_bound += 1;
+            if self.events_past_bound > 1 {
+                if let Some(last) = self.entries.last_mut() {
+                    last.event_idx = Some(last.event_idx.map_or(event_idx, |idx| idx.max(event_idx)));
+                    return;
+                }
+            }
+            self.entries.push(SessionIndexEntry {
+                event_idx: Some(event_idx),
+                kind,
+                text: String::new(),
+                created_at: None,
+            });
+            return;
+        }
         let text = if self.text_bytes > SESSION_INDEX_MAX_TEXT_BYTES {
             String::new()
         } else {
@@ -1118,6 +1264,25 @@ impl IndexAccumulator {
             text,
             created_at,
         });
+    }
+
+    /// Whether the entry would keep one more URL.
+    fn keeps_another_url(&self) -> bool {
+        #[cfg(test)]
+        if self.unbounded_for_tests {
+            return true;
+        }
+        self.urls.len() < SESSION_INDEX_MAX_URLS
+    }
+
+    /// Bytes of turn text held.
+    pub fn text_bytes(&self) -> usize {
+        self.text_bytes
+    }
+
+    /// Events with text past the entry's text bound.
+    pub fn events_past_bound(&self) -> u64 {
+        self.events_past_bound
     }
 
     /// Merge what the session row and the import registration state.
@@ -1446,6 +1611,7 @@ pub async fn index_session_full(
     state.session_index.observe_turn_wait(session_id);
     let _turn = state.session_index.rebuild_turn().await;
     let _work = state.session_index.index_work.enter();
+    let turn_taken = Instant::now();
     let row = row_metadata(state, org_id, session_id, has_session_row).await?;
     let events_path =
         state.config.recordings_dir.as_ref().map(|dir| events_ahr_path(dir, session_id));
@@ -1491,6 +1657,15 @@ pub async fn index_session_full(
         })
         .await
         .map_err(|e| SessionIndexError::Other(anyhow::anyhow!("reading the recording: {e}")))??;
+        if acc.events_past_bound() > 0 {
+            warn!(
+                target: "ah_rest_server::session_index",
+                session_id,
+                text_bytes = acc.text_bytes(),
+                events_past_bound = acc.events_past_bound(),
+                "session index: a rebuild's entry reached its text bound; later events keep only their URLs"
+            );
+        }
     } else if has_session_row {
         // A server without a recordings directory keeps a session's events
         // in its session store only; they are the session's recording there.
@@ -1503,7 +1678,9 @@ pub async fn index_session_full(
             });
         }
     }
-    write_whole_entry(
+    let text_bytes = acc.text_bytes();
+    let events = acc.entries.len() as u64 + acc.events_past_bound().saturating_sub(1);
+    let written = write_whole_entry(
         state,
         store,
         org_id,
@@ -1513,7 +1690,9 @@ pub async fn index_session_full(
         source_seq,
         has_recording,
     )
-    .await?;
+    .await;
+    after_whole_rebuild(session_id, turn_taken.elapsed(), text_bytes, events).await;
+    written?;
     if let (Some(snapshot), Some(registry)) = (snapshot, state.ahr_event_writers.as_ref()) {
         // A re-import between the snapshot and the write truncated the
         // recording and advanced its generation; it also removed the entry,
@@ -1541,6 +1720,41 @@ pub async fn index_session_full(
     Box::pin(flush_queued_appends(state, org_id, Some(session_id))).await;
     Ok(())
 }
+
+/// A rebuild that held the rebuild turn longer than this is logged at INFO
+/// (0.6.18 HF-reindex-log): the turn is what every other rebuild and the
+/// segment-format upgrade wait for.
+pub const REBUILD_TURN_HELD_LOG: Duration = Duration::from_secs(60);
+
+/// A rebuild whose entry held at least this much text gives the memory it
+/// freed back to the system (0.6.18 HF-rebuild-bound).
+pub const REBUILD_TRIM_TEXT_BYTES: usize = 8 << 20;
+
+/// What follows a whole-entry rebuild, written or not: the turn-held INFO,
+/// and for a large entry, the freed memory given back on the blocking pool
+/// (`malloc_trim` walks the heap; with two arenas the freed blocks of a large
+/// transient otherwise stay resident until a later trim).
+async fn after_whole_rebuild(session_id: &str, held: Duration, text_bytes: usize, events: u64) {
+    if held > REBUILD_TURN_HELD_LOG {
+        info!(
+            target: "ah_rest_server::session_index",
+            session_id,
+            held_s = held.as_secs(),
+            text_bytes,
+            events,
+            "session index: a rebuild held the rebuild turn for over a minute"
+        );
+    }
+    if text_bytes >= REBUILD_TRIM_TEXT_BYTES {
+        let _ = tokio::task::spawn_blocking(crate::allocator::trim_freed_memory).await;
+        #[cfg(test)]
+        REBUILD_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Tests only: the trims [`after_whole_rebuild`] ran.
+#[cfg(test)]
+static REBUILD_TRIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A session's place in [`SessionIndexService::rebuilding`], given up when
 /// dropped (however the rebuild ends).
@@ -1695,25 +1909,99 @@ pub fn queue_appended_frames(
     if !state.config.index_recordings_on_upload || frames.is_empty() {
         return;
     }
+    if enqueue_frames(state, org_id, session_id, frames, acknowledged_seq, false)
+        != Enqueued::NewFlusher
     {
-        let Ok(mut queue) = state.session_index.append_queue.lock() else {
-            return;
-        };
-        if let Some(queued) = queue.get_mut(session_id) {
-            // Its flusher takes these with the rest.
-            queued.frames.extend(frames);
-            queued.acknowledged_seq = queued.acknowledged_seq.max(acknowledged_seq);
-            return;
-        }
-        queue.insert(
-            session_id.to_string(),
-            QueuedAppend {
-                org_id: org_id.to_string(),
-                frames,
-                acknowledged_seq,
-            },
-        );
+        return;
     }
+    spawn_flusher(state, session_id);
+}
+
+/// What [`enqueue_frames`] did with a session's frames.
+#[derive(Debug, PartialEq, Eq)]
+enum Enqueued {
+    /// Added to the session's queue, whose flusher takes them.
+    Joined,
+    /// Added as the session's new queue entry: start its flusher.
+    NewFlusher,
+    /// Dropped at the queue's bound, with the session's queued frames; a
+    /// rebuild of its entry is scheduled.
+    Dropped,
+}
+
+/// Add `frames` to `session_id`'s live-append queue, at its head (`front`,
+/// a requeue) or tail, unless the queue's payload would cross its bound
+/// ([`APPEND_QUEUE_MAX_BYTES`]). Then the session's queued frames and these
+/// are dropped and its entry is rebuilt from the recording, which holds them
+/// all; other sessions' frames stay (0.6.18 HF-append-queue-cap).
+fn enqueue_frames(
+    state: &AppState,
+    org_id: &str,
+    session_id: &str,
+    mut frames: Vec<IndexedFrame>,
+    acknowledged_seq: u64,
+    front: bool,
+) -> Enqueued {
+    use std::sync::atomic::Ordering;
+    let service = &state.session_index;
+    let added = frames_bytes(&frames);
+    let dropped = {
+        let Ok(mut queue) = service.append_queue.lock() else {
+            return Enqueued::Dropped;
+        };
+        let total = service.append_queue_bytes.load(Ordering::Relaxed);
+        if total.saturating_add(added) > APPEND_QUEUE_MAX.load(Ordering::Relaxed) {
+            // The queue entry stays, empty: its flusher finds nothing and ends.
+            let queued = queue
+                .get_mut(session_id)
+                .map_or(0, |queued| frames_bytes(&queued.take_frames(&service.append_queue_bytes)));
+            Some(queued + added)
+        } else {
+            service.append_queue_bytes.fetch_add(added, Ordering::Relaxed);
+            if let Some(queued) = queue.get_mut(session_id) {
+                if front {
+                    frames.append(&mut queued.frames);
+                    queued.frames = frames;
+                } else {
+                    // Its flusher takes these with the rest.
+                    queued.frames.extend(frames);
+                }
+                queued.bytes += added;
+                queued.acknowledged_seq = queued.acknowledged_seq.max(acknowledged_seq);
+                return Enqueued::Joined;
+            }
+            queue.insert(
+                session_id.to_string(),
+                QueuedAppend {
+                    org_id: org_id.to_string(),
+                    frames,
+                    acknowledged_seq,
+                    bytes: added,
+                },
+            );
+            None
+        }
+    };
+    let Some(dropped) = dropped else {
+        return Enqueued::NewFlusher;
+    };
+    info!(
+        target: "ah_rest_server::session_index",
+        session_id,
+        dropped_bytes = dropped,
+        queue_bound_bytes = APPEND_QUEUE_MAX.load(Ordering::Relaxed),
+        "session index: the live-append queue is full; the session's queued frames are dropped and its entry is rebuilt"
+    );
+    if let Ok(mut overflowed) = service.queue_overflowed.lock() {
+        overflowed.insert(session_id.to_string());
+    }
+    schedule_rebuild(state, org_id, session_id);
+    Enqueued::Dropped
+}
+
+/// The flusher of `session_id`'s live-append queue entry
+/// ([`queue_appended_frames`]).
+fn spawn_flusher(state: &AppState, session_id: &str) {
     let state = state.clone();
     let session_id = session_id.to_string();
     tokio::spawn(async move {
@@ -1724,7 +2012,9 @@ pub fn queue_appended_frames(
             fn drop(&mut self) {
                 if std::thread::panicking() {
                     if let Ok(mut queue) = self.0.session_index.append_queue.lock() {
-                        queue.remove(self.1);
+                        if let Some(mut queued) = queue.remove(self.1) {
+                            queued.take_frames(&self.0.session_index.append_queue_bytes);
+                        }
                     }
                 }
             }
@@ -1747,7 +2037,7 @@ pub fn queue_appended_frames(
                 }
                 (
                     queued.org_id.clone(),
-                    std::mem::take(&mut queued.frames),
+                    queued.take_frames(&state.session_index.append_queue_bytes),
                     queued.acknowledged_seq,
                 )
             };
@@ -1787,7 +2077,7 @@ pub async fn flush_queued_appends(state: &AppState, org_id: &str, only: Option<&
             .map(|(session_id, queued)| {
                 (
                     session_id.clone(),
-                    std::mem::take(&mut queued.frames),
+                    queued.take_frames(&state.session_index.append_queue_bytes),
                     queued.acknowledged_seq,
                 )
             })
@@ -1900,21 +2190,17 @@ fn requeue_frames(
     state: &AppState,
     org_id: &str,
     session_id: &str,
-    mut frames: Vec<IndexedFrame>,
+    frames: Vec<IndexedFrame>,
     acknowledged_seq: u64,
 ) {
-    {
-        let Ok(mut queue) = state.session_index.append_queue.lock() else {
-            return;
-        };
-        if let Some(queued) = queue.get_mut(session_id) {
-            frames.append(&mut queued.frames);
-            queued.frames = frames;
-            queued.acknowledged_seq = queued.acknowledged_seq.max(acknowledged_seq);
-            return;
-        }
+    if !state.config.index_recordings_on_upload || frames.is_empty() {
+        return;
     }
-    queue_appended_frames(state, org_id, session_id, frames, acknowledged_seq);
+    if enqueue_frames(state, org_id, session_id, frames, acknowledged_seq, true)
+        == Enqueued::NewFlusher
+    {
+        spawn_flusher(state, session_id);
+    }
 }
 
 /// Create the entry of a fresh live session from its queued `frames`, which
@@ -2066,10 +2352,31 @@ pub fn schedule_rebuild(state: &AppState, org_id: &str, session_id: &str) {
             service: Arc::clone(&state.session_index),
             session_id: session_id.clone(),
         };
-        index_finalized_recording(&state, &org_id, &session_id).await;
+        // Again while the live-append queue dropped the session's frames
+        // during a rebuild (0.6.18 HF-append-queue-cap): that rebuild's
+        // snapshot may predate them. A drop before a rebuild's snapshot is
+        // covered by it.
+        loop {
+            take_queue_overflowed(&state.session_index, &session_id);
+            index_finalized_recording(&state, &org_id, &session_id).await;
+            if !take_queue_overflowed(&state.session_index, &session_id) {
+                break;
+            }
+            #[cfg(feature = "test-support")]
+            state.session_index.count_rebuild_scheduled(&session_id);
+        }
         #[cfg(feature = "test-support")]
         state.session_index.count_rebuild_done(&session_id);
     });
+}
+
+/// Whether the live-append queue dropped `session_id`'s frames since this
+/// was last asked ([`enqueue_frames`]).
+fn take_queue_overflowed(service: &SessionIndexService, session_id: &str) -> bool {
+    service
+        .queue_overflowed
+        .lock()
+        .is_ok_and(|mut overflowed| overflowed.remove(session_id))
 }
 
 /// A session's place in [`SessionIndexService::rebuild_pending`], given up
@@ -2429,6 +2736,7 @@ mod tests {
             Ok(ah_local_db::history::ReindexPacing {
                 duty: 5,
                 records_per_sec: Some(20.0),
+                window: None,
             })
         );
         assert_eq!(
@@ -2436,6 +2744,24 @@ mod tests {
             Ok(ah_local_db::history::ReindexPacing {
                 duty: default.duty,
                 records_per_sec: Some(2.5),
+                window: None,
+            })
+        );
+        assert_eq!(
+            parse_segment_upgrade_pacing("duty=3, restart=newest"),
+            Ok(default)
+        );
+        assert!(restart_newest_requested("duty=3, restart=newest"));
+        assert!(!restart_newest_requested("duty=3"));
+        assert_eq!(
+            parse_segment_upgrade_pacing("duty=5,window=22:00-06:00"),
+            Ok(ah_local_db::history::ReindexPacing {
+                duty: 5,
+                window: Some(ah_local_db::history::ReindexWindow {
+                    start: 22 * 60,
+                    end: 6 * 60,
+                }),
+                ..default
             })
         );
         for bad in [
@@ -2444,6 +2770,9 @@ mod tests {
             "records-per-sec=0",
             "records-per-sec=nan",
             "speed=1",
+            "window=22:00",
+            "window=06:00-06:00",
+            "restart=oldest",
         ] {
             assert!(parse_segment_upgrade_pacing(bad).is_err(), "{bad}");
         }
@@ -2477,9 +2806,21 @@ mod tests {
         n: usize,
         kib: usize,
     ) -> (AppState, Vec<String>, u64) {
+        state_with_recordings_indexing(dir, prefix, n, kib, false).await
+    }
+
+    /// [`state_with_recordings`], indexing live appends when `on_upload`.
+    async fn state_with_recordings_indexing(
+        dir: &std::path::Path,
+        prefix: &str,
+        n: usize,
+        kib: usize,
+        on_upload: bool,
+    ) -> (AppState, Vec<String>, u64) {
         let config = crate::ServerConfig {
             deployment_mode: DeploymentMode::SingleUser,
             recordings_dir: Some(dir.to_path_buf()),
+            index_recordings_on_upload: on_upload,
             ..crate::ServerConfig::default()
         };
         let mut state = crate::mock_dependencies::MockServerDependencies::new(config)
@@ -3201,5 +3542,270 @@ mod tests {
         );
         assert!(acc.entries[1].text.contains("A unique body sentence."));
         assert!(acc.urls.contains(&"https://example.test/q".to_string()));
+    }
+
+    /// Log events of about `bytes` text each: `with_url` gets one distinct
+    /// URL first (kept in the entry's text and URL list).
+    fn log_frame(event_idx: u32, bytes: usize, url: Option<String>) -> IndexedFrame {
+        let mut text = url.map(|url| format!("{url} ")).unwrap_or_default();
+        let mut k = 0u64;
+        while text.len() < bytes {
+            text.push_str(&format!("w{:x} ", (u64::from(event_idx) * 7919 + k * 104_729) % 1_000_003));
+            k += 1;
+        }
+        let event = SessionEvent::log(
+            ah_rest_api_contract::SessionLogLevel::Info,
+            text,
+            None,
+            u64::from(event_idx) * 1_000_000,
+        );
+        IndexedFrame {
+            event_idx,
+            ts_ns: 1_760_000_000_000_000_000 + u64::from(event_idx) * 1_000_000,
+            payload: serde_json::to_vec(&event).expect("encode the event"),
+        }
+    }
+
+    /// 0.6.18 HF-rebuild-bound (hub-perf-lead, Build G (a)): past the entry's
+    /// 16 MiB text bound the accumulator keeps one item carrying the newest
+    /// event, and at most the 4,096 URLs the entry keeps, where it kept an
+    /// item per event and every URL; the entry it renders is the same, byte
+    /// for byte (the payload its seal holds and an unseal gives back).
+    ///
+    /// Here 9,000 log events of 2 KiB cross the bound after about 8,200;
+    /// 2,500 more follow it. Every fourth event before the bound and every
+    /// event after it carries a distinct URL: 4,750 in all, about 1,850 of
+    /// the 4,096 kept from events past the bound.
+    ///
+    /// Revert check: the accumulator keeps no item past the bound (the
+    /// newest event the entry holds is then older), and the payloads differ.
+    #[test]
+    fn a_capped_entry_is_the_same_without_the_events_past_its_bound() {
+        const BEFORE: u32 = 9_000;
+        const AFTER: u32 = 2_500;
+        let session_id = "7a0c5e2b-0000-4000-8000-000000000001";
+        let mut bounded = IndexAccumulator::default();
+        let mut unbounded = IndexAccumulator {
+            unbounded_for_tests: true,
+            ..IndexAccumulator::default()
+        };
+        let mut late_url = String::new();
+        for idx in 1..=BEFORE + AFTER {
+            let url = if idx > BEFORE || idx % 4 == 0 {
+                Some(format!("https://example.test/e/{idx}"))
+            } else {
+                None
+            };
+            if idx == BEFORE + 100 {
+                late_url = url.clone().expect("a URL");
+            }
+            let frame = log_frame(idx, 2_100, url);
+            bounded.push_frame(&frame);
+            unbounded.push_frame(&frame);
+        }
+        // The case is the one production met: the bound crossed, many events
+        // past it, more URLs than the entry keeps.
+        assert!(bounded.events_past_bound() > 2_500, "{}", bounded.events_past_bound());
+        assert!(
+            unbounded.entries.len() > bounded.entries.len() + 2_500,
+            "{} items unbounded, {} bounded",
+            unbounded.entries.len(),
+            bounded.entries.len()
+        );
+        // 2,250 URLs before the bound's events end, 2,500 after: 4,750.
+        assert!(unbounded.urls.len() > SESSION_INDEX_MAX_URLS + 500, "{}", unbounded.urls.len());
+        assert_eq!(bounded.urls.len(), SESSION_INDEX_MAX_URLS);
+        let render = |mut acc: IndexAccumulator| {
+            let metadata = acc.finish_metadata(session_id);
+            ah_local_db::chat_history::session_index::entry_payload_json_for_tests(
+                &SessionIndexDocument {
+                    org_id: "00000000-0000-0000-0000-000000000000".to_string(),
+                    session_id: session_id.to_string(),
+                    metadata,
+                    entries: std::mem::take(&mut acc.entries),
+                    urls: std::mem::take(&mut acc.urls),
+                    source_seq: 7,
+                },
+            )
+        };
+        let with_bound = render(bounded);
+        let without = render(unbounded);
+        let first_difference = with_bound.iter().zip(&without).position(|(a, b)| a != b);
+        assert!(
+            with_bound == without,
+            "the entries differ: {} and {} bytes, first at {first_difference:?}",
+            with_bound.len(),
+            without.len()
+        );
+        let payload: Value = serde_json::from_slice(&with_bound).expect("the payload");
+        let text = payload.to_string();
+        assert!(text.contains("\"index_truncated\":\"true\""), "the entry is marked truncated");
+        assert!(
+            text.contains(&format!("\"index_last_event_idx\":\"{}\"", BEFORE + AFTER)),
+            "the entry holds the newest event"
+        );
+        assert!(text.contains(&late_url), "a URL of an event past the bound is listed");
+    }
+
+    /// 0.6.18 HF-append-queue-cap (hub-perf-lead, Build G (b)): the
+    /// live-append queue holds at most its bound of frame payload. An append
+    /// that would cross it drops its session's queued frames and its own,
+    /// schedules exactly one rebuild of that entry, which catches the entry
+    /// up with the recording; another session's queued frames stay and reach
+    /// its entry. Before, the queue grew with every live append for as long
+    /// as the session's rebuild ran: minutes for a giant session.
+    ///
+    /// Here both sessions are being rebuilt (their frames wait in the
+    /// queue); the bound is 16 KiB. Session B queues 2 KiB; session A
+    /// queues 2 KiB frames until its append crosses the bound.
+    ///
+    /// Revert check: no bound (the queue takes every frame), and no rebuild
+    /// is scheduled.
+    #[cfg(feature = "test-support")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(append_queue_cap)]
+    async fn crossing_the_append_queue_cap_drops_only_that_sessions_frames() {
+        const BOUND: usize = 16 << 10;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, ids, _) =
+            state_with_recordings_indexing(dir.path(), "7a0c5e2c", 2, 8, true).await;
+        let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+        let store = index_store(&state).await.expect("store");
+        let writers = crate::ahr_events::AhrEventWriterRegistry::new(
+            dir.path().to_path_buf(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        let recordings = RecordingsIndexStore::new(state.db.pool());
+        let pool = state.db.pool();
+        let root = dir.path();
+        // The recording's newest event, acknowledged.
+        let acknowledge = |id: String| {
+            let path = events_ahr_path(root, &id);
+            let recordings = &recordings;
+            async move {
+                let mut acc = IndexAccumulator::default();
+                let last = read_recording(&path, None, &mut acc).expect("the recording");
+                recordings
+                    .ensure_row(&id, &path.to_string_lossy())
+                    .await
+                    .expect("recordings row");
+                sqlx::query("UPDATE recordings_index SET acknowledged_seq = ? WHERE session_id = ?")
+                    .bind(i64::from(last))
+                    .bind(&id)
+                    .execute(pool)
+                    .await
+                    .expect("acknowledge");
+                last
+            }
+        };
+        // One event appended to the recording, acknowledged, and its frame.
+        let append = |id: String, bytes: usize| {
+            let writers = &writers;
+            let acknowledge = &acknowledge;
+            async move {
+                let mut acc = IndexAccumulator::default();
+                let next = read_recording(&events_ahr_path(root, &id), None, &mut acc)
+                    .expect("the recording")
+                    + 1;
+                let frame = log_frame(next, bytes, None);
+                let event: SessionEvent = serde_json::from_slice(&frame.payload).expect("event");
+                writers.append_events(&id, &[event]).expect("append");
+                writers.flush_session(&id);
+                let last = acknowledge(id).await;
+                assert_eq!(last, next, "the frame is the recording's newest event");
+                (vec![frame], u64::from(last))
+            }
+        };
+        let stale = |state: &AppState, store: &IndexStore| {
+            let (state, store, org) = (state.clone(), Arc::clone(store), org.clone());
+            async move {
+                backlog(&state, &store, &org, SessionIndexBacklogScope::MissingOrStale, 100)
+                    .await
+                    .expect("backlog")
+                    .into_iter()
+                    .map(|item| item.session_id)
+                    .collect::<Vec<_>>()
+            }
+        };
+        let (a, b) = (ids[0].clone(), ids[1].clone());
+        for id in [&a, &b] {
+            acknowledge(id.clone()).await;
+            index_session_full(&state, &store, &org, id, true).await.expect("an entry");
+        }
+        assert_eq!(stale(&state, &store).await, Vec::<String>::new(), "both entries are current");
+
+        set_append_queue_max_bytes_for_tests(BOUND);
+        let rebuilding_a = Rebuilding::enter(&state.session_index, &a);
+        let rebuilding_b = Rebuilding::enter(&state.session_index, &b);
+        let (mut held, permits) = state.session_index.hold_rebuilds_after_snapshot();
+        for _ in 0..2 {
+            let (frames, seq) = append(b.clone(), 1_000).await;
+            queue_appended_frames(&state, &org, &b, frames, seq);
+        }
+        let mut crossed = false;
+        for _ in 0..64 {
+            let (frames, seq) = append(a.clone(), 2_000).await;
+            queue_appended_frames(&state, &org, &a, frames, seq);
+            if state.session_index.rebuilds_scheduled(&a) > 0 {
+                crossed = true;
+                break;
+            }
+        }
+        assert!(crossed, "session A's appends crossed the bound");
+        // A's rebuild has its snapshot: hold it there.
+        let snapshot_of = tokio::time::timeout(Duration::from_secs(60), held.recv())
+            .await
+            .expect("A's rebuild starts")
+            .expect("a rebuild");
+        assert_eq!(snapshot_of, a);
+        let queued = |id: &str| {
+            state
+                .session_index
+                .append_queue
+                .lock()
+                .expect("queue")
+                .get(id)
+                .map_or(0, |queued| queued.frames.len())
+        };
+        assert_eq!(queued(&a), 0, "A's queued frames are dropped");
+        assert_eq!(state.session_index.rebuilds_scheduled(&b), 0, "B keeps its frames");
+        assert!(
+            state.session_index.append_queue_bytes.load(std::sync::atomic::Ordering::Relaxed)
+                <= BOUND,
+            "the queue stays within its bound"
+        );
+        assert!(stale(&state, &store).await.contains(&a), "A's entry is behind its recording");
+
+        // A's rebuild writes from its snapshot, which holds every dropped frame.
+        permits.add_permits(1);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        while state.session_index.rebuilds_done(&a) == 0 {
+            assert!(tokio::time::Instant::now() < deadline, "A's rebuild never ended");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(rebuilding_a);
+        drop(rebuilding_b);
+        // B's frames, kept in the queue, reach its entry by its flusher.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while state.session_index.append_queued(&b) {
+            assert!(tokio::time::Instant::now() < deadline, "B's frames were never flushed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        set_append_queue_max_bytes_for_tests(APPEND_QUEUE_MAX_BYTES);
+        assert_eq!(
+            (
+                state.session_index.rebuilds_scheduled(&a),
+                state.session_index.rebuilds_done(&a),
+                state.session_index.rebuilds_scheduled(&b),
+            ),
+            (1, 1, 0),
+            "exactly one rebuild, of A only"
+        );
+        assert_eq!(
+            stale(&state, &store).await,
+            Vec::<String>::new(),
+            "A's entry caught up with its recording (source_seq), and B's with its frames"
+        );
     }
 }

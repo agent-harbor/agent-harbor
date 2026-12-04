@@ -1124,6 +1124,45 @@ stores, searches and excerpts entries).
   MiB in a debug build; it reached 363 MiB with the limit set late and 235
   MiB with it in `main`. A libc other than glibc is unaffected.
 
+  **A rebuild holds at most one entry's worth (0.6.18 HF-rebuild-bound,
+  2026-12-04).** A rebuild reads its recording frame by frame, but the
+  server's accumulator kept one item per event past the entry's 16 MiB text
+  bound, with no text, only for the store to discard it (an event past the
+  bound only advances the newest event the entry holds), and every distinct
+  URL, where the entry keeps 4,096. For a giant recording that is about
+  110 bytes per event: about 1.1 GB for ten million events, held until the
+  entry was written. On production (2026-12-03) the hub's resident memory
+  ranged from 2 to 3.7 GB with rebuilds taking turns, and peaked at 7.5 GB
+  when a background reindex ran beside them (hotfix hff11, withdrawn);
+  the per-event items are the likeliest holder, measured by the bench of
+  the reindex's own turn (Encrypted-Chat-History-Database.md). Now the
+  accumulator keeps, past the bound, one item carrying the newest such
+  event, and stops collecting URLs at 4,096: the sealed entry is the same,
+  byte for byte once unsealed (test
+  `a_capped_entry_is_the_same_without_the_events_past_its_bound`), and a
+  rebuild holds the entry's text, its URLs and the store's rendering,
+  sealing and tokenizing of them, whatever the recording's length. After a
+  rebuild whose entry reached 8 MiB of text the server gives the freed
+  memory back to the system (`allocator::trim_freed_memory`, on the
+  blocking pool): with two arenas, the freed blocks of a large transient
+  otherwise stay resident in both until a later trim. A rebuild that held
+  the rebuild turn for more than 60 s is logged at INFO (its session, time,
+  text bytes and events), and one whose entry reached the text bound at
+  WARN, once per rebuild.
+
+  **The live-append queue is bounded (0.6.18 HF-append-queue-cap).** While a
+  session's entry is being rebuilt, the frames its live appends wrote wait
+  in the server's queue until the rebuild has written the entry (When,
+  above); so do frames whose flusher is behind. The queue holds at most 256
+  MiB of frame payload across all sessions (`APPEND_QUEUE_MAX_BYTES`). An
+  append whose frames would cross it drops its session's queued frames and
+  its own, marks the session's rebuild pending and schedules one rebuild of
+  the entry from the recording (the recording holds every frame dropped);
+  until that rebuild the entry stays at the recording sequence it covered,
+  older than the recording, as for an entry whose update failed. Each such
+  drop is logged at INFO with its session and bytes. Other sessions' queued
+  frames are untouched. Test: `crossing_the_append_queue_cap_drops_only_that_sessions_frames`.
+
   An indexing failure never fails the upload. The flag is on in the daemon
   (`ah server start`) and the standalone `ah-rest-server`, whose history key
   storage is configured; a server built from `ServerConfig::default()` (tests,

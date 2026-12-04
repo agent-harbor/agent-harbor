@@ -650,6 +650,8 @@ impl SegmentIndexReport {
             segments: self.segments + other.segments,
             deferred: self.deferred + other.deferred,
             deferred_bytes: self.deferred_bytes + other.deferred_bytes,
+            bytes: self.bytes + other.bytes,
+            work_ms: self.work_ms + other.work_ms,
             resuming: self.resuming || other.resuming,
             upgrading: self.upgrading || other.upgrading,
         }
@@ -756,13 +758,114 @@ pub struct ReindexPacing {
     /// The most records a second, over a batch and its pause; `None`: no
     /// rate limit.
     pub records_per_sec: Option<f64>,
+    /// When batches may start (UTC); `None`: at any time
+    /// (0.6.18 HF-reindex-window).
+    pub window: Option<ReindexWindow>,
 }
 
-/// The default pacing: duty 3, no rate limit.
+/// The default pacing: duty 3, no rate limit, no window.
 pub const DEFAULT_REINDEX_PACING: ReindexPacing = ReindexPacing {
     duty: 3,
     records_per_sec: None,
+    window: None,
 };
+
+/// The daily window (UTC) in which the background reindex and the segment
+/// upgrade start batches, so a backlog runs while the fleet is idle
+/// (0.6.18 HF-reindex-window): from `start` to `end`, minutes after
+/// midnight; a window whose end is before its start wraps midnight. A batch
+/// in progress at its end finishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReindexWindow {
+    /// Its first minute (0..1440).
+    pub start: u16,
+    /// The minute after its last (0..1440), never `start`.
+    pub end: u16,
+}
+
+/// Minutes in a day.
+const DAY_MINUTES: u16 = 24 * 60;
+
+impl ReindexWindow {
+    /// Parse `HH:MM-HH:MM`.
+    ///
+    /// # Errors
+    ///
+    /// A message when it is not two distinct times of day.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        fn minute(time: &str) -> Option<u16> {
+            let (hours, minutes) = time.trim().split_once(':')?;
+            let hours: u16 = hours.parse().ok()?;
+            let minutes: u16 = minutes.parse().ok()?;
+            (hours < 24 && minutes < 60).then_some(hours * 60 + minutes)
+        }
+        let (start, end) = value
+            .split_once('-')
+            .ok_or_else(|| format!("window '{value}' is not HH:MM-HH:MM"))?;
+        let (Some(start), Some(end)) = (minute(start), minute(end)) else {
+            return Err(format!("window '{value}' is not HH:MM-HH:MM (UTC)"));
+        };
+        if start == end {
+            return Err(format!("window '{value}' is empty"));
+        }
+        Ok(Self { start, end })
+    }
+
+    /// How long from `minute_of_day` (and `second` into it) until the window
+    /// opens; zero inside it.
+    #[must_use]
+    pub fn wait_from(&self, minute_of_day: u16, second: u8) -> std::time::Duration {
+        let inside = if self.start < self.end {
+            (self.start..self.end).contains(&minute_of_day)
+        } else {
+            minute_of_day >= self.start || minute_of_day < self.end
+        };
+        if inside {
+            return std::time::Duration::ZERO;
+        }
+        let minutes = (self.start + DAY_MINUTES - minute_of_day) % DAY_MINUTES;
+        std::time::Duration::from_secs(u64::from(minutes) * 60).saturating_sub(
+            std::time::Duration::from_secs(u64::from(second)),
+        )
+    }
+
+    /// How long from now until the window opens; zero inside it.
+    #[must_use]
+    pub fn wait_now(&self) -> std::time::Duration {
+        use chrono::Timelike as _;
+        let now = chrono::Utc::now();
+        let minute = u16::try_from(now.hour() * 60 + now.minute()).unwrap_or(0);
+        self.wait_from(minute, u8::try_from(now.second()).unwrap_or(0))
+    }
+
+    /// `HH:MM-HH:MM`.
+    #[must_use]
+    pub fn render(&self) -> String {
+        format!(
+            "{:02}:{:02}-{:02}:{:02}",
+            self.start / 60,
+            self.start % 60,
+            self.end / 60,
+            self.end % 60
+        )
+    }
+}
+
+/// How often a wait for the window reads the pacing again (a test changes
+/// it; a server sets it once).
+const WINDOW_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Wait until the pacing in force lets a batch start
+/// ([`ReindexPacing::window`]).
+pub(crate) async fn wait_for_reindex_window() {
+    loop {
+        let wait = reindex_pacing().window.map_or(std::time::Duration::ZERO, |w| w.wait_now());
+        if wait.is_zero() {
+            return;
+        }
+        tokio::time::sleep(wait.min(WINDOW_RECHECK)).await;
+    }
+}
 
 impl Default for ReindexPacing {
     fn default() -> Self {
@@ -824,6 +927,30 @@ mod tests {
         )));
     }
 
+    /// 0.6.18 HF-reindex-window: a window parses from `HH:MM-HH:MM` (UTC),
+    /// may wrap midnight, and says how long until it opens.
+    #[test]
+    fn a_reindex_window_parses_wraps_midnight_and_waits_until_it_opens() {
+        use std::time::Duration;
+        let night = ReindexWindow::parse("22:00-06:30").expect("a window");
+        assert_eq!(night, ReindexWindow { start: 22 * 60, end: 6 * 60 + 30 });
+        assert_eq!(night.render(), "22:00-06:30");
+        // Inside, across midnight.
+        for minute in [22 * 60, 23 * 60 + 59, 0, 6 * 60 + 29] {
+            assert_eq!(night.wait_from(minute, 0), Duration::ZERO, "{minute}");
+        }
+        // Outside: until 22:00.
+        assert_eq!(night.wait_from(6 * 60 + 30, 0), Duration::from_secs(930 * 60));
+        assert_eq!(night.wait_from(21 * 60 + 59, 30), Duration::from_secs(30));
+        let day = ReindexWindow::parse("09:00-17:00").expect("a window");
+        assert_eq!(day.wait_from(12 * 60, 0), Duration::ZERO);
+        assert_eq!(day.wait_from(17 * 60, 0), Duration::from_secs(16 * 3600));
+        assert_eq!(day.wait_from(8 * 60, 0), Duration::from_secs(3600));
+        for bad in ["", "22:00", "22:00-22:00", "24:00-01:00", "1:60-2:00", "a-b", "22-06"] {
+            assert!(ReindexWindow::parse(bad).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn the_pacing_pauses_three_times_a_batch_and_honours_a_record_rate() {
         use std::time::Duration;
@@ -842,6 +969,7 @@ mod tests {
         let limited = ReindexPacing {
             duty: 0,
             records_per_sec: Some(20.0),
+            window: None,
         };
         assert_eq!(
             limited.pause_after(Duration::from_millis(200), 64),
@@ -851,6 +979,7 @@ mod tests {
         let both = ReindexPacing {
             duty: 3,
             records_per_sec: Some(1000.0),
+            window: None,
         };
         assert_eq!(
             both.pause_after(Duration::from_secs(1), 64),
@@ -860,6 +989,7 @@ mod tests {
         let bad = ReindexPacing {
             duty: 0,
             records_per_sec: Some(f64::NAN),
+            window: None,
         };
         assert_eq!(
             bad.pause_after(Duration::from_secs(1), 64),
@@ -949,6 +1079,12 @@ pub struct SegmentIndexReport {
     pub deferred: u64,
     /// The stored (compressed) payload bytes of the deferred records.
     pub deferred_bytes: u64,
+    /// The decoded payload bytes of the records the rebuild indexed
+    /// (0.6.18 HF-reindex-log).
+    pub bytes: u64,
+    /// Milliseconds the rebuild's batches took, pauses excluded
+    /// ([`super::Fts5HistoryStore::finish_reindex_in_turns`]).
+    pub work_ms: u64,
     /// Whether an interrupted rebuild is left to the background
     /// ([`super::Fts5HistoryStore::finish_reindex_in_turns`]): an open does
     /// not resume it (0.6.18 HF-reindex).
@@ -1248,7 +1384,7 @@ impl super::Fts5HistoryStore {
             }
             reset_vocabulary_mirror(tx.conn()).await?;
             meta_set(tx.conn(), META_SEGMENT_INDEX, &meta_value(features)).await?;
-            meta_set(tx.conn(), META_REBUILD_CURSOR, "").await?;
+            meta_set(tx.conn(), META_REBUILD_CURSOR, NEWEST_FIRST_CURSOR).await?;
             sqlx::query("DELETE FROM history_meta WHERE key = ?")
                 .bind(META_REBUILD_PENDING)
                 .execute(&mut *tx.conn())
@@ -1314,16 +1450,60 @@ impl super::Fts5HistoryStore {
             None if meta_get(&mut conn, META_REBUILD_PENDING).await?.is_some() => String::new(),
             None => return Ok(0),
         };
-        if cursor.starts_with("c:") {
-            return Ok(0);
-        }
-        let after = cursor.strip_prefix("r:").unwrap_or(&cursor).to_string();
-        let left: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM chat_sessions WHERE session_id > ?")
-                .bind(after)
-                .fetch_one(&mut *conn)
-                .await?;
+        let left: i64 = match RecordWalk::of_cursor(&cursor) {
+            None => return Ok(0),
+            Some(RecordWalk::Ascending(after)) => {
+                sqlx::query_scalar("SELECT COUNT(*) FROM chat_sessions WHERE session_id > ?")
+                    .bind(after)
+                    .fetch_one(&mut *conn)
+                    .await?
+            }
+            Some(RecordWalk::Newest(None)) => {
+                sqlx::query_scalar("SELECT COUNT(*) FROM chat_sessions")
+                    .fetch_one(&mut *conn)
+                    .await?
+            }
+            Some(RecordWalk::Newest(Some(below))) => {
+                sqlx::query_scalar("SELECT COUNT(*) FROM chat_sessions WHERE rowid < ?")
+                    .bind(below)
+                    .fetch_one(&mut *conn)
+                    .await?
+            }
+        };
         Ok(u64::try_from(left).unwrap_or(0))
+    }
+
+    /// Restart a rebuild an older build started (an ascending `r:` cursor)
+    /// as a newest-first walk from the newest record (0.6.18
+    /// HF-reindex-order, the server's opt-in `restart=newest`): the records
+    /// it had passed are indexed again, which is idempotent. The replaced
+    /// cursor and how many records it had passed; `None`, changing nothing,
+    /// when the walk is newest first already, on the adapter conversations
+    /// (`c:`), or no rebuild is left.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn restart_reindex_newest_first(&self) -> ChatHistoryResult<Option<(String, u64)>> {
+        let mut tx = crate::chat_history::ImmediateTx::begin(&self.pool).await?;
+        let result = Box::pin(async {
+            let Some(cursor) = meta_get(tx.conn(), META_REBUILD_CURSOR).await? else {
+                return Ok(None);
+            };
+            let Some(RecordWalk::Ascending(after)) = RecordWalk::of_cursor(&cursor) else {
+                return Ok(None);
+            };
+            let passed: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM chat_sessions WHERE session_id <= ?")
+                    .bind(after)
+                    .fetch_one(&mut *tx.conn())
+                    .await?;
+            let restarted = NEWEST_FIRST_CURSOR;
+            meta_set(tx.conn(), META_REBUILD_CURSOR, restarted).await?;
+            Ok(Some((cursor, u64::try_from(passed).unwrap_or(0))))
+        })
+        .await;
+        tx.finish(result).await
     }
 
     /// One bounded transaction of the rebuild: the next batch after the
@@ -1353,8 +1533,8 @@ impl super::Fts5HistoryStore {
             };
             let batch = match cursor.strip_prefix("c:") {
                 None => {
-                    let after = cursor.strip_prefix("r:").unwrap_or(&cursor).to_string();
-                    reindex_record_batch(tx.conn(), features, &after).await?
+                    let walk = RecordWalk::of_cursor(&cursor).unwrap_or(RecordWalk::Newest(None));
+                    reindex_record_batch(tx.conn(), features, &walk).await?
                 }
                 Some(seq) => {
                     let after: i64 = seq.parse().unwrap_or(0);
@@ -1402,6 +1582,7 @@ impl super::Fts5HistoryStore {
             ..SegmentIndexReport::default()
         };
         loop {
+            wait_for_reindex_window().await;
             let held = turn().await;
             let started = std::time::Instant::now();
             let step = Box::pin(self.reindex_step()).await;
@@ -1414,6 +1595,8 @@ impl super::Fts5HistoryStore {
             report.segments += batch.segments;
             report.deferred += batch.deferred;
             report.deferred_bytes += batch.deferred_bytes;
+            report.bytes += batch.bytes;
+            report.work_ms += u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
             progress(&report);
             if batch.records + batch.deferred > 0 {
                 // Paced (0.6.18 HF-pacing): a duty cycle and a record rate.
@@ -1564,13 +1747,46 @@ async fn store_holds_data(conn: &mut AnyConnection) -> ChatHistoryResult<bool> {
     Ok(rows != 0)
 }
 
-/// One rebuild batch of records after `after`: the next cursor and what it
-/// did; `Some` with the conversations' first cursor once the records are
-/// done.
+/// The cursor a rebuild starts its records with: newest first
+/// ([`RecordWalk::Newest`]).
+const NEWEST_FIRST_CURSOR: &str = "n:";
+
+/// The order a rebuild walks the records in, from its cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RecordWalk {
+    /// `r:<session_id>` (or a bare id, or empty), written by builds before
+    /// 0.6.18 HF-reindex-order: ascending session id, after this one. Kept
+    /// so a rebuild in progress resumes in its own order.
+    Ascending(String),
+    /// `n:<rowid>`: newest first, by creation order (descending `rowid`,
+    /// which no update changes, unlike `updated_at`), below this rowid;
+    /// `n:` from the newest (0.6.18 HF-reindex-order). A `VACUUM` may
+    /// renumber the rowids of `chat_sessions` (no INTEGER PRIMARY KEY), so a
+    /// maintenance window that vacuums restarts the walk at `n:`.
+    Newest(Option<i64>),
+}
+
+impl RecordWalk {
+    /// The walk a record cursor continues; `None` for the adapter
+    /// conversations' cursor (`c:`).
+    fn of_cursor(cursor: &str) -> Option<Self> {
+        if cursor.starts_with("c:") {
+            return None;
+        }
+        if let Some(below) = cursor.strip_prefix("n:") {
+            return Some(Self::Newest(below.parse().ok()));
+        }
+        Some(Self::Ascending(cursor.strip_prefix("r:").unwrap_or(cursor).to_string()))
+    }
+}
+
+/// One rebuild batch of records after the cursor's place in `walk`: the next
+/// cursor and what it did; `Some` with the conversations' first cursor once
+/// the records are done.
 async fn reindex_record_batch(
     conn: &mut AnyConnection,
     features: HistoryIndexFeatures,
-    after: &str,
+    walk: &RecordWalk,
 ) -> ChatHistoryResult<Option<(String, SegmentIndexReport)>> {
     // Ids and stored sizes only (0.6.18 HF-reindex): SQLite takes a blob's
     // length from the record header, so no payload is read here. Production's
@@ -1595,25 +1811,45 @@ async fn reindex_record_batch(
     // ranges it has), so the slices pass may take the whole first set. The
     // format upgrade defers by the same rule (`deferred_for_size`), whose
     // records stay searchable in the previous format instead.
-    let rows = sqlx::query(
-        "SELECT session_id, session_kind, length(payload_frame) AS frame_bytes \
-         FROM chat_sessions WHERE session_id > ? ORDER BY session_id LIMIT ?",
-    )
-    .bind(after)
-    .bind(REBUILD_BATCH_RECORDS)
-    .fetch_all(&mut *conn)
-    .await?;
+    const COLUMNS: &str = "rowid AS rid, session_id, session_kind, length(payload_frame) AS frame_bytes";
+    let rows = match walk {
+        RecordWalk::Ascending(after) => {
+            sqlx::query(&format!(
+                "SELECT {COLUMNS} FROM chat_sessions WHERE session_id > ? ORDER BY session_id LIMIT ?"
+            ))
+            .bind(after.clone())
+            .bind(REBUILD_BATCH_RECORDS)
+            .fetch_all(&mut *conn)
+            .await?
+        }
+        RecordWalk::Newest(below) => {
+            sqlx::query(&format!(
+                "SELECT {COLUMNS} FROM chat_sessions WHERE rowid < ? ORDER BY rowid DESC LIMIT ?"
+            ))
+            .bind(below.unwrap_or(i64::MAX))
+            .bind(REBUILD_BATCH_RECORDS)
+            .fetch_all(&mut *conn)
+            .await?
+        }
+    };
     if rows.is_empty() {
         return Ok(Some(("c:0".to_string(), SegmentIndexReport::default())));
     }
     let limit = super::fts_segment_upgrade::record_frame_limit();
     let mut bytes = 0usize;
-    let mut last = after.to_string();
+    let mut last = match walk {
+        RecordWalk::Ascending(after) => format!("r:{after}"),
+        RecordWalk::Newest(below) => format!("n:{}", below.map(|b| b.to_string()).unwrap_or_default()),
+    };
     let mut batch = SegmentIndexReport::default();
     for row in &rows {
         let session_id: String = row.try_get("session_id")?;
         let frame_bytes: Option<i64> = row.try_get("frame_bytes")?;
-        last.clone_from(&session_id);
+        let rid: i64 = row.try_get("rid")?;
+        last = match walk {
+            RecordWalk::Ascending(_) => format!("r:{session_id}"),
+            RecordWalk::Newest(_) => format!("n:{rid}"),
+        };
         // Too large to index in one transaction: left unindexed, and the
         // cursor moves past it, so a stopped rebuild resumes beyond it.
         if let Some(size) = frame_bytes.filter(|size| *size > limit) {
@@ -1645,7 +1881,8 @@ async fn reindex_record_batch(
         REINDEX_DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let json = crate::chat_history::decompress_framed(&frame)?;
         drop(frame);
-        bytes += json.len();
+        let json_len = json.len();
+        bytes += json_len;
         let payload: crate::chat_history::ChatConversationPayload = serde_json::from_slice(&json)?;
         drop(json);
         batch.segments += insert_segments(
@@ -1661,11 +1898,12 @@ async fn reindex_record_batch(
         )
         .await? as u64;
         batch.records += 1;
+        batch.bytes += json_len as u64;
         if bytes >= REBUILD_BATCH_BYTES {
             break;
         }
     }
-    Ok(Some((format!("r:{last}"), batch)))
+    Ok(Some((last, batch)))
 }
 
 /// Records the rebuild decoded in this process (tests: a deferred record

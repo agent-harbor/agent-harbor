@@ -2339,6 +2339,15 @@ fn excerpt_with(
     }
 }
 
+/// Tests only: the JSON of the payload `doc` renders to, which its entry
+/// seals (and an unseal gives back), so a test can compare two entries byte
+/// for byte (0.6.18 HF-rebuild-bound).
+#[doc(hidden)]
+#[must_use]
+pub fn entry_payload_json_for_tests(doc: &SessionIndexDocument) -> Vec<u8> {
+    serde_json::to_vec(&entry_payload(doc)).unwrap_or_default()
+}
+
 /// The entry payload a document renders to (turns, kinds, metadata).
 pub(crate) fn entry_payload(doc: &SessionIndexDocument) -> ChatConversationPayload {
     let mut builder = EntryBuilder::new(doc.metadata.clone());

@@ -665,6 +665,7 @@ impl super::Fts5HistoryStore {
     {
         let mut total = SegmentUpgradeStep::default();
         loop {
+            super::fts_segments::wait_for_reindex_window().await;
             let held = turn().await;
             let started = std::time::Instant::now();
             let step = self.upgrade_segments_step(UPGRADE_BATCH_RECORDS).await;
