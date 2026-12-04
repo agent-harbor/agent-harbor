@@ -6959,7 +6959,7 @@ this list only names them, so that a client can find them here.
 - `GET /api/v1/voice/notes/{noteId}/audio` — the note's audio, while it is kept.
 - `DELETE /api/v1/voice/notes/{noteId}` — delete a note and its audio.
 - `POST /api/v1/voice/notes/distil` — `{ note_ids? }`, distil the unreviewed (or the named) notes; returns `202 { request_id }` ([Voice Dictation Intents](../Voice-Dictation-Intents.md#distilling-notes)).
-- `POST /api/v1/voice/notes/proposals` — the Manager hands over the proposals of a distil request: `{ request_id, proposals: [{ intent, note_ids, rationale }] }` ([Manager-Agent.md → Distilling voice notes](../Manager-Agent.md#distilling-voice-notes); ☐ proposed, approval pending, 2026-11-27).
+- `POST /api/v1/voice/notes/proposals` — the Manager hands over the proposals of a distil request: `{ request_id, proposals: [{ intent, note_ids, rationale }] }` ([Manager-Agent.md → Distilling voice notes](../Manager-Agent.md#distilling-voice-notes); approved 2026-12-04 by ZK).
 - `GET /api/v1/voice/notes/proposals`, `POST /api/v1/voice/notes/proposals/{proposalId}/accept`, `POST /api/v1/voice/notes/proposals/{proposalId}/drop`, `PATCH /api/v1/voice/notes/proposals/{proposalId}` — review the proposals; accept returns the committed id as [What OK Commits](../Voice-Dictation-Intents.md#what-ok-commits) says.
 
 _Approved 2026-11-27 by ZK (the phone proposal, rough notes)._

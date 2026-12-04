@@ -1,4 +1,4 @@
-<!-- cspell:words HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert executin shuold instructionscard WINBOX INBP collaprsed -->
+<!-- cspell:words HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert executin shuold instructionscard WINBOX WNOTES INBP collaprsed -->
 
 ## WebUI — Product Requirements and UI Specification
 
@@ -1195,6 +1195,40 @@ somehow" (operator, 2026-12-03). Design brief: INBP-13.
 - One peek is open at a time. It reads the session's events only when opened;
   a closed card reads nothing. It follows `ui.motion`.
 - **Open session** still opens the task page.
+
+<a id="wnotes-areq1-the-notes-page-lists-the-rough-notes"></a>
+
+### WNOTES-AREQ1: The Notes page lists the rough notes `[status:proposed]`
+
+_Approved 2026-12-04 by ZK (mobile-pwa, WNOTES-AREQ1)._ It details the
+Notes page that [Communication-Channels.md → Rough Notes](Communication-Channels.md#rough-notes)
+names (approved 2026-11-27), over the notes routes of
+[API.md](REST-Service/API.md) (`GET /api/v1/voice/notes`, its audio and
+`DELETE`).
+
+- **Where.** `/notes`, with "Record a note" opening `/notes/new`
+  ([Phone-PWA.md § Voice Notes on the Phone](Phone-PWA.md#voice-notes-on-the-phone)).
+- **Which notes.** Unreviewed by default; a choice of Unreviewed, Reviewed and
+  All, kept in the URL (`?status=`). Oldest first, as the route returns them.
+- **Each note** shows when it was captured (relative, the exact time on
+  hover and to screen readers), the surface it came from, the page that was in
+  focus as a link when there was one, and the transcript. A note whose
+  transcription failed says "Couldn't transcribe this note" with the reason. A
+  note with secrets removed says how many ("1 secret removed"). While its audio
+  is kept, a Play control plays it from the audio route; once
+  `retention_days` have removed it, the note says "Audio no longer kept".
+- **Delete**, on each note, asks once ("Delete this note and its audio?") and
+  removes it from the list; a failure says so on that note and keeps it.
+- **Nothing yet.** With no notes in the choice: "No unreviewed notes" (or
+  "No notes"), and "Record a note".
+- **Distil** is not on this page until the Manager's distil step exists
+  ([Manager-Agent.md → Distilling voice notes](Manager-Agent.md#distilling-voice-notes)).
+- On a phone it follows [WUI-PHONE-AREQ1](#wui-phone-areq1-the-shell-on-a-phone).
+- _Observed by:_ the page ViewModel's tests (the choice, the states, delete
+  and its failure, over a stand-in notes API); Storybook stories of a list,
+  an empty list, a failed transcription, a deleted audio and a phone width;
+  and Playwright on the Pixel 7 profile against a real hub, where a note
+  captured at `/notes/new` is listed with its transcript and then deleted.
 
 #### Human Feedback System
 
