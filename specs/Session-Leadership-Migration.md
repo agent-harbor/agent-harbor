@@ -119,7 +119,7 @@ the server performs the executor management.
    and any other machine can recognize whether it already holds it. ☐ The flushed recording
    also carries the session's account handoff (its account and provider, effective allowed
    providers and accounts, and exposure record), so the handoff travels in the same data
-   package as the history (FM2 Spec Changes record 20, approval pending;
+   package as the history (FM2 Spec Changes record 20, approved 2026-12-04 by ZK;
    [Persistent-Agents.md](Persistent-Agents.md#seeding-a-session)).
 2. **Request the switch.** The agent tells the server it wants to migrate (target `<os>`,
    optional pinned executor). The server validates entitlement/policy, selects the target per
@@ -181,7 +181,7 @@ the server performs the executor management.
    `SessionAccountSwitched(reason = "executor_migration")`. The target lease's attributes
    and the `SessionLeadershipMigrated` event name the bound account, and the continuation's
    `ah agent start` re-binds it from the session row. ☐ Under FM2 Spec Changes record 20
-   (approval pending), the handoff is the one the flushed recording carries (step 1), not
+   (approved 2026-12-04 by ZK), the handoff is the one the flushed recording carries (step 1), not
    one read from the session row; the session-to-account pin it names survives the move as a
    performance optimisation, and if a rotation later breaks it, the exposure record decides
    which accounts may take the session over; a seed from the session takes the same handoff from the

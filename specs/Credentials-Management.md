@@ -6652,7 +6652,7 @@ For any session $S$, let:
 Define the session's governed repository set as:
 $$\text{GovernedRepos}(S) = \text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$$
 
-**History exposure, in general.** ☐ (FM2 Spec Changes record 20, approval pending.) A
+**History exposure, in general.** ☐ (FM2 Spec Changes record 20, approved 2026-12-04 by ZK.) A
 session's history exposure is the set of additional permissions it obtained dynamically
 while it ran: access to sensitive data resources that are gated on accounts. A
 repository is one such resource and a governing data source is another;
@@ -6786,8 +6786,8 @@ per-provider map `associated_accounts_by_provider` for multi-provider sessions).
 labels share the same `upstream_account_fingerprint`, the affinity scorer recognizes them as
 cache-compatible.
 
-**What the pin is, and when it may break.** ☐ (FM2 Spec Changes record 20, approval
-pending.) The session-to-account pin is a performance optimisation, kept for the warm
+**What the pin is, and when it may break.** ☐ (FM2 Spec Changes record 20, approved
+2026-12-04 by ZK.) The session-to-account pin is a performance optimisation, kept for the warm
 prompt cache; it is not a permission. It survives every move of the session between
 machines (a leadership migration, a resume on another host), and it may be broken when
 the pinned account reaches a limit (§ Runtime Credential Switching). When it breaks, in
@@ -6889,7 +6889,7 @@ A session's account association is persisted in:
   providers and accounts, and the exposure record), written at session start and whenever it
   changes, so the exposure travels with the session: a leadership migration binds the handoff
   of the flushed recording, and a seed takes it from the recording it imports, with no other
-  read of the parent's server (FM2 Spec Changes record 20, approval pending; it replaces the
+  read of the parent's server (FM2 Spec Changes record 20, approved 2026-12-04 by ZK; it replaces the
   REST read of record 17, approved 2026-12-01;
   [Persistent-Agents.md](Persistent-Agents.md#seeding-a-session));
 - The live daemon session registry, which queries active (`Live` / `Resuming`) sessions per account
@@ -6940,7 +6940,7 @@ The `associated_account` MUST be preserved across all three session-continuity o
      and flushed `.ahr` stream carry `associated_account`, `associated_provider`,
      `governed_repositories`, and `effective_allowed_accounts`.
      ☐ The handoff the target binds is the one the flushed `.ahr` carries, exposure record
-     included (FM2 Spec Changes record 20, approval pending).
+     included (FM2 Spec Changes record 20, approved 2026-12-04 by ZK).
    - On the target executor, the continuation step materializes that same `associated_account` (via
      a `Migratable` `SessionBundle`, `LongLivedIssuedToken`, or the target executor's enrolled
      lineage per [Credential-Automation.md](Credential-Automation.md) and

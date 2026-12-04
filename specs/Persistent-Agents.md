@@ -242,7 +242,7 @@ or `--acp` is refused, because the seed is written and carried only by a launch
 on this machine.
 
 **A seeded parent's history exposure.** ☐ Reworked, not built in this form (FM2
-Spec Changes record 20, approval pending; it replaces the REST read of record 17,
+Spec Changes record 20, approved 2026-12-04 by ZK; it replaces the REST read of record 17,
 approved 2026-12-01). This is the reading of "It inherits the parent's repository
 history".
 
@@ -292,7 +292,7 @@ Open for the operator: a recording written before the AHR carried the account
 handoff has none, and this text does not yet say how a seed from such a recording
 derives the parent's exposure.
 
-(Approval pending: FM2 Spec Changes record 20.)
+_Approved 2026-12-04 by ZK (record 20: exposure travels in the AHR; it decides rotation eligibility)._
 
 **Where `--json` reports the coverage.** A seeded launch's `--json` output is the
 launcher's usual single JSON object, which gains two fields: `seededFrom`, the
