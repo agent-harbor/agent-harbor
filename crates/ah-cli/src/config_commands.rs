@@ -634,12 +634,36 @@ pub async fn explain(
     }
     let mut out = String::new();
     if let Some(key) = key {
-        out.push_str(&render_key_explain(
-            key,
-            &resolved.provenance,
-            &resolved.conflicts,
-            &|scope| layer_origin(&resolved, scope),
-        ));
+        let generic =
+            render_key_explain(key, &resolved.provenance, &resolved.conflicts, &|scope| {
+                layer_origin(&resolved, scope)
+            });
+        // `[agent-config]` (SAC-M1) merges whole items, accumulates lists and
+        // gates repository values on consent, so the per-leaf history above
+        // cannot say which layer's command or rule is in effect; the
+        // section's own resolution can.
+        let agent_config = if key == "agent-config" || key.starts_with("agent-config.") {
+            let db = ah_local_db::Database::open_daemon_default().await.ok();
+            crate::agent_config_consent::resolve_with_store(
+                resolved.effective.layers(),
+                SessionPolicy::from_env(),
+                db.as_ref(),
+            )
+            .await
+            .explain(key)
+        } else {
+            None
+        };
+        match agent_config {
+            Some(text) => {
+                out.push_str(&text);
+                if !generic.starts_with("Configuration key '") {
+                    out.push('\n');
+                    out.push_str(&generic);
+                }
+            }
+            None => out.push_str(&generic),
+        }
         out.push('\n');
     }
     out.push_str(&render_configuration_sources(&resolved));
@@ -1161,6 +1185,19 @@ pub async fn explain_security(repo: Option<String>, config_file: Option<&str>) -
             &resolved.layer_errors,
             discovered.as_deref(),
         )
+    );
+    // `[agent-config]` (SAC-M1): its security-critical values merge and are
+    // consent-gated by the section's own resolver, from the store the
+    // `[branch]` hooks above use, so its block reports that resolution.
+    let agent_config = crate::agent_config_consent::resolve_with_store(
+        resolved.effective.layers(),
+        session,
+        db.as_ref(),
+    )
+    .await;
+    print!(
+        "{}",
+        crate::agent_config_consent::render_explain_security(&agent_config, db.is_some())
     );
     Ok(())
 }
