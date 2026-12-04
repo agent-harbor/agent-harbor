@@ -1,0 +1,49 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-url-handler"
+description = "The OS-registered handler of agent-harbor:// links: hands each link to `ah open`, and registers itself per user on Linux, macOS and Windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# Kept small on purpose (`specs/Handling-AH-URL-Scheme.md` § Packaging: a
+# small binary that starts fast): the link is decided and delivered by `ah
+# open`, which this runs; nothing of `ah-cli` is linked in.
+[dependencies]
+ah-process-output = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Launch Services: register the helper bundle and make it the scheme's
+# default handler (`register::macos`).
+core-foundation = { workspace = true }
+core-foundation-sys = { workspace = true }
+# The helper bundle receives a link as an Apple event, which the application
+# delegate's `application:openURLs:` hands over (`macos_events`).
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = [
+  "NSApplication",
+  "NSRunningApplication",
+] }
+objc2-foundation = { version = "0.3", features = [
+  "NSArray",
+  "NSString",
+  "NSURL",
+  "NSThread",
+] }
+
+[target.'cfg(windows)'.dependencies]
+# HKCU\Software\Classes\agent-harbor (`register::windows`) and the message box
+# of a notice (`notify`).
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_System_Registry",
+  "Win32_UI_WindowsAndMessaging",
+] }

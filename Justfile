@@ -1370,6 +1370,12 @@ test-rust-package-focused pkg *args: clean-ci-skipped-tests
 eval-semantic-index *args:
     cargo run -q -p ah-semantic-index --example evaluate -- --root "{{root-dir}}" "$@"
 
+[doc("Run M9i's end-to-end link test from the OS (xdg-mime, xdg-open, ah-url-handler, ah open) under Xvfb; builds ah-url-handler beside ah first")]
+[positional-arguments]
+test-url-handler-e2e *args: clean-ci-skipped-tests
+    cargo build -p ah-url-handler
+    "{{root-dir}}/scripts/xvfb-run-test.sh" "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single -E "binary(=url_handler_xdg_m9i)" '"$({{quote-args}})"
+
 [doc("Run the LU-M3 and LU-M6 attached-viewer tests (they need the attach-tui-seam feature)")]
 [positional-arguments]
 test-live-upgrades-viewer *args: clean-ci-skipped-tests
