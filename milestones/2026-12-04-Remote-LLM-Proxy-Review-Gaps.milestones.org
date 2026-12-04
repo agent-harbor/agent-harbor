@@ -1,0 +1,46 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: Remote LLM Proxy Review Gaps Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Nothing is started. Each milestone brings the remote proxy, the device relay or the daemon in line with a Remote-LLM-Proxy or Remote-Mode spec section; take them in any order, each beginning with its failing test.
+  :last_updated: 2026-12-04
+  :executive_summary: Planned: gaps between the remote LLM proxy and remote-mode specs and the code (RLPG-M1).
+  :current_milestone: RLPG-M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make the remote proxy, the device relay and the daemon meet what the Remote-LLM-Proxy and Remote-Mode specs state, where the two are apart.
+  :related_specs: [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]], [[file:../specs/Remote-Mode.md][Remote-Mode.md]]
+  :END:
+  Each milestone names the spec section that defines the behaviour; the
+  milestone says only what is built and how it is verified.
+
+* Milestones
+
+** RLPG-M1: A Goose or Qwen Code session moves only to an account the running agent can use
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Every move of a Goose or Qwen Code session to another account (runtime switch, =401= detour, operator-initiated switch, move off a removed account) considers only accounts of the session's Goose provider, or of its Qwen Code base URL; with none, the session is treated as having no permitted alternate ([[file:../specs/Remote-LLM-Proxy-Goose-Qwen-Copilot.md][Remote-LLM-Proxy-Goose-Qwen-Copilot.md]] § Selection and rollover, "An alternate fits the running agent").
+
+*** Verification
+    - test_name: a_qwen_session_switches_only_to_an_account_of_its_base_url
+      description: A Qwen Code session bound to a dashscope.aliyuncs.com account meets a 429; the pool holds a coding-intl.dashscope.aliyuncs.com account and a second dashscope.aliyuncs.com account. The session moves to the second dashscope account. Without it, the session waits out instead of moving to the coding-intl account. Control: two accounts of one endpoint switch as today.
+      status: pending
+    - test_name: a_goose_session_switches_only_to_an_account_of_its_provider
+      description: A Goose session launched on an OpenAI key meets a 429 with only an Anthropic Goose key as the other account; it is not moved to it. Control: a second OpenAI key is chosen.
+      status: pending
+
+*** Key Source Files
+    - crates/llm-api-proxy/src/remote/selection.rs - the alternate selection (=alternates_only=); nothing compares provider or endpoint today.
+    - crates/llm-api-proxy/src/remote/injection.rs - =endpoint_key_credential=, which presents each key on its own host only.
+
+*** Outstanding Tasks
+    - [ ] Write the two tests above first; both fail on today's code, which picks any active permitted account of the agent.
