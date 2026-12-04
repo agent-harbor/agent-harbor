@@ -231,7 +231,7 @@
    read. It does not create remedies by itself: each remedy kind is a later plan.
 
 *** Deliverables
-    - [ ] Tests first for the remedy record and its lifecycle (Remedies.md), without any remedy kind, including ranking out (=offered= back to =proposed= under the same id), dismissal from =in_progress= and =waiting_on_person=, and =waiting_on_person= failing on a cancelled or expired request.
+    - [ ] Tests first for the remedy record and its lifecycle (Remedies.md), without any remedy kind, including an action that defines its own verification and the =inconclusive= end it may reach (Remedies.md § Lifecycle, Verification), including ranking out (=offered= back to =proposed= under the same id), dismissal from =in_progress= and =waiting_on_person=, and =waiting_on_person= failing on a cancelled or expired request.
     - [ ] =near_limit= computed for the fleet: condition 4 of Remedies.md § Near the practical limit counts the remedies of every pool.
     - [ ] A remedy policy's admission reserves one unit and the option's highest cost to month end against its caps in one transaction per enabling scope (Remedies.md § Spend authority, Admission reserves), for the rental policy's =monthly-cap= and =max-executors=.
     - [ ] =GET= of the remedies for the popup, in the shape Fleet-Popup.md uses.
@@ -350,6 +350,7 @@
     - [ ] =fleet.away_spare= detection on the spare now (=S= and =I_away - W= without the peak cap), its clear reasons (=operator_returned=, =capacity_gone=, =disabled=; away work that fills the capacity does not clear it), restarts, and =GET /api/v1/fleet/away=.
     - [ ] Durable condition state: the open window's id and start, its starts and last clear, the morning report's issuance, and backlog-low's last start, last clear and re-arm, stored before the event that changes them and resumed after a restart.
     - [ ] =fleet.backlog_low= with its hysteresis and cooldown.
+    - [ ] The =operator.away_work= remedy's verification (Away-Hours.md § Lifecycle): =verified= only when, in the span after =done=, presence is known, the away hours reach =min-away-hours= and both =share_<r>= are below =clear-share=; a window that ends with the prerequisites unmet, or with the condition cleared only by the absolute =unused_<r>= test, ends =inconclusive=, and the remedy can be offered again after the next span.
     - [ ] Away work stops on =cleared=: every run started because the condition held (a binding's campaign or per-event run, a scheduled task or =schedule=-source binding gated on the away state) records its =away_window_id=, checks the window before each further item, starts none after =cleared= whatever the reason, and drains, pauses or continues by its =on-clear= (=drain= for a scheduled task) (Away-Hours.md § Stopping when the operator returns).
 
 *** Verification
@@ -364,6 +365,9 @@
       status: pending
     - test_name: test_scheduled_away_work_starts_nothing_after_the_operator_returns
       description: A scheduled task passes its first-step check in a window and starts one session per item from a queue of five; after the first, the operator returns (=operator_returned=). No further session starts, the running one drains. Control: a schedule with no away check runs all five. Same for a per-event binding's run.
+      status: pending
+    - test_name: test_fewer_away_hours_do_not_verify_the_away_work_remedy
+      description: A remedy =done=, then a span with half the away hours and the same unused share; the absolute =unused_<r>= test clears the condition, and the remedy ends =inconclusive=, not =verified=. A span whose presence data lapses ends =inconclusive= too. Control: a span with the same away hours and both shares below =clear-share= ends =verified=.
       status: pending
     - test_name: test_hub_restart_resumes_the_away_window
       description: A restart mid-window publishes no second =started=, keeps the window id and the start count, and one morning report follows the operator's return.
