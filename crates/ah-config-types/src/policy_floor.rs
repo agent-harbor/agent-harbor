@@ -567,10 +567,82 @@ macro_rules! security_critical_keys {
     };
 }
 
-/// The one accepted sandbox profile for a third-party grant: **named and
-/// versioned**. A generic `local`/`devcontainer`/`disabled` is not this profile, and
-/// neither is `…_v2`.
+/// The one accepted sandbox profile for a third-party grant's **session**: **named
+/// and versioned**. A generic `local`/`devcontainer`/`disabled` is not this profile,
+/// and neither is `…_v2`, which is the profile of an approved connector call's
+/// confinement only ([`THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE`]) and which no
+/// configuration selects.
 pub const THIRD_PARTY_SANDBOX_PROFILE: &str = "third_party_native_minimal_v1";
+
+/// The sandbox profile of the confinement of an approved department SaaS connector call
+/// of a third-party-grant session that binds a connector credential:
+/// `third_party_native_minimal_v2`, `_v1` plus the connector broker service's listener
+/// (TPWI § "The concrete third-party floor", Sandbox item, as amended by Department SaaS
+/// Connectors M8; `specs/Sandbox-Profiles.md` § "Named, versioned confinement
+/// profiles").
+///
+/// Not a configuration value: [`SecurityCriticalKey::SandboxProfile`]'s pin stays
+/// [`THIRD_PARTY_SANDBOX_PROFILE`], so a configured `_v2` is refused for a session.
+/// [`third_party_confinement_profile_floor`] is where this floor admits it, for the one
+/// confinement it belongs to. Byte-identical to
+/// `ah_sandbox::THIRD_PARTY_PROFILE_V2_NAME`; a test holds the two equal.
+pub const THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE: &str = "third_party_native_minimal_v2";
+
+/// Whose confinement a third-party-grant sandbox-profile check is about.
+///
+/// Mirrors `ah_sandbox::grant_router::ConfinementSubject`, which this crate cannot
+/// name in its public API without depending on `ah-sandbox`; a test sweeps both and
+/// holds their answers equal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ThirdPartyConfinement {
+    /// The third-party-grant session itself: agent, tools, connector MCP servers.
+    Session,
+    /// The confinement of one approved department SaaS connector call of such a session.
+    ApprovedConnectorCall {
+        /// The number of entries in the session's frozen binding list (TPWI rule 5).
+        frozen_binding_count: usize,
+    },
+}
+
+impl ThirdPartyConfinement {
+    /// The one sandbox profile the floor accepts for this confinement: `_v2` for an
+    /// approved call of a session whose frozen binding list is not empty, `_v1` for
+    /// everything else, the session itself included.
+    pub const fn required_sandbox_profile(self) -> &'static str {
+        match self {
+            Self::ApprovedConnectorCall {
+                frozen_binding_count,
+            } if frozen_binding_count > 0 => THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE,
+            Self::Session | Self::ApprovedConnectorCall { .. } => THIRD_PARTY_SANDBOX_PROFILE,
+        }
+    }
+}
+
+/// The third-party floor's sandbox-profile pin, per confinement.
+///
+/// The [`GrantFloor::Pin`] shape applied to [`ThirdPartyConfinement::required_sandbox_profile`]:
+/// an absent request takes the required profile, a byte-equal one stands, and any other
+/// spelling is refused with [`FloorRefusalKind::ThirdPartySandboxProfileRequired`]. So
+/// `_v2` is accepted only for an approved connector call's confinement, refused for a
+/// session, and `_v1` is refused for an approved call that needs `_v2` (such a call is
+/// never run under `_v1`: TPWI rule 7).
+pub fn third_party_confinement_profile_floor(
+    confinement: ThirdPartyConfinement,
+    requested: Option<&str>,
+) -> Result<&'static str, FloorRefusal> {
+    let required = confinement.required_sandbox_profile();
+    match requested {
+        None => Ok(required),
+        Some(requested) if requested == required => Ok(required),
+        Some(requested) => Err(FloorRefusal {
+            kind: FloorRefusalKind::ThirdPartySandboxProfileRequired,
+            key: SecurityCriticalKey::SandboxProfile,
+            requested: format!("`{requested}`"),
+            scope: None,
+            required: Some(format!("`{required}`")),
+        }),
+    }
+}
 
 /// The one accepted monitoring profile for a third-party grant.
 pub const THIRD_PARTY_MONITORING_PROFILE: &str = "third_party_no_store";
@@ -3355,7 +3427,10 @@ mod tests {
             // 4. case variants.
             "Third_Party_Native_Minimal_V1",
             "THIRD_PARTY_NATIVE_MINIMAL_V1",
-            // 5. the version dimension a versioned name adds.
+            // 5. the version dimension a versioned name adds. `_v2` stays refused
+            //    here after M8: this key is the SESSION's configured profile, and no
+            //    configuration selects `_v2`; the approved-call confinement is
+            //    `third_party_confinement_profile_floor`'s, tested below.
             "third_party_native_minimal_v2",
             "third_party_native_minimal_v10",
             // and the generic profiles the deliverable names explicitly.
@@ -5839,5 +5914,96 @@ tags = ["oss"]
             "intersection must not be quadratic: {:?}",
             started.elapsed()
         );
+    }
+
+    /// Department SaaS Connectors M8 (TPWI floor, Sandbox item; Sandbox-Profiles.md,
+    /// the M8 note): the floor accepts `third_party_native_minimal_v2` only for the
+    /// confinement of an approved connector call that binds a connector credential, and
+    /// keeps `_v1` for the session (and for an approved call that binds nothing). Each
+    /// confinement's own profile is its positive control; the other is refused, naming
+    /// the profile the confinement requires.
+    #[test]
+    fn t_the_floor_accepts_v2_only_for_an_approved_credential_binding_call() {
+        let session = ThirdPartyConfinement::Session;
+        let call = ThirdPartyConfinement::ApprovedConnectorCall {
+            frozen_binding_count: 1,
+        };
+        let unbound_call = ThirdPartyConfinement::ApprovedConnectorCall {
+            frozen_binding_count: 0,
+        };
+        for (confinement, required, other) in [
+            (
+                session,
+                THIRD_PARTY_SANDBOX_PROFILE,
+                THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE,
+            ),
+            (
+                unbound_call,
+                THIRD_PARTY_SANDBOX_PROFILE,
+                THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE,
+            ),
+            (
+                call,
+                THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE,
+                THIRD_PARTY_SANDBOX_PROFILE,
+            ),
+        ] {
+            assert_eq!(confinement.required_sandbox_profile(), required);
+            assert_eq!(
+                third_party_confinement_profile_floor(confinement, Some(required)),
+                Ok(required),
+                "{confinement:?}"
+            );
+            assert_eq!(
+                third_party_confinement_profile_floor(confinement, None),
+                Ok(required),
+                "{confinement:?}: an absent request takes the pin"
+            );
+            for bad in [
+                other,
+                "local",
+                "disabled",
+                "",
+                "third_party_native_minimal_v3",
+                "Third_Party_Native_Minimal_V2",
+            ] {
+                let refusal = third_party_confinement_profile_floor(confinement, Some(bad))
+                    .expect_err("a different profile must be refused");
+                assert_eq!(
+                    refusal.kind,
+                    FloorRefusalKind::ThirdPartySandboxProfileRequired,
+                    "{confinement:?} {bad:?}"
+                );
+                assert_eq!(refusal.required, Some(format!("`{required}`")));
+            }
+        }
+        // `_v1` itself is unchanged by M8.
+        assert_eq!(THIRD_PARTY_SANDBOX_PROFILE, "third_party_native_minimal_v1");
+        assert_eq!(
+            THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE,
+            "third_party_native_minimal_v2"
+        );
+    }
+
+    /// The configured `sandbox.profile` key is the session's and keeps refusing `_v2`
+    /// under a grant, whatever scope asks for it: configuration never selects `_v2`.
+    #[test]
+    fn t_a_configured_v2_is_refused_for_the_session_at_every_scope() {
+        for scope in [configured("system"), untrusted("repo"), user_input("flag")] {
+            let outcome = evaluate_key(
+                &KeyRequest::single(
+                    SecurityCriticalKey::SandboxProfile,
+                    scope.clone(),
+                    SecurityValue::text(THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE),
+                ),
+                SessionPolicy::THIRD_PARTY,
+            );
+            let refusal = outcome.refusal().unwrap_or_else(|| panic!("{scope:?}: must refuse"));
+            assert_eq!(
+                refusal.kind,
+                FloorRefusalKind::ThirdPartySandboxProfileRequired
+            );
+            assert_eq!(outcome.effective, None);
+        }
     }
 }

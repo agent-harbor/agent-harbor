@@ -2128,6 +2128,12 @@ that a first-party user approved (operator, 2026-11-28 (relayed by fm-mgr)).
    ([Sandbox-Profiles.md → Named, versioned confinement profiles](Sandbox-Profiles.md#named-versioned-confinement-profiles),
    approved with this subsection). In that confinement the connector's server
    receives `HTTPS_PROXY` and the table's CA as with the launcher broker.
+   ✓ The profile, its own conformance artifact and the router's rule are built
+   (M8 slice D, 2026-12-04): `ah_sandbox::grant_router::select_third_party_confinement`
+   selects `_v2` only for an approved call whose frozen binding list is not
+   empty, the gate matches `profile_name` exactly, and an approved call without
+   a passing `_v2` artifact is refused, never fallen back. ☐ No approved call
+   runs in a `_v2` confinement yet (slice I).
 6. **Approved calls.** For a session under a third-party grant, the
    approved-call executor binds through the service, and its approved calls
    are the only connector requests the session can cause. The REST server's

@@ -4302,6 +4302,36 @@
       description: Slice C end to end, through the ah binary and the real REST server under the standard preset. With AH_THIRD_PARTY_GRANT in the gateway's environment a read is refused naming rule 10 and a write is held by the server as a proposal; with the launcher's --session-trust-class third-party-no-store and no marker the read is refused the same way; no call under the grant reaches the stub connector's server
       status: passing
       negative_control: The same read through a gateway with neither the marker nor the flag (trusted-local) runs on the stub connector's server, and it is the only tools/call that server receives
+    - test_name: t_third_party_native_profile_v2_conformance_linux
+      file: crates/sandbox-third-party-profile/tests/t_third_party_native_profile_conformance_linux.rs
+      description: Slice D. The `third_party_native_minimal_v2` conformance suite on a real kernel (no mock; gated like the `_v1` suite, a skip is a failure under AH_REQUIRE_LANDLOCK_FIXTURE=1). Against one fixture with three loopback listeners, the probe's `confined-v2` role establishes `_v2` (the witness reports `third_party_native_minimal_v2`, Landlock allowed ports exactly the broker's and the connector listener's) and every `_v1` denial row holds with both ports granted, answering exactly as under `_v1`; the broker and connector ports pass Landlock (failing only at routing in the empty netns) while a third port is PermissionDenied; the unconfined baseline connects to all three. The measured result, signed as a `_v2` artifact (`profile_name` `third_party_native_minimal_v2`, version 2.0.0), admits the `_v2` selection the router's rule produces for an approved call, is refused (profile_name_mismatch) for the session's `_v1` selection, a `_v1` artifact is refused for the `_v2` selection, and a failing `_v2` artifact refuses the call even with a fallback executor configured (TPWI rule 7; Sandbox-Profiles.md, the M8 note)
+      status: passing 2026-12-04 (gpu-server-002, Landlock ABI 7, kernel 6.18.55; `AH_REQUIRE_LANDLOCK_FIXTURE=1 just test-rust-package sandbox-third-party-profile` 20/20, log d-profile-green.log); red before the connector grant (the connector port was PermissionDenied under `confined-v2`, log d-profile-red.log)
+      negative_control: The `_v1` control in the same test: the `confined` role on the same fixture refuses the connector listener's port with PermissionDenied while its broker port passes Landlock, and grants only the broker's port; `t_third_party_native_profile_conformance_linux` (the `_v1` suite) still passes unchanged
+    - test_name: a_v2_request_naming_the_broker_port_twice_is_refused_before_confinement
+      file: crates/sandbox-third-party-profile/src/lib.rs
+      description: Slice D. A `_v2` request whose connector listener port equals the broker's is refused (third_party_profile_connector_port_is_the_broker_port) before unshare, so no confinement granting one port is reported as `_v2`; `only_a_connector_listener_grant_makes_a_request_v2` pins that a request is `_v2` exactly when it grants the connector port
+      status: passing 2026-12-04 (d-profile-green.log)
+      negative_control: The same request with distinct ports reaches the next check (a missing scratch directory)
+    - test_name: an_approved_connector_call_that_binds_a_credential_selects_v2
+      file: crates/ah-sandbox/src/grant_router.rs
+      description: Slice D, the router's rule. `select_third_party_confinement` returns the `_v2` selection (version 2.0.0) for an approved connector call whose frozen binding list has 1 or more entries; `a_third_party_session_selects_v1_and_never_v2` pins `_v1` for the session and for an approved call with an empty list; `configuration_never_selects_v2` pins that the configured name does not resolve and a generic alias (even to 2.0.0) is refused against a `_v2` artifact (TPWI rule 7; Sandbox-Profiles.md, the M8 note)
+      status: passing 2026-12-04 (`just test-rust-package-focused ah-sandbox` 80/80, log d-sandbox-green.log)
+      negative_control: Red against a router that always selected `_v1` (log d-router-red.log: this test, `each_profile_is_admitted_only_by_its_own_artifact`, `a_v2_artifact_must_carry_the_v2_version` and `an_approved_call_without_a_passing_v2_artifact_is_refused_and_never_falls_back` failed)
+    - test_name: each_profile_is_admitted_only_by_its_own_artifact
+      file: crates/ah-sandbox/src/grant_router.rs
+      description: Slice D, gate condition 2. The 2x2 of {`_v1`, `_v2`} artifact by {session, approved-call} selection: each artifact admits its own profile's selection under a witness reporting that profile, and is refused for the other with profile_name_mismatch naming the selected profile
+      status: passing 2026-12-04 (`just test-rust-package-focused ah-sandbox` 80/80, log d-sandbox-green.log)
+      negative_control: The diagonal is the control of the off-diagonal refusals
+    - test_name: an_approved_call_without_a_passing_v2_artifact_is_refused_and_never_falls_back
+      file: crates/ah-sandbox/src/grant_router.rs
+      description: Slice D. With stronger executors configured, an approved call's `_v2` selection with no artifact, only a `_v1` artifact, or a failing `_v2` artifact is RoutingDecision::Refuse, never FallBack and never `_v1` (TPWI rule 7)
+      status: passing 2026-12-04 (`just test-rust-package-focused ah-sandbox` 80/80, log d-sandbox-green.log)
+      negative_control: A passing `_v2` artifact routes the call natively under a `_v2` witness, and the session's `_v1` selection with the same policy and no artifact falls back
+    - test_name: t_the_floor_accepts_v2_only_for_an_approved_credential_binding_call
+      file: crates/ah-config-types/src/policy_floor.rs
+      description: Slice D, the policy floor (TPWI floor, Sandbox item as amended by M8). `third_party_confinement_profile_floor` pins `_v1` for the session and for an approved call with no binding, and `_v2` for an approved call that binds a credential; the other profile, generic names and near-miss spellings are third_party_sandbox_profile_required. `t_a_configured_v2_is_refused_for_the_session_at_every_scope` pins that the configured `sandbox.profile` still refuses `_v2` at every scope; `the_floor_and_the_grant_router_choose_the_same_confinement_profile` (sandbox_profiles/tests.rs) holds the floor and the router to the same answer
+      status: passing 2026-12-04 (`just test-rust-package-focused ah-config-types` 430/430, log d-config-green.log)
+      negative_control: Each confinement's own profile is accepted, so the refusals are not a floor that refuses everything
 
 *** Spec Changes
     - spec: platform/specs/Third-Party-Web-Integration.md
@@ -4535,10 +4565,66 @@
         stays pending until B2, and the B1 tests are listed under their own
         names.
 
+    - Slice D (2026-12-04): `third_party_native_minimal_v2`, its own
+      conformance artifact and the grant router's rule for approved calls
+      (TPWI rule 7, decisions 4, 12 and 14; DSC item 5; Sandbox-Profiles.md
+      § Named, versioned confinement profiles, the M8 note).
+      - *Names.* `ah-sandbox::conformance` keeps `THIRD_PARTY_PROFILE_NAME`
+        and `THIRD_PARTY_PROFILE_VERSION` (`_v1`, `1.0.0`) unchanged and adds
+        `THIRD_PARTY_PROFILE_V2_NAME`, `THIRD_PARTY_PROFILE_V2_VERSION` and the
+        closed set `ThirdPartyProfile { MinimalV1, MinimalV2 }`. The policy
+        floor keeps `THIRD_PARTY_SANDBOX_PROFILE` (`_v1`, the pin of the
+        configured `sandbox.profile`, so a configured `_v2` is still refused
+        for a session) and adds `THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE`.
+        The configuration catalog (`sandbox_profiles.rs`, its
+        `THIRD_PARTY_PROFILE_VERSION` and `BUILTIN_PROFILES`) and
+        `ConfinementProfile` are unchanged: nothing in configuration selects
+        `_v2`.
+      - *`_v2`'s version is `2.0.0`* (an implied mechanic; the spec fixes
+        only `profile_name`). It keeps the version in step with the name's
+        major version, which is how `ConfinementProfile`'s wire form (the
+        unversioned `third_party_native_minimal` plus a version) tells the two
+        profiles apart.
+      - *Router rule.* `grant_router::select_third_party_confinement(ConfinementSubject)`
+        returns `_v2` only for `ApprovedConnectorCall { frozen_binding_count > 0 }`
+        and `_v1` for `Session` and for an approved call whose session binds
+        no connector credential (the rule grants `_v2` "only" to the
+        credential-binding case, and the service holds no table for the
+        other). The `_v2` selection, `ProfileSelection::ThirdPartyNativeMinimalV2`,
+        carries an `ApprovedConnectorCallSelection` with no public
+        constructor, so that function is its only producer. The gate matches
+        `profile_name` against the selected profile's name, so neither
+        version's artifact satisfies the other; a generic alias resolves to
+        `_v1`'s name whatever version it carries; the witness reports its
+        profile (`NativeRoutingWitness::profile`). `route_third_party_grant`
+        refuses a `_v2` selection whose gate fails instead of consulting the
+        fallback list (rule 7: refused before anything is sent, never run
+        elsewhere).
+      - *Policy floor.* `third_party_confinement_profile_floor(ThirdPartyConfinement, requested)`
+        is the `GrantFloor::Pin` shape per confinement: `_v2` for an approved
+        call with a non-empty frozen binding list, `_v1` otherwise; anything
+        else is `third_party_sandbox_profile_required`. A test in
+        `sandbox_profiles/tests.rs` holds the floor and the router to the same
+        answer (`ah-sandbox` cannot depend on the configuration crate).
+      - *Realization.* `ProfileRequest::connector_listener_tcp_port`
+        (`with_connector_listener_tcp_port`) grants one more `CONNECT_TCP`
+        port in the same Landlock rule and makes the request `_v2`
+        (`ProfileRequest::profile`, reported back by
+        `ThirdPartyConfinement::profile`); a `_v1` request grants what it did
+        before. A connector port equal to the broker's is refused before any
+        irreversible step (`third_party_profile_connector_port_is_the_broker_port`).
+        The conformance probe gained the `confined-v2` role and
+        `--connector-port`, which every role probes, so a `_v1` run on the same
+        fixture is the control.
+      - *What it does not do.* No caller selects or applies `_v2` yet: the
+        approved-call executor's use of it is slice I, and a launcher's
+        application of any profile is SBP-M10's.
+
 *** Outstanding Tasks
     - [X] Slice A: the F3 launch refusal counts `[[executor_credentials]]`, so an executor-only connector (`quickbooks-accounting`) is refused under a third-party grant on every launch path (Implementation Details). Done 2026-11-29. This fixes `issues/2026-11-27-a-third-party-session-launches-a-connector-that-declares-only-executor-credentials.org`, whose file is deleted with the fix (metacraft-dev-guidelines recording-issues policy: closing an issue is deleting its file); the regression test it asked for beside `a_third_party_no_store_session_follows_the_decided_broker_rule` is `an_executor_only_connector_is_refused_in_a_third_party_no_store_session` (Verification).
     - [X] Slice C: under a third-party grant the connector tool gateway never runs a connector call unattended: a read-tier call is refused naming rule 10 (a held read cannot run yet) and a write-gated call is held (Implementation Details, Verification). Done 2026-11-29.
     - [X] Slice B1: the remote REST hand-off and `ah agent start` against a server deliver the Extension selection as the target's `extras` or refuse the task; under a third-party grant the remote REST hand-off and `ah agent start` against a server, with or without `--executor`, refuse before anything is sent (D2; the `--executor` refusal corrected 2026-12-02, Implementation Details); a bundle over 1 MiB is refused (D4) (Implementation Details, Verification). Done 2026-12-02 (independent review: with the hand-off module's grant refusal, cap and delivery reverted, all six B1 integration tests fail; restored, they pass). Deliverable 3 stays open until slice B2 (hosted placement, D3) is done.
+    - [X] Slice D: `third_party_native_minimal_v2` (the connector listener's port beside the provider broker's), its own conformance probe and artifact, the grant router's rule selecting it only for an approved connector call of a session whose frozen binding list is not empty (refused, never fallen back, without a passing `_v2` artifact), and the policy floor's per-confinement pin (Implementation Details, Verification). Done 2026-12-04 (independent review: with `select_third_party_confinement` forced to `_v1`, four router tests fail; with the connector port's Landlock grant removed, `t_third_party_native_profile_v2_conformance_linux` fails under AH_REQUIRE_LANDLOCK_FIXTURE=1 because the connector port is PermissionDenied; restored, sandbox-third-party-profile 20/20, ah-sandbox 80/80 and ah-config-types 430/430 pass). No approved call runs under it until slice I.
     - [ ] Server half of rule 10: when `POST /api/v1/proposals` gains policy settlement (`proposal_executed`, DSC § "What each effect does to a connector call"), it must settle no call of a session under a third-party grant, deciding the grant from its own record of the session (DSC M8 item 3, decision D6, not built), never from the gateway; and when held reads become executable, the gateway holds a read under the grant instead of refusing it.
 
 ** M9: Gated-Executor Manifest and Wrapped Upstream stdio MCP
