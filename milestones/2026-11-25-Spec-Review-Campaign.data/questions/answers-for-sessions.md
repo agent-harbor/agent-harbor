@@ -2832,3 +2832,24 @@ Invalidation.md` (a loss-class row for a set in-flight word), the shim, the fina
 - Decision: the operator's approval (Q-1011's rule); the Proposed marker becomes "Approved — Zahary Karadjov,
   2026-12-04".
 - Applies to: the reprobuild-pm RunQuota spec changed by `84f7cf69` (the first-run memory cap).
+
+### Q-1337 — the AHR is the notification queue's durable log (2026-12-04)
+
+- Decision: every notification event is recorded in the session's AHR; the SQLite queue is an index rebuilt from it;
+  a cursor past the tail is refused with a distinct error.
+- Applies to: the agent-harbor notification-queue spec named in `Q-1337.md` (inbox `d122/Q-d122-2`), the AHR event
+  catalogue, and the queue's rebuild path and test.
+
+### Q-1001 — commit 528058d0 is kept and approved (2026-12-04)
+
+- Decision: the operator's approval (Q-1011's rule); the Proposed marker becomes "Approved — Zahary Karadjov,
+  2026-12-04".
+- Applies to: the reprobuild-pm spec changed by `528058d0` (`repro store materialize` refuses a destination inside its
+  source).
+
+### Q-1008 — imported passkeys sign under a hub signing lease (2026-12-04)
+
+- Decision: one holder at a time with a short expiry and a fencing number; the counter is read and returned under the
+  lease; a zero counter is allowed per provider where a probe shows the relying party accepts it.
+- Applies to: agent-harbor `specs/Passkey-Credential-Importer.md` § Use: unattended sign-in (Counter), the hub's
+  lease API, and a two-device counter test.

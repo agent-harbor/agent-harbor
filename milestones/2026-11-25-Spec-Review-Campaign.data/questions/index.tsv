@@ -396,14 +396,14 @@ Q-997	platform	contracts PA §6.7(e); Schedule B §8	How is a refund on a Resold
 Q-998	platform	todo F4 (metering retention); DPA §9.2; Schedule L §3	How long may raw metering events outlive the DPA's 90-day deletion?	open	needs-operator		
 Q-999	reprobuild-pm (RunQuota)	reprobuild-pm f1ecc285; spec/RunQuota-Host-Configuration.md	Proposed commit f1ecc285: a host-scope runquotad holds a lifetime lock. Keep, change or revert?	open	needs-operator		
 Q-1000	reprobuild-pm (RunQuota)	reprobuild-pm 84f7cf69; spec/RunQuota-Memory-Caps.md	Proposed commit 84f7cf69: the first-run memory cap leaves other classes' unheld reservations. Keep, change or revert?	answered	needs-operator	2026-12-04	2026-12-04
-Q-1001	reprobuild-pm	reprobuild-pm 528058d0; spec/CLI/store/materialize.md	Proposed commit 528058d0: `repro store materialize` refuses a destination inside its source. Keep, change or revert?	open	needs-operator		
+Q-1001	reprobuild-pm	reprobuild-pm 528058d0; spec/CLI/store/materialize.md	Proposed commit 528058d0: `repro store materialize` refuses a destination inside its source. Keep, change or revert?	answered	needs-operator	2026-12-04	2026-12-04
 Q-1002	agent-harbor (voice)	specs/Voice-Channel.md § Manager Thinking Assistant Contract	How long may a voice finding wait before the user hears it?	handed-over	judgment		
 Q-1003	agent-harbor (voice)	specs/Voice-Channel.md § Live Responder Prompt Contract; PoC/voice-mode/conductor-design.md § Screen context	May the voice talker answer about the screen from the previous reading?	handed-over	judgment		
 Q-1004	agent-harbor (voice)	specs/Voice-Channel.md § The Prepared Call, § Live Responder Prompt Contract	How is the live responder's 4000-token context split between brief, screen and call?	handed-over	judgment		
 Q-1005	agent-harbor (Fleet-Balance)	specs/Fleet-Balance/Away-Hours.md § Detection; Operator-Capacity.md § Presence	Does an operator who works during their quiet hours end the away window?	handed-over	judgment		
 Q-1006	agent-harbor (Fleet-Balance)	specs/Fleet-Balance/Remedies.md § Near the practical limit; Operator-Capacity.md § Privacy and consent	May the hub learn whether the operator put in a full load, to compute `near-practical-limit`?	handed-over	judgment		
 Q-1007	agent-harbor (Fleet-Balance)	specs/Hub-Trust.md § Executors without a TEE; Fleet-Balance/Compute-Remedies.md § Attestation	What does a daemon verify and sign for a managed executor without a TEE?	handed-over	judgment		
-Q-1008	agent-harbor	specs/Passkey-Credential-Importer.md § Use: unattended sign-in (Counter)	How are a shared passkey's signature counter updates ordered across devices?	open	needs-operator		
+Q-1008	agent-harbor	specs/Passkey-Credential-Importer.md § Use: unattended sign-in (Counter)	How are a shared passkey's signature counter updates ordered across devices?	answered	needs-operator	2026-12-04	2026-12-04
 Q-1009	codetracer-pm	MCR-Linux-Instruction0.md §3.7, §3.8 (XW-3, XO-3)	Is a read-only or private mapping of a file another process writes refused, or recorded as the bytes at finalize?	dropped	decided-by Q-945		
 Q-936a	reprobuild-pm	spec/Unified-Locking-And-Hooks.md; Q-936	When teams use different remotes for one repository, how is the lock identity resolved and checked?	answered	needs-operator	2026-11-30	2026-11-30
 Q-936b	reprobuild-pm	spec/Unified-Locking-And-Hooks.md; Q-936	Is a push to a remote the team metadata does not describe gated for sibling publication?	answered	needs-operator	2026-11-30	2026-11-30
@@ -640,7 +640,7 @@ Q-1333	agent-harbor, platform	inbox/d120.md d120-Q5	what does an explicitly requ
 Q-1334	agent-harbor, platform	inbox/d120.md d120-Q6	must a security-relevant vault audit row commit with the vault write?	answered	needs-operator	2026-12-04	2026-12-04
 Q-1335	agent-harbor, platform	inbox/d120.md d120-Q7	how does a newly provisioned single-owner enterprise reach the owners SSO enforcement needs?	answered	needs-operator	2026-12-04	2026-12-04
 Q-1336	agent-harbor, platform	inbox/d121.md Q-d121-1	What must a `background_allowed` third-party grant name so that a background session can actually run in v0?	answered	needs-operator	2026-12-04	2026-12-04
-Q-1337	agent-harbor	inbox/d122.md Q-d122-2	How long does a session's notification queue keep its events, and what does a reader's cursor mean after a restore?	open	needs-operator	2026-12-04	
+Q-1337	agent-harbor	inbox/d122.md Q-d122-2	How long does a session's notification queue keep its events, and what does a reader's cursor mean after a restore?	answered	needs-operator	2026-12-04	2026-12-04
 Q-1338	agent-harbor	inbox/d122.md Q-d122-3	May a design review that could not render the artifact end the refinement loop?	answered	needs-operator	2026-12-04	2026-12-04
 Q-1339	agent-harbor, platform	inbox/d123.md Q-d123-1	How do the executor gateway and the badge service stop depending on the planner folding away the tenant floor?	answered	needs-operator	2026-12-04	2026-12-04
 Q-1340	agent-harbor, platform	inbox/d123.md Q-d123-2	Does a hosted PostgreSQL database get a rollback contract and a test of its own?	answered	needs-operator	2026-12-04	2026-12-04

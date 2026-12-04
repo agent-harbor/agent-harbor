@@ -416,3 +416,6 @@ turns the new files into review bundles afterwards.
 - 2026-12-04 — Q-1339: the executor gateway and badge service roles get EXECUTE on the tenant read accessors only.
 - 2026-12-04 — Q-1340: hosted PostgreSQL gets a pg_dump corpus and a three-release rollback test (reverses the 2026-10-25 exclusion).
 - 2026-12-04 — Q-1000: commit 84f7cf69 is kept, approved by the operator.
+- 2026-12-04 — Q-1337: the session's AHR is the notification queue's durable log; the SQLite queue is rebuilt from it.
+- 2026-12-04 — Q-1001: commit 528058d0 is kept, approved by the operator.
+- 2026-12-04 — Q-1008: imported passkeys sign under a hub signing lease (one holder, fencing number), so counters never regress.
