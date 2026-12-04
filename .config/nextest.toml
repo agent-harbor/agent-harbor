@@ -3201,3 +3201,15 @@ slow-timeout = { period = "120s", terminate-after = 1, grace-period = "10s" }
 [[profile.default.overrides]]
 filter = 'binary(=granted_intent_reaches_viewer_m9h)'
 slow-timeout = { period = "120s", terminate-after = 4 }
+
+# ── the hub against the real call engine (VCP-M1b) ────────────────────────
+# `vcp_m1b_engine_bridge_against_the_conductor` starts the voice prototypes'
+# conductor as a process (its Python, its cascade talker on local stubs), waits
+# for it to prepare a call while it rings, then answers and hangs up
+# (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org, VCP-M1b). The
+# conductor's start and the opening it makes take longer than the default 60 s
+# on a loaded host; 240 s holds them. The test is ignored by default (it needs
+# the conductor's venv), so this budget applies only when it is asked for.
+[[profile.default.overrides]]
+filter = 'package(=ah-rest-server) & binary(=voice_engine_conductor)'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
