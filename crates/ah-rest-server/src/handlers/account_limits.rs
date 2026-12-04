@@ -62,9 +62,10 @@
 //! own refresh (and `refresh_pushed`) and sync events merged in. A server
 //! without a relay is the hub: it serves its own store, marked `hub`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ah_account_limits::{
@@ -1689,9 +1690,15 @@ pub async fn account_limits_events(
     // Subscribe before the snapshot is read, so that a write committed while
     // it is read is announced afterwards rather than lost.
     let receiver = state.db.watch_account_limit_changes();
-    let accounts = read_accounts_from_store(&state, &org_id).await?;
+    // The snapshot is read fresh, as before: the credential registry (a file,
+    // not the database) changes without a notice, so a read another stream
+    // made earlier may predate it. The read is kept for the refreshes that
+    // follow ([`SharedStoreReads::read_fresh`]).
+    let wanted = state.db.account_limit_changes().generation();
+    let shared = SharedStoreReads::of(&state.db).read_fresh(&state, &org_id).await?;
+    let accounts: &BTreeMap<String, AccountRows> = &shared;
     let now = now_ms();
-    let mut list = list_view(&accounts, &query, now);
+    let mut list = list_view(accounts, &query, now);
     mark_refreshing(&state, &org_id, &mut list.accounts);
     list.sync_status = sync_status_of(&state, &org_id);
     list.view = Some(own_store_view);
@@ -1710,7 +1717,8 @@ pub async fn account_limits_events(
         receiver,
         refresh_events,
         sync_events,
-        sent: Sent::of(&accounts),
+        sent: Sent::of(accounts),
+        wanted,
         pending: VecDeque::new(),
     };
     let updates = futures::stream::unfold(feed, |mut feed| async move {
@@ -2313,6 +2321,85 @@ fn facts_version(rows: &AccountRows) -> Vec<FactsVersion> {
         .collect()
 }
 
+/// The account-limits streams' reads of the store, shared: one read of an
+/// organization's accounts per change, however many streams serve it.
+///
+/// Every `GET /api/v1/account-limits/events` stream used to re-read the
+/// whole store ([`read_accounts_from_store`]: six statements and the
+/// credential registry) on every change notice, inside its own poll, so one
+/// write cost as many reads as there were open streams; a daemon serving its
+/// wrappers' streams held a worker for 134 ms at the median per stream and
+/// change (issue
+/// `2026-12-03-daemon-cpu-the-queue-watch-scans-the-whole-queue-and-every-account-limits-stream-rereads-the-store`).
+///
+/// A read is tagged with the change generation taken just before it began
+/// ([`ah_local_db::AccountLimitChanges::generation`]): it sees every write
+/// whose notice is numbered at or below the tag, since a notice is sent after
+/// its write commits. A stream that must have read up to notice `n` reuses
+/// the organization's last read when its tag is `n` or more, and otherwise
+/// reads again behind the organization's lock, so the streams woken by one
+/// notice wait for the first one's read and share it. One read per
+/// organization is kept; a stream holds its `Arc` while it diffs.
+#[derive(Default)]
+pub struct SharedStoreReads {
+    orgs: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<SharedRead>>>>>,
+    /// Reads of the store made, for the tests that count them.
+    reads: std::sync::atomic::AtomicU64,
+}
+
+struct SharedRead {
+    generation: u64,
+    accounts: Arc<BTreeMap<String, AccountRows>>,
+}
+
+impl SharedStoreReads {
+    /// The shared reads of `db`'s streams.
+    pub fn of(db: &ah_local_db::Database) -> Arc<Self> {
+        db.extension::<Self>()
+    }
+
+    /// How many reads of the store the streams made (tests: one per change).
+    pub fn store_reads(&self) -> u64 {
+        self.reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// `org_id`'s accounts, from a read that begins now, kept as the
+    /// organization's last read.
+    async fn read_fresh(
+        &self,
+        state: &AppState,
+        org_id: &str,
+    ) -> ServerResult<Arc<BTreeMap<String, AccountRows>>> {
+        self.read(state, org_id, u64::MAX).await
+    }
+
+    /// `org_id`'s accounts, from a read that began after notice `wanted`
+    /// (`u64::MAX`: a read that begins now).
+    async fn read(
+        &self,
+        state: &AppState,
+        org_id: &str,
+        wanted: u64,
+    ) -> ServerResult<Arc<BTreeMap<String, AccountRows>>> {
+        let slot = {
+            let mut orgs = self.orgs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(orgs.entry(org_id.to_string()).or_default())
+        };
+        let mut last = slot.lock().await;
+        if let Some(read) = last.as_ref().filter(|read| read.generation >= wanted) {
+            return Ok(Arc::clone(&read.accounts));
+        }
+        let generation = state.db.account_limit_changes().generation();
+        let accounts = Arc::new(read_accounts_from_store(state, org_id).await?);
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *last = Some(SharedRead {
+            generation,
+            accounts: Arc::clone(&accounts),
+        });
+        Ok(accounts)
+    }
+}
+
 struct Feed {
     state: AppState,
     org_id: String,
@@ -2325,6 +2412,10 @@ struct Feed {
     /// or once the channel closed.
     sync_events: Option<Receiver<ah_rest_api_contract::AccountLimitsSyncStatus>>,
     sent: Sent,
+    /// The number of the newest change notice this stream must have read
+    /// ([`ah_local_db::AccountLimitChange::seq`]): its next refresh reads, or
+    /// reuses, a read that began after that notice.
+    wanted: u64,
     pending: VecDeque<Event>,
 }
 
@@ -2386,21 +2477,32 @@ impl Feed {
             };
             match change {
                 Ok(change) if !self.concerns_this_org(&change) => continue,
+                Ok(change) => self.wanted = self.wanted.max(change.seq),
                 // A lagged subscriber skipped notifications that all ask for
-                // the same re-read.
-                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                // the same re-read; the newest one sent covers them.
+                Err(RecvError::Lagged(_)) => self.wanted = self.newest_notice(),
                 Err(RecvError::Closed) => return None,
             }
             // Coalesce whatever else is already queued into one re-read.
             loop {
                 match self.receiver.try_recv() {
-                    Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+                    Ok(change) => {
+                        if self.concerns_this_org(&change) {
+                            self.wanted = self.wanted.max(change.seq);
+                        }
+                    }
+                    Err(TryRecvError::Lagged(_)) => self.wanted = self.newest_notice(),
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Closed) => return None,
                 }
             }
             self.refresh().await;
         }
+    }
+
+    /// The number of the newest notice sent, for a stream that lost some.
+    fn newest_notice(&self) -> u64 {
+        self.wanted.max(self.state.db.account_limit_changes().generation())
     }
 
     fn concerns_this_org(&self, change: &AccountLimitChange) -> bool {
@@ -2410,8 +2512,13 @@ impl Feed {
     /// Re-read the organization's rows and queue an event for each window
     /// and each account's facts that differ from what was last sent.
     async fn refresh(&mut self) {
-        let accounts = match read_accounts_from_store(&self.state, &self.org_id).await {
-            Ok(accounts) => accounts,
+        // One read per change for every stream of the organization
+        // ([`SharedStoreReads`]); each stream diffs it against what it sent.
+        let shared = match SharedStoreReads::of(&self.state.db)
+            .read(&self.state, &self.org_id, self.wanted)
+            .await
+        {
+            Ok(shared) => shared,
             Err(error) => {
                 // The next notification retries; what was sent stays the
                 // baseline.
@@ -2419,9 +2526,10 @@ impl Feed {
                 return;
             }
         };
+        let accounts: &BTreeMap<String, AccountRows> = &shared;
         let now = now_ms();
-        let current = Sent::of(&accounts);
-        for (account_id, rows) in &accounts {
+        let current = Sent::of(accounts);
+        for (account_id, rows) in accounts {
             if !matches_filters(&self.query, rows) {
                 continue;
             }

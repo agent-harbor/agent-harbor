@@ -220,6 +220,14 @@
       ],
       "items": "sessions",
       "negatable": true
+    },
+    {
+      "key": "sort",
+      "description": "Order other than the default ranking: recent",
+      "value": "enumeration",
+      "values": [{ "value": "recent", "description": "Most recently updated first" }],
+      "items": "all",
+      "negatable": false
     }
   ]
 }

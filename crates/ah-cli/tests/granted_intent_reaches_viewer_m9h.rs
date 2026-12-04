@@ -59,6 +59,7 @@ const PANEL: &str = "intent-panel-any:panel";
 const READY: &str = "INTENT_PANEL_READY";
 
 /// A session the viewer shows instead, after the first case.
+const ACCOUNT: &str = "claude:work";
 const ELSEWHERE: &str = "ElsewhereM9h";
 
 /// The plugin host cold start, the daemon's launch and the hub's first start
@@ -480,6 +481,18 @@ fn click(session: &str) -> Value {
     })
 }
 
+/// The panel's click that asks for an account switch of `session` to `to`
+/// (`specs/Intents.md` § Switch a session's account).
+fn switch_click(session: &str, to: &str) -> Value {
+    json!({
+        "contributionId": PANEL,
+        "surface": "web",
+        "type": "action",
+        "name": "run",
+        "value": { "url": format!("agent-harbor://account/switch?session={session}&to={to}") },
+    })
+}
+
 /// Installs the fixture Extension on the hub through the one install path,
 /// approving every part it requests.
 async fn install_fixture(hub: &Hub, registry: &Path, log: &mut TestLog) -> Result<Value> {
@@ -785,6 +798,101 @@ async fn a_granted_intent_about_a_session_another_daemon_runs_reaches_the_viewer
         intents.try_recv().is_err(),
         "a revoked grant delivers no intent to the viewer; {}",
         log.context()
+    );
+
+    // Case 4 (M9e, delivery to a viewer): two viewers show the session, and an
+    // account switch reaches the one focused most recently, with its account
+    // (`specs/Intents.md` § Delivery). The revoke above covered only the popup
+    // grant, so the switch is still granted.
+    let third = ah_cli::dashboard_lease::register_viewer(&host.daemon_socket(), &session_id)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let mut third_intents = third.take_intents().context("the third viewer's intent channel")?;
+    third.report_focus().await.map_err(anyhow::Error::msg)?;
+    let ok = frame_marker(r#"data-ok="true""#);
+    let oks = seen.matches(&ok).count();
+    let (status, body) = hub_request(
+        &hub,
+        reqwest::Method::POST,
+        "/api/v1/plugin/events",
+        Some(&switch_click(&session_id, ACCOUNT)),
+    )
+    .await?;
+    log.record(format!(
+        "switch {session_id} with two viewers -> {status} {body}"
+    ));
+    ensure!(status.is_success(), "the switch click: {body}");
+    ensure!(
+        read_until_count(
+            &mut frames,
+            &mut seen,
+            &ok,
+            oks + 1,
+            Duration::from_secs(60)
+        )
+        .await,
+        "the switch must be delivered; frames seen: {}; {}",
+        tail(&seen),
+        log.context()
+    );
+    let switched = tokio::time::timeout(Duration::from_secs(20), third_intents.recv())
+        .await
+        .context("the most recently focused viewer receives the switch in time")?
+        .context("the third viewer's intent channel closed")?;
+    ensure!(
+        switched
+            == ViewerIntent::SwitchAccount {
+                to: Some(ACCOUNT.to_string())
+            },
+        "the most recently focused viewer receives the switch to {ACCOUNT}, not {switched:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    ensure!(
+        intents.try_recv().is_err() && other_intents.try_recv().is_err(),
+        "the switch reaches no other viewer; {}",
+        log.context()
+    );
+
+    // Case 5: the most recently focused viewer exits. It leaves the registry, so
+    // the same switch reaches the viewer that still shows the session.
+    drop(third_intents);
+    drop(third);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let oks = seen.matches(&ok).count();
+    let (status, body) = hub_request(
+        &hub,
+        reqwest::Method::POST,
+        "/api/v1/plugin/events",
+        Some(&switch_click(&session_id, ACCOUNT)),
+    )
+    .await?;
+    log.record(format!(
+        "switch {session_id} after the viewer exited -> {status} {body}"
+    ));
+    ensure!(status.is_success(), "the switch click: {body}");
+    ensure!(
+        read_until_count(
+            &mut frames,
+            &mut seen,
+            &ok,
+            oks + 1,
+            Duration::from_secs(60)
+        )
+        .await,
+        "the switch must be delivered to the remaining viewer; frames seen: {}; {}",
+        tail(&seen),
+        log.context()
+    );
+    let remaining = tokio::time::timeout(Duration::from_secs(20), intents.recv())
+        .await
+        .context("the remaining viewer receives the switch in time")?
+        .context("the viewer's intent channel closed")?;
+    ensure!(
+        remaining
+            == ViewerIntent::SwitchAccount {
+                to: Some(ACCOUNT.to_string())
+            },
+        "the remaining viewer receives the switch, not {remaining:?}"
     );
 
     Ok(())
