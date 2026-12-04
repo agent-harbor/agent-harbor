@@ -1810,6 +1810,7 @@ Task spawners register context files by passing a `taskContextFiles` array on th
 #### Path-traversal safety
 
 - The handlers **never treat the URL `{name}` as a path**. They look up the absolute path through the registered/auto-discovered list, so a name segment can never escape the workspace.
+- A registered `path` is confined to the task's `<workspace>/.ah/` on every deployment, symbolic links resolved, at registration and again on every route ([REST-Service/API.md §Task Context Files](REST-Service/API.md#task-context-files)). The name check above protects the URL; this one protects the registered target.
 - `name` is constrained to `^[a-z0-9][a-z0-9-]{0,62}$`. Names with uppercase letters, dots, slashes, or `..` are rejected with HTTP 400 before any filesystem call.
 - `editable: false` entries refuse `PUT`. `appendOnly` entries refuse full `PUT` and only accept the dedicated `POST .../append` endpoint.
 
