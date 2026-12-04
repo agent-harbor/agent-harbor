@@ -1303,7 +1303,7 @@
     - test_name: delivery to a viewer
       file: daemon and =ah-tui= tests with two real viewers of different sessions
       description: A popup intent for one session opens that popup in the viewer of that session only; an account switch opens Switch Account's confirmation with =to= preselected; a viewer that exited is not delivered to.
-      status: pending
+      status: passing (2026-12-04, arch, on status-bar-m9e-item1-tests: =granted_intent_reaches_viewer_m9h= 1/1 against a real daemon process and real viewers: a popup reaches the viewer of its session only (case 1), with two viewers on the session the most recently focused takes the popup and the account switch (cases 1b and 4, =to= = =claude:work=), a viewer that exited is dropped and the switch reaches the remaining one (case 5); without the =account.switch= grant the switch case fails. ah-tui =account_switch_picker= 11/11: the delivered switch opens Switch Account's confirmation with =to= preselected, nothing sent before Confirm, an unknown account opens the list. Negative control: =ah-server= =dashboards::a_viewer_is_admitted_only_as_the_users_attested_unsandboxed_client=.)
       vacuity_guard: The other viewer's screen is asserted unchanged.
       negative_control: A registration naming another uid is refused.
     - test_name: the fallback and the confirmations
