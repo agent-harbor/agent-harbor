@@ -1087,10 +1087,21 @@ Content-Type: application/json
 [Communication-Channels.md §Channel Symmetry](Communication-Channels.md#channel-symmetry);
 a task with no recorded origin and a request without `origin` is `400`.
 
-☐ `sessionId` is required (operator, 2026-11-27; proposed, not built): every feedback request
+✓ `sessionId` is required (operator, 2026-11-27): every feedback request
 names the session that asks it, so an async request is an inbox item of that session, and
-a request without it is refused with `400`. The TypeScript and Python wrappers take the
-session id, and their callers pass the session they run in.
+a request without it is refused with `400`. The TypeScript and Python wrappers send the
+session they are given, else `AH_SESSION_ID`, and with neither refuse before calling the
+server.
+
+☐ Two requests are raised by the server itself rather than sent to this endpoint
+(proposed, ah-manager-questions q6):
+
+- A request mirrored from a task handed off to another server names the session that
+  handed the task off. The agent that asked runs on the other server; here the hand-off
+  session stands for it, and the answer still reaches the agent through the relay.
+- A human-response wait's request ([Graph-Workflows.md](Graph-Workflows.md)) names no
+  session, because whoever starts a wait may run in none (a workflow node, an `ah exec`
+  script). It is not an inbox item of any session.
 
 ### 2. Upload content files (optional, remote agents)
 
