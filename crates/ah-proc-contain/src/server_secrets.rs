@@ -428,7 +428,9 @@ pub const ALLOWED_SECRET_LOOKING_AH_VARS: &[(&str, &str)] = &[(
 
 /// The variables, other than `AH_*` ones, that a child running repository
 /// code receives ([`allow_list_std`]): what `ah` and `git` need to run,
-/// find their configuration and write in the right locale.
+/// find their configuration and write in the right locale and time zone.
+/// `LOCALE_ARCHIVE` and `TZDIR` are where a Nix-built program finds its
+/// locales and time zones (the hub's unit sets both).
 pub const ALLOWED_CHILD_ENV_VARS: &[&str] = &[
     "PATH",
     "HOME",
@@ -439,6 +441,8 @@ pub const ALLOWED_CHILD_ENV_VARS: &[&str] = &[
     "LANG",
     "LANGUAGE",
     "TZ",
+    "LOCALE_ARCHIVE",
+    "TZDIR",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
     "XDG_STATE_HOME",
@@ -500,6 +504,28 @@ pub fn allow_list_std(command: &mut std::process::Command) {
             command.env_remove(name);
         }
     }
+}
+
+/// [`allow_list_std`]'s removals and [`scrub_std`]'s, as a list of names, for a
+/// launcher that builds its own command from a configuration's removals (the
+/// Manager's ACP agent: `ah_agents`' `AcpHostConfig::env_remove`). It lists
+/// every variable this process has now that [`child_env_allowed`] refuses (a
+/// name that is not UTF-8 too) and every server secret
+/// ([`server_secret_names`]), so the scrub still holds where
+/// [`take_at_server_start`] left the secrets in place. Like [`allow_list_std`],
+/// it reads the environment as it is now: take the list right before the
+/// launch.
+pub fn allow_list_removals() -> Vec<OsString> {
+    let mut names: Vec<OsString> = std::env::vars_os()
+        .map(|(name, _)| name)
+        .filter(|name| !child_env_allowed(name))
+        .collect();
+    for name in server_secret_names() {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 /// A test's own switch, which guards nothing of a server's: a name with the
@@ -844,6 +870,10 @@ mod tests {
             "HOME",
             "LANG",
             "LC_ALL",
+            "LOCALE_ARCHIVE",
+            "TZDIR",
+            "XDG_RUNTIME_DIR",
+            "RUST_LOG",
             "GIT_AUTHOR_NAME",
             "GIT_COMMITTER_EMAIL",
             "AH_HOME",
