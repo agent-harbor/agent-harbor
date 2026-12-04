@@ -175,6 +175,12 @@ variable overrides it. A production database reaches each new schema by
 forward migrations only
 ([Database-Promotion-Gates.md § The flatten](Database-Promotion-Gates.md#the-flatten)).
 
+The local stores of a released build are production databases too, once a
+production release of their lineage has shipped (DBISO-AREQ21). That release
+lists the SQLite genesis in `production_geneses.toml`, no flatten can retire a
+listed genesis, and so no later build classifies such a store `retired` or
+resets it: it reaches each new schema by forward migrations only.
+
 ## Repair
 
 Serves: DBISO-AREQ5, DBISO-AREQ12, DBISO-AREQ13.
