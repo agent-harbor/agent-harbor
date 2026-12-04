@@ -127,8 +127,8 @@ is lost or hidden:
   command, which receives it in the daemon handshake (the daemon then records
   it as shown in `ah_store_imports`). `ah health` reports the reset for as
   long as it is the store's newest import, with the path, the reason, the
-  quarantine and the counts: `ok` when every table imported, `warn` when any
-  failed.
+  quarantine and the counts: `ok` when every row was imported or kept, `warn`
+  when any row was refused.
 - **Not now when it cannot be done safely.** When step 1 finds the file held
   (a pre-flatten process still running against it), or the build is sharing,
   or a dev build reached an unstamped store through an override, nothing is
@@ -244,16 +244,26 @@ move-aside procedure and by `ah db import`.
 - **Merge rule:** a row whose key is absent from the target is inserted; on a
   key present in both, the target row is kept and the conflict is counted. A
   repeated import of the same source therefore changes nothing.
-- **One transaction per table**, so a table that fails (a constraint the
-  source rows violate) is rolled back and reported, and the others still land.
 - **Parents first, foreign keys enforced.** Tables are imported in the order
   of their foreign keys, a referenced table before the tables that reference
-  it. A row whose remapped parent is not in the target is not inserted and is
-  counted as failed with that reason, so a table that failed leaves no row of
-  another table pointing at a row that is not there.
-- **Result:** per table, rows read, inserted, kept on conflict, failed; plus
-  the source tables and columns not imported. It is printed and recorded in
-  `ah_store_imports`.
+  it. A row whose remapped parent is not in the target is refused with that
+  reason, so a refused row leaves no row of another table pointing at a row
+  that is not there.
+- **Per-row import.** An import runs in one transaction and inserts each
+  table's rows one by one, parents first. A row the target refuses (a
+  constraint, a type, a missing parent) is skipped and counted in the import
+  result by table and reason; it never rolls back other rows, so a refused
+  child row never holds back its parent's rows or its siblings. SQLite backs
+  out only the failing statement and keeps the transaction open
+  ([conflict resolution](https://www.sqlite.org/lang_conflict.html), `ABORT`).
+  Foreign keys are checked as each row is inserted, never deferred to
+  `COMMIT`, because a deferred violation fails the whole transaction there
+  ([deferred foreign keys](https://www.sqlite.org/foreignkeys.html#fk_deferred)).
+  The source database is kept unchanged in quarantine, so a refused row can
+  be imported later by a build that accepts it.
+- **Result:** per table, rows read, inserted, kept on conflict, refused (with
+  the count per reason); plus the source tables and columns not imported. It
+  is printed and recorded in `ah_store_imports`.
 
 ## Implementation
 
