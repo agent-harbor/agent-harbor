@@ -423,10 +423,11 @@ he changed them. They settle what the four points above left open.
    <!-- K1-A3 (the fleet bundle includes the claude-code-acp runtime, signs
    the bundled Claude Code with its own entitlements and runs the
    claude-code-acp check): Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). -->
-10. **The fleet build is stored on high-mem-server's S3 store (A6, as
+10. **The fleet build is stored on the organisation's S3 store (A6, as
     changed).** Operator, 2026-11-23, verbatim: "I think we have an S3-like
-    service on HMS. It can store the fleet builds." The CI-signed bundle and
-    a `SHA256SUMS` file go to the S3 artifact store on high-mem-server:
+    service on [the storage host]. It can store the fleet builds." The
+    CI-signed bundle and a `SHA256SUMS` file go to the organisation's S3
+    artifact store (its host is named in the operator's dotfiles):
     Garage, served at `https://s3.metacraft-labs.com/`, defined in
     `metacraft-labs/infra` `services/s3-artifact-store/` through the
     `mcl-s3-artifact-store` module of `metacraft-labs/nixos-modules`.
@@ -447,7 +448,7 @@ he changed them. They settle what the four points above left open.
       workflow's key as an age file in `agent-harbor/infra`'s GitHub
       governance root (`bootstrap/github/agent-harbor-governance-prod/`),
       rendered into this repository's Actions secrets, as
-      `ATTIC_PULL_TOKEN.age`, also minted on high-mem-server, is today; the
+      `ATTIC_PULL_TOKEN.age`, also minted on the store's host, is today; the
       read key as an agenix secret on each fleet Mac. The store's own
       `configure-github-repo.sh` sets a key directly in GitHub and is not
       used for these.
@@ -460,7 +461,7 @@ he changed them. They settle what the four points above left open.
       check under item 6 and names the re-sign command. The installed app is
       left as it is.
 
-    Decided 2026-11-23 by Zahary Karadjov: the HMS store only, with expiry.
+    Decided 2026-11-23 by Zahary Karadjov: the organisation's S3 store only, with expiry.
     PKG-AREQ9 item 7 is amended to match. The lifetime (seven days) and this
     item's text were approved 2026-11-23 by Zahary Karadjov (relayed by
     voice-mgr, `bpp-fleet-storage-expiry-question.md`, L and T2).
@@ -787,7 +788,7 @@ It requires:
    record's `cdhash=` equals the `CDHash=` of the signed `bin/.ah-wrapped`.
 
 7. **Fleet store key layout.** The job writes to the
-   `agent-harbor-fleet` bucket of high-mem-server's Garage store at
+   `agent-harbor-fleet` bucket of the organisation's Garage store at
    `https://s3.metacraft-labs.com/` (PKG-AREQ8 item 10):
 
    ```text
