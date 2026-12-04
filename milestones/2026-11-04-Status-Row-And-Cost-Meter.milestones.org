@@ -364,7 +364,7 @@
 
 ** M2f: A reader sees every lost usage record, wherever it was lost (LRC-AREQ1)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M2e
    :END:
 
