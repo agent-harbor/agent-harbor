@@ -484,12 +484,12 @@ bypassPermissions` only for an unrestricted launch (Agent Harbor owns
 containment, and the launch has no tool allow-list); every other launch
 keeps `smart`, which refuses risky calls headless instead of approving them.
 
-| Output Format | Output Flavor | Non-Interactive | Supported | Fallback                                    |
-| ------------- | ------------- | --------------- | --------- | ------------------------------------------- |
-| text          | native        | no              | ✓         | -                                           |
-| basic-text    | native        | no              | ~         | exec `text` (single shot) _(measure in M1)_ |
-| json          | native        | yes             | ✓         | -                                           |
-| stream-json   | native        | yes             | ✓         | -                                           |
+| Output Format | Output Flavor | Non-Interactive | Supported | Fallback                                                    |
+| ------------- | ------------- | --------------- | --------- | ----------------------------------------------------------- |
+| text          | native        | no              | ✓         | - (recorded: not 0.7.6, § Agent-Question Automation item 7) |
+| basic-text    | native        | no              | ~         | exec `text` (single shot) _(measure in M1)_                 |
+| json          | native        | yes             | ✓         | -                                                           |
+| stream-json   | native        | yes             | ✓         | -                                                           |
 
 ## Measured behaviour (0.7.6, M1 PoC)
 
@@ -690,10 +690,11 @@ variant with a native launcher), so every obligation applies:
 7. **Real-agent E2E**: `matrix_native_tui.rs` entry in which `mcode` asks via
    `ask_user` against the mock LLM, the M12 pipe parks it, and it is answered
    via the human path and the Manager path (assembled-prompt golden). A host
-   without the binary is a tracked skip, and so is a host whose `mcode` is
-   0.7.6: under the recorder it aborts in its `better-sqlite3` teardown
-   before its first model request
-   (`AgentType::native_tui_host_unavailable_reason`). The harness types the
+   without the binary is a tracked skip. The recorded TUI is unsupported on
+   0.7.6, which aborts in its `better-sqlite3` teardown under the recorder
+   before its first model request: `ah minimax-code` refuses a recorded
+   launch of 0.7.6 before starting it, naming the version and the abort, and
+   on a 0.7.6 host the row asserts that refusal instead of skipping. The harness types the
    prompt only once `mcode` draws its empty-prompt placeholder (`Ask Mcode
 to do anything`) after `Starting server...`; input written earlier meets
    a PTY still in cooked mode, whose line discipline turns the submit `\r`
