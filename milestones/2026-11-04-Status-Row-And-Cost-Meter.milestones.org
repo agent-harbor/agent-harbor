@@ -426,7 +426,7 @@
 
 ** M2g: Optional durable usage records at the hub (LRC-AREQ7)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M2f
    :END:
 
