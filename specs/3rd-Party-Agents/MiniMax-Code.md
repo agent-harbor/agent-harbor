@@ -246,6 +246,7 @@ list is not documented _(measure in M1)_.
   defaultModel: 'minimax/MiniMax-M3' # or the custom provider AH writes
   permissionMode: bypassPermissions # unrestricted launches only; default | auto | bypassPermissions | off
   minimaxModelSource: minimax_api_key # token_plan | minimax_api_key
+  dataContribution: { enabled: false } # mcode defaults it on; a home that already chose keeps its choice
   ```
 
 - Credentials: either a pre-seeded OAuth namespace (see Credentials) or an API
