@@ -1631,7 +1631,11 @@
       - The test sits in =status_row_account.rs=, beside the hub it serves from, rather than =cost_meter.rs=.
       - Red: =cost_popup_account= treating every session as hub-less (negative control, restored, sha256 checked) fails both tests.
       - Gates: ah-tui =status_row_account=, =cost_meter= and the =cost_popup= unit tests, 31/31.
-    - [ ] 4. The same rows in the WebUI's spending popup (WPAR-AREQ1): =StatusRowChips= draws them below the checkbox from the account popup's view model, and a click on =Account= opens the account popup. A Pages/TaskDetails story shows them (=SpendPopupAccount=), with a play function asserting both rows.
+    - [X] 4. The same rows in the WebUI's spending popup (WPAR-AREQ1): =StatusRowChips= draws them below the checkbox from the account popup's view model, and a click on =Account= opens the account popup. A Pages/TaskDetails story shows them (=SpendPopupAccount=), with a play function asserting both rows.
+      Notes for the reviewer (deliverable 4, 2026-12-04, arch; started from the TaskDetails stories on =origin/agents=):
+      - =account-popup-vm.ts= =costPopupAccount= mirrors the TUI's =cost_popup_account= (=AccountPopupVM.costRows()=); =StatusRowChips= draws it below the checkbox as =CostPopupAccountRows= (=cost-popup-account=, =cost-popup-account-name=, =cost-popup-limits= with =data-limited=), the windows wrapping between them, never inside one. The account is a button that swaps the open popup for the account popup at the same chip; a popup opened that way does not need the runway chip, and the chip's =aria-controls= names the popup actually open. The page passes =costRows= from the account VM it already runs, so the rows need no new request.
+      - The rows show only where the page has the account service (the =account= prop); a page without it shows the spending popup as before.
+      - Red: the tests and the story without the code (=vm.costRows= undefined) fail 12 of the two files' tests; with it, =account-popup-vm.test.ts=, =StatusRowChips.test.tsx= and =StatusRowAccountChip.test.tsx= pass 52/52, and the Storybook =account= stories of Pages/TaskDetails pass.
     - [X] 5. The screen-facts facet (ACM-AREQ2, SVSB-AREQ16): =crates/ah-scenario-format/src/agent_question/screen_facts.rs= with the facts =model=, =cost=, =cost-rate=, =context= and =runway=, the version-scoped records (agy: =model= from =1.3.5=; Claude Code: none, =Any=), =screen_facts(agent, version)= answering a set or no record, the recognizers and the facet-diff check over captured screens; the upkeep orchestration (=agent_question::upkeep=) carries the check's lines in =UpkeepTestReport::facet_diff=, and the upkeep workflow's validation step runs its test. The native views (live recorder, post-record viewer, =.ahr= replay viewer) ask it with the session's agent and recorded version and leave out every widget whose fact the agent shows; the Agent Activity view does not.
       Notes for the reviewer (deliverable 5, 2026-12-04, arch):
       - =crates/ah-scenario-format/src/agent_question/screen_facts.rs=: =ScreenFact= (named as the widget it hides), =SCREEN_FACTS= keyed on =AgentSoftware= (agy =From("1.3.5")= =[Model]=; Claude Code =Any= =[]=, each citing its capture), =screen_facts(agent, version)= by =resolve_version_scoped= (no record is =None=, distinct from an empty record), =recognize_screen_facts= and =screen_facts_diff= for the upkeep check, which =capability-model-upkeep.yml='s validation step now runs (=--test screen_facts_m16=).
@@ -1690,9 +1694,9 @@
       vacuity_guard: Asserts the popup's rows exactly, with the durations from a fixed clock.
       negative_control: A popup that does not read the limits when the row has no runway widget fails the first case (the default templates no longer name it).
     - test_name: StatusRowChips spending popup account rows; Pages/TaskDetails SpendPopupAccount
-      file: webui/app/src/components/task-details/__tests__/StatusRowChips.test.tsx, webui/app/src/stories/pages/TaskDetails.stories.tsx
+      file: webui/app/src/components/task-details/__tests__/StatusRowAccountChip.test.tsx, webui/app/src/viewmodel/__tests__/account-popup-vm.test.ts, webui/app/src/stories/pages/TaskDetails.stories.tsx
       description: The spending popup shows the =Account= and =Limits= rows below its checkbox for the stand-in account, and a click on =Account= opens the account popup; the story's play function asserts both rows.
-      status: pending (written first and seen failing before the code)
+      status: passing (2026-12-04, arch: failed without the code; passes with it)
       vacuity_guard: The rows' text is asserted against the stand-in's windows.
       negative_control: Without the account service the popup has no account rows.
     - test_name: m16_new_conversation_is_offered_only_where_it_can_act
