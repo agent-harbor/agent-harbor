@@ -747,9 +747,11 @@ the branch becomes active or lands. `agent-harbor`'s own AREQs are read like
 any other repository's.
 
 An AREQ's identity is its id (`<NS>-AREQ<n>`) and repository. A proposed card
-takes the next free number of its namespace on the branch it is written to;
-when two branches propose the same number, the one that lands second is
-renumbered at its merge, as any colliding AREQ number is.
+takes the next free number of its namespace across every branch the ledger
+reads, its pending writes included. Two different cards with one id on two
+branches are a collision: the ledger lists both, flagged, and an approval of
+either waits until the one that lands second is renumbered at its merge.
+☐ Not implemented: [the ledger merges two cards that share an id](../issues/2026-12-04-the-areq-ledger-merges-two-different-cards-that-share-an-id-and-drops-an-approved-card-whose-branch-completed-its-plans.org).
 
 ### FM-AREQ42: The AREQ lifecycle
 
