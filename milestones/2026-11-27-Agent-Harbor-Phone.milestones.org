@@ -191,7 +191,7 @@
    :END:
 
 *** Deliverables
-    - [ ] The Notes list in the WebUI, and "N unreviewed notes" as one inbox item (the Notes page is built on the notes-page branch, 8e79b5c76a, waiting for WNOTES-AREQ1's approval; the inbox item is not started)
+    - [ ] The Notes list in the WebUI, and "N unreviewed notes" as one inbox item (the Notes page: 8e79b5c76a, WNOTES-AREQ1 approved 2026-12-04 by ZK; the inbox item is not started)
     - [ ] "Distil my notes": it calls the Manager's distil step once its owner has agreed and it exists
     - [ ] The proposal review: accept, edit or drop each proposal, with what accepting commits per Voice-Dictation-Intents
 

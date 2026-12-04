@@ -1200,7 +1200,7 @@ somehow" (operator, 2026-12-03). Design brief: INBP-13.
 
 ### WNOTES-AREQ1: The Notes page lists the rough notes `[status:proposed]`
 
-_☐ Proposed 2026-12-04 (Phone-PWA PHN-M5), approval pending._ It details the
+_Approved 2026-12-04 by ZK (mobile-pwa, WNOTES-AREQ1)._ It details the
 Notes page that [Communication-Channels.md → Rough Notes](Communication-Channels.md#rough-notes)
 names (approved 2026-11-27), over the notes routes of
 [API.md](REST-Service/API.md) (`GET /api/v1/voice/notes`, its audio and
