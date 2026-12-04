@@ -309,17 +309,22 @@ which purges memberships but not vault rows).
 The public telemetry badges ([Public-Telemetry-Badges.md](Public-Telemetry-Badges.md),
 "Badge Scope Across Organizations") keep one user's settings, deduplicated attribution
 ledger and materialized rollup, and each organization's badge opt-out. They are class B:
-the ledger and the opt-out carry `org_id`, the settings and rollups are keyed by user alone,
-and the one reader of all five is the badge service, which works across users and across
-organizations by design.
+the ledger, its per-organization observations and the opt-out carry `org_id`, the settings
+and rollups are keyed by user alone, and the one reader of all eight is the badge service,
+which works across users and across organizations by design. The owner's badge projection
+(amended in M9, approval: pending) carries both a user and `org_id`, and takes the tenant
+floor on `org_id`.
 
-| Relation                       | Scope column | Class | Forced RLS | `ah_request` | `ah_badge_service` | workers | `ah_maintenance` | Notes                                                                                                             |
-| ------------------------------ | ------------ | ----- | ---------- | ------------ | ------------------ | ------- | ---------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `badge_attributed_commits`     | `org_id`     | B     | yes        | —            | S/I/U/D            | —       | S (gated)        | per-user commit ledger; `org_id` is the organization a row is counted under; DELETE merges two rows of one change |
-| `badge_attributed_prs`         | `org_id`     | B     | yes        | —            | S/I/U              | —       | S (gated)        | per-user request ledger                                                                                           |
-| `org_telemetry_badge_settings` | `org_id`     | B     | yes        | —            | S/I/U              | —       | S (gated)        | an organization's badge opt-out                                                                                   |
-| `badge_user_rollups`           | `user_id`    | B     | yes        | —            | S/I/U/D            | —       | S (gated)        | materialized rollups; deleted on a settings save or an opt-out change                                             |
-| `user_telemetry_badge_configs` | `user_id`    | B     | yes        | —            | S/I/U              | —       | S (gated)        | a user's badge settings, hidden organizations included                                                            |
+| Relation                        | Scope column | Class | Forced RLS | `ah_request` | `ah_badge_service` | workers | `ah_maintenance` | Notes                                                                                                                   |
+| ------------------------------- | ------------ | ----- | ---------- | ------------ | ------------------ | ------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `badge_attributed_commits`      | `org_id`     | B     | yes        | —            | S/I/U/D            | —       | S (gated)        | per-user commit ledger; `org_id` is the organization of a row's first observation; DELETE merges two rows of one change |
+| `badge_attributed_prs`          | `org_id`     | B     | yes        | —            | S/I/U              | —       | S (gated)        | per-user request ledger                                                                                                 |
+| `badge_commit_org_observations` | `org_id`     | B     | yes        | —            | S/I/U              | —       | S (gated)        | each organization's observation of a ledger commit; the badge counts the row under the earliest feeding one             |
+| `badge_pr_org_observations`     | `org_id`     | B     | yes        | —            | S/I/U              | —       | S (gated)        | each organization's observation of a ledger request                                                                     |
+| `badge_owner_orgs`              | `org_id`     | B     | yes        | —            | S/I                | —       | S (gated)        | the organizations an owner had a session in while a member; never changed or deleted, so a former member keeps them     |
+| `org_telemetry_badge_settings`  | `org_id`     | B     | yes        | —            | S/I/U              | —       | S (gated)        | an organization's badge opt-out                                                                                         |
+| `badge_user_rollups`            | `user_id`    | B     | yes        | —            | S/I/U/D            | —       | S (gated)        | materialized rollups; deleted on a settings save or an opt-out change                                                   |
+| `user_telemetry_badge_configs`  | `user_id`    | B     | yes        | —            | S/I/U              | —       | S (gated)        | a user's badge settings, hidden organizations included                                                                  |
 
 Each relation carries the forced floor of its scope: the PUBLIC `ah_tenant_isolation` on
 `org_id`, or the PUBLIC `ah_user_isolation` on `user_id`, with the gated
@@ -555,9 +560,9 @@ Four mechanisms keep the catalog at the posture above.
      `validate_real_hosted_request_definer` on the product definers;
    - `validate_real_hosted_badge_service_role` on the badge service role (NOLOGIN,
      NOINHERIT, no parent, owning nothing, exactly the request role as a SET-only member,
-     and no table, sequence, view, column or default privilege on anything but the five
+     and no table, sequence, view, column or default privilege on anything but the eight
      badge relations, in any schema, since "it holds the badge relations alone")
-     and `validate_real_hosted_badge_relation` on the five class B relations
+     and `validate_real_hosted_badge_relation` on the eight class B relations
      (`HOSTED_BADGE_RELATIONS`): the exact policy set, no request privilege at all, and
      exactly the badge role's and maintenance's grants;
    - `validate_real_hosted_vault_relation` on the six vault relations

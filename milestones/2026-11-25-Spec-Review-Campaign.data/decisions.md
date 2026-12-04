@@ -409,3 +409,13 @@ turns the new files into review bundles afterwards.
 - 2026-12-04 — Q-1332: the $15 Enterprise tier is bought self-serve; "Talk to us" stays for the custom tier.
 - 2026-12-04 — Q-1333: a stale explicit `X-AH-Team` is refused with 403; only the stored hint falls back.
 - 2026-12-04 — Q-1334: vault audit rows are written through an outbox in the request's own transaction (supersedes the 2026-09-24 ordering for this rule).
+- 2026-12-04 — Q-1330: password sign-in is limited per account and source IP, with a higher per-IP ceiling.
+- 2026-12-04 — Q-1336: background-grant consent rejects obvious errors; every background start re-checks and alerts the grant's owner on failure.
+- 2026-12-04 — Q-1338: a static design review does not end refinement; only a rendered review can.
+- 2026-12-04 — Q-1335: owner quorums scale with the number of owners; a sole owner acts alone with step-up 2FA and a hardware-key break-glass credential.
+- 2026-12-04 — Q-1339: the executor gateway and badge service roles get EXECUTE on the tenant read accessors only.
+- 2026-12-04 — Q-1340: hosted PostgreSQL gets a pg_dump corpus and a three-release rollback test (reverses the 2026-10-25 exclusion).
+- 2026-12-04 — Q-1000: commit 84f7cf69 is kept, approved by the operator.
+- 2026-12-04 — Q-1337: the session's AHR is the notification queue's durable log; the SQLite queue is rebuilt from it.
+- 2026-12-04 — Q-1001: commit 528058d0 is kept, approved by the operator.
+- 2026-12-04 — Q-1008: imported passkeys sign under a hub signing lease (one holder, fencing number), so counters never regress.

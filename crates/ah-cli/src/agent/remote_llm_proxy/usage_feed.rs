@@ -354,7 +354,7 @@ mod tests {
     //! every run draws the same waits.
 
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use ah_rest_client::AuthConfig;
@@ -503,6 +503,163 @@ mod tests {
                 "{status}: the longest wait {longest:?} never reached the cap's range"
             );
         }
+    }
+
+    /// The window of [`a_recorder_refused_with_404_backs_off_and_does_not_loop`].
+    const TEN_MINUTES: Duration = Duration::from_secs(10 * 60);
+
+    /// The most attempts the refusal backoff may make in [`TEN_MINUTES`].
+    /// Its full-jitter steps double from a second, so they average about
+    /// 4 minutes in all by the ninth attempt and 2.5 minutes each at the
+    /// cap: about a dozen attempts fit in ten minutes. A feed that loops
+    /// makes one a second, 600.
+    const MOST_ATTEMPTS_IN_TEN_MINUTES: usize = 20;
+
+    /// What [`refused_for_ten_minutes`] saw by the time its clock passed
+    /// [`TEN_MINUTES`].
+    struct RefusedWindow {
+        /// The attempts the hub answered within the window.
+        attempts: usize,
+        /// Every wait the feed asked for within the window.
+        waits: Vec<Duration>,
+        /// The records the feed passed on, read until `served` says stop.
+        records: Vec<SessionLlmUsageEvent>,
+    }
+
+    /// Runs [`feed_records`] against `client` until the feed's clock passes
+    /// [`TEN_MINUTES`], then calls `serve` (the hub starts serving the
+    /// session) and, when `expect_record`, reads until the feed passes on a
+    /// record. `elapsed_of` is how much clock each wait the feed asks for
+    /// takes: the wait itself for the real feed, a fixed second for a feed
+    /// that loops (the control).
+    async fn refused_for_ten_minutes(
+        client: RestClient,
+        hits: Arc<AtomicUsize>,
+        elapsed_of: fn(Duration) -> Duration,
+        serve: fn(),
+        expect_record: bool,
+    ) -> RefusedWindow {
+        #[derive(Default)]
+        struct Clock {
+            elapsed: Duration,
+            waits: Vec<Duration>,
+            attempts_at_switch: Option<usize>,
+        }
+        let clock = Arc::new(Mutex::new(Clock::default()));
+        let switched = Arc::new(tokio::sync::Notify::new());
+        let sleep = {
+            let (clock, switched, hits) = (clock.clone(), switched.clone(), hits.clone());
+            move |wait: Duration| -> BoxFuture<'static, ()> {
+                let mut clock = clock.lock().expect("clock");
+                if clock.attempts_at_switch.is_none() {
+                    clock.waits.push(wait);
+                    clock.elapsed += elapsed_of(wait);
+                    if clock.elapsed >= TEN_MINUTES {
+                        // This wait ends past the window: everything the hub
+                        // answered so far was inside it.
+                        clock.attempts_at_switch = Some(hits.load(Ordering::SeqCst));
+                        serve();
+                        switched.notify_one();
+                    }
+                }
+                Box::pin(async {})
+            }
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
+        let rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(0x0feed);
+        let feed = tokio::spawn(feed_records(client, "s-1".to_string(), tx, sleep, rng));
+        tokio::time::timeout(Duration::from_secs(120), switched.notified())
+            .await
+            .expect("the feed's clock passed ten minutes within the timeout");
+        let mut records = Vec::new();
+        if expect_record {
+            let record = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+                .await
+                .expect("a record once the hub serves the session")
+                .expect("the feed is running");
+            records.push(record);
+        }
+        feed.abort();
+        let clock = clock.lock().expect("clock");
+        RefusedWindow {
+            attempts: clock.attempts_at_switch.expect("switched"),
+            waits: clock.waits.clone(),
+            records,
+        }
+    }
+
+    /// LRC-AREQ1 (M2f, "Recorders stop looping on 404"): against a hub that
+    /// answers `404` for the session, the recorder's feed makes at most the
+    /// refusal backoff's attempts in ten minutes, its steps growing past the
+    /// minute toward the 5-minute cap. Once the hub serves the session, the
+    /// very next attempt (one wait later) connects and the record comes
+    /// through. Control: a feed that loops, retrying every second, makes an
+    /// attempt a second against the same hub, far over the bound.
+    #[tokio::test]
+    async fn a_recorder_refused_with_404_backs_off_and_does_not_loop() {
+        static SERVING: AtomicBool = AtomicBool::new(false);
+        static FIRST_SERVED: AtomicUsize = AtomicUsize::new(0);
+        fn until_served(n: usize) -> Response {
+            if SERVING.load(Ordering::SeqCst) {
+                let _ = FIRST_SERVED.compare_exchange(0, n, Ordering::SeqCst, Ordering::SeqCst);
+                served_record("req-1")
+            } else {
+                StatusCode::NOT_FOUND.into_response()
+            }
+        }
+        fn serve() {
+            SERVING.store(true, Ordering::SeqCst);
+        }
+        let (client, hits) = hub(until_served).await;
+        let window = refused_for_ten_minutes(client, hits, |wait| wait, serve, true).await;
+
+        assert!(
+            window.attempts <= MOST_ATTEMPTS_IN_TEN_MINUTES,
+            "{} attempts in ten minutes: {:?}",
+            window.attempts,
+            window.waits
+        );
+        // Vacuity guard: the feed kept retrying through the window, and each
+        // wait after the first followed an attempt the hub answered.
+        assert!(
+            window.attempts >= 5,
+            "only {} attempts in ten minutes",
+            window.attempts
+        );
+        assert_eq!(window.attempts, window.waits.len() - 1);
+        let longest = window.waits.iter().max().copied().unwrap_or_default();
+        assert!(
+            longest <= REFUSED_BACKOFF_CAP,
+            "waited {longest:?}, over the cap"
+        );
+        assert!(
+            longest > BACKOFF_CAP,
+            "the steps never grew past the minute: {:?}",
+            window.waits
+        );
+        // The hub served the session from the attempt right after the wait
+        // that ended the window: one wait, no more.
+        assert_eq!(
+            FIRST_SERVED.load(Ordering::SeqCst),
+            window.attempts + 1,
+            "the first attempt after the hub served the session connected"
+        );
+        assert_eq!(window.records.len(), 1);
+        assert_eq!(window.records[0].request_id, b"req-1");
+
+        // Control: the same refusals with a feed that loops every second.
+        fn not_found(_: usize) -> Response {
+            StatusCode::NOT_FOUND.into_response()
+        }
+        let (client, hits) = hub(not_found).await;
+        let looping =
+            refused_for_ten_minutes(client, hits, |_| Duration::from_secs(1), || {}, false).await;
+        assert!(
+            looping.attempts >= 590,
+            "a feed that loops makes an attempt a second: {} in ten minutes",
+            looping.attempts
+        );
+        assert!(looping.attempts > MOST_ATTEMPTS_IN_TEN_MINUTES);
     }
 
     /// LRC-AREQ1: the backoff resets only on real progress, a record the

@@ -192,6 +192,9 @@ See each Q file for the owner and the evidence.
   The session defines what marks a deployment as production (its environment, not whether it holds rows) and gives
   DBISO-M10 a PostgreSQL forward-migration path.
 
+- **Extended by Q-1340 (2026-12-04):** hosted PostgreSQL also gets a `pg_dump` corpus and a rollback test against the
+  newest three releases, reversing the 2026-10-25 exclusion of hosted PostgreSQL from fixtures and rollback tests.
+
 ### Q-301 and Q-705 — a failed billing close holds the purge (2026-11-30)
 
 - Decision: organization deletion waits at `billing_closed`; `org_deletion.rs` cancels at Stripe through ah-billing;
@@ -2783,3 +2786,70 @@ Invalidation.md` (a loss-class row for a set in-flight word), the shim, the fina
   after it commits") for this rule.
 - Applies to: Hosted-Tenant-Isolation rule 1, Organizations-and-Teams, Executor-Enrollment and the vault spec that cite
   it, and `ah-vault-sync`'s `audit.rs` and handlers.
+
+### Q-1330 — sign-in limits per account and source IP (2026-12-04)
+
+- Decision: 5 attempts per 60 s per (source IP, account), plus a higher per-IP ceiling (e.g. 60 per 60 s).
+- Applies to: `auth_handlers.rs`, the support runbook § A1 (drafted wording in `Q-1330.md`) and the audit § 2.4.
+
+### Q-1336 — background grants: reject obvious errors, re-check and alert at each start (2026-12-04)
+
+- Decision (operator: "we cannot assume that something configured correctly once will stay correct as the fleet
+  circumstances change. Appropriate notifications and alerting mechanisms should be employed in the UI"): consent
+  refuses grants with no tab-independent driver or no Background-capable executor; each background start re-checks,
+  fails with a named error, and raises an inbox item plus an alert for the grant's owner.
+- Applies to: platform `specs/Third-Party-Web-Integration.md` (consent and scheduling; the milestones' `:next_steps:`
+  clause (1) and M28 unit 5), the inbox and alert specs for the notification. Drafted wording: in `Q-1336.md`.
+
+### Q-1338 — a static design review does not end refinement (2026-12-04)
+
+- Decision: the review records `mode`; only a rendered review meeting the threshold ends the rigid loop early.
+- Applies to: `ah-lib/workflows/design/review.md` and the review JSON schema (drafted wording in `Q-1338.md`).
+
+### Q-1335 — owner quorums scale with the number of owners (2026-12-04)
+
+- Decision: a sole owner adds owners and enforces SSO alone, with step-up 2FA and a hardware-key break-glass credential
+  as the recovery path; the two-person quorums apply from two owners on. EAC § 6.2 points at ECP § 3.2.
+- Applies to: platform `Enterprise-Control-Plane.md` § 3.2 and § 3.3, `Enterprise-Admin-Console` § 6.2, the owner-grant
+  and SSO-enforcement handlers and tests. Drafted wording: in `Q-1335.md`.
+
+### Q-1339 — EXECUTE on the read accessors for the two constant-true roles (2026-12-04)
+
+- Decision: `ah_executor_gateway` and `ah_badge_service` get EXECUTE on `current_org_id()` and `current_user_id()`
+  only; one PUBLIC floor stays.
+- Applies to: `specs/Hosted-Tenant-Isolation.md` (§ "The forced tenant floor", § "Enforcement gaps", § "Badge service
+  relations"), ah-migrate's RLS migration, platform `rls.sql`, milestone M5 (Batch 14).
+
+### Q-1340 — hosted PostgreSQL gets a corpus and a three-release rollback test (2026-12-04)
+
+- Decision: not the recommendation: a `pg_dump` corpus and rollback tests against the newest three releases, reversing
+  the 2026-10-25 exclusion (noted in the Q-101 entry).
+- Applies to: `specs/Database-Promotion-Gates.md` (a new `### Hosted rollback` under § "Fixtures", open question 3),
+  the DBISO milestones (a new item for the corpus and the test matrix). Drafted wording: in `Q-1340.md`.
+
+### Q-1000 — commit 84f7cf69 is kept and approved (2026-12-04)
+
+- Decision: the operator's approval (Q-1011's rule); the Proposed marker becomes "Approved — Zahary Karadjov,
+  2026-12-04".
+- Applies to: the reprobuild-pm RunQuota spec changed by `84f7cf69` (the first-run memory cap).
+
+### Q-1337 — the AHR is the notification queue's durable log (2026-12-04)
+
+- Decision: every notification event is recorded in the session's AHR; the SQLite queue is an index rebuilt from it;
+  a cursor past the tail is refused with a distinct error.
+- Applies to: the agent-harbor notification-queue spec named in `Q-1337.md` (inbox `d122/Q-d122-2`), the AHR event
+  catalogue, and the queue's rebuild path and test.
+
+### Q-1001 — commit 528058d0 is kept and approved (2026-12-04)
+
+- Decision: the operator's approval (Q-1011's rule); the Proposed marker becomes "Approved — Zahary Karadjov,
+  2026-12-04".
+- Applies to: the reprobuild-pm spec changed by `528058d0` (`repro store materialize` refuses a destination inside its
+  source).
+
+### Q-1008 — imported passkeys sign under a hub signing lease (2026-12-04)
+
+- Decision: one holder at a time with a short expiry and a fencing number; the counter is read and returned under the
+  lease; a zero counter is allowed per provider where a probe shows the relying party accepts it.
+- Applies to: agent-harbor `specs/Passkey-Credential-Importer.md` § Use: unattended sign-in (Counter), the hub's
+  lease API, and a two-device counter test.
