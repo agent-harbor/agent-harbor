@@ -399,3 +399,7 @@ turns the new files into review bundles afterwards.
 - 2026-12-04 — Q-1321: the inbox explanation strip stays in the status bar, as built.
 - 2026-12-04 — Q-1323: operator supply counts the load the eligible people can serve.
 - 2026-12-04 — Q-1324: VCS metrics read only the commit's `.gitattributes` (global and system attributes ignored).
+- 2026-12-04 — Q-1325: Agent Harbor publishes prices in every currency; a bundle's floor is the published price in its currency (no exchange-rate rule).
+- 2026-12-04 — Q-1326: the Partner liability cap counts every commission earned, however settled.
+- 2026-12-04 — Q-1327: commission on a prepaid annual sale is earned a twelfth per month of service.
+- 2026-12-04 — Q-1328: at a Partner's exit customers migrate only by their own choice, via a per-customer token.
