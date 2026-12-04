@@ -564,11 +564,10 @@ model | spend ◔ ]` from a 440 px card"; state the order only (changes, halts,
 ### Status bar (TDP-AREQ21)
 
 - **STAT-3.** **Requires:** the status bar carries none of the session handle
-  chip, upgrade badges, inline InboxItemStrip or session `<select>` (portaled in
-  from 1536 px today). **Spec:** "Not in it" omits the warmth/explanation strip.
-  **Proposed:** add "the session handle, the upgrade state, the inbox item's
-  warmth and explanation (they are in the strip under the header,
-  Inbox-Prioritization.md § Navigation)".
+  chip, upgrade badges or session `<select>`; its one page chip is the inline
+  InboxItemStrip, shown only after arriving through Next (STAT-22).
+  **Spec:** "Not in it" omits the session handle and the upgrade state.
+  **Proposed:** add "the session handle and the upgrade state".
 - **STAT-5, STAT-29.** **Requires:** keys mono 600, labels in the UI sans.
   **Spec:** TDP-AREQ21 gives only the 12 px base size; WebUI-PRD.md § Keyboard
   Shortcuts Footer ("Monospace text") contradicts. **Proposed:** "Keys in
