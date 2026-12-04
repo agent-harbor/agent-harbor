@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Migration `20261204000200_telemetry_badge_owner_orgs` on **populated**
+//! Migration `20261204000300_telemetry_badge_owner_orgs` on **populated**
 //! databases, SQLite and PostgreSQL, and the store over the relation it
 //! creates (`specs/Public-Telemetry-Badges.md` § "Badge Scope Across
 //! Organizations", badge milestone M9).
@@ -51,12 +51,12 @@ use std::borrow::Cow;
 use std::str::FromStr;
 use test_log::TestLog;
 
-const VERSION: i64 = 20261204000200;
+const VERSION: i64 = 20261204000300;
 
 const SQLITE_DOWN: &str =
-    include_str!("../migrations/20261204000200_telemetry_badge_owner_orgs.down.sql");
+    include_str!("../migrations/20261204000300_telemetry_badge_owner_orgs.down.sql");
 const POSTGRES_DOWN: &str =
-    include_str!("../migrations/postgres/20261204000200_telemetry_badge_owner_orgs.down.sql");
+    include_str!("../migrations/postgres/20261204000300_telemetry_badge_owner_orgs.down.sql");
 
 /// The three organizations of the scenario (UUIDs: PostgreSQL's
 /// `sessions.org_id` and `tasks.org_id` are `uuid`).

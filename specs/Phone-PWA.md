@@ -178,6 +178,9 @@ the same `tag`, which is how a call answered elsewhere stops showing on the phon
   until the page is closed.
 - The microphone opens only while recording, on the user's tap.
 
+_The note queue's durability ("Noted" once the queue write commits, persistent storage, a failed
+queue write): approved 2026-12-04 by ZK (PHN-M4, relayed by voice-mgr)._
+
 ## Sign-In
 
 An installed app on iOS has its own storage, separate from Safari, so the user signs in once

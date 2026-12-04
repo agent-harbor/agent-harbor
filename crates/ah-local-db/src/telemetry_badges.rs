@@ -33,7 +33,7 @@
 //! Beside each deduplicated row the ledger keeps one observation per
 //! observing organization (`badge_commit_org_observations`,
 //! `badge_pr_org_observations`, migration
-//! `20261204000100_telemetry_badge_org_observations`): when that organization
+//! `20261204000200_telemetry_badge_org_observations`): when that organization
 //! first observed the row and, for a commit, the line counts it observed.
 //! The ledger writes never decide which organization a row counts under;
 //! [`BadgeLedgerStore::counted_commits`] and
@@ -44,7 +44,7 @@
 //! recorded observation, kept for the builds that predate the observations.
 //!
 //! [`BadgeOwnerOrgStore`] — `badge_owner_orgs` (migration
-//! `20261204000200_telemetry_badge_owner_orgs`), the owner-scoped projection
+//! `20261204000300_telemetry_badge_owner_orgs`), the owner-scoped projection
 //! of the organizations an owner has had a session in while a member of
 //! them. The hosted badge service reads the owner's sessions in each of them,
 //! so a former member's sessions keep feeding their badge (§ "Badge Scope

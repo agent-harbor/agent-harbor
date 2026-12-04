@@ -12,6 +12,7 @@
 
 pub mod account_limits;
 pub mod account_policy;
+pub mod agent_config;
 pub mod ask;
 pub mod badges;
 pub mod branch;

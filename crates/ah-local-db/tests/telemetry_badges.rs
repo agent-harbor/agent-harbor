@@ -8,7 +8,7 @@
 //! per-user deduplication ledger, the materialized rollup, the organization
 //! opt-out, the per-organization observations behind each ledger row and the
 //! organization a row counts under (migration
-//! `20261204000100_telemetry_badge_org_observations`), each row's
+//! `20261204000200_telemetry_badge_org_observations`), each row's
 //! message digest (and the message rule read over the stored rows), and the
 //! sessions a badge owner owns (the local owner of a single-user
 //! installation included) and the owner of one session, which the ledger

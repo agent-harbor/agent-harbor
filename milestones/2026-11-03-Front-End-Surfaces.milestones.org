@@ -441,7 +441,7 @@
 
 ** FES-M13: Inbox events and server cursors
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: FES-M1
    :external_prereqs: Inbox-M4
    :complexity: medium
@@ -459,13 +459,13 @@
     - spec: specs/REST-Service/API.md
       sections: Inbox cursors; Fast Next and Prev
       summary: Fixes the wire shapes the approved contract left open, each marked proposed. Next skips the items visited in the current lap and starts a new lap at the top once all are visited. With an empty stack, Prev steps one place back in the order. The optional request body is strict. A stale expectedVersion is answered 200 by the server's rules, never 409. GET /api/v1/inbox?cursor= is the only cursor read. Each cursors[] entry of a changed frame carries the whole position, ahead included, and is sent at once to the same user's streams. A multi-tenant server answers 404. The Fast section numbers a burst's presses and says how a front-end shifts ahead.
-      commits: (pending)
-      approval: pending
+      commits: 8c07f30eac
+      approval: approved 2026-12-04 by Zahary Karadjov (relayed by ctf-proto)
     - spec: specs/Inbox-Prioritization.md
       sections: CLI and Streaming
       summary: "Default cursor per client device" becomes one walk per user across devices, as the operator directed on 2026-11-26, and the bullet links to the wire contract. The change follows that direction, so only its wording awaits approval.
-      commits: (pending)
-      approval: pending
+      commits: 8c07f30eac
+      approval: approved 2026-12-04 by Zahary Karadjov (relayed by ctf-proto)
 
 *** Verification
     - test_name: test_inbox_cursor_next_prev_walks_server_order_and_visited_stack
@@ -501,6 +501,7 @@
       4. Announcing moves: a broadcast of cursor moves in =AppState=. Each =GET /api/v1/inbox/events= connection of the same caller (organization and user) sends a =changed= frame with =reasons: ["cursor"]= and =cursors=, at once, without the inbox read's coalescing.
       5. =tests/inbox_cursors.rs= holds the two named tests and the wire tests: the request and answer JSON, two clients sharing =default=, a restart keeping the cursor, the stream frame, and =404= in multi-tenant mode.
       6. Spec: § Inbox cursors gains the request body, the =GET ?cursor== object, the frame's =cursors= entry and the multi-tenant =404=. "Not visited in this lap" for =next= is written in as a proposed clarification, because the approved wording read literally walks A, B, A. § Fast Next and Prev stays proposed. Inbox-Prioritization.md § CLI and Streaming changes "default cursor per client device" to one walk per user, per the operator's direction of 2026-11-26.
+    - 2026-12-03, landed (driver =fes-m13@ctf-proto=). =fes-m13= at 2a5aea060a merged into =agents= as 764462e463 through the landing queue. On the landed merge: the migration policy tests 6/6, the cursor tests 28/28 and the PostgreSQL =ah-migrate= tests 7/7 pass on high-mem-server. The operator approved both spec changes on 2026-12-04, relayed by the ctf-proto manager.
 
 *** Modules to Study & Entry Points
     - Inbox-Prioritization M4 as landed (the selector); =specs/Inbox-Prioritization.md=; FCM FM9's deliverables (the cursor contract).

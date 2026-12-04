@@ -1621,6 +1621,7 @@ dependencies = [
  "ah-scheduled-tasks-runtime",
  "ah-screen-activity",
  "ah-screen-archive",
+ "ah-search-query",
  "ah-secret-prompt",
  "ah-semantic-index",
  "ah-server",
@@ -3721,6 +3722,18 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "toml 0.8.2",
+]
+
+[[package]]
+name = "ah-os-attention"
+version = "0.6.18"
+dependencies = [
+ "async-trait",
+ "futures",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "zbus 5.16.0",
 ]
 
 [[package]]

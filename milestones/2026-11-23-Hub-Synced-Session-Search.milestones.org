@@ -205,9 +205,15 @@ grammar for CLI and WebUI; this milestone extends it, it does not fork it.
   grouping are kept only if the store runs them natively; SDS30's spec
   decides, and this plan follows it. PostgreSQL with =pg_trgm= is the hosted
   platform's direction (FSA12), not today's hub.
-- [ ] One parser, shared by the hub, the CLI and the WebUI (a Rust crate
-  compiled to WASM for completion, or a served key catalogue); the key
-  catalogue also feeds the =?= menu so help and completion cannot drift.
+- [X] One parser: the Rust parser (=crates/ah-search-query=) is
+  authoritative for the hub and the CLI; the WebUI's TypeScript reading
+  (=session-search-query.ts=) is for completion only and is kept in step by
+  the shared conformance fixtures
+  (=crates/ah-search-query/tests/fixtures/session_query_conformance.json=,
+  140 cases, run by both the Rust test =conformance_fixtures_parse_as_expected=
+  and the vitest suite =session-search-query.test.ts=); one key catalogue
+  feeds the parser and the =?= menu so help and completion cannot drift.
+  Approved by the operator on 2026-12-03 (no WebAssembly).
 - [X] Bad queries return an error naming the operator and position.
 *** Implementation Notes
 - 2026-12-02 (parser and catalogue pass, no backend; the backend waits for
@@ -253,6 +259,27 @@ grammar for CLI and WebUI; this milestone extends it, it does not fork it.
   =ah-cli= (disk).
 - Not done here: HSS3 (CLI wiring) and HSS4 (the search box) consume this;
   the operator matrix needs the backend.
+- 2026-12-03, operator decision (relayed by session-search-mgr): the
+  Rust-authoritative design without WebAssembly is approved (the hub and the
+  CLI parse with =crates/ah-search-query=; the WebUI's reading, kept in line
+  by the shared conformance fixtures, is for completion only), so the "One
+  parser" deliverable is ticked. The operator also approved the section's
+  other rules (sigils, negation, =since:=, the items of =issue:= and
+  =milestone:=, scopes, regex rejection); the spec marks each "approved
+  2026-12-03 by the operator". The free-text =-word= rule is not decided and
+  stays Proposed. The status stays =in_progress=: the verification needs the
+  backend.
+- 2026-12-03, manager decision (HSS3 review): URLs are text. A URL-shaped
+  term (=scheme://…=, scheme =[A-Za-z][A-Za-z0-9+.-]*=, at least one character
+  after =://=, no double quote) is a literal free-text term, never a key, not
+  checked for regular expressions (spec "Terms", "URLs are text").
+  Implemented in =crates/ah-search-query= (=is_url_shaped=, =TextKind::Url=)
+  and =session-search-query.ts= (=isUrlShaped=, kind =url=); the fixture
+  =https://example.com= now reads as a URL instead of the unknown key
+  =https=, and 11 URL cases were added (http and https PR URLs, query string
+  and fragment, beside words, beside a filter, as a scope's term, and the near
+  misses =https:=, =https:/x=, =https://=, =url:https://…=, =-https://…=).
+  Run by the HSS3 review (below): the Rust tests and vitest pass.
 *** Verification
 - test_name: query operator matrix against a seeded index
   description: Each key, sigil and a representative combination finds exactly the seeded sessions it should; =?key:= and =key:= parse identically.
@@ -260,19 +287,71 @@ grammar for CLI and WebUI; this milestone extends it, it does not fork it.
 
 ** HSS3: CLI for humans and agents
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: HSS2
 :complexity: medium
 :END:
 *** Deliverables
 - [ ] =ah search --sessions= accepts the HSS2 language (=?key:= accepted as =key:=); =--agent= and the
   other flags become shorthands for operators.
-- [ ] Machine-readable output: =--format json|jsonl= with stable fields, exit
+  Not ticked: the CLI parses the whole language (=?key:= is =key:=,
+  =--agent= is =agent:=), but today's hub serves only words, URLs and one
+  =agent:= value, so every other operator is refused as =not_served=; the
+  language is accepted end to end only when the backend reads it (after
+  SDS30), which the verification below checks.
+- [X] Machine-readable output: =--format json|jsonl= with stable fields, exit
   codes that distinguish no hits from an error, =--count=, =--ids-only=.
-- [ ] =ah session show <id> --around <query>= and a resume hand-off that
+- [X] =ah session show <id> --around <query>= and a resume hand-off that
   prints the command to continue the hit (FSA7).
-- [ ] =ah search --help-query= prints the grammar with examples; a
+- [X] =ah search --help-query= prints the grammar with examples; a
   skill-style one-page guide so agents use it correctly.
+*** Implementation Notes
+- 2026-12-03 (client only; the hub's reading of the language is backend work
+  after SDS30). Spec: [[file:../specs/Hub-Synced-Session-Search.md][Hub-Synced-Session-Search.md]]
+  new section "The CLI (HSS3)" (each choice marked decided 2026-12-03 by
+  the manager),
+  and [[file:../specs/CLI/search.md][CLI/search.md]] ("Session search query",
+  "Session search output", "Exit status").
+- Code: =crates/ah-cli/src/session_search_query.rs= (parse with
+  =ah-search-query=, map onto what the hub serves: words as =q=, one
+  =agent:= as =agent=; every other operator refused as =not_served=, the hub
+  not asked), =crates/ah-cli/src/session_search_cmd.rs= (=--format
+  table|json|jsonl=, =schema_version= 1, =--count=, =--ids-only=, exit 0/3/2/1,
+  =resume_command=), =crates/ah-cli/src/search.rs= (flags, =--help-query=),
+  =crates/ah-search-query/src/help.rs= (the language's help, key table from
+  the catalogue, examples checked by tests). Guide:
+  =ah-lib/skills/Session-Search.md=. =sort:= added to the catalogue (operator
+  2026-12-03), refused by the CLI until the hub serves it.
+- URLs (manager decision 2026-12-03, recorded in the HSS2 section): a
+  URL-shaped term is literal text, sent in =q= as today's hub already matches
+  it (FSA5's PR-URL case); =the_cli_finds_a_session_by_an_unquoted_pr_url=
+  covers it. "The CLI (HSS3)" is no longer Proposed: its choices are marked
+  decided 2026-12-03 by the manager, and its "URL cannot be searched"
+  consequence is gone.
+- =--around= is served by today's excerpt endpoint (words only); the resume
+  hand-off needs no hub change (FSA7's =ah session resume --agent=).
+- Tests run 2026-12-03 by the HSS3 review, each through
+  =scripts/run-test-suite.sh= under heavy-slot: =cargo nextest run -p
+  ah-search-query=: exit 0, 45 passed (the conformance test checked all 140
+  fixture cases); vitest =session-search-query=, =session-search-results=,
+  =filter-language=, =history-query=, =history-query-edit=,
+  =history-completion=, =search-shortcuts=: exit 0, 7 files, 217 passed
+  (all 140 fixture cases run); =tsc --noEmit -p webui/shared=: exit 0;
+  =cargo nextest run -p ah-cli --lib session_search_query=: exit 0, 14
+  passed; =cargo nextest run -p ah-cli --test session_search_server= (the
+  whole binary, PostgreSQL from =with-ephemeral-postgres.sh=): exit 0, 15
+  passed, FSA5's tests and the HSS3 =the_cli_= tests among them, including
+  =the_cli_finds_a_session_by_an_unquoted_pr_url=. No other =ah-cli= test
+  binary drives =ah search --sessions= or =ah session show --around=.
+  =cargo fmt --check=, =cargo sort --check= (=crates/ah-cli=,
+  =crates/ah-search-query=, root) and =cargo clippy --all-targets -- -D
+  warnings= on =ah-cli= and =ah-search-query=: exit 0.
+- Review fixes: =every_filter_key_parses= failed with "sort untested" (its
+  guard that every catalogue key has a case); a =sort:Recent= case was
+  added. =the_agents_guide_starts_with_a_served_query= failed because the
+  guide did not name =request_failed=; the guide's exit table now does, as
+  CLI/search.md's "Exit status" says. The conformance test now prints how
+  many cases it checked.
 *** Verification
 - test_name: ah search --sessions operators end to end
   description: Human table output and JSON output both honour every HSS2 operator against a test hub.

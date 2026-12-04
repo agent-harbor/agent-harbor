@@ -1631,3 +1631,48 @@ async fn a_viewer_intent_opens_the_popup_it_names() {
         &StatusPopupKind::Cost
     );
 }
+
+/// M9e, delivery to a viewer: an account switch the daemon delivers to this
+/// viewer opens Switch Account's confirmation with its account preselected
+/// (`specs/Intents.md` § Delivery; `specs/Handling-AH-URL-Scheme.md` § Intent
+/// delivery to session viewers), and nothing is sent before Confirm.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_account_intent_opens_the_confirmation_with_its_account_preselected() {
+    let (hub, _stub, mut session) = case(false, warm_reply(), false).await;
+    let width = MAX_WIDTH;
+    session.apply_viewer_intent(ah_core::dashboard_wire::ViewerIntent::SwitchAccount {
+        to: Some("backup".to_string()),
+    });
+    assert!(session.account_popup_open(), "the account popup opened");
+    let confirmation = dialog_until(&mut session, width, "the confirmation", |text| {
+        text.iter().any(|line| line == "Switch to backup")
+    })
+    .await;
+    assert!(
+        confirmation.text().iter().any(|line| line == "Switch to backup"),
+        "{:?}",
+        confirmation.text()
+    );
+    assert!(hub.switches().is_empty(), "nothing is sent before Confirm");
+}
+
+/// The negative of the case above: an account switch naming an account the
+/// picker does not list opens the list, not a confirmation, and sends nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_account_intent_naming_an_unknown_account_opens_the_list() {
+    let (hub, _stub, mut session) = case(false, warm_reply(), false).await;
+    let width = MAX_WIDTH;
+    session.apply_viewer_intent(ah_core::dashboard_wire::ViewerIntent::SwitchAccount {
+        to: Some("no-such-account".to_string()),
+    });
+    let list = dialog_until(&mut session, width, "the list", |text| {
+        text.iter().any(|line| line.contains("backup"))
+    })
+    .await;
+    assert!(
+        !list.text().iter().any(|line| line.starts_with("Switch to")),
+        "no confirmation for an account the picker does not list: {:?}",
+        list.text()
+    );
+    assert!(hub.switches().is_empty(), "nothing is sent");
+}
