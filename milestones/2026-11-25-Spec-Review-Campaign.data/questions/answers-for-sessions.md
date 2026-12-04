@@ -2704,3 +2704,17 @@ Invalidation.md` (a loss-class row for a set in-flight word), the shim, the fina
 
 - Decision: on a workspace's own pages the crumb is that workspace's, though it is not the selected one.
 - Applies to: WSIX-AREQ8 (drafted wording in `Q-1320.md`).
+
+### Q-1321 — the inbox explanation strip stays in the status bar (2026-12-04)
+
+- Decision: the strip lives in the status bar, as built. Applies to STAT-3 (drafted wording in `Q-1321.md`).
+
+### Q-1323 — operator supply counts the load eligible people can serve (2026-12-04)
+
+- Decision: `O` counts the load the eligible people can serve; the proposed attribution and display answer stands.
+  Applies to Fleet-Balance `Balance-Model.md` § Operator supply (drafted wording in `Q-1323.md`).
+
+### Q-1324 — VCS metrics pin Git attributes to the repository (2026-12-04)
+
+- Decision: `check-attr` ignores global and system attributes, so only the commit's `.gitattributes` decide;
+  VAM-AREQ2 holds. Applies to the VCS metrics spec's attributes amendment (drafted wording in `Q-1324.md`).

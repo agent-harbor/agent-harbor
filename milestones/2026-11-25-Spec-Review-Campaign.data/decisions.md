@@ -396,3 +396,6 @@ turns the new files into review bundles afterwards.
 - 2026-12-04 — Q-1318: the shared-memory consumer parks with a mandatory bound and never busy-polls.
 - 2026-12-04 — Q-1319: nim-shm-queue reservations carry their owner, and a ticket unpublished past a short deadline is skipped and counted (dead or wedged writer).
 - 2026-12-04 — Q-1320: a workspace page's crumb shows that page's workspace.
+- 2026-12-04 — Q-1321: the inbox explanation strip stays in the status bar, as built.
+- 2026-12-04 — Q-1323: operator supply counts the load the eligible people can serve.
+- 2026-12-04 — Q-1324: VCS metrics read only the commit's `.gitattributes` (global and system attributes ignored).
