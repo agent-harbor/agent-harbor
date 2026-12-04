@@ -43,6 +43,13 @@ pub struct SessionStatusRowFacts {
     /// Whether the session takes filesystem snapshots: the changes segment
     /// and the recorded-changes command follow it (SVSB-AREQ1).
     pub fs_snapshot_mode: crate::view_model::session_indicators::FsSnapshotMode,
+    /// The status-row facts the session's agent shows on its own screen, at
+    /// its version, from the capability model (`specs/Agent-Capability-Model.md`
+    /// ACM-AREQ2): the native views hide their widgets
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ16). Empty when the
+    /// agent shows none or has no record
+    /// ([`crate::view::status_bar::agent_screen_facts`]).
+    pub agent_screen_facts: &'static [ah_scenario_format::agent_question::ScreenFact],
 }
 
 /// Bundles all dependencies required to run an agent session loop.

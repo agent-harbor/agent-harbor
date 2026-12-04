@@ -287,10 +287,15 @@ invoking user's own flags, environment or `--config`, is refused
 `third_party_repo_agent_config_forbidden` for the rest), and consent cannot
 admit it.
 
-An agent's own trust gate (Codex hook hashes, Gemini and Qwen project-hook
+An agent's own trust gate (Codex hook hashes, Qwen project-hook
 fingerprints, ZCode's `hooks trust grant`) is satisfied by Agent Harbor only
 for values that passed the gate above; Agent Harbor never pre-trusts anything
-else in the agent's store.
+else in the agent's store. A gate wider than one value is never opened to
+deliver one: Gemini CLI runs settings hooks only in a trusted folder, and
+trusting the folder also admits the repository's own `.gemini/settings.json`,
+whose hooks then run after a warning and without consent, so Agent Harbor
+delivers Gemini hooks through a session-private extension instead
+([Hooks.md § Gemini CLI and folder trust](Hooks.md#gemini-cli-and-folder-trust)).
 
 Agent Harbor's own recording and coordination hooks
 ([Stackable-Hooks-Coordination-ABI.md](../Stackable-Hooks-Coordination-ABI.md))

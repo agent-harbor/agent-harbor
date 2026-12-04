@@ -722,6 +722,19 @@ impl CloudVmSessionLauncher {
         let base_image = spec.base_image.clone().unwrap_or_else(|| "default".to_string());
         let launch_lease = lease_id.clone();
         let session_id = spec.session_id.clone();
+        // The session's lifetime deadline (not a requested one): an AWS
+        // launch tags what it creates with it, clamped to
+        // `limits.max_deadline` (`aws_adapter_for_launch`).
+        let deadline = spec
+            .session_deadline_unix
+            .map(|unix| {
+                chrono::DateTime::<chrono::Utc>::from_timestamp(unix, 0).ok_or_else(|| {
+                    CloudLaunchError::Substrate(ah_vm::VmError::OperationFailed(format!(
+                        "the session's deadline {unix} is not a valid time"
+                    )))
+                })
+            })
+            .transpose()?;
         let vm_id = tokio::task::spawn_blocking(move || {
             // A shared AWS adapter mints this launch its own session, named
             // after its session and narrowed to its run (AWC-AREQ2).
@@ -730,6 +743,7 @@ impl CloudVmSessionLauncher {
                     aws,
                     &launch_lease,
                     session_id.as_deref(),
+                    deadline,
                 )?,
                 None => None,
             };
@@ -1431,10 +1445,17 @@ pub fn aws_ec2_config_from(
         table.get("credential").unwrap_or(&serde_json::Value::Null),
     )
     .map_err(|e| anyhow::anyhow!("invalid AWS credential configuration: {e}"))?;
+    // `[cloud.aws.limits]`: the limits `ah` enforces itself (AWC-AREQ5 L5),
+    // `limits.max_deadline` among them.
+    let limits = ah_cloud_vm::aws_tags::AwsLimits::from_config_table(
+        table.get("limits").unwrap_or(&serde_json::Value::Null),
+    )
+    .map_err(|e| anyhow::anyhow!("invalid AWS limits configuration: {e}"))?;
     Ok(ah_cloud_vm::aws::AwsEc2Config {
         endpoint_override: endpoint.filter(|ep| !ep.trim().is_empty()),
         launch,
         credential,
+        limits,
         ..ah_cloud_vm::aws::AwsEc2Config::default()
     })
 }
@@ -1903,6 +1924,13 @@ impl VmSessionLauncher for DaemonCloudVmSessionLauncher {
         VmSessionLauncher::reserve_instance_lease(launcher.as_ref(), spec).await
     }
 
+    /// An orchestrator that cannot be resolved admits any deadline here: the
+    /// launch that follows fails on it.
+    async fn max_instance_deadline(&self, spec: &VmLaunchSpec) -> Option<std::time::Duration> {
+        let launcher = self.launcher_for(spec).await.ok()?;
+        VmSessionLauncher::max_instance_deadline(launcher.as_ref(), spec).await
+    }
+
     async fn on_enrolled(
         &self,
         spec: &VmLaunchSpec,
@@ -1960,6 +1988,19 @@ impl VmSessionLauncher for CloudVmSessionLauncher {
                 spec.vm_orchestrator, spec.vm_name
             )
         })
+    }
+
+    /// An AWS adapter that mints contract sessions admits no deadline later
+    /// than the request plus its `limits.max_deadline` (AWC-AREQ5 L5), so the
+    /// handler clamps the session's deadline to that before the lease and the
+    /// token are recorded. Every other orchestrator, and an AWS adapter on the
+    /// legacy chain, has no such limit.
+    async fn max_instance_deadline(&self, spec: &VmLaunchSpec) -> Option<std::time::Duration> {
+        let _ = spec;
+        self.orchestrator
+            .as_aws_ec2()
+            .filter(|aws| aws.mints_sessions())
+            .map(ah_cloud_vm::aws::AwsEc2Orchestrator::max_deadline)
     }
 
     /// §5 step 3: drive the durable lease to `running` once the handler

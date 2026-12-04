@@ -102,6 +102,9 @@ pub enum PopupAction {
     /// Go to the inbox list's `n`-th item (its `Enter` and its rows' click
     /// targets).
     OpenInboxItem(usize),
+    /// Open the account popup in place of this one (the cost popup's
+    /// `Account` row, SVSB-AREQ17).
+    OpenAccountPopup,
 }
 
 /// A key a popup's content acts on besides the shared ones.

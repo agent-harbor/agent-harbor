@@ -1,0 +1,30 @@
+#+TITLE: native-question sessions in waiting_on_operator report awaiting_input false
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: the fleet hub (macbook-2012, 0.6.18-dev, hub-hff12), =GET /api/v1/sessions/{id}=
+  :area: crates/ah-rest-server (the session's =awaiting_input= projection)
+  :related: [[file:2026-12-02-the-claude-stop-hook-tests-see-awaiting-input-false-although-the-session-recorded-session-awaiting-input.org][the stop-hook awaiting_input projection (open)]], [[file:../milestones/2026-11-05-Needs-Input-Classifier.milestones.org][NI-M6 After sample (2026-12-04)]]
+  :END:
+
+* Observed
+
+  Of the 271 running sessions on 2026-12-04, 35 had =state_source:
+  native-question= and =state: waiting_on_operator= but
+  =awaiting_input: false= (54 others with the same source and state read
+  true). Of the 16 of them with a usable screen, 15 needed the operator
+  (12 at an idle prompt, 3 asking a question). They are the largest share
+  of NI-M6's recall misses (15 of 37).
+
+* Expected
+
+  One verdict per session: =awaiting_input= follows the state, so a session
+  in =waiting_on_operator= is awaiting input wherever the hub shows it.
+
+* Not verified
+
+  - Where the two fields are derived and what makes them disagree (an
+    older event, a parked flag, a recorder that publishes the state but not
+    the park).

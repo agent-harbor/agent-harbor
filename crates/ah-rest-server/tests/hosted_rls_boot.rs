@@ -6439,3 +6439,204 @@ async fn hosted_public_badge_reads_sessions_per_org_through_the_badge_service_po
     assert!(svg.starts_with("<svg"), "{svg}");
     assert_eq!(svg_unknown, 404);
 }
+
+/// The GitHub-Channel tables a single-owner hub keeps on PostgreSQL (FHA-M4,
+/// migration `20261204000100_github_channel_postgres_stores`) are served by no
+/// hosted path, and ah-migrate converges them so none can reach them:
+/// `chat_project_bindings` takes the forced tenant floor on `org_id` with no
+/// serving authority (`UNSERVED_TENANT_TABLES`), and `chat_webhook_deliveries`,
+/// which has no tenant column, keeps no grantee but its owner
+/// (`UNSERVED_TENANTLESS_TABLES`).
+///
+/// Proved here:
+///
+/// * the request login, signed for an organization or not, is refused a
+///   SELECT, INSERT, UPDATE and DELETE on both ("permission denied"), even
+///   after it held DML on them: production keeps the product and platform
+///   catalogs in one schema, where the platform migration grants the request
+///   role DML on every table, while this fixture keeps them apart. So the
+///   test grants that DML itself and migrates again, and the convergence pass
+///   must take it back;
+/// * the real hosted boot accepts the converged posture, and refuses, naming
+///   the relation, a request grant on either table, a PUBLIC grant and a
+///   column-only grant on the tenant-less one; the reverted catalog boots
+///   again.
+#[tokio::test]
+async fn hosted_github_channel_tables_are_unserved() {
+    let mut log = FailureLog::new("github-channel-tables-unserved");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_github_channel_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+
+    // What the platform migration's schema-wide grant does in production,
+    // where product and platform share one schema; the next migration's
+    // convergence must revoke it.
+    let admin = admin_pool(&db_url).await;
+    sqlx::raw_sql(&format!(
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.chat_project_bindings, \
+           public.chat_webhook_deliveries TO {request}",
+        request = names.request
+    ))
+    .execute(&admin)
+    .await
+    .expect("grant the request role DML, as the shared-schema platform pass does");
+    admin.close().await;
+    run_migration(MigrationConfig {
+        migration_database_url: db_url.clone(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("migrate again: convergence takes the grant back");
+
+    let org = uuid::Uuid::new_v4().to_string();
+    // (table, statements the request login must be refused)
+    let tables = [
+        (
+            "chat_project_bindings",
+            [
+                "SELECT count(*) FROM public.chat_project_bindings".to_string(),
+                format!(
+                    "INSERT INTO public.chat_project_bindings (channel_type, \
+                       platform_project_id, org_id, workspace_id, bound_by_ah_user_id, bound_at) \
+                     VALUES ('github', 'forged', '{org}', 'w', 'u', '0')"
+                ),
+                "UPDATE public.chat_project_bindings SET revoked_at = '0'".to_string(),
+                "DELETE FROM public.chat_project_bindings".to_string(),
+            ],
+        ),
+        (
+            "chat_webhook_deliveries",
+            [
+                "SELECT count(*) FROM public.chat_webhook_deliveries".to_string(),
+                "INSERT INTO public.chat_webhook_deliveries (delivery_id, channel_type, \
+                   received_at) VALUES ('forged', 'github', '0')"
+                    .to_string(),
+                "UPDATE public.chat_webhook_deliveries SET event_type = 'x'".to_string(),
+                "DELETE FROM public.chat_webhook_deliveries".to_string(),
+            ],
+        ),
+    ];
+    let signer = test_support::org_context_signer_for_names(&names);
+    ensure_drivers();
+    let request = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&serving_url)
+        .await
+        .expect("request login");
+    let mut reached = Vec::new();
+    for (table, statements) in &tables {
+        for statement in statements {
+            for signed in [true, false] {
+                let mut transaction = request.begin().await.expect("begin request probe");
+                if signed {
+                    ah_platform_api::security::set_org_context(&mut transaction, &signer, &org)
+                        .await
+                        .expect("sign the request transaction");
+                }
+                let outcome = sqlx::query(statement).execute(&mut *transaction).await;
+                transaction.rollback().await.expect("rollback");
+                let verdict = match &outcome {
+                    Err(error) if error.to_string().contains("permission denied") => None,
+                    Err(error) => Some(format!("error: {error}")),
+                    Ok(done) => Some(format!("ok: {} rows", done.rows_affected())),
+                };
+                log.record(format!(
+                    "{table} signed={signed} `{statement}` -> {verdict:?}"
+                ));
+                if let Some(verdict) = verdict {
+                    reached.push(format!(
+                        "{table} (signed={signed}) `{statement}`: {verdict}"
+                    ));
+                }
+            }
+        }
+    }
+    request.close().await;
+
+    let config = || hosted_config(&serving_url, &worker_url, &maintenance_url, &names);
+    let clean = Server::new(config()).await;
+    let clean_error = clean.as_ref().err().map(ToString::to_string);
+    drop(clean);
+    log.record(format!("clean_boot_result={clean_error:?}"));
+
+    // (relation, drift, exact revert, what the refusal names)
+    let request_role = &names.request;
+    let drifts = [
+        (
+            "chat_project_bindings",
+            format!("GRANT SELECT ON TABLE public.chat_project_bindings TO {request_role}"),
+            format!("REVOKE SELECT ON TABLE public.chat_project_bindings FROM {request_role}"),
+            "no-request-access tenant relation `chat_project_bindings`",
+        ),
+        (
+            "chat_webhook_deliveries",
+            format!("GRANT INSERT ON TABLE public.chat_webhook_deliveries TO {request_role}"),
+            format!("REVOKE INSERT ON TABLE public.chat_webhook_deliveries FROM {request_role}"),
+            "real-hosted `chat_webhook_deliveries` posture is unsafe",
+        ),
+        (
+            "chat_webhook_deliveries",
+            "GRANT SELECT ON TABLE public.chat_webhook_deliveries TO PUBLIC".to_string(),
+            "REVOKE SELECT ON TABLE public.chat_webhook_deliveries FROM PUBLIC".to_string(),
+            "real-hosted `chat_webhook_deliveries` posture is unsafe",
+        ),
+        (
+            "chat_webhook_deliveries",
+            format!(
+                "GRANT SELECT (delivery_id) ON TABLE public.chat_webhook_deliveries \
+                 TO {request_role}"
+            ),
+            format!(
+                "REVOKE SELECT (delivery_id) ON TABLE public.chat_webhook_deliveries \
+                 FROM {request_role}"
+            ),
+            "real-hosted `chat_webhook_deliveries` posture is unsafe",
+        ),
+    ];
+    let mut refusals = Vec::new();
+    for (table, drift, revert, named) in &drifts {
+        let admin = admin_pool(&db_url).await;
+        sqlx::raw_sql(drift)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("seed drift on {table}: {error}"));
+        let result = Server::new(config()).await;
+        let error = result.as_ref().err().map(ToString::to_string);
+        drop(result);
+        log.record(format!("drift={drift} boot_result={error:?}"));
+        sqlx::raw_sql(revert)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("revert drift on {table}: {error}"));
+        admin.close().await;
+        refusals.push((drift.clone(), *named, error));
+    }
+    let restored = Server::new(config()).await;
+    let restored_error = restored.as_ref().err().map(ToString::to_string);
+    drop(restored);
+    log.record(format!("restored_boot_result={restored_error:?}"));
+    fixture.release().await;
+
+    assert!(
+        reached.is_empty(),
+        "the request login reached a GitHub-Channel table: {reached:#?}"
+    );
+    assert_eq!(clean_error, None, "the converged posture must boot");
+    for (drift, named, error) in refusals {
+        let error = error.unwrap_or_else(|| panic!("drift `{drift}` must refuse hosted startup"));
+        assert!(
+            error.contains(named) && error.contains("refusing production startup"),
+            "the refusal for `{drift}` must name `{named}`: {error}"
+        );
+    }
+    assert_eq!(restored_error, None, "the reverted catalog must boot");
+}

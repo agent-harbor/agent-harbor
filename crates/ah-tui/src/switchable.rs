@@ -995,6 +995,12 @@ impl SwitchableSession {
     /// (0: the cost, 1: the spending rate): the one that was clicked.
     fn open_cost_popup_at(&mut self, anchor_index: usize) {
         self.status_popup = Some(crate::view::cost_popup::cost_popup_at(anchor_index));
+        // The popup names the account and its limits (SVSB-AREQ17): read them
+        // once more as it opens, as the account popup does.
+        let usage = self.activity.session_usage();
+        if usage.account_popup_offered() {
+            usage.open_account();
+        }
     }
 
     /// Whether the version popup is open (`specs/Session-Viewer-Status-Bar.md`
@@ -1111,6 +1117,12 @@ impl SwitchableSession {
             PopupAction::OpenInboxItem(index) => {
                 self.close_status_popup();
                 self.go_to_inbox_item(index);
+            }
+            // The cost popup's `Account` row: one status-row popup is open at
+            // a time (SVSB-AREQ11), so the account popup replaces it.
+            PopupAction::OpenAccountPopup => {
+                self.close_status_popup();
+                self.open_account_popup();
             }
         }
     }
@@ -1518,6 +1530,19 @@ impl SwitchableSession {
         self.activity.set_fs_snapshot_mode(mode);
         // New conversation follows the snapshot mode too (SVSB-AREQ18).
         self.refresh_live_status();
+    }
+
+    /// Set the status-row facts the session's agent shows on its own screen
+    /// (`specs/Agent-Capability-Model.md` ACM-AREQ2,
+    /// [`crate::view::status_bar::agent_screen_facts`]). Only the native view,
+    /// which draws the agent's own screen above its row, leaves their widgets
+    /// out; the Agent Activity view keeps every widget
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ16).
+    pub fn set_agent_screen_facts(
+        &mut self,
+        facts: &'static [ah_scenario_format::agent_question::ScreenFact],
+    ) {
+        self.native.set_agent_screen_facts(facts);
     }
 
     /// Set the session's third-party agent, whose inset in the gutter table
