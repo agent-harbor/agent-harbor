@@ -283,7 +283,9 @@ origin resolution as the CLI and WebUI; only the presentation differs.
 ## Permalink and Token Model
 
 A permalink identifies a shared session and encodes the capability to open it. The
-session itself is addressed by its existing **ULID** session id; the share adds a
+session itself is addressed by its existing session id, an opaque string compared exactly
+(a top-level id or a child id `<parent>.<suffix>`, see
+[CLI/session.md § Session id prefixes](CLI/session.md#session-id-prefixes)); the share adds a
 **capability token** that authorizes a scope against that id.
 
 ```
@@ -324,7 +326,7 @@ view.
 ```
 share_grant:
   id            ULID
-  session_id    ULID
+  session_id    the session id (opaque string)
   tenant_id     the owning tenant
   created_by    ah_user_id (the owner who shared)
   mode          view | suggest | drive
