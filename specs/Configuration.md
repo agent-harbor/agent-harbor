@@ -919,7 +919,33 @@ files. A key whose purpose is a per-process override declares
 `process-input = admitted` and names the variable or flag
 (`daemon.idle-timeout-secs` and `ah server start --idle-timeout`;
 `llm-proxy.allow-plain-http` for `ah server start`). Each such admission is
-listed in the key's section.
+listed in the key's section. Decided (open question 2): a `host` key reads
+the environment or command line only if its declaration admits them, and
+`daemon.idle-timeout-secs` and `llm-proxy.allow-plain-http` are declared so,
+keeping what works today. _Approved 2026-12-04 by ZK (CKS open question 2: the daemon's environment and command line)._
+
+**Daemon-wide keys a task may narrow (`host-narrowable`).** Decided (open
+question 3): a fourth scope for a key whose value the daemon holds for the
+host but which a workspace or repository may restrict for its own tasks.
+_Approved 2026-12-04 by ZK (CKS open question 3: a fourth scope, daemon-wide and narrowable per task)._ As decided:
+
+- The host value, resolved from the `host` layers, is the ceiling.
+- A workspace or repository layer, resolved for the task as a `task` key is,
+  may move the value only in the narrowing direction the key declares (for
+  example: turn a probe off; add entries to an exclusion list); a value that
+  would widen it is refused and reported like a scope refusal.
+- The user sees one key name. `ah config --explain-security` shows the host
+  ceiling and the narrowed value for the task or directory it explains.
+
+Details below are approval: pending. The narrowing direction is the key's
+existing lattice where it has one (boolean `false` wins; a list is a union
+for exclusions, an intersection for allow-lists); a key without a lattice
+cannot be `host-narrowable`. The daemon applies the narrowed value for the
+work it does for that task's workspace or repository (the probe of that
+repository, the fetch of that workspace's remotes) and the ceiling for
+everything else. First candidates: the account limits probe's `enabled`,
+`repository-fetcher.exclude`, and `[inbox] default-priority` (whose
+narrowing direction CKS-M1 states).
 
 #### The declaration (proposed)
 
@@ -1071,22 +1097,28 @@ number of keys refused from it by scope.
 
 1. **Database organization and team layers for `host` keys.** They are
    administratively authored, not workspace settings, but which organization
-   applies depends on the task, and a server serves several. Proposed:
+   applies depends on the task, and a server serves several. Option A:
    refused for `host` keys (RSF-M1 amendment 27's rule), with an organization
    that wants to set a device-wide key doing so through the managed file its
-   deployment tool writes. Alternative: admitted on a device daemon signed in
-   to exactly one organization.
-2. **The daemon's environment and command line.** Proposed: not admitted
-   unless declared. Today the existing rules disagree: `daemon.idle-timeout-secs`
-   and `llm-proxy.allow-plain-http` admit the environment, and
-   `[repository-fetcher]` ignores it.
-3. **Keys with a daemon default that a workspace or task may narrow.** The
+   deployment tool writes. Option B: admitted on a device daemon signed in
+   to exactly one organization. The operator chose neither (2026-12-04) and
+   asked: "perhaps we can introduce some scoping of the configuration value
+   itself?" Option C, drafted below in
+   [Organization-scoped values](#organization-scoped-values-option-c-for-open-question-1), approval: pending.
+2. **The daemon's environment and command line.** Decided: not admitted
+   unless declared ([The scopes](#the-scopes-proposed)). _Approved 2026-12-04 by ZK (CKS open question 2: the daemon's environment and command line)._
+   The existing rules disagreed: `daemon.idle-timeout-secs` and
+   `llm-proxy.allow-plain-http` admitted the environment (now declared so),
+   and `[repository-fetcher]` ignores it.
+3. **Keys with a daemon default that a workspace or task may narrow.**
+   Decided: the fourth scope, `host-narrowable`
+   ([The scopes](#the-scopes-proposed)). _Approved 2026-12-04 by ZK (CKS open question 3: a fourth scope, daemon-wide and narrowable per task)._ The cases that raised it: The
    account limits probe's `enabled` "may be turned off by a repository", but
    the scheduler is daemon-wide and no repository is in its resolution.
    `[inbox] default-priority` sets a session's priority per task, while the
    daemon orders the inbox from host configuration. A workspace may want its
    own remotes left out of background fetching, while
-   `repository-fetcher.exclude` is `host`. Options: a
+   `repository-fetcher.exclude` is `host`. The options were a
    fourth scope (`host`, narrowable per task, combined by the key's lattice),
    or declaring such keys as two keys.
 4. **`invocation` as its own scope** or a case of `task` (the foreground
@@ -1107,6 +1139,52 @@ number of keys refused from it by scope.
 7. **Reporting for one task.** Whether `ah config --explain-security` needs a
    `--session <id>` form that explains the resolution a running task used, as
    opposed to the one the current directory would get.
+
+#### Organization-scoped values (option C for open question 1)
+
+> **Status:** approval: pending. Drafted 2026-12-04 from the operator's
+> question on open question 1: "perhaps we can introduce some scoping of the
+> configuration value itself?"
+
+A `host` or `host-narrowable` key whose declaration says `org-scoped` may hold,
+besides its unscoped value, values scoped to an organization and to a team
+within it. One daemon then holds per-organization values and applies, for each
+piece of work, the value of the organization (and team) the work is for:
+
+- **Where scoped values come from.** The database organization and team
+  layers, which open question 1 asked about, are admitted for an
+  `org-scoped` key as values scoped to their own organization or team, never
+  as unscoped values. The system, managed and user files may also hold scoped
+  values, in a table naming the organization (and team) by its identifier. An
+  unscoped value comes only from the layers the key's scope already admits.
+- **Which value applies.** Work for a task or session uses the value scoped
+  to its organization and team, then its organization's, then the unscoped
+  value; pins and the monotonic policy floor apply within each scope as they
+  do today, and a scoped value never relaxes a pin or floor of the unscoped
+  layers. A daemon operation done for one organization (a fetch of a
+  repository only that organization's tasks use, that organization's account
+  limits probe) uses that organization's value.
+- **Work with no organization.** A task outside any organization, and daemon
+  work that is for no single organization (idle shutdown, enrollment, a fetch
+  of a repository tasks of several organizations share), use the unscoped
+  value. Where such work serves several organizations and the key is
+  security-critical, the daemon uses the most restrictive of those
+  organizations' values and the unscoped value, by the key's lattice.
+- **Keys that are not `org-scoped`.** A daemon-wide key whose behaviour has no
+  organization (`daemon.idle-timeout-secs`, `daemon.autostart`,
+  `user-config-location`, the enrollment keys) is not `org-scoped`. A scoped
+  value of such a key is refused and reported like a scope refusal.
+- **A hosted server.** The organization is the request's signed tenant. Its
+  scoped values come from that organization's database layers, the unscoped
+  value from the server's host files. A tenant's scoped value affects only
+  work for that tenant; keys that set the server's process-wide behaviour are
+  not `org-scoped`, so no tenant can change them.
+- **Reporting.** `ah config --explain-security` shows, for an `org-scoped` key,
+  the unscoped value and each organization's (and team's) scoped value the
+  daemon holds, with the layer each came from, and names which one the
+  explained task or directory uses. `--org <id>` restricts the report to one
+  organization's resolution. On a hosted server the report shows an
+  organization's scoped values only to that organization's administrators.
 
 ### Non-overridable pins (generalized)
 

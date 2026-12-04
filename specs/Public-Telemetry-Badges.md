@@ -535,7 +535,7 @@ or `/finalize`:
      the current opt-outs and hidden organizations. So a commit that sessions of two
      organizations observed keeps counting when one of them opts out or is hidden, with no
      further session activity, and counts again under the first when it opts back in; one only
-     an excluded organization observed does not count.
+     an excluded organization observed does not count. _Approved 2026-12-04 by ZK (badges M8: per-organization observations behind a deduplicated row)._
 3. **Merge State: Git Detection, Optional Forge Verification**:
    A request counts as merged once a session observed its merge in Git (§1 item 5, the ledger
    rule of item 2) or a session merged it through the forge CLI; neither needs a forge webhook.
@@ -736,7 +736,7 @@ and computes again, and never answers with what it computed under the old settin
 an opt-out or a hide, the origin serves no badge computed before it, and a shared cache
 may keep serving an earlier response for at most its `Cache-Control` lifetime
 (`max-age` plus `stale-while-revalidate`, 65 minutes); a copy someone already downloaded
-cannot be withdrawn.
+cannot be withdrawn. _Approved 2026-12-04 by ZK (badges M7: a rollup computed under a withdrawn policy is never served)._
 
 The badge settings (the configuration endpoints, `ah profile badge` and the WebUI settings
 page) show the user the **included-organizations list**: every organization their sessions
@@ -757,7 +757,7 @@ service reads the owner's sessions in every organization the owner has had a ses
 leave), each in that organization's signed request transaction, and reads their events there;
 the badge service role holds nothing on `sessions`, `tasks` or `session_events`. A former
 member's sessions keep feeding their badge until the organization opts out or the owner hides
-it. No attribution row grants a session read by itself. ☐ Not built: the read covers only the
+it (_Approved 2026-12-04 by ZK (badges M9: a former member's sessions keep feeding their badge)._). No attribution row grants a session read by itself. ☐ Not built: the read covers only the
 organizations `user_memberships` names and those the owner's ledger rows count under (M9 in
 the [milestones](../milestones/2026-10-22-Public-Telemetry-Badges.milestones.org)).
 

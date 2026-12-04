@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M5 completed 2026-11-18. M3: the pre-tenant webhook resolution (GitHub by the App-signed installation.id, GitLab by the per-install hook URL, route tenant-exempt) and its three 2026-11-18 follow-ups (c7160173e6, 1b574b201e) and the finalization-time git merge detection (c1351a2fb0, ee9da7c6dc, 6a8bd8a038, 85a0ef254c) are landed on agents; M3: the four choices of the git-detected merges wording and target-branch choice (a) were approved 2026-11-26 by operator, relayed by fm-mgr; M3's trust note was approved 2026-11-29 by operator (relayed by fm-mgr); M3 stays partially_completed on the external steps (E1 to E3). M6: the periodic detector over the repository fetcher (7fedff5c25 with tests 1be8d107f8, a28f375fef, 133dc33346) and RSF-M1 stage 4's [repository-fetcher] configuration landed on agents 2026-11-24 (3575ee9d58); The D6 and D7 Spec Changes wording was approved 2026-11-26 by operator, relayed by fm-mgr; M6 stays in_progress until RSF-M1 completes (its detector uses the fetcher's keep, and RSF-M1's keep-copy issue issues/2026-11-24-a-keeps-copy-into-a-blob-less-mirror-fails-on-a-delta-against-a-blob-it-lacks.org awaits an operator decision). External steps: the GitHub App pull_request subscription; re-registering existing GitLab hooks to the per-install URL. Manual step of M4: acknowledge, merge and apply infra pull request #600 (edge Worker route of the public SVG badge) M6 completed 2026-11-29: RSF-M1 completed (keep copy 7efd12b724, d060dcab09), so the periodic detector it depends on is whole. M3 waits only on the external steps E1 to E3.
-  :last_updated: 2026-11-26
-  :current_milestone: M6
+  :next_steps: M7, M8 and M9 spec text approved 2026-12-04 by operator (relayed by fm-mgr); M7 in progress (test-first), then M8 and M9. M5 completed 2026-11-18. M3: the pre-tenant webhook resolution (GitHub by the App-signed installation.id, GitLab by the per-install hook URL, route tenant-exempt) and its three 2026-11-18 follow-ups (c7160173e6, 1b574b201e) and the finalization-time git merge detection (c1351a2fb0, ee9da7c6dc, 6a8bd8a038, 85a0ef254c) are landed on agents; M3: the four choices of the git-detected merges wording and target-branch choice (a) were approved 2026-11-26 by operator, relayed by fm-mgr; M3's trust note was approved 2026-11-29 by operator (relayed by fm-mgr); M3 stays partially_completed on the external steps (E1 to E3). M6: the periodic detector over the repository fetcher (7fedff5c25 with tests 1be8d107f8, a28f375fef, 133dc33346) and RSF-M1 stage 4's [repository-fetcher] configuration landed on agents 2026-11-24 (3575ee9d58); The D6 and D7 Spec Changes wording was approved 2026-11-26 by operator, relayed by fm-mgr; M6 stays in_progress until RSF-M1 completes (its detector uses the fetcher's keep, and RSF-M1's keep-copy issue issues/2026-11-24-a-keeps-copy-into-a-blob-less-mirror-fails-on-a-delta-against-a-blob-it-lacks.org awaits an operator decision). External steps: the GitHub App pull_request subscription; re-registering existing GitLab hooks to the per-install URL. Manual step of M4: acknowledge, merge and apply infra pull request #600 (edge Worker route of the public SVG badge) M6 completed 2026-11-29: RSF-M1 completed (keep copy 7efd12b724, d060dcab09), so the periodic detector it depends on is whole. M3 waits only on the external steps E1 to E3.
+  :last_updated: 2026-12-04
+  :current_milestone: M7
   :executive_summary: Serve live, server-generated SVG telemetry badges at /badges/users/<handle>/telemetry.svg backed exclusively by work executed inside Agent Harbor sessions (LLM token capture, autonomous session runs, anti-halting recoveries, deep research briefs, and session-attributed Git commits/PRs/LOC deltas), with default-off granular privacy controls and ETag/Cache-Control edge caching.
   :END:
 
@@ -1149,6 +1149,8 @@
 
    =specs/Public-Telemetry-Badges.md= § Badge Scope Across Organizations: a materialization that finds the opt-outs moved after storing its rollup deletes the row and computes again, and never answers with the stale rollup. Today =badge_rollup= in =crates/ah-rest-server/src/telemetry_badges.rs= deletes the row (=rollups.invalidate=) but still returns the view it computed, so that one response, which public caches may keep for 65 minutes, carries the opted-out organization's numbers.
 
+   Spec text (7522b184da): _Approved 2026-12-04 by ZK (badges M7: a rollup computed under a withdrawn policy is never served)._
+
 *** Deliverables
     - [ ] =badge_rollup= recomputes under the new opt-outs when the post-store re-read differs, and answers only with that.
 
@@ -1164,6 +1166,8 @@
    :END:
 
    =specs/Public-Telemetry-Badges.md= § 2 "Organization of a row": the ledger keeps one observation per observing organization beside each deduplicated commit and request row, and materialization counts the row under the earliest observation of a feeding organization. Today =badge_attributed_commits= and =badge_attributed_prs= hold one =org_id= per row, which moves only on a later feeding observation (=takeover_predicate= in =crates/ah-local-db/src/telemetry_badges.rs=), and uploaded frames are not replayed, so a row first observed under an organization that then opts out stops counting although another organization observed it.
+
+   Spec text (d880a21325): _Approved 2026-12-04 by ZK (badges M8: per-organization observations behind a deduplicated row)._
 
 *** Deliverables
     - [ ] A per-organization observation relation (row key, =org_id=, first observation time, line counts) written by the ledger's idempotent writes at ingest and at replay, with a migration that seeds it from each existing row's =org_id=.
@@ -1181,6 +1185,8 @@
    :END:
 
    =specs/Public-Telemetry-Badges.md= § "Badge Scope Across Organizations" (operator decision 2026-11-30, question Q-948): on the hosted plane the badge service reads the owner's sessions in every organization the owner has had a session in, recorded in an owner-scoped badge projection while they are a member and kept after they leave. Today =member_org_ids= (=crates/ah-rest-server/src/telemetry_badges.rs=) reads current memberships through =user_memberships=, and the materialization adds only the organizations the owner's ledger rows count under, so a former member who never committed in an organization loses that organization's sessions from their badge while one who committed keeps them.
+
+   Spec text (7a44df6957): _Approved 2026-12-04 by ZK (badges M9: a former member's sessions keep feeding their badge)._
 
 *** Deliverables
     - [ ] An owner-scoped badge projection relation (owner, =org_id=, first session time), a class-B badge relation written by the badge service path when a session of the owner is recorded or replayed while the owner is a member of its organization, never deleted when the membership ends; a migration seeds it from the owners' existing sessions and ledger rows.
