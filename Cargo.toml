@@ -443,6 +443,8 @@ members = [
   # 8.3 short-name resolution for path classification, shared by the
   # AgentHarborFS interpose shim and the WinFsp adapter
   "crates/ah-win-short-names",
+  "crates/ah-windows-updater",
+  "crates/ah-windows-updater/msi-guard",
   "crates/ah-workflows",
   "crates/ah-workspace-delta",
   "crates/ah-workspace-template",

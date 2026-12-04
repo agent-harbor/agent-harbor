@@ -124,6 +124,18 @@
   covers the remote case *with* a permitted alternate (fixed by Q114) and
   says nothing of daemon tasks; no record covers these two paths.
 
+  2026-12-04: a second review (deep-think review of the remote-llm-proxy
+  cluster, batch r15d001) raised the remote half again, asking for the
+  intent's delivery to be acknowledged, deduplicated by binding generation,
+  cancellable and recovered after a daemon or proxy crash, and for a test
+  of the real =running= → =Dormant= → resumed sequence rather than a
+  forwarded =429=. Its independent reader found the =park= bullet of
+  =specs/Remote-LLM-Proxy-Account-Selection.md= § Runtime switching and
+  wait-out and its =☐= status line unchanged at =5aa3a10dad=. Item 1 of
+  * Decision (a durable intent, acknowledged only once durable) and the
+  remote-path test under * Confirmation cover it; the fix's test adds a
+  daemon restart between the intent and the reset.
+
 * Related
 
   - [[file:2026-11-04-a-remote-mode-claude-session-met-its-5-hour-limit-without-a-switch-and-nothing-records-why.org][2026-11-04 remote-mode limit without a switch]] (decision Q114).
