@@ -828,8 +828,11 @@ target with the `:landing_branch:` property of its `* Document` heading
 ([Milestones-Files.md → `* Document` properties](Milestones-Files.md));
 without one it lands on its repository's agentic mainline. A branch is
 **active** while at least one milestones file declares it and has a milestone
-that is not completed, or while a live session works on it; in a multi-repo
-workspace the same branch name across repositories is one active branch.
+that is not completed, while a live session works on it, or while it holds an
+approved AREQ card that its repository's agentic mainline does not, until it
+lands or the operator withdraws the card; in a multi-repo workspace the same
+branch name across repositories is one active branch.
+☐ Not implemented: [a branch whose plans are complete leaves the scan set before it lands](../issues/2026-12-04-the-areq-ledger-merges-two-different-cards-that-share-an-id-and-drops-an-approved-card-whose-branch-completed-its-plans.org).
 `repro branch` is one way to create one; any VCS branch of that name serves.
 The ledger groups by active branch where it grouped by initiative.
 
