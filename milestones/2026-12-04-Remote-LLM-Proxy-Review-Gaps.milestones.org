@@ -91,6 +91,23 @@
 *** Outstanding Tasks
     - [ ] Write the test above first; it fails on today's code.
 
+** RLPG-M7: Every agent's TLS verifier is shown to enforce the CA's name constraints
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =remote_proxy_ca_out_of_scope_leaf_rejected_by_agent_tls_stacks= covers every verifier an agent checks the proxy CA with: Bun (Claude Code), Go on Linux, and Go on macOS through the system trust settings the launch installs the CA into (=agy=), beside rustls, curl and Node.js ([[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] § Key Integration Tests; [[file:../specs/Remote-LLM-Proxy-Trust.md][Remote-LLM-Proxy-Trust.md]] decision Q30, Rationale).
+
+*** Verification
+    - test_name: remote_proxy_ca_out_of_scope_leaf_rejected_by_agent_tls_stacks
+      description: For each verifier, a leaf for a host outside the permitted subtrees, signed by the name-constrained proxy CA, is refused; the macOS case runs a Go client after the CA is installed in the user's admin trust settings as the launch does. Control: a leaf for a permitted proxy name is accepted by the same verifier.
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] Extend the test first; today it covers rustls, curl and Node.js only, and the macOS system-trust path is unverified (Remote-LLM-Proxy-Trust decision Q11: "macOS verification pending").
+
 ** RLPG-M4: A provider-restricting policy serves the Goose and Qwen Code accounts it permits
    :PROPERTIES:
    :status: planned
@@ -110,20 +127,3 @@
 
 *** Outstanding Tasks
     - [ ] Write the test above first; it fails on today's code.
-
-** RLPG-M5: Every agent's TLS verifier is shown to enforce the CA's name constraints
-   :PROPERTIES:
-   :status: planned
-   :depends_on:
-   :END:
-
-*** Deliverables
-    - [ ] =remote_proxy_ca_out_of_scope_leaf_rejected_by_agent_tls_stacks= covers every verifier an agent checks the proxy CA with: Bun (Claude Code), Go on Linux, and Go on macOS through the system trust settings the launch installs the CA into (=agy=), beside rustls, curl and Node.js ([[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] § Key Integration Tests; [[file:../specs/Remote-LLM-Proxy-Trust.md][Remote-LLM-Proxy-Trust.md]] decision Q30, Rationale).
-
-*** Verification
-    - test_name: remote_proxy_ca_out_of_scope_leaf_rejected_by_agent_tls_stacks
-      description: For each verifier, a leaf for a host outside the permitted subtrees, signed by the name-constrained proxy CA, is refused; the macOS case runs a Go client after the CA is installed in the user's admin trust settings as the launch does. Control: a leaf for a permitted proxy name is accepted by the same verifier.
-      status: pending
-
-*** Outstanding Tasks
-    - [ ] Extend the test first; today it covers rustls, curl and Node.js only, and the macOS system-trust path is unverified (Remote-LLM-Proxy-Trust decision Q11: "macOS verification pending").
