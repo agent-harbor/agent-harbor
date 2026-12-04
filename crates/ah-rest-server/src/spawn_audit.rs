@@ -258,7 +258,7 @@ mod tests {
     }
 
     fn is_scrub(line: &str) -> bool {
-        ["scrub_tokio", "scrub_std", "env_clear()"]
+        ["scrub_tokio", "scrub_std", "allow_list_std", "env_clear()"]
             .iter()
             .any(|scrub| line.contains(scrub))
     }
