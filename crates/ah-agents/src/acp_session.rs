@@ -543,6 +543,12 @@ async fn run_remote_exec(
     .context("join remote command-exec thread")?
 }
 
+/// Set on a resumed launch of a generic ACP agent: the agent's own session
+/// id, which the session opens with `session/load` instead of `session/new`
+/// (`specs/REST-Service/API.md` § Send Prompt to Existing Session, the
+/// proposed amendment of 2026-12-02).
+pub const ACP_LOAD_SESSION_ENV: &str = "AH_ACP_LOAD_SESSION";
+
 /// Configuration for an ACP agent session.
 #[derive(Debug, Clone)]
 pub struct AcpSessionConfig {
@@ -1445,6 +1451,21 @@ impl AcpAgentSession {
             );
         }
 
+        // A resume of a generic ACP agent opens the agent's own earlier
+        // session with `session/load` instead of starting one
+        // (`specs/REST-Service/API.md` § Send Prompt to Existing Session, the
+        // proposed amendment of 2026-12-02). The agent must advertise it.
+        let load_session_id =
+            std::env::var(ACP_LOAD_SESSION_ENV).ok().filter(|id| !id.trim().is_empty());
+        let agent_loads_sessions = init_result.agent_capabilities.load_session;
+        if let Some(id) = &load_session_id {
+            if !agent_loads_sessions {
+                return Err(anyhow::anyhow!(
+                    "the agent does not advertise loadSession, so its session {id} cannot be resumed"
+                ));
+            }
+        }
+
         // Send session/new request
         let mut session_new_request = serde_json::json!({
             "jsonrpc": "2.0",
@@ -1463,6 +1484,10 @@ impl AcpAgentSession {
                 }
             }
         });
+        if let Some(id) = &load_session_id {
+            session_new_request["method"] = serde_json::json!("session/load");
+            session_new_request["params"]["sessionId"] = serde_json::json!(id);
+        }
         if let Some(hook_path) = claude_remote_bash_hook.as_ref() {
             session_new_request["params"]["_meta"]["claudeCode"]["options"]["settings"]["hooks"]
                 ["PreToolUse"] = serde_json::json!([{
@@ -1594,7 +1619,10 @@ impl AcpAgentSession {
                     })
                     .and_then(|option| option["id"].as_str())
                     .map(str::to_owned);
-                if let Some(agent_sid) = result.get("sessionId").and_then(|s| s.as_str()) {
+                let loaded_sid = load_session_id.as_deref();
+                if let Some(agent_sid) =
+                    loaded_sid.or_else(|| result.get("sessionId").and_then(|s| s.as_str()))
+                {
                     if agent_sid != self.entry.session_id() {
                         // Agent is using a different session ID
                         self.entry.set_agent_session_id(Some(agent_sid.to_string())).await;
@@ -1626,6 +1654,39 @@ impl AcpAgentSession {
 
         // Update state to Active
         self.entry.set_state(SessionState::Active).await;
+
+        // Report the agent's own session id, so a later resume can open it
+        // again with `session/load` (source `acp-load-session`) or knows it
+        // cannot (`acp`).
+        let native_session_id = self
+            .entry
+            .get_agent_session_id()
+            .await
+            .unwrap_or_else(|| self.entry.session_id().to_string());
+        let report = SessionEvent::AgentSessionReport {
+            report: ah_domain_types::AgentSessionReport {
+                agent: "acp".to_string(),
+                native_session_id,
+                total_cost_usd: None,
+                resumed: load_session_id.is_some(),
+                reported_at_ms: u64::try_from(Utc::now().timestamp_millis()).unwrap_or_default(),
+                source: if agent_loads_sessions {
+                    "acp-load-session"
+                } else {
+                    "acp"
+                }
+                .to_string(),
+            },
+            ts: Utc::now(),
+        };
+        Self::emit_event_static(
+            report,
+            &self.event_buffer,
+            &self.sinks,
+            &self.event_notify,
+            self.entry.session_id(),
+        )
+        .await;
 
         // Spawn background task to process agent output
         self.spawn_output_processor(init_result.stdout_reader).await;
