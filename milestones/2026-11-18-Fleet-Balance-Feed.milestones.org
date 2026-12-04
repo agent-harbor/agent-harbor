@@ -376,6 +376,32 @@
 *** Modules to Study & Entry Points
     - =specs/Fleet-Balance/Away-Hours.md= § The away condition and § Stopping when the operator returns; =specs/Fleet-Balance/Backlog-Remedies.md= § Plenty and low; =specs/Trigger-Bindings.md= § Fleet conditions.
 
+** FBAL-M8: Operator supply with several answering people
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FBAL-M6
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   =crates/ah-fleet-balance= computes one operator's supply. Balance-Model.md
+   § Operator supply gives the rule for several people answering a
+   workspace's items.
+
+*** Deliverables
+    - [ ] Operator supply input per person: each answering person's =A_H / a= from their own signals or priors, and for each waiting item the people eligible to answer it (its route and the grants it needs).
+    - [ ] =O= is the largest decision load the people can serve, as a flow from waiting items to the people eligible for them, each person bounded by their own capacity; with everyone eligible for everything it equals the sum.
+    - [ ] Attribution and display: an item counts against the person who answers it; the hub's snapshot carries one operator square for the workspace, and a person's own supply is shown only on their own surfaces.
+
+*** Verification
+    - test_name: test_operator_supply_counts_only_what_eligible_people_can_answer
+      description: Two people of ten sessions each, every waiting approval routed to (or needing a grant held only by) the first; =O= is 10, not 20. Control: the same people with every item open to both give =O= = 20, the sum.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =specs/Fleet-Balance/Balance-Model.md= § Operator supply =O=; =specs/Fleet-Balance/Operator-Capacity.md=.
+    - =crates/ah-fleet-balance/src/operator.rs= (=operator_supply=, =OperatorSupply=), =inputs.rs= (=OperatorInput=).
+
 * References
   - =~/ah/tray-audit.md= and =~/ah/tray-decisions.md= (Q3).
   - [[file:2026-11-18-Slint-Tray-and-Launcher.milestones.org][Slint Tray and Launcher]]: STL-M14 depends on FBAL-M3.

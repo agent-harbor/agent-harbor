@@ -241,9 +241,14 @@ median that is not positive), no cap applies and `O = O_fit`.
   linearly near saturation), to be calibrated from the history.
 - `O` is fleet-wide; each pool's share is proportional to its running and
   ready work, as for inference. With several people answering a workspace's
-  items, `O` is the sum of each person's `A_H / a`, each from that person's
-  own signals or priors (Open question 5 of
-  [Fleet-Balance.md](Fleet-Balance.md#open-questions)).
+  items, `O` is the largest decision load the people can serve when each
+  waiting item can go only to the people eligible to answer it (its route and
+  the grants it needs), each person's capacity being their own `A_H / a`, from
+  that person's own signals or priors; when anyone may answer anything this
+  is the sum. An item counts against the person who answers it. The hub shows
+  one operator square for the workspace, and each person sees their own
+  supply only on their own surfaces.
+  ☐ Not implemented: [FBAL-M8](../../milestones/2026-11-18-Fleet-Balance-Feed.milestones.org).
 - An `unknown` verdict makes `O` unknown, listed under `unknown.operator`;
   it is never counted as zero supply.
 - **No upper bound.** A fleet whose questions are all answered by the manager
