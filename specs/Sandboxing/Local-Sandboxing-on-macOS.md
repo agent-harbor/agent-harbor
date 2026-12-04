@@ -624,27 +624,35 @@ To avoid requiring `sudo` for every sandbox invocation, Agent Harbor uses a priv
 
 - Expose live metrics to the supervisor for observability.
 
-- **The host's RunQuota endpoint** `[status:proposed]` (proposed 2026-12-01;
-  not yet approved). When the host configuration names one
-  ([`[sandbox.runquota]` or, for a sandbox job, `[sandbox-jobs.runquota]`](../Configuration.md#sandbox-runquota-endpoint)),
+- **Host endpoints carried into a sandbox** `[status:proposed]` (proposed
+  2026-12-01, restated 2026-12-04 as a generic mechanism; not yet approved).
+  For each host integration of the launch
+  ([Configuration § Sandbox host integrations](../Configuration.md#sandbox-host-integrations)),
   every Seatbelt profile admits a connect to **exactly that socket**, by its
   path as given and as resolved. It is carried read-only by its own path,
   with its ancestors pinned, as the task-manager sockets are (§5.2). The
-  profile also allows `file-read-metadata` on the socket's directory,
-  because RunQuota's client checks that directory's owner and mode before it
-  connects.
-  - **The client's environment.** The launcher sets `RUNQUOTA_SOCKET` to the
-    path. There is no user namespace on macOS, so the directory's real owner
-    and group are what the client sees, and no owner or group override is
-    set.
-  - **The class.** macOS serves no class sockets yet, so the class is claimed
-    by name over the shared socket. A sandbox job's configured `class` (`ci`)
-    becomes `RUNQUOTA_CLASS`. An agent session's sandbox gets no class unless
-    the operator sets one in `[sandbox.runquota]`.
-  - **What it does not do.** No `cpu.max` exists to split, so a leased step's
-    width is held by RunQuota's own client-side means, not by the sandbox.
-  - **Test:** `t_ah_sandbox_ci_step_holds_host_lease` runs on macOS arm64
-    against a test-owned `runquotad`.
+  profile also allows `file-read-metadata` on the socket's directory, because
+  a client may check that directory's owner and mode before it connects.
+  - **Where it appears.** At its host path: macOS has no mount namespace to
+    place it elsewhere, so `directory` and `socket-name` do not apply, and
+    `{socket}` and `{directory}` are the host path and its directory.
+  - **The client's environment.** The launcher sets the integration's `env`.
+    There is no user namespace, so `{uid}` and `{gid}` are the caller's real
+    ids, and the directory's real owner and group are what a client sees.
+  - **What it does not do.** There is no `cpu.max` to split, so
+    `delegate-cgroup` is refused on macOS and reported. A service that sizes
+    work does it by its own client-side means, not through the sandbox.
+  - **The `runquota` preset on macOS** sets only `RUNQUOTA_SOCKET`, and
+    `RUNQUOTA_CLASS` from its `class` key: macOS serves no class sockets yet,
+    so a sandbox job's class (`ci`) is claimed by name over the shared socket.
+    An agent session's sandbox gets no class.
+  - **Tests**, on macOS arm64:
+    `t_ah_sandbox_integration_socket_is_carried_and_templated_macos` against a
+    test-owned socket server, with the negative control
+    `t_ah_sandbox_without_integrations_admits_no_host_socket_macos` (a connect
+    to the same server's socket is denied); and, for the preset,
+    `t_ah_sandbox_runquota_preset_ci_step_holds_host_lease` against a
+    test-owned `runquotad`.
 
 ---
 
