@@ -1273,7 +1273,7 @@ warm call carries what a forwarded request would.
   operator, 2026-11-24 ([`FM-AREQ36`](Manager-Agent.md#fm-areq36-claude-codes-manager-sessions-are-made-by-the-proxy-fed-baseline),
   "The seeded start"): the proxy answers the baseline with scripted turns
   whose tool calls the agent executes, then hands off, and only forks are
-  forwarded. ☐ Proposed, pending the operator's approval: the rules below.
+  forwarded. The rules below: _Approved 2026-12-04 by ZK (FM20 seed-script rules)._
   A baseline's spec may carry a seed script
   (`ManagerFeedSpec.seed`, the format `ah_domain_types::manager_seed::SeedScript`,
   defined with the launcher: [Manager Agent → The seed script](Manager-Agent.md#the-seed-script)).

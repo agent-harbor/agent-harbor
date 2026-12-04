@@ -152,7 +152,13 @@ let
     Group = cfg.group;
     StateDirectory = "ah-inference";
     StateDirectoryMode = "0750";
-    Environment = [ "AH_INFERENCE_NODE_CONFIG=${configFile}" ];
+    Environment = [
+      "AH_INFERENCE_NODE_CONFIG=${configFile}"
+    ]
+    # The node checks an engine's GPUs with nvidia-smi before the engine
+    # starts (gpu.rs reads AH_INFERENCE_NVIDIA_SMI, else PATH). A unit's PATH
+    # holds only systemd's base tools, so the program is named explicitly.
+    ++ lib.optional (cfg.nvidiaSmi != null) "AH_INFERENCE_NVIDIA_SMI=${cfg.nvidiaSmi}";
     NoNewPrivileges = true;
     ProtectSystem = "strict";
     ReadWritePaths = [ cfg.modelsDir ];
@@ -220,6 +226,18 @@ in
       default = "${stateDir}/models";
       description = "Where model files are kept (IN-AREQ3).";
     };
+    nvidiaSmi = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = if usesGpu then "${lib.getBin config.hardware.nvidia.package}/bin/nvidia-smi" else null;
+      defaultText = lib.literalExpression ''
+        if any engine has gpus then "''${lib.getBin config.hardware.nvidia.package}/bin/nvidia-smi" else null
+      '';
+      description = ''
+        The nvidia-smi the node runs to check an engine's GPUs before it starts.
+        The default is the one from the host's NVIDIA driver package, when any
+        engine uses a GPU.
+      '';
+    };
     catalog = lib.mkOption {
       type = lib.types.str;
       default = "builtin";
@@ -254,6 +272,10 @@ in
 
   config = lib.mkIf cfg.enable {
     assertions = [
+      {
+        assertion = !usesGpu || cfg.nvidiaSmi != null;
+        message = "services.agent-harbor.inference-node: an engine uses a GPU, so nvidiaSmi must name the nvidia-smi to check it with.";
+      }
       {
         assertion = cfg.listen == "127.0.0.1" || cfg.listen == "::1" || cfg.apiKeyFile != null;
         message = "services.agent-harbor.inference-node: a node listening on ${cfg.listen} needs apiKeyFile (IN-AREQ9).";
