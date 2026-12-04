@@ -86,6 +86,9 @@ struct Fixture {
     /// The configuration the server was started with, so [`Fixture::restart`]
     /// starts the next one with the same keys.
     config: ServerConfig,
+    /// The directory of the SQLite file database a hub that stores usage
+    /// records runs on, kept for the fixture's life (and across restarts).
+    _db_dir: Option<Arc<tempfile::TempDir>>,
 }
 
 fn random_secret(prefix: &str) -> String {
@@ -109,10 +112,24 @@ impl Fixture {
     /// The server on `bind_addr` with `[llm-proxy] allow-plain-http` set to
     /// `allow_plain_http`; its URL names the bound address.
     async fn start_on(bind_addr: std::net::SocketAddr, allow_plain_http: bool) -> Self {
+        Self::start_on_configured(bind_addr, allow_plain_http, |_| {}).await
+    }
+
+    /// [`Self::start`] with `adjust` applied to the server's configuration
+    /// (a `[llm-proxy]` setting a test turns on), kept across [`Self::restart`].
+    async fn start_configured(adjust: impl FnOnce(&mut ServerConfig)) -> Self {
+        Self::start_on_configured("127.0.0.1:0".parse().expect("bind addr"), false, adjust).await
+    }
+
+    async fn start_on_configured(
+        bind_addr: std::net::SocketAddr,
+        allow_plain_http: bool,
+        adjust: impl FnOnce(&mut ServerConfig),
+    ) -> Self {
         let owner_key = random_secret("owner-key");
         let alice_key = random_secret("alice-key");
         let bob_key = random_secret("bob-key");
-        let config = ServerConfig {
+        let mut config = ServerConfig {
             bind_addr,
             llm_proxy_allow_plain_http: allow_plain_http,
             api_key: Some(owner_key.clone()),
@@ -130,9 +147,35 @@ impl Fixture {
             },
             ..ServerConfig::default()
         };
-        let harness =
-            RestHarness::start_with_config(Arc::new(TestTaskController::new()), config.clone())
-                .await;
+        adjust(&mut config);
+        // A hub that stores usage records runs on a SQLite file database, as
+        // the fleet hub does: only a file database has a read pool apart from
+        // its main pool (`Database::read_pool`), so a writer holding the write
+        // lock leaves the reads a usage post makes first free. On an
+        // in-memory database one pool serves both.
+        let (harness, db_dir) = if config.llm_proxy_persist_usage {
+            let dir = Arc::new(tempfile::tempdir().expect("temp dir"));
+            let db = Arc::new(
+                ah_local_db::Database::open_sqlite_path(
+                    &dir.path().join("hub.sqlite"),
+                    &ah_local_db::PoolConfig::default(),
+                )
+                .await
+                .expect("open the hub database"),
+            );
+            let harness = RestHarness::start_with_config_and_database(
+                Arc::new(TestTaskController::new()),
+                config.clone(),
+                db,
+            )
+            .await;
+            (harness, Some(dir))
+        } else {
+            let harness =
+                RestHarness::start_with_config(Arc::new(TestTaskController::new()), config.clone())
+                    .await;
+            (harness, None)
+        };
         Self {
             harness,
             client: reqwest::Client::new(),
@@ -140,6 +183,7 @@ impl Fixture {
             alice_key,
             bob_key,
             config,
+            _db_dir: db_dir,
         }
     }
 
@@ -154,6 +198,7 @@ impl Fixture {
             alice_key,
             bob_key,
             config,
+            _db_dir,
         } = self;
         let database = Arc::clone(&harness.db);
         harness.shutdown();
@@ -170,6 +215,7 @@ impl Fixture {
             alice_key,
             bob_key,
             config,
+            _db_dir,
         }
     }
 
@@ -2742,5 +2788,366 @@ async fn usage_items_carry_seq_and_a_malformed_item_is_named_by_its_index() {
     assert!(
         !body.to_string().contains("model-name-that-must-not-leak"),
         "the refusal names no record content: {body}"
+    );
+}
+
+/// The stored usage rows of `session` (read-only inspection of the server's
+/// database).
+async fn stored_usage_rows(fx: &Fixture, session: &str) -> i64 {
+    let sql = ah_local_db::dialect::portable(
+        fx.harness.db.pool(),
+        "SELECT COUNT(*) FROM llm_proxy_usage_records WHERE ah_session_id = ?",
+    )
+    .await
+    .expect("portable SQL");
+    sqlx::query_scalar::<sqlx::Any, i64>(&sql)
+        .bind(session)
+        .fetch_one(fx.harness.db.pool())
+        .await
+        .expect("count stored usage rows")
+}
+
+/// Alice's records `req_<tag>_<n>` numbered `n` for each `n` in `seqs`.
+fn numbered_items(
+    session: &str,
+    device: &str,
+    token: &str,
+    tag: &str,
+    seqs: std::ops::RangeInclusive<u64>,
+) -> Vec<Value> {
+    seqs.map(|n| {
+        let mut item = usage_item(session, device, token, Some(&format!("req_{tag}_{n}")));
+        item["seq"] = json!(n);
+        item
+    })
+    .collect()
+}
+
+/// Where each of `ids` first appears in `text`; panics on one that is absent.
+fn positions(text: &str, ids: &[String]) -> Vec<usize> {
+    ids.iter()
+        .map(|id| text.find(&format!("\"{id}\"")).unwrap_or_else(|| panic!("{id} absent: {text}")))
+        .collect()
+}
+
+/// LRC-AREQ7 (M2g): with `llm-proxy.persist-usage` on, a usage record the hub
+/// answered `200` for outlives a hub restart that comes before any reader.
+/// Five records of one capture session (`seq` 1-5) are posted and answered;
+/// their rows are committed before the answer (counted at once, with no
+/// writer to wait for); the hub restarts; Alice's stream, opened only then,
+/// carries all five in `seq` order. A re-post of the five after the restart
+/// is answered as taken (`accepted` 5), adds no row and is not sent again.
+/// Control: with the setting off, the same run's stream carries none of the
+/// five, only the next record (`seq` 6), which is the gap the recorder marks
+/// (its marking is M2f's, `usage_record_numbers_e2e`).
+#[tokio::test]
+async fn a_hub_restart_between_post_and_read_loses_no_usage_record() {
+    let mut log = TestLog::new("a_hub_restart_between_post_and_read_loses_no_usage_record");
+    for persist in [true, false] {
+        let fx = Fixture::start_configured(|config| config.llm_proxy_persist_usage = persist).await;
+        let service = usage_writer(&fx).await;
+        let device = device_id();
+        let token = fx.issue_device_token(&fx.alice_key, &device).await["token"]
+            .as_str()
+            .expect("token")
+            .to_string();
+        let session = format!("ses-persist-{persist}-{}", uuid::Uuid::new_v4());
+        let tag = if persist { "on" } else { "off" };
+
+        let counts = post_usage_items(
+            &fx,
+            &service,
+            vec![usage_item(&session, &device, &token, None)],
+        )
+        .await;
+        assert_eq!(counts, (json!(1), json!(0)), "the opening notice");
+        let five = numbered_items(&session, &device, &token, tag, 1..=5);
+        let counts = post_usage_items(&fx, &service, five.clone()).await;
+        assert_eq!(
+            counts,
+            (json!(5), json!(0)),
+            "persist={persist}: the five records"
+        );
+        let rows = stored_usage_rows(&fx, &session).await;
+        log.line(format!("persist={persist}: rows after the answer: {rows}"));
+        assert_eq!(
+            rows,
+            if persist { 5 } else { 0 },
+            "persist={persist}: committed before the answer, and the notice is not a row"
+        );
+
+        let fx = fx.restart().await;
+        let stream = open_session_events(&fx, &fx.alice_key, &session).await;
+        assert_eq!(
+            stream.status(),
+            StatusCode::OK,
+            "persist={persist}: Alice's stream"
+        );
+
+        if persist {
+            // The negative control: a re-post of the five after the restart
+            // is taken, stores nothing and is not forwarded again.
+            let counts = post_usage_items(&fx, &service, five).await;
+            assert_eq!(counts, (json!(5), json!(0)), "the re-post is taken");
+            assert_eq!(
+                stored_usage_rows(&fx, &session).await,
+                5,
+                "the re-post adds no row"
+            );
+        }
+        let next = numbered_items(&session, &device, &token, tag, 6..=6);
+        let counts = post_usage_items(&fx, &service, next).await;
+        assert_eq!(
+            counts,
+            (json!(1), json!(0)),
+            "persist={persist}: the next record"
+        );
+
+        let next_id = format!("req_{tag}_6");
+        let text = read_records(stream.bytes_stream(), &[next_id.as_str()])
+            .await
+            .unwrap_or_else(|error| panic!("persist={persist}: {error}"));
+        log.line(format!("persist={persist}: stream: {text}"));
+        let ids: Vec<String> = (1..=5).map(|n| format!("req_{tag}_{n}")).collect();
+        if persist {
+            let at = positions(&text, &ids);
+            assert!(
+                at.windows(2).all(|pair| pair[0] < pair[1]),
+                "in seq order: {text}"
+            );
+            assert!(
+                at[4] < text.find(&format!("\"{next_id}\"")).expect("next"),
+                "the stored rows come before the live record: {text}"
+            );
+            for id in &ids {
+                assert_eq!(
+                    text.matches(&format!("\"{id}\"")).count(),
+                    1,
+                    "{id} is sent once, the re-post not again: {text}"
+                );
+            }
+        } else {
+            // Vacuity guard: without the setting the restart does lose them,
+            // so the test above can fail.
+            for id in &ids {
+                assert!(
+                    !text.contains(id.as_str()),
+                    "persist=off keeps nothing: {text}"
+                );
+            }
+        }
+    }
+}
+
+/// LRC-AREQ7, "The hub answers before the proxy gives up": with the
+/// setting on and the database's write lock held past the 5-second bound, a
+/// post is answered `503` with `Retry-After` and none of its rows is
+/// visible; while four such posts wait, a fifth finds no writer free and is
+/// answered `429` with `Retry-After` at once, without trying. Once the lock
+/// is released the re-post is answered `200` and all of its rows are
+/// committed. In this mode, too, a malformed record refuses its post with
+/// `400 llm_usage_item_invalid` naming its index, and stores nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_hub_answers_transiently_and_never_acknowledges_an_uncommitted_post() {
+    let mut log =
+        TestLog::new("a_busy_hub_answers_transiently_and_never_acknowledges_an_uncommitted_post");
+    let fx = Fixture::start_configured(|config| config.llm_proxy_persist_usage = true).await;
+    let service = usage_writer(&fx).await;
+    let device = device_id();
+    let token = fx.issue_device_token(&fx.alice_key, &device).await["token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+    let session = format!("ses-busy-{}", uuid::Uuid::new_v4());
+    let items = numbered_items(&session, &device, &token, "busy", 1..=3);
+    let post = |items: Vec<Value>| {
+        let fx = &fx;
+        let service = service.clone();
+        async move {
+            let response = fx
+                .client
+                .post(format!("{}/api/v1/llm-proxy/usage", fx.harness.rest_url))
+                .header("authorization", format!("Bearer {service}"))
+                .json(&json!({ "items": items }))
+                .send()
+                .await
+                .expect("usage post");
+            let status = response.status();
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .map(|value| value.to_str().unwrap_or_default().to_string());
+            let body: Value = response.json().await.unwrap_or(Value::Null);
+            (status, retry_after, body)
+        }
+    };
+
+    // Hold the write lock: a transaction on the hub's own database that has
+    // written and not committed.
+    let mut holder = fx.harness.db.pool().begin().await.expect("begin the holder");
+    let holder_row = ah_local_db::StoredUsageRecord {
+        org_id: "holder-org".to_string(),
+        ah_session_id: "holder".to_string(),
+        request_id: "holder".to_string(),
+        seq: None,
+        capture_session_id: "holder".to_string(),
+        user_id: None,
+        device_id: "holder".to_string(),
+        record_json: "{}".to_string(),
+        written_at_ms: 0,
+    };
+    ah_local_db::ProxyUsageRecordStore::insert_new(&mut holder, &[holder_row])
+        .await
+        .expect("take the write lock");
+
+    let started = std::time::Instant::now();
+    let waiting = futures::future::join_all((0..4).map(|_| post(items.clone())));
+    let saturated = async {
+        // The four take every writer before the fifth is sent.
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        post(items.clone()).await
+    };
+    let (waited, fifth) = tokio::join!(waiting, saturated);
+    log.line(format!(
+        "waited: {waited:?}; fifth: {fifth:?}; after {:?}",
+        started.elapsed()
+    ));
+    for (status, retry_after, body) in &waited {
+        assert_eq!(
+            *status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "past the bound: {body}"
+        );
+        assert!(retry_after.is_some(), "503 carries Retry-After: {body}");
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(9),
+        "answered before the proxy's 10-second limit: {:?}",
+        started.elapsed()
+    );
+    let (status, retry_after, body) = &fifth;
+    assert_eq!(
+        *status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "no writer free: {body}"
+    );
+    assert!(retry_after.is_some(), "429 carries Retry-After: {body}");
+    holder.rollback().await.expect("release the write lock");
+    assert_eq!(
+        stored_usage_rows(&fx, &session).await,
+        0,
+        "no row of a post the hub did not answer 200"
+    );
+
+    let (status, _, body) = post(items.clone()).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the re-post once the lock is free: {body}"
+    );
+    assert_eq!(body["accepted"], json!(3), "{body}");
+    assert_eq!(
+        stored_usage_rows(&fx, &session).await,
+        3,
+        "all of its rows are committed"
+    );
+
+    let mut bad = numbered_items(&session, &device, &token, "bad", 4..=5);
+    bad[1]["record"]["requestId"] = json!("");
+    let (status, _, body) = post(bad).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "llm_usage_item_invalid", "{body}");
+    assert_eq!(body["itemIndex"], 1, "{body}");
+    assert_eq!(
+        stored_usage_rows(&fx, &session).await,
+        3,
+        "a refused post stores nothing"
+    );
+}
+
+/// LRC-AREQ7, "A retention bound": with `usage-retention-days` 1, the sweep
+/// deletes a row written two days ago and keeps one written today (the
+/// clock is the sweep's parameter); deleting a session through the API
+/// deletes its rows and no other session's.
+#[tokio::test]
+async fn stored_usage_records_expire_after_the_retention_bound() {
+    let fx = Fixture::start_configured(|config| {
+        config.llm_proxy_persist_usage = true;
+        config.llm_proxy_usage_retention_days = std::num::NonZeroU32::new(1).expect("1");
+    })
+    .await;
+    let pool = fx.harness.db.pool();
+    let day_ms = 24 * 60 * 60 * 1000_i64;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let row = |session: &str, request: &str, written_at_ms: i64| ah_local_db::StoredUsageRecord {
+        org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+        ah_session_id: session.to_string(),
+        request_id: request.to_string(),
+        seq: Some(1),
+        capture_session_id: "cs".to_string(),
+        user_id: Some("alice".to_string()),
+        device_id: "d".to_string(),
+        record_json: "{}".to_string(),
+        written_at_ms,
+    };
+    let mut request = RestHarness::sample_task_request();
+    request.org_id = None;
+    let deleted_session = fx
+        .harness
+        .session_store
+        .create_session(&request)
+        .await
+        .expect("create the session")
+        .into_iter()
+        .next()
+        .expect("a session");
+    let mut tx = pool.begin().await.expect("begin");
+    ah_local_db::ProxyUsageRecordStore::insert_new(
+        &mut tx,
+        &[
+            row("kept", "old", now_ms - 2 * day_ms),
+            row("kept", "new", now_ms),
+            row(&deleted_session, "gone", now_ms),
+        ],
+    )
+    .await
+    .expect("insert");
+    tx.commit().await.expect("commit");
+
+    let swept = ah_rest_server::proxy_usage::sweep_stored_usage(
+        pool,
+        std::num::NonZeroU32::new(1).expect("1"),
+        now_ms,
+    )
+    .await
+    .expect("sweep");
+    assert_eq!(swept, 1, "the row two days old");
+    assert_eq!(stored_usage_rows(&fx, "kept").await, 1, "today's row stays");
+
+    let response = fx
+        .client
+        .delete(format!(
+            "{}/api/v1/sessions/{deleted_session}",
+            fx.harness.rest_url
+        ))
+        .header("authorization", format!("ApiKey {}", fx.owner_key))
+        .send()
+        .await
+        .expect("delete request");
+    let status = response.status();
+    assert!(
+        status.is_success(),
+        "delete the session: {status} {}",
+        response.text().await.unwrap_or_default()
+    );
+    assert_eq!(
+        stored_usage_rows(&fx, &deleted_session).await,
+        0,
+        "its rows go with it"
+    );
+    assert_eq!(
+        stored_usage_rows(&fx, "kept").await,
+        1,
+        "another session's rows stay"
     );
 }

@@ -10211,9 +10211,13 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   answers `429` with `Retry-After` when its writer is saturated and it does not
   try. A busy hub never answers a final `4xx`. After a restart, the session's
   stored rows are served on `GET /api/v1/sessions/{ah_session_id}/events`,
-  ordered by capture session and `seq`, before the live records. A row is
-  deleted `llm-proxy.usage-retention-days` days after it was written (default
-  30), and with its session. With the setting off, nothing is stored and a
+  ordered by capture session and `seq`, before the live records; a record the
+  rows carried is not sent again from the live channel. A row is deleted
+  `llm-proxy.usage-retention-days` days after it was written (default 30), by
+  a sweep the hub runs at start and hourly, and at once with its session when
+  the session is deleted through `DELETE /api/v1/sessions/{id}`. The `503` and
+  `429` answers carry `Retry-After: 1` and `retryAfterSeconds` in the problem
+  body; at most four posts commit at once. With the setting off, nothing is stored and a
   restart loses the records no reader has taken; the reader sees a `seq` gap.
 
   **The hub answers in time.** The proxy gives a post 10 seconds
