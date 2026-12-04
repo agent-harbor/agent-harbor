@@ -2783,3 +2783,22 @@ Invalidation.md` (a loss-class row for a set in-flight word), the shim, the fina
   after it commits") for this rule.
 - Applies to: Hosted-Tenant-Isolation rule 1, Organizations-and-Teams, Executor-Enrollment and the vault spec that cite
   it, and `ah-vault-sync`'s `audit.rs` and handlers.
+
+### Q-1330 — sign-in limits per account and source IP (2026-12-04)
+
+- Decision: 5 attempts per 60 s per (source IP, account), plus a higher per-IP ceiling (e.g. 60 per 60 s).
+- Applies to: `auth_handlers.rs`, the support runbook § A1 (drafted wording in `Q-1330.md`) and the audit § 2.4.
+
+### Q-1336 — background grants: reject obvious errors, re-check and alert at each start (2026-12-04)
+
+- Decision (operator: "we cannot assume that something configured correctly once will stay correct as the fleet
+  circumstances change. Appropriate notifications and alerting mechanisms should be employed in the UI"): consent
+  refuses grants with no tab-independent driver or no Background-capable executor; each background start re-checks,
+  fails with a named error, and raises an inbox item plus an alert for the grant's owner.
+- Applies to: platform `specs/Third-Party-Web-Integration.md` (consent and scheduling; the milestones' `:next_steps:`
+  clause (1) and M28 unit 5), the inbox and alert specs for the notification. Drafted wording: in `Q-1336.md`.
+
+### Q-1338 — a static design review does not end refinement (2026-12-04)
+
+- Decision: the review records `mode`; only a rendered review meeting the threshold ends the rigid loop early.
+- Applies to: `ah-lib/workflows/design/review.md` and the review JSON schema (drafted wording in `Q-1338.md`).
