@@ -119,7 +119,12 @@ Manager Agent, a channel adapter) sends a message into a session:
      ended with Enter as a terminal sends it, a carriage return (`\r`). A TUI reads its
      terminal in raw mode, where a line feed is Ctrl+J and does not submit (Claude Code
      inserts a line break), and a line-reading program gets the `\r` as `\n` from the
-     terminal (`ICRNL`).
+     terminal (`ICRNL`). The bytes are written only when the agent is at its prompt
+     composer, by the same rule TUI notification injection follows
+     ([Agent-Notification-Channel.md § TUI injection](Agent-Notification-Channel.md#tui-injection-inject-next-turn-inject-mid-turn)):
+     at its next prompt boundary, never into a running turn, a permission menu, or a
+     program the agent started in the terminal. Until then the message waits in the
+     durable inbox, in order.
 
   Canonical delivered history is projected only after the chosen transport succeeds. A
   structured delivery whose outcome is ambiguous (the consumer may have taken the frame) is
@@ -168,7 +173,7 @@ whether an agent process is alive, or which kind of launcher started it; the `Se
 decides whether to push -- over the structured consumer or the terminal -- or to resume.
 In particular, a one-turn `--non-interactive` launcher registers no structured consumer, and
 a follow-up prompt or a feedback answer for such a session is delivered over its terminal
-rather than refused.
+at its prompt boundary, or by resume once the launcher has exited, rather than refused.
 
 Delivery is also **participant-aware**: `deliver` carries the sender as a
 `Participant`, and the injection step renders the message to the agent with an

@@ -112,4 +112,14 @@ mod tests {
             "display notification \"B \\\\ x\" with title \"T \\\"q\\\"\""
         );
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shows_a_message_box_instead_of_a_command() {
+        let notice = Notice {
+            title: "T",
+            body: "B",
+        };
+        assert!(notice_command(&notice).is_none());
+    }
 }

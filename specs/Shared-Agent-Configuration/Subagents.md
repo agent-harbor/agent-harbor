@@ -54,6 +54,10 @@ the subagent is `unsupported` for that agent.
 
 ## Native forms
 
+This table is the design and a dated snapshot of the
+[configuration facet](README.md#capability-facets-and-the-launch-report) of
+the Agent Capability Model, which holds the per-version record.
+
 | Agent                           | Native form                                                                                                                                              | Notes                                                     |
 | ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
 | Claude Code                     | `--agents '<json>'` (session-private), fields `description`, `prompt`, `tools`, `disallowedTools`, `model`, `effort`, `maxTurns`, `skills`, `mcpServers` | aliases `sonnet`/`opus`/`haiku`/`fable`/`inherit`         |
