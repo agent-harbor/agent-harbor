@@ -1234,8 +1234,12 @@ so a live session with no registered structured-prompt consumer still receives
 the answer over the PTY that wraps its TUI, and the row reaches `answered` in
 the same transaction. The answer therefore arrives twice by design when the
 agent is both blocked on the row _and_ reachable on a transport: once as the
-row it is polling, and once as input in its session. Nothing requires the agent
-to consume the transport copy.
+row it is polling, and once as input in its session. The row is the answer
+the agent acts on. The session copy is a notice of that same answer, not a
+new instruction: it is framed as the answer to the request, naming the
+request's `feedbackId` and its question, so an agent that has already acted
+on the row recognises it and does nothing more. Nothing requires the agent to
+consume the session copy.
 
 ### 4. Read the response
 
