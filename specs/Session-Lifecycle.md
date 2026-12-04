@@ -286,19 +286,19 @@ path.
 - The entry is removed when the session completes, fails (a launch refused before it started
   included), is cancelled or is deleted. A Dormant session (`stopped`, `paused`) keeps it.
 - The removal is made at the one point every status write passes, the server's session lifecycle
-  journal: its observer forgets the entry on a terminal status or a removal, whichever path wrote it
-  (a REST update, the status the session's recorder publishes, a deletion). At start-up the server
+  journal: its observer forgets the entry on one of those statuses or a removal, whichever path
+  wrote it (a REST update, the status the session's recorder publishes, a deletion). At start-up the server
   also forgets the entry of every session that is gone or has ended (while it was down, or by
   another process).
 - A session's end reaches its durable event log about a second before its row (measured 0.6 to
   1.1 s); the REST API reports the end from the event meanwhile. A daemon stopped in between
   leaves the row `running`. At the next start, before the remaining `running` rows are marked
-  `stopped` (`Dormant`), a `running` row whose latest status event is `completed`, `failed` or
-  `cancelled` takes that status, ended at that event's time
-  (`ah_rest_server::startup_reconciliation`). So a session that finished is not made resumable,
+  `interrupted` (`Dormant`), a `running` row whose latest status event is `completed`, `failed`,
+  `cancelled`, `stopped` or `interrupted`, and newer than the session's latest start or resume,
+  takes that status, ended at that event's time (`ah_rest_server::startup_reconciliation`). So a
+  session that finished is not made resumable, a deliberate stop stays `stopped`,
   the API reports the same end before and after the restart, and the start-up pass above removes
-  its entry. A session interrupted while it ran (its latest status event not terminal) is
-  `Dormant` as before. `GET /api/v1/sessions/{id}` reports `terminalStatusPersisted`: `true` once
+  its entry. A session interrupted while it ran (no such status event) is marked `interrupted`. `GET /api/v1/sessions/{id}` reports `terminalStatusPersisted`: `true` once
   the row holds the terminal status reported, so a client that keeps a record of the finished
   session takes it then, not at the first terminal status it reads.
 
