@@ -28,7 +28,8 @@
 > management, account selection and rollover work for every agent `ah`
 > launches ([RLP-AREQ1](#rlp-areq1-every-agent-ah-launches-is-covered)). 🚧 The
 > requirements RLP-AREQ2 to RLP-AREQ4 of 2026-10-23 are implemented and await
-> their verification on a Mac; ✓ RLP-AREQ6 is implemented; 🚧 RLP-AREQ5 is
+> their verification on a Mac; ⚠ RLP-AREQ6 is implemented except for provider
+> restrictions on Goose and Qwen Code accounts; 🚧 RLP-AREQ5 is
 > implemented for host-network devcontainers and local QEMU VMs through a
 > per-session guest relay on the host (decisions Q63-Q66), verified in a real
 > container and a real QEMU/KVM guest. ✓ Four gaps found deploying the proxy to a fleet are closed
@@ -233,7 +234,10 @@ real provider credential enters the guest.
 
 ### RLP-AREQ6: Sessions under a repository LLM policy are served in remote mode
 
-✓ Implemented (G12 closed). Design:
+⚠ Partial: a policy that restricts providers refuses every Goose and Qwen
+Code account, whose provider is per account
+([Remote-LLM-Proxy-Goose-Qwen-Copilot.md § Not served](Remote-LLM-Proxy-Goose-Qwen-Copilot.md#not-served));
+every other agent is served (G12 closed). Design:
 [Credentials-Management.md § Repository LLM policy in remote mode](Credentials-Management.md#-repository-llm-policy-in-remote-mode)
 and [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md#the-portable-policy)
 (decisions Q35-Q36).
@@ -428,12 +432,12 @@ surface, and an admin credential never launches or carries a session:
 `--admin-auth <MODE>` (on `proxy` also the `admin` section of the proxy
 configuration, `admin: { mode: token-hashes, path: ... }`) selects the mode:
 
-| Mode                  | Meaning                                                                                                                                                                                  |
-| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `disabled` (default)  | The status and metrics routes answer `404` `admin_surface_disabled` everywhere (fail closed). Liveness stays public.                                                                     |
-| `token-file:<PATH>`   | One bearer token in a file owned by this user with no group or other permission bit, as the server service token (a `0644` file is a start failure). Alias: `--admin-token-file <PATH>`. |
-| `token-hashes:<PATH>` | `<sha256-hex> <label>` per line — the device token file's format, read into a separate table — so the host holds no usable admin token.                                                  |
-| `none`                | No authentication. Only when asked for by name; meant for a loopback `--admin-listen` scraped by a local collector. A warning is logged on a non-loopback listener.                      |
+| Mode                  | Meaning                                                                                                                                                                                                  |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `disabled` (default)  | The status and metrics routes answer `404` `admin_surface_disabled` everywhere (fail closed). Liveness stays public.                                                                                     |
+| `token-file:<PATH>`   | One bearer token in a file owned by this user with no group or other permission bit, as the server service token (a `0644` file is a start failure). Alias: `--admin-token-file <PATH>`.                 |
+| `token-hashes:<PATH>` | `<sha256-hex> <label>` per line — the device token file's format, read into a separate table — so the host holds no usable admin token.                                                                  |
+| `none`                | No authentication, on the `--admin-listen` socket only. Only when asked for by name, and only with `--admin-listen` (without it, a start failure). A warning is logged on a non-loopback admin listener. |
 
 The token is presented as `Authorization: Bearer <token>`, or as
 `Proxy-Authorization: Bearer <token>` on the proxy port. Two credential
@@ -450,9 +454,11 @@ status documents and the metrics still carry neither.
 `--admin-listen <ADDR:PORT>` (`server.admin_listen` in the proxy
 configuration) adds a plain-HTTP socket serving the admin routes, in both
 spellings, and nothing else (`404` for every other path). It needs an enabled
-mode: `--admin-listen` with the surface disabled is a start failure. The
-routes are served on the main listener too whenever the mode is not
-`disabled`.
+mode: `--admin-listen` with the surface disabled is a start failure. Under a
+token mode the routes are served on the main listener too; under `none` they
+are served on the `--admin-listen` socket only, and the main listener answers
+them `404` `admin_surface_disabled`, so an unauthenticated scrape target never
+opens the device-facing listener.
 
 `--admin-listen` with `--admin-auth none` is the unauthenticated scrape
 target that a Prometheus server scraping plain HTTP without credentials
@@ -1008,7 +1014,7 @@ separate network namespaces, decision Q16):
   admin token reads a status and an exposition that report the capture
   session, its live load, the exchange, the account's health and the
   provider's limit window; `--admin-auth none --admin-listen` serves only the
-  admin routes on its socket; `--admin-listen` without a mode and a
+  admin routes on its socket, and the main listener answers them `404`; `--admin-listen` without a mode and a
   group-readable admin token file refuse to start. A session switched off a
   limited account, through the real device relay's shim link and without a
   shim, is counted in `switching.switches` and `switching.shim_outcomes` and
@@ -1052,9 +1058,11 @@ separate network namespaces, decision Q16):
   (`remote_proxy_ca_fetch_fails_closed_on_fingerprint_mismatch`, the wrong-pin
   phase of the first e2e test, `e2e_remote_proxy_rotated_ca_picked_up_on_next_launch`).
 - A certificate for a host outside the name constraints, signed by the proxy CA, is
-  rejected by the agent's TLS stack
+  rejected by every TLS verifier an agent checks the proxy CA with
   (`remote_proxy_ca_out_of_scope_leaf_rejected_by_agent_tls_stacks`,
-  `crates/llm-api-proxy/tests/remote_proxy_ca.rs`: rustls, curl and Node.js).
+  `crates/llm-api-proxy/tests/remote_proxy_ca.rs`): rustls, curl, Node.js, Bun, and
+  Go's verifier on Linux and, on macOS, through the system trust settings the
+  launch installs the CA into (`agy`).
 - An unreachable proxy fails the launch with no direct provider request
   (`e2e_remote_proxy_unreachable_fails_launch_without_fallback`), and a
   recorded launch records the proxy and its capture session in the AHR

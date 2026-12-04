@@ -263,6 +263,21 @@ impl UpstreamBroker {
             .map_err(|error| upstream_error(server, error))
     }
 
+    /// Stop the Manager's activity on `item_id` on `server`, for the user
+    /// (its `POST /api/v1/inbox/items/{itemId}/stop-manager`), over the
+    /// pooled connection; the server's refusal is relayed.
+    pub async fn fleet_stop_manager(
+        &self,
+        server: &str,
+        item_id: &str,
+    ) -> Result<ah_rest_api_contract::InboxManagerStopped, FleetUpstreamError> {
+        let client = self.fleet_client(server)?;
+        client
+            .stop_inbox_item_manager(item_id)
+            .await
+            .map_err(|error| upstream_error(server, error))
+    }
+
     /// Send `server` a Manager's decision about its session `session_id` (its
     /// `POST /api/v1/sessions/{id}/manager-decision`) over the pooled
     /// connection, with the catalog entry's credential: the owner checks the

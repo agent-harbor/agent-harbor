@@ -1143,8 +1143,8 @@ The first production integration is in place:
   writes only `ca.pem` to `--out-dir` for the child's trust environment
   (RLP-AREQ3). On macOS, when the local proxy's persistent device CA
   exists, `ah` reads its key from the Keychain without a dialog and passes
-  `--device-ca-dir` with `--device-ca-key-fifo`, a pre-filled pipe that
-  carries the key (decision Q108); the listener then signs with it, so
+  `--device-ca-dir` with `--device-ca-key-fd`, an inherited pre-filled
+  pipe that carries the key (decision Q108); the listener then signs with it, so
   agents that verify only against the system trust settings accept it, and
   falls back to a per-session CA with a warning when it does not permit a
   routed host. When `ah` cannot read the key it refuses the launch of such
@@ -1710,18 +1710,17 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
       `/v1/`.
   - Cloud Code (`cloudcode-pa`, `daily-cloudcode-pa`, `businessaicode`; agy's
     Google login):
-    - Allowed: `GET|POST /v1internal:*` and `GET /v1internal/**`.
-    - Denied: `:getBundleWriteMint`, `:listAuthorizedDevices`,
-      `:revokeAuthorizedDevice`, `:registerWebPush`, `:setUserSettings`,
-      `:setCodeAssistGlobalUserSetting`, `:listInstances`,
-      `:connectInstance` and `:proxyCommand`.
-    - This host is a namespace less a denylist: agy adds methods between
-      releases, and no agy 1.4 binary was available to observe. It is the
-      weakest of the allowlists: a minting or account method Google adds
-      later is forwarded until it is added to the denylist. The exposure is
-      bounded because agy's Google login is not held (decision Q32) and its
-      token serves Code Assist only; an allowlist of methods should replace
-      the denylist once an agy 1.4 binary can be observed.
+    - Allowed: the `GET|POST /v1internal:<method>` methods the supported agy
+      release (1.4.5) is observed to call, listed with that version in
+      `llm_api_proxy::remote::path_policy`, and `GET /v1internal/**` (its
+      long-running operations and catalogs).
+    - Every other method is refused, among them the ones that mint, list or
+      revoke device credentials or write settings (`:getBundleWriteMint`,
+      `:listAuthorizedDevices`, `:revokeAuthorizedDevice`, `:registerWebPush`,
+      `:setUserSettings`, `:setCodeAssistGlobalUserSetting`,
+      `:listInstances`, `:connectInstance`, `:proxyCommand`). A method a new
+      agy release starts calling is added from an observation of that
+      release and its real-binary test, never admitted by its namespace.
   - `opencode.ai` (OpenCode's Zen and Go gateways; two generations of
     paths, because the gateway serves both and the proxy must pass whichever
     the installed OpenCode sends):

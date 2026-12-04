@@ -5905,7 +5905,23 @@ matched on the validated `CONNECT` host, then:
 
 The most specific route wins (a literal beats `{name}`, which beats `*`, which
 beats `**`); two routes of the same specificity that can match one request are
-a manifest error, found at load, never at request time.
+a manifest error, found at load, never at request time. Two routes that can
+match one request and are more specific in different segments (`/{a}/x` and
+`/y/{b}`) have no winner and are the same error (agent-proposed). A route with a
+`body_match` declares a `body_format` of `json` or `form`: a `multipart` body is
+read differently by the gate and the vendor, and a route with no body has no
+member to match (agent-proposed).
+
+**Resource templates** (agent-proposed). In a `resource` template, `{name}` is a
+path capture, `{query.x}` is the query parameter `x` and `{body.x}` is the member
+`x` of the request body; a name that is none of these is a manifest error on a
+route, and a template that is not well formed (an unclosed or empty `{}`) is a
+manifest error on every table. A
+`{body.x}` template on a `multipart` route is refused (rule 9).
+
+**Path B is entered by the map** (agent-proposed). A service takes Path B when any
+entry of its maps carries `action` or `risk`. From then on every entry needs both
+(rule 8), so a half-converted map is a manifest error, not a silent mix of paths.
 
 **Fail-closed rules** (each refusal is a local `403`, with an
 `ah-connector-broker-refusal` id and no body from the vendor, as the broker
@@ -5978,7 +5994,8 @@ array in field order) only when none of its operations declares an
 separately. A
 subscription, an unknown directive, an introspection field the table does not
 map, a batch array of operations and a persisted-query request whose hash the
-table does not list (`persisted = [{ sha256 = "...", operation = "..." }]`) are
+table does not list (`persisted = [{ sha256 = "...", operation = "..." }]`, which on a Path B
+service also carries `action` and `risk`, agent-proposed) are
 refused. The arguments are the field's arguments with the variables resolved
 and inline literals taken as written, so an `amount_field` reads the value the
 vendor will see. A `200` answer whose body has an `errors` member is a failed
@@ -5987,7 +6004,9 @@ effect (`failure_when = "/errors"`).
 **Batch endpoints.** A route that carries several operations in one request (a
 JSON array of calls, a `/batch` endpoint, a JSON-RPC batch) is refused unless the
 manifest declares `[[gate_batches]]`: `items` (a JSONPath to the array), the
-`item_route` each element is classified by, and `max_items` (at most 100). The
+`item_route` each element is classified by (agent-proposed: three JSON pointers
+into the element, `method`, `path` and `body`, defaulting to `/method`, `/path`
+and `/body`), and `max_items` (at most 100). The
 request's tier is the strictest among its items, it is held as one proposal
 that lists them (refused when more than one item's operation declares an
 `amount_field`), and the replay sends the canonical re-serialization. A
@@ -6364,6 +6383,11 @@ named):
 9. **A `resource` template never reads a `multipart` body**, because the gate and the
    vendor can disagree on the parts. A route whose resource lives there cannot take
    Path B and stays on the per-call hold, where the whole request is what is approved.
+
+**Where `tools_digest` lives** (agent-proposed). The `gate_schema = 1` tables
+carry no `tools_digest`: the digest pins the wrapped server's tool list, so it
+belongs to the wrapped-MCP gateway's server entry, and M9 places it there with the
+wrapped-server work rather than in the map tables.
 
 The rules in [Manifest Validation Rules](#manifest-validation-rules) that bind
 categories to tables ("Categories travel with their tables") gain the pair

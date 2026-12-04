@@ -1225,6 +1225,22 @@ async fn pump_stdout_with_replies<R>(
                             let _ = replies
                                 .send(crate::plugin_intents::result_line(Some(&tenant), &answer));
                         }
+                        crate::plugin_intents::IntentLine::SwitchAccount {
+                            tenant,
+                            session_id,
+                            account,
+                            result,
+                        } => {
+                            let answer = crate::plugin_intents::answer_switch(
+                                &tenant,
+                                &session_id,
+                                account,
+                                *result,
+                            )
+                            .await;
+                            let _ = replies
+                                .send(crate::plugin_intents::result_line(Some(&tenant), &answer));
+                        }
                         crate::plugin_intents::IntentLine::Drop => {}
                     }
                 });

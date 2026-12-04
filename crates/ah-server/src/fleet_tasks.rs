@@ -315,6 +315,14 @@ impl FleetUpstream for UpstreamBroker {
         self.fleet_deliver_manager_decision(server, session_id, delivery).await
     }
 
+    async fn stop_manager(
+        &self,
+        server: &str,
+        item_id: &str,
+    ) -> Result<ah_rest_api_contract::InboxManagerStopped, FleetUpstreamError> {
+        self.fleet_stop_manager(server, item_id).await
+    }
+
     async fn prompt_session(
         &self,
         server: &str,

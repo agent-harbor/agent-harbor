@@ -196,6 +196,7 @@ pub mod terminal_executor;
 pub mod terminal_interceptor;
 pub mod traits;
 pub mod tui_session;
+pub mod turn_control;
 
 // Shared utilities.
 //
