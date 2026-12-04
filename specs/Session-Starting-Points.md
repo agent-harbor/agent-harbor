@@ -1,7 +1,7 @@
 ---
 title: Session Starting Points
 status: Draft, Partially Implemented
-last_updated: 2026-12-03
+last_updated: 2026-12-04
 ---
 
 <!-- cspell:words runquota MAKEFLAGS -->
@@ -1402,9 +1402,10 @@ is specified and proven separately.
   of a warm build. No repository credential is released into the sandbox, as
   for named starting-point maintenance. The build has no container runtime and
   no `/dev/kvm`. An entry that sets `containers = true` gives its build the
-  leased container runtime that sandbox jobs get
+  container runtime that sandbox jobs get
   ([Local Sandboxing on Linux §23](Sandboxing/Local-Sandboxing-on-Linux.md)),
-  under the build's lease, and nothing else. Today a host clean build runs its command
+  with that section's per-container admission only when the build's
+  `admission` integration enables it, and nothing else. Today a host clean build runs its command
   unconfined ([`host_fs.rs:1066-1090`](../crates/ah-starting-point/src/host_fs.rs));
   without `--sandbox static` that behaviour is unchanged for an interactive
   `ah starting-points create`.
@@ -1417,51 +1418,59 @@ is specified and proven separately.
   build's process tree and fails the build. `build-limits` sets the cgroup v2
   `memory-max` and `pids-max` of the sandbox as safety limits; when it is
   unset, the static sandbox's defaults apply. A build that exceeds one fails.
-  There is no CPU limit key: the build's width is its lease (next item), and a
-  fixed `cpu.max` would hold a build below a width the lease grants. Without a
-  lease the static sandbox's default applies, which sets no CPU quota.
-- ☐ `[status:proposed]` **Host lease, by default.** On a host whose
-  `[sandbox-jobs.runquota]` endpoint is configured
-  ([Configuration § Sandbox RunQuota endpoint](Configuration.md)), every
-  maintenance build holds a RunQuota lease. It needs no per-entry setting, and
-  an entry cannot turn it off: on such a host RunQuota is the only admission
-  gate, and a seed build is among the heaviest steps the host runs. The child
-  acquires the lease before it allocates the candidate and holds it until the
-  build command exits:
-  - **Class** `ci`, claimed through the class socket that the endpoint names,
-    as for sandbox jobs.
-  - **Session group** `ci/<org>/<seed>/maintenance`, where `<org>/<seed>` are
-    the last two path components of `repo-url`, with a trailing `.git`
-    removed from `<seed>`. A name longer than RunQuota's 128-byte limit for
-    session names is cut and ends in `-` and the CRC-32 of the full name in
-    eight hex digits, so it stays within the limit and distinct. All builds
-    of one seed share one group, whose priority an operator can change with
-    `runquota session set`.
-  - **Width** a range, `1:<host CPUs>` by default, so RunQuota can grant a
-    narrower lease under load and a wider one when the host is idle. The
-    entry's `resource-lease = { width = "MIN:PREF" }` overrides the range;
-    that is the key's only effect.
+  There is no CPU limit key. Without an admission integration, the static
+  sandbox's default applies, which sets no CPU quota. With one, the build's
+  width is what the integration grants, and a fixed `cpu.max` would hold the
+  build below it.
+- ☐ `[status:proposed]` **Admission, opt-in.** By default a maintenance build
+  is admitted by Agent Harbor alone: builds run one at a time per server
+  (§ Concurrency), and no resource governor is involved. An entry may name an
+  `admission` integration, so that a host's resource governor admits each
+  build. Agent Harbor requires no particular governor. The integration is
+  configuration only, and has two generic parts:
+  - **`admission.wrapper`**: an argv prefix that the build command runs
+    under, inside the sandbox. Placeholders `{org}`, `{seed}` and
+    `{host-cpus}` are substituted; `{org}`/`{seed}` are the last two path
+    components of `repo-url`, with a trailing `.git` removed from `{seed}`.
+    The wrapper waits for admission, runs the command, and exits with its
+    status. A wrapper that cannot admit the build exits non-zero, and the
+    build fails and backs off like any failed build. It is never retried
+    without the wrapper.
+  - **`admission.sandbox`**: the name of a sandbox integration from the
+    sandbox configuration that the build's sandbox gets: an exposed host
+    endpoint, a delegated cgroup subtree, and the environment variables it
+    sets ([Local Sandboxing on Linux §5.4.2](Sandboxing/Local-Sandboxing-on-Linux.md)).
+    It is what lets the wrapper, and the build tools under it, reach the
+    governor.
+  - **`admission.env`**: further variables set for the wrapper, with the
+    same placeholders.
 
-  While it waits for the lease the key is in flight (`waiting-for-lease`), not
-  failed. When the configured endpoint cannot grant a lease, for example
-  because its daemon is down, the build fails and backs off. It never runs
-  unleased. A host without a configured endpoint runs builds unleased, one at
-  a time (§ Concurrency).
+  The candidate is allocated before the wrapper runs, because the wrapper
+  runs inside the candidate's sandbox. A build waiting for admission is in
+  flight, not failed.
 
-- ☐ `[status:proposed]` **The lease reaches the build.** The sandboxed build
-  gets the job-owned `/run/runquota` that sandbox jobs get
-  ([Local Sandboxing on Linux §5.4.2](Sandboxing/Local-Sandboxing-on-Linux.md)),
-  and runs under `runquota jobserver`, which holds the build's lease. The
-  jobserver exports its own lease variables to the build, among them
-  `RUNQUOTA_PARENT_LEASE`. Agent Harbor sets none of them itself, so the build
-  sees exactly the lease that the jobserver holds. A `repro`, `nix`, `make` or
-  `cargo` inside the build therefore takes a sub-lease of the build's lease
-  instead of queueing at the host behind it. The jobserver also serves `make`
-  and `cargo` one token per granted CPU slot;
-  its FIFO is reachable inside the sandbox at the path `MAKEFLAGS` and
-  `CARGO_MAKEFLAGS` name. The tree is placed in the sandbox's RunQuota
-  placement root, so it runs at the granted width
-  (Local Sandboxing on Linux §5.4.2).
+- ☐ `[status:proposed]` **The `runquota` preset.** `admission = { preset =
+"runquota" }` is a shortcut that fills the generic settings for RunQuota:
+  - `wrapper = ["runquota", "jobserver", "--width", "<width>", "--"]`. The
+    width defaults to `1:{host-cpus}`, so the build can be granted less under
+    load and more when the host is idle; the preset's `width` key overrides
+    it. The jobserver holds the build's lease, exports the lease variables to
+    the build (`RUNQUOTA_PARENT_LEASE` among them), and serves `make` and
+    `cargo` one jobserver token per granted CPU slot through a FIFO reachable
+    inside the sandbox. Agent Harbor sets none of the lease variables, so the
+    build sees exactly the lease the jobserver holds. A `repro`, `nix`, `make`
+    or `cargo` inside the build takes a sub-lease of it.
+  - `sandbox`: the RunQuota preset of the sandbox-jobs integration (its class
+    socket, so the lease has class `ci`, and its placement root, so the tree
+    runs at the granted width).
+  - `env`: `RUNQUOTA_SESSION=ci/{org}/{seed}/maintenance`. A name longer than
+    RunQuota's 128-byte limit for session names is cut and ends in `-` and
+    the CRC-32 of the full name in eight hex digits. All builds of one seed
+    share one session group.
+
+  The preset adds nothing that the generic settings cannot express, so
+  another governor is wired in by writing those settings, or by a preset of
+  its own.
 
 ### Publication
 
@@ -1517,7 +1526,8 @@ is specified and proven separately.
 ### Failure handling
 
 - ☐ `[status:proposed]` A failed build publishes nothing. Causes include a
-  non-zero exit, a timeout, a limit, a lease, and a fetch, snapshot or
+  non-zero exit, a timeout, a limit, an admission wrapper that cannot admit,
+  and a fetch, snapshot or
   publication error. The previous starting point stays current. The failure
   is recorded in the key's status with its diagnostic redacted, backs off
   from one minute, doubled up to thirty
@@ -1531,11 +1541,11 @@ is specified and proven separately.
 ### Concurrency
 
 - ☐ `[status:proposed]` The existing key lock allows one build per key.
-  Under a host lease, builds of different keys are not limited by the server:
-  each waits for its own lease, and RunQuota decides how many run at once on
-  the host. Without a lease, builds of different keys run one at a time per
-  server. `max-concurrent-builds` sets an explicit bound in either case; it is
-  unset (no bound) under a lease and `1` without one.
+  Without an admission integration, builds of different keys run one at a
+  time per server. With one, the server does not limit them: each waits in its
+  own wrapper, and the governor decides how many run at once on the host.
+  `max-concurrent-builds` sets an explicit bound in either case; it defaults
+  to `1` without an integration and to no bound with one.
 
 ### Observability
 
@@ -1543,7 +1553,8 @@ is specified and proven separately.
   `GET .../branch-maintenance/status` adds the current publication
   (`snapshotId`, `sourceCommit`, `publishedAt`, `ageSeconds`), the last build
   (`base`: `clean-clone` | `incremental` | `scratch`; `durationMs`,
-  `leaseWaitMs`, `logPath`) and the `waiting-for-lease` outcome.
+  `logPath`). `durationMs` includes any time the admission wrapper waited;
+  a governor reports its own wait times (RunQuota in its observation store).
 - ☐ `[status:proposed]` **Logs.** One `info` event when a build starts and one
   when it ends, with the key, commit, base snapshot, outcome and duration. The
   build command's full output goes to a log per attempt under the daemon state
@@ -1552,7 +1563,7 @@ is specified and proven separately.
 - ☐ `[status:proposed]` **Metrics**, on the server's metrics listener:
   `ah_hub_starting_point_maintenance_builds_total{outcome}`,
   `ah_hub_starting_point_maintenance_build_duration_seconds`,
-  `ah_hub_starting_point_maintenance_lease_wait_seconds`, and the gauge
+  and the gauge
   `ah_hub_starting_point_current_age_seconds{project,ref,environment}`. The
   configured tracked refs bound the gauge's label set.
 
@@ -1575,7 +1586,10 @@ debounce = "30s"                                           # proposed
 rebuild = "incremental"                                    # proposed: incremental | clean
 build-timeout = "1h"                                       # proposed
 build-limits = { memory-max = "16G", pids-max = 4096 }    # proposed, safety limits only
-resource-lease = { width = "2:16" }                        # proposed, optional: overrides the width range
+admission = { preset = "runquota" }                        # proposed, optional; no admission integration by default
+# admission = { preset = "runquota", width = "2:16" }      # the preset with its width range overridden
+# admission = { wrapper = ["my-governor", "wait", "--group", "ci/{org}/{seed}", "--"],
+#               sandbox = "my-governor", env = { MY_GOVERNOR_CLASS = "ci" } }   # any other governor
 containers = false                                         # proposed, optional (default false)
 fetch-credential = "…"                                     # proposed; form open, see Open questions
 execution-environments = [
@@ -1634,18 +1648,26 @@ that the AH5 job tests use
   - `e2e_local_sandbox_retention_keeps_in_use_and_retires_unused`.
   - `e2e_local_sandbox_crash_before_publication_keeps_previous_and_reclaims_candidate`,
     using an abort point before the publication transaction, as NSP3 does.
-  - `e2e_local_sandbox_build_holds_a_ci_lease_by_default`, against a real
+  - `e2e_local_sandbox_build_without_admission_runs_unwrapped`: an entry
+    with no `admission` builds with no wrapper and no sandbox integration
+    (no endpoint visible, no delegated subtree), and two keys build one at a
+    time. No resource governor runs on the test host or is consulted.
+  - `e2e_local_sandbox_generic_admission_wraps_the_build`, RunQuota-free: a
+    test-owned governor (a socket server the test starts, exposed through a
+    generic sandbox integration, and a wrapper script that asks it for
+    admission) gates the build. The build does not start until the test
+    grants admission; the wrapper sees the substituted `{org}`/`{seed}` and
+    the integration's environment; two keys build at once when both are
+    granted. Negative control: the governor refuses, the wrapper exits
+    non-zero, and the build fails and publishes nothing.
+  - `e2e_local_sandbox_runquota_preset_leases_the_build`, against a real
     RunQuota daemon that the test starts and that serves `class-ci.sock`: an
-    entry with no `resource-lease` builds under a lease of class `ci`, in
-    session group `ci/<org>/<seed>/maintenance`, whose width is a range.
-    Negative control: with the endpoint configured and the daemon stopped, the
-    build fails and nothing is published.
-  - `e2e_local_sandbox_build_sub_leases_inside_the_build`: a `runquota run`
-    inside the build command takes a sub-lease of the build's lease (its
+    entry with `admission = { preset = "runquota" }` builds under a lease of
+    class `ci`, in session group `ci/<org>/<seed>/maintenance`, whose width is
+    a range. A `runquota run` inside the build takes a sub-lease of it (its
     parent in `runquota leases --json`), and a `make -j` inside it receives
-    jobserver tokens.
-  - `e2e_local_sandbox_builds_of_two_keys_run_concurrently_under_leases`, and
-    its control `..._run_one_at_a_time_without_an_endpoint`.
+    jobserver tokens. Negative control: the daemon stopped, the build fails
+    and nothing is published.
   - `e2e_local_sandbox_build_has_no_container_runtime_or_kvm` by default.
   - `e2e_local_sandbox_publication_holds_nix_roots_until_retirement`: a store
     path that the build links from `.agents/gc-roots/` survives a collection
