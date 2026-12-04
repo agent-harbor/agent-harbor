@@ -299,6 +299,22 @@ async fn the_seq_counter_survives_a_proxy_restart_without_a_backlog() {
     }
 }
 
+/// What the hub of `a_repost_keeps_its_original_seq` took: every item of a
+/// batch it answered 200, i.e. every batch without r-7, as (request id, seq).
+fn taken_items(hub: &StubHub) -> Vec<(String, Option<u64>)> {
+    let batches = hub.batches.lock().expect("batches").clone();
+    batches
+        .iter()
+        .filter(|batch| {
+            !batch["items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| request_id(item) == "r-7"))
+        })
+        .flat_map(|batch| batch["items"].as_array().cloned().unwrap_or_default())
+        .map(|item| (request_id(&item), item["seq"].as_u64()))
+        .collect()
+}
+
 /// M2f `a_repost_keeps_its_original_seq`: records 5-8 of a session (1-4
 /// taken first) go in one batch; the hub refuses it with `400
 /// llm_usage_item_invalid` while it holds record 7. The proxy splits the
@@ -336,27 +352,16 @@ async fn a_repost_keeps_its_original_seq() {
         settle(|| feed.drops().refused == 1).await,
         "record 7 counted refused"
     );
-    // Record 8 is the last half posted, after 7 alone was refused.
+    // Record 8 is the last half posted, after 7 alone was refused. Wait for
+    // the hub to have *taken* it: r-8 already rode in the refused batches
+    // [5..8] and [7, 8], so waiting for any receipt of r-8 is satisfied
+    // before the lone [8] post arrives, and the check below then races it.
     assert!(
-        settle(|| hub.received().iter().any(|(id, _)| id == "r-8")).await,
-        "r-8 posted: {:?}",
+        settle(|| taken_items(&hub).iter().any(|(id, _)| id == "r-8")).await,
+        "r-8 taken: {:?}",
         hub.received()
     );
-    let taken: Vec<(String, Option<u64>)> = {
-        // What the hub took: every received item of a batch it answered 200,
-        // i.e. every batch without r-7.
-        let batches = hub.batches.lock().expect("batches").clone();
-        batches
-            .iter()
-            .filter(|batch| {
-                !batch["items"]
-                    .as_array()
-                    .is_some_and(|items| items.iter().any(|item| request_id(item) == "r-7"))
-            })
-            .flat_map(|batch| batch["items"].as_array().cloned().unwrap_or_default())
-            .map(|item| (request_id(&item), item["seq"].as_u64()))
-            .collect()
-    };
+    let taken = taken_items(&hub);
     log.line(format!("posts={} taken={taken:?}", hub.posts()));
     for (id, seq) in [("r-5", 5), ("r-6", 6), ("r-8", 8)] {
         assert!(

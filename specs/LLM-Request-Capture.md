@@ -1710,18 +1710,17 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
       `/v1/`.
   - Cloud Code (`cloudcode-pa`, `daily-cloudcode-pa`, `businessaicode`; agy's
     Google login):
-    - Allowed: `GET|POST /v1internal:*` and `GET /v1internal/**`.
-    - Denied: `:getBundleWriteMint`, `:listAuthorizedDevices`,
-      `:revokeAuthorizedDevice`, `:registerWebPush`, `:setUserSettings`,
-      `:setCodeAssistGlobalUserSetting`, `:listInstances`,
-      `:connectInstance` and `:proxyCommand`.
-    - This host is a namespace less a denylist: agy adds methods between
-      releases, and no agy 1.4 binary was available to observe. It is the
-      weakest of the allowlists: a minting or account method Google adds
-      later is forwarded until it is added to the denylist. The exposure is
-      bounded because agy's Google login is not held (decision Q32) and its
-      token serves Code Assist only; an allowlist of methods should replace
-      the denylist once an agy 1.4 binary can be observed.
+    - Allowed: the `GET|POST /v1internal:<method>` methods the supported agy
+      release (1.4.5) is observed to call, listed with that version in
+      `llm_api_proxy::remote::path_policy`, and `GET /v1internal/**` (its
+      long-running operations and catalogs).
+    - Every other method is refused, among them the ones that mint, list or
+      revoke device credentials or write settings (`:getBundleWriteMint`,
+      `:listAuthorizedDevices`, `:revokeAuthorizedDevice`, `:registerWebPush`,
+      `:setUserSettings`, `:setCodeAssistGlobalUserSetting`,
+      `:listInstances`, `:connectInstance`, `:proxyCommand`). A method a new
+      agy release starts calling is added from an observation of that
+      release and its real-binary test, never admitted by its namespace.
   - `opencode.ai` (OpenCode's Zen and Go gateways; two generations of
     paths, because the gateway serves both and the proxy must pass whichever
     the installed OpenCode sends):

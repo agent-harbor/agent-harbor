@@ -804,7 +804,8 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
     let allowed_tools = persisted_allowed_tools(value.get("allowed_tools"));
     let extensions_request = persisted_extensions_request(value.get("extensions_request"));
     // Settings that do not read back are logged and read as none, which the
-    // evaluation scheduler takes as the narrowest boundary (only `continue`).
+    // evaluation scheduler takes as no consent: the session gets no automated
+    // Manager action, not even `continue` (B34).
     let manager_request = value
         .get(PERSISTED_MANAGER_REQUEST_KEY)
         .filter(|manager| !manager.is_null())

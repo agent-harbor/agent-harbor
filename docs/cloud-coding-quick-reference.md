@@ -26,7 +26,7 @@ ah task cloud submit --agent <AGENT> --repo <REPO> "<PROMPT>"
 #   --branch <NAME>      Custom branch name
 #   --headless           Cursor: headless mode (default: true)
 #   --show               Cursor: show browser
-#   --parallel <N>       Jules: parallel attempts
+#   --parallel <N>       Jules: N sessions (max 5), one Session ID each
 ```
 
 ## Check Status

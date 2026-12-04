@@ -419,3 +419,5 @@ turns the new files into review bundles afterwards.
 - 2026-12-04 — Q-1337: the session's AHR is the notification queue's durable log; the SQLite queue is rebuilt from it.
 - 2026-12-04 — Q-1001: commit 528058d0 is kept, approved by the operator.
 - 2026-12-04 — Q-1008: imported passkeys sign under a hub signing lease (one holder, fencing number), so counters never regress.
+- 2026-12-04 — Q-1023: secrets are never passed on argv in any profile; typed delivery only.
+- 2026-12-04 — Q-1024: provisioned secrets use authenticated HPKE with the sender key pinned in the measured configuration.

@@ -89,6 +89,19 @@
   about this. Related, different:
   =2026-10-20-the-m17-custom-form-feedback-e2e-answers-a-request-that-expired-in-may.org=.
 
+  2026-12-04 (batch x001 of the spec-review campaign): a second deep-think
+  review of the same cluster reported the same defect ("Agent-authored
+  JavaScript can manufacture a human response"). An independent reader
+  upheld it at =8ea00ef18= (kind =design=, severity =medium=), with the
+  quotes above unchanged. The specification is amended in the commit that
+  adds this entry: =specs/Agent-Feedback.md= § "Iframe → parent messages"
+  now calls =ah.feedback.submit= a proposal, and § "Iframe rendering and the
+  =postMessage= protocol" requires the parent to post a response only when
+  the user commits the proposal in a parent-owned control the agent's page
+  cannot draw over or script. * Expected's proposal is now the
+  specification; the WebUI still posts on the message, so the record stays
+  until the test below is written.
+
 * Related
 
   - [[file:../specs/Agent-Feedback.md][Agent-Feedback.md]] § "Iframe rendering and the =postMessage= protocol", § "Iframe → parent messages", § "Security and abuse".
