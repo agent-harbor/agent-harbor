@@ -668,9 +668,14 @@ variant with a native launcher), so every obligation applies:
    1–4 (`max_questions = 4`), each with `question`, optional `header`,
    `description`, `image`, and 2–4 `options` (option `recommended` flag;
    single- and multiple-choice; the UI adds an "Other" free-text field). Not
-   plan-mode-only. Answer transport: the turn ends with `waiting_for_user` and
-   the reply continues it. Surfaced over: native TUI and ACP
-   (`elicitation/create` form); **not** headless `exec`, which errors. Header
+   plan-mode-only. Answer transport: with `async: false` the answer is the
+   tool result; with `async: true` the turn ends with `waiting_for_user` and
+   the reply continues it. Surfaced over: the native TUI. Over ACP the
+   questionnaire is an `elicitation/create` (form) request; the descriptor
+   claims the ACP surface only for a client that advertises
+   `elicitation.form`, once the M20 ACP row has answered one, and a session
+   whose client does not advertise it has no question surface. **Not**
+   headless `exec`, which errors. Header
    and description length limits: _(measure in M1)_. Approval gate
    (`requestPermission`) is separate and is never substituted for a question.
    Whether `ask_user` is exposed in the CLI build by default (the config

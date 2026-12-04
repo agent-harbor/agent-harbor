@@ -429,6 +429,7 @@
 
 *** Deliverables
     - [ ] Every matrix listed in the guide § 16
+    - [ ] ACP question row (spec § Agent-Question Automation item 2): an =ask_user= questionnaire over =mcode acp= reaches Agent Harbor as =elicitation/create= (form) and is answered; the same session from a client without =elicitation.form= is measured and its outcome recorded; then the MiniMax Code descriptor adds =QuestionTransport::Acp= (today it claims =Native= only)
     - [ ] A recorded =ah minimax-code= launch of =mcode= 0.7.6 is refused before =mcode= starts, naming the version and the recorder abort (spec § Agent-Question Automation item 7); today the launcher starts it and only the E2E harness treats 0.7.6 as unavailable (=AgentType::native_tui_host_unavailable_reason=). The =matrix_native_tui.rs= row on a 0.7.6 host asserts the refusal instead of recording a skip
 
 *** Verification
