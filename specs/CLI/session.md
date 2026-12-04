@@ -1800,7 +1800,10 @@ the home dataset bound over the canonical workspace path
 `show` additionally prints an `Isolated:` line naming the clone's
 dataset/subvolume identifier and the path it is bound at, so an operator (or a
 coordinator watching `ah agent monitor`) can tell a safely isolated run from one
-running in place. A provider recorded as `unrecorded` is rendered distinctly
+running in place. An AgentHarborFS workspace has no dataset, so for an
+AgentHarborFS session, bound over the source path or not, the line names the
+branch id and the transport the branch was made through instead
+(`Isolated:  agentharborfs branch <id> (fuse)`; operator, 2026-12-04). A provider recorded as `unrecorded` is rendered distinctly
 from a confirmed `in_place`, so an unrecorded provider is never presented as a
 confirmed in-place run.
 

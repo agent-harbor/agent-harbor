@@ -79,7 +79,9 @@ terminal on 2026-11-17, and the switch to the AH TUI moved to leader `Tab`. The
 post-record viewer has no leader and the `.ahr` replay viewer's leader opens only its
 popups (LRK-AREQ9), so both open the tools from their status-bar chips. _Why_: the operator's request above.
 _Observed_: pressing the key twice leaves one tool pane, focused; the tool's working
-directory is the session's workspace.
+directory is the session's workspace. A tool whose pane opens but cannot be marked, so that a
+later press cannot find it again, stays open, and the viewer says so on the status row (the tool
+opened but cannot be refocused) as well as in its log (operator, 2026-12-03).
 
 <a id="twt-areq3"></a>
 
