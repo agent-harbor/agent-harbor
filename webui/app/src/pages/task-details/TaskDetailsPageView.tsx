@@ -998,6 +998,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             ? {
                 segment: accountPopup.segment() ?? null,
                 rows: accountPopup.rows() ?? [],
+                costRows: accountPopup.costRows() ?? null,
                 button: accountPopup.button() ?? null,
                 notes: accountPopup.notes() ?? [],
                 picker: accountPopup.picker() ?? null,
