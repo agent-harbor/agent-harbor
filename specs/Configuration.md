@@ -5408,6 +5408,7 @@ directory = "/run/governor"         # where it appears inside (default /run/ah-i
 socket-name = "governor.sock"       # its file name there (default: the host file's name)
 required = false                    # true: a missing socket fails the launch (default false)
 delegate-cgroup = "governor"        # the name of a delegated cgroup subtree (Linux)
+container-admission = ["/opt/governor/bin/admit"]   # sandbox jobs only: admits each container (Linux)
 env = { GOVERNOR_SOCKET = "{socket}", GOVERNOR_OWNER = "{uid}:{gid}", GOVERNOR_CGROUP = "{cgroup}" }
 ```
 
@@ -5424,6 +5425,12 @@ env = { GOVERNOR_SOCKET = "{socket}", GOVERNOR_OWNER = "{uid}:{gid}", GOVERNOR_C
   there is not capped by them
   ([§ 21](Sandboxing/Local-Sandboxing-on-Linux.md#21-cgroups-v2-layout)). At
   most one integration of a launch may set it.
+- **`container-admission`** (only in `[sandbox-jobs.integrations]`, and only
+  with `delegate-cgroup`) names a program that admits each container a job's
+  Docker-compatible service starts: it places the container in the delegated
+  subtree, or refuses and leaves it within the job's bounds
+  ([Local-Sandboxing-on-Linux § 23.1](Sandboxing/Local-Sandboxing-on-Linux.md)).
+  Unset, no container is admitted individually.
 - **`env`** sets variables in the workload's environment. A value may use
   these placeholders, filled per launch:
   - `{socket}`: the socket's path inside the sandbox;
@@ -5478,7 +5485,9 @@ class = "ci"                               # only where no class socket is serve
 It fills:
 
 - `directory = "/run/runquota"`, `socket-name = "runquotad.sock"`;
-- on Linux, `delegate-cgroup = "runquota"`;
+- on Linux, `delegate-cgroup = "runquota"` and, in
+  `[sandbox-jobs.integrations]`, `container-admission` = Agent Harbor's
+  built-in RunQuota holder (`ah-oci-runtime runquota-hold`);
 - `env`: `RUNQUOTA_SOCKET = "{socket}"`; on Linux also
   `RUNQUOTA_ENDPOINT_OWNER_UID = "{uid}"`, `RUNQUOTA_ENDPOINT_GROUP = "{gid}"`,
   `RUNQUOTA_CGROUP_ROOT = "{cgroup}"` and `RUNQUOTA_AGENT_SESSION_SCOPE = "job"`;
