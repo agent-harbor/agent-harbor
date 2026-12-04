@@ -299,8 +299,8 @@ verification.
   with no dialog, and reports a build that may not (Q108).
 - **The local proxy.** On macOS, when the device CA exists, `ah` reads its
   key with the Keychain's dialogs off (a launch shows no prompt) and passes
-  `--device-ca-dir` with `--device-ca-key-fifo`, a pre-filled pipe that
-  carries the key to `raw-tls-mitm-launch` (Q108). The proxy signs with the
+  `--device-ca-dir` with `--device-ca-key-fd`, an inherited pre-filled pipe
+  that carries the key to `raw-tls-mitm-launch` (Q108). The proxy signs with the
   device CA when it permits every routed host, and otherwise warns, names
   the repair command and uses a per-session CA. When the key cannot be
   read, `ah` refuses the launch of an agent that verifies only against the
@@ -1229,36 +1229,28 @@ a Mac that runs the signed copy.** What changes:
 
 - **One reader: `ah`.** `ah` reads the device CA's key, with the dialogs
   off, and hands it to `llm-api-proxy raw-tls-mitm-launch` on a pre-filled
-  named pipe in the launch's output directory (`--device-ca-key-fifo`, the
-  mechanism of the relay's device token,
-  `crates/llm-api-proxy/src/secret_fifo.rs`). The proxy no longer opens the
-  Keychain for it. One approval of the new `ah` is then enough, where
+  pipe the proxy inherits (`--device-ca-key-fd`). The proxy no longer opens
+  the Keychain for it. One approval of the new `ah` is then enough, where
   before the proxy could never be approved at all.
 
   _The hand-off and what it exposes._ The command line carries only the
-  pipe's path, never the key. `ah` creates a fresh `0700` directory in the
-  launch's output directory and the pipe (`0600`) inside, writes one JSON
-  line (`{"sha256": …, "key_pem": …}`, at most 8000 bytes) into it, and
-  keeps its own descriptor open so the line stays in the kernel's pipe
-  buffer; nothing is written to disk. The proxy refuses a path that is not
-  a FIFO, a FIFO or directory not owned by its user or with any group or
-  other permission bit, and a FIFO replaced between the check and the
-  open; it opens it with `O_NOFOLLOW`, unlinks it and its directory at
-  once, and reads the line within 10 seconds. Any refusal is the launch's
-  refusal (exit status 78), so `--device-ca-key-fifo` given by hand with
-  another path does nothing else. Between `ah` creating the pipe and the
-  proxy opening it, **another process of the same user can open the pipe
-  by name and read the key first**; the proxy then finds no key and
-  refuses the launch. This is the exposure of the relay's credential pipe,
-  accepted for the same reason: a same-user process can already drive `ah`
-  itself and read the key through it (`specs/Credential-Threat-Model.md`
-  T4b). Other users cannot reach the pipe. The key buffers of the pipe's
-  reader and of `ah`'s copy of the CA are zeroed when dropped; transient
-  copies inside the JSON encoder and decoder are not, and the proxy keeps
-  the key in memory for its lifetime in any case.
+  pipe's path, never the key. `ah` creat  _The hand-off._ RLP-AREQ3 rules out any path by which another process of
+  the user can obtain the key, so the key never travels on anything a name
+  can open. `ah` creates an anonymous pipe, writes one JSON line
+  (`{"sha256": …, "key_pem": …}`, at most 8000 bytes) into it, and starts
+  the proxy with the pipe's read end as an inherited descriptor, named on
+  the command line by its number only; it closes the read end in its own
+  process and keeps the write end open until the proxy has read the line,
+  so the line stays in the kernel's pipe buffer and nothing is written to
+  disk. No other process holds the read end or can open it, so the key
+  reaches only the process `ah` started. The proxy refuses a descriptor
+  that is not a pipe, reads the line within 10 seconds and closes it; any
+  refusal is the launch's refusal (exit status 78). The key buffers of the
+  pipe's reader and of `ah`'s copy of the CA are zeroed when dropped;
+  transient copies inside the JSON encoder and decoder are not, and the
+  proxy keeps the key in memory for its lifetime in any case.
 
-- **Fail fast where it matters, say so everywhere.** When the device CA
-  exists but cannot be loaded (its key is refused without a dialog, is
+s refused without a dialog, is
   missing, or the directory is inconsistent), `ah` decides before the agent
   is prepared, in well under a second where the store answers at once and
   within the 10-second bound of a non-interactive keystore call otherwise:
@@ -1339,7 +1331,7 @@ the current build:
    password); choose "Always Allow". The command must exit `0`.
 6. Repeat step 3 for `claude`, `codex`, `grok` and `opencode`: no notice,
    no dialog; `ps` during a run shows `raw-tls-mitm-launch --device-ca-dir
-… --device-ca-key-fifo …`. `agy` is expected to get past the refusal and
+… --device-ca-key-fd …`. `agy` is expected to get past the refusal and
    then fail against the per-session CA (see "Known limits").
 7. Repeat step 1: the `partition_id` entry must now name the new `ah`'s
    cdhash (`codesign -dvvv "$(readlink -f "$(command -v ah)")"`, the
