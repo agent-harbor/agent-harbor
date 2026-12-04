@@ -12,14 +12,15 @@
  *   yet (https://developer.mozilla.org/docs/Web/Media/Autoplay_guide): no
  *   tone, and the toast still rings;
  * - no Notification, or no permission: no system notification. The
- *   permission is asked from Settings or on the first Answer (WCALL-AREQ3),
- *   never here.
+ *   permission is asked only from Settings → Calls (WCALL-AREQ3), never here.
+ *   A notification is raised only while the page is hidden; a seen page
+ *   shows the ring's toast instead.
  *
  * Only the live shell uses this module (components/calls/live-services.ts);
  * tests and stories pass no alert, so an automated run plays no audio.
  */
 
-import { onCleanup, type Accessor } from 'solid-js';
+import { createSignal, onCleanup, type Accessor } from 'solid-js';
 
 import { createRingAlert, type RingNotifier, type RingTone } from './ring-alert';
 import {
@@ -150,12 +151,26 @@ export function createBrowserRingNotifier(): RingNotifier | undefined {
   };
 }
 
-/** The live ring alert: this tab's lead, the tone and the notifications. */
+/** Whether the page is hidden, followed through `visibilitychange`. */
+export function createBrowserPageHidden(): Accessor<boolean> {
+  if (typeof document === 'undefined') return () => true;
+  const [hidden, setHidden] = createSignal(document.hidden);
+  const onChange = () => setHidden(document.hidden);
+  document.addEventListener('visibilitychange', onChange);
+  onCleanup(() => document.removeEventListener('visibilitychange', onChange));
+  return hidden;
+}
+
+/**
+ * The live ring alert: this tab's lead, the tone, and the notifications while
+ * the page is hidden (WCALL-AREQ3).
+ */
 export function startBrowserRingAlert(rings: Accessor<Ring[]>): void {
   const leader = createBrowserRingTabLeader();
   createRingAlert({
     rings,
     leads: leader.leads,
+    hidden: createBrowserPageHidden(),
     tone: createBrowserRingTone(),
     notifier: createBrowserRingNotifier(),
   });
