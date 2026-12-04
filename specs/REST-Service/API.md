@@ -8054,6 +8054,10 @@ attachment; filename="session-{id}-recording.json"`,
 
   It is authorized as `GET /api/v1/sessions/{id}/recording?format=ahr` is: `404` names the session when it is not the tenant's, a Manager token is refused (`403`), and an executor's recording-upload token is not admitted. The session view and the AHR format do not change.
 
+  ☐ Withdrawn by FM2 Spec Changes record 20 (approval pending): the account handoff travels in
+  the session's recording, which a seed already imports, so no read of it is served and this
+  route is removed.
+
 The canonical file-content path is
 `GET /api/v1/sessions/{id}/files/content/{filePath}` as documented in
 [File Operations and Diffs](#file-operations-and-diffs). Session-scoped
