@@ -970,9 +970,12 @@ that the claimed session is a session of the token's `taskId` in the token's
 tenant (the signed claim is not trusted alone); when it is not, nothing is
 attributed and the ask proceeds unchanged.
 
-A Manager Agent cannot mint additional tokens. M19 mints only the
-manager's task-scoped token. (Graph-Workflows GW4 adds one more the SERVER
-mints, never a caller: the execution of a registered workflow command or
+No SDK caller mints tokens; the server does. It mints the Manager's
+task-scoped token when it launches the Manager, and when it admits a
+sub-session into the task it mints that sub-session a token of its own,
+carrying the role the sub-session was admitted under. The supervisor presents
+each session's own token for that session's calls, so a sub-session never acts
+with the Manager's token. (The execution of a registered workflow command or
 router is given a token for its task carrying the role its operation was
 created under and naming that operation as its origin. It is narrower than a
 token of the same role: it reads the task, creates and controls operations,
@@ -983,17 +986,17 @@ invoked it — but it cannot spawn or branch a session other than through a
 `session` operation (which records its path like any operation), change one
 (`pause`/`resume`/`stop`/delete, `submitResult`), `putGraph` or
 `writeLoopState`; see [Graph Workflows](Graph-Workflows.md#workflow-runs). An
-SDK token still cannot reach the mint route.) **But the sub-sessions it spawns inherit
-the same `AH_SDK_SOCK` / supervisor endpoint** — so without a
-capability check, a **prompt-injected implementer/reviewer session could
-call `spawnSession`, `channels.notify`, or `writeLoopState`** and drive
-the whole task (spawn fan-out, spoof user notifications, corrupt the
-loop-driver state) even though only the Manager is meant to orchestrate.
-Deferring narrower per-sub-session tokens to "future work" is therefore
-**not acceptable**: the privilege split is enforced **now**, at the
-supervisor/API layer, independent of token minting.
+SDK token still cannot reach the mint route.)
 
-**Role-gated capabilities (enforced now, not future work).** Every SDK
+Sub-sessions reach the SDK through the same `AH_SDK_SOCK` / supervisor
+endpoint as the Manager, so without a capability check a **prompt-injected
+implementer/reviewer session could call `spawnSession`, `channels.notify`,
+or `writeLoopState`** and drive the whole task (spawn fan-out, spoof user
+notifications, corrupt the loop-driver state) even though only the Manager
+is meant to orchestrate. The privilege split is therefore enforced at the
+supervisor and at the API, against the caller's own role.
+
+**Role-gated capabilities.** Every SDK
 call carries the caller session's **role** (attached server-side by the
 supervisor from the session identity — `SO_PEERCRED`-authenticated peer
 or the DPoP/mTLS-signed request — **never** a client-supplied value). The
@@ -1039,10 +1042,9 @@ a hardening.
 An implementer/reviewer/coordinator/research session calling any of the
 gated capabilities gets a terminal `role_forbidden` error at **both** layers (the supervisor
 drops it before it reaches the API, and the API re-checks so a direct
-call cannot bypass the supervisor). The check is **role-based and
-in-force in M19**, regardless of whether per-sub-session tokens exist yet;
-narrower per-sub-session **tokens** remain a later refinement, but the
-**capability gate does not wait for them**. Conformance: a prompt-injected
+call cannot bypass the supervisor). The check is role-based, and the role
+is the caller's own: a sub-session's calls carry its own token's role, never
+the Manager's. Conformance: a prompt-injected
 `implementation` session that inherited `AH_SDK_SOCK` and calls
 `spawnSession` / `channels.notify` / `writeLoopState` — or
 `appendMilestoneEntry` with a privileged type
@@ -1050,32 +1052,6 @@ narrower per-sub-session **tokens** remain a later refinement, but the
 `manager_note`) — MUST be rejected with `role_forbidden` at the supervisor
 and again at the API; the same implementer appending
 `deliverable_marked_done` succeeds; a `manager` caller succeeds for all.
-
-**What the gate is today: defense in depth, not a live boundary.** The
-rule above is implemented and asserted at both layers, and it is
-currently unreachable in production, because **no production path mints
-a non-`manager` SDK token**. `POST /tasks/{id}/sdk-token` mints
-`manager`; `mint_token_for_role` — the function that would mint anything
-else — has test call sites only. So every 403 the gate returns is
-asserted against a token no real caller can hold.
-
-This is stated here rather than left to be rediscovered, because the two
-readings of "the gate is enforced" differ sharply in what they promise. A
-reader planning around it should take exactly this: **the gate will hold
-the moment sub-sessions are issued role-scoped credentials, and it holds
-nothing before that** — until then a prompt-injected sub-session that
-inherits `AH_SDK_SOCK` inherits a `manager` token and the role check
-passes it. The gate is real code with real tests and it is the right
-shape; what it is not, yet, is the thing standing between an injected
-implementer and `spawnSession`.
-
-The order is deliberate and should not be inverted. Building the gate
-first means role-scoped minting can be turned on as a configuration
-change rather than as a security redesign, and it means the allowlist is
-already pinned by tests (five non-privileged roles get 403 and
-`supervisor` gets 200) so it cannot later be narrowed to `manager` alone
-without a test going red. Minting first, with no gate, would have been
-the unsafe order.
 
 Every server of a deployment signs and verifies `AhSdkToken` with the
 deployment's key (`AH_SDK_TOKEN_HMAC_KEY`, 32 bytes, required in a hosted
