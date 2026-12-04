@@ -6935,8 +6935,8 @@ delete, branch, switch-os, model, continuations, shares and participants,
 `/approval-requests/{id}/decision`, `/areqs/{key}/approve` and `/reject`, conversation
 dispatch and proposal decisions, inbox claim, endpoint-approval decisions, and every read
 that returns a secret or a credential (credentials, vault, LLM proxy tokens, enrollment
-and bootstrap tokens) or a session's content (files, diffs, logs, recording, LLM traffic,
-shares). `ah inbox answer` and `ah inbox approve` (FM-AREQ54, approved 2026-11-26) add no route: both use
+and bootstrap tokens) or a session's content (files, diffs, logs, recording, account
+handoff, LLM traffic, shares). `ah inbox answer` and `ah inbox approve` (FM-AREQ54, approved 2026-11-26) add no route: both use
 `POST /sessions/{id}/feedback/{request}/respond`, which is on the allowlist with its consent check
 (`permissions` when the request is a held permission gate, else `questions`). An approval request's decision routes stay
 refused to a Manager token (the operator decides them). A token without the claim (the installer's own, an
@@ -7797,6 +7797,23 @@ attachment; filename="session-{id}-recording.json"`,
   - `startTime`: Start time in seconds (default: 0)
   - `endTime`: End time in seconds (default: session duration)
   - `format`: `ahr` answers with the session's `events.ahr` byte for byte instead (`Content-Type: application/vnd.ah.ahr`, `X-AH-Recording-Format: ahr`, `Content-Disposition: attachment; filename="session-{id}.ahr"`), read after flushing the session's AHR writer so it ends at a block boundary; `startTime` and `endTime` do not apply. It is what `ah session resume {id} --agent …` resumes from ([Fleet-Session-Archive.md §5](../Fleet-Session-Archive.md#5-resume)). `404` names the session when it is not the tenant's, and says so when it has no recording; any other value is `400`. An enrolled executor's recording-upload token (`Authorization: AhRecordingToken`) is admitted here only with exactly `format=ahr`, and only for the session that the continuation the token names continues, while that continuation is placed on the token's executor and its run has not ended (`403` otherwise): the download an executor makes to resume an archived session on behalf of `POST /api/v1/sessions/{id}/continuations/launch`.
+
+- `GET /api/v1/sessions/{id}/account-handoff` → The session's account handoff: the `SwitchOsAccountHandoff` a leadership migration carries ([Session-Leadership-Migration.md](../Session-Leadership-Migration.md) § Migration Flow, step 6), built by the same server code from the session's record. A seed whose parent is on this server reads it beside the parent's AHR and inherits its account and history exposure ([Persistent-Agents.md](../Persistent-Agents.md#seeding-a-session), "A seeded parent's history exposure").
+
+  Response `200 OK` (every field may be absent: a session with no bound account and no history exposure answers `{}`):
+
+  ```json
+  {
+    "associated_account": "work",
+    "associated_provider": "anthropic",
+    "effective_allowed_providers": ["anthropic"],
+    "effective_allowed_accounts": ["work"],
+    "history_exposed_repositories": ["repo-a"],
+    "governing_data_sources": [{ "source": "directory:finance", "allowed_accounts": ["work"] }]
+  }
+  ```
+
+  It is authorized as `GET /api/v1/sessions/{id}/recording?format=ahr` is: `404` names the session when it is not the tenant's, a Manager token is refused (`403`), and an executor's recording-upload token is not admitted. The session view and the AHR format do not change.
 
 The canonical file-content path is
 `GET /api/v1/sessions/{id}/files/content/{filePath}` as documented in
