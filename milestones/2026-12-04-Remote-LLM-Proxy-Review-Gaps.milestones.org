@@ -7,7 +7,7 @@
   :PROPERTIES:
   :next_steps: Nothing is started. Each milestone brings the remote proxy, the device relay or the daemon in line with a Remote-LLM-Proxy or Remote-Mode spec section; take them in any order, each beginning with its failing test.
   :last_updated: 2026-12-04
-  :executive_summary: Planned: gaps between the remote LLM proxy and remote-mode specs and the code (RLPG-M1).
+  :executive_summary: Planned: gaps between the remote LLM proxy and remote-mode specs and the code (RLPG-M1 to RLPG-M5).
   :current_milestone: RLPG-M1
   :END:
 
@@ -107,6 +107,27 @@
 
 *** Key Source Files
     - crates/ah-credentials/src/routing.rs - =provider_for_agent=, per agent.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's code.
+
+** RLPG-M5: A replayed handover is refused after its account was removed or moved
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =push= puts a random =handover_id= inside the UMK-sealed envelope of every handover object, and =pull= on the proxy host records the =handover_id= of every handover it takes or refuses in its store, apart from the entries and kept through =ah credentials remove=, a transfer and a restore; a handover whose id is recorded is replaced by a tombstone and reported, before any credential is written or the provider contacted ([[file:../specs/Remote-LLM-Proxy-Held-Login-Custody.md][Remote-LLM-Proxy-Held-Login-Custody.md]] § How a login reaches the proxy host).
+
+*** Verification
+    - test_name: a_replayed_handover_is_refused_after_the_account_is_removed
+      description: A proxy host takes a handover, the account is removed with ah credentials remove, and the relay serves the same handover object again under a higher version; pull refuses it, writes no credential and makes no provider request. Today it is taken again. Control: a new handover of the same account, pushed after the removal, is taken.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-cli/src/credentials/sync.rs - =apply_pulled_objects=, =take_handovers=.
+    - crates/ah-vault-sync-client/src/client.rs - =pull=, =pull_decision=.
 
 *** Outstanding Tasks
     - [ ] Write the test above first; it fails on today's code.
