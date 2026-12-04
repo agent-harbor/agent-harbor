@@ -424,7 +424,7 @@
 
 ** M2g: Optional durable usage records at the hub (LRC-AREQ7)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M2f
    :END:
 
@@ -433,7 +433,7 @@
    Governing text: LLM-Request-Capture.md LRC-AREQ7 and LRC-AREQ1 ("Remote proxy"); REST-Service/API.md § Remote LLM Proxy, =POST /api/v1/llm-proxy/usage= ("Stored records"); Configuration.md § =[llm-proxy]= Section (server).
 
 *** Deliverables
-    - [ ] The server settings =llm-proxy.persist-usage= (boolean, off) and =llm-proxy.usage-retention-days= (integer, 30), read by =ah-rest-server= and =ah server start= through =ServerConfig::apply_llm_proxy_section=, from the layers =allow-plain-http= is read from.
+    - [x] The server settings =llm-proxy.persist-usage= (boolean, off) and =llm-proxy.usage-retention-days= (integer, 30), read by =ah-rest-server= and =ah server start= through =ServerConfig::apply_llm_proxy_section=, from the layers =allow-plain-http= is read from. Done (2026-12-04, =status-bar-m2g-config=): =TomlLlmProxyConfig= (=ah-rest-server --config=, =deny_unknown_fields=; a retention of =0= fails the load) and =ah_config_types::llm_proxy::LlmProxyConfig= (=ah server start=; in the environment =AH_LLM_PROXY_PERSIST_USAGE= and =AH_LLM_PROXY_USAGE_RETENTION_DAYS=) carry both keys, applied to =ServerConfig::llm_proxy_persist_usage= and =llm_proxy_usage_retention_days=; =server_llm_proxy_section= takes each key only from the operator's layers and ignores one a repository sets, with a warning. Tests: =config::tests::test_load_toml_llm_proxy_usage_persistence=, =llm_proxy::tests::llm_proxy_usage_persistence_keys_validate_and_select_nothing= (with the schema), =llm_proxy_client::tests::the_server_takes_usage_persistence_only_from_the_operators_layers=.
     - [ ] A migration adding =llm_proxy_usage_records=: organization, session, =requestId=, =seq=, capture session, owner, the record as posted and its write time; unique on (organization, session, =requestId=), indexed for a session's rows in (capture session, =seq=) order and for the retention sweep.
     - [ ] With the setting on, =POST /api/v1/llm-proxy/usage= writes its records with one batched =INSERT … ON CONFLICT DO NOTHING= in one transaction and answers after the commit; the answer covers the whole post or none; a re-posted record is counted in =accepted= ("taken") and not forwarded again; a capture session's notice is not stored as a usage row.
     - [ ] The commit is bounded at 5 seconds: past it the hub answers =503= with =Retry-After=; a saturated writer answers =429= with =Retry-After= without trying; a busy hub never answers a final =4xx=.
