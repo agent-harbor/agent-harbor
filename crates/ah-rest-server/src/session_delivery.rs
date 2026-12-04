@@ -4192,6 +4192,7 @@ mod tests {
             .expect("create feedback task");
         let feedback = FeedbackRequestStore::new(&pool, &tenant)
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id,
                 feedback_type: FeedbackType::Question,
                 question: "Proceed?".to_string(),
@@ -4318,6 +4319,7 @@ mod tests {
             .expect("create feedback task");
         let feedback = FeedbackRequestStore::new(&pool, &tenant)
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id,
                 feedback_type: FeedbackType::Question,
                 question: "Proceed?".to_string(),
@@ -4492,6 +4494,7 @@ mod tests {
             .expect("create feedback task");
         let feedback = FeedbackRequestStore::new(&pool, &tenant)
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id,
                 feedback_type: FeedbackType::Question,
                 question: "Proceed?".to_string(),
@@ -4593,6 +4596,7 @@ mod tests {
             .expect("create feedback task");
         let feedback = FeedbackRequestStore::new(&pool, &tenant)
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id,
                 feedback_type: FeedbackType::Question,
                 question: "Proceed?".to_string(),
@@ -6312,6 +6316,7 @@ mod tests {
                 .expect("create feedback task");
             let feedback = FeedbackRequestStore::new(&pool, &tenant)
                 .create(&CreateFeedbackRequestParams {
+                    questions: None,
                     task_id,
                     feedback_type: FeedbackType::Question,
                     question: "Proceed?".to_string(),

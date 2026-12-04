@@ -51,6 +51,56 @@ use crate::terminal_executor::{TerminalCommandExecutor, TerminalExecConfig};
 ///
 /// All mutable state is protected by `Arc<Mutex<>>` for safe concurrent access
 /// from async tasks and multiple clients.
+/// The ACP `session/request_permission` requests a session holds for a
+/// person's answer instead of approving them itself
+/// (`specs/REST-Service/API.md` § Answer a held question, the proposed
+/// amendment of 2026-12-01). Off by default: a session approves the gate
+/// itself, as before, unless its client turns holding on.
+#[derive(Clone, Default)]
+pub struct HeldPermissions {
+    holding: Arc<std::sync::atomic::AtomicBool>,
+    pending: Arc<std::sync::Mutex<VecDeque<HeldPermission>>>,
+}
+
+/// One held `session/request_permission`.
+#[derive(Clone, Debug)]
+pub struct HeldPermission {
+    /// The request the session's events name it by (`agent_question.request`).
+    pub key: String,
+    /// The agent's JSON-RPC id of the request, to answer it with.
+    pub request_id: serde_json::Value,
+    /// The options the agent offered (`optionId`, `name`, `kind`).
+    pub options: Vec<serde_json::Value>,
+}
+
+impl HeldPermissions {
+    /// Hold permission requests from now on (`true`), or approve them as
+    /// before (`false`).
+    pub fn set_holding(&self, holding: bool) {
+        self.holding.store(holding, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether permission requests are held.
+    #[must_use]
+    pub fn holding(&self) -> bool {
+        self.holding.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Hold `held` until it is answered.
+    pub fn hold(&self, held: HeldPermission) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.push_back(held);
+        }
+    }
+
+    /// The oldest held request, removed: the one an answer is for (the agent
+    /// blocks on it, so it is the only one in practice).
+    #[must_use]
+    pub fn take_oldest(&self) -> Option<HeldPermission> {
+        self.pending.lock().ok().and_then(|mut pending| pending.pop_front())
+    }
+}
+
 #[derive(Clone)]
 pub struct UnifiedSessionEntry {
     /// Unique session identifier
@@ -99,9 +149,18 @@ pub struct UnifiedSessionEntry {
     /// Agent's original session ID (if different from ours)
     /// Used for message rewriting when agent uses different session ID
     agent_session_id: Arc<Mutex<Option<String>>>,
+
+    /// The permission requests the session holds for a person's answer.
+    held_permissions: HeldPermissions,
 }
 
 impl UnifiedSessionEntry {
+    /// The permission requests the session holds for a person's answer.
+    #[must_use]
+    pub fn held_permissions(&self) -> &HeldPermissions {
+        &self.held_permissions
+    }
+
     /// Create a new unified session entry with builder pattern.
     ///
     /// # Example
@@ -535,6 +594,7 @@ impl UnifiedSessionEntryBuilder {
             workspace_dir: self.workspace_dir,
             session_socket_dir,
             agent_session_id: Arc::new(Mutex::new(self.agent_session_id)),
+            held_permissions: HeldPermissions::default(),
         }
     }
 }

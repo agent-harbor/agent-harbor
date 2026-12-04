@@ -1,0 +1,233 @@
+{
+  "comment": "The key catalogue of the session-search query language (specs/Hub-Synced-Session-Search.md, 'The session-search query language (HSS2)'). The single source of truth: crates/ah-search-query embeds this file (include_str!) and webui/shared imports it. The order is the order of the ? menu: scope keys first (HSS-AREQ8).",
+  "regexKeys": ["regex", "regexp", "re"],
+  "keys": [
+    {
+      "key": "title",
+      "description": "Search session titles",
+      "value": "scope",
+      "items": "sessions",
+      "negatable": false
+    },
+    {
+      "key": "session",
+      "description": "Search session handles and ids",
+      "value": "scope",
+      "items": "sessions",
+      "negatable": false
+    },
+    {
+      "key": "content",
+      "description": "Search session contents",
+      "value": "scope",
+      "items": "sessions",
+      "negatable": false
+    },
+    {
+      "key": "issue",
+      "description": "Search issues",
+      "value": "scope",
+      "items": "issues",
+      "negatable": false
+    },
+    {
+      "key": "milestone",
+      "description": "Search milestones",
+      "value": "scope",
+      "items": "milestones",
+      "negatable": false
+    },
+    {
+      "key": "agent",
+      "sigil": "@",
+      "description": "Agent that ran the session (@)",
+      "value": "name",
+      "lowercase": true,
+      "items": "sessions",
+      "negatable": true
+    },
+    {
+      "key": "host",
+      "description": "Host the session ran on",
+      "value": "name",
+      "lowercase": true,
+      "items": "sessions",
+      "negatable": true
+    },
+    {
+      "key": "repo",
+      "description": "Repository name or remote",
+      "value": "substring",
+      "items": "all",
+      "negatable": true
+    },
+    {
+      "key": "branch",
+      "sigil": "#",
+      "description": "Branch (#)",
+      "value": "substring",
+      "items": "sessions",
+      "negatable": true
+    },
+    {
+      "key": "cwd",
+      "description": "Working directory prefix",
+      "value": "prefix",
+      "items": "sessions",
+      "negatable": true
+    },
+    {
+      "key": "model",
+      "description": "Model id prefix",
+      "value": "prefix",
+      "items": "sessions",
+      "negatable": true
+    },
+    {
+      "key": "tool",
+      "description": "Tool the agent called",
+      "value": "name",
+      "lowercase": true,
+      "items": "sessions",
+      "negatable": true
+    },
+    {
+      "key": "file",
+      "description": "File the session read or changed",
+      "value": "substring",
+      "items": "sessions",
+      "negatable": true
+    },
+    {
+      "key": "url",
+      "description": "URL the session fetched or cited",
+      "value": "substring",
+      "items": "sessions",
+      "negatable": true
+    },
+    {
+      "key": "pr",
+      "description": "Pull request: 123, owner/repo#123 or its URL",
+      "value": "pullRequest",
+      "items": "sessions",
+      "negatable": true
+    },
+    {
+      "key": "role",
+      "description": "Text matches only in turns of this role",
+      "value": "enumeration",
+      "values": [
+        { "value": "user", "description": "Turns a person wrote" },
+        { "value": "assistant", "description": "The agent's replies" },
+        { "value": "tool", "description": "Tool calls and results" },
+        { "value": "system", "description": "System messages" }
+      ],
+      "items": "sessions",
+      "negatable": false
+    },
+    {
+      "key": "source",
+      "description": "Where the session comes from",
+      "value": "enumeration",
+      "values": [
+        { "value": "native", "description": "Recorded by Agent Harbor" },
+        { "value": "imported", "description": "Imported from an agent's own files" },
+        { "value": "chat", "description": "A chat synced from a chat service" },
+        { "value": "browser", "description": "A chat made by browser automation" }
+      ],
+      "items": "sessions",
+      "negatable": true
+    },
+    {
+      "key": "has",
+      "description": "Sessions carrying citations, attachments, a PR, a file, a tool call or a URL",
+      "value": "enumeration",
+      "values": [
+        { "value": "citations", "description": "A turn cites sources" },
+        { "value": "attachments", "description": "A turn has an attachment" },
+        { "value": "pr", "description": "Linked to a pull request" },
+        { "value": "file", "description": "Read or changed a file" },
+        { "value": "tool", "description": "Called a tool" },
+        { "value": "url", "description": "Fetched or cited a URL" }
+      ],
+      "items": "sessions",
+      "negatable": true
+    },
+    {
+      "key": "after",
+      "description": "Updated on or after a date",
+      "value": "date",
+      "bound": "lower",
+      "items": "all",
+      "negatable": false
+    },
+    {
+      "key": "before",
+      "description": "Updated before a date",
+      "value": "date",
+      "bound": "upper",
+      "items": "all",
+      "negatable": false
+    },
+    {
+      "key": "since",
+      "description": "Updated since: 7d, 4w, 6m, 1y or a date",
+      "value": "date",
+      "bound": "lower",
+      "items": "all",
+      "negatable": false
+    },
+    {
+      "key": "kind",
+      "description": "Coding session or chat",
+      "value": "enumeration",
+      "values": [
+        { "value": "coding", "description": "Coding sessions" },
+        { "value": "chat", "description": "Chats" }
+      ],
+      "items": "sessions",
+      "negatable": true
+    },
+    {
+      "key": "provider",
+      "description": "Chat service or coding agent",
+      "value": "name",
+      "lowercase": true,
+      "items": "sessions",
+      "negatable": true
+    },
+    {
+      "key": "account",
+      "description": "Account email or handle",
+      "value": "name",
+      "items": "sessions",
+      "negatable": true
+    },
+    {
+      "key": "profile",
+      "description": "Browser profile",
+      "value": "name",
+      "items": "sessions",
+      "negatable": true
+    },
+    {
+      "key": "origin",
+      "description": "Human chat or agent consultation (ask)",
+      "value": "enumeration",
+      "values": [
+        { "value": "human", "description": "Started by a person" },
+        { "value": "ask", "description": "Agent consultations (ah ask)" }
+      ],
+      "items": "sessions",
+      "negatable": true
+    },
+    {
+      "key": "sort",
+      "description": "Order other than the default ranking: recent",
+      "value": "enumeration",
+      "values": [{ "value": "recent", "description": "Most recently updated first" }],
+      "items": "all",
+      "negatable": false
+    }
+  ]
+}

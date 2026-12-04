@@ -1,0 +1,171 @@
+#+TITLE: Live sessions lose structured events while the daemon rebuilds their index (data loss)
+
+* Issue
+  :PROPERTIES:
+  :status: fix in review (branch recorder-delivery-acks)
+  :severity: data loss
+  :recorded: 2026-12-03
+  :observed_in: arch, xps-nixos (0.6.17 user daemons); nixos-ci-bare-001, -003, -004 before their move to 0.6.19 (pin 25.4); code read at v0.6.17, 6077dc1a1cbd (0.6.19) and agents 89bc04a394
+  :area: crates/ah-rest-server/src/session_index.rs (=index_session_full=), crates/ah-rest-server/src/ahr_events.rs (=write_event=, =lock_session_events=), crates/ah-server/src/recorder.rs (=initialize_session_cursor=, =DaemonSessionClient=)
+  :related: [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]] § "Foreground reconnection (daemon restart)", [[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]] § 3 (the session's events lock), [[file:2026-12-03-a-session-index-rebuild-of-a-very-long-recording-grows-without-bound.org][the unbounded index rebuild]]
+  :END:
+
+* Observed
+
+  On three hosts a live session's =events.ahr= stopped growing this morning
+  while its recorder kept running and its =recording.ahr= (the recorder's raw
+  PTY stream) kept growing: arch =05d00758= (last write 09:05 EET), bare-003
+  =03db187b= (09:21), xps =612f0119= (10:45).
+
+  The daemon logs show it is loss, not a rotation or cap (nothing rotates or
+  caps =events.ahr=). At every daemon start the recorder registers with the
+  last event sequence it sent, and the daemon logs:
+
+  #+begin_example
+  WARN ah_server::recorder: recorder claims more events than the recording holds;
+  resuming after its claim session_id=05d00758-… claimed_last_seq=91655739 on_disk_max=9567902
+  #+end_example
+
+  On arch the session's on-disk count has stayed at about 9.57 M events since
+  at least 2026-12-02 08:59Z (9,565,493 then, 9,567,902 now), while the
+  recorder's claim went from 50.8 M to 91.7 M over 328 daemon starts. The
+  09:05 modification time is the last trickle (+254 events), not the start of
+  the loss.
+
+  Fleet census of these log lines (latest claim minus events on disk, per
+  session; read-only, 2026-12-03 13:40 EET):
+
+  | host       | session    | recorder         | gap (events) | =events.ahr=      |
+  |------------+------------+------------------+--------------+-------------------|
+  | bare-001   | =01996241= | dead (parked)    | 127,891,322  | 6.2 GiB           |
+  | xps-nixos  | =612f0119= | *live*           | 117,314,892  | 6.8 GiB           |
+  | bare-003   | =03db187b= | dead (parked)    | 109,018,777  | 6.3 GiB           |
+  | arch       | =05d00758= | *live*           | 82,087,837   | 1.9 GiB           |
+  | bare-004   | =bafcad90= | dead (parked)    | 24,331,797   | 10.8 GiB          |
+  | xps-nixos  | =da48ed2f= | *live*           | 2,083,453    | 365 MiB           |
+  | xps-nixos  | =a9e7900d= | *live*           | 1,503,712    | 215 MiB           |
+
+  Every other session on the eight hosts (arch, xps, bare-001 to -004,
+  gpu-server-001 and -002) shows a gap of at most a few tens of thousands,
+  steady across restarts (bare-003 =4dc626ca=: 22,331 at 07:29Z, 22,388 at
+  09:19Z over eight restarts), and their =events.ahr= keeps growing.
+
+  The PTY stream (=recording.ahr=) of every session is intact; what is lost
+  is the structured event log the session's views, search index and upload
+  read.
+
+* Cause
+
+  Read on arch's live daemon (pid 1129243, 0.6.17) and in the v0.6.17 code:
+
+  1. *The index rebuild holds the session's events lock across the whole
+     read.* =index_session_full= takes the exclusive advisory lock on
+     =events.ahr.lock= (=AhrEventWriterRegistry::lock_session=) and keeps it
+     through =read_recording= of the whole file until the index commits.
+  2. *Every event write takes the same lock, on an async worker.*
+     =RecordingAggregator::dispatch= calls =write_event= inline on the
+     connection's task, and =write_event= blocks in =lock_session_events=
+     (=lock_exclusive=) until the rebuild ends.
+  3. *The rebuild of these recordings never ends:* it is the unbounded one
+     (the related issue), and the host's cap or the OOM killer stops the
+     daemon first, every 5 to 13 minutes. So the session's connection
+     handler never reads again. On arch the daemon's end of the recorder's
+     connections held 13,078 and 2,223 unread bytes and the recorder's send
+     queues 93,696 and 14,336 bytes (=ss -x=), while the daemon was 4.7 GB
+     into the rebuild.
+  4. *The recorder counts a flushed frame as delivered.* =DaemonSessionClient=
+     bumps =confirmed_seq= when bytes are flushed to the socket ("bytes
+     flushed = durable enough"), never resends them, and registers the next
+     time with that claim; the daemon resumes after it
+     (=initialize_session_cursor=). Everything flushed into a daemon that
+     died before writing it is lost.
+
+  A smaller contributor: each registration counts the whole =events.ahr=
+  (=count_agent_events=) synchronously on an async worker while holding the
+  =last_seen_seq= mutex every session's frames take (a 1.9 GiB file: about
+  70 s), which is the first, single-reader pass seen at every start.
+
+  So the session being rebuilt loses essentially every event while the
+  restart loop lasts, and other sessions lose at most what is in flight when
+  a daemon dies.
+
+* In 0.6.19 and on agents
+
+  - 0.6.19 (6077dc1a1cbd) and agents no longer hold the lock across the read:
+    the rebuild takes it only to flush and snapshot the recording's length,
+    sequence and generation, reads up to that length without it, and takes
+    it again briefly to check the generation. So the writer is not parked
+    behind the rebuild, and the stall (cause 1 to 3) does not occur there.
+    On bare-003 no session's gap grew by more than 139 events in all under
+    0.6.19 (09:21Z to 09:57Z), against tens of millions under 0.6.17; its
+    giant recording's recorder had died by then, so the stall's absence
+    there rests on the code, not on a live session.
+  - The handshake loss (cause 4) and the registration count are unchanged on
+    agents: =initialize_session_cursor= still runs =count_agent_events= and
+    the recorder still treats a flush as delivery.
+  - The bounded rebuild (agents 908fafe86bb3) stops the restart loop that
+    turns cause 4 into a steady loss.
+
+* Expected
+
+  =Auto-Daemonization.md= § "Foreground reconnection (daemon restart)": "No
+  agent state is lost: the new daemon accepts the recorder's events after the
+  =last_event_seq= its registration claims". That holds only if the claim
+  is what the daemon wrote, not what the recorder flushed.
+
+* Suggested direction
+
+  1. Ship 0.6.19 or later (no lock across the rebuild) together with
+     908fafe86bb3 (bounded rebuild) to every host; that ends the large loss.
+  2. Acknowledge delivery: the daemon tells the recorder the last producer
+     sequence it wrote (on registration and periodically), and the recorder
+     keeps unacknowledged frames and resends them after that point; the
+     daemon already drops duplicates by sequence. The daemon needs the last
+     written producer sequence durably (in the record or the recordings
+     index) rather than an event count.
+  3. Registration reads the cursor from that durable value instead of
+     counting the whole =events.ahr=, and nothing blocking (the count, the
+     file lock) runs on an async worker.
+
+* Design: delivery acknowledgements (branch =recorder-delivery-acks=)
+
+  Decided 2026-12-03 (agent-upgrades), simplified the same day and
+  re-approved: no migration. The design first proposed a durable
+  =recordings_index.producer_seq=; acknowledging only what is already in
+  =events.ahr= makes the producer's own claim that cursor, with a smaller
+  repeat window than a column committed in groups would give. The normative
+  text is =specs/Auto-Daemonization.md= § "Foreground reconnection (daemon
+  restart)", "Delivery acknowledgements" and "At least once".
+
+  - *Wire.* =EventsAcknowledged { last_written_seq }= is appended to the
+    =TaskManagerMessage= union (daemon to producer). The producer asks for
+    it with a =SessionEventSeq= numbered 0 whose body is a marker no
+    =SessionEvent= decodes as; every older daemon drops it. No protocol
+    version bump: every current daemon refuses a version 3 registration.
+  - *Daemon.* Acknowledges only a requesting connection, from its own task,
+    coalesced; a number is acknowledged once every event of its frame is
+    appended and flushed. A failed write closes an acknowledged connection
+    and rewinds the session's cursor to the last number written. The event
+    write and the registration's count of the recording run on the blocking
+    pool, the count no longer under the cursor lock.
+  - *Producer.* Keeps written frames until acknowledged (64 MiB bound,
+    oldest given up and reported), resends them after a reconnect, claims
+    the last acknowledged number; with no acknowledgement within 2 s it
+    falls back to flush-is-delivery for that connection.
+  - *Semantics.* At least once: an event written and not acknowledged when
+    the daemon died is written again, at most once per death. Exactly once
+    would need the producer's number in the AHR record (a format change,
+    deferred).
+  - *Tests* (=crates/ah-server/src/recorder.rs=): a daemon killed with
+    frames unwritten loses none; the repeat case (written, not
+    acknowledged, resent: twice at most, readers read it); an old producer
+    against this daemon; this producer against an old daemon; the
+    unacknowledged bound; a registration's count holds no other session
+    up. The wire test (=crates/ah-core/src/task_manager_wire.rs=) holds the
+    new message's selector and the request's undecodability.
+
+* Not done
+
+  The lost events are not recoverable from =events.ahr=; whether they can be
+  regenerated from =recording.ahr= is open. No recording was modified for
+  this issue.

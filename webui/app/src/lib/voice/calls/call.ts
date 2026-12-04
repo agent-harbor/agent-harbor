@@ -101,6 +101,16 @@ const STATES: readonly string[] = [
   'ended',
   'error',
 ];
+/**
+ * The call engine's own state names (PoC/voice-mode/conductor/call_mode.py), which the hub
+ * relays as they are, mapped onto Voice-Channel.md's states: `connected` (the call is up,
+ * waiting for the user) shows as listening.
+ */
+const ENGINE_STATES: Record<string, CallState> = {
+  connected: 'listening',
+  'user-speaking': 'user_speaking',
+  'assistant-speaking': 'speaking',
+};
 const ASSISTANT_STATES: readonly string[] = [
   'asked',
   'finding',
@@ -135,7 +145,8 @@ export function parseCallEvent(name: string, data: string): CallEvent | null {
   const turn = num(body['turn']);
   switch (name) {
     case 'state': {
-      const state = text(body['state']);
+      const raw = text(body['state']);
+      const state = raw === undefined ? undefined : (ENGINE_STATES[raw] ?? raw);
       return state && STATES.includes(state) ? { event: 'state', state: state as CallState } : null;
     }
     case 'transcript': {
