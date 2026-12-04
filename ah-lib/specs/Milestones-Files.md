@@ -312,12 +312,19 @@ Milestone selectors operate on the extracted ordered list:
 - Omitting a selector selects every extracted entry whose status is `planned`,
   `in_progress`, `partially_completed`, or empty, after dependency gating.
 
-Dependency gating uses the extracted list plus `:depends_on:`. A milestone can
-start only when every dependency that names another extracted milestone is
-`completed` or `done`. Non-ID dependency expressions such as
+Dependency gating uses the extracted list, `:depends_on:` and
+`:external_prereqs:`. A milestone can start only when every dependency that
+names another extracted milestone is `completed` or `done`, and every
+`:external_prereqs:` entry (`<file>#<ID>`, the file resolved relative to the
+directory of the plan that names it) names a milestone whose status is
+`completed` or `done`. An entry that does not resolve blocks admission and is
+reported by `ah milestone check`. Non-ID dependency expressions such as
 `MilestoneCoverage(...)` or `computeProfileClosure(...)` are allowed only when
-the plan documents them in `:external_prereqs:` or in a generated dependency
-closure section; otherwise they are treated as unresolved dependencies.
+the plan names the milestones they stand for in `:external_prereqs:` or
+documents them in a generated dependency closure section; otherwise they are
+treated as unresolved dependencies.
+☐ Not implemented:
+[M45](../../milestones/ah-workflow-commands.milestones.org).
 
 ### Detail Pages
 
@@ -389,7 +396,7 @@ Document-level properties are placed in a `* Document` section at the top of the
 | `:status:`           | Yes      | One of: `planned`, `in_progress`, `partially_completed`, `completed`, `blocked`, `superseded` (the alias `done` ≡ `completed` is also accepted). See [Terminal statuses](#terminal-statuses-completed-blocked-superseded) |
 | `:depends_on:`       | Yes      | Space-separated milestone IDs that must already be completed (empty string if no dependencies)                                                                                                                            |
 | `:prior_milestones:` | No       | Space- or comma-separated references to prior milestone campaigns or IDs that established relevant groundwork (orients cold-start agents)                                                                                 |
-| `:external_prereqs:` | No       | Space-separated references to external specs or initiatives that must already be green                                                                                                                                    |
+| `:external_prereqs:` | No       | Space- or comma-separated `<file>#<ID>` milestone references into other plan files; each gates admission (see [Ordered Milestone Extraction](#ordered-milestone-extraction))                                              |
 | `:complexity:`       | No       | One of `small`, `medium`, `large`. Optional hint that drives `ah implement --milestone-strategy auto` and, through an operator-configured mapping, the TIER the work is given (see below)                                 |
 | `:review:`           | No       | `passed <YYYY-MM-DD> by <who>`, written only by a passing `ah review milestone`. See [Review Record](#review-record)                                                                                                      |
 | `:requires:`         | No       | Space- or comma-separated executor capabilities the milestone's work needs (`os.windows`, `gpu.metal`, …). See [Platform requirements](#platform-requirements-requires)                                                   |
@@ -531,7 +538,7 @@ derived from passing verification tests, never from an estimate.
 #### Dependency Validation Rules
 
 1. Every ID in `:depends_on:` MUST refer to an earlier milestone in the same file.
-2. A milestone MUST NOT be marked `in_progress` until all `:depends_on:` milestones are `completed`.
+2. A milestone MUST NOT be marked `in_progress` until all `:depends_on:` milestones and every `:external_prereqs:` milestone are `completed`.
 3. `:external_prereqs:` entries MUST be mentioned in the `Introduction/:related_specs:` property.
 4. These constraints are authoring requirements; cross-milestone dependency validation is not yet enforced by the linter (planned follow-up).
 
