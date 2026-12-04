@@ -5264,6 +5264,7 @@ dependencies = [
  "ah-fs-snapshots-traits",
  "ah-mux",
  "ah-mux-core",
+ "ah-process-output",
  "anyhow",
  "async-trait",
  "chrono",

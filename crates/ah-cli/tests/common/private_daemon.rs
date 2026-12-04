@@ -246,6 +246,91 @@ impl PrivateDaemon {
     }
 }
 
+impl PrivateDaemon {
+    /// Stop every process still running in this namespace, and return their
+    /// PIDs: each process whose environment holds exactly `AH_HOME=<home>`
+    /// (what [`PrivateDaemon::configure`] sets, and what every process an
+    /// `ah` of the namespace starts inherits), whatever its pid file or
+    /// command line says. `SIGTERM` first, then `SIGKILL` to those still
+    /// there after three seconds, each re-checked against the environment
+    /// just before it is sent, so a PID reused meanwhile is left alone. This
+    /// test process is never one of them.
+    ///
+    /// [`PrivateDaemon::stop`] reaches only the daemon its pid file names. A
+    /// daemon a launch auto-started near the end of a test (on a loaded host
+    /// one took twelve seconds to write its pid file) has none yet when the
+    /// test tears down, and outlived every `workspace_tools_e2e` run: the
+    /// namespace is scanned again until it has stayed empty for `quiet`, or
+    /// `deadline` has passed.
+    ///
+    /// Linux only (it reads `/proc/<pid>/environ`); elsewhere it reaps
+    /// nothing.
+    pub fn reap_namespace(
+        &self,
+        quiet: std::time::Duration,
+        deadline: std::time::Duration,
+    ) -> Vec<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::time::{Duration, Instant};
+            let own = u64::from(std::process::id());
+            let members = || -> Vec<u64> {
+                std::fs::read_dir("/proc")
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|entry| entry.file_name().to_str()?.parse::<u64>().ok())
+                    .filter(|pid| *pid != own && is_namespace_daemon(*pid, &self.home))
+                    .collect()
+            };
+            let signal = |name: &str, pid: u64| {
+                let _ = Command::new("kill")
+                    .args([name, &pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            };
+            let until = Instant::now() + deadline;
+            let mut reaped = Vec::new();
+            let mut empty_since: Option<Instant> = None;
+            while Instant::now() < until {
+                let pids = members();
+                if pids.is_empty() {
+                    if empty_since.get_or_insert_with(Instant::now).elapsed() >= quiet {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+                empty_since = None;
+                for pid in &pids {
+                    if is_namespace_daemon(*pid, &self.home) {
+                        signal("-TERM", *pid);
+                    }
+                }
+                let grace = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < grace
+                    && pids.iter().any(|pid| is_namespace_daemon(*pid, &self.home))
+                {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                for pid in &pids {
+                    if is_namespace_daemon(*pid, &self.home) {
+                        signal("-KILL", *pid);
+                    }
+                }
+                reaped.extend(pids);
+            }
+            reaped
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (quiet, deadline);
+            Vec::new()
+        }
+    }
+}
+
 /// Stop the Windows daemon `pid` of the namespace `home`, with every process
 /// it started.
 ///

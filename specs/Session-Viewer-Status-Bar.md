@@ -62,7 +62,8 @@ Operator decisions of 2026-11-04 and 2026-11-05, approved 2026-11-05
 (SVSB-AREQ11, SVSB-AREQ12), with SVSB-AREQ12's replay-viewer and
 attach-viewer parts approved 2026-11-17; and of 2026-11-19, refined
 2026-11-21 (SVSB-AREQ14, implemented). SVSB-AREQ13 is still proposed; its
-widget is built but not yet live (no production viewer configures a tool).
+widget is live in the live recorder and the post-record viewer (the replay
+viewer is given no port that configures a tool yet).
 
 <a id="svsb-areq1"></a>
 
@@ -305,15 +306,17 @@ row reads the version the recording holds.
 
 ☐ Proposed (2026-10-23; the operator's request is quoted in
 [TUI-PRD.md § Task Window and Workspace Tools](TUI-PRD.md#task-window-and-workspace-tools)).
-**Built, not yet live.** The session viewers draw the widget and take its
+**Built; live in the live recorder and the post-record viewer.** The session viewers draw the widget and take its
 chips' clicks (`StatusWidget::tools` in `crates/ah-tui/src/view/status_bar.rs`;
 `SwitchableSession` for the live recorder and the post-record viewer,
 `ReplayViewer` for the `.ahr` replay viewer), each asking its workspace tools
 port (`crates/ah-tui/src/workspace_tools.rs`) which tools are configured and
-opening a clicked one through it, as the followers do. No production viewer
-is given a port that configures a tool until the `[workspace-tools]`
-implementation of the port lands, so today the widget shows no chip and takes
-no space.
+opening a clicked one through it, as the followers do. The live recorder and
+the post-record viewer are given the `[workspace-tools]` implementation of the
+port (`SessionWorkspaceTools`) for their session, whose workspace stays the
+tools' working directory after the session ended; the `.ahr` replay viewer is
+given no port that configures a tool yet, so there the widget shows no chip
+and takes no space.
 The `tools` widget shows one chip per configured workspace tool (terminal,
 changes viewer, editor), each with its follower from the live keymap after the
 resolved leader (`t Shell  g Changes  e Editor`, the leader named once by the
@@ -338,9 +341,9 @@ opens the editor pane, and a second click focuses it.
 Requested by the operator 2026-11-19, refined by the operator's decisions of
 2026-11-21 (below), and implemented in `crates/ah-tui/src/view/status_bar.rs`
 (the default templates, the three groups, the tiers, the leader caption and
-the shortcut widgets' click targets). Two parts are not live yet: the `tools`
-widget (SVSB-AREQ13, built, but no production viewer configures a tool yet)
-and the inbox widgets, which are built but
+the shortcut widgets' click targets). The `tools` widget (SVSB-AREQ13) is
+live in the live recorder and the post-record viewer, not yet in the replay
+viewer, and the inbox widgets are built but
 not yet wired to a live inbox source (see the inbox note below).
 
 The operator, 2026-11-19: "In the session viewer TUI, we can
@@ -390,8 +393,8 @@ mirrors the WebUI's status bar
     `<leader> …`). It replaces `<leader> to execute AH commands`. It is shown
     while any leader command is shown, and it drops after all of them. The
     wording is the default; the operator may revise.
-  - Example, with an inbox source and workspace tools (both not yet live,
-    above):
+  - Example, with an inbox source (not yet live, above) and workspace
+    tools:
     `🔔 3 • Alt+] Next in inbox • n New conversation • ? All shortcuts     opus-4 • $3.12 • $4.20/h • 45% ctx     t Shell • e Editor  F4 Switch to Claude TUI  Ctrl+6 then key`
   - Clicking a label runs its command, whether or not it needs the leader:
     a click never needs the leader. Clicking the caption enters leader mode,
@@ -509,7 +512,7 @@ Operator decisions (2026-11-21):
 | Halts               | `N halts prevented`                          | `N halts`                            | always                                                                                                                                                      | opens the Session Analytics session view                                                                                                                                   | [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)                                                                                |
 | Changes             | `N changes recorded · S MB`                  | `N changes · S MB`, then `N changes` | snapshots enabled (SVSB-AREQ1)                                                                                                                              | opens the recorded-changes modal; `keys:show-recorded-changes`                                                                                                             | [Session-Analytics.md](Session-Analytics.md)                                                                                          |
 | Shared              | `shared · N`                                 | same                                 | not built: every default template names `{shared}`, but no view supplies the widget, so it renders nothing; planned: while a share of the session is active | planned: opens the Share popup                                                                                                                                             | [Session-Sharing.md](Session-Sharing.md)                                                                                              |
-| Tools               | `t Shell  g Changes  e Editor`               | `t g e`; keyless: none (as built)    | while at least one workspace tool is configured (SVSB-AREQ13: built, but no production viewer configures one yet)                                           | a chip opens or focuses its tool, as its `keys:open-workspace-*` key does                                                                                                  | [TUI-PRD.md § Task Window](TUI-PRD.md#task-window-and-workspace-tools)                                                                |
+| Tools               | `t Shell  g Changes  e Editor`               | `t g e`; keyless: none (as built)    | while at least one workspace tool is configured (SVSB-AREQ13: configured in the live recorder and the post-record viewer; the replay viewer has none yet)   | a chip opens or focuses its tool, as its `keys:open-workspace-*` key does                                                                                                  | [TUI-PRD.md § Task Window](TUI-PRD.md#task-window-and-workspace-tools)                                                                |
 | Switch affordance   | `<key> Switch to <destination> TUI`          | `<destination> TUI`                  | the session has a native view, except in the native live recorder (SVSB-AREQ4)                                                                              | flips views                                                                                                                                                                | [ah-agent-record.md §6.0.2](ah-agent-record.md#602-runtime-ui-switch-native-tui--agent-activity)                                      |
 | ACP label           | `<agent> (ACP)`                              | same                                 | a structured-only ACP session                                                                                                                               | none (passive)                                                                                                                                                             | [ah-agent-record.md §6.0.2](ah-agent-record.md#602-runtime-ui-switch-native-tui--agent-activity)                                      |
 | Leader caption      | `<leader> then key`                          | `<leader> …`                         | native live recorder (LRK-AREQ5); `.ahr` replay viewer (LRK-AREQ9); while any leader command is shown                                                       | enters leader mode                                                                                                                                                         | [ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)                         |

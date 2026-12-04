@@ -118,7 +118,8 @@ devcontainer or VM session inside the container or VM, and a remote session on i
 executor over the session's existing terminal channel (the attach WebSocket of
 [Self-Hosted-Fleet.md §3.5](Self-Hosted-Fleet.md#35-session-commands-attach-and-multiplexer-placement)),
 so no SSH details are needed. The multiplexer pane is always local; the tool runs where
-the workspace is. `ah session run` is specified but not implemented today; this is its
+the workspace is. `ah session run` runs a command in a local session today, and refuses
+remote, devcontainer and VM sessions as not supported yet; the workspace tools are its
 first required use.
 
 **Where it opens.** `workspace-tools.placement`:

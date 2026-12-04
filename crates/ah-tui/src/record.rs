@@ -4674,13 +4674,6 @@ fn build_live_switchable_session(
     // focus command (`specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md`
     // § External focus commands).
     session.set_pane_navigator(Some(crate::external_focus::PaneNavigator::for_this_host()));
-    // The workspace tools behind leader `t`, `g` and `e` (`specs/TUI-PRD.md`
-    // § Task Window and Workspace Tools, TWT-AREQ2). No `[workspace-tools]`
-    // implementation is wired yet, so every tool reports that it is not
-    // configured and names the key to set; the TUI-Workspace-Tools plan's M3
-    // replaces this with the port that reads `[workspace-tools]` and runs the
-    // tool through `ah session run`.
-    session.set_workspace_tools(Box::new(crate::workspace_tools::UnconfiguredWorkspaceTools));
     session
 }
 
@@ -4819,6 +4812,39 @@ fn recorded_status_row_facts(
         fs_snapshot_mode: crate::view_model::session_indicators::FsSnapshotMode::from_selector(
             args.fs_snapshots.as_deref(),
         ),
+    }
+}
+
+/// The recorded session's workspace: the `--repo` path, else the working
+/// directory, canonicalized. It is the workspace tools' `{workspace}` and
+/// working directory (`specs/TUI-PRD.md` § Task Window and Workspace Tools:
+/// "the task's workspace"), in the live recorder and in its post-record
+/// viewer alike, so both open a tool in the same directory, and the root the
+/// post-record viewer resolves clicked paths against.
+fn recorded_session_workspace(repo: Option<&str>) -> Option<PathBuf> {
+    repo.map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .and_then(|path| path.canonicalize().ok())
+}
+
+#[cfg(test)]
+mod recorded_session_workspace_tests {
+    use super::recorded_session_workspace;
+
+    /// `--repo` names the workspace even when the recorder runs elsewhere;
+    /// without it the working directory does. Both canonicalized.
+    #[test]
+    fn the_repo_flag_names_the_workspace_before_the_working_directory() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        let dotted = repo.path().join(".");
+        assert_eq!(
+            recorded_session_workspace(Some(&dotted.to_string_lossy())),
+            Some(repo.path().canonicalize().expect("canonical"))
+        );
+        assert_eq!(
+            recorded_session_workspace(None),
+            std::env::current_dir().ok().and_then(|cwd| cwd.canonicalize().ok())
+        );
     }
 }
 
@@ -13371,6 +13397,19 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             live_config,
             recorded_agent_short_name(&args),
         );
+        // The workspace tools behind leader `t`, `g` and `e`
+        // (`specs/TUI-PRD.md` § Task Window and Workspace Tools, TWT-AREQ2):
+        // `[workspace-tools]`, each tool run through `ah session run` in this
+        // session, opened in the multiplexer this pane runs in (or hosted by
+        // the viewer without one). The workspace is the post-record viewer's
+        // (`recorded_session_workspace`: `--repo`, else the working
+        // directory); a recording with no session id gets a port that
+        // reports every tool not configured.
+        switchable.set_workspace_tools(crate::workspace_tools::workspace_tools_for_session(
+            &deps.settings,
+            args.session_id.as_deref(),
+            recorded_session_workspace(args.repo.as_deref()),
+        ));
         // The status row's gutter matches the agent's own rows and its
         // changes segment follows the launch's snapshot mode
         // (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1, SVSB-AREQ5).
@@ -13639,6 +13678,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // the row when an answer arrived or the countdown's minute changed.
     let mut account_tick = tokio::time::interval(std::time::Duration::from_secs(1));
     account_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Pumps the panes of workspace tools the live viewer hosts itself.
+    let mut hosted_view_tick = tokio::time::interval(std::time::Duration::from_millis(30));
+    hosted_view_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // Main event loop - handle PTY events, IPC events, and user input. Re-render only
     // when something happened that could have changed what we display.
@@ -14139,6 +14181,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                         // every row but the status bar's.
                                         viewer_config.terminal_cols = width;
                                         viewer_config.terminal_rows = height;
+                                        // A tool the viewer hosts follows the
+                                        // terminal too (no-op without one).
+                                        switchable.resize_interactive_panes(width, height);
                                         let view_model = switchable.native_mut();
                                         view_model.terminal_cols = width;
                                         view_model.terminal_rows = height;
@@ -15717,6 +15762,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             needs_redraw |= switchable.tick_account();
                         }
                     }
+                    // A workspace tool the viewer hosts itself (no external
+                    // multiplexer, `specs/TUI-PRD.md` § Task Window and
+                    // Workspace Tools): its PTY is drained into its view, and
+                    // the view closes once its process has ended and its last
+                    // frame was drawn. The tick runs only while one is hosted.
+                    _ = hosted_view_tick.tick(), if viewer_setup
+                        .as_ref()
+                        .is_some_and(|(switchable, _, _)| switchable.has_hosted_views()) => {
+                        if let Some((switchable, _, _)) = &mut viewer_setup {
+                            needs_redraw |= switchable.pump_and_reap_editors();
+                        }
+                    }
                     // The terminal took everything queued: draw the frame skipped
                     // while it was busy.
                     _ = async {
@@ -16402,12 +16459,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         // M5: workspace root for the post-record click-to-open viewer. Recomputed
         // here because the earlier `workspace_root` binding is moved into the
         // session-event forwarding task above.
-        let viewer_workspace_root: Option<PathBuf> = args
-            .repo
-            .as_deref()
-            .map(PathBuf::from)
-            .or_else(|| std::env::current_dir().ok())
-            .and_then(|p| p.canonicalize().ok());
+        let viewer_workspace_root: Option<PathBuf> =
+            recorded_session_workspace(args.repo.as_deref());
         let terminal_state = recording_terminal_state.clone();
         let viewer_config = activity_viewer_config.unwrap_or(ViewerConfig {
             terminal_cols: outer_cols,
@@ -16460,6 +16513,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 Vec::new()
             },
             workspace_root: viewer_workspace_root.clone(),
+            // The recorded session's workspace tools, opened from the status
+            // row's chips in its workspace (`viewer_workspace_root`), as the
+            // live recorder opens them: the session ended, but its workspace
+            // stays the tools' working directory until branch cleanup
+            // (`specs/TUI-PRD.md` § Task Window and Workspace Tools).
+            workspace_tools_session_id: args.session_id.clone(),
             // Post-record playback is a local session with no REST server, so the
             // Share popup (M12) has no live mint/list/revoke seam here.
             session_share_api: None,

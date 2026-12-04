@@ -2856,6 +2856,13 @@ pub struct Settings {
     /// `default-split-mode`.
     pub file_open_split_mode: Option<SplitMode>,
 
+    /// `session-viewer.side-split-direction` — the direction of the side
+    /// split's subdivisions (`specs/Clickable-Identifiers.md` §
+    /// Configuration), which a workspace tool with `placement = split` opens
+    /// in (`specs/TUI-PRD.md` § Task Window and Workspace Tools). When unset,
+    /// inherits `default-split-mode`.
+    pub side_split_direction: Option<SplitMode>,
+
     /// `editor.open-command` — command template (`{file}`/`{line}`/`{col}`).
     pub editor_open_command: Option<String>,
 
@@ -3056,6 +3063,7 @@ impl Default for Settings {
             // Click-to-open defaults (M5): feature on; layout/editor derived.
             click_to_open: None,
             file_open_split_mode: None,
+            side_split_direction: None,
             editor_open_command: None,
             editor_placement: None,
             editor: None,
@@ -3153,6 +3161,11 @@ impl Settings {
             if let Some(v) = sv.get("file-open-split-mode") {
                 if let Ok(mode) = serde_json::from_value::<SplitMode>(v.clone()) {
                     settings.file_open_split_mode = Some(mode);
+                }
+            }
+            if let Some(v) = sv.get("side-split-direction") {
+                if let Ok(mode) = serde_json::from_value::<SplitMode>(v.clone()) {
+                    settings.side_split_direction = Some(mode);
                 }
             }
         }
@@ -3372,6 +3385,12 @@ impl Settings {
     /// inheriting `default-split-mode` when unset.
     pub fn file_open_split_mode(&self) -> SplitMode {
         self.file_open_split_mode.unwrap_or_else(|| self.default_split_mode())
+    }
+
+    /// The side split's direction (`session-viewer.side-split-direction`),
+    /// inheriting `default-split-mode` when unset.
+    pub fn side_split_direction(&self) -> SplitMode {
+        self.side_split_direction.unwrap_or_else(|| self.default_split_mode())
     }
 
     /// The editor program (`editor`), defaulting to `$EDITOR`/`$VISUAL` then

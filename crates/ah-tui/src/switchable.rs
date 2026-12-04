@@ -60,7 +60,8 @@ use crate::view_model::session_viewer_model::{
     SESSION_VIEWER_MODE, SessionViewerMouseAction, SessionViewerViewModel,
 };
 pub use crate::workspace_tools::{
-    ToolOpening, UnconfiguredWorkspaceTools, WorkspaceTool, WorkspaceToolError, WorkspaceTools,
+    HostedTool, ToolOpened, ToolOpening, UnconfiguredWorkspaceTools, WorkspaceTool,
+    WorkspaceToolError, WorkspaceTools,
 };
 use ah_mux_ah::cursor::{CursorShapeSync, FrameCursor, OverlayCursor};
 
@@ -613,6 +614,13 @@ pub struct SwitchableSession {
     /// unconfigured until a launcher injects one
     /// ([`Self::set_workspace_tools`]).
     workspace_tools: Box<dyn WorkspaceTools>,
+    /// The workspace tools this viewer hosts itself (no external
+    /// multiplexer; [`ToolOpened::InViewer`]), by the compositor view id
+    /// each runs in, oldest first. The tool's key focuses the newest one
+    /// still hosted; a view leaves this list when its tool ends.
+    hosted_tools: Vec<(WorkspaceTool, String)>,
+    /// Monotonic counter so successive hosted tool views get distinct ids.
+    hosted_tool_seq: u32,
 
     // ── The hardware cursor (`specs/ah-agent-record.md` §6.0.6) ──
     /// The cursor the most recent [`Self::render`] decided.
@@ -834,6 +842,8 @@ impl SwitchableSession {
             inbox: None,
             navigator: None,
             workspace_tools: Box::new(UnconfiguredWorkspaceTools),
+            hosted_tools: Vec::new(),
+            hosted_tool_seq: 0,
             frame_cursor: FrameCursor::default(),
             cursor_shape: CursorShapeSync::default(),
         };
@@ -2322,6 +2332,13 @@ impl SwitchableSession {
         id
     }
 
+    /// Whether the viewer hosts any view of its own (an opened file, a
+    /// follower pane, a workspace tool): the live recorder pumps their panes
+    /// only while there is one.
+    pub fn has_hosted_views(&self) -> bool {
+        self.compositor.hosted_len() > 0
+    }
+
     /// Whether a live interactive editor pane currently has focus — the gate the
     /// production loop uses to route keystrokes to the editor rather than the
     /// session viewer.
@@ -2882,23 +2899,103 @@ impl SwitchableSession {
     /// Open `tool` as `opening` asks through the workspace tools port. A
     /// tool with no command configured is not handed to the port: the status
     /// row says it is not configured and names the key to set (TWT-AREQ2);
-    /// so does a failure the port reports. Both are said in the notice's
-    /// place, in whichever view is shown, for the template notice's time.
+    /// so does a failure the port reports, and a tool that opened but whose
+    /// pane could not be marked, which cannot be refocused. Each is said in
+    /// the notice's place, in whichever view is shown, for the template
+    /// notice's time.
     ///
     /// The followers `t`, `g`, `e`, the palette and a click on a `tools`
     /// chip of the status row (SVSB-AREQ13) all come here.
+    ///
+    /// A tool this viewer hosts itself (no external multiplexer) is focused
+    /// by its key while its view is open, rather than opened again; the port
+    /// finds the ones it placed in a multiplexer by their markers.
     fn open_workspace_tool(&mut self, tool: WorkspaceTool, opening: ToolOpening) {
+        if opening == ToolOpening::OpenOrFocus {
+            if let Some(id) = self.hosted_tool_view(tool) {
+                self.show_hosted_view(&id);
+                return;
+            }
+        }
         let result = crate::workspace_tools::open_workspace_tool(
             self.workspace_tools.as_mut(),
             tool,
             opening,
         );
-        if let Err(error) = result {
-            let notice = error.to_string();
-            let now = std::time::Instant::now();
-            self.native.status_template().announce_widget(notice.clone(), now);
-            self.activity.status_template().announce_widget(notice, now);
+        match result {
+            Ok(ToolOpened::Placed) => {}
+            Ok(ToolOpened::PlacedUnmarked) => {
+                self.announce_notice(crate::workspace_tools::unmarked_tool_notice(tool));
+            }
+            Ok(ToolOpened::InViewer(hosted)) => {
+                if let Err(error) = self.host_workspace_tool(hosted) {
+                    self.announce_notice(error.to_string());
+                }
+            }
+            Err(error) => self.announce_notice(error.to_string()),
         }
+    }
+
+    /// Say `notice` in the status row's notice place, in both views.
+    fn announce_notice(&mut self, notice: String) {
+        let now = std::time::Instant::now();
+        self.native.status_template().announce_widget(notice.clone(), now);
+        self.activity.status_template().announce_widget(notice, now);
+    }
+
+    /// The view of the newest hosted instance of `tool` whose view is still
+    /// open, forgetting those whose views were closed.
+    fn hosted_tool_view(&mut self, tool: WorkspaceTool) -> Option<String> {
+        let compositor = &self.compositor;
+        self.hosted_tools.retain(|(_, id)| compositor.hosted_pane(id).is_some());
+        self.hosted_tools
+            .iter()
+            .rev()
+            .find(|(hosted, _)| *hosted == tool)
+            .map(|(_, id)| id.clone())
+    }
+
+    /// Whether keys go to a hosted view's live pane in the live recorder:
+    /// one has the focus and the view switcher shows it (switching back to
+    /// the agent's terminal or the Agent Activity view gives them back).
+    fn hosted_view_takes_keys(&self) -> bool {
+        self.compositor.has_interactive_focus()
+            && matches!(self.switcher.current_view(), Some(ViewRef::Hosted(_)))
+    }
+
+    /// Bring the hosted view `id` to the front and give it the keys, and
+    /// select it in the view switcher.
+    fn show_hosted_view(&mut self, id: &str) {
+        self.compositor.raise_view(id);
+        self.switcher.select_view(&ViewRef::Hosted(id.to_string()));
+    }
+
+    /// Run a tool the port asked this viewer to host, in an interactive
+    /// `ah-mux-ah` pane of its own: full screen (reached through the view
+    /// switcher) or in the side split (TWT-AREQ2 "Where it opens"). The pane
+    /// runs the port's command, whose exit closes the view (the loop's pump
+    /// reaps it) or, on a failure, holds it until a key is pressed.
+    fn host_workspace_tool(&mut self, hosted: HostedTool) -> Result<String, WorkspaceToolError> {
+        self.hosted_tool_seq += 1;
+        let id = format!(
+            "tool:{}:{}",
+            self.hosted_tool_seq,
+            hosted.tool.marker_name()
+        );
+        let (cols, rows) = self.file_pane_dims();
+        let mut pane = AhPane::new(id.clone(), cols, rows);
+        let args = hosted.args.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        pane.spawn_argv(std::ffi::OsStr::new(&hosted.program), &args, None, None)
+            .map_err(|error| WorkspaceToolError::Failed {
+                tool: hosted.tool,
+                message: format!("could not start its pane: {error}"),
+            })?;
+        let id = self.host_interactive_view(id, hosted.title, pane, hosted.split_mode);
+        self.hosted_tools.push((hosted.tool, id.clone()));
+        // The tool opened is the view shown, as a tool opened in a new
+        // multiplexer window is focused.
+        self.show_hosted_view(&id);
+        Ok(id)
     }
 
     /// Push the status row's shortcut additions onto both view models, which
@@ -3202,6 +3299,15 @@ impl SwitchableSession {
         if is_leader {
             self.leader_pending = true;
             return Ok(LiveKeyOutcome::Consumed);
+        }
+        // A workspace tool the viewer hosts, shown and focused, takes every
+        // key but the leader (whose followers still switch views and run
+        // commands); nothing reaches the agent meanwhile.
+        if self.hosted_view_takes_keys() {
+            if let Some(pane) = self.compositor.focused_interactive_pane_mut() {
+                let _ = pane.send_key(&key);
+                return Ok(LiveKeyOutcome::Consumed);
+            }
         }
         match self.active {
             ActiveUi::Native => {
