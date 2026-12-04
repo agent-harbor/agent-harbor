@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (awaiting decision)
+  :status: open
   :recorded: 2026-11-30
   :observed_in: agent-harbor @ 1eec81d6c5
   :area: specs/Encrypted-Chat-History-Database.md (§2.1 Threat Model, §3.1 envelope), crates/ah-local-db/src/chat_history.rs
@@ -109,3 +109,29 @@
   sections of one document. Proposed: option 1, because the column
   decides which listing a session appears in, and § 2.1 is the stated
   security goal.
+
+* Decision
+
+  Option 1 (operator, 2026-12-02): the AAD moves to =v2= and binds
+  =session_kind=. § 3.1 now gives
+  =AH/chat-history/blob/v2|{session_id}|{origin_kind}|{session_kind}|{provider}|{schema_version}=,
+  the summary sealed with the same AAD under its own role, and a row
+  sealed under =v1= opened with the =v1= AAD and re-sealed under =v2= on
+  its next write. § 2.1 lists =session_kind= among the bound fields.
+
+* Work
+
+  1. =build_session_aad= takes =session_kind= and emits =v2=; both the
+     summary and the payload seal use it.
+  2. Every open tries the =v2= AAD and falls back to =v1=; a row opened
+     only under =v1= is re-sealed under =v2= by the next write of that
+     session (=upsert_session= and the paths that rewrite blobs).
+  3. The daemon's model facet cache key (§ 7.1) adds =session_kind=.
+  4. The test of * Confirmation for option 1: seal a chat row, flip its
+     =session_kind= column with plain SQLite, and assert the summary and
+     payload opens fail authentication; control: changing the account
+     label column still reads, and a =v1= row still opens and is =v2=
+     after its next write.
+
+  No expected-failure test is added with the spec change: the test is a
+  Rust unit test in =ah-local-db= and needs a cargo build.
