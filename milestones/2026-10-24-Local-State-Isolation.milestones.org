@@ -285,7 +285,7 @@
 *** Deliverables
     - [ ] Store creation under the migration lock with temporary name and rename.
     - [ ] The move-aside procedure; the automatic lineage reset with its log line, one-time notice (directly or through the daemon handshake) and =ah_store_imports= record; deferral when held, sharing, or a dev build under an override.
-    - [ ] Repair, run only on request; import with an =ImportPolicy= for every table of both stores and of =ah-notification-routing=, including the per-consumer pending import.
+    - [ ] Repair, run only on request; import with an =ImportPolicy= for every table of both stores and of =ah-notification-routing=, including the per-consumer pending import. The import is per row, in one transaction, parents first, with foreign keys checked immediately; a refused row is skipped and counted by table and reason (Local-State-Recovery.md § Import).
     - [ ] PostgreSQL: =ah-migrate= renames a retired database instead of dropping it; the runtime role refuses it.
     - [ ] The dev quarantine bound; =quarantine/= in the sandbox sensitive set.
 
@@ -301,8 +301,14 @@
       status: pending
     - test_name: import_leaves_no_row_whose_parent_did_not_land
       file: crates/ah-local-db/tests/import.rs
-      description: A source whose =sessions= rows violate a target constraint imports no =sessions= row and none of the rows of the tables that reference =sessions=; each of those rows is counted as failed with the missing-parent reason, and the tables that do not depend on =sessions= still land
-      negative_control: The same source with valid =sessions= rows imports every dependent row
+      description: A source in which one =sessions= row violates a target constraint imports every other session; the violating session is refused, every row of the tables that reference it is refused with the missing-parent reason, and the rows of the other sessions in those tables land
+      negative_control: The same source with a valid row for that session imports every dependent row
+      status: pending
+    - test_name: import_refuses_a_bad_child_row_without_holding_back_its_table_or_parent
+      file: crates/ah-local-db/tests/import.rs
+      description: A source of 40 sessions in which one =session_events= row of one session violates a target =CHECK= imports all 40 sessions and every other event; the import result counts one refused =session_events= row with the constraint as its reason, =ah_store_imports= records it, and the store's health is =warn=. The import runs in one transaction with foreign keys checked per row (not deferred)
+      falsifying_mutation: Import =session_events= as one statement per table (or defer foreign keys to COMMIT); the test fails because the table, or the whole import, is rolled back
+      negative_control: The same source without the violating row imports every row and the store's health is =ok=
       status: pending
     - test_name: lineage_reset_quarantines_whole_original_and_imports
       file: crates/ah-local-db/tests/lineage_reset.rs
