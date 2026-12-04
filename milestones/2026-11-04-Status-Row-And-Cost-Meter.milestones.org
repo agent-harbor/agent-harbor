@@ -1320,13 +1320,13 @@
     - test_name: the fallback and the confirmations
       file: Electron and WebUI tests
       description: With no viewer, the app opens the task page at the panel; a link with =session-popup = "ask"= asks first and delivers nothing on cancel or timeout.
-      status: pending
+      status: passing (2026-12-04, arch, on status-bar-m9e-item1-tests. Electron: =electron-app/tests/session-link-fallback.spec.ts= 4/4, the built app given a session link with no live viewer (the real =ah= answers =no-viewer=) opens =/tasks/<id>?panel=cost|context|account= and the page with no panel for =version=; =os-link-confirmation.spec.ts= 5/5 with =session-popup = "ask"= in the user's file: cancel and the 60 s timeout deliver nothing and leave the screen unchanged, a second link while it is open is refused, Confirm after the arming delay opens the panel; =session-intent.test.ts= 25/25. WebUI, in a browser against the mock REST server: =?panel=cost=, =?panel=context= (=status-row-parity-cost-context.spec.ts=) and =?panel=account= (=status-row-parity-account-switch.spec.ts=) open that popup with the page and no click, =?panel=version= opens none; =StatusRowAccountChip.test.tsx= 9/9)
       vacuity_guard: The confirmed link opens the panel.
       negative_control: A cancelled confirmation leaves the screen unchanged.
     - test_name: end to end from =os=
       file: tests for =ah-url-handler= and =ah open= against a running dashboard
       description: (Moved from M9c, 2026-11-26.) The real URL handler given an action link shows the confirmation and changes nothing on cancel, on timeout, or while a second link arrives. A popup link opens the popup with no confirmation by default and asks with =session-popup = "ask"= in the user's file; ="open"= in a repository's =.agents/config.toml= does not turn that off and is reported by =ah config --explain-security=.
-      status: pending
+      status: pending (2026-12-04, arch: =os-link-xdg-open.spec.ts= 1/1, a temporary HOME with an =xdg-mime= registration and =xdg-open= deliver an =agent-harbor://= session link to the app; =os-link-confirmation.spec.ts= 5/5, the confirmation changes nothing on cancel, on timeout, or while a second link arrives (refused as busy), and a popup link with no setting opens with no confirmation (the default, =open=). The repository layer: =ah-cli= =config_get_security_floor= 4/4, a repository's ="open"= does not turn off the user's ="ask"= (=ah config get= now prints the floored value; it printed the merged ="open"= before) and =ah config --explain-security= reports the repository's request as clamped. Open: =ah-url-handler= and =ah open= against a running dashboard, neither of which is built)
       vacuity_guard: The confirm path is also exercised and changes what the link names.
       negative_control: Cancel and timeout leave the session's account and the UI unchanged.
     - test_name: end to end from an Extension
