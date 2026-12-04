@@ -41,6 +41,7 @@
 pub mod count;
 pub(crate) mod credentials;
 pub mod engine;
+pub mod pacing;
 pub(crate) mod state;
 pub(crate) mod throttle;
 

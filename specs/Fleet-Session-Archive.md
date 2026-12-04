@@ -883,7 +883,9 @@ for each session file:
        registered again from the start, without a prefix, so that the server's
        stored values decide; a `409` of a lost compare-and-set is registered
        again too; an older converter's `409` is final. At most eight
-       registrations per session.
+       registrations per session. A `429` is waited out and the same
+       registration sent again; those waits do not count as registrations
+       ("Request limits of the import routes" below).
   - **Excluded sessions are remembered.** A session step 4 leaves out
     (`empty`, test pollution, listed by the ledger by id) is recorded in the
     per-file state with its reason, the file's fingerprint and the converter
@@ -954,7 +956,9 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
     rebuild per finalized session, run one at a time; a retried finalize of
     a recording already finalized queues none. Appends
     are not limited: an imported session's append writes its frames and one
-    small row, and its index work happens at the finalize. Authentication and
+    small row, and its index work happens at the finalize. The registration
+    and the held lookup are limited per host (HSS1; "Request limits of
+    the import routes" below). Authentication and
     token introspection read through connections no writer holds
     (`Database::read_pool`; REST-Service/API.md § "Remote LLM Proxy"), so
     they answer while an import writes.
@@ -1055,7 +1059,11 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
     recording index's primary key, so a request costs at most 1,000 point
     lookups whatever the size of the archive. The answer carries no session
     content: it is the values the registration already answers. So it is not
-    charged to a read budget, as the registration is not.
+    charged to a read budget, as the registration is not. What bounds its
+    cost per minute is the request limit below: 12 lookups a minute per
+    host (device or token), so at most 6,000 keys and 12,000 point lookups
+    a minute per host, and 60 lookups a minute for all the owner's devices
+    together ("Request limits of the import routes").
   - **Response.**
     `{"origin_node": "<node>", "sessions": [ … ]}`, one entry per key, in
     request order. Each entry has `agent`, `native_session_id` and `held`.
@@ -1071,6 +1079,180 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
 
   - **Not a recording read.** A session whose `events.ahr` is missing or
     unreadable is answered from its rows alone.
+
+- **Request limits of the import routes** (HSS1). The two routes a host
+  calls once per session or per batch of keys are limited per host.
+  - **Decision (agent-upgrades, 2026-12-03, relaying the operator; the
+    operator may overrule).** `POST /api/v1/sessions/import/held` admits 12
+    requests a minute per host (500 keys a call), and
+    `POST /api/v1/sessions/import` 120 a minute per host (one session a
+    call, about the same lookup cost per minute). The upload client and
+    `--count` honour the `429`'s `Retry-After` by waiting and retrying,
+    bounded and logged, so a backfill is paced, not failed. _Why:_ the hub
+    is CPU-bound, so a host that loops must not be able to cost it more. The
+    server-wide limiter counts only requests carrying `X-Forwarded-For`
+    (`rate_limit_middleware`), so it never saw a fleet host that calls the
+    hub directly. _Observed by:_ the `429` answers and the server's
+    `session_import_rate_limited` log line (route, buckets, limits,
+    `Retry-After`); on the host, the import's `info` lines naming each wait;
+    the tests `session_import_rate_limit` (ah-rest-server) and the pacing
+    tests of `session_import_upload` and `session_import_count` (ah-cli).
+  - **Decision (agent-upgrades, 2026-12-04, relaying the operator; the
+    operator may overrule): what "per host" is for the owner's
+    credential.** On a single-user server, a request with the owner's
+    credential is counted in the bucket of the device its `X-AH-Device-Id`
+    header names (120 registrations and 12 lookups a minute per device),
+    and also in a tenant-wide backstop (600 registrations and 60 lookups a
+    minute for all devices together). A request without the header shares
+    one "unknown device" bucket (its size is the next decision). _Why:_ the
+    fleet hosts import hourly with the owner's API key, which is the same
+    key on every host (dotfiles `lib/session-import.nix`), so the first
+    rule (one bucket per tenant for every credential but a token) made one
+    120-a-minute limit for the whole fleet. _Observed by:_ the tests of
+    `session_import_rate_limit` for per-device isolation, the backstop, the
+    unknown device and the header's validation, and the two-device upload
+    of `session_import_upload`. Per-host enrollment tokens (agent-upgrades'
+    enrollment work) are to replace this: each host would then import with
+    its own token, counted as a token is below.
+  - **Decision (agent-upgrades, 2026-12-04, relaying the operator; the
+    operator may overrule): a token's bucket.** A `session_import` token
+    keeps its own `(org_id, executor_id)` bucket at the per-device limits
+    (120 registrations and 12 lookups a minute), outside the tenant's
+    backstop, and its `X-AH-Device-Id` header is ignored. _Why:_ the
+    token's executor is verified by the server, so the caller cannot choose
+    its bucket ("The buckets" below). _Observed by:_ the
+    `session_import_rate_limit` tests
+    `over_limit_requests_do_no_database_work_and_the_window_recovers`
+    (tokens are not counted in the backstop) and
+    `a_malformed_device_header_is_refused_and_counted_nowhere` (a token's
+    request does not read the header).
+  - **Decision (agent-upgrades, 2026-12-04, relaying the operator; the
+    operator may overrule): the unknown device is as large as the
+    backstop.** The "unknown device" bucket admits the backstop's 600
+    registrations and 60 lookups a minute, not one device's 120 and 12;
+    its requests still count in the backstop too, so all the owner's
+    devices together, named or not, stay within 600 and 60. The per-device
+    limits apply to a host once it runs an `ah` that names its device.
+    _Why:_ an older `ah` sends no header and does not wait out a `429`, so
+    at the per-device limits its hosts together would fail sessions while
+    the fleet upgrades; this way the limits do not depend on the order in
+    which the hub and the hosts are upgraded. _Observed by:_ the
+    `session_import_rate_limit` test
+    `the_unknown_device_has_the_backstops_size_under_the_same_backstop`
+    (the unknown device admits past the per-device limit and is refused at
+    the backstop's size, a named device keeps the per-device limit, and
+    both together are capped by the backstop, on both routes).
+  - **Decision (agent-upgrades, 2026-12-04, relaying the operator; the
+    operator may overrule): `403` before the header.** On a multi-tenant
+    server an owner credential is refused with `403` before the
+    `X-AH-Device-Id` header is validated and before any bucket counts the
+    request. _Why:_ a caller without the right to use the route learns
+    nothing about how the header is validated, and a refused request costs
+    nothing in any bucket. _Observed by:_ the `session_import_rate_limit`
+    test `a_multi_tenant_server_refuses_owner_credentials_before_the_header`
+    (a user's JWT with a malformed header is `403`, not `400`, and past
+    every limit it is still `403`, never `429`).
+  - **Over the limit.** A request past a bucket's limit in the last minute
+    (a sliding window) is answered `429 Too Many Requests` with
+    `Retry-After`: whole seconds, rounded up and at least 1, until the
+    oldest request the refusing bucket counts leaves it (the later of the
+    two when both refuse), so the next request after that wait is admitted.
+    A request is admitted only when every bucket it counts in admits it,
+    and is then counted in all of them; a refused request is counted in
+    none. The check runs after authentication and before the body is read
+    or the database is touched, so a refused request costs no database
+    work.
+  - **The buckets.** Each route counts in buckets of its own, so a host's
+    lookups never use up its registrations.
+    - A recording-upload token (`session_import`; a `recording_upload`
+      token is refused on these routes): the token's executor in its
+      organization, `(org_id, executor_id)` from the claims, at the
+      per-device limits. A host that asks its enrollment daemon for a new
+      token stays in the same bucket. A token is not counted in the
+      tenant's backstop: its executor is a host the server enrolled, which
+      the token proves and the caller cannot choose, so the token buckets
+      are bounded by the enrolled executors, not by what a caller sends.
+      Counting tokens in the backstop would bring the fleet-wide limit this
+      decision removes back once the hosts import with their enrollments'
+      tokens.
+    - Any other credential (an API key, a user's JWT, a WebUI session, an
+      SDK token, or none on a server with no authentication configured):
+      the device that the request's `X-AH-Device-Id` header names, in the
+      tenant, at the per-device limits; and the tenant's backstop. The
+      header is the one the direct-session and account-limits routes read;
+      for these routes its name is `SESSION_IMPORT_DEVICE_ID_HEADER`. Its
+      value must be a device id as the body's `device_id` must be (64
+      lowercase hexadecimal digits, `ah_device_id::DeviceId::parse`,
+      surrounding white space ignored). A request without the header counts
+      in the tenant's "unknown device" bucket, whose limits are the
+      backstop's (600 registrations and 60 lookups a minute), and in the
+      backstop. A header that is present and not a device id (empty,
+      another length, another character, or not text) is refused with `400`
+      naming the header, before any bucket counts it: a client that sends
+      the header means a device, so a malformed one is a defect to report,
+      not a request to pool with the unknown device. The `400` costs no
+      database work either.
+    - **The header is trusted.** The server does not check that the header
+      names the caller's machine, nor that it matches the body's
+      `device_id` (the check never reads the body). A caller with the
+      owner's credential can name a new device on every request, and is
+      then held only by the backstop. The per-device buckets protect the
+      hub from a buggy loop on one host, not from a hostile host. That is
+      acceptable because a single-user server's hosts are the operator's
+      own, and the backstop still bounds what they cost together.
+    - A multi-tenant server refuses these credentials on both routes with
+      `403` first: before the header is read and before any bucket counts
+      the request, so a malformed header there is `403`, not `400`. The
+      answer is the one the handlers give
+      (`multi_tenant_owner_credential_refusal`), and the handlers keep their
+      own check.
+  - **Not limited:** the recording `append` and `finalize` routes, and every
+    other route. The decision covers these two routes only; an append's cost
+    is its frames and one small row ("Limits on the server" above).
+  - **In process, bounded.** The counting is in the server's memory, not in
+    the database, so it is the same on SQLite and PostgreSQL deployments,
+    and each server process counts on its own. It keeps at most 4,096
+    buckets over both routes and every tenant, backstops included
+    (`SESSION_IMPORT_RATE_LIMIT_MAX_KEYS`; a single-user server has one
+    backstop per route); a new bucket past that first drops every bucket
+    with no request in the window, then the one whose latest request is the
+    oldest, never a bucket the request itself counts in. A backstop is
+    counted by every owner request of its tenant, so while the tenant
+    imports it is never the oldest. A bucket holds at most its limit of
+    request times, so the limiter stays within about 8 MiB however many
+    devices or credentials call. The limits (120 and 12 per device or
+    token, 600 and 60 per backstop and for the unknown device, which takes
+    the backstop's values), the window and the limiter's clock are
+    `ServerConfig::session_import_rate_limit`, which only tests change (a
+    test moves the clock instead of waiting out the window); the
+    configuration file does not set them.
+  - **The client's pacing** (`ah session import --upload`, `--count`). On a
+    `429` from either route, the client reads `Retry-After` (seconds or an
+    HTTP-date), waits that long, at least 1 s and at most 60 s a wait (5 s
+    when the answer carries none it can read; a `0` or a date already past
+    waits the 1 s, so the retries are never spent at once), and sends the
+    same request again. It does so
+    at most 20 times per request; each wait is logged at `info` with its
+    length, the route and the attempt, and giving up is logged at `warn`.
+    A registration's waits are not registrations: they do not count toward
+    the eight registrations a session may take. When the 20 retries are
+    spent, the registration fails as any refusal does: the session is
+    reported `failed` with the `429`, its retry marker is kept, and the next
+    run retries it. `--count` then fails with the `429`, reporting nothing,
+    as for any refused lookup. The internal test hook
+    `_AH_TEST_IMPORT_RATE_LIMIT_RETRIES` lowers the 20 (never raises it), so
+    a test reaches the bound without waiting 20 windows.
+  - **Hosts on an older `ah`.** An `ah` older than these limits sends no
+    `X-AH-Device-Id` header and does not wait out a `429`. Against a hub
+    that carries the limits, all such hosts share the tenant's "unknown
+    device" bucket, 600 registrations and 60 lookups a minute together,
+    which still count in the backstop with the named devices' requests.
+    Only past that does a registration end its session `failed` with the
+    `429`, and the next hourly run retries it; nothing is lost. It is
+    recommended, not required, that the hosts get the `ah` that sends the
+    header before, or together with, the hub build that carries the limits,
+    so that each host is held to its own per-device limits and one looping
+    host cannot use up the others' share of the backstop.
 
 ## 4. Index
 
@@ -2183,6 +2365,26 @@ names what does not exist yet and the milestone that builds it.
   `recorded_native_sessions.rs`. `[import]` is
   `ah_config_types::import::ImportConfig`.
   Verified by `crates/ah-cli/tests/session_import_upload.rs`.
+- **Request limits of the import routes (§3, HSS1).** The counting,
+  `SlidingWindowLimiter` and its clock `LimiterClock` in
+  `crates/ah-rest-server/src/middleware/rate_limit.rs` (shared with
+  `RateLimitState`); the route layer, its buckets and the `429`
+  in `crates/ah-rest-server/src/middleware/session_import_rate_limit.rs`
+  (`SessionImportRateLimiter`, `request_buckets`, `session_import_rate_limit`;
+  the device header's validation, `device_bucket`; the multi-tenant `403`
+  first, `request_caller`, with the handlers' answer
+  `multi_tenant_owner_credential_refusal` in
+  `crates/ah-rest-server/src/handlers/session_import.rs`),
+  applied to the two routes in `crates/ah-rest-server/src/server.rs`; the
+  limits, `SessionImportRateLimitConfig` in `crates/ah-rest-server/src/config.rs`.
+  The client's pacing is `crates/ah-cli/src/session_import_upload/pacing.rs`
+  (`paced`), over `RestClient::import_session_with_retry_after` and
+  `session_import_held_with_retry_after`, which send the body's `device_id`
+  in `X-AH-Device-Id` and keep the `Retry-After`
+  (`ah_rest_client::herd::retry_after_header`). Verified by
+  `crates/ah-rest-server/tests/session_import_rate_limit.rs`, and by the
+  pacing tests in `crates/ah-cli/tests/session_import_upload.rs` and
+  `crates/ah-cli/tests/session_import_count.rs`.
 - **Index (§4).** `EncryptedChatHistoryStore` and
   `MAX_UNCOMPRESSED_PAYLOAD_BYTES` in
   `crates/ah-local-db/src/chat_history.rs`; the session index's storage,

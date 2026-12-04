@@ -406,3 +406,27 @@ turns the new files into review bundles afterwards.
 - 2026-12-04 — Q-1322: away-work remedies are verified only by a real fall in the share; other clears are `inconclusive`.
 - 2026-12-04 — Q-1329: the first error of a new aggregation key in an hour is reported at once (after a short random delay).
 - 2026-12-04 — Q-1331: D6 (source posture) stays open; the source-posture pages stay held and `5f0cebc`'s Partner Program text is reverted.
+- 2026-12-04 — Q-1332: the $15 Enterprise tier is bought self-serve; "Talk to us" stays for the custom tier.
+- 2026-12-04 — Q-1333: a stale explicit `X-AH-Team` is refused with 403; only the stored hint falls back.
+- 2026-12-04 — Q-1334: vault audit rows are written through an outbox in the request's own transaction (supersedes the 2026-09-24 ordering for this rule).
+- 2026-12-04 — Q-1330: password sign-in is limited per account and source IP, with a higher per-IP ceiling.
+- 2026-12-04 — Q-1336: background-grant consent rejects obvious errors; every background start re-checks and alerts the grant's owner on failure.
+- 2026-12-04 — Q-1338: a static design review does not end refinement; only a rendered review can.
+- 2026-12-04 — Q-1335: owner quorums scale with the number of owners; a sole owner acts alone with step-up 2FA and a hardware-key break-glass credential.
+- 2026-12-04 — Q-1339: the executor gateway and badge service roles get EXECUTE on the tenant read accessors only.
+- 2026-12-04 — Q-1340: hosted PostgreSQL gets a pg_dump corpus and a three-release rollback test (reverses the 2026-10-25 exclusion).
+- 2026-12-04 — Q-1000: commit 84f7cf69 is kept, approved by the operator.
+- 2026-12-04 — Q-1337: the session's AHR is the notification queue's durable log; the SQLite queue is rebuilt from it.
+- 2026-12-04 — Q-1001: commit 528058d0 is kept, approved by the operator.
+- 2026-12-04 — Q-1008: imported passkeys sign under a hub signing lease (one holder, fencing number), so counters never regress.
+- 2026-12-04 — Q-1023: secrets are never passed on argv in any profile; typed delivery only.
+- 2026-12-04 — Q-1024: provisioned secrets use authenticated HPKE with the sender key pinned in the measured configuration.
+- 2026-12-04 — Q-1026: the canonical trace classifier takes a scope descriptor (file, package, code object).
+- 2026-12-04 — Q-1027: calls and returns across a skipped scope attach to the nearest traced ancestor.
+- 2026-12-04 — Q-1028: the JS recorder records a return only on completion after `finally`; unwinding stays Phase 2+.
+- 2026-12-04 — Q-1025: trace filter value policies compose by appending; relaxing an earlier redaction must be explicit.
+- 2026-12-04 — Q-1031: at a usage-window reset, carried spend is charged to the next window.
+- 2026-12-04 — Q-1032: credential policy classes are planned jointly over shared accounts.
+- 2026-12-04 — Q-1033: `os=` and `role:` recipient selectors resolve within the sender's workspace or campaign.
+- 2026-12-04 — Q-1029: every shell-recorder event line carries its producer id and a sequence number, mapped to a CTFS thread.
+- 2026-12-04 — Q-1030: a shell recording ends at the root script's exit; late events get a bounded drain, then are dropped and counted.

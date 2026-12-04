@@ -290,6 +290,33 @@ describe('Settings → Public Badge', () => {
     expect(client.puts[0]!.hidden_org_ids).toEqual(['org-included']);
   });
 
+  it('says which organizations the user is no longer a member of', async () => {
+    const saved = enabledBadgeFixture();
+    renderPanel(
+      fakeClient({
+        ...saved,
+        organizations: saved.organizations.map(org =>
+          org.org_id === 'org-included' ? { ...org, former_member: true } : org,
+        ),
+      }),
+    );
+    await screen.findByTestId('telemetry-badge-orgs');
+
+    const row = (orgId: string) =>
+      screen
+        .getAllByTestId('telemetry-badge-org')
+        .find(el => el.getAttribute('data-org-id') === orgId)!;
+    expect(row('org-included').getAttribute('data-former-member')).toBe('true');
+    expect(within(row('org-included')).getByTestId('telemetry-badge-org-status').textContent).toBe(
+      'Included',
+    );
+    expect(
+      within(row('org-included')).getByTestId('telemetry-badge-org-former-note').textContent,
+    ).toMatch(/no longer a member/);
+    expect(row('org-hidden').getAttribute('data-former-member')).toBe('false');
+    expect(within(row('org-hidden')).queryByTestId('telemetry-badge-org-former-note')).toBeNull();
+  });
+
   it('shows why the settings could not be read', async () => {
     const client = fakeClient(enabledBadgeFixture());
     client.getConfig.mockImplementation(async () => {

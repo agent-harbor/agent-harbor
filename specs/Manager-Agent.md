@@ -747,9 +747,11 @@ the branch becomes active or lands. `agent-harbor`'s own AREQs are read like
 any other repository's.
 
 An AREQ's identity is its id (`<NS>-AREQ<n>`) and repository. A proposed card
-takes the next free number of its namespace on the branch it is written to;
-when two branches propose the same number, the one that lands second is
-renumbered at its merge, as any colliding AREQ number is.
+takes the next free number of its namespace across every branch the ledger
+reads, its pending writes included. Two different cards with one id on two
+branches are a collision: the ledger lists both, flagged, and an approval of
+either waits until the one that lands second is renumbered at its merge.
+☐ Not implemented: [the ledger merges two cards that share an id](../issues/2026-12-04-the-areq-ledger-merges-two-different-cards-that-share-an-id-and-drops-an-approved-card-whose-branch-completed-its-plans.org).
 
 ### FM-AREQ42: The AREQ lifecycle
 
@@ -826,8 +828,11 @@ target with the `:landing_branch:` property of its `* Document` heading
 ([Milestones-Files.md → `* Document` properties](Milestones-Files.md));
 without one it lands on its repository's agentic mainline. A branch is
 **active** while at least one milestones file declares it and has a milestone
-that is not completed, or while a live session works on it; in a multi-repo
-workspace the same branch name across repositories is one active branch.
+that is not completed, while a live session works on it, or while it holds an
+approved AREQ card that its repository's agentic mainline does not, until it
+lands or the operator withdraws the card; in a multi-repo workspace the same
+branch name across repositories is one active branch.
+☐ Not implemented: [a branch whose plans are complete leaves the scan set before it lands](../issues/2026-12-04-the-areq-ledger-merges-two-different-cards-that-share-an-id-and-drops-an-approved-card-whose-branch-completed-its-plans.org).
 `repro branch` is one way to create one; any VCS branch of that name serves.
 The ledger groups by active branch where it grouped by initiative.
 
@@ -1995,6 +2000,9 @@ description?, timeout?}`. The calls of one step run in parallel and their result
   bootstrap's `toolu_agentharbor_monitor_`, which the fold removes. Seed turns are
   never folded: the Manager is meant to see the reads as its own tool use, holding
   the files' exact bytes.
+
+The proxy's rules as the launcher sees them (the three paragraphs below: which
+request gets which step, failure, what the launcher reads): _Approved 2026-12-04 by ZK (FM20 seed-script rules)._
 
 **Which request gets which step.** The step is read from the request, not from a
 counter, so a retried request gets the same answer. The first step answers the
@@ -3624,11 +3632,14 @@ was given, and so it does not schedule evaluations.
   (`DecisionTimes`).
 - **Re-planning and cancelling.** A timer is re-planned when the session's
   warmth estimate changes. It is cancelled when the operator answers, which ends
-  the timeline. It is held while the operator has the item open, as the
-  answering timeline says.
-- **At the fire time** the scheduler runs the decision under the item's
-  `--auto-answer` boundary and delivers it through `Session::deliver`
-  (§ How a decision is delivered). Every evaluation, on the elapsed schedule
+  the timeline, and an evaluation running then is cancelled with it ("The user's send wins"; _Approved 2026-11-26 by ZK (B35)._).
+  It is held while the operator has the item open, as the answering timeline
+  says.
+- **At the fire time** the scheduler first checks that the session's
+  `--auto-answer` set covers the item ("Which boundary" below: a session
+  not configured with auto-answering gets nothing), then runs the decision
+  under the item's `--auto-answer` boundary and delivers it through
+  `Session::deliver` (§ How a decision is delivered). Every evaluation, on the elapsed schedule
   or at a deadline, obeys the rule of `deadline_step`: a category that is not
   permitted may only `continue`, and a session held on its question receives
   nothing but a permitted answer
@@ -3776,6 +3787,39 @@ was given, and so it does not schedule evaluations.
   - **A claim is not a hold.** The operator's own answer is never refused
     for a claim: the operator outranks every Manager, and their answer ends
     the item and with it the claim.
+  - <a id="the-users-send-wins"></a>**The user's send wins.** _Approved 2026-11-26 by ZK (B35)._ The user sees that a
+    Manager is composing an answer for an item, and that never stops them
+    from typing their own: the inbox views show "Manager composing" on the
+    item, with a button that stops the Manager's activity
+    ([Inbox-Prioritization.md → Manager composing](Inbox-Prioritization.md#manager-composing)).
+    The evaluation-time claim stays, as a cost guard between Managers, but
+    never blocks the user. The user's send claims the item at send time and
+    wins: it ends the Manager's claim and cancels the Manager's evaluation of
+    the item, so nothing the Manager decides afterwards is delivered. The
+    stop action ends the Manager's claim and evaluation the same way, and
+    the item stays with the operator.
+    ☐ Proposed, approval pending (FM25, 2026-11-28):
+    - The send takes the session's items for the operator before it is
+      delivered, for one `manager.claim-lifetime`; the stop takes the one
+      item until its wait ends. Meanwhile a Manager's claim is refused,
+      naming the claimant `operator`, and the scheduler that meets that
+      refusal uses up the item's point as a deferral's, so the stopped item
+      is not evaluated again; a new wait of the session is a new item
+      ([REST-Service/API.md → The user's send wins](REST-Service/API.md#the-users-send-wins),
+      [→ Stop the Manager's activity on an item](REST-Service/API.md#stop-the-managers-activity-on-an-item)).
+    - An evaluation running on the server where the user sends or stops is
+      cancelled at once: the Manager's turn is dropped, as at the claim
+      lifetime (an LLM request ends, a spawned Manager session is ended), it
+      delivers nothing and releases its claim, and it is retried a minute
+      later, when the operator's hold turns it into a deferral. An evaluation
+      of an item that leaves the inbox (the user typed into the terminal, or
+      answered on another surface) is cancelled the same way.
+    - An evaluation on another server learns that its claim ended when it
+      renews its lease or asks for the claim again before it delivers, or
+      when it reads the item gone; the owner refuses its decision meanwhile.
+      A daemon that relays the user's send or stop cancels its own
+      evaluation of the item, and a hub relaying them to a direct session's
+      origin does too.
 
 - **Sessions on other servers** (☐ Proposed, approval pending, FM25,
   2026-11-24; the operator, 2026-11-24, verbatim: "the hub and the daemons form
@@ -3803,8 +3847,11 @@ was given, and so it does not schedule evaluations.
     ([`GET /api/v1/sessions/{id}`](REST-Service/API.md) there), once when it
     starts tracking the item (the timing mode) and once per evaluation (the
     consent).
-    A session without a block is not evaluated, as "Which boundary" (below)
-    says. The owner checks consent again when the decision arrives (below).
+    A session without a block is not evaluated, and neither is an item whose
+    kind its categories do not cover: the scheduler reads the consent before
+    it claims the item on the owner, so such an item is never claimed or
+    handed to the Manager (_Approved 2026-11-26 by ZK (B34)._ See "Which boundary" below.) The owner checks consent again
+    when the decision arrives (below), as a race guard.
   - **The claim is taken on the owning server**
     ([`POST /api/v1/inbox/items/{itemId}/claim`](REST-Service/API.md#claim-an-inbox-item)
     there), because a claim held on another server stops no one. An item the
@@ -4203,15 +4250,44 @@ These points the decisions above leave to the implementation:
   any other's.
 - **Which boundary.** A task's Manager settings (`CreateTaskRequest.manager`:
   its `--auto-answer` set and `--auto-answer-timing`) are stored with its
-  session, so they apply after a restart too. A session with no stored set,
-  or whose set is empty or `none`, takes no Manager act, not even
-  `continue` (FM-AREQ52), so the scheduler does not evaluate its items. That
-  covers a direct session and a task that named no set. The engine-derived default of `all` is not applied: the
-  server does not know the engine a session ran under. A session with no stored timing mode is
-  evaluated as `elapsed`. ☐ Proposed, approval pending (FM25): for another
+  session, so they apply after a restart too. Consent is the session's
+  `--auto-answer` configuration (_Approved 2026-11-26 by ZK (B34)._ It replaces the approved rule that a session with no stored
+  set was evaluated under a boundary allowing only `continue`). A session
+  that is not configured with auto-answering gets no automated Manager
+  action, not even `continue`: a session with no stored set, or a set that
+  names no category of the Manager's boundary (`none`, or `safety-prompts`
+  alone, which is no boundary flag), gets no evaluation, and its items go to
+  the inbox for the operator (FM-AREQ52 says the same of `none`). That covers a direct session launched without
+  `--auto-answer` and a task that named no set. The narrowest boundary is
+  therefore nothing: it allows no action, `continue` included.
+  - **Consent is checked before the evaluation.** At an item's fire time,
+    before it claims the item and before it spawns or asks the Manager, the
+    scheduler reads the session's consent (its own row, or for another
+    server's item as "Sessions on other servers" says) and checks the
+    item's kind against the categories it permits, by the rule every
+    evaluation obeys (`deadline_step`, below): a question is covered by
+    `questions`, a permission gate (and a pending question no question event
+    explains) by `permissions`, and an ended turn by any category of the
+    boundary, under which it may take any action the boundary allows,
+    `continue` among them. An item no permitted category covers is not
+    evaluated: nothing claims it, the Manager is not asked, and it is left
+    to the operator. Its point on the schedule is used up as a deferral's
+    (the item is planned at its next point, not retried a minute later), and
+    consent is read again there.
+  - **The owner checks again.** The owning server's check of the session's
+    consent when a decision arrives
+    ([REST-Service/API.md → Deliver a Manager decision](REST-Service/API.md#deliver-a-manager-decision))
+    stays, as a race guard: it applies the same rule, so a `continue` for a
+    session with no stored set is answered `200` with `outcome: deferred`
+    (`not_consented`) and nothing is delivered.
+
+  The engine-derived default of `all` is not applied: the server does not
+  know the engine a session ran under. A session with no stored timing mode
+  is evaluated as `elapsed`. ☐ Proposed, approval pending (FM25): for another
   server's item, the stored settings are the item's `manager`, as the owner
   serves them, or the owner's session's when the item carries none
   ("Sessions on other servers" above).
+
 - **What it does not evaluate.** A login request is never evaluated: the
   Manager cannot log in for the operator. Nor is a question of the Manager's
   own sessions, except under `manager.self-answer` (§ The Manager's own
@@ -4378,8 +4454,8 @@ the user's consent and safety boundaries.
 
 ### Distilling voice notes
 
-☐ Proposed, approval pending (drafted by mobile-pwa@voice-mgr at fm-mgr's request,
-2026-11-27; the rough-note mode itself was approved 2026-11-27 by Zahary Karadjov): how the
+_Approved 2026-12-04 by ZK (drafted by mobile-pwa@voice-mgr at fm-mgr's request, 2026-11-27;
+relayed by voice-mgr; the rough-note mode itself was approved 2026-11-27 by ZK)_: how the
 Manager turns rough notes into task proposals
 ([Voice-Dictation-Intents.md → Distilling Notes](Voice-Dictation-Intents.md#distilling-notes)).
 

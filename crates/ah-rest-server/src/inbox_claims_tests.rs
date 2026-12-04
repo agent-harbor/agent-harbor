@@ -42,6 +42,7 @@ fn test_a_claim_refuses_another_manager_and_renews_for_its_own() {
         claims.claim("item", "manager-a", NOW),
         Ok(InboxClaim {
             claimant: "manager-a".into(),
+            taken_at_ms: NOW,
             expires_at_ms: NOW + LAPSE,
         })
     );
@@ -49,13 +50,16 @@ fn test_a_claim_refuses_another_manager_and_renews_for_its_own() {
         claims.claim("item", "manager-b", NOW + 1_000),
         Err(InboxClaim {
             claimant: "manager-a".into(),
+            taken_at_ms: NOW,
             expires_at_ms: NOW + LAPSE,
         })
     );
-    // Renewal moves the lapse.
+    // Renewal moves the lapse, and keeps when the claim was taken.
     assert_eq!(
-        claims.claim("item", "manager-a", NOW + 60_000).map(|c| c.expires_at_ms),
-        Ok(NOW + 60_000 + LAPSE)
+        claims
+            .claim("item", "manager-a", NOW + 60_000)
+            .map(|c| (c.taken_at_ms, c.expires_at_ms)),
+        Ok((NOW, NOW + 60_000 + LAPSE))
     );
     // Another item is independent.
     assert!(claims.claim("other", "manager-b", NOW).is_ok());
@@ -252,4 +256,97 @@ fn test_an_answered_item_refuses_every_further_decision_until_it_leaves() {
         "the item left the inbox"
     );
     assert_eq!(ledger.begin(&second), DecisionBegun::Fresh);
+}
+
+/// B35 (decided 2026-11-26 by operator, relayed by fm-mgr): the user's send
+/// wins. It ends every Manager's claim on the session's items, signals the
+/// session's evaluations to end, and refuses a Manager's claim for one claim
+/// lifetime, naming the operator; a Manager session's hold of its own
+/// session stands. A send that failed gives the items back.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[test]
+fn the_users_send_ends_the_managers_claims_and_holds_the_items_for_a_lifetime() {
+    let claims = InboxClaims::default();
+    let mut cancelled = claims.cancellations();
+    claims.claim("s@1", "evaluation-scheduler:a", NOW).expect("claimed");
+    claims.claim("other@1", "evaluation-scheduler:a", NOW).expect("claimed");
+    claims.hold_session("s", "s", NOW).expect("held");
+
+    let ended = claims.operator_answers("s", NOW + 1_000);
+    assert_eq!(
+        ended.iter().map(|claim| claim.claimant.as_str()).collect::<Vec<_>>(),
+        ["evaluation-scheduler:a"],
+        "the Manager's claim on the item ends, the session's own hold stands"
+    );
+    assert_eq!(
+        cancelled.try_recv().as_deref(),
+        Ok("s"),
+        "the session's evaluations end"
+    );
+    let refused = claims.claim("s@1", "evaluation-scheduler:a", NOW + 2_000);
+    assert_eq!(
+        refused.as_ref().map_err(|held| held.claimant.as_str()),
+        Err(OPERATOR_CLAIMANT),
+        "a Manager is refused, naming the operator"
+    );
+    assert_eq!(
+        claims.holder("s@2", NOW + 2_000).map(|claim| claim.claimant),
+        Some(OPERATOR_CLAIMANT.to_string()),
+        "every item of the session"
+    );
+    assert!(
+        claims.claim("other@1", "evaluation-scheduler:a", NOW + 2_000).is_ok(),
+        "another session's item is untouched"
+    );
+    assert!(
+        claims.claim("s@1", "evaluation-scheduler:a", NOW + 1_000 + LAPSE).is_ok(),
+        "after one claim lifetime a Manager may claim it again"
+    );
+
+    let withdrawn = InboxClaims::default();
+    withdrawn.operator_answers("s", NOW);
+    withdrawn.operator_withdraws("s");
+    assert!(
+        withdrawn.claim("s@1", "m", NOW + 1).is_ok(),
+        "a failed send gives it back"
+    );
+}
+
+/// B35: the stop action ends the Manager's claim on one item and keeps the
+/// item for the operator until its wait ends, past any claim lifetime; the
+/// item's end frees the id.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/REST-Service/API.md#stop-the-managers-activity-on-an-item
+#[test]
+fn a_stop_keeps_the_item_for_the_operator_until_its_wait_ends() {
+    let claims = InboxClaims::default();
+    let mut cancelled = claims.cancellations();
+    claims.claim("s@1", "evaluation-scheduler:a", NOW).expect("claimed");
+    let ended = claims.stop_manager("s@1", NOW + 1_000).expect("a Manager held it");
+    assert_eq!(ended.claimant, "evaluation-scheduler:a");
+    assert_eq!(cancelled.try_recv().as_deref(), Ok("s"));
+    assert_eq!(
+        claims.stop_manager("s@1", NOW + 2_000),
+        None,
+        "nothing left to end"
+    );
+    let held = claims.holder("s@1", NOW + 100 * LAPSE).expect("held");
+    assert_eq!(held.claimant, OPERATOR_CLAIMANT);
+    assert_eq!(held.taken_at_ms, NOW + 1_000);
+    claims.prune_lapsed(NOW + 100 * LAPSE);
+    assert!(
+        claims.claim("s@1", "evaluation-scheduler:a", NOW + 100 * LAPSE).is_err(),
+        "still the operator's"
+    );
+    assert!(
+        claims.claim("s@2", "evaluation-scheduler:a", NOW).is_ok(),
+        "only that item"
+    );
+    claims.end("s@1");
+    assert!(claims.claim("s@1", "evaluation-scheduler:a", NOW + 100 * LAPSE).is_ok());
 }

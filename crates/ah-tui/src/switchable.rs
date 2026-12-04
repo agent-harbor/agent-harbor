@@ -587,6 +587,13 @@ pub struct SwitchableSession {
     /// SVSB-AREQ11): the context breakdown, the cost popup, the version popup
     /// or a contributed widget's panel. While it is open it takes every key and every click.
     status_popup: Option<StatusPopup>,
+    /// The timing of the confirmation a popup link from the operating system
+    /// shows (M9i, `specs/Intents.md` § Deciding, "Asking"): the 500 ms
+    /// arming, the 60 s timeout and one confirmation at a time.
+    link_gate: ah_intents::confirm::OsConfirmationGate,
+    /// The instant the viewer reads instead of the clock, for tests of the
+    /// confirmation's timing ([`Self::pin_instant`]).
+    pinned_instant: Option<std::time::Instant>,
     /// The account picker the account popup's **Switch Account** button
     /// opened (SVSB-AREQ7), a dialog over the popup: while it is open it
     /// takes every key and click, and the popup stays open under it.
@@ -835,6 +842,8 @@ impl SwitchableSession {
             palette: None,
             palette_rect: None,
             status_popup: None,
+            link_gate: ah_intents::confirm::OsConfirmationGate::new(),
+            pinned_instant: None,
             account_switch: None,
             account_switch_layout: None,
             versions: crate::view_model::version_popup::VersionPopupModel::default(),
@@ -929,6 +938,68 @@ impl SwitchableSession {
     /// Whether a status-row popup of `kind` is open.
     fn status_popup_is(&self, kind: &StatusPopupKind) -> bool {
         self.status_popup.as_ref().is_some_and(|popup| popup.kind() == kind)
+    }
+
+    /// The viewer's clock: the pinned instant in a test, else now.
+    fn now(&self) -> std::time::Instant {
+        self.pinned_instant.unwrap_or_else(std::time::Instant::now)
+    }
+
+    /// Read `at` instead of the clock (`None`: the clock again). For tests of
+    /// the link confirmation's timing.
+    #[doc(hidden)]
+    pub fn pin_instant(&mut self, at: Option<std::time::Instant>) {
+        self.pinned_instant = at;
+    }
+
+    /// Whether the confirmation of a popup link from the operating system is
+    /// open (M9i).
+    pub fn link_confirmation_open(&self) -> bool {
+        matches!(
+            self.status_popup.as_ref().map(StatusPopup::kind),
+            Some(StatusPopupKind::LinkConfirmation { .. })
+        )
+    }
+
+    /// The viewer's clock ticked: cancel a link confirmation left unanswered
+    /// for 60 s. Returns whether the screen changed.
+    pub fn tick_link_confirmation(&mut self) -> bool {
+        if !self.link_confirmation_open() {
+            return false;
+        }
+        let now = self.now();
+        if self.link_gate.timed_out(now) {
+            tracing::info!("link confirmation: not answered in 60 s, cancelled");
+            self.status_popup = None;
+            return true;
+        }
+        false
+    }
+
+    /// The link confirmation was answered: open its popup when `confirmed`
+    /// after the arming delay; cancel otherwise.
+    fn answer_link_confirmation(&mut self, confirmed: bool) {
+        use ah_intents::confirm::Answer;
+        let Some(StatusPopupKind::LinkConfirmation { popup }) =
+            self.status_popup.as_ref().map(|p| p.kind().clone())
+        else {
+            return;
+        };
+        let answer = if confirmed {
+            self.link_gate.confirm(self.now())
+        } else {
+            self.link_gate.cancel()
+        };
+        tracing::info!(?answer, ?popup, "link confirmation answered");
+        match answer {
+            // Too early: a key or a click meant for something else.
+            Answer::Ignored => {}
+            Answer::Confirmed => {
+                self.status_popup = None;
+                self.apply_viewer_intent(ah_core::dashboard_wire::ViewerIntent::Popup { popup });
+            }
+            Answer::Cancelled | Answer::TimedOut => self.status_popup = None,
+        }
     }
 
     /// Whether the context breakdown popup is open
@@ -1092,6 +1163,10 @@ impl SwitchableSession {
     /// Close the open status-row popup; the version popup's requests still
     /// awaited are not asked for any more.
     fn close_status_popup(&mut self) {
+        // Closing the link confirmation (`Esc`, an outside click) cancels it.
+        if self.link_confirmation_open() {
+            self.link_gate.cancel();
+        }
         self.status_popup = None;
         self.account_switch = None;
         self.account_switch_layout = None;
@@ -1114,6 +1189,8 @@ impl SwitchableSession {
                 self.close_status_popup();
                 self.open_account_popup();
             }
+            PopupAction::ConfirmLink => self.answer_link_confirmation(true),
+            PopupAction::CancelLink => self.answer_link_confirmation(false),
         }
     }
 
@@ -1306,7 +1383,29 @@ impl SwitchableSession {
     /// preselected.
     pub fn apply_viewer_intent(&mut self, intent: ah_core::dashboard_wire::ViewerIntent) {
         use ah_core::dashboard_wire::{ViewerIntent, ViewerPopup};
+        // While a link confirmation is open, a further delivered intent is
+        // refused, so a page cannot stack dialogs or replace the one asking
+        // (`specs/Intents.md` § Deciding, "Asking").
+        if self.link_confirmation_open() {
+            let now = self.now();
+            if self.link_gate.is_open(now) {
+                tracing::info!(?intent, "a link confirmation is open: intent refused");
+                return;
+            }
+            // Its 60 s have passed and no tick has closed it yet.
+            self.link_gate.timed_out(now);
+            self.status_popup = None;
+        }
         match intent {
+            ViewerIntent::AskFirst { popup } => {
+                // A confirmation the viewer no longer shows (another popup
+                // replaced it) does not hold the gate.
+                self.link_gate.cancel();
+                if self.link_gate.open(self.now()).is_ok() {
+                    self.status_popup =
+                        Some(crate::view::link_confirmation::link_confirmation(popup));
+                }
+            }
             ViewerIntent::Popup { popup } => match popup {
                 ViewerPopup::Cost => self.open_cost_popup(),
                 ViewerPopup::Context => self.open_context_popup(),
