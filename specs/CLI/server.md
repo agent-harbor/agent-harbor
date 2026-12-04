@@ -2230,6 +2230,43 @@ EXIT STATUS
   reported, never hidden.
 ```
 
+### Proposed: handing a command to a person (`ah agent ask-user`)
+
+Proposed (2026-12-03; not built, so its heading does not yet name the command for
+`cli_doc_flag_parity`, which holds every `ah …` heading to the binary;
+[Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+
+```text
+ah agent ask-user <COMMAND_ID> [OPTIONS]
+
+DESCRIPTION
+  Hand a backgrounded command to a person: it becomes an `interactive_command` item in
+  the inbox, showing the command's terminal, and its auto-termination timer is suspended
+  while the item waits. Returns at once; it does not wait for the person. The agent keeps
+  working or ends its turn.
+
+  When the person is done (the command exits, or they choose "Hand back to the agent"),
+  `ah agent monitor` reports it with the command's last output and exit status, and the
+  command is the agent's again (its timer restarts when handed back).
+
+  Use it for a secret (password, passphrase, OTP), a host-key or similar trust
+  confirmation, or a choice that is the user's to make. Never type a secret with
+  `send-keys`.
+
+OPTIONS
+  --session <ID>               The session whose recorder owns the process. Defaults to
+                               `AH_SESSION_ID`, else whichever recorder on this host holds
+                               the id.
+  --reason <TEXT>              Why a person is needed, one line; the inbox card's first
+                               line. Default: the command's last output line.
+  --json                       Output as JSON: the resolved id and the inbox item's id.
+
+EXIT STATUS
+  Non-zero when no session has the id, when more than one does, when the recorder
+  refuses (the command has ended, or was taken over without a terminal), or when the
+  command is already with a person.
+```
+
 ### ah sandbox
 
 ```text

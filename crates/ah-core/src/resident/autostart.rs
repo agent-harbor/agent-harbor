@@ -1228,6 +1228,18 @@ pub fn render_linux_systemd_unit_for(
             spec.success_exit_statuses.iter().map(ToString::to_string).collect();
         format!("SuccessExitStatus={}\n", statuses.join(" "))
     };
+    // systemd.resource-control(5) `Delegate=`: the daemon's unit hands its
+    // cgroup subtree to the daemon, which moves itself into a `daemon` leaf so
+    // that a runner it forks can create the session cgroup its agent runs in
+    // (Agent Session Supervision §5, §9.2;
+    // `ah_proc_contain::linux::delegation`). Only the daemon's unit: the
+    // background process starts no session.
+    // <https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html#Delegate=>
+    let delegate = if linux_unit_delegates(&spec.app) {
+        "Delegate=yes\n"
+    } else {
+        ""
+    };
     // systemd.unit(5) `StartLimitIntervalSec=`/`StartLimitBurst=`: with
     // `RestartSec=5s`, systemd's default limit (5 starts in 10s) is never
     // reached, so a start that fails every time would be retried forever.
@@ -1247,6 +1259,7 @@ pub fn render_linux_systemd_unit_for(
          ExecStart={exec}\n\
          {environment}\
          {success_exit_status}\
+         {delegate}\
          Restart=on-failure\n\
          RestartSec=5s\n\
          \n\
@@ -1356,6 +1369,20 @@ pub fn parse_linux_unit_start_target(unit: &str) -> Option<LinuxStartTarget> {
         "graphical-session.target" => Some(LinuxStartTarget::GraphicalSession),
         _ => None,
     }
+}
+
+/// Whether an existing systemd user unit hands its cgroup subtree to its
+/// program (`Delegate=yes`). A daemon unit written before the daemon needed
+/// it has none, so it reads as stale and is rewritten.
+pub fn parse_linux_unit_delegates(unit: &str) -> bool {
+    unit.lines().any(|line| line.trim() == "Delegate=yes")
+}
+
+/// Whether the unit of `app` must delegate its cgroup subtree: only the
+/// daemon's (see `render_linux_systemd_unit_for`).
+#[must_use]
+pub fn linux_unit_delegates(app: &AutostartApp) -> bool {
+    *app == DAEMON_APP
 }
 
 /// Whether an existing systemd user unit is `PartOf=graphical-session.target`.
@@ -1825,6 +1852,7 @@ impl<'r> AutostartEngine<'r> {
                 || parse_linux_unit_condition_file_is_executable(&unit)
                     != desired.condition_file_is_executable
                 || parse_linux_unit_part_of_graphical_session(&unit) != desired.graphical_session
+                || parse_linux_unit_delegates(&unit) != linux_unit_delegates(&desired.app)
                 || parse_linux_unit_start_target(&unit) != Some(self.linux_start_target(desired)));
 
         // The `<target>.wants` symlink is what `systemctl --user enable`

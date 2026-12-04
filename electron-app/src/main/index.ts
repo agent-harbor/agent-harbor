@@ -43,7 +43,7 @@ import {
   deliverSessionIntent,
   isSessionIntent,
   readSessionPopupPolicy,
-  taskPageRoute,
+  fallbackRoute,
   type SessionIntent,
 } from './session-intent';
 import { OsConfirmationGate, askOsConfirmation, type DialogAnswer } from './session-intent-confirm';
@@ -923,14 +923,15 @@ async function handleSessionLink(intent: SessionIntent): Promise<void> {
     }
   }
   const delivery = await deliverSessionIntent(intent, runAh);
-  if (delivery.kind === 'delivered') {
+  const route = fallbackRoute(intent, delivery);
+  if (route === null) {
     console.log(`[main] Session link delivered to a live viewer of ${intent.session}`);
     return;
   }
   console.log(
     `[main] Session link not taken by a viewer (${delivery.kind}); opening the task page`,
   );
-  navigateToRoute(taskPageRoute(intent));
+  navigateToRoute(route);
 }
 
 /**

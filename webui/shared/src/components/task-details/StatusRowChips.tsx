@@ -163,7 +163,7 @@ const TONE_CLASS: Record<RunwaySegment['tone'], string> = {
 };
 
 const CHIP_CLASS =
-  'inline-flex min-w-0 flex-shrink-0 items-center gap-1 rounded-full border border-bdr-subtle bg-surface-hover px-2 py-0.5 text-xs text-secondary transition-colors hover:border-brand-primary/50 hover:text-heading focus:outline-none focus:ring-1 focus:ring-brand-primary';
+  'inline-flex min-w-0 flex-shrink-0 items-center gap-1 rounded-full border border-bdr-subtle bg-surface-hover px-2 py-0.5 text-xs text-secondary transition-colors hover:border-brand-primary/50 hover:text-heading focus:outline-none focus-ring';
 
 /** The popup's width (POP-7). */
 const POPUP_WIDTH_PX = 352;
@@ -471,7 +471,7 @@ function AccountPopupBody(props: { account: AccountChipProps; reasonId: string }
               data-testid="account-switch-button"
               aria-disabled={button().state === 'disabled' ? 'true' : undefined}
               aria-describedby={button().state === 'disabled' ? props.reasonId : undefined}
-              class="rounded border px-2 py-0.5 focus:outline-none focus:ring-1 focus:ring-brand-primary"
+              class="rounded border px-2 py-0.5 focus:outline-none focus-ring"
               classList={{
                 'border-brand-primary/60 text-heading hover:bg-surface-hover':
                   button().state === 'enabled',
@@ -585,7 +585,7 @@ function withTone(base: string, tone: RunwaySegment['tone'] | undefined): string
 }
 
 const SEGMENT_CLASS =
-  'inline-flex h-full items-center gap-1 px-2 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-brand-primary';
+  'inline-flex h-full items-center gap-1 px-2 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading focus:outline-none focus-ring focus-visible:ring-inset ';
 
 export function StatusRowChips(props: StatusRowChipsProps) {
   const id = `status-row-${++instanceCounter}`;

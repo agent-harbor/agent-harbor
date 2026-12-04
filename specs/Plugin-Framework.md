@@ -1354,9 +1354,9 @@ read-only view of the sessions of the tenant it runs for.
 ◐ Implemented 2026-11-30 (milestone RSF-M3 of
 [Repository-State-Fetcher.md](Repository-State-Fetcher.md#promotion-monitor-plugin-capability-repositoriesread-rsf-m3);
 the direction decided 2026-11-26 by the operator, relayed via
-promotions/main-manager/fm-mgr; this section's wording approval: pending,
-except the option marking and the cap's scope below, each approved as
-marked there). The `repositories.read` capability gives a plugin a
+promotions/main-manager/fm-mgr; this section's wording: _Approved 2026-12-01 by ZK (the RSF-M3 amendments as built)._
+The option marking and the cap's scope below are each approved as marked
+there.) The `repositories.read` capability gives a plugin a
 read-only view of the Git-visible state of its tenant's repositories, as the
 repository state fetcher models them, and lets it ask the fetcher to keep
 the repositories its own options name.
@@ -1423,6 +1423,27 @@ the repositories its own options name.
   method) or `failed` (a read of the model or a mirror failed; the reason
   stays in the server log). A later minor may add codes, which a plugin
   treats as `failed`.
+- **Protocol 1.8 (◐ implemented 2026-12-01, RSF-M4).** The direction: _Approved 2026-12-01 by ZK (RSF-M4: build the prefix filter, the compare call and repositories/changed)._ The details
+  are _Approved 2026-12-03 by ZK (RSF-M4 repositories.read prefix, compare and change notices)._
+  ([Repository-State-Fetcher.md](Repository-State-Fetcher.md#promotion-monitor-part-two-prefixes-comparisons-and-change-notices-rsf-m4)).
+  `ctx.repositories.query(url, { branchPrefix? })` lists only the branches
+  whose names start with the prefix (at most 255 bytes).
+  `ctx.repositories.compare(url, base, { heads | branchPrefix })` answers,
+  per head, the commits it has that the base lacks, the reverse, and its
+  tip's committer date (`repositories/compare` → `repositories/compare-result`).
+  `ctx.repositories.onChanged(handler)` receives the `repositories/changed`
+  notices for the repositories the plugin holds interest in; they are not
+  durable, so a plugin re-reads on start and on a suspected gap. With 1.8 the
+  capability is no longer one-shot, but still writes nothing. As
+  implemented (amended in RSF-M4; _Approved 2026-12-03 by ZK (RSF-M4 repositories.read prefix, compare and change notices)._): `compare` resolves
+  with `canonical`, `fetched` and per remote `baseTip`, `heads` (`head`,
+  `known`, and when known `ahead`, `behind`, `committedAt`) and
+  `truncated`; a notice reaches the handler as
+  `{ canonical, generation, branches?, defaultChanged?, state? }`, only in
+  the worker of the tenant
+  whose model changed, and only for a plugin holding a live interest in
+  that canonical form for that tenant and granted the capability. The host
+  refuses a malformed prefix or comparison `invalid` itself.
 
 ## Plugin Options
 
@@ -1753,6 +1774,8 @@ Host → Core
   service/invoke        { requestId, interface, method, args, plugin, provider }   // to a core provider (1.6)
   repositories/query    { requestId, plugin, url, relations? }   // repositories.read: one repository of the tenant (1.7)
   repositories/register { requestId, plugin, url }   // repositories.read: interest in a repository the options name (1.7)
+                        // repositories/query also takes branchPrefix? (1.8)
+  repositories/compare  { requestId, plugin, url, base, heads? | branchPrefix? }   // repositories.read: a base against many heads (1.8)
   timeseries/append     { series, points: [{ labels, value, unit?, ts }] }
   timeseries/query      { series, scope, range, rollup }
 
@@ -1769,6 +1792,8 @@ Core → Host
   service/result        { requestId, value | error, plugin?, code? }   // plugin, code: from a core provider (1.6)
   repositories/result   { requestId, plugin, canonical?, fetched?, remotes?: [{ state, error?, defaultBranch?, defaultTip?, confirmedAt?, branches, branchesTruncated?, relations? }], error?: { code, message } }   // (1.7)
   repositories/register-result { requestId, plugin, canonical?, error?: { code, message } }   // code: not-granted | shared-tier | invalid | not-named | limit | unavailable | failed (1.7)
+  repositories/compare-result { requestId, plugin, canonical?, fetched?, remotes?: [{ baseTip?, heads: [{ head, known, ahead?, behind?, committedAt? }], truncated? }], error?: { code, message } }   // (1.8)
+  repositories/changed  { plugin, canonical, generation, branches?: [{ name, old?, new? }], defaultChanged?, state? }   // a notice, no reply; tagged with the tenant (1.8)
 ```
 
 ✓ Protocol `1.2` is in effect with `span` (2026-11-16) and with options and
@@ -1850,8 +1875,8 @@ one, so its consumers find no core provider.
 
 Protocol `1.7` is the [`repositories.read`](#repositories-read) capability
 (implemented 2026-11-30, RSF-M3; the direction decided 2026-11-26 by the
-operator; this wording approval: pending; planned as `1.6` and numbered `1.7`
-because the core providers took `1.6` first). It is one **additive minor**:
+operator; this wording: _Approved 2026-12-01 by ZK (the RSF-M3 amendments as built)._ Planned as
+`1.6` and numbered `1.7` because the core providers took `1.6` first.) It is one **additive minor**:
 the optional `repositories` key in the manifest's free-form `capabilities`,
 and the new `repositories/query` request with its `repositories/result`
 reply, which echoes the query's `requestId` and `plugin`; exactly one of
@@ -1864,6 +1889,17 @@ with the `1.6` record kept beside the others. A core of an older minor drops
 `unavailable` when its timeout passes, and `repositories/register` the
 same way; a host of an older minor never sends them, so its plugins find no
 `ctx.repositories`.
+
+Protocol `1.8` (◐ implemented 2026-12-01, RSF-M4; the direction: _Approved 2026-12-01 by ZK (RSF-M4: build the prefix filter, the compare call and repositories/changed)._ this wording:
+_Approved 2026-12-03 by ZK (RSF-M4 repositories.read prefix, compare and change notices)._) extends [`repositories.read`](#repositories-read) as one
+**additive minor**: the optional `branchPrefix` of `repositories/query`, the
+`repositories/compare` request with its `repositories/compare-result` reply
+(echoing `requestId` and `plugin`, exactly one of `remotes` and `error`), and
+the `repositories/changed` notification from the core (routing tag `scope`,
+`tenant`; no `requestId`). The baseline is re-frozen at `1.8` with the `1.7`
+record kept. A core of an older minor drops `repositories/compare` (the host
+answers `unavailable` at its timeout) and sends no notices; a host of an
+older minor never sends a compare and passes no notice on.
 
 ## CI Custom Metrics Scheme
 

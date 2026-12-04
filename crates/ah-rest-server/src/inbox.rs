@@ -815,6 +815,9 @@ pub struct InboxTracker {
     /// The drift repair and completeness count, refreshed off the request
     /// path (HHP-M3, [`crate::inbox_upkeep`]).
     upkeep: Arc<crate::inbox_upkeep::InboxUpkeep>,
+    /// The inbox cursors' moves, announced on the inbox streams of each
+    /// cursor's owner (FES-M13, [`crate::inbox_cursors`]).
+    cursor_moves: crate::inbox_cursors::CursorMoves,
 }
 
 /// A session's budget trip as the store published it.
@@ -946,6 +949,12 @@ impl InboxTracker {
     /// readers when it changes what a session waits on.
     pub fn change_signal(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.changed)
+    }
+
+    /// The inbox cursors' moves (FES-M13): the cursor routes publish each
+    /// move, and every inbox stream follows its caller's.
+    pub fn cursor_moves(&self) -> &crate::inbox_cursors::CursorMoves {
+        &self.cursor_moves
     }
 
     /// Read each session's wait from its persisted row from now on
@@ -1166,6 +1175,7 @@ pub async fn inbox_for(
         degraded: Vec::new(),
         backfill,
         unknown,
+        cursor: None,
     })
 }
 
@@ -2399,6 +2409,7 @@ pub(crate) fn merge_fleet_inboxes(
         // is its own, and its items are listed as it serves them.
         backfill: local.backfill,
         unknown: local.unknown,
+        cursor: None,
     }
 }
 

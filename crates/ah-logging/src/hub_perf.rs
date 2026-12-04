@@ -7,6 +7,8 @@
 //!   slow jobs, blocked workers, "Server listening") are copied to stderr
 //!   when the process logs to a file and asked for it
 //!   ([`copy_perf_lines_to_stderr`]), so a service's journal carries them;
+//!   with [`STDERR_TARGETS_ENV`] set, the INFO and above lines of the targets
+//!   it names are copied too, so the journal carries the whole service log;
 //! - every pooled-connection acquisition `sqlx` reports (target
 //!   `sqlx::pool::acquire`) is recorded with [`ah_hub_metrics::record_pool_acquire`],
 //!   attributed to the unit of work being polled.
@@ -18,6 +20,7 @@
 //! threshold, which tells the two apart: 1 s for the read pool, 2 s (sqlx's
 //! default) for the main pool.
 
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -36,17 +39,75 @@ pub const READ_POOL_SLOW_ACQUIRE_SECS: f64 = 1.0;
 
 static PERF_TO_STDERR: AtomicBool = AtomicBool::new(false);
 
+/// The environment variable naming more targets whose INFO and above lines a
+/// process that copies its [`PERF_TARGET`] lines to stderr copies as well: a
+/// comma-separated list of target prefixes, such as `ah_` for every Agent
+/// Harbor crate. Unset or empty, only the [`PERF_TARGET`] lines are copied.
+/// A service sets it so its journal carries its whole log, not only the
+/// timing lines (OBS-M16: a hub's start-up, migration and open errors were
+/// in its log file alone).
+pub const STDERR_TARGETS_ENV: &str = "AH_LOG_STDERR";
+
+/// The target prefixes read from [`STDERR_TARGETS_ENV`].
+static STDERR_TARGET_PREFIXES: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+/// Whether [`STDERR_TARGET_PREFIXES`] is non-empty, so the usual case takes
+/// no lock.
+static HAS_STDERR_TARGET_PREFIXES: AtomicBool = AtomicBool::new(false);
+
 /// Copy the [`PERF_TARGET`] lines at INFO and above to stderr as well, when
 /// the process logs to a file. A server sets it; a TUI never does. Nothing is
 /// written while stderr is reserved ([`crate::reserve_stderr`]).
+///
+/// When enabled, the target prefixes in [`STDERR_TARGETS_ENV`] are read too,
+/// and their INFO and above lines copied as well.
 pub fn copy_perf_lines_to_stderr(enabled: bool) {
+    let prefixes = if enabled {
+        stderr_target_prefixes(std::env::var(STDERR_TARGETS_ENV).ok().as_deref())
+    } else {
+        Vec::new()
+    };
+    HAS_STDERR_TARGET_PREFIXES.store(!prefixes.is_empty(), Ordering::Relaxed);
+    if let Ok(mut current) = STDERR_TARGET_PREFIXES.write() {
+        *current = prefixes;
+    }
     PERF_TO_STDERR.store(enabled, Ordering::Relaxed);
 }
 
+/// The target prefixes of a [`STDERR_TARGETS_ENV`] value: comma-separated,
+/// trimmed, empty entries dropped.
+fn stderr_target_prefixes(value: Option<&str>) -> Vec<String> {
+    value
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|prefix| !prefix.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether a line of `target` at `level` is copied to stderr, given whether
+/// copying is on and the extra target prefixes.
+fn copied_to_stderr(enabled: bool, target: &str, level: Level, prefixes: &[String]) -> bool {
+    enabled
+        && level <= Level::INFO
+        && (target == PERF_TARGET || prefixes.iter().any(|prefix| target.starts_with(prefix)))
+}
+
 pub(crate) fn perf_to_stderr_enabled(metadata: &tracing::Metadata<'_>) -> bool {
-    PERF_TO_STDERR.load(Ordering::Relaxed)
-        && metadata.target() == PERF_TARGET
-        && *metadata.level() <= Level::INFO
+    let enabled = PERF_TO_STDERR.load(Ordering::Relaxed);
+    if !enabled || *metadata.level() > Level::INFO {
+        return false;
+    }
+    if metadata.target() == PERF_TARGET {
+        return true;
+    }
+    if !HAS_STDERR_TARGET_PREFIXES.load(Ordering::Relaxed) {
+        return false;
+    }
+    STDERR_TARGET_PREFIXES.read().is_ok_and(|prefixes| {
+        copied_to_stderr(enabled, metadata.target(), *metadata.level(), &prefixes)
+    })
 }
 
 /// Stderr, or nothing while it is reserved.
@@ -232,6 +293,73 @@ where
 mod tests {
     use super::*;
     use tracing_subscriber::layer::SubscriberExt as _;
+
+    #[test]
+    fn stderr_copies_only_perf_lines_when_no_targets_are_named() {
+        let none = stderr_target_prefixes(None);
+        assert!(none.is_empty());
+        assert!(stderr_target_prefixes(Some("")).is_empty());
+        assert!(stderr_target_prefixes(Some(" , ,")).is_empty());
+        assert!(copied_to_stderr(true, PERF_TARGET, Level::INFO, &none));
+        assert!(copied_to_stderr(true, PERF_TARGET, Level::WARN, &none));
+        assert!(!copied_to_stderr(true, PERF_TARGET, Level::DEBUG, &none));
+        assert!(!copied_to_stderr(
+            true,
+            "ah_rest_server::session_index",
+            Level::INFO,
+            &none
+        ));
+        assert!(!copied_to_stderr(true, "ah_local_db", Level::ERROR, &none));
+        // Copying off: nothing, named targets or not.
+        let ah = stderr_target_prefixes(Some("ah_"));
+        assert!(!copied_to_stderr(false, PERF_TARGET, Level::INFO, &none));
+        assert!(!copied_to_stderr(false, "ah_local_db", Level::ERROR, &ah));
+    }
+
+    #[test]
+    fn stderr_copies_info_and_above_of_the_named_target_prefixes() {
+        let ah = stderr_target_prefixes(Some("ah_"));
+        assert_eq!(ah, vec!["ah_".to_string()]);
+        assert!(copied_to_stderr(
+            true,
+            "ah_rest_server::session_index",
+            Level::INFO,
+            &ah
+        ));
+        assert!(copied_to_stderr(
+            true,
+            "ah_local_db::migrations",
+            Level::WARN,
+            &ah
+        ));
+        assert!(copied_to_stderr(true, "ah_cli", Level::ERROR, &ah));
+        assert!(copied_to_stderr(true, PERF_TARGET, Level::INFO, &ah));
+        // DEBUG and TRACE of a named target stay in the file.
+        assert!(!copied_to_stderr(true, "ah_rest_server", Level::DEBUG, &ah));
+        assert!(!copied_to_stderr(true, "ah_rest_server", Level::TRACE, &ah));
+        // Targets outside the prefixes stay in the file at every level.
+        assert!(!copied_to_stderr(true, "sqlx::query", Level::INFO, &ah));
+        assert!(!copied_to_stderr(true, "hyper::proto", Level::ERROR, &ah));
+        assert!(!copied_to_stderr(true, "tower_http", Level::WARN, &ah));
+
+        let several = stderr_target_prefixes(Some(" ah_rest_server , llm_api_proxy,"));
+        assert_eq!(
+            several,
+            vec!["ah_rest_server".to_string(), "llm_api_proxy".to_string()]
+        );
+        assert!(copied_to_stderr(
+            true,
+            "llm_api_proxy::remote",
+            Level::INFO,
+            &several
+        ));
+        assert!(!copied_to_stderr(
+            true,
+            "ah_local_db",
+            Level::INFO,
+            &several
+        ));
+    }
 
     #[test]
     fn acquisitions_are_recorded_per_pool() {

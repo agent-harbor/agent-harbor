@@ -28,6 +28,13 @@
 //! Signals are not carried: the passthrough recorder takes none from
 //! followers, and the task manager stops such a session by other means.
 //!
+//! The runner's reports to its daemon (heartbeats and the end record of its
+//! execution, `specs/Agent-Session-Supervision.md` §3.3) travel on the same
+//! link ([`BridgeReports`]). The bridge forwards them until the runner drops
+//! its sender, and closes the link only after that (within its close
+//! timeout), so the end record the runner sends after its agent exited still
+//! goes out on a recording that has already ended.
+//!
 //! The bridge also runs the recording's native-TUI question pipe
 //! ([`BridgeQuestions`]), which the passthrough recorder has none of
 //! (`specs/Agent-Question-Automation.md` § Delivering to a held question). It
@@ -88,9 +95,20 @@ pub struct BridgeConfig {
     /// ends, delivering what is queued and closing the link. A stop whose
     /// sender is dropped without saying `true` never fires.
     pub stop: watch::Receiver<bool>,
+    /// The runner's reports to its daemon, when it makes them.
+    pub reports: Option<BridgeReports>,
     /// The recording's native-TUI question pipe, when its agent has a
     /// recognizer.
     pub questions: Option<BridgeQuestions>,
+}
+
+/// The runner's reports (Agent Session Supervision §3.3): the link's spool,
+/// and the reports to send, which end when the runner drops the sender.
+pub struct BridgeReports {
+    /// The runner's report spool, when it has one.
+    pub spool: Option<ah_session_supervision::runner_reports::RunnerReportSpool>,
+    /// Heartbeats and the end record's report, in order.
+    pub reports: mpsc::UnboundedReceiver<ah_domain_types::session_supervision::RunnerReport>,
 }
 
 /// The recording's native-TUI question pipe and where its events go.
@@ -145,12 +163,27 @@ pub async fn run(config: BridgeConfig) {
     let (signal_tx, mut signal_rx) = mpsc::unbounded_channel();
     let (resize_tx, mut resize_rx) = mpsc::unbounded_channel();
     let (answer_tx, mut answer_rx) = mpsc::unbounded_channel();
+    // A passthrough bridge does not know its agent's interrupt keys
+    // (`AgentSoftware::interrupt_keys`): an interrupt of the turn is not
+    // typed here yet, and is logged rather than guessed.
+    let (interrupt_tx, mut interrupt_rx) = mpsc::unbounded_channel::<()>();
+    tokio::spawn(async move {
+        while interrupt_rx.recv().await.is_some() {
+            tracing::warn!(
+                "a passthrough session's turn cannot be interrupted yet; the interrupt was not typed"
+            );
+        }
+    });
     // Without a driver, requests go nowhere (the receiver is dropped).
     let (prepare_tx, upgrade_frames) = match config.upgrade {
         Some(BridgeUpgrade { requests, frames }) => (requests, Some(frames)),
         None => (mpsc::unbounded_channel().0, None),
     };
-    let link = Arc::new(RecorderControlLink::spawn(
+    let (spool, reports) = match config.reports {
+        Some(BridgeReports { spool, reports }) => (spool, Some(reports)),
+        None => (None, None),
+    };
+    let link = Arc::new(RecorderControlLink::spawn_reporting(
         LinkConfig {
             socket: config.task_manager_socket.clone(),
             session_id: config.session_id.clone(),
@@ -165,8 +198,20 @@ pub async fn run(config: BridgeConfig) {
             resize: resize_tx,
             prepare: prepare_tx,
             answer: answer_tx,
+            interrupt: interrupt_tx,
         },
+        spool,
     ));
+    // The runner's reports go out until it drops their sender; the end is
+    // awaited (bounded) before the link closes.
+    let report_forwarder = reports.map(|mut reports| {
+        let link = Arc::clone(&link);
+        tokio::spawn(async move {
+            while let Some(report) = reports.recv().await {
+                link.send_report(report).await;
+            }
+        })
+    });
     // The driver's frames reach the task manager whether or not the session
     // socket is connected at the moment: the socket is released while a
     // session is handed over. When the bridge ends, the forwarder hands the
@@ -300,6 +345,13 @@ pub async fn run(config: BridgeConfig) {
     let _ = ending_tx.send(true);
     if let Some(forwarder) = upgrade_forwarder {
         let _ = forwarder.await;
+    }
+    if let Some(mut forwarder) = report_forwarder {
+        if tokio::time::timeout(CLOSE_TIMEOUT, &mut forwarder).await.is_err() {
+            debug!("the runner kept its report sender; its last reports are not awaited");
+            forwarder.abort();
+            let _ = forwarder.await;
+        }
     }
     match Arc::try_unwrap(link) {
         Ok(link) => link.close(CLOSE_TIMEOUT).await,
@@ -581,6 +633,7 @@ mod tests {
             pty_size: (80, 24),
             upgrade: None,
             stop: watch::channel(false).1,
+            reports: None,
             questions: None,
         }));
 
@@ -708,6 +761,7 @@ mod tests {
             pty_size: (80, 24),
             upgrade: None,
             stop: watch::channel(false).1,
+            reports: None,
             questions: None,
         }));
         let mut control = accept_control(&mut tm).await;
@@ -790,6 +844,7 @@ mod tests {
             pty_size: (80, 24),
             upgrade: None,
             stop: watch::channel(false).1,
+            reports: None,
             questions: None,
         }));
         let mut control = accept_control(&mut tm).await;
@@ -838,6 +893,7 @@ mod tests {
             pty_size: (80, 24),
             upgrade: Some(BridgeUpgrade { requests, frames }),
             stop: watch::channel(false).1,
+            reports: None,
             questions: None,
         }));
         let mut control = accept_control(&mut tm).await;
@@ -887,6 +943,7 @@ mod tests {
             pty_size: (80, 24),
             upgrade: Some(BridgeUpgrade { requests, frames }),
             stop,
+            reports: None,
             questions: None,
         }));
         let mut control = accept_control(&mut tm).await;
@@ -970,6 +1027,7 @@ mod tests {
             pty_size: (80, 24),
             upgrade: None,
             stop: watch::channel(false).1,
+            reports: None,
             questions: Some(BridgeQuestions {
                 pipe,
                 events: events_tx,

@@ -36,10 +36,17 @@ use tracing::{debug, warn};
 /// How long held bytes may wait without progress before the footer says so.
 pub const RELAY_STALL_NOTICE_AFTER: Duration = Duration::from_secs(1);
 /// How long the loop may go without a heartbeat before the watchdog paints
-/// "relay stalled". The loop beats at least every [`RELAY_TICK`].
+/// "relay stalled". The loop beats at least every [`RELAY_BEAT_IDLE`].
 pub const RELAY_HEARTBEAT_STALL: Duration = Duration::from_secs(2);
-/// How often the loop re-evaluates the footer notice (and beats).
+/// How often the loop re-evaluates the footer notice (and beats) while the
+/// terminal holds output it has not taken: a stall notice appears after
+/// [`RELAY_STALL_NOTICE_AFTER`], so it is looked for at this pace.
 pub const RELAY_TICK: Duration = Duration::from_millis(250);
+/// How often the loop beats while the terminal holds nothing: no notice can
+/// change, so this only has to stay well inside [`RELAY_HEARTBEAT_STALL`]
+/// (RA-M4, AD-AREQ9 R6; it was [`RELAY_TICK`], 4 Hz, with the watchdog
+/// thread at 4 Hz as well).
+pub const RELAY_BEAT_IDLE: Duration = Duration::from_secs(1);
 /// The most terminal output held at once. Frames are skipped while one is
 /// held, so this is only reached by a terminal that drains nothing for a
 /// long time while notices change; a refused frame is redrawn in full later.
@@ -176,9 +183,71 @@ struct Heartbeat {
     /// The watchdog painted over the footer: the next frame must be full.
     painted: AtomicBool,
     stop: AtomicBool,
+    idle: IdleGate,
+}
+
+/// RA-M4b: whether the loop sits in its `select!` waiting for an event. A
+/// loop waiting for an event is not stalled however long it waits, so the
+/// watchdog neither looks nor needs a beat while it is parked; it sleeps on
+/// the gate until the loop starts running again.
+#[derive(Default)]
+struct IdleGate {
+    parked: AtomicBool,
+    /// The watchdog sleeps on `wake`: an unpark must notify it.
+    deep: AtomicBool,
+    lock: Mutex<()>,
+    wake: std::sync::Condvar,
 }
 
 impl Heartbeat {
+    /// The loop is about to wait for an event.
+    fn park(&self) {
+        self.idle.parked.store(true, Ordering::SeqCst);
+    }
+
+    /// The loop runs again (an event arrived): it beats from now.
+    fn unpark(&self) {
+        let now = self.start.elapsed().as_millis() as u64;
+        self.last_ms.store(now, Ordering::Relaxed);
+        self.idle.parked.store(false, Ordering::SeqCst);
+        if self.idle.deep.load(Ordering::SeqCst) {
+            self.wake_watchdog();
+        }
+    }
+
+    fn is_parked(&self) -> bool {
+        self.idle.parked.load(Ordering::SeqCst)
+    }
+
+    /// Wake the watchdog from [`Self::wait_while_parked`] (the lock orders
+    /// the notify after the watchdog's check, so none is lost).
+    fn wake_watchdog(&self) {
+        let _guard = self.idle.lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.idle.wake.notify_all();
+    }
+
+    /// The watchdog's wait while the loop is parked: returns when it runs
+    /// again or the relay stops.
+    fn wait_while_parked(&self) {
+        let mut guard = self.idle.lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.idle.deep.store(true, Ordering::SeqCst);
+        while self.is_parked() && !self.stop.load(Ordering::SeqCst) {
+            guard = self.idle.wake.wait(guard).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        self.idle.deep.store(false, Ordering::SeqCst);
+    }
+
+    /// How long the watchdog sleeps before it next needs to look: to the
+    /// moment the loop would count as stalled while it beats, and one
+    /// [`RELAY_TICK`] while a stall lasts, so a stall is repainted each
+    /// second and its end is seen promptly.
+    fn next_look_in(&self) -> Duration {
+        match RELAY_HEARTBEAT_STALL.checked_sub(self.since_last()) {
+            Some(left) if !left.is_zero() => left.max(Duration::from_millis(50)),
+            _ => RELAY_TICK,
+        }
+    }
+
     fn since_last(&self) -> Duration {
         let last = self.last_ms.load(Ordering::Relaxed);
         if last == NOT_STARTED {
@@ -186,6 +255,17 @@ impl Heartbeat {
         }
         let now = self.start.elapsed().as_millis() as u64;
         Duration::from_millis(now.saturating_sub(last))
+    }
+}
+
+/// See [`LiveRelay::unparker`].
+#[derive(Clone)]
+pub struct RelayUnpark(Arc<Heartbeat>);
+
+impl RelayUnpark {
+    /// An event woke the loop: it is running, and beats from now.
+    pub fn unpark(&self) {
+        self.0.unpark();
     }
 }
 
@@ -220,6 +300,7 @@ impl LiveRelay {
             last_ms: AtomicU64::new(NOT_STARTED),
             painted: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            idle: IdleGate::default(),
         });
         spawn_watchdog(
             Arc::clone(&heartbeat),
@@ -254,12 +335,35 @@ impl LiveRelay {
     /// The loop is alive. Returns whether the watchdog painted over the
     /// footer meanwhile, so the next frame must be drawn in full.
     pub fn beat(&mut self) -> bool {
-        let now = self.heartbeat.start.elapsed().as_millis() as u64;
-        self.heartbeat.last_ms.store(now, Ordering::Relaxed);
+        self.heartbeat.unpark();
         if self.heartbeat.painted.swap(false, Ordering::Relaxed) {
             self.full_redraw = true;
         }
         self.full_redraw
+    }
+
+    /// The loop is about to wait for an event: until the next
+    /// [`RelayUnpark::unpark`] or [`Self::beat`] the watchdog does not count
+    /// its silence as a stall (RA-M4b).
+    pub fn park(&self) {
+        self.heartbeat.park();
+    }
+
+    /// The handle the loop's branches call first, so a branch that runs
+    /// long is a stall the watchdog sees.
+    pub fn unparker(&self) -> RelayUnpark {
+        RelayUnpark(Arc::clone(&self.heartbeat))
+    }
+
+    /// Whether [`Self::refresh_notice`] has anything to watch for without an
+    /// event waking the loop: a notice shown, or input the agent has not
+    /// taken (its stall notice appears a second after it was held).
+    pub fn needs_notice_ticks(&self) -> bool {
+        self.notice.is_some()
+            || self.input.as_ref().is_some_and(|input| {
+                let snapshot = input.snapshot();
+                snapshot.held_bytes > 0 || snapshot.refused_bytes > 0
+            })
     }
 
     /// Re-evaluate the footer notice. Returns the new notice when it changed.
@@ -324,7 +428,8 @@ impl LiveRelay {
     /// then is dropped: delivered after the cleanup, it would paint a frame
     /// over the restored terminal.
     pub fn finish(&self, timeout: Duration) {
-        self.heartbeat.stop.store(true, Ordering::Relaxed);
+        self.heartbeat.stop.store(true, Ordering::SeqCst);
+        self.heartbeat.wake_watchdog();
         if !self.output.wait_idle(timeout) {
             warn!(
                 held = self.output.snapshot().held_bytes,
@@ -337,7 +442,8 @@ impl LiveRelay {
 
 impl Drop for LiveRelay {
     fn drop(&mut self) {
-        self.heartbeat.stop.store(true, Ordering::Relaxed);
+        self.heartbeat.stop.store(true, Ordering::SeqCst);
+        self.heartbeat.wake_watchdog();
     }
 }
 
@@ -454,7 +560,17 @@ fn spawn_watchdog(
             .then(|| tracing::dispatcher::set_default(&dispatch));
         let mut painted_secs = 0;
         while !heartbeat.stop.load(Ordering::Relaxed) {
-            thread::sleep(RELAY_TICK);
+            if heartbeat.is_parked() {
+                // The loop waits for an event: nothing to watch until it runs.
+                painted_secs = 0;
+                stall_log.beating();
+                heartbeat.wait_while_parked();
+                continue;
+            }
+            thread::sleep(heartbeat.next_look_in());
+            if heartbeat.is_parked() {
+                continue;
+            }
             if heartbeat.stop.load(Ordering::Relaxed) {
                 // The live view closed while this thread slept: its loop no
                 // longer beats, and the terminal is no longer its to paint.
@@ -695,6 +811,90 @@ mod tests {
         }
     }
 
+    /// RA-M4: a healthy watchdog sleeps to the stall deadline, not in
+    /// quarter-second steps, and only a stall brings the quick cadence back.
+    #[test]
+    fn the_watchdog_sleeps_to_the_stall_deadline_while_the_loop_beats() {
+        let heartbeat = Heartbeat {
+            start: Instant::now() - Duration::from_secs(60),
+            last_ms: AtomicU64::new(NOT_STARTED),
+            painted: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            idle: IdleGate::default(),
+        };
+        // Before the first beat the watchdog waits the whole threshold.
+        assert_eq!(heartbeat.next_look_in(), RELAY_HEARTBEAT_STALL);
+        let now = heartbeat.start.elapsed().as_millis() as u64;
+        heartbeat.last_ms.store(now, Ordering::Relaxed);
+        let healthy = heartbeat.next_look_in();
+        assert!(
+            healthy > Duration::from_millis(1500) && healthy <= RELAY_HEARTBEAT_STALL,
+            "a beating loop is next checked at its deadline, got {healthy:?}"
+        );
+        // A loop silent past the threshold is checked at the quick cadence.
+        heartbeat.last_ms.store(now - 3_000, Ordering::Relaxed);
+        assert_eq!(heartbeat.next_look_in(), RELAY_TICK);
+    }
+
+    /// RA-M4b: a loop parked in its `select!` is waiting for an event, not
+    /// stalled, however long it waits, and the watchdog sleeps on the gate
+    /// instead of looking. A loop that wakes and then stops beating is a stall.
+    #[test]
+    fn a_parked_loop_is_not_a_stall_and_one_that_woke_and_stopped_is() {
+        let log = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let terminal = QueuedWriter::spawn(
+            "test-parked-terminal",
+            Box::new(io::sink()),
+            WritableWait::Retry,
+            1024,
+        );
+        let heartbeat = Arc::new(Heartbeat {
+            start: Instant::now(),
+            last_ms: AtomicU64::new(NOT_STARTED),
+            painted: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            idle: IdleGate::default(),
+        });
+        heartbeat.unpark();
+        heartbeat.park();
+        spawn_watchdog(
+            Arc::clone(&heartbeat),
+            Arc::new(Mutex::new(terminal)),
+            StallLog::new(Some("s-parked".into()), None),
+        );
+        // Past the threshold and the next second: silence of a parked loop.
+        thread::sleep(RELAY_HEARTBEAT_STALL + Duration::from_millis(1500));
+        let text = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+        assert!(
+            !text.contains("live_relay_stalled"),
+            "a parked loop stalled:\n{text}"
+        );
+        assert!(
+            !heartbeat.painted.load(Ordering::Relaxed),
+            "the footer was painted over"
+        );
+        assert!(
+            heartbeat.idle.deep.load(Ordering::SeqCst),
+            "the watchdog sleeps on the gate while the loop is parked"
+        );
+        // The loop wakes and then stops beating: that is a stall.
+        heartbeat.unpark();
+        thread::sleep(RELAY_HEARTBEAT_STALL + Duration::from_millis(1500));
+        let text = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+        assert!(
+            text.contains("live_relay_stalled"),
+            "a loop that stopped beating:\n{text}"
+        );
+        heartbeat.stop.store(true, Ordering::SeqCst);
+        heartbeat.wake_watchdog();
+    }
+
     /// specs/Fleet-Observability.md § 3.4: a stall of the loop's heartbeat is
     /// logged at WARN once when it starts, at DEBUG while it lasts, and at
     /// INFO once when the loop beats again, with the session and the input
@@ -727,6 +927,7 @@ mod tests {
             last_ms: AtomicU64::new(NOT_STARTED),
             painted: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            idle: IdleGate::default(),
         });
         let beat = |heartbeat: &Heartbeat| {
             let now = heartbeat.start.elapsed().as_millis() as u64;

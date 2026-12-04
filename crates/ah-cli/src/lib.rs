@@ -178,6 +178,8 @@ pub mod session_responsibility_cmd;
 pub mod session_resume_archived;
 pub mod session_run;
 pub mod session_search_cmd;
+pub mod session_search_query;
+pub mod session_seed;
 pub mod session_settle;
 pub mod session_traffic;
 pub mod session_watch;
@@ -189,6 +191,7 @@ pub mod spec_authoritative;
 pub mod ssh;
 pub mod starting_points;
 pub mod sub_session_reporting;
+pub mod supervised_cli_launch;
 /// Parent-only messaging over the supervisor capability.
 pub mod supervisor_message;
 pub mod supervisor_notify;

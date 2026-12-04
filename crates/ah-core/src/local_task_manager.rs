@@ -76,6 +76,9 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::RegisterNativeWatchSubscriber(_) => "RegisterNativeWatchSubscriber",
         TaskManagerMessage::NativeWatchVerdict(_) => "NativeWatchVerdict",
         TaskManagerMessage::NativeFilesChanged(_) => "NativeFilesChanged",
+        TaskManagerMessage::EventsAcknowledged(_) => "EventsAcknowledged",
+        TaskManagerMessage::InterruptTurn(_) => "InterruptTurn",
+        TaskManagerMessage::RegisterTurnControl(_) => "RegisterTurnControl",
     }
 }
 
@@ -2724,6 +2727,9 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::PreventedHalts(_) => {
                             "PreventedHalts".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::RunnerReport(_) => {
+                            "RunnerReport".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -3055,7 +3061,10 @@ impl GenericLocalTaskManager {
                     | TaskManagerMessage::SessionControlAck(_)
                     | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
                     | TaskManagerMessage::NativeWatchVerdict(_)
-                    | TaskManagerMessage::NativeFilesChanged(_),
+                    | TaskManagerMessage::NativeFilesChanged(_)
+                    | TaskManagerMessage::EventsAcknowledged(_)
+                    | TaskManagerMessage::InterruptTurn(_)
+                    | TaskManagerMessage::RegisterTurnControl(_),
                 ) => {
                     // Acknowledgements of session-socket commands travel
                     // between a recorder and its followers only.
@@ -3745,6 +3754,7 @@ impl TaskManager for GenericLocalTaskManager {
                     activity: Vec::new(),
                     delivery_status: Vec::new(),
                     working_dir: None,
+                    handle: None,
                 })
                 .collect()
         };
@@ -4395,6 +4405,9 @@ fn convert_api_session_event(
         // A task-manager connection's carrier (a `SessionEventSeq` frame,
         // which this socket ignores); never an event of its own.
         ApiSessionEvent::LlmUsageTiming(_) => None,
+        // A runner's report travels the same way (Agent Session Supervision
+        // §3.3); never an event of its own.
+        ApiSessionEvent::RunnerReport(_) => None,
         // Bridged 1:1 so in-process consumers (the TUI) see priority changes
         // the same way the REST SSE stream does.
         // The contract stamps this event in milliseconds; decode it with the

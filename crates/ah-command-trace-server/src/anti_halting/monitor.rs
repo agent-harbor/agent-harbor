@@ -1500,6 +1500,24 @@ impl AntiHaltingMonitor {
         self.stall_detector.update(state);
     }
 
+    /// Whether the behavioural checks have anything left to decide that only
+    /// the passing of time can change. A session whose agent has been quiet
+    /// for longer than `stall_warning_timeout`, with no conclusion standing,
+    /// is decided: the loop detector reads its history (changed only by the
+    /// inputs), and the stall detector publishes only for an agent that is
+    /// still working. A caller that ticks the checks can stop ticking until
+    /// its next input.
+    #[must_use]
+    pub fn checks_need_time(&self) -> bool {
+        if self.standing_loop.is_some() || self.standing_thinking_stall.is_some() {
+            return true;
+        }
+        self.config.stall_detection
+            && self
+                .last_activity
+                .is_some_and(|at| at.elapsed() < self.config.behaviour.stall_warning_timeout)
+    }
+
     /// How long the thinking-stall detector has seen no meaningful change.
     #[must_use]
     pub fn time_since_meaningful_change(&self) -> Duration {

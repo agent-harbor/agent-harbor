@@ -143,6 +143,7 @@ fn create_test_active_card() -> TaskExecutionViewModel {
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
 
     let metadata = TaskMetadataViewModel {
@@ -234,6 +235,7 @@ fn create_test_completed_card() -> TaskExecutionViewModel {
         activity: vec!["edit1".to_string(), "edit2".to_string()],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
 
     let metadata = TaskMetadataViewModel {
@@ -630,6 +632,7 @@ fn create_test_arena_card(
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
 
     let metadata = TaskMetadataViewModel {

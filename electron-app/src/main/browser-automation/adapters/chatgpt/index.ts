@@ -23,6 +23,7 @@ import type { Selector } from '../selector.js';
 import {
   ChatFeature,
   type ModelInfo,
+  type CapabilityNotice,
   type ChatMessage,
   type ChatStreamEvent,
   type SubmitOptions,
@@ -40,6 +41,10 @@ import {
   chatGptFeatureSelectors,
 } from './selectors.js';
 import { ChatError } from '../errors.js';
+import { describeComposerState } from '../composer-state.js';
+import { adapterTrace } from '../trace.js';
+import { cleanDeepResearchReport } from './deep-research.js';
+import { readChatGptPowerSlider, chatGptLevelFallbackNotice } from './intelligence.js';
 import { voiceModeControlsFor } from '../../voice/providers.js';
 import {
   PageVoiceSession,
@@ -439,6 +444,29 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
         .catch(() => '');
       return normalize(current).includes(expected);
     };
+    // `fill` replaces the composer's whole content. When the composer holds an
+    // app mention (Deep research is one since 2026-12), that would delete it,
+    // and the prompt would go out as a plain chat message (observed
+    // 2026-12-03). Append behind the mention instead, as one input event.
+    const hasMention = await input
+      .evaluate(el => (el as Element).querySelector('[app-mention-name]') !== null)
+      .catch(() => false);
+    if (hasMention) {
+      await input
+        .evaluate(el => {
+          const editor = el as HTMLElement;
+          editor.focus();
+          const range = document.createRange();
+          range.selectNodeContents(editor);
+          range.collapse(false);
+          const selection = window.getSelection();
+          selection?.removeAllRanges();
+          selection?.addRange(range);
+        })
+        .catch(() => undefined);
+      await frame.page().keyboard.insertText(text);
+      if (await landed()) return;
+    }
     try {
       await input.fill(text, { timeout: ChatGptAdapter.COMPOSER_INPUT_TIMEOUT_MS });
       if (await landed()) return;
@@ -671,8 +699,10 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
     // ChatGPT remembers the last-used intelligence/reasoning mode across sessions,
     // so the requested mode must be selected explicitly on every submit. Without
     // this the query silently runs in whatever mode was last active.
+    const notices: CapabilityNotice[] = [];
     if (options?.mode) {
-      await this.selectIntelligenceMode(frame, options.mode);
+      const notice = await this.selectIntelligenceMode(frame, options.mode);
+      if (notice) notices.push(notice);
     }
 
     // Step 1: Put the prompt into the composer. A very large prompt won't fit in
@@ -720,6 +750,16 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
       .evaluate(markChatGptPriorAnswers, ChatGptAdapter.PRIOR_ANSWER_MARKER)
       .catch(() => 0);
 
+    if (options?.deepResearch) {
+      const composer = await frame
+        .evaluate(sel => {
+          const editor = document.querySelector('[contenteditable="true"][role="textbox"]');
+          return `chars=${(editor as HTMLElement | null)?.innerText.length ?? -1} mention=${document.querySelector(sel) !== null}`;
+        }, ChatGptAdapter.DEEP_RESEARCH_MENTION)
+        .catch(() => 'unreadable');
+      adapterTrace('chatgpt', `deep research composer before send: ${composer}`);
+    }
+
     // Step 2: Click the send button, fall back to pressing Enter, and make sure
     // the message actually left the composer.
     await this.sendAndConfirm(frame, sentText);
@@ -760,6 +800,9 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
     // For deep research and extended reasoning (e.g. Pro Extended), wait the
     // full timeout since reasoning can take many minutes before text renders.
     const maxWaitForResponseMs = isExtendedReasoning ? timeout : Math.min(timeout, 30000);
+    const page0 = frame.page();
+    let deepResearchFrameSeen = false;
+    let lastDeepResearchTrace = 0;
 
     while (Date.now() - startTime < timeout) {
       const content = await this.extractLastResponseContent(frame, {
@@ -823,6 +866,43 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
         break;
       }
 
+      if (options?.deepResearch && Date.now() - lastDeepResearchTrace > 30000) {
+        lastDeepResearchTrace = Date.now();
+        const frames = page0
+          .frames()
+          .map(f => new URL(f.url() || 'about:blank').host || f.url())
+          .join(',');
+        const heads: string[] = [];
+        for (const f of page0.frames()) {
+          if (f === page0.mainFrame()) continue;
+          const head = await f
+            .evaluate(() => (document.body?.innerText ?? '').replace(/\s+/g, ' ').trim())
+            .catch(() => '');
+          heads.push(`${head.length}:${JSON.stringify(head.slice(0, 80))}`);
+        }
+        adapterTrace(
+          'chatgpt',
+          `deep research wait: reportChars=${content.length} frames=[${frames}] texts=[${heads.join(' ')}] url=${new URL(frame.url()).pathname}`,
+        );
+      }
+      if (
+        options?.deepResearch &&
+        !responseAppeared &&
+        !deepResearchFrameSeen &&
+        Date.now() - startTime > 180000
+      ) {
+        deepResearchFrameSeen = page0
+          .frames()
+          .some(f => /web-sandbox\.oaiusercontent\.com/.test(f.url()));
+        if (!deepResearchFrameSeen) {
+          throw ChatError.streamingError(
+            'ChatGPT started no Deep research run within 180s (no Deep research app frame). ' +
+              `Page state: ${await describeComposerState(frame)}`,
+            true,
+          );
+        }
+      }
+
       // Poll less frequently for deep research (every 5s instead of 50ms)
       // since research runs for 10-30 minutes.
       const pollMs = options?.deepResearch ? 5000 : ChatGptAdapter.STREAMING_POLL_INTERVAL_MS;
@@ -851,7 +931,12 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
       } as ChatStreamEvent;
     }
     const durationMs = Date.now() - startTime;
-    yield { event: 'completed', durationMs, content: finalContent } as ChatStreamEvent;
+    yield {
+      event: 'completed',
+      durationMs,
+      content: finalContent,
+      ...(notices.length > 0 ? { notices } : {}),
+    } as ChatStreamEvent;
   }
 
   /**
@@ -863,6 +948,16 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
   ): Promise<string> {
     // For deep research, the report is rendered inside a nested iframe
     // (about:blank frame named "root" inside the deep research sandbox).
+    if (options?.deepResearch) {
+      // The report is in the cross-origin "Deep research" app iframe (and its
+      // nested frames), whose header reads "Research completed in <1m ·
+      // 9 citations · 72 searches" once the run is done (observed
+      // 2026-12-03). Before that the frame shows progress, and the transcript
+      // only the acknowledgement ("Deep Research has started working on your
+      // request …"): neither is the answer, so nothing is returned until the
+      // completion line is there.
+      return ChatGptAdapter.readCompletedDeepResearchReport(frame);
+    }
     if (options?.deepResearch) {
       const page = frame.page();
       const allFrames = page.frames();
@@ -901,6 +996,22 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
       .evaluate(readChatGptAnswer, { priorMarker: ChatGptAdapter.PRIOR_ANSWER_MARKER })
       .catch(() => null);
     return read?.markdown ?? '';
+  }
+
+  /**
+   * The finished Deep research report, or '' while the run is in progress.
+   * Reads every frame of the page (the report lives in a cross-origin app
+   * iframe, which Playwright can evaluate in); see {@link cleanDeepResearchReport}.
+   */
+  private static async readCompletedDeepResearchReport(frame: Frame): Promise<string> {
+    const page = frame.page();
+    const texts: string[] = [];
+    for (const f of page.frames()) {
+      if (f === page.mainFrame()) continue;
+      const text = await f.evaluate(() => document.body?.innerText?.trim() ?? '').catch(() => '');
+      if (text) texts.push(text);
+    }
+    return cleanDeepResearchReport(texts);
   }
 
   /**
@@ -1509,11 +1620,29 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
    * raises a clear "not authenticated" error (a logged-out page is the most common
    * cause) before falling back to a generic element-not-found.
    *
+   * - **Variant C — 5-step power slider (observed 2026-12-02).** The
+   *   `button[aria-label="Select ChatGPT model"]` menu holds a
+   *   `[data-reasoning-slider]` row whose `[data-model-picker-power-slider]`
+   *   has a `role="slider"` (`aria-valuemax="4"`). The current step's label is
+   *   the `aria-live` status the row names in `aria-describedby`
+   *   ("Extra High, 4 of 5.", "Pro, 5 of 5.") and the `[data-effort-only]`
+   *   span; the `ViewToggleEffortLabel` class read before no longer exists,
+   *   which is why `--deep-think` failed on 2026-12-02 although the slider
+   *   reached "Pro".
+   *
+   * When the requested level is not on the slider (no "Pro" step, or a locked
+   * one), the highest offered step is used and a {@link CapabilityNotice} is
+   * returned instead of failing: ChatGPT documents Pro as plan-restricted (not
+   * on Free/Go/Plus) and quota-limited on the plans that include it (OpenAI
+   * help center, "GPT-6 and other models in ChatGPT", read 2026-12-02), so the
+   * notice says which, from the account's plan.
+   *
    * @param frame - the Playwright frame hosting the ChatGPT UI
    * @param level - the `ah ask` thinking level (`instant`|`think`|`xthink`|`deep-think`)
    *                or a literal menu label (e.g. `"Pro Extended"`).
+   * @returns a notice when the requested level was unavailable, else null
    */
-  async selectIntelligenceMode(frame: Frame, level: string): Promise<void> {
+  async selectIntelligenceMode(frame: Frame, level: string): Promise<CapabilityNotice | null> {
     const candidates = ChatGptAdapter.INTELLIGENCE_MODE_LABELS[level] ?? [level];
     const allKnownLabels = ['Instant', 'Medium', 'High', 'Extra High', 'Pro Extended', 'Pro'];
 
@@ -1578,7 +1707,7 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
       .replace(/^Thinking effort\s*/i, '')
       .trim();
     if (candidates.some(c => currentText === c || currentText.startsWith(c))) {
-      return;
+      return null;
     }
 
     // 3. Open the menu and either adjust the 5-step Power slider (GPT-6 UI) or click
@@ -1613,13 +1742,7 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
         for (const frac of fracs) {
           await frame.page().mouse.click(box.x + box.width * frac, box.y + box.height / 2);
           await new Promise(r => setTimeout(r, 350));
-          const labelNow = await frame
-            .evaluate(() =>
-              (
-                document.querySelector('[class*="ViewToggleEffortLabel"]')?.textContent || ''
-              ).trim(),
-            )
-            .catch(() => '');
+          const labelNow = (await frame.evaluate(readChatGptPowerSlider).catch(() => null))?.label;
           if (labelNow && candidates.some(c => labelNow === c || c.startsWith(labelNow))) {
             selectedLabel = labelNow;
             break;
@@ -1628,10 +1751,24 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
             selectedLabel = labelNow;
           }
         }
+        const state = await frame.evaluate(readChatGptPowerSlider).catch(() => null);
         await frame
           .page()
           .keyboard.press('Escape')
           .catch(() => {});
+        // The slider moved, but not to the requested level: the account does
+        // not offer it right now. Keep the step reached (the highest offered
+        // when the top was requested) and report it.
+        if (
+          selectedLabel &&
+          !candidates.some(c => selectedLabel === c || c.startsWith(selectedLabel as string))
+        ) {
+          const account = await this.detectAccount(frame);
+          return chatGptLevelFallbackNotice(level, candidates[0], selectedLabel, {
+            plan: account?.plan,
+            locked: state?.locked === true,
+          });
+        }
       }
     }
 
@@ -1655,6 +1792,40 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
       }, candidates);
     }
 
+    if (!selectedLabel && !sliderTrack) {
+      // Radio-menu UI without the requested level: take the highest level
+      // offered below it and report the fallback, rather than failing.
+      const lower = ['Pro Extended', 'Pro', 'Extra High', 'High', 'Medium', 'Instant'];
+      const from = Math.max(
+        0,
+        lower.findIndex(l => candidates.includes(l)),
+      );
+      const fallback = await frame.evaluate(
+        (labels: string[]) => {
+          const items = Array.from(
+            document.querySelectorAll('[role="menuitemradio"]'),
+          ) as HTMLElement[];
+          for (const label of labels) {
+            const item = items.find(
+              el => (el.textContent || '').replace(/\s+/g, ' ').trim() === label,
+            );
+            if (item && item.getAttribute('aria-disabled') !== 'true') {
+              item.click();
+              return label;
+            }
+          }
+          return null;
+        },
+        lower.slice(from + 1),
+      );
+      if (fallback) {
+        const account = await this.detectAccount(frame);
+        return chatGptLevelFallbackNotice(level, candidates[0], fallback, {
+          plan: account?.plan,
+        });
+      }
+    }
+
     if (!selectedLabel) {
       await frame
         .page()
@@ -1667,6 +1838,9 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
     }
 
     // 4. Confirm the button now reflects the selected mode (best-effort).
+    if (sliderTrack) {
+      return null;
+    }
     await new Promise(r => setTimeout(r, 600));
     const after = ((await buttonEl.textContent().catch(() => '')) || '')
       .replace(/\s+/g, ' ')
@@ -1679,6 +1853,29 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
         `[chatgpt] selectIntelligenceMode: requested "${selectedLabel}" but button shows "${after}"`,
       );
     }
+    return null;
+  }
+
+  /**
+   * The signed-in account's e-mail and plan (`account.planType`: `free`,
+   * `plus`, `pro`, `promax`, …) from chatgpt.com's `/api/auth/session`.
+   * Observed 2026-12-02: profiles named after one account were signed in to
+   * another, so the plan is read from the page, never inferred from the name.
+   */
+  override async detectAccount(frame: Frame): Promise<{ email?: string; plan?: string } | null> {
+    return frame
+      .evaluate(async () => {
+        const res = await fetch('/api/auth/session', { credentials: 'include' });
+        if (!res.ok) return null;
+        const session = (await res.json()) as {
+          user?: { email?: string };
+          account?: { planType?: string };
+        };
+        const email = session.user?.email;
+        const plan = session.account?.planType;
+        return email || plan ? { email, plan } : null;
+      })
+      .catch(() => null);
   }
 
   /**
@@ -2096,6 +2293,16 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
     if (currentUrl.includes('/deep-research')) {
       return true;
     }
+    // Since 2026-12 Deep research is an app mention inserted into the
+    // composer (`span[app-mention-name="deep-research"]`), not a toggle.
+    if (
+      await frame
+        .$(ChatGptAdapter.DEEP_RESEARCH_MENTION)
+        .then(el => el !== null)
+        .catch(() => false)
+    ) {
+      return true;
+    }
 
     const menuItem = await this.findDeepResearchMenuItem(frame);
     if (!menuItem) {
@@ -2138,6 +2345,16 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
       return;
     }
 
+    // Strategy 0 (observed 2026-12-02): "Add files and more" opens a list of
+    // plain buttons; "Deep research — Get a detailed report" inserts an app
+    // mention (`$deep-research`) into the composer. The prompt is then typed
+    // after the mention. Fresh locators are used throughout: the composer
+    // re-renders when the list opens, which detached the element handles of
+    // the older strategies ("Element is not attached to the DOM").
+    if (await this.insertDeepResearchMention(frame)) {
+      return;
+    }
+
     // Strategy 2 (current UI, 2026-03): Click the composer-btn button
     // (aria-label="Add files and more") in the prompt area, then select
     // "Deep research" from the popup menu.
@@ -2148,18 +2365,29 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
       await composerBtn.click();
       await page.waitForTimeout(1000);
 
-      // The popup is a .popover container with __menu-item children.
-      // Find "Deep research" inside the popover, not in the sidebar.
+      // The popup (2026-03) is a .popover container with __menu-item children;
+      // since 2026-12-02 it is a mention-style list
+      // (`[data-mention-section-items]` / `[data-mention-list-scroll-area]`) of
+      // plain `<button>`s whose text is "<name><description>", e.g. "Deep
+      // research" + "Get a detailed report". Buttons embed <style> blocks, so
+      // match on innerText (rendered text), never textContent.
       const found = await frame.evaluate(() => {
-        const popover = document.querySelector(
-          '.popover[data-state="open"], [data-radix-popper-content-wrapper] .popover',
+        const roots = Array.from(
+          document.querySelectorAll(
+            '.popover[data-state="open"], [data-radix-popper-content-wrapper] .popover, ' +
+              '[data-mention-section-items], [data-mention-list-scroll-area]',
+          ),
         );
-        if (!popover) return false;
-        const items = popover.querySelectorAll('.__menu-item, [class*="menu-item"]');
-        for (const item of items) {
-          if (item.textContent?.trim().toLowerCase().startsWith('deep research')) {
-            (item as HTMLElement).click();
-            return true;
+        for (const root of roots) {
+          const items = root.querySelectorAll(
+            '.__menu-item, [class*="menu-item"], button, [role^="menuitem"]',
+          );
+          for (const item of Array.from(items) as HTMLElement[]) {
+            const text = (item.innerText || '').trim().toLowerCase();
+            if (text.startsWith('deep research')) {
+              item.click();
+              return true;
+            }
           }
         }
         return false;
@@ -2206,10 +2434,82 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
       await page.keyboard.press('Escape');
     }
 
-    throw ChatError.elementNotFound(
-      'Research toggle button',
-      'Could not find Deep Research in toggle, composer menu, or model selector',
-    );
+    // A temporary chat (`--incognito`) does not offer Deep research at all
+    // (observed 2026-12-02: the "+" menu of `/?temporary-chat=true` lists
+    // Web search and the apps but no "Deep research", while the same
+    // account's normal chat lists it). That is a typed outcome, not a
+    // selector failure, and it is not silently worked around by leaving the
+    // temporary chat the user asked for.
+    if (/[?&]temporary-chat=true/.test(frame.url())) {
+      throw ChatError.capabilityUnavailable({
+        capability: 'deep-research',
+        requested: 'Deep research',
+        reason: 'not_offered',
+        message:
+          'ChatGPT does not offer Deep research in a temporary chat; run without ' +
+          '--incognito (--incognito=no) to use it',
+      });
+    }
+    const account = await this.detectAccount(frame);
+    throw ChatError.capabilityUnavailable({
+      capability: 'deep-research',
+      requested: 'Deep research',
+      reason: account?.plan === 'free' ? 'not_offered' : 'quota_exhausted',
+      message:
+        `ChatGPT offers no Deep research option on this account right now` +
+        (account?.plan ? ` (plan ${account.plan})` : '') +
+        ' (checked the composer "+" menu and the model selector)',
+    });
+  }
+
+  /** The composer's Deep research app mention (2026-12-02). */
+  private static readonly DEEP_RESEARCH_MENTION =
+    '[contenteditable="true"] [app-mention-name="deep-research"]';
+
+  /**
+   * Insert the Deep research app mention through the "Add files and more"
+   * list and leave the caret after it, so the prompt is typed behind it.
+   *
+   * @returns true when the mention is in the composer
+   */
+  private async insertDeepResearchMention(frame: Frame): Promise<boolean> {
+    try {
+      const plus = frame.locator('button[aria-label="Add files and more"]').first();
+      // The composer is rendered by now (submitPrompt and newChat wait for
+      // it), so a short wait tells a page without this control quickly.
+      await plus.waitFor({ state: 'visible', timeout: 5000 });
+      await plus.click();
+      const item = frame
+        .locator('[data-mention-section-items] button, [data-mention-list-scroll-area] button')
+        .filter({ hasText: /^\s*Deep research/i })
+        .first();
+      await item.waitFor({ state: 'visible', timeout: 5000 });
+      await item.click();
+      await frame.waitForSelector(ChatGptAdapter.DEEP_RESEARCH_MENTION, { timeout: 8000 });
+    } catch {
+      await frame
+        .page()
+        .keyboard.press('Escape')
+        .catch(() => undefined);
+      return false;
+    }
+    // Caret to the end of the composer, behind the mention.
+    await frame
+      .evaluate(() => {
+        const editor = document.querySelector(
+          '[contenteditable="true"][role="textbox"]',
+        ) as HTMLElement | null;
+        if (!editor) return;
+        editor.focus();
+        const range = document.createRange();
+        range.selectNodeContents(editor);
+        range.collapse(false);
+        const selection = window.getSelection();
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+      })
+      .catch(() => undefined);
+    return true;
   }
 
   /**
@@ -2240,6 +2540,13 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
   ): AsyncGenerator<ChatStreamEvent, void, unknown> {
     // Step 1: Enable Deep Research mode
     await this.setDeepResearch(frame, true);
+    adapterTrace(
+      'chatgpt',
+      `deep research mention in composer: ${await frame
+        .$(ChatGptAdapter.DEEP_RESEARCH_MENTION)
+        .then(el => el !== null)
+        .catch(() => false)} (url ${new URL(frame.url()).pathname})`,
+    );
 
     // Step 2: Set up the timeout from options
     const timeout = options?.maxDurationMs ?? 300000; // Default 5 minutes for research

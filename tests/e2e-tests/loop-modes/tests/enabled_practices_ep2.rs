@@ -204,9 +204,9 @@ impl PracticeHarness {
         let (status, response) = self
             .t
             .rest_put("/extensions/defaults", body.clone())
-            .expect("PUT /extras/defaults");
+            .expect("PUT /extensions/defaults");
         self.log.append(&format!(
-            "PUT /extras/defaults {body} -> {status} {response}"
+            "PUT /extensions/defaults {body} -> {status} {response}"
         ));
         assert!(
             status < 300,
@@ -1029,7 +1029,9 @@ impl ExecutorHub {
         let result = ureq::put(&format!("{}/api/v1/extensions/defaults", self.rest_base()))
             .set("Authorization", &format!("ApiKey {}", self.api_key))
             .send_json(body.clone());
-        h.log.append(&format!("hub PUT /extras/defaults {body} -> {result:?}"));
+        h.log.append(&format!(
+            "hub PUT /extensions/defaults {body} -> {result:?}"
+        ));
         assert!(
             result.is_ok(),
             "the hub refused the org fragment write; {}",

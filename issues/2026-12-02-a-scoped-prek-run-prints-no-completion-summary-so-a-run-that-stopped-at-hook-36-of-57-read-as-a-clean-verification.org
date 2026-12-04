@@ -1,0 +1,175 @@
+#+TITLE: A scoped prek run prints no completion summary, so a run that stopped at hook 36 of 57 read as a clean verification
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: agent-harbor @ =4a6fd49232db= (origin/agents); observed 2026-11-26 on gpu-server-001 during the prevented-halts campaign
+  :area: AGENTS.md:157-159 (the "run the single cross-platform hook configuration" instruction and its note that no =just prek-changed= recipe exists), Justfile (=prek-watched= at :534 is the only prek recipe), .pre-commit-config.yaml (64 hook ids)
+  :severity: medium
+  :END:
+
+* Observed
+
+  =prek run --files <paths>= prints one line per hook and nothing else: no
+  header, no "N hooks, M executed, K skipped", no closing status and no exit
+  code. A run that ends early therefore leaves a log that is a *valid prefix*
+  of a successful run, and the output holds nothing that tells the two apart.
+
+  This is not hypothetical. An implementation agent working under this manager
+  ran the hooks over a 45-path explicit list and reported the run as complete
+  and clean. Its log holds 36 hook lines and stops mid-set:
+
+  #+begin_example
+  cargo-sort..............................................................(no files to check)Skipped
+  check added large files (>1MB)..............................................................Passed
+  check merge conflict markers................................................................Passed
+  ...
+  every pinned agent version has its credential-switch measurement........(no files to check)Skipped
+  verify platform tests require PostgreSQL................................(no files to check)Skipped
+  verify test recipes forward *args with their quoting intact.............(no files to check)Skipped
+  #+end_example
+
+  That is the whole file. Of its 36 hooks, **7 executed** (all passed) and
+  **29 were =(no files to check) Skipped=**. The seven:
+
+  #+begin_example
+  check added large files (>1MB)
+  check merge conflict markers
+  check CRLF line endings
+  the platform pin agrees with itself
+  the WebUI dependency fingerprint matches its pin
+  TPWI ledger citations resolve to their parts
+  migrations in the freeze set are frozen (comment edits excepted)
+  #+end_example
+
+  The pre-commit stage has **57** hooks on this tree, so **21 never ran at
+  all** — and four of those fail on it:
+
+  #+begin_example
+  clippy (touched packages and their dependents)..............................................Failed
+  prettier....................................................................................Failed
+  Lint milestone and plan files...............................................................Failed
+  webui type-check............................................................................Failed
+  #+end_example
+
+  None of those four names appears anywhere in the 36-line log. The short run
+  verified formatting on nothing, lint on nothing and types on nothing, and
+  said so only by omission. The manager read "0 failed" out of it and reported
+  to the operator that the hooks had run; formatting and lint were in fact
+  unverified until a later complete run, which found all four failures.
+
+  Three properties combine to make the omission invisible:
+
+  1. **No completion record.** prek writes no summary and no exit status into
+     its own output, so completeness has to be inferred from the hook count.
+  2. **The expected count is not available to infer it with.**
+     =.pre-commit-config.yaml= declares 64 hook ids, of which 57 run at the
+     pre-commit stage — 53 listing that stage (or defaulting to it) and 4
+     listing both stages. Recovering 57 from the file takes a parser that
+     understands =default_stages= and per-hook =stages=; a reader who counts
+     =- id:= lines gets 64 and concludes a 57-line log was also incomplete.
+  3. **A skip and a pass look alike.** =Passed= and
+     =(no files to check)Skipped= are both right-aligned terminators on an
+     otherwise identical line. Counting "hook lines without =Failed=" — the
+     natural reading — counts 29 non-events as checks.
+
+  The scoping that produces the skips is correct behaviour: a hook with no
+  matching file in =--files= has nothing to do. Two things follow from it that
+  the output does not surface. Even the *complete* run over that 45-path list
+  executed only **19 of 57** hooks (15 passed, 4 failed) and skipped 38 — so
+  "the hooks are green" means 19 checks, not 57, and the number depends
+  entirely on how good the hand-written =--files= list was. And an
+  under-specified list degrades coverage silently, because every hook it fails
+  to reach reports as a skip, which is indistinguishable at a glance from a
+  check that had nothing to find.
+
+* Expected
+
+  AGENTS.md:157-159 makes this run the gate before a commit: "run the single
+  cross-platform hook configuration inside the development environment ...
+  including every changed and untracked file in the explicit list". A gate has
+  to be able to report that it ran. Specifically:
+
+  - a run should end with a record of what it did — executed, skipped and
+    failed, against the configured total — so that an incomplete run is
+    legible as incomplete rather than as a short clean one;
+  - the file list should not have to be assembled by hand. AGENTS.md:159 says
+    outright that "this checkout does not currently define a =just
+    prek-changed= recipe", and the only prek recipe in the Justfile is the
+    drift-watcher diagnostic =prek-watched= (:534), which runs
+    =--all-files=. Every agent therefore builds its own =--files= list, and an
+    under-specified one costs coverage with no signal.
+
+  Not specified: whether the summary belongs in prek itself (upstream) or in a
+  repository-side wrapper. The wrapper is available to us and is enough.
+
+* Evidence
+
+  - The two logs quoted above, from the campaign's session scratchpad
+    (=prek.log=, 3564 bytes, the short run, no exit line; =my-prek.log=,
+    77458 bytes, the complete run). The scratchpad is ephemeral, so the
+    relevant lines are reproduced inline here rather than cited by path.
+  - Tallies, measured by matching each output line's label against the hook
+    names in =.pre-commit-config.yaml= at =4a6fd49232db= — necessary because
+    prek interleaves hook *output*, and a nix fetch or a vite build line can
+    carry a run of dots and be miscounted as a hook line (6 such lines in the
+    complete run, which is why a naive =grep -cE '\.{3,}'= reports 63 there,
+    not 57):
+    - short run: 36 hook lines — 7 executed (7 passed, 0 failed), 29 skipped,
+      21 of the stage's 57 never reached;
+    - complete run: 57 hook lines — 19 executed (15 passed, 4 failed), 38
+      skipped, 0 never reached.
+  - A fresh reproduction, 2026-12-02, filing this very issue: =prek run
+    --files <this file>= at =4a6fd49232db= printed 57 hook lines — **9
+    executed** (all passed) and **48 skipped** — and then stopped, with no
+    closing line of any kind. The only thing in that log saying the run
+    finished rather than died at hook 57 is the =PREK_EXIT=0= the calling
+    wrapper appended itself. A one-file docs-only change is the mildest case
+    and still exercises the whole defect.
+
+  - =grep -vE '\.{3,}' prek.log= prints nothing: prek emitted no line other
+    than hook lines, so the log carries no summary that could have been lost
+    to truncation.
+  - Stage counts: =.pre-commit-config.yaml= has 64 =- id:= entries; 7 are
+    pre-push-only (=remote-tip-current=, =landing-queue-check=,
+    =webui-deps-pin=, =migrations-release-tags=,
+    =submodule-checkout-current=, =clippy-workspace=,
+    =clippy-push-gate-report=), leaving the 57 the pre-commit stage runs.
+  - The missing recipe: =git show origin/agents:Justfile | grep -nE
+    '^[a-z0-9-]*prek[a-z0-9-]*'= prints only =534:prek-watched *args:=.
+    AGENTS.md:159 states the absence.
+  - Searched before filing, on a checkout at =origin/agents=: =issues/= for
+    =no files to check= (2 files, both about hooks that are not installed at
+    all, not about reporting), for =prek-changed= (no issue mentions it; only
+    AGENTS.md and two Active-Proxy milestone files), and for =--files list= /
+    =incomplete file list= (nothing).
+
+* Plan
+
+  Proposed: add the =just prek-changed= recipe AGENTS.md already refers to.
+  It would derive the file list from git — tracked changes plus untracked,
+  which is what the instruction asks the caller to assemble by hand — run the
+  hooks over it, and print a closing line of the form "57 hooks: 19 executed,
+  38 skipped, 0 failed" together with prek's exit code. The recipe is then the
+  documented way to run the gate, and a log without the closing line is
+  visibly an incomplete run.
+
+  Two details for whoever picks this up. First, whether to compute the summary
+  by parsing prek's output (cheap, but coupled to its line format and to the
+  interleaved-output problem noted under Evidence) or from a machine-readable
+  mode if a version in the catalog offers one. Second, whether the recipe
+  should refuse to exit 0 when the executed count is zero, which is the
+  degenerate case of an under-specified list.
+
+* Related
+
+  - =issues/2026-10-12-clippy-hook-reports-passed-without-running-in-nix-develop.org=
+    (open) and
+    =issues/2026-10-12-nix-develop-silently-skips-clippy-hook.org= (open) —
+    the same consequence, a check that did not run reading as a check that
+    passed, from a different cause: there one hook reports =Passed= without
+    doing its work, here the run as a whole is incomplete and nothing says so.
+  - =issues/2026-11-17-no-pre-commit-hook-or-recipe-lints-python-so-a-python-only-commit-is-checked-only-by-the-generic-hooks.org=
+    — coverage absent by configuration rather than by scoping.
+  - AGENTS.md § "Testing your changes", the instruction this gate implements.

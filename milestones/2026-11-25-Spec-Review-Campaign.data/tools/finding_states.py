@@ -33,6 +33,7 @@ from pathlib import Path
 
 import org_records as org
 
+CHUNK = 400  # findings per ledger file: about 300 KB, well under the 1 MB limit of added files
 BLOCKING = {"unchecked", "checked", "awaiting-decision", "edit-pending"}
 STATES = BLOCKING | {"provisional", "resolved"}
 NOT_HOLDING = ("does not hold", "already specified", "already fixed", "duplicate", "rejected")
@@ -48,7 +49,10 @@ def load(path: Path) -> dict[Key, dict]:
     """The ledger: an org file (`.org`, the source of truth: one heading per finding, its fields as
     properties) or, for old runs, a TSV."""
     rows: dict[Key, dict] = {}
-    if path.suffix == ".org":
+    if path.is_dir():
+        for f in sorted(path.glob("*.org")):
+            rows.update(load(f))
+    elif path.suffix == ".org":
         for r in org.read_file(path):
             rows[(r["round"], r["cluster"], r["key"])] = {k: r.get(k, "") for k in ("severity", "state", "ref", "updated")}
     elif path.is_file():
@@ -59,6 +63,23 @@ def load(path: Path) -> dict[Key, dict]:
 
 
 def save(path: Path, rows: dict[Key, dict]) -> None:
+    if path.suffix != ".org":
+        # A directory ledger: one org file per round, cut into chunks of CHUNK findings so that no file reaches
+        # the repository's 1 MB limit on added files; chunks that no longer hold a row are removed.
+        path.mkdir(parents=True, exist_ok=True)
+        by_round: dict[str, list] = {}
+        for k in sorted(rows):
+            by_round.setdefault(k[0], []).append(k)
+        keep = set()
+        for rnd, keys in by_round.items():
+            for i in range(0, len(keys), CHUNK):
+                f = path / f"{rnd}-{i // CHUNK + 1:02d}.org"
+                save(f, {k: rows[k] for k in keys[i:i + CHUNK]})
+                keep.add(f.name)
+        for f in path.glob("*.org"):
+            if f.name not in keep:
+                f.unlink()
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.suffix == ".org":
         org.write_file(path, [{"heading": f"{cl}: {key}", "id": f"{rnd}/{cl}/{key}", "round": rnd, "cluster": cl,

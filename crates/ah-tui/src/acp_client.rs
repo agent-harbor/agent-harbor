@@ -2681,6 +2681,116 @@ async fn spawn_send_prompt_socket_reader(
     .await;
 }
 
+/// Open `session_id`'s turn-control link on the task manager's socket
+/// (`TaskManagerMessage::RegisterTurnControl`): the daemon sends
+/// `InterruptTurn` on it when someone interrupts the session's turn
+/// (`specs/REST-Service/API.md` § Interrupt the Current Turn). It carries no
+/// prompts, so a one-turn launch opens it too.
+async fn connect_turn_control(
+    socket_path: &std::path::Path,
+    session_id: &str,
+) -> anyhow::Result<ah_core::task_manager_ipc::BoxedIpcStream> {
+    use ah_core::task_manager_ipc::connect_trusted;
+    use ah_core::task_manager_wire::TaskManagerMessage;
+    let mut stream = tokio::time::timeout(PROMPT_SOCKET_IO_TIMEOUT, connect_trusted(socket_path))
+        .await
+        .map_err(|_| anyhow::anyhow!("turn-control socket connect timed out"))?
+        .context("connect turn-control socket")?;
+    tokio::time::timeout(
+        PROMPT_SOCKET_IO_TIMEOUT,
+        TaskManagerMessage::RegisterTurnControl(session_id.as_bytes().to_vec())
+            .write_to(&mut stream),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("turn-control registration write timed out"))?
+    .context("write turn-control registration")?;
+    Ok(stream)
+}
+
+/// What the turn-control link brings the dispatch loop.
+#[derive(Debug, PartialEq, Eq)]
+enum TurnControl {
+    /// Interrupt the agent's current turn.
+    Interrupt,
+    /// A person's answer to the permission request the session holds.
+    Answer(String),
+}
+
+/// Read `stream` until it closes, passing each `InterruptTurn` and each
+/// answer to a held permission request (`DeliverQuestionAnswer`) to
+/// `controls`. Other frames are not addressed to this link.
+async fn run_turn_control_reader(
+    mut stream: ah_core::task_manager_ipc::BoxedIpcStream,
+    controls: tokio::sync::mpsc::UnboundedSender<TurnControl>,
+) {
+    use ah_core::task_manager_wire::TaskManagerMessage;
+    loop {
+        let control = match TaskManagerMessage::read_from(&mut stream).await {
+            Ok(TaskManagerMessage::InterruptTurn(_)) => TurnControl::Interrupt,
+            Ok(TaskManagerMessage::DeliverQuestionAnswer(bytes)) => {
+                TurnControl::Answer(String::from_utf8_lossy(&bytes).into_owned())
+            }
+            Ok(_) => continue,
+            Err(_) => return,
+        };
+        if controls.send(control).is_err() {
+            return;
+        }
+    }
+}
+
+/// While the client interrupted the agent's turn, the agent's answer to it
+/// (`stopReason: cancelled`, which the ACP session reports as
+/// `Status { Cancelled }`) is the end of that turn, not of the session: it
+/// reads as an ordinary turn end (`Paused`, `end_turn`), so the session stays
+/// and waits for its next prompt (`specs/REST-Service/API.md` § Interrupt the
+/// Current Turn). Returns the event to pass on, and whether it ended the
+/// interrupted turn.
+fn interrupted_turn_end(event: CoreSessionEvent) -> (CoreSessionEvent, bool) {
+    match event {
+        CoreSessionEvent::Status {
+            status: TaskState::Cancelled,
+            ts,
+        } => (
+            CoreSessionEvent::Status {
+                status: TaskState::Paused,
+                ts,
+            },
+            true,
+        ),
+        CoreSessionEvent::RawAcpMessage {
+            raw_json,
+            method,
+            session_id,
+            ts,
+        } => {
+            let rewritten = serde_json::from_str::<serde_json::Value>(&raw_json)
+                .ok()
+                .filter(|value| {
+                    value
+                        .pointer("/result/stopReason")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|reason| reason == "cancelled" || reason == "canceled")
+                })
+                .map(|mut value| {
+                    value["result"]["stopReason"] = serde_json::Value::from("end_turn");
+                    value.to_string()
+                });
+            let ended = rewritten.is_some();
+            (
+                CoreSessionEvent::RawAcpMessage {
+                    raw_json: rewritten.unwrap_or(raw_json),
+                    method,
+                    session_id,
+                    ts,
+                },
+                ended,
+            )
+        }
+        other => (other, false),
+    }
+}
+
 async fn connect_send_prompt_socket(
     socket_path: &str,
     session_id: &str,
@@ -3631,7 +3741,36 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
         run_viewer,
         prompt_socket_reader.is_some(),
     ));
+    // The turn-control link: an interrupt of the session's turn arrives here
+    // and becomes the agent's `session/cancel`. Without a task manager there
+    // is nothing to interrupt from, and the session runs as before.
+    let (interrupt_tx, mut interrupt_rx) = tokio::sync::mpsc::unbounded_channel::<TurnControl>();
+    let turn_control_reader = match config.task_manager_socket.as_deref() {
+        Some(socket) => match connect_turn_control(socket, &socket_session_id).await {
+            Ok(stream) => {
+                // With a link to take a person's answer over, the agent's
+                // permission requests are held as questions rather than
+                // approved by this client.
+                session.set_hold_permission_requests(true);
+                Some(tokio::spawn(run_turn_control_reader(stream, interrupt_tx)))
+            }
+            Err(error) => {
+                tracing::debug!(
+                    socket = %socket.display(),
+                    session_id = %socket_session_id,
+                    %error,
+                    "turn-control link unavailable; the session's turns cannot be interrupted"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    let mut interrupt_pending = false;
     if let Err(error) = send_initial_prompt(&mut session, &config, is_non_interactive).await {
+        if let Some(reader) = turn_control_reader.as_ref() {
+            reader.abort();
+        }
         close_prompt_socket_reader(
             prompt_socket_reader.take(),
             &prompt_socket_stop,
@@ -3730,6 +3869,15 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
 
                 // Poll all available events
                 while let Some(event) = session.poll_event() {
+                    let event = if interrupt_pending {
+                        let (event, ended) = interrupted_turn_end(event);
+                        if ended {
+                            interrupt_pending = false;
+                        }
+                        event
+                    } else {
+                        event
+                    };
                     provider_error.observe(&event);
                     // Forward to task manager socket if recording
                     if let Some(tx) = socket_forwarder.as_ref() {
@@ -3804,6 +3952,21 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
                 }
             }
 
+            // An interrupt of the turn (the daemon's `InterruptTurn`): the
+            // agent is sent `session/cancel`, and its answer ends the turn,
+            // not the session (`interrupted_turn_end`).
+            Some(control) = interrupt_rx.recv() => match control {
+                TurnControl::Interrupt => match session.cancel_turn().await {
+                    Ok(()) => interrupt_pending = true,
+                    Err(error) => tracing::warn!(%error, "could not interrupt the agent's turn"),
+                },
+                TurnControl::Answer(answer) => match session.answer_held_permission(&answer).await {
+                    Ok(true) => tracing::debug!("answered the agent's held permission request"),
+                    Ok(false) => tracing::warn!(%answer, "no held permission request takes the answer"),
+                    Err(error) => tracing::warn!(%error, "could not answer the agent's permission request"),
+                },
+            },
+
             Some(socket_prompt) = socket_prompt_rx.recv(), if !one_turn => {
                 tracing::debug!(
                     operation_id = %socket_prompt.operation_id,
@@ -3845,6 +4008,10 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     // stops it reading new prompts but lets it acknowledge the one it just
     // dispatched (`close_prompt_socket_reader`).
     close_prompt_socket_reader(prompt_socket_reader, &prompt_socket_stop, socket_prompt_rx).await;
+    // No turn is left to interrupt: the turn-control link closes with the loop.
+    if let Some(reader) = turn_control_reader {
+        reader.abort();
+    }
 
     // Grace period: drain late-arriving events from background terminal monitoring tasks.
     // Terminal execution tasks (spawned during terminal/create interception) may emit
@@ -4331,6 +4498,125 @@ mod tests {
             after_close.is_err(),
             "the source is closed: {after_close:?}"
         );
+    }
+
+    /// The turn-control link registers the session it names, and each
+    /// `InterruptTurn` the task manager sends on it reaches the client's
+    /// dispatch loop (`specs/REST-Service/API.md` § Interrupt the Current
+    /// Turn). Control: a frame not addressed to the link is passed over.
+    ///
+    /// @tag ah-tui acp
+    /// @spec specs/REST-Service/API.md#interrupt-the-current-turn
+    #[tokio::test]
+    async fn the_turn_control_link_passes_each_interrupt_to_the_dispatch_loop() {
+        let socket_dir = tempfile::tempdir().expect("socket directory");
+        let socket_path = socket_dir.path().join("task-manager.sock");
+        let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket_path)
+            .expect("bind task-manager listener");
+        let (stream, server) = tokio::join!(
+            connect_turn_control(&socket_path, "interrupted-session"),
+            async { listener.accept().await.expect("accept the turn-control link") }
+        );
+        let mut server = server;
+        let opener = TaskManagerMessage::read_from(&mut server).await.expect("read the opener");
+        assert_eq!(
+            opener,
+            TaskManagerMessage::RegisterTurnControl(b"interrupted-session".to_vec())
+        );
+        let (interrupt_tx, mut interrupt_rx) = tokio::sync::mpsc::unbounded_channel();
+        let reader = tokio::spawn(run_turn_control_reader(
+            stream.expect("open the turn-control link"),
+            interrupt_tx,
+        ));
+        TaskManagerMessage::PtyResize((80, 24))
+            .write_to(&mut server)
+            .await
+            .expect("write");
+        TaskManagerMessage::InterruptTurn(ah_core::task_manager_wire::INTERRUPT_TURN_CURRENT)
+            .write_to(&mut server)
+            .await
+            .expect("write the interrupt");
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), interrupt_rx.recv())
+                .await
+                .expect("the interrupt within 5 s"),
+            Some(TurnControl::Interrupt)
+        );
+        TaskManagerMessage::DeliverQuestionAnswer(b"Allow once".to_vec())
+            .write_to(&mut server)
+            .await
+            .expect("write an answer");
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), interrupt_rx.recv())
+                .await
+                .expect("the answer within 5 s"),
+            Some(TurnControl::Answer("Allow once".to_string()))
+        );
+        assert!(
+            interrupt_rx.try_recv().is_err(),
+            "only the interrupt was passed on"
+        );
+        drop(server);
+        tokio::time::timeout(std::time::Duration::from_secs(5), reader)
+            .await
+            .expect("the reader ends with the link")
+            .expect("reader task");
+    }
+
+    /// While the client interrupted the turn, the agent's `stopReason:
+    /// cancelled` (and the session's `Status { Cancelled }`) end that turn,
+    /// not the session: they read as `end_turn` and `Paused`. Control: any
+    /// other event passes unchanged and does not end the interrupted turn.
+    ///
+    /// @tag ah-tui acp
+    /// @spec specs/REST-Service/API.md#interrupt-the-current-turn
+    #[test]
+    fn an_interrupted_turns_cancelled_end_reads_as_a_turn_end() {
+        let ts = Utc::now();
+        let (status, ended) = interrupted_turn_end(CoreSessionEvent::Status {
+            status: TaskState::Cancelled,
+            ts,
+        });
+        assert!(ended);
+        assert!(matches!(
+            status,
+            CoreSessionEvent::Status {
+                status: TaskState::Paused,
+                ..
+            }
+        ));
+
+        let raw = CoreSessionEvent::RawAcpMessage {
+            raw_json: serde_json::json!({"id": 3, "result": {"stopReason": "cancelled"}})
+                .to_string(),
+            method: None,
+            session_id: Some("s".to_string()),
+            ts,
+        };
+        let (raw, ended) = interrupted_turn_end(raw);
+        assert!(ended);
+        let CoreSessionEvent::RawAcpMessage { raw_json, .. } = raw else {
+            panic!("raw")
+        };
+        let value: serde_json::Value = serde_json::from_str(&raw_json).expect("json");
+        assert_eq!(value["result"]["stopReason"], "end_turn");
+        assert_eq!(value["id"], 3, "the rest of the message is kept");
+
+        let (failed, ended) = interrupted_turn_end(CoreSessionEvent::Status {
+            status: TaskState::Failed,
+            ts,
+        });
+        assert!(
+            !ended,
+            "control: a failure does not end the interrupted turn"
+        );
+        assert!(matches!(
+            failed,
+            CoreSessionEvent::Status {
+                status: TaskState::Failed,
+                ..
+            }
+        ));
     }
 
     /// A prompt the reader queued but the dispatch loop never took is

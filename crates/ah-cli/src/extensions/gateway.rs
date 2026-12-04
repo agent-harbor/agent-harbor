@@ -38,7 +38,12 @@
 //! capability policy makes its operation `(capability, read_only)`
 //! `unattended` (`specs/Department-SaaS-Connectors.md` § "What each effect
 //! does to a connector call"; `specs/Interactive-Login-Requests.md`
-//! APR-AREQ11). The gateway keeps a copy of that policy
+//! APR-AREQ11). The capability is the tool's **tool capability**: the
+//! capability its entry names, with the connector's and the tool's segments
+//! (`ledger.read.xero_accounting.xero_invoices_list`, § "Capability sets",
+//! `ah_extensions::capability::operation_capability`), so an entry keyed by
+//! its family, its connector or the tool itself decides it, with `exclude`
+//! and `admitted`, as the server resolved it. The gateway keeps a copy of that policy
 //! ([`super::gateway_policy::PolicyCache`]), read from
 //! `GET /api/v1/sessions/{id}/capability-policy` through the client it holds
 //! proposals with, and decides from it:
@@ -165,7 +170,9 @@ use ah_config_types::session_trust::{
 use ah_extensions::ConnectorPolicy;
 use ah_extensions::approved_call::APPROVED_CALL_ENV;
 use ah_extensions::builtin::{ExtensionSource, InstalledWithBuiltins};
-use ah_extensions::capability::{ConnectorToolDecision, evaluate_connector_tool};
+use ah_extensions::capability::{
+    ConnectorToolDecision, evaluate_connector_tool, operation_capability,
+};
 use ah_extensions::connector_capability::connector_call_effect;
 use ah_extensions::gateway_launch::{ConnectorOrigin, resolve_connector_server};
 use ah_rest_api_contract::{
@@ -317,9 +324,11 @@ impl Interceptor {
         let session = session.filter(|id| !id.trim().is_empty());
         let clock: Arc<dyn GatewayClock> = Arc::new(SystemClock);
         let policy_cache = Arc::new(PolicyCache::new(session.clone(), Arc::clone(&clock)));
+        let extension: String = extension.into();
         Self {
-            extension: extension.into(),
+            extension: extension.clone(),
             tools_list: Arc::new(ToolsListFilter::with_policy_cache(
+                extension.clone(),
                 policy.clone(),
                 Arc::clone(&policy_cache),
             )),
@@ -336,6 +345,7 @@ impl Interceptor {
     pub fn with_clock(mut self, clock: Arc<dyn GatewayClock>) -> Self {
         self.policy_cache = Arc::new(PolicyCache::new(self.session.clone(), Arc::clone(&clock)));
         self.tools_list = Arc::new(ToolsListFilter::with_policy_cache(
+            self.extension.clone(),
             self.policy.clone(),
             Arc::clone(&self.policy_cache),
         ));
@@ -465,7 +475,11 @@ impl Interceptor {
         }
         match decision {
             ConnectorToolDecision::ReadOnly(entry) => {
-                self.on_read(id, tool, &entry.capability, message, sink).await
+                // A read's capability is its tool capability
+                // (`specs/Department-SaaS-Connectors.md` § "Capability sets",
+                // "Each operation's capability"), which the copy is keyed by.
+                let capability = operation_capability(&self.extension, &entry.capability, tool);
+                self.on_read(id, tool, &capability, message, sink).await
             }
             ConnectorToolDecision::Forbidden(reason) => tool_error(
                 id,
@@ -483,7 +497,11 @@ impl Interceptor {
                         ),
                     );
                 };
-                if let Some(refusal) = self.denied_write(id, tool, &rule.capability, sink).await {
+                // The gateway judges only the tool capability, for the call's
+                // tool, of the rule's own capability (§ "What each effect does
+                // to a connector call"); the server judges the `escalate` ones.
+                let capability = operation_capability(&self.extension, &rule.capability, tool);
+                if let Some(refusal) = self.denied_write(id, tool, &capability, sink).await {
                     return refusal;
                 }
                 let arguments =
@@ -557,8 +575,9 @@ impl Interceptor {
 }
 
 impl Interceptor {
-    /// The gateway's own refusal of a write-gated call of `tool`, whose rule
-    /// names `capability` (`specs/Department-SaaS-Connectors.md` § "What each
+    /// The gateway's own refusal of a write-gated call of `tool`, whose
+    /// capability is `capability`: the tool capability, for `tool`, of the
+    /// capability its rule names (`specs/Department-SaaS-Connectors.md` § "What each
     /// effect does to a connector call": "`denied` [...] The gateway already
     /// refuses it from its copy"): a tool error naming the capability and the
     /// key when the copy denies `(capability, write_gated)`, and nothing is
@@ -629,8 +648,10 @@ impl Interceptor {
         }
     }
 
-    /// Decide a call of the read-tier `tool`, whose entry names `capability`,
-    /// from the copy of the session's effective policy (module docs).
+    /// Decide a call of the read-tier `tool`, whose capability is
+    /// `capability` (its tool capability: the one its entry names, with the
+    /// connector and tool segments), from the copy of the session's
+    /// effective policy (module docs).
     async fn on_read(
         &self,
         id: &Value,
@@ -781,6 +802,9 @@ fn third_party_read_refusal(
 /// A tool is advertised exactly when [`evaluate_connector_tool`] classifies it
 /// read-only or write-gated, so the list and the call decision cannot disagree.
 pub struct ToolsListFilter {
+    /// The connector Extension whose tools are listed: the connector segment
+    /// of every tool capability the copy is keyed by.
+    extension: String,
     policy: ConnectorPolicy,
     /// The copy of the session's effective policy: a read-tier tool it denies
     /// is not advertised.
@@ -915,18 +939,25 @@ fn without_terminator(mut bytes: &[u8]) -> &[u8] {
 
 impl ToolsListFilter {
     /// A filter for `policy` with nothing pending and no policy copy (it hides
-    /// no read-tier tool).
+    /// no read-tier tool, so it needs no connector name to key a copy by).
     pub fn new(policy: ConnectorPolicy) -> Self {
         Self::with_policy_cache(
+            String::new(),
             policy,
             Arc::new(PolicyCache::new(None, Arc::new(SystemClock))),
         )
     }
 
-    /// A filter for `policy` that also hides the read-tier tools the copy in
-    /// `policy_cache` denies.
-    pub fn with_policy_cache(policy: ConnectorPolicy, policy_cache: Arc<PolicyCache>) -> Self {
+    /// A filter for `policy`, of the connector Extension `extension`, that
+    /// also hides the tools the copy in `policy_cache` denies (the copy is
+    /// keyed by tool capability, which names the connector).
+    pub fn with_policy_cache(
+        extension: String,
+        policy: ConnectorPolicy,
+        policy_cache: Arc<PolicyCache>,
+    ) -> Self {
         Self {
+            extension,
             policy,
             policy_cache,
             state: std::sync::Mutex::new(ListState::default()),
@@ -948,9 +979,13 @@ impl ToolsListFilter {
     /// tool denied only under an `escalate` capability stays listed: the
     /// gateway does not select).
     pub fn advertises(&self, tool: &str) -> bool {
+        // The copy is keyed by the tool capability of the entry's or rule's
+        // own capability (`specs/Department-SaaS-Connectors.md` § "Capability
+        // sets", "Each operation's capability").
         let denied = |capability: &str, tier: &str| {
+            let capability = operation_capability(&self.extension, capability, tool);
             self.policy_cache.last().is_some_and(|copy| {
-                copy.effect(capability, tier)
+                copy.effect(&capability, tier)
                     .is_some_and(|decided| decided.effect == Effect::Denied)
             })
         };
@@ -1609,8 +1644,9 @@ mod tests {
     //!   (`GET /api/v1/sessions/{id}/capability-policy`): it answers the
     //!   session's effective policy computed by the generic layer's own
     //!   resolution (`ah_rest_api_contract::effective_effects`) over the
-    //!   connector registry of the test manifests, under `standard` and the
-    //!   admin entries a test sets, and it counts the reads. The claims here
+    //!   registry the server builds (with its capability sets) from the test
+    //!   manifests, under `standard` and the admin entries a test sets, each
+    //!   admitted as a route write admits it, and it counts the reads. The claims here
     //!   are what the gateway does with each effect, when it reads the policy
     //!   again and how it fails closed, which need the effects, the revision
     //!   and a failing read under the test's control; a real server answering
@@ -1650,7 +1686,10 @@ mod tests {
         fail: bool,
         /// The admin's entries of the session's workspace policy, over
         /// `standard` (none: `standard` alone).
-        entries: Mutex<Vec<(String, Effect)>>,
+        entries: Mutex<Vec<(String, PolicyEntry)>>,
+        /// The connectors the server's registry is built from (none: the
+        /// test manifests of `stripe-finance` and `mercury-brex-treasury`).
+        connectors: Mutex<Option<Vec<ah_extensions::ExtensionManifest>>>,
         /// The policy revision the server answers with.
         revision: Mutex<u64>,
         /// The policy cannot be read (as for a session the server does not
@@ -1671,9 +1710,22 @@ mod tests {
         }
 
         fn set_policy(&self, entries: &[(&str, Effect)], revision: u64) {
-            *self.entries.lock().unwrap() =
-                entries.iter().map(|(key, effect)| (key.to_string(), *effect)).collect();
+            *self.entries.lock().unwrap() = entries
+                .iter()
+                .map(|(key, effect)| (key.to_string(), PolicyEntry::effect(*effect)))
+                .collect();
             *self.revision.lock().unwrap() = revision;
+        }
+
+        /// A sink whose server serves `connectors` and whose policy holds the
+        /// admin `entries` as written (JSON), at revision 1.
+        fn serving(connectors: Vec<ah_extensions::ExtensionManifest>, entries: Value) -> Self {
+            let sink = Self::default();
+            *sink.connectors.lock().unwrap() = Some(connectors);
+            let entries: PolicyEffects = serde_json::from_value(entries).expect("policy entries");
+            *sink.entries.lock().unwrap() = entries.into_iter().collect();
+            *sink.revision.lock().unwrap() = 1;
+            sink
         }
 
         fn reads(&self) -> usize {
@@ -1682,25 +1734,38 @@ mod tests {
     }
 
     /// The effective policy of `session` at `revision`: `standard` with the
-    /// admin `entries`, resolved by the generic layer over the connector
-    /// registry of the test manifests.
+    /// admin `entries`, resolved by the generic layer over the registry the
+    /// server builds from `connectors` (by default the test manifests), with
+    /// its capability sets. Each entry keyed by a set gets the `admitted` a
+    /// route write that creates it gives it (`fill_admitted_on_create`),
+    /// unless it names its own.
     fn effective_policy(
         session: &str,
         revision: u64,
-        entries: &[(String, Effect)],
+        entries: &[(String, PolicyEntry)],
+        connectors: Option<Vec<ah_extensions::ExtensionManifest>>,
     ) -> SessionEffectivePolicy {
-        let manifests: Vec<ah_extensions::ExtensionManifest> =
+        let manifests: Vec<ah_extensions::ExtensionManifest> = connectors.unwrap_or_else(|| {
             [STRIPE_FINANCE_TOML, MERCURY_TREASURY_TOML]
                 .iter()
                 .map(|text| toml::from_str(text).expect("manifest"))
-                .collect();
+                .collect()
+        });
         let registry =
-            ah_extensions::connector_capability::connector_capability_registry(manifests.iter())
+            ah_extensions::connector_capability::capability_set_registry(manifests.iter())
                 .expect("registry");
-        let effects: PolicyEffects = entries
+        let mut effects: PolicyEffects = entries.iter().cloned().collect();
+        let named: std::collections::BTreeSet<String> = entries
             .iter()
-            .map(|(key, effect)| (key.clone(), PolicyEntry::effect(*effect)))
+            .filter(|(_, entry)| entry.admitted.is_some())
+            .map(|(key, _)| key.clone())
             .collect();
+        ah_rest_api_contract::fill_admitted_on_create(
+            &registry,
+            &PolicyEffects::new(),
+            &mut effects,
+            &named,
+        );
         let rows = effective_effects(
             &registry,
             PolicyRef {
@@ -1739,10 +1804,12 @@ mod tests {
                 return Err("404 Not Found: no such session".to_string());
             }
             let entries = self.entries.lock().unwrap().clone();
+            let connectors = self.connectors.lock().unwrap().clone();
             Ok(effective_policy(
                 session_id,
                 *self.revision.lock().unwrap(),
                 &entries,
+                connectors,
             ))
         }
     }
@@ -2056,7 +2123,7 @@ mod tests {
                 "session": "session-1",
                 "extension": "stripe-finance",
                 "tool": "stripe.balance.get",
-                "capability": "payments.read",
+                "capability": "payments.read.stripe_finance.stripe_balance_get",
                 "tier": "read_only",
                 "context": "session",
                 "effect": "unattended",
@@ -2098,7 +2165,10 @@ mod tests {
         assert_eq!(record["policy_revision"], Value::Null);
         assert_eq!(record["context"], "session");
         assert_eq!(record["effect"], "unattended");
-        assert_eq!(record["capability"], "payments.read");
+        assert_eq!(
+            record["capability"],
+            "payments.read.stripe_finance.stripe_balance_get"
+        );
         assert_eq!(record["outcome"], "ok");
     }
 
@@ -2294,6 +2364,112 @@ mod tests {
                 interceptor.tools_list_filter().advertises("stripe.refunds.create"),
                 "{effect:?}"
             );
+        }
+    }
+
+    /// The built-in Xero and QuickBooks connectors (the embedded ah-lib, as
+    /// the server's Extension store serves them): both name `ledger.read`,
+    /// Xero's reads `read_only`, QuickBooks' `write_gated`.
+    fn ledger_connectors() -> Vec<ah_extensions::ExtensionManifest> {
+        let catalog =
+            ah_extensions::builtin::BuiltinCatalog::discover(&ah_lib_loader::AhLib::embedded());
+        let connectors: Vec<ah_extensions::ExtensionManifest> = catalog
+            .entries()
+            .filter(|entry| {
+                ["xero-accounting", "quickbooks-accounting"].contains(&entry.manifest.name.as_str())
+            })
+            .map(|entry| entry.manifest.clone())
+            .collect();
+        assert_eq!(connectors.len(), 2, "both ledger connectors are built in");
+        connectors
+    }
+
+    fn ledger_interceptor(
+        connectors: &[ah_extensions::ExtensionManifest],
+        extension: &str,
+    ) -> Interceptor {
+        let manifest = connectors
+            .iter()
+            .find(|manifest| manifest.name == extension)
+            .expect("the connector");
+        Interceptor::new(
+            extension,
+            manifest.connector_policy.clone().expect("a connector policy"),
+            Some("session-1".to_string()),
+        )
+    }
+
+    /// The copy is keyed by tool capability (`specs/Department-SaaS-Connectors.md`
+    /// § "Capability sets"), so a family entry's `exclude` reaches the
+    /// gateway: under `"ledger.read"` excluding QuickBooks' connector, a Xero
+    /// read follows the family entry while a QuickBooks read does not.
+    ///
+    /// - `unattended`: the Xero read is forwarded and logged under its tool
+    ///   capability; the QuickBooks read (write-gated) is sent to the server
+    ///   to be held, never refused by the gateway.
+    /// - `denied`: the Xero read is refused and hidden from `tools/list`;
+    ///   the excluded QuickBooks read is not refused by the gateway, and stays
+    ///   listed: the family's `denied` does not reach it.
+    #[tokio::test]
+    async fn a_family_entry_excluding_a_connector_decides_only_the_other_connectors_calls() {
+        let connectors = ledger_connectors();
+        for effect in ["unattended", "denied"] {
+            let sink = RecordingSink::serving(
+                connectors.clone(),
+                json!({
+                    "ledger.read": {
+                        "effect": effect,
+                        "exclude": ["ledger.read.quickbooks_accounting"],
+                    }
+                }),
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("calls.jsonl");
+            let xero =
+                ledger_interceptor(&connectors, "xero-accounting").with_call_log(path.clone());
+            let read = xero
+                .on_agent_line(&call(json!(1), "xero.invoices.list", json!({})), &sink)
+                .await;
+            let quickbooks = ledger_interceptor(&connectors, "quickbooks-accounting");
+            let held = quickbooks
+                .on_agent_line(
+                    &call(json!(2), "quickbooks.accounts.list", json!({})),
+                    &sink,
+                )
+                .await;
+            assert_eq!(
+                reply(&held)["result"]["structuredContent"]["status"],
+                "proposal_queued",
+                "{effect}: the excluded connector's read goes to the server: {held:?}"
+            );
+            assert_eq!(sink.held.lock().unwrap().len(), 1, "{effect}");
+            assert!(
+                quickbooks.tools_list_filter().advertises("quickbooks.accounts.list"),
+                "{effect}: the excluded read stays listed"
+            );
+            if effect == "unattended" {
+                assert!(matches!(read, LineAction::Forward(_)), "{read:?}");
+                record_answers(
+                    &xero.call_log(),
+                    &BoundedLine::Line(
+                        br#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#.to_vec(),
+                    ),
+                );
+                let record: Value =
+                    serde_json::from_str(std::fs::read_to_string(&path).unwrap().trim()).unwrap();
+                assert_eq!(
+                    record["capability"],
+                    "ledger.read.xero_accounting.xero_invoices_list"
+                );
+            } else {
+                let text = refusal_text(&read);
+                assert!(
+                    text.contains("ledger.read.xero_accounting.xero_invoices_list"),
+                    "{text}"
+                );
+                assert!(text.contains("key ledger.read"), "{text}");
+                assert!(!xero.tools_list_filter().advertises("xero.invoices.list"));
+            }
         }
     }
 
@@ -3952,7 +4128,12 @@ done
             .await;
             assert!(run.to_connector.is_empty(), "{:?}", run.to_connector);
             assert!(held_tools(&sink).is_empty(), "a denied write is not held");
-            for (id, capability) in [(1, "payments.read"), (2, "payments.refund")] {
+            // Each call is denied under its tool capability (Department SaaS
+            // Connectors § "Capability sets"), by the key that denied it.
+            for (id, capability) in [
+                (1, "payments.read.stripe_finance.stripe_balance_get"),
+                (2, "payments.refund.stripe_finance.stripe_refunds_create"),
+            ] {
                 let answer = run.answer(id);
                 assert_eq!(answer["result"]["isError"], true, "{answer}");
                 let text = text_of(answer);

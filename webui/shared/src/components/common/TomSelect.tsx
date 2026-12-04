@@ -274,7 +274,7 @@ export const TomSelectComponent = <T,>(props: TomSelectProps<T>) => {
         aria-expanded={dropdownOpen()}
         aria-haspopup="listbox"
         aria-controls={dropdownId}
-        class="absolute inset-y-0 right-0 z-10 w-8 cursor-pointer rounded-r-md bg-transparent text-transparent focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-brand disabled:cursor-default"
+        class="absolute inset-y-0 right-0 z-10 w-8 cursor-pointer rounded-r-md bg-transparent text-transparent focus-ring disabled:cursor-default"
         title={toggleLabel()}
         onPointerDown={event => event.preventDefault()}
         onClick={toggleDropdown}

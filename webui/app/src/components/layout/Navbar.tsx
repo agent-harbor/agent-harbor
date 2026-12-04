@@ -6,11 +6,10 @@
 import { useLocation } from '@solidjs/router';
 import { Show, type JSX } from 'solid-js';
 
-import {
-  PageTopBar,
-  TopBarSearch,
-  type SearchCompletion,
-} from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import { SessionSearchBox } from '@agent-harbor/webui-shared/components/task-details/SessionSearchBox';
+import type { SessionSearchValues } from '@agent-harbor/webui-shared/lib/session-search-query';
+import type { SearchSource } from '@agent-harbor/webui-shared/lib/session-search-results';
 
 import { PageTitleCrumbs, PageWorkspaceSwitcher } from './PageWorkspaceSwitcher';
 import { ExecutorSummary } from './ExecutorSummary';
@@ -30,15 +29,22 @@ export interface NavbarProps {
   workspaceSwitcher?: WorkspaceSwitcherServices;
   /** The page's title, the crumb after the workspace; absent: the menu entry of the route. */
   title?: JSX.Element | undefined;
-  /** The shell bar's search (TDP-AREQ20): its completions and opening one. */
-  search?: {
-    complete: (query: string) => Promise<SearchCompletion[]>;
-    onSelect: (completion: SearchCompletion) => void;
-  };
+  /**
+   * The shell bar's search box (specs/Hub-Synced-Session-Search.md, HSS4): the
+   * kinds of item it searches, the values it completes, and opening a hit.
+   */
+  search?: NavbarSearch;
   /** The left sidebar's toggle, at the row's start before the menu (TOP-66). */
   leftToggle?: JSX.Element;
   /** The right sidebar's toggle, at the row's end; disabled on a page with no side panel (TOP-66). */
   rightToggle?: JSX.Element;
+}
+
+/** The services of the shell bar's search box. */
+export interface NavbarSearch {
+  sources: readonly SearchSource[];
+  values?: () => Promise<SessionSearchValues>;
+  navigate: (href: string) => void;
 }
 
 /** The app menu's entry for a path: the page's title in the crumbs. */
@@ -96,11 +102,12 @@ export const Navbar = (props: NavbarProps) => {
           <ExecutorSummary read={props.executors} />
           <Show when={props.search}>
             {search => (
-              <TopBarSearch
-                complete={search().complete}
-                onSelect={search().onSelect}
-                bindShortcut
-                testId="navbar-search"
+              <SessionSearchBox
+                sources={search().sources}
+                {...(search().values ? { values: search().values } : {})}
+                navigate={search().navigate}
+                bindShortcuts
+                testId="session-search"
               />
             )}
           </Show>

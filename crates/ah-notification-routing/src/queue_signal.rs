@@ -251,6 +251,12 @@ pub fn signal(org_id: &str, session_id: &str) {
     QueueSignals::global().signal(org_id, session_id);
 }
 
+/// The look of [`ForeignQueueWrites::check`] on SQLite: each session that
+/// gained a queue row past the bound rowid, with its highest one. Public so a
+/// test can hold its query plan to a rowid range (`tests/agent_session_queue.rs`).
+pub const FOREIGN_ROWS_SQL: &str = "SELECT org_id, session_id, MAX(rowid) FROM agent_session_events \
+     NOT INDEXED WHERE rowid > ? GROUP BY org_id, session_id";
+
 /// The queue rows another connection added, found by a handle that only
 /// grows: SQLite's rowid, or the PostgreSQL table's `seq` identity.
 ///
@@ -329,13 +335,8 @@ impl ForeignQueueWrites {
             self.seen = Some(newest);
             return Ok(0);
         };
-        let added: Vec<(String, String, i64)> = sqlx::query_as(
-            "SELECT org_id, session_id, MAX(rowid) FROM agent_session_events \
-             WHERE rowid > ? GROUP BY org_id, session_id",
-        )
-        .bind(seen)
-        .fetch_all(pool)
-        .await?;
+        let added: Vec<(String, String, i64)> =
+            sqlx::query_as(FOREIGN_ROWS_SQL).bind(seen).fetch_all(pool).await?;
         for (org_id, session_id, newest) in &added {
             signals.signal(org_id, session_id);
             self.seen = Some(self.seen.unwrap_or(seen).max(*newest));
