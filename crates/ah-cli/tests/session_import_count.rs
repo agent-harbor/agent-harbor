@@ -622,6 +622,7 @@ async fn the_count_paces_its_lookups_to_the_servers_limit() {
         held_per_window: 2,
         register_per_window: 120,
         window: Duration::from_secs(2),
+        ..SessionImportRateLimitConfig::default()
     })
     .await;
     let host = Host::new();

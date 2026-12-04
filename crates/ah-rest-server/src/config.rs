@@ -628,7 +628,7 @@ pub struct ServerConfig {
     /// Rate limiting configuration
     pub rate_limit: RateLimitConfig,
 
-    /// The per-credential limits of the two session-import routes
+    /// The per-host limits of the two session-import routes
     /// (`specs/Fleet-Session-Archive.md` §3, "Request limits of the import
     /// routes"). Not read from the TOML file: the defaults are the decided
     /// limits, and tests lower them to keep their windows short.
@@ -2625,34 +2625,53 @@ impl Default for RateLimitConfig {
     }
 }
 
-/// The per-credential request limits of `POST /api/v1/sessions/import/held`
-/// and `POST /api/v1/sessions/import` (`specs/Fleet-Session-Archive.md` §3,
+/// The per-host request limits of `POST /api/v1/sessions/import/held` and
+/// `POST /api/v1/sessions/import` (`specs/Fleet-Session-Archive.md` §3,
 /// "Request limits of the import routes";
 /// [`crate::middleware::session_import_rate_limit`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionImportRateLimitConfig {
-    /// Held lookups (up to 500 keys each) one credential may make per
-    /// [`Self::window`]. Default 12.
+    /// Held lookups (up to 500 keys each) one device, or one token's
+    /// executor, may make per [`Self::window`]. Default 12.
     pub held_per_window: u32,
-    /// Registrations (one session each) one credential may make per
-    /// [`Self::window`]. Default 120.
+    /// Registrations (one session each) one device, or one token's executor,
+    /// may make per [`Self::window`]. Default 120.
     pub register_per_window: u32,
-    /// The sliding window both limits count over. Default one minute.
+    /// Held lookups all of a tenant's devices may make together per
+    /// [`Self::window`] with the owner's credential (tokens are not
+    /// counted). Default 60.
+    pub held_backstop_per_window: u32,
+    /// Registrations all of a tenant's devices may make together per
+    /// [`Self::window`] with the owner's credential. Default 600.
+    pub register_backstop_per_window: u32,
+    /// The sliding window every limit counts over. Default one minute.
     pub window: std::time::Duration,
+    /// The clock the limits read. The system clock; a test passes
+    /// [`crate::middleware::rate_limit::LimiterClock::manual`] to cross a window without waiting.
+    pub clock: crate::middleware::rate_limit::LimiterClock,
 }
 
-/// The decided limit of the held lookup, per credential and minute.
+/// The decided limit of the held lookup, per device or token and minute.
 pub const SESSION_IMPORT_HELD_PER_MINUTE: u32 = 12;
 
-/// The decided limit of the registration, per credential and minute.
+/// The decided limit of the registration, per device or token and minute.
 pub const SESSION_IMPORT_REGISTER_PER_MINUTE: u32 = 120;
+
+/// The decided backstop of the held lookup, per tenant and minute.
+pub const SESSION_IMPORT_HELD_BACKSTOP_PER_MINUTE: u32 = 60;
+
+/// The decided backstop of the registration, per tenant and minute.
+pub const SESSION_IMPORT_REGISTER_BACKSTOP_PER_MINUTE: u32 = 600;
 
 impl Default for SessionImportRateLimitConfig {
     fn default() -> Self {
         Self {
             held_per_window: SESSION_IMPORT_HELD_PER_MINUTE,
             register_per_window: SESSION_IMPORT_REGISTER_PER_MINUTE,
+            held_backstop_per_window: SESSION_IMPORT_HELD_BACKSTOP_PER_MINUTE,
+            register_backstop_per_window: SESSION_IMPORT_REGISTER_BACKSTOP_PER_MINUTE,
             window: std::time::Duration::from_secs(60),
+            clock: crate::middleware::rate_limit::LimiterClock::system(),
         }
     }
 }

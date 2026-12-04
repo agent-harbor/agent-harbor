@@ -3242,23 +3242,35 @@ impl RestClient {
     }
 
     /// [`Self::import_session`], keeping the hub's `Retry-After` of a
-    /// refusal: the server limits registrations per credential and answers
+    /// refusal: the server limits registrations per host and answers
     /// `429` with it (Fleet-Session-Archive.md §3, "Request limits of the
     /// import routes").
+    ///
+    /// The body's `device_id` is also sent in the
+    /// `SESSION_IMPORT_DEVICE_ID_HEADER` (`X-AH-Device-Id`), by which the
+    /// server counts the owner credential's requests per device before it
+    /// reads the body.
     pub async fn import_session_with_retry_after(
         &self,
         body: &SessionImportRequest,
     ) -> Result<SessionImportResponse, crate::herd::HubError> {
-        self.post_with_retry_after("/api/v1/sessions/import", body).await
+        self.post_with_retry_after("/api/v1/sessions/import", body.device_id.as_deref(), body)
+            .await
     }
 
     /// [`Self::session_import_held`], keeping the hub's `Retry-After` of a
-    /// refusal (as [`Self::import_session_with_retry_after`]).
+    /// refusal and naming the body's `device_id` in the device header (as
+    /// [`Self::import_session_with_retry_after`]).
     pub async fn session_import_held_with_retry_after(
         &self,
         body: &ah_rest_api_contract::SessionImportHeldRequest,
     ) -> Result<ah_rest_api_contract::SessionImportHeldResponse, crate::herd::HubError> {
-        self.post_with_retry_after("/api/v1/sessions/import/held", body).await
+        self.post_with_retry_after(
+            "/api/v1/sessions/import/held",
+            body.device_id.as_deref(),
+            body,
+        )
+        .await
     }
 
     /// [`Self::recording_append`] for an imported session: the request names
@@ -3837,11 +3849,14 @@ impl RestClient {
         self.request(Method::POST, path, Some(body)).await
     }
 
-    /// [`Self::post`], keeping the `Retry-After` of a refusal
-    /// ([`crate::herd::retry_after_header`]), which the generic error drops.
+    /// [`Self::post`] of an import route, naming `device_id` (when there is
+    /// one) in `SESSION_IMPORT_DEVICE_ID_HEADER`, and keeping the
+    /// `Retry-After` of a refusal ([`crate::herd::retry_after_header`]),
+    /// which the generic error drops.
     async fn post_with_retry_after<T: DeserializeOwned, B: serde::Serialize>(
         &self,
         path: &str,
+        device_id: Option<&str>,
         body: &B,
     ) -> Result<T, crate::herd::HubError> {
         let unhinted = |error: RestClientError| crate::herd::HubError {
@@ -3849,7 +3864,13 @@ impl RestClient {
             retry_after: None,
         };
         let url = self.base_url.join(path).map_err(|error| unhinted(error.into()))?;
-        let request = self.http_client.post(url).json(body);
+        let mut request = self.http_client.post(url).json(body);
+        if let Some(device_id) = device_id.map(str::trim).filter(|id| !id.is_empty()) {
+            request = request.header(
+                ah_rest_api_contract::SESSION_IMPORT_DEVICE_ID_HEADER,
+                device_id,
+            );
+        }
         let response = self.send_authenticated(request).await.map_err(unhinted)?;
         let retry_after = if response.status().is_success() {
             None

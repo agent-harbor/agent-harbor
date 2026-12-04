@@ -65,7 +65,11 @@
 //!   the import routes", HSS1): an upload of more sessions than a lowered
 //!   limit admits waits out the `429` answers and uploads every session,
 //!   logging each wait; a server that never admits the registration ends the
-//!   session `failed` after the bounded retries, not a hang.
+//!   session `failed` after the bounded retries, not a hang. Two devices
+//!   importing with the same owner key are counted apart, by the
+//!   `X-AH-Device-Id` header the upload sends (through the library entry
+//!   point, which lets one test process act as two devices; the server's
+//!   limiter runs on a manual clock that never moves, so no window frees).
 //!
 //! # Mocks and fault injection
 //!
@@ -117,7 +121,7 @@ use ah_rest_client::{AuthConfig, AuthMethod, RestClient};
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig, ahr_events::events_ahr_path,
     ahr_events::reconstruct_session_events, config::SessionImportRateLimitConfig,
-    dependencies::DefaultServerDependencies,
+    dependencies::DefaultServerDependencies, middleware::rate_limit::LimiterClock,
 };
 use failure_log::FailureLog;
 use reqwest::{Client, StatusCode};
@@ -2019,6 +2023,7 @@ async fn an_upload_over_the_registration_limit_is_paced_not_failed() {
             held_per_window: 12,
             register_per_window: 2,
             window: Duration::from_secs(2),
+            ..SessionImportRateLimitConfig::default()
         },
     )
     .await;
@@ -2080,6 +2085,7 @@ async fn a_server_that_keeps_refusing_ends_the_session_failed_not_hung() {
             held_per_window: 12,
             register_per_window: 0,
             window: Duration::from_secs(1),
+            ..SessionImportRateLimitConfig::default()
         },
     )
     .await;
@@ -2121,5 +2127,119 @@ async fn a_server_that_keeps_refusing_ends_the_session_failed_not_hung() {
     assert!(
         stderr.contains("giving up on this request"),
         "giving up is logged: {stderr}"
+    );
+}
+
+/// Fleet-Session-Archive §3, "Request limits of the import routes" (the
+/// 2026-12-04 decision): two hosts importing with the same owner key are
+/// counted per device, by the `X-AH-Device-Id` header the upload sends with
+/// its body's `device_id`. Against a server that admits three registrations
+/// per device (on a manual clock that never moves, so no window ever frees),
+/// two devices upload three sessions each, at once: both complete with no
+/// `429`, which they could not if they shared one bucket. Afterwards each
+/// device's bucket is full and the unknown device's is untouched, so the
+/// header named each device.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_devices_with_the_owner_key_are_counted_apart() {
+    let clock = LimiterClock::manual();
+    let server = TestServer::start_with(
+        DeploymentMode::SingleUser,
+        SessionImportRateLimitConfig {
+            register_per_window: 3,
+            register_backstop_per_window: 100,
+            clock: clock.clone(),
+            ..SessionImportRateLimitConfig::default()
+        },
+    )
+    .await;
+    let host = Host::new();
+    let devices = [
+        ah_device_id::DeviceId::random().as_str().to_string(),
+        ah_device_id::DeviceId::random().as_str().to_string(),
+    ];
+    let mut uploads = Vec::new();
+    for (index, device_id) in devices.iter().enumerate() {
+        let mut converted = Vec::new();
+        for n in 1..=3 {
+            let path = host.claude(
+                &format!("7{index}7{n}7{index}7{n}-0000-4000-8000-0000000000{index}{n}"),
+                "/home/dev/fsa6",
+                1,
+            );
+            converted.push(convert(&path, SessionFileAgent::ClaudeCode).await);
+        }
+        let client = server.rest_client();
+        let device_id = device_id.clone();
+        uploads.push(tokio::spawn(async move {
+            let mut outcomes = Vec::new();
+            for session in &converted {
+                let mut options = UploadOptions::new(&NoHooks);
+                options.device_id = Some(device_id.clone());
+                outcomes.push(
+                    upload_converted_session(&client, session, &options)
+                        .await
+                        .map(|outcome| outcome.action),
+                );
+            }
+            outcomes
+        }));
+    }
+    let outcomes = tokio::time::timeout(Duration::from_secs(60), async {
+        let mut all = Vec::new();
+        for upload in uploads {
+            all.extend(upload.await.expect("join"));
+        }
+        all
+    })
+    .await
+    .expect("both devices finish without waiting on each other's limit");
+    assert_eq!(outcomes.len(), 6);
+    for outcome in outcomes {
+        assert_eq!(
+            outcome.expect("every session uploads"),
+            SessionImportAction::Created
+        );
+    }
+
+    // Each device's bucket holds its three registrations; the unknown
+    // device's holds none.
+    let register = |device: Option<&str>, native: &str, body_device: &str| {
+        let mut request = server
+            .client
+            .post(format!("{}/api/v1/sessions/import", server.base_url))
+            .header("Authorization", format!("ApiKey {OWNER_KEY}"));
+        if let Some(device) = device {
+            request = request.header("X-AH-Device-Id", device);
+        }
+        request.json(&json!({
+            "agent": "claude-code",
+            "native_session_id": native,
+            "device_id": body_device,
+            "converter_version": 1,
+            "native_len": 1,
+            "native_sha256": "0".repeat(63) + "1",
+        }))
+    };
+    for (index, device_id) in devices.iter().enumerate() {
+        let status = register(Some(device_id), &format!("probe-{index}"), device_id)
+            .send()
+            .await
+            .expect("probe")
+            .status();
+        assert_eq!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "device {index}'s bucket is full: the upload named it"
+        );
+    }
+    let status = register(None, "probe-unknown", &devices[0])
+        .send()
+        .await
+        .expect("probe")
+        .status();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the unknown device's bucket is untouched: every upload named its device"
     );
 }

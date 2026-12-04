@@ -1,54 +1,66 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Per-credential request limits of the two session-import routes
+//! Per-host request limits of the two session-import routes
 //! (`specs/Fleet-Session-Archive.md` §3, "Request limits of the import
-//! routes"; decided by agent-upgrades on 2026-12-03, the operator may
-//! overrule):
+//! routes"; decided by agent-upgrades on 2026-12-03 and 2026-12-04, the
+//! operator may overrule):
 //!
-//! | Route                                | Limit per credential   |
-//! | ------------------------------------ | ---------------------- |
-//! | `POST /api/v1/sessions/import/held`  | 12 requests a minute   |
-//! | `POST /api/v1/sessions/import`       | 120 requests a minute  |
+//! | Route                                | Per device or token | Backstop per tenant |
+//! | ------------------------------------ | ------------------- | ------------------- |
+//! | `POST /api/v1/sessions/import/held`  | 12 a minute         | 60 a minute         |
+//! | `POST /api/v1/sessions/import`       | 120 a minute        | 600 a minute        |
 //!
-//! A request over its limit is answered `429` with `Retry-After` (whole
-//! seconds until a slot frees) before its body is read or the database is
-//! touched. The hub is CPU-bound, so a host that loops must not be able to
-//! cost it more; the server-wide limiter ([`super::rate_limit`]) counts only
-//! requests carrying `X-Forwarded-For`, so it does not see a fleet host that
-//! calls the hub directly. The recording `append` and `finalize` routes are
-//! not limited: the decision covers only these two routes, and an append's
-//! cost is its frames and one small row (§3 "Limits on the server").
+//! A request over a limit is answered `429` with `Retry-After` (whole seconds
+//! until a slot frees) before its body is read or the database is touched.
+//! The hub is CPU-bound, so a host that loops must not be able to cost it
+//! more; the server-wide limiter ([`super::rate_limit`]) counts only requests
+//! carrying `X-Forwarded-For`, so it does not see a fleet host that calls the
+//! hub directly. The recording `append` and `finalize` routes are not
+//! limited: the decision covers only these two routes, and an append's cost
+//! is its frames and one small row (§3 "Limits on the server").
 //!
-//! # The credential a request is counted under ([`credential_key`])
+//! # The buckets a request counts in ([`request_buckets`])
 //!
-//! * A recording-upload token (`Authorization: AhRecordingToken`, the
-//!   `session_import` scope or any other): `token:<org_id>:<executor_id>`,
-//!   the executor the token was issued to, in its organization. A host that
-//!   asks its enrollment daemon for a new token stays in the same bucket.
+//! Each route has buckets of its own, so a host's lookups never use up its
+//! registrations.
+//!
+//! * A recording-upload token (`Authorization: AhRecordingToken`):
+//!   `token:<org_id>:<executor_id>`, the executor the token was issued to, in
+//!   its organization, at the per-device limit. A new token of the same
+//!   executor is the same bucket. Tokens are not counted in the backstop: an
+//!   executor is a host the server enrolled, which the caller cannot choose,
+//!   and counting them there would make the backstop a fleet-wide limit again
+//!   once the hosts import with their enrollments' tokens.
 //! * Any other credential (an API key, a user's JWT, a WebUI session, an SDK
-//!   token, or none on a server with no authentication):
-//!   `tenant:<org_id>`, one bucket per tenant. On a single-user server, the
-//!   only kind that accepts these, every such credential acts for the one
-//!   deployment owner; the user they name may be the cooperative `X-User-Id`
-//!   header, and the `device_id` in the body is the caller's choice, so
-//!   nothing narrower than the tenant is something a caller cannot change.
-//!   Switching `device_id` or `X-User-Id` therefore never yields a new
-//!   bucket. A multi-tenant server refuses these credentials on both routes
-//!   (`403`, after this check).
+//!   token, or none on a server with no authentication), which only a
+//!   single-user server accepts on these routes: the device its
+//!   `X-AH-Device-Id` header names ([`SESSION_IMPORT_DEVICE_ID_HEADER`]),
+//!   `device:<org_id>:<device_id>`, at the per-device limit, and the tenant's
+//!   backstop, `backstop:<org_id>`. Without the header, the tenant's unknown
+//!   device, `device:<org_id>:-`, at the per-device limit, and the backstop.
+//!   A header that is not a device id is refused with `400` before any
+//!   bucket counts it ([`device_bucket`]). The fleet hosts import with one
+//!   shared owner key, so a tenant bucket would have been one limit for the
+//!   whole fleet. The header is trusted: it protects the hub from one host's
+//!   buggy loop, not from a hostile host, which the backstop still bounds; a
+//!   single-user server's hosts are the operator's own. A multi-tenant server
+//!   refuses these credentials (`403`, after this check).
 //!
-//! The counting is [`SlidingWindowLimiter`], in process, so it is the same on
-//! SQLite and PostgreSQL deployments, and bounded to
-//! [`SESSION_IMPORT_RATE_LIMIT_MAX_KEYS`] keys. Each route counts in its own
-//! buckets, so a host's lookups never use up its registrations.
+//! A request is admitted only when all its buckets admit it, and is then
+//! counted in all of them; a refused one is counted in none
+//! ([`SlidingWindowLimiter::check_all_at`]). The counting is in process, so it
+//! is the same on SQLite and PostgreSQL deployments, and bounded to
+//! [`SESSION_IMPORT_RATE_LIMIT_MAX_KEYS`] keys, backstops included.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use ah_local_db::TenantContext;
+use ah_rest_api_contract::SESSION_IMPORT_DEVICE_ID_HEADER;
 use axum::{
     extract::{Request, State},
-    http::{HeaderValue, header},
+    http::{HeaderMap, HeaderValue, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -58,10 +70,14 @@ use crate::config::SessionImportRateLimitConfig;
 use crate::error::ServerError;
 use crate::recording_upload_auth::RecordingUploadAuthorization;
 
-/// The most credentials (keys, over both routes) the limiter keeps. A key
-/// holds at most its route's limit of request times (120 at the default), so
-/// the limiter stays within about 8 MiB.
+/// The most buckets (over both routes, backstops included) the limiter
+/// keeps. A per-device bucket holds at most 120 request times and a
+/// single-user server has one backstop per route, so the limiter stays
+/// within about 8 MiB.
 pub const SESSION_IMPORT_RATE_LIMIT_MAX_KEYS: usize = 4096;
+
+/// The device part of the bucket of a request without the device header.
+const UNKNOWN_DEVICE: &str = "-";
 
 /// One of the two limited routes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,7 +98,21 @@ impl SessionImportRoute {
     }
 }
 
-/// The per-credential counting of both routes, shared by their layers.
+/// Who a request is counted for (module documentation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportCaller {
+    /// A recording-upload token's executor, in its organization: its own
+    /// bucket only.
+    Token { org_id: String, executor_id: String },
+    /// Any other credential: the named device (or the unknown device, `None`)
+    /// in the tenant, and the tenant's backstop.
+    Device {
+        org_id: String,
+        device_id: Option<String>,
+    },
+}
+
+/// The per-host counting of both routes, shared by their layers.
 #[derive(Debug)]
 pub struct SessionImportRateLimiter {
     config: SessionImportRateLimitConfig,
@@ -90,7 +120,7 @@ pub struct SessionImportRateLimiter {
 }
 
 impl SessionImportRateLimiter {
-    /// A limiter with `config`'s limits and window.
+    /// A limiter with `config`'s limits, window and clock.
     pub fn new(config: SessionImportRateLimitConfig) -> Self {
         Self {
             windows: SlidingWindowLimiter::new(config.window, SESSION_IMPORT_RATE_LIMIT_MAX_KEYS),
@@ -98,7 +128,7 @@ impl SessionImportRateLimiter {
         }
     }
 
-    /// The requests per window one credential may make on `route`.
+    /// The requests per window one device or token may make on `route`.
     pub fn limit(&self, route: SessionImportRoute) -> u32 {
         match route {
             SessionImportRoute::Held => self.config.held_per_window,
@@ -106,11 +136,51 @@ impl SessionImportRateLimiter {
         }
     }
 
-    /// Admit a request of `credential` (a [`credential_key`]) on `route`, or
-    /// refuse it with the wait until a slot of its window frees.
-    pub fn check(&self, route: SessionImportRoute, credential: &str) -> Result<(), Duration> {
-        let key = format!("{}:{credential}", route.name());
-        self.windows.check(&key, self.limit(route))
+    /// The requests per window all of a tenant's devices may make together
+    /// on `route`.
+    pub fn backstop(&self, route: SessionImportRoute) -> u32 {
+        match route {
+            SessionImportRoute::Held => self.config.held_backstop_per_window,
+            SessionImportRoute::Register => self.config.register_backstop_per_window,
+        }
+    }
+
+    /// The buckets (key and limit) a request of `caller` on `route` counts
+    /// in.
+    pub fn request_buckets(
+        &self,
+        route: SessionImportRoute,
+        caller: &ImportCaller,
+    ) -> Vec<(String, u32)> {
+        let prefix = route.name();
+        match caller {
+            ImportCaller::Token {
+                org_id,
+                executor_id,
+            } => vec![(
+                format!("{prefix}:token:{org_id}:{executor_id}"),
+                self.limit(route),
+            )],
+            ImportCaller::Device { org_id, device_id } => {
+                let device = device_id.as_deref().unwrap_or(UNKNOWN_DEVICE);
+                vec![
+                    (
+                        format!("{prefix}:device:{org_id}:{device}"),
+                        self.limit(route),
+                    ),
+                    (format!("{prefix}:backstop:{org_id}"), self.backstop(route)),
+                ]
+            }
+        }
+    }
+
+    /// Admit a request of `caller` on `route` at the configured clock's
+    /// time, or refuse it with the wait until all its buckets have a slot.
+    pub fn check(&self, route: SessionImportRoute, caller: &ImportCaller) -> Result<(), Duration> {
+        let buckets = self.request_buckets(route, caller);
+        let buckets: Vec<(&str, u32)> =
+            buckets.iter().map(|(key, limit)| (key.as_str(), *limit)).collect();
+        self.windows.check_all_at(&buckets, self.config.clock.now())
     }
 
     /// How many buckets the limiter holds (both routes).
@@ -126,21 +196,52 @@ pub struct SessionImportRouteLimit {
     pub route: SessionImportRoute,
 }
 
-/// The bucket a request to an import route is counted in (module
-/// documentation). Read from the extensions the tenant middleware set, so it
-/// runs after authentication and never reads the body.
-pub fn credential_key(request: &Request) -> String {
+/// The device a request names in [`SESSION_IMPORT_DEVICE_ID_HEADER`]:
+/// `Ok(None)` without the header, `Ok(Some(id))` for a device id (64
+/// lowercase hex digits, as the body's `device_id` must be;
+/// [`ah_device_id::DeviceId::parse`]), and `Err` for a header that is present
+/// and not a device id (empty, not text, another length or character), which
+/// the layer refuses with `400`.
+pub fn device_bucket(headers: &HeaderMap) -> Result<Option<String>, ServerError> {
+    let Some(value) = headers.get(SESSION_IMPORT_DEVICE_ID_HEADER) else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .ok()
+        .and_then(|text| ah_device_id::DeviceId::parse(text).ok())
+        .map(|device| Some(device.as_str().to_string()))
+        .ok_or_else(|| {
+            ServerError::BadRequest(
+                "the X-AH-Device-Id header must name the calling machine's device id \
+                 (64 lowercase hexadecimal digits), or be left out"
+                    .to_string(),
+            )
+        })
+}
+
+/// Who `request` is counted for (module documentation). Read from the
+/// extensions the tenant middleware set and the device header, so it runs
+/// after authentication and never reads the body.
+pub fn request_caller(request: &Request) -> Result<ImportCaller, ServerError> {
     if let Some(RecordingUploadAuthorization(claims)) =
         request.extensions().get::<RecordingUploadAuthorization>()
     {
-        return format!("token:{}:{}", claims.org_id, claims.executor_id);
+        return Ok(ImportCaller::Token {
+            org_id: claims.org_id.clone(),
+            executor_id: claims.executor_id.clone(),
+        });
     }
-    match request.extensions().get::<TenantContext>() {
-        Some(tenant) => format!("tenant:{}", tenant.org_id()),
+    let org_id = match request.extensions().get::<TenantContext>() {
+        Some(tenant) => tenant.org_id().as_str().to_string(),
         // The tenant middleware sets a context on every request it admits;
-        // without one, every such request shares one bucket.
-        None => "tenant:-".to_string(),
-    }
+        // without one, every such request shares one tenant.
+        None => "-".to_string(),
+    };
+    Ok(ImportCaller::Device {
+        org_id,
+        device_id: device_bucket(request.headers())?,
+    })
 }
 
 /// `Retry-After` in whole seconds: rounded up, and at least one, so a client
@@ -150,54 +251,79 @@ fn retry_after_secs(wait: Duration) -> u64 {
     secs.max(1)
 }
 
-/// The route layer: count the request under its credential and answer `429`
-/// with `Retry-After` when the credential is over the route's limit, before
-/// the handler reads the body or the database.
+/// The route layer: count the request in its buckets and answer `429` with
+/// `Retry-After` when one is over its limit (or `400` for a malformed device
+/// header), before the handler reads the body or the database.
 pub async fn session_import_rate_limit(
     State(limit): State<SessionImportRouteLimit>,
     request: Request,
     next: Next,
 ) -> Response {
-    let credential = credential_key(&request);
-    match limit.limiter.check(limit.route, &credential) {
-        Ok(()) => next.run(request).await,
-        Err(wait) => {
-            let secs = retry_after_secs(wait);
-            let per = limit.limiter.config.window.as_secs();
-            let allowed = limit.limiter.limit(limit.route);
-            tracing::info!(
-                event = "session_import_rate_limited",
-                route = limit.route.name(),
-                credential = %credential,
-                limit = allowed,
-                window_secs = per,
-                retry_after_secs = secs,
-                "refused an import request over its credential's limit"
-            );
-            let mut response = ServerError::TooManyRequests(format!(
-                "the {} limit is {allowed} requests per {per} s per credential; retry after {secs} s",
-                limit.route.name()
-            ))
-            .into_response();
-            response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(secs));
-            response
-        }
-    }
+    let caller = match request_caller(&request) {
+        Ok(caller) => caller,
+        Err(error) => return error.into_response(),
+    };
+    let Err(wait) = limit.limiter.check(limit.route, &caller) else {
+        return next.run(request).await;
+    };
+    let limiter = &limit.limiter;
+    let route = limit.route;
+    let secs = retry_after_secs(wait);
+    let per = limiter.config.window.as_secs();
+    let allowed = limiter.limit(route);
+    let (whose, buckets) = match &caller {
+        ImportCaller::Token { .. } => ("token".to_string(), String::new()),
+        ImportCaller::Device { device_id, .. } => (
+            match device_id {
+                Some(_) => "device".to_string(),
+                None => "device (none named: the unknown device)".to_string(),
+            },
+            format!(", and {} for all devices together", limiter.backstop(route)),
+        ),
+    };
+    tracing::info!(
+        event = "session_import_rate_limited",
+        route = route.name(),
+        buckets = ?limiter.request_buckets(route, &caller),
+        window_secs = per,
+        retry_after_secs = secs,
+        "refused an import request over a limit"
+    );
+    let mut response = ServerError::TooManyRequests(format!(
+        "the {} limit is {allowed} requests per {per} s per {whose}{buckets}; retry after {secs} s",
+        route.name()
+    ))
+    .into_response();
+    response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(secs));
+    response
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::middleware::rate_limit::LimiterClock;
+
+    fn device(id: Option<&str>) -> ImportCaller {
+        ImportCaller::Device {
+            org_id: "o".to_string(),
+            device_id: id.map(str::to_string),
+        }
+    }
 
     #[test]
     fn the_defaults_are_the_decided_limits() {
         let config = SessionImportRateLimitConfig::default();
         assert_eq!(config.held_per_window, 12);
         assert_eq!(config.register_per_window, 120);
+        assert_eq!(config.held_backstop_per_window, 60);
+        assert_eq!(config.register_backstop_per_window, 600);
         assert_eq!(config.window, Duration::from_secs(60));
+        assert_eq!(config.clock, LimiterClock::system());
         let limiter = SessionImportRateLimiter::new(config);
         assert_eq!(limiter.limit(SessionImportRoute::Held), 12);
         assert_eq!(limiter.limit(SessionImportRoute::Register), 120);
+        assert_eq!(limiter.backstop(SessionImportRoute::Held), 60);
+        assert_eq!(limiter.backstop(SessionImportRoute::Register), 600);
     }
 
     #[test]
@@ -205,15 +331,56 @@ mod tests {
         let limiter = SessionImportRateLimiter::new(SessionImportRateLimitConfig {
             held_per_window: 1,
             register_per_window: 1,
-            window: Duration::from_secs(60),
+            ..SessionImportRateLimitConfig::default()
         });
-        assert_eq!(limiter.check(SessionImportRoute::Held, "token:o:x"), Ok(()));
-        assert!(limiter.check(SessionImportRoute::Held, "token:o:x").is_err());
+        let token = ImportCaller::Token {
+            org_id: "o".to_string(),
+            executor_id: "x".to_string(),
+        };
+        assert_eq!(limiter.check(SessionImportRoute::Held, &token), Ok(()));
+        assert!(limiter.check(SessionImportRoute::Held, &token).is_err());
+        assert_eq!(limiter.check(SessionImportRoute::Register, &token), Ok(()));
+        assert_eq!(limiter.key_count(), 2, "a token has no backstop bucket");
         assert_eq!(
-            limiter.check(SessionImportRoute::Register, "token:o:x"),
+            limiter.check(SessionImportRoute::Register, &device(None)),
             Ok(())
         );
-        assert_eq!(limiter.key_count(), 2);
+        assert_eq!(limiter.key_count(), 4, "a device and its backstop");
+    }
+
+    #[test]
+    fn the_device_header_is_validated() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(device_bucket(&headers).ok(), Some(None), "absent: unknown");
+        let id = ah_device_id::DeviceId::random();
+        headers.insert(
+            SESSION_IMPORT_DEVICE_ID_HEADER,
+            HeaderValue::from_str(&format!(" {} ", id.as_str())).expect("header"),
+        );
+        assert_eq!(
+            device_bucket(&headers).ok(),
+            Some(Some(id.as_str().to_string()))
+        );
+        for bad in [
+            "",
+            "not-a-device",
+            &id.as_str().to_uppercase(),
+            &id.as_str()[1..],
+        ] {
+            headers.insert(
+                SESSION_IMPORT_DEVICE_ID_HEADER,
+                HeaderValue::from_str(bad).expect("header"),
+            );
+            assert!(device_bucket(&headers).is_err(), "{bad:?} is refused");
+        }
+        headers.insert(
+            SESSION_IMPORT_DEVICE_ID_HEADER,
+            HeaderValue::from_bytes(&[0xff; 64]).expect("opaque header"),
+        );
+        assert!(
+            device_bucket(&headers).is_err(),
+            "a header that is not text"
+        );
     }
 
     #[test]

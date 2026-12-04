@@ -1,49 +1,61 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The per-credential request limits of the two session-import routes
+//! The per-host request limits of the two session-import routes
 //! (`specs/Fleet-Session-Archive.md` §3, "Request limits of the import
 //! routes"; Hub-Synced-Session-Search HSS1): 12 held lookups and 120
-//! registrations a minute per credential, `429` with `Retry-After` past
-//! that, checked before the body or the database is read.
+//! registrations a minute per device or per `session_import` token, a
+//! tenant-wide backstop of 60 and 600 for the owner credential's devices
+//! together, `429` with `Retry-After` past either, checked before the body or
+//! the database is read.
 //!
-//! * `held_lookup_admits_twelve_a_minute_per_token`: at the default limits,
-//!   one `session_import` token's 13th lookup in a minute is `429` with a
-//!   `Retry-After` within the minute; another token, and the owner's API key
-//!   (the tenant's bucket), are not affected. The defaults themselves are 12
-//!   and 120.
+//! * `held_lookup_admits_twelve_a_minute_per_token`: at the default limits
+//!   (asserted: 12, 120, 60 and 600 a minute), one token's 13th lookup in a
+//!   minute is `429` with a `Retry-After` within the minute, and so is a new
+//!   token of the same executor; another token, and the owner's key, are not
+//!   affected.
 //! * `registration_admits_120_a_minute_per_credential`: at the default
-//!   limits, the 121st registration of one credential in a minute is `429`.
-//!   The 120 it admits are malformed (`400`): a request is counted whatever
-//!   its answer, so the limit is reached without 120 real imports.
-//! * `over_limit_requests_do_no_database_work_and_the_window_recovers`: on a
-//!   server whose limits are lowered to a 2-second window, an over-limit
-//!   registration with a malformed body is `429`, not `400` (the handler
-//!   never ran), and an over-limit valid one creates no session (a later
-//!   lookup does not hold it); a caller authenticated with the owner's key
-//!   cannot escape its bucket by changing `device_id` or `X-User-Id`; and
-//!   after the `Retry-After`, both routes admit the token again.
+//!   limits, a token's 121st registration in a minute is `429`. The 120 it
+//!   admits are malformed (`400`): a request is counted whatever its answer.
+//! * `over_limit_requests_do_no_database_work_and_the_window_recovers`: an
+//!   over-limit registration with a malformed body is `429`, not `400` (the
+//!   handler never ran), and a valid one creates no session; tokens are not
+//!   counted in the owner's backstop; once the clock passes the window, both
+//!   routes admit the token again.
+//! * `owner_devices_have_their_own_buckets_under_a_tenant_backstop`: with the
+//!   owner's key, each `X-AH-Device-Id` device has its own limit, one device
+//!   being limited does not limit another, the backstop limits the sum
+//!   across devices, and neither the body's `device_id` nor `X-User-Id`
+//!   changes the bucket.
+//! * `a_request_without_the_device_header_is_the_unknown_device_and_a_malformed_one_is_refused`:
+//!   without the header, requests share the unknown device's bucket whatever
+//!   their body says; a header that is not a device id is `400`, counted
+//!   nowhere; a token's request ignores the header.
 //!
-//! The limiter's memory bound is a unit test of `SlidingWindowLimiter`
-//! (`sliding_window_memory_is_bounded_by_its_key_bound` in
-//! `src/middleware/rate_limit.rs`).
+//! The limiter's memory bound, the two-bucket admission and the clock are
+//! unit tests of `SlidingWindowLimiter` and `LimiterClock`
+//! (`src/middleware/rate_limit.rs`).
 //!
 //! # Mocks
 //!
 //! None. A real `ah-rest-server` over HTTP on a real SQLite database and
 //! recordings directory; tokens are minted with the server's own signer, as
-//! `session_import_api.rs` and `session_import_held_api.rs` do. The only
-//! departure from a production server is the lowered limits of the recovery
-//! test (`ServerConfig::session_import_rate_limit`), so it waits two seconds
-//! instead of a minute.
+//! `session_import_api.rs` and `session_import_held_api.rs` do. Two
+//! departures from a production server: lowered limits
+//! (`ServerConfig::session_import_rate_limit`), so a test reaches them in a
+//! few requests, and a manual limiter clock (`LimiterClock::manual`), which a
+//! test moves past the window instead of sleeping, so no assertion depends on
+//! how fast a loaded host answers.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use ah_local_db::Database;
+use ah_rest_api_contract::SESSION_IMPORT_DEVICE_ID_HEADER;
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig,
     config::SessionImportRateLimitConfig,
     dependencies::DefaultServerDependencies,
+    middleware::rate_limit::LimiterClock,
     recording_upload_auth::{
         RECORDING_UPLOAD_TOKEN_TTL, RecordingUploadTokens, SessionImportGrant,
     },
@@ -58,6 +70,8 @@ const TEST_JWT_SECRET: &str = "import-limit-test-secret-do-not-use-in-production
 const OWNER_KEY: &str = "import-limit-owner-api-key";
 const HELD: &str = "/api/v1/sessions/import/held";
 const REGISTER: &str = "/api/v1/sessions/import";
+/// Past one default window: the limiter's clock is moved by this to recover.
+const PAST_THE_WINDOW: Duration = Duration::from_secs(61);
 
 // =============================================================================
 // Harness
@@ -137,27 +151,59 @@ async fn spawn_server(limits: SessionImportRateLimitConfig) -> Harness {
 /// The credential a request carries.
 #[derive(Clone)]
 enum Auth {
-    /// The owner's API key, with an optional cooperative `X-User-Id`.
-    ApiKey(Option<&'static str>),
-    /// A recording-upload token.
-    Token(String),
+    /// The owner's API key, with an optional `X-AH-Device-Id` (sent as is, so
+    /// a test can send a malformed one) and an optional cooperative
+    /// `X-User-Id`.
+    Owner {
+        device: Option<String>,
+        user: Option<&'static str>,
+    },
+    /// A recording-upload token, with an optional device header.
+    Token(String, Option<String>),
 }
 
 impl Auth {
-    fn apply(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match self {
-            Auth::ApiKey(user) => {
-                let request = request.header("Authorization", format!("ApiKey {OWNER_KEY}"));
-                match user {
-                    Some(user) => request.header("X-User-Id", *user),
-                    None => request,
-                }
-            }
-            Auth::Token(token) => {
-                request.header("Authorization", format!("AhRecordingToken {token}"))
-            }
+    /// The owner's key naming `device` in the device header.
+    fn device(device: &str) -> Self {
+        Auth::Owner {
+            device: Some(device.to_string()),
+            user: None,
         }
     }
+
+    /// The owner's key without the device header.
+    fn no_device() -> Self {
+        Auth::Owner {
+            device: None,
+            user: None,
+        }
+    }
+
+    fn apply(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let (request, device) = match self {
+            Auth::Owner { device, user } => {
+                let request = request.header("Authorization", format!("ApiKey {OWNER_KEY}"));
+                let request = match user {
+                    Some(user) => request.header("X-User-Id", *user),
+                    None => request,
+                };
+                (request, device)
+            }
+            Auth::Token(token, device) => (
+                request.header("Authorization", format!("AhRecordingToken {token}")),
+                device,
+            ),
+        };
+        match device {
+            Some(device) => request.header(SESSION_IMPORT_DEVICE_ID_HEADER, device.as_str()),
+            None => request,
+        }
+    }
+}
+
+/// A fresh device id.
+fn new_device() -> String {
+    ah_device_id::DeviceId::random().as_str().to_string()
 }
 
 /// A `session_import` token of `executor_id` in tenant zero, minted with the
@@ -175,6 +221,7 @@ fn import_token(executor_id: &str) -> Auth {
                 RECORDING_UPLOAD_TOKEN_TTL,
             )
             .expect("mint"),
+        None,
     )
 }
 
@@ -236,20 +283,40 @@ async fn send(
     (status, retry_after, answer)
 }
 
-/// Assert a `429` with a `Retry-After` of 1 to `window_secs` seconds, and
-/// return it.
+/// Assert `200`.
+fn assert_admitted((status, _, answer): (StatusCode, Option<u64>, Value), what: &str) {
+    assert_eq!(status, StatusCode::OK, "{what}: {answer}");
+}
+
+/// Assert a `429` with a `Retry-After` of 1 to 60 seconds, and return it.
 fn assert_limited(
     (status, retry_after, answer): (StatusCode, Option<u64>, Value),
-    window_secs: u64,
     what: &str,
 ) -> u64 {
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{what}: {answer}");
     let retry_after = retry_after.unwrap_or_else(|| panic!("{what}: no Retry-After"));
     assert!(
-        (1..=window_secs).contains(&retry_after),
-        "{what}: Retry-After {retry_after} is not within the {window_secs}-second window"
+        (1..=60).contains(&retry_after),
+        "{what}: Retry-After {retry_after} is not within the minute"
     );
     retry_after
+}
+
+/// Lowered limits on a manual clock: 3 registrations and 2 lookups per
+/// device or token, and backstops of `register_backstop` and `held_backstop`.
+fn lowered(
+    clock: &LimiterClock,
+    register_backstop: u32,
+    held_backstop: u32,
+) -> SessionImportRateLimitConfig {
+    SessionImportRateLimitConfig {
+        register_per_window: 3,
+        held_per_window: 2,
+        register_backstop_per_window: register_backstop,
+        held_backstop_per_window: held_backstop,
+        clock: clock.clone(),
+        ..SessionImportRateLimitConfig::default()
+    }
 }
 
 // =============================================================================
@@ -264,6 +331,14 @@ async fn held_lookup_admits_twelve_a_minute_per_token() {
         defaults.register_per_window, 120,
         "the decided registration limit"
     );
+    assert_eq!(
+        defaults.held_backstop_per_window, 60,
+        "the decided held backstop"
+    );
+    assert_eq!(
+        defaults.register_backstop_per_window, 600,
+        "the decided registration backstop"
+    );
     assert_eq!(defaults.window, Duration::from_secs(60), "a minute");
     let h = spawn_server(defaults).await;
     let host_a = import_token("limit-executor-a");
@@ -275,11 +350,11 @@ async fn held_lookup_admits_twelve_a_minute_per_token() {
     }
     let refused = send(&h, &host_a, HELD, Ok(&lookup(&["k"], None))).await;
     assert!(
-        refused.2.to_string().contains("12 requests per 60 s"),
+        refused.2.to_string().contains("12 requests per 60 s per token"),
         "the refusal names the limit: {}",
         refused.2
     );
-    assert_limited(refused, 60, "the 13th lookup in a minute");
+    assert_limited(refused, "the 13th lookup in a minute");
     // A token of the same executor, minted again, is the same bucket.
     assert_limited(
         send(
@@ -289,27 +364,28 @@ async fn held_lookup_admits_twelve_a_minute_per_token() {
             Ok(&lookup(&["k"], None)),
         )
         .await,
-        60,
         "a new token of the same executor",
     );
     // Another executor's token, and the owner's key, have buckets of their own.
-    let (status, _, answer) = send(&h, &host_b, HELD, Ok(&lookup(&["k"], None))).await;
-    assert_eq!(status, StatusCode::OK, "another token: {answer}");
-    let device = ah_device_id::DeviceId::random();
-    let (status, _, answer) = send(
-        &h,
-        &Auth::ApiKey(None),
-        HELD,
-        Ok(&lookup(&["k"], Some(device.as_str()))),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "the owner's key: {answer}");
+    assert_admitted(
+        send(&h, &host_b, HELD, Ok(&lookup(&["k"], None))).await,
+        "another token",
+    );
+    let device = new_device();
+    assert_admitted(
+        send(
+            &h,
+            &Auth::device(&device),
+            HELD,
+            Ok(&lookup(&["k"], Some(&device))),
+        )
+        .await,
+        "the owner's key",
+    );
     // The registration counts in its own buckets.
-    let (status, _, answer) = send(&h, &host_a, REGISTER, Ok(&registration("a-1", None))).await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "the token still registers: {answer}"
+    assert_admitted(
+        send(&h, &host_a, REGISTER, Ok(&registration("a-1", None))).await,
+        "the token still registers",
     );
 }
 
@@ -327,103 +403,95 @@ async fn registration_admits_120_a_minute_per_credential() {
     }
     assert_limited(
         send(&h, &host, REGISTER, Ok(&registration("r-121", None))).await,
-        60,
         "the 121st registration in a minute",
     );
-    let (status, _, answer) = send(
-        &h,
-        &import_token("limit-executor-other"),
-        REGISTER,
-        Ok(&registration("other-1", None)),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "another token: {answer}");
+    assert_admitted(
+        send(
+            &h,
+            &import_token("limit-executor-other"),
+            REGISTER,
+            Ok(&registration("other-1", None)),
+        )
+        .await,
+        "another token",
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn over_limit_requests_do_no_database_work_and_the_window_recovers() {
-    let h = spawn_server(SessionImportRateLimitConfig {
-        held_per_window: 2,
-        register_per_window: 3,
-        window: Duration::from_secs(2),
-    })
-    .await;
+    let clock = LimiterClock::manual();
+    // A backstop of 2: the tokens' six registrations below would exceed it
+    // if tokens counted in it.
+    let h = spawn_server(lowered(&clock, 2, 2)).await;
     let host = import_token("limit-executor-w");
     let other = import_token("limit-executor-x");
 
     for n in 1..=3 {
-        let native = format!("w-{n}");
-        let (status, _, answer) = send(&h, &host, REGISTER, Ok(&registration(&native, None))).await;
-        assert_eq!(status, StatusCode::OK, "registration {n} of 3: {answer}");
+        assert_admitted(
+            send(
+                &h,
+                &host,
+                REGISTER,
+                Ok(&registration(&format!("w-{n}"), None)),
+            )
+            .await,
+            &format!("registration {n} of 3"),
+        );
     }
     // Over the limit, a malformed body is not even parsed: `429`, not `400`.
     assert_limited(
         send(&h, &host, REGISTER, Err("{ not json")).await,
-        2,
         "an over-limit malformed registration",
     );
     // A valid over-limit registration writes nothing.
     assert_limited(
         send(&h, &host, REGISTER, Ok(&registration("w-refused", None))).await,
-        2,
         "an over-limit registration",
     );
     // Another token is not affected.
-    let (status, _, answer) = send(&h, &other, REGISTER, Ok(&registration("x-1", None))).await;
-    assert_eq!(status, StatusCode::OK, "another token: {answer}");
-
-    // The owner's key: one bucket for the tenant, whatever the device id or
-    // the cooperative user id says.
     for n in 1..=3 {
-        let device = ah_device_id::DeviceId::random();
-        let (status, _, answer) = send(
-            &h,
-            &Auth::ApiKey(None),
-            REGISTER,
-            Ok(&registration(&format!("key-{n}"), Some(device.as_str()))),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "key registration {n}: {answer}");
+        assert_admitted(
+            send(
+                &h,
+                &other,
+                REGISTER,
+                Ok(&registration(&format!("x-{n}"), None)),
+            )
+            .await,
+            &format!("another token's registration {n}"),
+        );
     }
-    let fresh_device = ah_device_id::DeviceId::random();
-    assert_limited(
-        send(
-            &h,
-            &Auth::ApiKey(None),
-            REGISTER,
-            Ok(&registration("key-4", Some(fresh_device.as_str()))),
-        )
-        .await,
-        2,
-        "another device id under the same key",
-    );
-    assert_limited(
-        send(
-            &h,
-            &Auth::ApiKey(Some("someone-else")),
-            REGISTER,
-            Ok(&registration("key-5", Some(fresh_device.as_str()))),
-        )
-        .await,
-        2,
-        "another X-User-Id under the same key",
-    );
+    // Tokens are not counted in the owner's backstop: after six token
+    // registrations, the owner's devices still have the whole backstop.
+    let device = new_device();
+    for n in 1..=2 {
+        assert_admitted(
+            send(
+                &h,
+                &Auth::device(&device),
+                REGISTER,
+                Ok(&registration(&format!("owner-{n}"), Some(&device))),
+            )
+            .await,
+            &format!("the owner's registration {n} after the tokens'"),
+        );
+    }
 
     // The held lookup: two admitted, the third refused.
     for n in 1..=2 {
-        let (status, _, answer) = send(&h, &host, HELD, Ok(&lookup(&["w-1"], None))).await;
-        assert_eq!(status, StatusCode::OK, "lookup {n} of 2: {answer}");
+        assert_admitted(
+            send(&h, &host, HELD, Ok(&lookup(&["w-1"], None))).await,
+            &format!("lookup {n} of 2"),
+        );
     }
-    let wait = assert_limited(
+    assert_limited(
         send(&h, &host, HELD, Ok(&lookup(&["w-1"], None))).await,
-        2,
         "the third lookup",
     );
 
-    // After the Retry-After (both routes' windows started before it), the
-    // token is admitted again on both routes, and the refused registration
-    // left nothing behind.
-    tokio::time::sleep(Duration::from_secs(wait) + Duration::from_millis(100)).await;
+    // Past the window, the token is admitted again on both routes, and the
+    // refused registration left nothing behind.
+    clock.advance(PAST_THE_WINDOW);
     let (status, _, answer) = send(&h, &host, HELD, Ok(&lookup(&["w-1", "w-refused"], None))).await;
     assert_eq!(status, StatusCode::OK, "the window recovered: {answer}");
     assert_eq!(answer["sessions"][0]["held"], true, "{answer}");
@@ -431,6 +499,257 @@ async fn over_limit_requests_do_no_database_work_and_the_window_recovers() {
         answer["sessions"][1]["held"], false,
         "the refused registration created nothing: {answer}"
     );
-    let (status, _, answer) = send(&h, &host, REGISTER, Ok(&registration("w-4", None))).await;
-    assert_eq!(status, StatusCode::OK, "registration recovered: {answer}");
+    assert_admitted(
+        send(&h, &host, REGISTER, Ok(&registration("w-4", None))).await,
+        "registration recovered",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn owner_devices_have_their_own_buckets_under_a_tenant_backstop() {
+    let clock = LimiterClock::manual();
+    // 3 registrations and 2 lookups per device; 5 and 3 for all together.
+    let h = spawn_server(lowered(&clock, 5, 3)).await;
+    let (a, b, c) = (new_device(), new_device(), new_device());
+
+    // Device a: three registrations, then refused.
+    for n in 1..=3 {
+        assert_admitted(
+            send(
+                &h,
+                &Auth::device(&a),
+                REGISTER,
+                Ok(&registration(&format!("a-{n}"), Some(&a))),
+            )
+            .await,
+            &format!("device a's registration {n}"),
+        );
+    }
+    let refused = send(
+        &h,
+        &Auth::device(&a),
+        REGISTER,
+        Ok(&registration("a-4", Some(&a))),
+    )
+    .await;
+    assert!(
+        refused
+            .2
+            .to_string()
+            .contains("3 requests per 60 s per device, and 5 for all devices together"),
+        "the refusal names both limits: {}",
+        refused.2
+    );
+    assert_limited(refused, "device a's fourth registration");
+    // Neither the body's device id nor X-User-Id moves a request out of
+    // device a's bucket.
+    assert_limited(
+        send(
+            &h,
+            &Auth::device(&a),
+            REGISTER,
+            Ok(&registration("a-5", Some(&c))),
+        )
+        .await,
+        "device a's header with another device in the body",
+    );
+    assert_limited(
+        send(
+            &h,
+            &Auth::Owner {
+                device: Some(a.clone()),
+                user: Some("someone-else"),
+            },
+            REGISTER,
+            Ok(&registration("a-6", Some(&a))),
+        )
+        .await,
+        "device a's header with another X-User-Id",
+    );
+
+    // Device b is not limited by device a: two registrations.
+    for n in 1..=2 {
+        assert_admitted(
+            send(
+                &h,
+                &Auth::device(&b),
+                REGISTER,
+                Ok(&registration(&format!("b-{n}"), Some(&b))),
+            )
+            .await,
+            &format!("device b's registration {n}"),
+        );
+    }
+    // Five in all: the backstop refuses device b, which has room, and device
+    // c, which has made none.
+    assert_limited(
+        send(
+            &h,
+            &Auth::device(&b),
+            REGISTER,
+            Ok(&registration("b-3", Some(&b))),
+        )
+        .await,
+        "device b at the backstop",
+    );
+    assert_limited(
+        send(
+            &h,
+            &Auth::device(&c),
+            REGISTER,
+            Ok(&registration("c-1", Some(&c))),
+        )
+        .await,
+        "device c at the backstop",
+    );
+
+    // The held lookup the same way, in buckets of its own: two per device,
+    // three in all.
+    for n in 1..=2 {
+        assert_admitted(
+            send(&h, &Auth::device(&a), HELD, Ok(&lookup(&["a-1"], Some(&a)))).await,
+            &format!("device a's lookup {n}"),
+        );
+    }
+    assert_limited(
+        send(&h, &Auth::device(&a), HELD, Ok(&lookup(&["a-1"], Some(&a)))).await,
+        "device a's third lookup",
+    );
+    assert_admitted(
+        send(&h, &Auth::device(&b), HELD, Ok(&lookup(&["b-1"], Some(&b)))).await,
+        "device b's lookup",
+    );
+    assert_limited(
+        send(&h, &Auth::device(&c), HELD, Ok(&lookup(&["c-1"], Some(&c)))).await,
+        "device c's lookup at the held backstop",
+    );
+
+    // Past the window every bucket has room again.
+    clock.advance(PAST_THE_WINDOW);
+    assert_admitted(
+        send(
+            &h,
+            &Auth::device(&c),
+            REGISTER,
+            Ok(&registration("c-1", Some(&c))),
+        )
+        .await,
+        "device c after the window",
+    );
+    assert_admitted(
+        send(
+            &h,
+            &Auth::device(&a),
+            REGISTER,
+            Ok(&registration("a-4", Some(&a))),
+        )
+        .await,
+        "device a after the window",
+    );
+    assert_admitted(
+        send(&h, &Auth::device(&c), HELD, Ok(&lookup(&["c-1"], Some(&c)))).await,
+        "device c's lookup after the window",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_without_the_device_header_is_the_unknown_device_and_a_malformed_one_is_refused()
+{
+    let clock = LimiterClock::manual();
+    let h = spawn_server(lowered(&clock, 100, 100)).await;
+
+    // Without the header, every request is the unknown device, whatever its
+    // body names.
+    for n in 1..=3 {
+        let body_device = new_device();
+        assert_admitted(
+            send(
+                &h,
+                &Auth::no_device(),
+                REGISTER,
+                Ok(&registration(&format!("u-{n}"), Some(&body_device))),
+            )
+            .await,
+            &format!("unknown device's registration {n}"),
+        );
+    }
+    let body_device = new_device();
+    let refused = send(
+        &h,
+        &Auth::no_device(),
+        REGISTER,
+        Ok(&registration("u-4", Some(&body_device))),
+    )
+    .await;
+    assert!(
+        refused.2.to_string().contains("the unknown device"),
+        "the refusal says the request named no device: {}",
+        refused.2
+    );
+    assert_limited(refused, "the unknown device's fourth registration");
+    // A device that names itself has its own bucket.
+    let d = new_device();
+    assert_admitted(
+        send(
+            &h,
+            &Auth::device(&d),
+            REGISTER,
+            Ok(&registration("d-1", Some(&d))),
+        )
+        .await,
+        "a named device beside the full unknown device",
+    );
+
+    // A header that is not a device id is `400`, on both routes, and counted
+    // in no bucket.
+    for bad in [
+        "not-a-device".to_string(),
+        d.to_uppercase(),
+        d[1..].to_string(),
+        String::new(),
+    ] {
+        for (path, body) in [
+            (REGISTER, registration("bad", Some(&d))),
+            (HELD, lookup(&["bad"], Some(&d))),
+        ] {
+            let (status, _, answer) = send(&h, &Auth::device(&bad), path, Ok(&body)).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{path} with {bad:?}: {answer}"
+            );
+            assert!(
+                answer.to_string().contains("X-AH-Device-Id"),
+                "the refusal names the header: {answer}"
+            );
+        }
+    }
+    for n in 2..=3 {
+        assert_admitted(
+            send(
+                &h,
+                &Auth::device(&d),
+                REGISTER,
+                Ok(&registration(&format!("d-{n}"), Some(&d))),
+            )
+            .await,
+            &format!("device d's registration {n}: the 400s were not counted"),
+        );
+    }
+
+    // A token's request is counted under its executor; the device header,
+    // even a malformed one, is not read.
+    let Auth::Token(token, _) = import_token("limit-executor-h") else {
+        unreachable!("a token")
+    };
+    assert_admitted(
+        send(
+            &h,
+            &Auth::Token(token, Some("not-a-device".to_string())),
+            REGISTER,
+            Ok(&registration("t-1", None)),
+        )
+        .await,
+        "a token with a malformed device header",
+    );
 }

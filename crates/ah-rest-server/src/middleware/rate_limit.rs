@@ -64,6 +64,7 @@ const INBOUND_EMAIL_PREFIX: &str = "/api/v1/inbound-email/";
 use ah_local_db::TenantContext;
 use axum::{extract::Request, http::StatusCode, middleware::Next, response::Response};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -74,6 +75,63 @@ const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 /// minute a bucket holds at most 60 times (about 1 KiB), so the limiter stays
 /// within about 10 MiB however many keys it sees.
 const RATE_LIMIT_MAX_KEYS: usize = 10_000;
+
+/// The clock a limiter reads: the system's monotonic clock, or, for tests,
+/// that clock moved forward by a manual offset ([`Self::manual`],
+/// [`Self::advance`]), so a test crosses a window without waiting it out.
+/// Clones share the offset.
+#[derive(Debug, Clone, Default)]
+pub struct LimiterClock {
+    /// `None`: the system clock. `Some`: milliseconds added to it.
+    offset_ms: Option<Arc<AtomicU64>>,
+}
+
+impl LimiterClock {
+    /// The system's monotonic clock.
+    pub fn system() -> Self {
+        Self::default()
+    }
+
+    /// A clock a test moves with [`Self::advance`]; it starts at the system
+    /// clock's time.
+    pub fn manual() -> Self {
+        Self {
+            offset_ms: Some(Arc::new(AtomicU64::new(0))),
+        }
+    }
+
+    /// Move a [`Self::manual`] clock forward by `by`; a system clock is
+    /// not moved.
+    pub fn advance(&self, by: Duration) {
+        if let Some(offset) = &self.offset_ms {
+            let millis = u64::try_from(by.as_millis()).unwrap_or(u64::MAX);
+            offset.fetch_add(millis, Ordering::SeqCst);
+        }
+    }
+
+    /// The current time.
+    pub fn now(&self) -> Instant {
+        let now = Instant::now();
+        match &self.offset_ms {
+            None => now,
+            Some(offset) => now + Duration::from_millis(offset.load(Ordering::SeqCst)),
+        }
+    }
+}
+
+/// Two clocks are equal when both are the system clock or both share one
+/// manual offset.
+impl PartialEq for LimiterClock {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.offset_ms, &other.offset_ms) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for LimiterClock {}
 
 /// Sliding-window request counting per key, bounded in memory.
 ///
@@ -89,8 +147,10 @@ const RATE_LIMIT_MAX_KEYS: usize = 10_000;
 /// is still active, the key whose latest request is the oldest. A key holds at
 /// most `limit` times, so the memory is bounded by `max_keys × limit` times.
 ///
-/// The clock is an argument ([`Self::check_at`]), so a test moves time
-/// without sleeping.
+/// The clock is an argument ([`Self::check_at`], [`Self::check_all_at`]),
+/// so a test moves time without sleeping. A request may count in several
+/// buckets at once ([`Self::check_all_at`]): it is admitted only when all of
+/// them admit it.
 #[derive(Debug)]
 pub struct SlidingWindowLimiter {
     window: Duration,
@@ -123,42 +183,67 @@ impl SlidingWindowLimiter {
     /// and record it; or refuse it with the time until the key's oldest
     /// request in the window leaves it (the whole window for a limit of 0).
     pub fn check_at(&self, key: &str, limit: u32, now: Instant) -> Result<(), Duration> {
-        let limit = limit as usize;
+        self.check_all_at(&[(key, limit)], now)
+    }
+
+    /// Admit a request that counts in every bucket of `buckets` (a key and
+    /// its limit per window) at `now`, and record it in all of them; or
+    /// refuse it, recording it in none, with the longest of the refusing
+    /// buckets' waits. A bucket the request counts in is never evicted to
+    /// make room for another of its buckets, so the key bound is exceeded by
+    /// at most the buckets of one request.
+    pub fn check_all_at(&self, buckets: &[(&str, u32)], now: Instant) -> Result<(), Duration> {
         // Early in a monotonic clock's life `now - window` may not exist;
         // then nothing has left the window yet.
         let window_start = now.checked_sub(self.window);
         let expired = |time: &Instant| window_start.is_some_and(|start| *time <= start);
         let mut keys = self.lock();
-        if let Some(log) = keys.get_mut(key) {
-            while log.front().is_some_and(&expired) {
-                log.pop_front();
+        let mut refusal: Option<Duration> = None;
+        for &(key, limit) in buckets {
+            let limit = limit as usize;
+            let wait = match keys.get_mut(key) {
+                Some(log) => {
+                    while log.front().is_some_and(&expired) {
+                        log.pop_front();
+                    }
+                    (log.len() >= limit).then(|| {
+                        log.front()
+                            .map(|oldest| (*oldest + self.window).saturating_duration_since(now))
+                            .unwrap_or(self.window)
+                    })
+                }
+                None => (limit == 0).then_some(self.window),
+            };
+            if let Some(wait) = wait {
+                refusal = Some(refusal.map_or(wait, |longest| longest.max(wait)));
             }
-            if log.len() < limit {
-                log.push_back(now);
-                return Ok(());
-            }
-            let wait = log
-                .front()
-                .map(|oldest| (*oldest + self.window).saturating_duration_since(now))
-                .unwrap_or(self.window);
+        }
+        if let Some(wait) = refusal {
             return Err(wait);
         }
-        if limit == 0 {
-            return Err(self.window);
-        }
-        if keys.len() >= self.max_keys {
-            keys.retain(|_, log| log.back().is_some_and(|latest| !expired(latest)));
-        }
-        if keys.len() >= self.max_keys {
-            let stalest = keys
-                .iter()
-                .min_by_key(|(_, log)| log.back().copied())
-                .map(|(key, _)| key.clone());
-            if let Some(stalest) = stalest {
-                keys.remove(&stalest);
+        for &(key, _) in buckets {
+            if let Some(log) = keys.get_mut(key) {
+                log.push_back(now);
+                continue;
             }
+            let protected = |candidate: &str| buckets.iter().any(|&(own, _)| own == candidate);
+            if keys.len() >= self.max_keys {
+                keys.retain(|candidate, log| {
+                    protected(candidate) || log.back().is_some_and(|latest| !expired(latest))
+                });
+            }
+            if keys.len() >= self.max_keys {
+                let stalest = keys
+                    .iter()
+                    .filter(|(candidate, _)| !protected(candidate))
+                    .min_by_key(|(_, log)| log.back().copied())
+                    .map(|(candidate, _)| candidate.clone());
+                if let Some(stalest) = stalest {
+                    keys.remove(&stalest);
+                }
+            }
+            keys.insert(key.to_string(), VecDeque::from([now]));
         }
-        keys.insert(key.to_string(), VecDeque::from([now]));
         Ok(())
     }
 
@@ -640,5 +725,89 @@ mod tests {
             limiter.check_at("newest", 1, at),
             Err(Duration::from_secs(59))
         );
+    }
+
+    /// A request counting in a device bucket and a backstop is admitted only
+    /// when both admit it, is recorded in both, and a refusal by either is
+    /// recorded in neither, with the longer wait.
+    #[test]
+    fn a_request_in_two_buckets_needs_both() {
+        let limiter = SlidingWindowLimiter::new(MINUTE, 16);
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        // Two devices, two each; the backstop admits three in all.
+        assert_eq!(limiter.check_all_at(&[("a", 2), ("all", 3)], at(0)), Ok(()));
+        assert_eq!(limiter.check_all_at(&[("a", 2), ("all", 3)], at(1)), Ok(()));
+        // Device a is full: refused with a's wait, the backstop not counted.
+        assert_eq!(
+            limiter.check_all_at(&[("a", 2), ("all", 3)], at(2)),
+            Err(Duration::from_secs(58))
+        );
+        assert_eq!(limiter.count_at("all", at(2)), 2);
+        assert_eq!(limiter.check_all_at(&[("b", 2), ("all", 3)], at(3)), Ok(()));
+        // The backstop is full: device b, with room, is refused and not
+        // counted; the wait is until the backstop's oldest leaves.
+        assert_eq!(
+            limiter.check_all_at(&[("b", 2), ("all", 3)], at(4)),
+            Err(Duration::from_secs(56))
+        );
+        assert_eq!(limiter.count_at("b", at(4)), 1);
+        // Both full: the longer of the two waits.
+        assert_eq!(
+            limiter.check_all_at(&[("b", 1), ("all", 3)], at(5)),
+            Err(Duration::from_secs(58))
+        );
+        // A minute on, both admit again.
+        assert_eq!(
+            limiter.check_all_at(&[("a", 2), ("all", 3)], at(61)),
+            Ok(())
+        );
+    }
+
+    /// Making room for a request's new bucket never evicts another bucket of
+    /// the same request, even when it is the stalest.
+    #[test]
+    fn a_requests_own_buckets_are_never_evicted() {
+        let limiter = SlidingWindowLimiter::new(MINUTE, 2);
+        let start = Instant::now();
+        assert_eq!(limiter.check_at("backstop", 10, start), Ok(()));
+        assert_eq!(
+            limiter.check_at("other", 10, start + Duration::from_secs(1)),
+            Ok(())
+        );
+        let at = start + Duration::from_secs(2);
+        assert_eq!(
+            limiter.check_all_at(&[("device", 10), ("backstop", 10)], at),
+            Ok(())
+        );
+        assert_eq!(
+            limiter.count_at("backstop", at),
+            2,
+            "the backstop kept its count"
+        );
+        assert_eq!(limiter.count_at("device", at), 1);
+        assert_eq!(
+            limiter.count_at("other", at),
+            0,
+            "the other bucket made room"
+        );
+    }
+
+    /// A manual clock moves forward on demand and its clones share it; the
+    /// system clock does not move.
+    #[test]
+    fn a_manual_clock_advances_and_is_shared() {
+        let clock = LimiterClock::manual();
+        let shared = clock.clone();
+        let before = clock.now();
+        shared.advance(Duration::from_secs(61));
+        assert!(clock.now() >= before + Duration::from_secs(61));
+        assert_eq!(clock, shared);
+        assert_ne!(clock, LimiterClock::manual());
+        assert_eq!(LimiterClock::system(), LimiterClock::default());
+        let system = LimiterClock::system();
+        let before = system.now();
+        system.advance(Duration::from_secs(3600));
+        assert!(system.now() < before + Duration::from_secs(3600));
     }
 }
