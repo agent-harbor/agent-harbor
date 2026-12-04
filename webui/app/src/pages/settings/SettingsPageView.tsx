@@ -11,16 +11,21 @@
  */
 
 import {
+  SEARCH_BOX_SHORTCUTS,
+  searchShortcutKeysBothPlatforms,
+} from '@agent-harbor/webui-shared/lib/search-shortcuts';
+import {
   createContext,
   createEffect,
   createMemo,
   createResource,
   createSignal,
   For,
+  type JSX,
   onCleanup,
+  onMount,
   Show,
   useContext,
-  type JSX,
 } from 'solid-js';
 import { buildDisabledCard } from '@agent-harbor/rest-client';
 import { ThemeList } from '~/components/common/ThemeList';
@@ -69,6 +74,8 @@ import type {
 } from '@agent-harbor/webui-shared/viewmodel/voice-vm';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
+import { ThisDeviceNotifications } from '../../components/settings/ThisDeviceNotifications';
+import { createThisDeviceVM } from '../../lib/push/push-devices';
 import { SETTINGS_TABS as TABS, type SettingsPageVM } from './settings-page-vm';
 import type { SettingsServices } from './services';
 
@@ -260,6 +267,9 @@ export function SettingsPageView(props: { vm: SettingsPageVM }): JSX.Element {
           <Show when={activeTab() === 'voice'}>
             <VoiceSettings />
           </Show>
+          <Show when={activeTab() === 'notifications'}>
+            <NotificationsSettings />
+          </Show>
           <Show when={activeTab() === 'keyboard'}>
             <KeyboardSettings />
           </Show>
@@ -293,6 +303,16 @@ export function SettingsPageView(props: { vm: SettingsPageVM }): JSX.Element {
       </div>
     </SettingsServicesContext.Provider>
   );
+}
+
+/**
+ * The Notifications tab (specs/Phone-PWA.md § Push): this device's Web Push,
+ * loaded when the tab opens. Permission is asked only from its Turn on button.
+ */
+function NotificationsSettings() {
+  const vm = createThisDeviceVM(services().push);
+  onMount(() => void vm.load());
+  return <ThisDeviceNotifications vm={vm} />;
 }
 
 function VoiceSettings() {
@@ -1026,6 +1046,12 @@ function KeyboardSettings() {
     { action: 'Previous Field', keys: 'Shift+Tab' },
     { action: 'Open Settings', keys: '⌘+,' },
     { action: 'Search', keys: 'Ctrl+F' },
+    // The top bar search box's global shortcuts, from their one registry
+    // (specs/Hub-Synced-Session-Search.md, HSS-AREQ9).
+    ...SEARCH_BOX_SHORTCUTS.map(shortcut => ({
+      action: shortcut.label,
+      keys: searchShortcutKeysBothPlatforms(shortcut),
+    })),
     { action: 'Close/Cancel', keys: 'Esc' },
   ];
 

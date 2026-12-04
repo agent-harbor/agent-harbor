@@ -132,6 +132,14 @@ Delivered by Notification-Routing's Push sink over Web Push
    the user can edit;
 3. lists the user's devices in Settings, each removable, with "Send a test notification".
 
+It uses Notification-Routing's push-subscription routes
+([Notification-Routing.md § Push subscriptions](Notification-Routing.md#push-subscriptions)).
+A hub without a VAPID key answers the key's route `503`, and the page says notifications are not
+set up on that hub. The device id is a random id the browser keeps, and the label defaults to the
+phone's kind ("Android phone", "iPhone"). A single-user daemon authenticates no user, so the routes
+need one named: when the daemon answers that no user is known, the PWA names `operator`, the role
+the WebUI's notifications already address. _Approved 2026-12-03 by ZK (PHN-M2, relayed by voice-mgr)._
+
 A push carries `{v, kind, id, tag, title, body, url, actions?, badge?}`, where `kind` is
 `notification`, `call` or `retract`. A push never carries secrets or session content beyond
 `title` and `body`, which are written for a lock screen. A retract closes the notification with
@@ -169,6 +177,9 @@ the same `tag`, which is how a call answered elsewhere stops showing on the phon
   says it was not saved and keeps the audio in memory, uploading it when the network returns,
   until the page is closed.
 - The microphone opens only while recording, on the user's tap.
+
+_The note queue's durability ("Noted" once the queue write commits, persistent storage, a failed
+queue write): approved 2026-12-04 by ZK (PHN-M4, relayed by voice-mgr)._
 
 ## Sign-In
 

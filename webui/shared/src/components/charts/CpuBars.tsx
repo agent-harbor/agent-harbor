@@ -168,7 +168,7 @@ export function CpuBars(props: CpuBarsProps): JSX.Element {
         width={box().w}
         height={h()}
         viewBox={`0 0 ${box().w} ${h()}`}
-        class="block rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active"
+        class="block rounded-sm focus-ring"
         onPointerMove={onPointer}
         onPointerLeave={() => setCursor(null)}
         onKeyDown={onKey}

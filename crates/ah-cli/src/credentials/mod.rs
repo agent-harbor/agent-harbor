@@ -6,6 +6,7 @@
 pub mod acquisition_service;
 pub mod adoption;
 pub mod amp;
+pub mod aws_provisioner_cmd;
 pub mod cdp_consent;
 pub mod commands;
 pub mod custodian_sync;

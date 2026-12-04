@@ -634,6 +634,7 @@ async fn create_feedback(
         .build()?
         .post(format!("{base_url}/api/v1/tasks/{task_id}/feedback"))
         .json(&CreateFeedbackRequest {
+            questions: None,
             feedback_type: FeedbackType::Question,
             question: FEEDBACK_QUESTION.to_string(),
             options: None,

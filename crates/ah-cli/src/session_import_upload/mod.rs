@@ -20,20 +20,25 @@
 //!    sub-agents and forks of a listed session are imported, naming the
 //!    session that recorded it as their parent (`parent_session_id`);
 //! 3. skips, without a request, a session whose per-file state ([`state`])
-//!    says the server holds it as it is now;
+//!    says the server holds it as it is now, and, without converting it, a
+//!    session an earlier run excluded after converting it as it is now;
 //! 4. converts every other session (`crate::session_import`), registers it and
 //!    uploads what the server lacks ([`engine`]), at a bounded rate and
 //!    concurrency, at a lowered IO and CPU priority ([`throttle`]);
 //! 5. records each session's state as it goes, so a killed run resumes where
 //!    it stopped; a session whose conversion an earlier run never finished
-//!    (release builds abort on a converter panic) is skipped until its file
-//!    changes or `--all` retries it.
+//!    (release builds abort on a converter panic, and a conversion over
+//!    `[import] conversion-time-limit-secs` is abandoned) is skipped until its
+//!    file changes or `--all` retries it.
 //!
 //! The scope is every session whose file changed since the last run that
-//! completed (less a margin for the quiet period), or every session with
-//! `--all`, or those changed since `--since`. A session file named on the
-//! command line is imported alone.
+//! completed (less a margin for the quiet period), plus every session whose
+//! upload failed in an earlier run, or every session with `--all`, or those
+//! changed since `--since`. A session file named on the command line is
+//! imported alone. The run logs what it plans per store and, at least once a
+//! minute, its progress.
 
+pub mod count;
 pub(crate) mod credentials;
 pub mod engine;
 pub(crate) mod state;
@@ -60,7 +65,7 @@ use self::credentials::{CredentialKind, EnrollmentDaemon, ImportTarget};
 pub use self::engine::{
     NoHooks, UploadError, UploadHooks, UploadOptions, UploadOutcome, upload_converted_session,
 };
-use self::state::{FileState, Fingerprint, ImportState, StateKey};
+use self::state::{ExcludedState, FileState, Fingerprint, ImportState, StateKey};
 use self::throttle::RateLimiter;
 use crate::rest_cli::{print_json, write_stdout};
 use crate::session_file_audit::discovery::{self, PlanContext, QUIET_PERIOD, StoreLocations};
@@ -76,10 +81,15 @@ pub const REPORT_SCHEMA: &str = "ah.session-import-upload.v1";
 /// quiet period that run applied, and a minute of clock slack.
 const CUTOFF_MARGIN: Duration = Duration::from_secs(QUIET_PERIOD.as_secs() + 60);
 
+/// How often a run logs its progress while it converts and uploads.
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(60);
+
 /// The environment variable of the import's fault injection, for the tests of
 /// a killed run: `abort-after-appends:<n>` aborts the process (as a `SIGKILL`
-/// would end it, with nothing flushed) once `n` appends were acknowledged.
-/// Inert unless set.
+/// would end it, with nothing flushed) once `n` appends were acknowledged;
+/// `stall-conversion:<text>` makes the conversion of every session whose path
+/// contains `<text>` wait forever, for the tests of the conversion time
+/// limit. Inert unless set.
 pub const FAULT_ENV: &str = "AH_SESSION_IMPORT_FAULT";
 
 /// What `ah session import --upload` was asked to do.
@@ -189,6 +199,9 @@ pub struct UploadReport {
     pub left_out: BTreeMap<String, u64>,
     pub frames_uploaded: u64,
     pub bytes_uploaded: u64,
+    /// Sessions this run converted. A run over sources that have not changed
+    /// since an earlier one converts none.
+    pub converted: u64,
     pub sessions: Vec<SessionResult>,
 }
 
@@ -205,6 +218,7 @@ impl UploadReport {
             left_out: BTreeMap::new(),
             frames_uploaded: 0,
             bytes_uploaded: 0,
+            converted: 0,
             sessions: Vec::new(),
         }
     }
@@ -357,7 +371,15 @@ pub async fn run_upload(args: UploadArgs) -> Result<UploadReport> {
         Some(path) => vec![single_job(path, args.agent).await?],
         None => discover(&args, locations?, agent_homes.clone(), &mut report).await?,
     };
-    let jobs = filter_jobs(jobs, &excludes, agent_homes.as_deref(), cutoff, &mut report);
+    let jobs = filter_jobs(
+        jobs,
+        &excludes,
+        agent_homes.as_deref(),
+        cutoff,
+        &state,
+        &mut report,
+    );
+    log_planned(&jobs);
 
     let ledger = match recorded_native_sessions::default_ledger_path() {
         Some(path) => RecordedNativeSessions::load(&path)
@@ -383,14 +405,43 @@ pub async fn run_upload(args: UploadArgs) -> Result<UploadReport> {
         limiter,
         dry_run: args.dry_run,
         retry_died: args.all || args.session_file.is_some(),
+        conversion_time_limit: import.conversion_time_limit(),
+        converted: AtomicU64::new(0),
+        progress: Progress::new(jobs.len()),
         fault: FaultInjection::from_env(),
     };
     let concurrency = usize::try_from(import.concurrency()).unwrap_or(1).max(1);
-    let results: Vec<SessionResult> = futures_util::stream::iter(jobs)
-        .map(|job| process_job(&context, job))
-        .buffer_unordered(concurrency)
-        .collect()
-        .await;
+    // A block of its own: the work borrows the context, which is taken apart
+    // after it.
+    let results = {
+        let work = futures_util::stream::iter(jobs)
+            .map(|job| {
+                let context = &context;
+                async move {
+                    context.progress.begin(&job).await;
+                    let result = process_job(context, job).await;
+                    context.progress.end(&result).await;
+                    result
+                }
+            })
+            .buffer_unordered(concurrency)
+            .collect::<Vec<SessionResult>>();
+        tokio::pin!(work);
+        // The progress line, at least once a minute while sessions are converted
+        // and uploaded, so a slow store shows in the log while the run is on it.
+        let mut ticker = tokio::time::interval_at(
+            tokio::time::Instant::now() + PROGRESS_INTERVAL,
+            PROGRESS_INTERVAL,
+        );
+        loop {
+            tokio::select! {
+                results = &mut work => break results,
+                _ = ticker.tick() => context.progress.log("in progress").await,
+            }
+        }
+    };
+    context.progress.log("done").await;
+    report.converted = context.converted.load(Ordering::Relaxed);
     for result in results {
         report.add(result);
     }
@@ -399,12 +450,139 @@ pub async fn run_upload(args: UploadArgs) -> Result<UploadReport> {
         .sort_by(|a, b| a.path.cmp(&b.path).then(a.store_session_id.cmp(&b.store_session_id)));
 
     let mut state = context.state.into_inner();
-    if !args.dry_run && args.session_file.is_none() && report.failed() == 0 {
+    if !args.dry_run && args.session_file.is_none() {
         // The next default run looks only at what changed since this one
-        // started.
+        // started, and at the sessions this run could not upload or convert
+        // in time (Fleet-Session-Archive.md §3 "Scope"). A failed upload
+        // used to withhold the whole completion, so a server that was down
+        // for one run made every later run a full one.
+        for result in &report.sessions {
+            if needs_retry(result) {
+                state.put_retry(StateKey {
+                    agent: result.agent.as_str().to_string(),
+                    path: result.path.clone(),
+                    store_session_id: result.store_session_id.clone(),
+                })?;
+            }
+        }
         state.complete_run(started_at)?;
     }
     Ok(report)
+}
+
+/// Whether the next run retries `result` whatever its cutoff: its upload
+/// failed, or its conversion was abandoned at the time limit (which the
+/// conversion marker then counts, Fleet-Session-Archive.md §3 "Limits").
+fn needs_retry(result: &SessionResult) -> bool {
+    match result.action {
+        SessionAction::Failed => true,
+        SessionAction::Unconvertible => result
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.starts_with(CONVERSION_TIMED_OUT)),
+        _ => false,
+    }
+}
+
+/// The start of the detail of a conversion abandoned at the time limit.
+const CONVERSION_TIMED_OUT: &str = "the conversion took longer than";
+
+/// Log, at `info`, how many sessions the run plans per store: each SQLite
+/// store, and each agent's session files.
+fn log_planned(jobs: &[Job]) {
+    let mut per_source: BTreeMap<(&'static str, Option<&Path>), u64> = BTreeMap::new();
+    for job in jobs {
+        let store = job.in_store().then_some(job.path.as_path());
+        *per_source.entry((job.agent.as_str(), store)).or_default() += 1;
+    }
+    tracing::info!("session import: {} session(s) planned", jobs.len());
+    for ((agent, store), count) in per_source {
+        match store {
+            Some(store) => tracing::info!(
+                "session import: planned {count} {agent} session(s) in {}",
+                store.display()
+            ),
+            None => tracing::info!("session import: planned {count} {agent} session file(s)"),
+        }
+    }
+}
+
+/// The run's progress, logged at `info` ([`PROGRESS_INTERVAL`]).
+struct Progress {
+    total: usize,
+    state: Mutex<ProgressState>,
+}
+
+#[derive(Default)]
+struct ProgressState {
+    done: usize,
+    actions: BTreeMap<SessionAction, u64>,
+    /// The sessions being converted or uploaded now.
+    current: std::collections::BTreeSet<String>,
+}
+
+impl Progress {
+    fn new(total: usize) -> Self {
+        Self {
+            total,
+            state: Mutex::new(ProgressState::default()),
+        }
+    }
+
+    fn name(agent: SessionFileAgent, path: &Path, store_session_id: Option<&str>) -> String {
+        match store_session_id {
+            Some(id) => format!("{} {}#{id}", agent.as_str(), path.display()),
+            None => format!("{} {}", agent.as_str(), path.display()),
+        }
+    }
+
+    async fn begin(&self, job: &Job) {
+        let name = Self::name(job.agent, &job.path, job.store_session_id.as_deref());
+        self.state.lock().await.current.insert(name);
+    }
+
+    async fn end(&self, result: &SessionResult) {
+        let name = Self::name(
+            result.agent,
+            &result.path,
+            result.store_session_id.as_deref(),
+        );
+        let mut state = self.state.lock().await;
+        state.current.remove(&name);
+        state.done += 1;
+        *state.actions.entry(result.action).or_default() += 1;
+    }
+
+    /// One line: sessions done of the total, per action, and those in hand.
+    async fn log(&self, phase: &str) {
+        let state = self.state.lock().await;
+        let actions = state
+            .actions
+            .iter()
+            .map(|(action, count)| {
+                let action = serde_json::to_value(action)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_string))
+                    .unwrap_or_default();
+                format!("{action} {count}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let current = state.current.iter().cloned().collect::<Vec<_>>().join("; ");
+        if current.is_empty() {
+            tracing::info!(
+                "session import {phase}: {}/{} session(s) done ({actions})",
+                state.done,
+                self.total
+            );
+        } else {
+            tracing::info!(
+                "session import {phase}: {}/{} session(s) done ({actions}); now: {current}",
+                state.done,
+                self.total
+            );
+        }
+    }
 }
 
 /// The resolved server: with a client, or (for `--dry-run`) only its URL.
@@ -445,6 +623,11 @@ struct RunContext {
     /// Convert again a session whose conversion an earlier run never
     /// finished (`--all`, or a session file named on the command line).
     retry_died: bool,
+    /// `[import] conversion-time-limit-secs`; `None` is no limit.
+    conversion_time_limit: Option<Duration>,
+    /// Conversions this run started ([`UploadReport::converted`]).
+    converted: AtomicU64,
+    progress: Progress,
     fault: FaultInjection,
 }
 
@@ -521,12 +704,14 @@ async fn discover(
 }
 
 /// Leave out the jobs `[import] exclude` names, those inside Agent Harbor's
-/// agent homes, and those unchanged since `cutoff`.
+/// agent homes, and those unchanged since `cutoff` that no earlier run left
+/// to retry.
 fn filter_jobs(
     jobs: Vec<Job>,
     excludes: &ExcludePatterns,
     agent_homes: Option<&Path>,
     cutoff: Option<DateTime<Utc>>,
+    state: &ImportState,
     report: &mut UploadReport,
 ) -> Vec<Job> {
     let mut kept = Vec::with_capacity(jobs.len());
@@ -540,7 +725,9 @@ fn filter_jobs(
             report.leave_out("agent-harbor-home", 1);
             continue;
         }
-        if let Some(cutoff) = cutoff {
+        // A session whose upload failed in an earlier run is retried, however
+        // old its file is.
+        if let Some(cutoff) = cutoff.filter(|_| !state.needs_retry(&job.key())) {
             let modified = Fingerprint::of(&job.path, job.in_store())
                 .and_then(|fingerprint| fingerprint.modified());
             if modified.is_some_and(|modified| modified < cutoff) {
@@ -639,6 +826,48 @@ async fn process_job(context: &RunContext, job: Job) -> SessionResult {
             return result;
         }
     }
+    // An earlier run converted this session as it is now and left it out:
+    // the same verdict, without converting it again (Fleet-Session-Archive.md
+    // §3, "Excluded sessions are remembered"). `--all` judges it again.
+    if !context.retry_died && fingerprint_proves_unchanged {
+        if let Some(fingerprint) = &fingerprint {
+            let state = context.state.lock().await;
+            if let Some(verdict) = state.excluded(&key).filter(|verdict| {
+                verdict.converter_version == CONVERTER_VERSION
+                    && verdict.fingerprint == *fingerprint
+            }) {
+                let mut result = job.result(SessionAction::Excluded, Some(verdict.reason.clone()));
+                result.native_session_id = verdict.native_session_id.clone();
+                return result;
+            }
+        }
+    }
+    // Records a verdict step 4 reached, for the next run.
+    let job_ref = &job;
+    let excluded = |reason: String, native_session_id: Option<String>| {
+        let job = job_ref;
+        let key = key.clone();
+        let fingerprint = fingerprint.clone();
+        async move {
+            if let (false, true, Some(fingerprint)) =
+                (context.dry_run, fingerprint_proves_unchanged, fingerprint)
+            {
+                let verdict = ExcludedState {
+                    reason: reason.clone(),
+                    native_session_id: native_session_id.clone(),
+                    converter_version: CONVERTER_VERSION,
+                    fingerprint,
+                    updated_at: Utc::now(),
+                };
+                if let Err(error) = context.state.lock().await.put_excluded(key, verdict) {
+                    tracing::warn!("could not record the import state: {error:#}");
+                }
+            }
+            let mut result = job.result(SessionAction::Excluded, Some(reason));
+            result.native_session_id = native_session_id;
+            result
+        }
+    };
     if !job.in_store() && context.ledger.lists_path(&job.path) {
         return job.result(
             SessionAction::Excluded,
@@ -657,13 +886,42 @@ async fn process_job(context: &RunContext, job: Job) -> SessionResult {
         );
     }
     context.state.lock().await.begin_conversion(&key, &fingerprint);
-    let converted = convert_planned_session(
-        job.agent,
-        &job.path,
-        job.store_session_id.as_deref(),
-        context.origin_host.clone(),
-    )
-    .await;
+    context.converted.fetch_add(1, Ordering::Relaxed);
+    let stalled = context.fault.stalls_conversion(&job.path);
+    let conversion = async {
+        if stalled {
+            std::future::pending::<()>().await;
+        }
+        convert_planned_session(
+            job.agent,
+            &job.path,
+            job.store_session_id.as_deref(),
+            context.origin_host.clone(),
+        )
+        .await
+    };
+    let converted = match context.conversion_time_limit {
+        Some(limit) => tokio::time::timeout(limit, conversion).await.ok(),
+        None => Some(conversion.await),
+    };
+    let Some(converted) = converted else {
+        // Abandoned. The marker stays: the conversion never returned, so the
+        // next run tries it once more and later runs skip it until its file
+        // changes (Fleet-Session-Archive.md §3, "Limits"). A conversion on a
+        // blocking thread runs on until it returns or the process exits,
+        // which `ah` bounds.
+        let limit = context.conversion_time_limit.unwrap_or_default().as_secs();
+        tracing::warn!(
+            "session import: abandoned the conversion of {} {}{} after {limit} s",
+            job.agent.as_str(),
+            job.path.display(),
+            job.store_session_id.as_deref().map(|id| format!("#{id}")).unwrap_or_default()
+        );
+        return job.result(
+            SessionAction::Unconvertible,
+            Some(format!("{CONVERSION_TIMED_OUT} {limit} s")),
+        );
+    };
     context.state.lock().await.end_conversion(&key);
     let converted = match converted {
         Ok(converted) => converted,
@@ -671,7 +929,7 @@ async fn process_job(context: &RunContext, job: Job) -> SessionResult {
         // is no converter failure: it is excluded as `empty`, as the audit
         // and discovery count it.
         Err(error) if error.downcast_ref::<EmptySession>().is_some() => {
-            return job.result(SessionAction::Excluded, Some("empty".to_string()));
+            return excluded("empty".to_string(), None).await;
         }
         Err(error) => {
             return job.result(SessionAction::Unconvertible, Some(first_line(&error)));
@@ -684,16 +942,18 @@ async fn process_job(context: &RunContext, job: Job) -> SessionResult {
     };
 
     if let Some(pollution) = context.roots.classify(&pollution_facts(&converted, &job)) {
-        return with_id(job.result(
-            SessionAction::Excluded,
-            Some(format!("test-pollution:{}", pollution.as_str())),
-        ));
+        return excluded(
+            format!("test-pollution:{}", pollution.as_str()),
+            Some(native_session_id.clone()),
+        )
+        .await;
     }
     if context.ledger.lists_session(job.agent.as_str(), &native_session_id) {
-        return with_id(job.result(
-            SessionAction::Excluded,
-            Some("recorded-by-agent-harbor".to_string()),
-        ));
+        return excluded(
+            "recorded-by-agent-harbor".to_string(),
+            Some(native_session_id.clone()),
+        )
+        .await;
     }
     if let Some(prior) = &prior {
         if prior.finalized
@@ -874,17 +1134,33 @@ impl UploadHooks for StateHooks<'_> {
 struct FaultInjection {
     abort_after_appends: Option<u64>,
     appends: AtomicU64,
+    /// `stall-conversion:<text>`: the text a stalled session's path contains.
+    stall_conversion: Option<String>,
 }
 
 impl FaultInjection {
     fn from_env() -> Self {
-        let abort_after_appends = std::env::var(FAULT_ENV)
-            .ok()
+        let value = std::env::var(FAULT_ENV).ok();
+        let abort_after_appends = value
+            .as_deref()
             .and_then(|value| value.strip_prefix("abort-after-appends:")?.parse().ok());
+        let stall_conversion = value
+            .as_deref()
+            .and_then(|value| value.strip_prefix("stall-conversion:"))
+            .filter(|text| !text.is_empty())
+            .map(str::to_string);
         Self {
             abort_after_appends,
             appends: AtomicU64::new(0),
+            stall_conversion,
         }
+    }
+
+    /// Whether the conversion of the session at `path` is to wait forever.
+    fn stalls_conversion(&self, path: &Path) -> bool {
+        self.stall_conversion
+            .as_deref()
+            .is_some_and(|text| path.to_string_lossy().contains(text))
     }
 
     fn after_append(&self) {

@@ -124,8 +124,12 @@ export interface TreeSession {
   parentId?: string;
   /** `observed` for sub-agents a third-party agent started for itself (FM-AREQ20). */
   kind?: 'session' | 'fork' | 'observed';
-  /** The handle the server sent, as sent (WSID-AREQ1); absent: none is shown. */
-  handle?: { text: string; superseded: boolean };
+  /**
+   * The handle the server sent, as sent (WSID-AREQ1): `text` is the full
+   * `host:name`, `name` the name part the sidebar titles the row with
+   * (operator, 2026-11-30). Absent: none is shown.
+   */
+  handle?: { text: string; name: string; qualifier: string; superseded: boolean };
   /**
    * Milestones done of the session's plan, when it works through one, and its
    * deliverables checked when known: its dot draws a pie (WHOME-AREQ8).

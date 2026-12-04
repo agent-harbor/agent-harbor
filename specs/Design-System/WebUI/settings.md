@@ -131,7 +131,8 @@ Top workflows the surfaces must make fast:
   12 px, `--status-error` at ≥ 4.5:1 on its background, with a 14 px error
   icon, linked by `aria-describedby`, and the control's border turns
   `--status-error` (≥ 3:1). Never 10 px error text.
-- **SET-14 Focus.** Every control shows a 2 px focus ring at ≥ 3:1 against
+- **SET-14 Focus.** Every control shows the focus ring (3 px
+  `--focus-ring-width`, 6 px in large-screen mode) at ≥ 3:1 against
   both the control and the page (`--border-active` dark is 50 % cyan: verify
   ≥ 3:1 on `#111a2e`, else use solid `--brand-primary`), offset 1–2 px, on
   `:focus-visible` only. No control removes the outline without a ring
@@ -274,7 +275,7 @@ and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketpl
     its sample card (the page, card, button, input and chips are fills of
     that theme). The chosen card is the card's own edge and fill: a 2 px
     `--brand-primary` border and a 12 % brand tint, with the leading check
-    (not colour alone); hover fills `--surface-hover`; focus shows the 2 px
+    (not colour alone); hover fills `--surface-hover`; focus shows the
     focus ring. (Until 2026-11-24 the card had the control edge and the
     preview its own hairline frame 7 px inside it, four frames deep.)
   - Semantics as SET-19: a `role="radiogroup"` named "Theme" of `radio`s

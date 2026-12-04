@@ -106,6 +106,9 @@ pub struct HubMetrics {
     pub ended_cards_dropped_total: Family<Counter>,
     pub ended_cards_unchanged_writes_total: Family<Counter>,
     pub ended_cards_entries: Family<Gauge>,
+    // The session store's in-memory event cache (HF-mem, 0.6.18).
+    pub session_event_cache_sessions: Family<Gauge>,
+    pub session_event_cache_events: Family<Gauge>,
     /// Sampling callbacks run before each render.
     pub collectors: Collectors,
 }
@@ -353,6 +356,18 @@ impl HubMetrics {
                 &[],
                 Gauge::default,
             ),
+            session_event_cache_sessions: Family::new(
+                "ah_hub_session_event_cache_sessions",
+                "Sessions whose event history the session store keeps in memory.",
+                &[],
+                Gauge::default,
+            ),
+            session_event_cache_events: Family::new(
+                "ah_hub_session_event_cache_events",
+                "Events the session store keeps in memory, over every session.",
+                &[],
+                Gauge::default,
+            ),
             history_load_events_total: Family::new(
                 "ah_hub_history_load_events_total",
                 "Events decoded by whole-history reads.",
@@ -460,6 +475,8 @@ impl HubMetrics {
             &self.ended_cards_dropped_total,
             &self.ended_cards_unchanged_writes_total,
             &self.ended_cards_entries,
+            &self.session_event_cache_sessions,
+            &self.session_event_cache_events,
             &BuildInfo,
         ]
     }
@@ -542,6 +559,8 @@ impl HubMetrics {
             self.ended_cards_unchanged_writes_total.with(&[writer]);
         }
         self.ended_cards_entries.with(&[]);
+        self.session_event_cache_sessions.with(&[]);
+        self.session_event_cache_events.with(&[]);
     }
 }
 

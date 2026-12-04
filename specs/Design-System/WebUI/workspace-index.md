@@ -74,6 +74,10 @@ and `workspace-index-page-vm.ts`, `webui/app/src/viewmodel/workspace-index-vm.ts
 `webui/app/src/components/layout/WorkspaceIndexCounters.tsx` and
 `WorkspaceSwitcher.tsx`, the shared `HistorySearch`, `TaskDetailsShell`,
 `PageTopBar`/`TopBarSearch`, `WorkspaceSidebar`, `lib/org-to-markdown.ts`.
+The card list, the page frame, the shell's ViewModel and the list's keys
+are `webui/app/src/components/browse-page/` (since 2026-12-03), shared with
+the inbox page ([inbox-page.md](inbox-page.md)): a change to them is checked
+on both pages.
 Stories: `src/stories/pages/WorkspaceIndex.stories.tsx` (`Pages/Workspace
 Index`, 9 stories) over `stories/fixtures/workspace-index.generated.json`
 (this repository's own issues and AREQs, a 60-issue and 80-AREQ sample), and
@@ -506,7 +510,8 @@ not listed`); when `uncarded > 0` the AREQs tab carries one
   Retry, Reset filter, milestone chips that act, and switcher counters
   ≥ 24 × 24 px; cards are whole-card targets; ≥ 4 px between neighbouring
   targets.
-- **WSI-66** **Focus:** 2 px `--border-active` ring on the tabs, sort,
+- **WSI-66** **Focus:** the focus ring (3 px `--focus-ring-width`, 6 px in
+  large-screen mode) in `--border-active` on the tabs, sort,
   filter, counters and the listbox (the active card gets the ring when the
   listbox has keyboard focus); mouse focus shows none.
 - **WSI-67** **Keyboard paths:** WSI-29 in the list; Tab order: top bar →

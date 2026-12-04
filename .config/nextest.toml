@@ -129,6 +129,31 @@ setup = 'build-mock-tui-dashboard'
 command = ['bash', 'scripts/build-sbx-helper-for-tests.sh']
 slow-timeout = { period = "120s", terminate-after = 10 }
 
+# ── ah-macos-launcher (defence layer 2 on macOS) ─────────────────────────
+# macOS has no mount namespaces, so layer 2 of
+# specs/Agent-Safety-Prompts.md § Testing is a Seatbelt profile applied by
+# `sandbox_init(3)` — and it cannot be applied by `sandbox-exec(1)`, an
+# `arm64e` SF_RESTRICTED image that would take layer 3's
+# `DYLD_INSERT_LIBRARIES` shim down with it. `ah-macos-launcher` is the
+# cargo-built helper that applies the profile and `exec`s the workload, and it
+# belongs to another workspace member, so the same reasoning as
+# `build-sbx-helper` applies: build it once in the setup phase rather than
+# inside the first test's budget.
+#
+# The script is a no-op on Linux runs because nothing selects it there: the
+# filter below is the macOS arm of the same package, and
+# `ah_safety_harness::resolve_macos_launcher` exists only under
+# `cfg(target_os = "macos")`.
+[scripts.setup.build-macos-launcher]
+command = [
+  'bash',
+  'scripts/build-package-bin-for-tests.sh',
+  'ah-macos-launcher',
+  'ah-macos-launcher',
+  'AH_MACOS_LAUNCHER_BIN',
+]
+slow-timeout = { period = "120s", terminate-after = 10 }
+
 # WA3 `test_preparation_abort_points_absent_from_release_builds` (and NSP3's
 # `test_new_abort_points_absent_from_release_builds`, the same probe for the
 # named starting-point stages) judges a real
@@ -163,6 +188,15 @@ setup = 'build-abort-points-probe'
 filter = 'package(=ah-safety-harness) | binary(exec_check) | binary(enforcement_self_test) | binary(filesystem_sandbox) | binary(claude_safety_prompt_catalogue) | binary(claude_safety_prompts_layered) | binary(shim_propagation_cannot_be_escaped)'
 setup = 'build-sbx-helper'
 
+# Layer 2's launcher on macOS, for the same set of tests the Linux helper
+# serves. Listed separately rather than folded into the filter above because
+# the two are different artifacts for the same layer, and a reader of this
+# file should be able to see which platform each one is for.
+[[profile.default.scripts]]
+filter = 'package(=ah-safety-harness) | binary(exec_check) | binary(enforcement_self_test) | binary(filesystem_sandbox) | binary(claude_safety_prompt_catalogue) | binary(claude_safety_prompts_layered) | binary(shim_propagation_cannot_be_escaped)'
+platform = 'cfg(target_os = "macos")'
+setup = 'build-macos-launcher'
+
 # ── command-trace shim cdylib (exec-time veto tests) ─────────────────────
 # The exec-time veto lives in the shim, so the tests that measure it have to
 # load the real `LD_PRELOAD` artifact. `crates/ah-recorder` has no dependency
@@ -188,6 +222,8 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 # recorded-session tests, whose agents run under it.
 # So does the shim's child-preload test, which checks what a child started
 # under it gets.
+# So does its send-buffer test, which reads `SO_SNDBUF` off the connection the
+# real artifact opened and times a start against a stalled recorder.
 # So does its dlopen-constructor test, which runs a program under it.
 # H1's propagation matrix preloads the real artifact too, and the macOS test
 # of two shim copies in one process inserts it (and a copy of it).
@@ -195,7 +231,7 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 # it: a recorder that finds no shim in the target directory (none was built,
 # since `-p ah-cli` does not build a cdylib) or a stale one would observe an
 # older shim's behaviour, or none.
-filter = 'binary(=live_anti_halting_record) | binary(exec_check) | binary(stacked_shim_copies_macos) | binary(recorder_fd_ownership) | binary(fork_exec_window) | binary(fork_exec_environment) | binary(signal_context_wait) | binary(dlopen_constructor_thread) | binary(child_preload_preservation) | binary(ssh_under_the_shim) | binary(recorder_terminal_input_e2e) | binary(enforcement_self_test) | package(=ah-safety-harness) | binary(claude_safety_prompts_layered) | binary(shim_propagation_cannot_be_escaped)'
+filter = 'binary(=live_anti_halting_record) | binary(exec_check) | binary(stacked_shim_copies_macos) | binary(recorder_fd_ownership) | binary(fork_exec_window) | binary(fork_exec_environment) | binary(signal_context_wait) | binary(dlopen_constructor_thread) | binary(child_preload_preservation) | binary(trace_connection_send_buffer) | binary(ssh_under_the_shim) | binary(recorder_terminal_input_e2e) | binary(enforcement_self_test) | package(=ah-safety-harness) | binary(claude_safety_prompts_layered) | binary(shim_propagation_cannot_be_escaped)'
 setup = 'build-cmdtrace-shim'
 
 # ── standalone CLI binaries (ah-cli parity tests) ────────────────────────
@@ -664,6 +700,15 @@ slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
 filter = 'package(=ah-semantic-index) & test(=sie3_local_default_result_is_recorded)'
 slow-timeout = { period = "600s", terminate-after = 6, grace-period = "10s" }
 
+# The Manager fork cells (`acp-client-runs-scenario::manager_fork`) start real
+# agent processes (agy, claude-code-acp, goose, codex, ...) against the
+# scenario mock, and each first rebuilds `llm-api-proxy`
+# (`workspace_binaries::resolve_or_build_binary` always runs `cargo build`),
+# which alone can pass 60 s on a loaded host. 10 minutes bound a hung agent.
+[[profile.default.overrides]]
+filter = 'package(=acp-client-runs-scenario) & binary(=manager_fork)'
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "10s" }
+
 # RA-M7a's idle-monitor test holds a monitor idle for 60 s by design (no
 # queue read in that minute), then checks a delivery within 100 ms: it runs
 # about 65 s, past the default 2 × 30 s.
@@ -676,6 +721,16 @@ slow-timeout = { period = "60s", terminate-after = 2, grace-period = "10s" }
 [[profile.default.overrides]]
 filter = 'package(=ah-cli) & binary(=idle_wrapper_wakeups)'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+# SDS3's keying end-to-end test starts a real daemon, launches an agent
+# directly and one in the sandbox, and runs an offline command, all on one
+# keyed `daemon.sqlite`. It ran 43-50 s on gpu-server-002 at load 17-24 and
+# exceeded the default 2 × 30 s cut at load ~45 (hub-perf-roster, 2026-12-02):
+# its time is process start-up under load, not a hang. 60 s × 3 keeps a hang
+# caught.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=sds3_keying_end_to_end)'
+slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 # RA-M3's `fifty_wrappers_make_one_hub_connection` holds fifty wrapper feeds
 # idle for 5 minutes by design (the plan's verification counts the hub
@@ -3149,3 +3204,21 @@ slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
 [[profile.default.overrides]]
 filter = 'package(=llm-api-proxy) & binary(=relay_traffic_report) & test(=the_remote_traffic_report_reuses_one_connection)'
 slow-timeout = { period = "120s", terminate-after = 1, grace-period = "10s" }
+
+# granted_intent_reaches_viewer_m9h starts a hub and a daemon process and waits
+# for the daemon's answer, which the server bounds at 30 s.
+[[profile.default.overrides]]
+filter = 'binary(=granted_intent_reaches_viewer_m9h)'
+slow-timeout = { period = "120s", terminate-after = 4 }
+
+# ── FES-M13's inbox cursor wire tests ────────────────────────────────────
+# Each test of `inbox_cursors` starts a whole REST server through
+# `RestHarness` (one, or two for the restart test) and then talks to it over
+# HTTP. Measured on high-mem-server at load ~250 on 2026-11-27, running alone:
+# the harness took 25-26 s to start and the cursor checks after it 0.3-2.3 s,
+# so the default 2 × 30 s left no room for the restart test's second server,
+# nor for several of the binary's tests starting servers at once. 60s × 4
+# bounds a hang at 240 s while still flagging every slow minute.
+[[profile.default.overrides]]
+filter = 'package(=ah-rest-server) & binary(=inbox_cursors)'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }

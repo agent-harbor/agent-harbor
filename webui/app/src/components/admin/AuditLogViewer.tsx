@@ -337,7 +337,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
               <select
                 value={eventTypeFilter()}
                 onChange={e => setEventTypeFilter(e.currentTarget.value)}
-                class="appearance-none cursor-pointer mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 pr-8 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                class="appearance-none cursor-pointer mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 pr-8 text-sm focus:border-brand/50 focus-ring focus:outline-none"
               >
                 <option value="">All Types</option>
                 <option value="fs_access_decision">FS Access Decision</option>
@@ -404,7 +404,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
                 type="checkbox"
                 checked={deniedOnly()}
                 onChange={e => setDeniedOnly(e.currentTarget.checked)}
-                class="rounded border-bdr text-brand focus:ring-brand"
+                class="rounded border-bdr text-brand"
               />
               <span class="text-sm text-primary">Denied only</span>
             </label>

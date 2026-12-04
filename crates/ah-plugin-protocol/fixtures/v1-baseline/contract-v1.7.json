@@ -1,0 +1,51 @@
+{
+  "protocol": "1.7",
+  "interfaces": {
+    "ci.provider": "1",
+    "forge.provider": "1"
+  },
+  "extension_points": [
+    "panel",
+    "inbox-item",
+    "activity-feed",
+    "slot"
+  ],
+  "schema_sha256": "26a1d5db833057ce5e23b6f7e9cb69ea3f086b24a287e7d385eb37cea90b15c0",
+  "goldens": {
+    "contribution_close_viewer": "6414c0ce15218cf0c663fb79571cd903fa6a990cae1f102227688e7818c2789a",
+    "contribution_event": "c3734747daef7d633244600d6a110abc7cbfd5b98f646bfab7d4b99301474df1",
+    "contribution_open": "03e76e3df063be47cb1be7f321d5293a9be24225cdcbebfe0b71fb14973ef11f",
+    "contribution_open_slot": "d5cb10bebfdc8061265a87e42ec49fe4380faa780c5b2a191dddde4cecdfb503",
+    "contribution_resize": "387fcc70216342cb43fbf535eadc09096b956f7ba1642263be13b17c33b749c6",
+    "hello": "a5bbd43af7f8b79b60068986f337d5de52ca8f10bf919bb778c9498f956662f1",
+    "hello_newer_minor": "07f49de7f7120a3c38ce06710f2303e472e511302337cb4b3d68a16f07425b3b",
+    "hello_options": "e28c6e1227dcec4c0145b75784d6a0a1f36fe381987b4f1d3b3da4796b0c1c88",
+    "hello_slots": "54af3aa7cd7ae9c6306a86ff64d24f1cf56aea3c0fe990cf0424921259cb387c",
+    "intent_result": "846a3b81c6033754febfa3d4b43ee2f15c17bb232e476b1d799b87cdb9a2080a",
+    "intent_result_refused": "a093bf26be9ba72744b9ca6d491871b3de00b6e0beacf862022b0f2847c52f66",
+    "intent_run": "46f04ed7a92f7cc789946a35699589d109f7594eb899b5570874692e95cf2c5a",
+    "panel_tui_frame": "5987f97a3df3c425b86357958d032a6a147e821e264486e5ebded7acb96f5d3c",
+    "panel_web_frame": "1f0bee8b05a885f8c9bf40cb6ba716d5302fdb592ceb3821ab83c417e3abf028",
+    "panel_web_frame_2": "147a75170d4bd497ed84d3f395d51c91cf24be7c01e44cc5193fc24528b41514",
+    "panel_web_frame_span": "097ebf19d8de5cf87c0e2bc3a86313ef379df4384e79236f5238d9b7088c3086",
+    "panels_register": "04aa78923008a622ed0c9234a00783dcaacae4cc6e54ee5c6cda965238f41f11",
+    "panels_register_span": "9483db67eb9e06cc88bc5a55126a4d96b742381a99dd077b03252e51885cdb92",
+    "plugin_options": "ccffe5a6506c6c8ce36f677d8ba1f4e7bfa9cbd70a771c102f155887e7bfe7e7",
+    "repositories_query": "d71c65b045275a5513c68785df1895f393336ed860bd5d76a3f55526a1fae2b5",
+    "repositories_register": "3fc4d9a83993d0e5dbd6739aff96c77d1f9e44b005814bc379547ff4fcf7a5d7",
+    "repositories_register_result": "146fd533ad87969292c50a06bd4135c730583d61ab9560859239528f8217cce6",
+    "repositories_register_result_refused": "06def724fa45e36cf1d0a772ac6729a72315f2cdd3f213ad4f6fe2c4e890c003",
+    "repositories_result": "402a5ee0c536e3d6de805f7bac5b22b3bc21217d80807904fd0334e94971ea0c",
+    "repositories_result_refused": "9b6ce7622feafd37eb7bb314d39b714a9572748dfb01ec3dbefd8b251fd6933d",
+    "service_invoke_core": "af516ef24af066cf4ade6221749301aa164d0a37501778d0c693bdfe330a7a01",
+    "service_result_core": "677e48c6835ec88a96bcb7d4de0da032f60ecb7c9943e88a80f6ff7866c02857",
+    "service_result_core_refused": "97b85c87bca9061684d5afd824831659972fb74fdcad2dfa2a1e42baa93b466a",
+    "sessions_query": "2c9f5fa5b284a5ff360cfdd79a1c5eb7797396031868824a5b6fd7eba43696b4",
+    "sessions_result": "e0a60169934205683e717e309309be4a2545a1ece3d0f2644a659c1ae9d009f5",
+    "sessions_result_refused": "88b725a487b08e1a0f6591cdcc4b50fca101a601a16682e53f88b0f3a848abeb",
+    "slot_upsert": "bf95e5f4ce6cebc3337b709952c5a206e382f4a1b486a81cb47c37c7b5a359a1",
+    "slot_upsert_hidden_link": "d15720465815e5524562fec5795c0b790b37a9a44aecbc11ffe30a814a164734",
+    "slot_upsert_intent": "5323e2ace4bea9f58b36b084e398b5824d10b6c5baf5ca02f1859e779a54f3c9",
+    "slot_upsert_viewer": "c4c176b0df8c64012833a8011e3f1c7aa8df4ab7a4fd51d4d9af1b3703b59730"
+  }
+}

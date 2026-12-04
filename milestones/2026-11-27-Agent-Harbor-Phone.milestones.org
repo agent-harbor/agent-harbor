@@ -4,8 +4,8 @@
   :PROPERTIES:
   :manager: @voice-mgr
   :next_steps: PHN-S1 applied 2026-11-27. Next PHN-M1 (manifest, service worker, microphone=(self), mobile-emulation Playwright) and PHN-M4 (rough-note capture) in parallel; PHN-M2 after Notification-Routing's Push sink; PHN-M3 after VCP-1. PHN-O1: origin B approved, its host name awaited from the operator; A (the private-root home.arpa name) is the development stopgap on the operator's own phone.
-  :last_updated: 2026-12-01
-  :current_milestone: PHN-M1
+  :last_updated: 2026-12-04
+  :current_milestone: PHN-M5
   :executive_summary: The phone experience in two phases. P1 is the hub WebUI as an installable PWA, with Web Push, the call surfaces on a phone and rough-note capture. P2 is a Capacitor shell for a locked-phone ring and an Action Button or Quick Settings note.
   :END:
 
@@ -80,7 +80,7 @@
 
 ** PHN-M1: The installable shell
    :PROPERTIES:
-   :status: in_progress
+   :status: done
    :depends_on: PHN-S1
    :complexity: medium
    :END:
@@ -90,7 +90,7 @@
     - [X] A service worker at the origin's root: it caches only the app shell (no task or session data); it handles push, notificationclick and the note upload queue (the shell cache keyed by the bundle hash, =/api/= never cached; push and click, e169ec2327; the queue on a Background Sync, c7a85f5497, with the next launch as Safari's path)
     - [X] The install flows: Chrome's install prompt on Android; on iOS an "Add to Home Screen" guide, since Safari has no prompt (a banner on a phone's browser, Phone-PWA.md § Installing)
     - [X] =Permissions-Policy= lets the hub's own origin use the microphone (=microphone=(self)=), and camera and geolocation stay off
-    - [ ] A narrow-screen layout of the shell's navigation, through WebUI-PRD's owner
+    - [X] A narrow-screen layout of the shell's navigation, through WebUI-PRD's owner (WUI-PHONE-AREQ1, approved 2026-12-02 by ZK; the Design Brief's =phone= review group; ab0f83ca7b..ef3ba6ea30)
 
 *** Verification
     - test_name: phn_m1_installability_e2e
@@ -111,24 +111,36 @@
       file: webui/e2e-tests/phone-pwa/test_phone_pwa_installable.spec.ts
       description: On the signed-in app, the iPhone shows the Share → Add to Home Screen guide and the Pixel the Install button once Chrome fires beforeinstallprompt (dispatched by the test: headless Chromium never fires it); Install shows Chrome's prompt once; "Not now" hides the banner across reloads. Unit tests of the decision in webui/app/src/lib/pwa/__tests__/install-offer.test.ts (12)
       status: passing (2026-11-29, phone-android and phone-ios profiles at 3704cd9966's WebUI, 2 tests in 4.5 min)
+    - test_name: phn_m1_phone_shell
+      file: webui/e2e-tests/phone-pwa/test_phone_shell.spec.ts
+      description: WUI-PHONE-AREQ1 on the home, task, new-note and settings pages at 320 px and the profile's width: no sideways scroll, the top bar's controls and an open question's options are at least 44 × 44, and the safe-area insets are honoured; with a simulated keyboard at 360 × 640 the bottom band hides and a live call's compact bar stays (its mute toggle shown, 44 px controls), lifted by the keyboard's height, while an ended call's bar hides (call-surfaces q7)
+      status: passing (2026-12-03, phone-android and phone-ios profiles on phone-call-bar-keyboard, 2 tests in 8.9 min; the call bar is a stand-in row in the band's real call slot, the real bar's mute toggle being call-surfaces' test)
 
 ** PHN-M2: Web Push on the phone
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: PHN-M1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] The notification settings: a user action asks for permission (iOS requires that), subscribes with the hub's VAPID public key, and registers the subscription through the Push sink's endpoint. Waits for the Push sink's subscription endpoint (Notification-Routing), which API.md does not specify yet
+    - [X] The notification settings: a user action asks for permission (iOS requires that), subscribes with the hub's VAPID public key, and registers the subscription through the Push sink's endpoint (Settings → Notifications → "This device", 91da5972bc; the routes are Notification-Routing's, af4b366aa3)
     - [X] Push display: a title, a plain-words body, a tag for collapsing and retraction, and action buttons where the platform has them (Android); a tap opens the target page (the worker, e169ec2327; checked by phn_m1_worker_push_e2e)
     - [X] Retraction: a "retract" push closes the shown notification with the same tag (e169ec2327; checked by phn_m1_worker_push_e2e)
-    - [ ] Unsubscribe and expiry: a 404 or 410 from the push service removes the subscription (the sink's behaviour, tested end to end here)
+    - [X] Unsubscribe and expiry: a 404 or 410 from the push service removes the subscription (the sink's behaviour, tested end to end here). Unsubscribe is built (Turn off and Remove, 91da5972bc, checked by phn_m2_settings_e2e); the expiry on a 410 is checked end to end by phn_m2_subscription_expiry (d2528e7dd5)
 
 *** Verification
+    - test_name: phn_m2_settings_e2e
+      file: webui/e2e-tests/phone-pwa/test_phone_push_settings.spec.ts
+      description: Playwright Chromium, Pixel 7: Settings → Notifications → Turn on registers the device under its name with a real hub (generated VAPID key); a test notification reaches the device's push endpoint encrypted (aes128gcm) and VAPID-signed; Turn off removes it. The push service is a local RFC 8030 endpoint (allowed_mocks below)
+      status: passing (2026-12-01, phone-android profile at 91da5972bc)
+    - test_name: phn_m2_subscription_expiry
+      file: webui/e2e-tests/phone-pwa/test_phone_push_settings.spec.ts
+      description: When the push service answers 410 Gone to a test push, the hub drops the subscription; the page says the device no longer accepts notifications and lists it no more
+      status: passing (2026-12-01, phone-android profile at d2528e7dd5)
     - test_name: phn_m2_push_e2e
       description: Playwright Chromium: a real service worker gets a push through CDP ServiceWorker.deliverPushMessage; it shows the notification with the right tag, a click opens the target URL, and a retract push closes it. The hub's RFC 8291 encryption is checked against a local push endpoint that decrypts it
-      status: pending (the worker half passes as phn_m1_worker_push_e2e; the hub's RFC 8030 half needs the Push sink)
+      status: passing (2026-12-01: the hub's half, decrypting the hub's push with the device's keys and showing it through the worker, in webui/e2e-tests/phone-pwa/test_phone_push_settings.spec.ts at d2528e7dd5; the worker's click and retract in phn_m1_worker_push_e2e)
       allowed_mocks: the push service (FCM, APNs web push) is replaced by CDP delivery and by a local RFC 8030 endpoint, because Playwright cannot receive a vendor push; the real-device run in PHN-M6 covers the vendor path
 
 ** PHN-M3: The call on the phone
@@ -151,7 +163,7 @@
 
 ** PHN-M4: Rough-note capture
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: PHN-S1 PHN-M1
    :complexity: large
    :END:

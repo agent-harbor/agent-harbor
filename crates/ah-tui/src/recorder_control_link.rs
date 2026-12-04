@@ -39,6 +39,20 @@
 //!   which drops nothing: a dropped end of a burst is announced only by the
 //!   next output, so a quiet agent would leave the task manager's screen
 //!   stale.
+//! * it carries the runner's reports to the daemon
+//!   (`specs/Agent-Session-Supervision.md` §3.3, operator decision
+//!   2026-11-25): a heartbeat every five seconds and the end record of the
+//!   agent's execution, each a never-published carrier frame numbered 0
+//!   (`SessionEventSeqPayload::runner_report_carrier`). This connection is the
+//!   one the kernel attests, which is why reports travel on it and not on the
+//!   event producer's. The link keeps the latest report (an `ended` one is
+//!   never replaced by a heartbeat of its epoch) and sends it again after
+//!   every registration, so a daemon that died before storing it does not
+//!   lose it; storing a report twice changes nothing. With the optional spool
+//!   ([`RunnerReportSpool`]) each report is also written to disk when it is
+//!   made, the spool is emptied once a report has been written to a
+//!   connection, and a link that starts replays the spool's latest report
+//!   first.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -47,8 +61,11 @@ use std::time::Duration;
 use ah_core::recorder_control::RecorderControlCapability;
 use ah_core::task_manager_ipc::connect_trusted;
 use ah_core::task_manager_wire::{
-    RECORDER_CONTROL_ACCEPTED, RegisterRecorderControlPayload, TaskManagerMessage,
+    RECORDER_CONTROL_ACCEPTED, RegisterRecorderControlPayload, SessionEventSeqPayload,
+    TaskManagerMessage,
 };
+use ah_domain_types::session_supervision::RunnerReport;
+use ah_session_supervision::runner_reports::RunnerReportSpool;
 use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
@@ -93,6 +110,10 @@ pub struct InboundRoutes {
     /// the record loop hands to its question pipe. The task manager sends
     /// them here first, as it does `InjectInput`.
     pub answer: mpsc::UnboundedSender<crate::record::QuestionAnswer>,
+    /// `InterruptTurn`: interrupt the agent's current turn and keep the
+    /// session (`specs/REST-Service/API.md` § Interrupt the Current Turn);
+    /// the record loop types the agent's interrupt keys.
+    pub interrupt: mpsc::UnboundedSender<()>,
 }
 
 /// What identifies the recorder to the task manager.
@@ -121,6 +142,9 @@ enum Command {
     Frame(Box<TaskManagerMessage>),
     /// Delivered on this or a later connection.
     Reliable(Box<TaskManagerMessage>),
+    /// A runner report: kept as the latest, sent now and after every
+    /// registration.
+    Report(Box<RunnerReport>),
     Close(oneshot::Sender<()>),
 }
 
@@ -133,9 +157,59 @@ pub struct RecorderControlLink {
 impl RecorderControlLink {
     /// Start the link. It connects in the background.
     pub fn spawn(config: LinkConfig, routes: InboundRoutes) -> Self {
+        Self::spawn_reporting(config, routes, None)
+    }
+
+    /// Start the link of a runner that reports to its daemon, with its
+    /// report spool when it has one (module docs). The spool's latest
+    /// report, left by an earlier runner of the session, is sent first.
+    pub fn spawn_reporting(
+        config: LinkConfig,
+        routes: InboundRoutes,
+        spool: Option<RunnerReportSpool>,
+    ) -> Self {
         let (commands, receiver) = mpsc::channel(QUEUE_FRAMES);
-        let task = tokio::spawn(run(config, routes, receiver));
+        let task = tokio::spawn(run(config, routes, receiver, spool));
         Self { commands, task }
+    }
+
+    /// A cheap handle that hands this link heartbeats ([`Self::report`]),
+    /// for a task of its own ([`spawn_heartbeats`]).
+    pub fn report_sender(&self) -> ReportSender {
+        ReportSender(self.commands.clone())
+    }
+
+    /// Start the heartbeats `reporter` makes on this link
+    /// ([`spawn_heartbeats`]); none without a reporter.
+    pub(crate) fn start_heartbeats(
+        &self,
+        reporter: Option<ah_session_supervision::runner_reports::RunnerReporter>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let sender = self.report_sender();
+        reporter.map(|reporter| spawn_heartbeats(reporter, move |report| sender.report(report)))
+    }
+
+    /// Hand over a heartbeat. Never waits: a heartbeat that finds the queue
+    /// full is dropped, and the next one, five seconds later, takes its place.
+    pub fn report(&self, report: RunnerReport) {
+        let _ = self.commands.try_send(Command::Report(Box::new(report)));
+    }
+
+    /// Hand over a report, waiting at most [`RELIABLE_FRAME_QUEUE_WAIT`] for
+    /// room in the queue: the end record's on the runner's exit path, and
+    /// every report of the passthrough bridge. Returns whether it was queued.
+    pub async fn send_report(&self, report: RunnerReport) -> bool {
+        let command = Command::Report(Box::new(report));
+        match self.commands.send_timeout(command, RELIABLE_FRAME_QUEUE_WAIT).await {
+            Ok(()) => true,
+            Err(mpsc::error::SendTimeoutError::Closed(_)) => false,
+            Err(mpsc::error::SendTimeoutError::Timeout(_)) => {
+                warn!(
+                    "the task manager stopped reading this runner's control link; a runner report is not sent"
+                );
+                false
+            }
+        }
     }
 
     /// Forward PTY output that starts at PTY byte `offset`. Never waits: when
@@ -217,6 +291,45 @@ impl RecorderControlLink {
     }
 }
 
+/// Hands a [`RecorderControlLink`] heartbeats; see
+/// [`RecorderControlLink::report_sender`].
+#[derive(Clone)]
+pub struct ReportSender(mpsc::Sender<Command>);
+
+impl ReportSender {
+    /// Hand over a heartbeat without waiting (a full queue drops it).
+    /// `false` once the link has ended.
+    pub fn report(&self, report: RunnerReport) -> bool {
+        !matches!(
+            self.0.try_send(Command::Report(Box::new(report))),
+            Err(mpsc::error::TrySendError::Closed(_))
+        )
+    }
+}
+
+/// Send `reporter`'s heartbeat every
+/// [`RunnerReporter::heartbeat_interval`](ah_session_supervision::runner_reports::RunnerReporter::heartbeat_interval)
+/// (`supervision.heartbeat-interval`, 5 s by default;
+/// `specs/Agent-Session-Supervision.md` §3.3), the first at once, through
+/// `send`, until `send` says the link has ended (returns `false`) or the task
+/// is aborted. A tick that falls behind is not made up: one heartbeat stands
+/// for the interval it missed.
+pub fn spawn_heartbeats(
+    reporter: ah_session_supervision::runner_reports::RunnerReporter,
+    send: impl Fn(RunnerReport) -> bool + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(reporter.heartbeat_interval());
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            if !send(reporter.heartbeat()) {
+                return;
+            }
+        }
+    })
+}
+
 /// The PTY output most recently forwarded, contiguous, for resending.
 #[derive(Default)]
 struct Ring {
@@ -262,6 +375,10 @@ struct Link {
     size: Option<(u16, u16)>,
     /// Whether a refusal was already logged.
     refused_before: bool,
+    /// The runner's latest report, sent again after every registration.
+    latest_report: Option<RunnerReport>,
+    /// The runner's report spool, when it has one.
+    spool: Option<RunnerReportSpool>,
 }
 
 enum Outcome {
@@ -271,7 +388,21 @@ enum Outcome {
     Closed,
 }
 
-async fn run(config: LinkConfig, routes: InboundRoutes, commands: mpsc::Receiver<Command>) {
+async fn run(
+    config: LinkConfig,
+    routes: InboundRoutes,
+    commands: mpsc::Receiver<Command>,
+    spool: Option<RunnerReportSpool>,
+) {
+    // A report an earlier runner of this session spooled and never delivered
+    // goes first.
+    let latest_report = spool.as_ref().and_then(|spool| match spool.latest() {
+        Ok(latest) => latest,
+        Err(error) => {
+            warn!(spool = %spool.path().display(), %error, "cannot read the runner report spool");
+            None
+        }
+    });
     let mut link = Link {
         next_offset: config.start_offset,
         size: config.initial_size,
@@ -281,6 +412,8 @@ async fn run(config: LinkConfig, routes: InboundRoutes, commands: mpsc::Receiver
         ring: Ring::default(),
         pending: VecDeque::new(),
         refused_before: false,
+        latest_report,
+        spool,
     };
     let mut backoff = RECONNECT_MIN;
     let mut connected_before = false;
@@ -328,6 +461,9 @@ async fn run(config: LinkConfig, routes: InboundRoutes, commands: mpsc::Receiver
                     // changes the size the next registration announces.
                     Some(Command::Frame(frame)) => link.note_size(&frame),
                     Some(Command::Reliable(frame)) => link.pending.push_back(*frame),
+                    Some(Command::Report(report)) => {
+                        link.keep_report(*report);
+                    }
                     Some(Command::Close(done)) => {
                         let _ = done.send(());
                         return;
@@ -351,6 +487,53 @@ impl Link {
         if let TaskManagerMessage::PtyResize(size) = frame {
             self.size = Some(*size);
         }
+    }
+
+    /// Keep `report` as the latest (an `ended` report is not replaced by a
+    /// heartbeat of its epoch) and spool it. Returns whether it is now the
+    /// latest.
+    fn keep_report(&mut self, report: RunnerReport) -> bool {
+        if self.latest_report.as_ref().is_some_and(|kept| !report.may_replace(kept)) {
+            return false;
+        }
+        if let Some(spool) = &self.spool {
+            if let Err(error) = spool.append(&report) {
+                warn!(spool = %spool.path().display(), %error, "cannot spool the runner report");
+            }
+        }
+        self.latest_report = Some(report);
+        true
+    }
+
+    /// Write the latest report, if any, and empty the spool once it is
+    /// written. `Err` when the connection is lost.
+    async fn write_latest_report(
+        &mut self,
+        writer: &mut WriteHalf<ah_core::task_manager_ipc::BoxedIpcStream>,
+    ) -> std::io::Result<()> {
+        let Some(report) = &self.latest_report else {
+            return Ok(());
+        };
+        let json = match report.to_json() {
+            Ok(json) => json,
+            Err(error) => {
+                warn!(%error, "dropping a runner report that cannot be encoded");
+                self.latest_report = None;
+                return Ok(());
+            }
+        };
+        TaskManagerMessage::SessionEventSeq(SessionEventSeqPayload::runner_report_carrier(
+            &json,
+            report.sent_at_ms,
+        ))
+        .write_to(writer)
+        .await?;
+        if let Some(spool) = &self.spool {
+            if let Err(error) = spool.clear() {
+                warn!(spool = %spool.path().display(), %error, "cannot empty the runner report spool");
+            }
+        }
+        Ok(())
     }
 
     fn remember(&mut self, offset: u64, data: &[u8]) {
@@ -493,6 +676,11 @@ impl Link {
                 return Outcome::Lost;
             }
         }
+        // The runner's latest report again: the daemon before may have died
+        // before storing it (module docs).
+        if self.write_latest_report(writer).await.is_err() {
+            return Outcome::Lost;
+        }
 
         loop {
             let command = tokio::select! {
@@ -518,6 +706,13 @@ impl Link {
                 Some(Command::Reliable(frame)) => {
                     if frame.write_to(writer).await.is_err() {
                         self.pending.push_back(*frame);
+                        return Outcome::Lost;
+                    }
+                    continue;
+                }
+                Some(Command::Report(report)) => {
+                    if self.keep_report(*report) && self.write_latest_report(writer).await.is_err()
+                    {
                         return Outcome::Lost;
                     }
                     continue;
@@ -566,6 +761,9 @@ async fn read_inbound(
                 let _ =
                     routes.answer.send((ah_rest_api_contract::SessionDeliverer::Manager, bytes));
             }
+            Ok(TaskManagerMessage::InterruptTurn(_)) => {
+                let _ = routes.interrupt.send(());
+            }
             // `SendPrompt` belongs to an ACP launcher's prompt subscription;
             // nothing else is addressed to a recorder.
             Ok(other) => {
@@ -602,6 +800,8 @@ mod tests {
         let (prepare, prepare_rx) = mpsc::unbounded_channel();
         // A test that reads answers installs its own sender.
         let (answer, _) = mpsc::unbounded_channel();
+        // A test that reads interrupts installs its own sender.
+        let (interrupt, _) = mpsc::unbounded_channel();
         (
             InboundRoutes {
                 inject,
@@ -609,6 +809,7 @@ mod tests {
                 resize,
                 prepare,
                 answer,
+                interrupt,
             },
             inject_rx,
             signal_rx,
@@ -768,6 +969,48 @@ mod tests {
                 .expect("the answer route is open");
             assert_eq!(answer, expected);
         }
+    }
+
+    /// An interrupt of the agent's turn reaches the record loop over the
+    /// control connection (`specs/REST-Service/API.md` § Interrupt the
+    /// Current Turn), and only on its own route: the terminal input route
+    /// gets nothing (control).
+    ///
+    /// @tag ah-tui recorder
+    /// @spec specs/REST-Service/API.md#interrupt-the-current-turn
+    #[tokio::test]
+    async fn the_link_routes_an_interrupt_of_the_turn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("tm.sock");
+        let (mut routes, mut inject_rx, _signal_rx, _resize_rx, _prepare_rx) = routes();
+        let (interrupt, mut interrupt_rx) = mpsc::unbounded_channel();
+        routes.interrupt = interrupt;
+
+        let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket).expect("bind");
+        let _link = RecorderControlLink::spawn(
+            LinkConfig {
+                socket: socket.clone(),
+                session_id: "ses-interrupt".into(),
+                session_socket: None,
+                capability: RecorderControlCapability::mint(),
+                start_offset: 0,
+                initial_size: None,
+            },
+            routes,
+        );
+        let (mut stream, _) = accept_registration(&mut listener, RECORDER_CONTROL_ACCEPTED).await;
+        TaskManagerMessage::InterruptTurn(ah_core::task_manager_wire::INTERRUPT_TURN_CURRENT)
+            .write_to(&mut stream)
+            .await
+            .expect("send the interrupt");
+        tokio::time::timeout(Duration::from_secs(10), interrupt_rx.recv())
+            .await
+            .expect("the interrupt in time")
+            .expect("the interrupt route is open");
+        assert!(
+            inject_rx.try_recv().is_err(),
+            "control: the interrupt is not terminal input"
+        );
     }
 
     /// The link survives the task manager going away: it reconnects to the
@@ -937,6 +1180,149 @@ mod tests {
             TaskManagerMessage::PtyData(b"served".to_vec())
         );
         refused.close(Duration::from_secs(5)).await;
+    }
+
+    /// The runner report a frame carries, when it is a runner-report
+    /// carrier (`RUNNER_REPORT_CARRIER_SEQ`).
+    fn carried_report(frame: &TaskManagerMessage) -> Option<RunnerReport> {
+        let TaskManagerMessage::SessionEventSeq(payload) = frame else {
+            return None;
+        };
+        if payload.seq != ah_core::task_manager_wire::RUNNER_REPORT_CARRIER_SEQ {
+            return None;
+        }
+        match payload.decode_event() {
+            Ok(ah_rest_api_contract::SessionEvent::RunnerReport(event)) => {
+                Some(RunnerReport::from_json(&event.report_json).expect("a valid carried report"))
+            }
+            _ => None,
+        }
+    }
+
+    fn runner_report(
+        kind: ah_domain_types::session_supervision::RunnerReportKind,
+        runner_pid: u32,
+        sent_at_ms: u64,
+    ) -> RunnerReport {
+        use ah_domain_types::session_supervision::{
+            RUNNER_REPORT_SCHEMA, RunnerContainmentState, RunnerReportKind,
+        };
+        RunnerReport {
+            schema: RUNNER_REPORT_SCHEMA,
+            kind,
+            session_id: "ses-reports".into(),
+            execution_epoch: Some(7),
+            runner_pid,
+            host_boot_id: "boot".into(),
+            sent_at_ms,
+            containment: RunnerContainmentState::default(),
+            end: (kind == RunnerReportKind::Ended).then(|| serde_json::json!({"class": "x"})),
+        }
+    }
+
+    /// Agent Session Supervision §3.3, the runner's side: a report travels
+    /// as a carrier frame numbered 0; the spool's report, left by an earlier
+    /// runner of the session, goes first and the spool is emptied once it
+    /// is written; an `ended` report is not displaced by a later heartbeat of
+    /// its epoch; and the latest report is sent again after the task manager
+    /// restarts, so a daemon that died before storing it does not lose it.
+    ///
+    /// The task manager is a bare IPC listener that reads frames, as in the
+    /// link's other tests: what is under test is what the link sends; what the
+    /// daemon does with it is `ah-server`'s
+    /// `test_session_supervision_runner_report_is_stored_from_the_attested_runner`.
+    #[tokio::test]
+    async fn runner_reports_are_carried_kept_and_replayed() {
+        use ah_domain_types::session_supervision::RunnerReportKind;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("tm.sock");
+        let spool = RunnerReportSpool::new(
+            RunnerReportSpool::path_for(dir.path(), "ses-reports"),
+            64 * 1024,
+        );
+        let earlier = runner_report(RunnerReportKind::Heartbeat, 100, 1);
+        spool.append(&earlier).expect("seed the spool");
+        let (routes, _inject_rx, _signal_rx, _resize_rx, _prepare_rx) = routes();
+        let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket).expect("bind");
+        let link = RecorderControlLink::spawn_reporting(
+            LinkConfig {
+                socket: socket.clone(),
+                session_id: "ses-reports".into(),
+                session_socket: None,
+                capability: RecorderControlCapability::mint(),
+                start_offset: 0,
+                initial_size: None,
+            },
+            routes,
+            Some(spool.clone()),
+        );
+
+        let (mut first, _) = accept_registration(&mut listener, RECORDER_CONTROL_ACCEPTED).await;
+        assert_eq!(
+            next_frame(&mut first).await,
+            TaskManagerMessage::BacklogFloor(0)
+        );
+        assert_eq!(
+            carried_report(&next_frame(&mut first).await),
+            Some(earlier),
+            "the spooled report of an earlier runner goes first"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while spool.path().exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !spool.path().exists(),
+            "the spool was not emptied once its report was written"
+        );
+
+        let heartbeat = runner_report(RunnerReportKind::Heartbeat, 200, 2);
+        assert!(link.report_sender().report(heartbeat.clone()));
+        assert_eq!(
+            carried_report(&next_frame(&mut first).await),
+            Some(heartbeat)
+        );
+        let ended = runner_report(RunnerReportKind::Ended, 200, 3);
+        assert!(link.send_report(ended.clone()).await);
+        assert_eq!(
+            carried_report(&next_frame(&mut first).await),
+            Some(ended.clone())
+        );
+        // A later heartbeat of the same epoch does not displace the end
+        // record: nothing is sent for it, and the next frame is the output
+        // forwarded after it.
+        link.report(runner_report(RunnerReportKind::Heartbeat, 200, 4));
+        link.forward_pty(0, b"after");
+        assert_eq!(
+            next_frame(&mut first).await,
+            TaskManagerMessage::PtyData(b"after".to_vec()),
+            "a heartbeat displaced the end record"
+        );
+
+        // The task manager restarts: the end record is sent again.
+        drop(first);
+        drop(listener);
+        let _ = std::fs::remove_file(&socket);
+        let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket).expect("rebind");
+        let (mut second, _) = accept_registration(&mut listener, RECORDER_CONTROL_ACCEPTED).await;
+        assert_eq!(
+            next_frame(&mut second).await,
+            TaskManagerMessage::BacklogFloor(0)
+        );
+        assert_eq!(
+            next_frame(&mut second).await,
+            TaskManagerMessage::PtyData(b"after".to_vec())
+        );
+        assert_eq!(
+            carried_report(&next_frame(&mut second).await),
+            Some(ended),
+            "the end record was not sent again after the restart"
+        );
+        link.close(Duration::from_secs(5)).await;
+        assert!(
+            !spool.path().exists(),
+            "the spool outlived the delivery of the last report"
+        );
     }
 
     /// AH-EXIT-HANG (`specs/CLI/session.md` SESSEND-AREQ1): a task manager
