@@ -177,10 +177,11 @@ that does not resolve on this host fails the launch, as it fails a
   dialling the old address and its requests fail until the agent is
   launched again. A proxy host on a reserved or static address avoids it.
 - A name that also resolves through DNS inside the sandbox (a name of the
-  public DNS rather than a `.local` one) has the addresses it resolves to
-  there admitted by the filtering resolver, as any allowlisted name's are,
-  without the port restriction. The relay never dials them; the name is
-  kept on the allowlist only so the sandbox's DNS stays filtered.
+  public DNS rather than a `.local` one) keeps the sandbox on its filtering
+  resolver, and every address the resolver admits for it there is narrowed
+  to the proxy's port as the dialled address is, for as long as it is
+  admitted. The relay never dials them; the agent, which shares the
+  sandbox, reaches no other port of any of them.
 
 Before Q93 the allowlist admitted the proxy by name and left the relay to
 resolve it inside the sandbox. A name this host resolves by other means than
