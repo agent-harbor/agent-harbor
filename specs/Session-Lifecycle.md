@@ -114,13 +114,17 @@ Manager Agent, a channel adapter) sends a message into a session:
   consumption. There are two live transports, tried in this order:
   1. a **registered structured-prompt consumer**, which acknowledges a complete structured
      frame and turns the message into a new agent turn;
-  2. failing that, the **PTY that wraps the session's TUI**, written as terminal input
+  2. when no structured-prompt consumer is registered, the **PTY that wraps the session's
+     TUI**, written as terminal input
      ended with Enter as a terminal sends it, a carriage return (`\r`). A TUI reads its
      terminal in raw mode, where a line feed is Ctrl+J and does not submit (Claude Code
      inserts a line break), and a line-reading program gets the `\r` as `\n` from the
      terminal (`ICRNL`).
 
-  Canonical delivered history is projected only after the chosen transport succeeds.
+  Canonical delivered history is projected only after the chosen transport succeeds. A
+  structured delivery whose outcome is ambiguous (the consumer may have taken the frame) is
+  never retried on the PTY or re-dispatched: its operation stays `uncertain` until it is
+  reconciled ([REST-Service/API.md](REST-Service/API.md), `deliveryState`).
 
 - **If `Dormant`** and its status ends only the execution -- append the message to the durable
   inbox and atomically transition to `Resuming`: restore the session (snapshot + session file),
@@ -286,19 +290,19 @@ path.
 - The entry is removed when the session completes, fails (a launch refused before it started
   included), is cancelled or is deleted. A Dormant session (`stopped`, `paused`) keeps it.
 - The removal is made at the one point every status write passes, the server's session lifecycle
-  journal: its observer forgets the entry on a terminal status or a removal, whichever path wrote it
-  (a REST update, the status the session's recorder publishes, a deletion). At start-up the server
+  journal: its observer forgets the entry on one of those statuses or a removal, whichever path
+  wrote it (a REST update, the status the session's recorder publishes, a deletion). At start-up the server
   also forgets the entry of every session that is gone or has ended (while it was down, or by
   another process).
 - A session's end reaches its durable event log about a second before its row (measured 0.6 to
   1.1 s); the REST API reports the end from the event meanwhile. A daemon stopped in between
   leaves the row `running`. At the next start, before the remaining `running` rows are marked
-  `stopped` (`Dormant`), a `running` row whose latest status event is `completed`, `failed` or
-  `cancelled` takes that status, ended at that event's time
-  (`ah_rest_server::startup_reconciliation`). So a session that finished is not made resumable,
+  `interrupted` (`Dormant`), a `running` row whose latest status event is `completed`, `failed`,
+  `cancelled`, `stopped` or `interrupted`, and newer than the session's latest start or resume,
+  takes that status, ended at that event's time (`ah_rest_server::startup_reconciliation`). So a
+  session that finished is not made resumable, a deliberate stop stays `stopped`,
   the API reports the same end before and after the restart, and the start-up pass above removes
-  its entry. A session interrupted while it ran (its latest status event not terminal) is
-  `Dormant` as before. `GET /api/v1/sessions/{id}` reports `terminalStatusPersisted`: `true` once
+  its entry. A session interrupted while it ran (no such status event) is marked `interrupted`. `GET /api/v1/sessions/{id}` reports `terminalStatusPersisted`: `true` once
   the row holds the terminal status reported, so a client that keeps a record of the finished
   session takes it then, not at the first terminal status it reads.
 
