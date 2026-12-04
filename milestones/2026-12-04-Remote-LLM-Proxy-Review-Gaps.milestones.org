@@ -69,3 +69,24 @@
 
 *** Outstanding Tasks
     - [ ] Write the two tests above first; the second fails on today's code, which checks a key on guest relays only.
+
+** RLPG-M3: A session id two servers claim is refused as ambiguous, not routed to the first
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =SessionRoutingTable= answers =ambiguous= (with the servers that claim the id) for a request without a server name when =RemoteSessionIndex= or the discovery finds the id on more than one server, and sends nothing to any of them; the control socket's =SessionRouteReply= and the CLI's brokered commands and attach report it ([[file:../specs/Remote-Mode.md][Remote-Mode.md]] § 3.5 Transparent CLI Brokering, routing table and control socket).
+
+*** Verification
+    - test_name: an_unqualified_session_id_two_servers_claim_is_ambiguous
+      description: Two test servers in the catalog both list session id X; an unqualified GetSession, SendSessionPrompt, StopSession and AttachSessionTerminal for X answer ambiguous naming both, and neither server receives the prompt or the stop. Today the server whose name sorts first receives them. Control: the same requests with a server name reach that server; an id only one server lists is routed as today.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-server/src/session_index.rs - =server_of= returns the first server by name that lists the id.
+    - crates/ah-server/src/session_router.rs - =SessionRoutingTable=, the discovery on every online server.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's code.
