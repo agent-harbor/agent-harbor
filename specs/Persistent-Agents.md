@@ -236,15 +236,13 @@ path.
 `disjoint-repository-llm-policy` refusal of a seed is not tested (the seeded row
 starts with the parent's persisted account affinity, and the launch re-binds it
 within its own repository policy as a continuation's launch does, but no test
-seeds into a repository whose policy is disjoint from the parent's); a parent on
-another server hands over no history exposure (the block below
-says it does, through the account handoff of a leadership migration); and
+seeds into a repository whose policy is disjoint from the parent's); and
 a seeded launch with a server target (`--server`, `--api-base-url`)
 or `--acp` is refused, because the seed is written and carried only by a launch
 on this machine.
 
-**A seeded parent's history exposure.** ☐ Not built yet. This is the reading of "It
-inherits the parent's repository history" (FM2 Spec Changes record 17). A parent's history
+**A seeded parent's history exposure.** ✓ Built (FM2 slice R17, 2026-12-04). This is
+the reading of "It inherits the parent's repository history" (FM2 Spec Changes record 17). A parent's history
 exposure is the set of repositories whose history its context saw
 (`history_exposed_repositories` of its account affinity). A seed takes it, with the
 parent's account, from the same account handoff that
@@ -276,11 +274,20 @@ on another server hand over the same set:
 A branch pushed to VCS, with or without unpersisted patches, does not carry the
 exposure: it carries the tree, not the repositories the transcript saw (a repository
 that was parked or removed, or whose history came from the parent's own parent, leaves
-no trace in it). The current build hands over no history exposure for a parent on
-another server: it inherits that parent's account when permitted, from
-`accountAffinity`, and nothing else of its affinity.
+no trace in it).
 
 _Approved 2026-12-01 by ZK (record 17)._
+
+How FM2 slice R17 builds this. The read is `GET /api/v1/sessions/{id}/account-handoff`
+([REST API](REST-Service/API.md), beside the AHR download); the server serves it from
+the code that builds a migration's handoff from the session's record. A parent on a
+server that does not hand over the handoff (a server older than the read answers `404`;
+a refusal answers `403` or `404`) is not seeded: the launch fails before anything is
+written, naming the server and the status it answered. Starting the seed from the
+account in the session view alone would leave out the parent's history exposure, and
+with it the policy that bounds which accounts the seeded session may be bound to.
+(Approval pending: FM2 Spec Changes record 20, a seed parent whose server does not
+hand over the account handoff.)
 
 **Where `--json` reports the coverage.** A seeded launch's `--json` output is the
 launcher's usual single JSON object, which gains two fields: `seededFrom`, the

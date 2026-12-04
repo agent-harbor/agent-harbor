@@ -8650,6 +8650,27 @@ pub(crate) async fn tenant_session_row_view(
     Ok(Some(session))
 }
 
+/// Admit a read of `session_id`'s AHR by the request's tenant, or fail with
+/// `404` naming the session: the check `GET /api/v1/sessions/{id}/recording
+/// ?format=ahr` makes, shared with every read authorized as that download is
+/// (`GET /api/v1/sessions/{id}/account-handoff`, `specs/Persistent-Agents.md`
+/// § Seeding a session). The route-level gates run before it, in the tenant
+/// middleware: the caller's credential, and the Manager token's deny-by-default
+/// allowlist, which holds neither route.
+pub(crate) async fn authorize_session_ahr_read(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<()> {
+    // The id becomes a path under the recordings directory, so an unsafe one
+    // is refused before anything derives a path from it, the tenant check's
+    // legacy-material probe included.
+    if !ahr_events::is_safe_session_id_component(session_id) {
+        return Err(ServerError::SessionNotFound(session_id.to_string()));
+    }
+    require_tenant_session_row(state, tenant_ctx, session_id).await
+}
+
 /// `GET /api/v1/sessions/{id}/recording?format=ahr`: the session's
 /// `events.ahr`, byte for byte, for a client that converts it itself (an AHR
 /// import, Fleet-Session-Archive.md §5). `404` names the session when it is
@@ -8659,13 +8680,7 @@ async fn download_session_recording_ahr(
     tenant_ctx: &TenantContext,
     session_id: &str,
 ) -> ServerResult<Response> {
-    // The id becomes a path under the recordings directory, so an unsafe one
-    // is refused before anything derives a path from it, the tenant check's
-    // legacy-material probe included.
-    if !ahr_events::is_safe_session_id_component(session_id) {
-        return Err(ServerError::SessionNotFound(session_id.to_string()));
-    }
-    require_tenant_session_row(state, tenant_ctx, session_id).await?;
+    authorize_session_ahr_read(state, tenant_ctx, session_id).await?;
     let bytes = match (
         state.ahr_event_writers.as_ref(),
         state.config.recordings_dir.as_ref(),
@@ -8709,6 +8724,32 @@ async fn download_session_recording_ahr(
     );
     headers.insert("x-ah-recording-format", HeaderValue::from_static("ahr"));
     Ok((StatusCode::OK, headers, Body::from(bytes)).into_response())
+}
+
+/// `GET /api/v1/sessions/{id}/account-handoff`: the session's account
+/// handoff, the [`SwitchOsAccountHandoff`] a leadership migration carries
+/// (`specs/Session-Leadership-Migration.md` § Migration Flow, step 6), built
+/// from the session's record by the same code
+/// ([`crate::switch_os::recorded_account_handoff`]). A seed whose parent is on
+/// this server reads it beside the parent's AHR, so the seeded session
+/// inherits the parent's account and history exposure
+/// (`specs/Persistent-Agents.md` § Seeding a session, "A seeded parent's
+/// history exposure").
+///
+/// It is authorized as the session's AHR download is
+/// ([`authorize_session_ahr_read`]): `404` names the session when it is not
+/// the tenant's. The tenant middleware admits no executor recording-upload
+/// token here, and the Manager token's allowlist does not hold the route.
+pub async fn get_session_account_handoff(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ServerResult<Json<SwitchOsAccountHandoff>> {
+    authorize_session_ahr_read(&state, &tenant_ctx, &session_id).await?;
+    let handoff =
+        crate::switch_os::recorded_account_handoff(state.db.pool(), &tenant_ctx, &session_id)
+            .await?;
+    Ok(Json(handoff))
 }
 
 /// Download durable session recording data reconstructed from AHR events.
