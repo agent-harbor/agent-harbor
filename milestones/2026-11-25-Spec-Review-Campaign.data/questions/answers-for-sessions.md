@@ -2638,3 +2638,69 @@ Invalidation.md` (a loss-class row for a set in-flight word), the shim, the fina
 - Decided: sample only final blocks (at or below the family's finality depth).
 - Open (do not apply yet): the operator said "Blocks have hashes. We should not key anything on block height"; a fork
   checks whether the sampler or corpus keys on height. The pinning and sample-class parts wait for that result.
+
+### Q-1314 — production samples are pinned by block hash; final blocks only (2026-12-04, supersedes the partial entry)
+
+- Decision: every production sample is pinned by chain id, block hash and parent hash, and nothing in sampling, the
+  corpus or the divergence rate is keyed on block height. The sampler takes only final blocks, by the chain's
+  configured `finality.rule`. A sample whose block left the canonical chain is `orphaned`, never `divergent`;
+  `unavailable` and `infrastructure` are reported beside the rate; the rate is `divergent / (divergent + matched)`;
+  only `divergent` samples are promoted into the corpus (raw failures kept).
+- Facts: nothing is keyed on height today; samples are keyed by transaction hash alone, so a reorganized-away sample
+  re-resolves to another inclusion and is counted as a divergence (Q-1314.md, facts section).
+- Applies to: codetracer-pm `spec/Testing/Blockchain-Recorder-Test-Suites.md` §5 and §6 (sampling, canary), and
+  `spec/BlockTracer/Trace-Processing.md` §5.3 (divergence signal).
+- Open for the owner: the downgrade threshold (rate and window) that marks a chain down.
+
+### Q-1311 — per-object recordings refuse unordered atomic sites (2026-12-04)
+
+- Decision: record-time refusal naming the regime and site count, suggesting the total-order regime; no recording that
+  cannot replay is made.
+- Applies to: the codetracer-pm spec named in `Q-1311.md` (inbox `d075/Q2`) and the recorder's pre-recording scan.
+
+### Q-1315 — the GPUI capture lane waits, then escalates (2026-12-04)
+
+- Decision: `--quit-after-ms` plus a 30 s grace (proposed); then `hung app`, SIGTERM to the lane's own PID, SIGKILL
+  after 5 s, reap, restore the shim; never green.
+- Applies to: the codetracer-pm spec named in `Q-1315.md` (inbox `d075/Q6`) and the capture lane.
+
+### Q-1316 — glibc 2.31 floor, as an organisation-wide policy (2026-12-04)
+
+- Decision: glibc 2.31 floor for the portable tarball's glibc-linked objects (RHEL 8 via the musl tarball), and a new
+  metacraft-dev-guidelines policy for all distributed Linux software; Packaging.md points to it.
+- Applies to: agent-harbor `specs/Packaging.md` § Supported Linux systems (the drafted sentence of `a49419b46`, its
+  "Decision Needed" note removed, plus a link to the policy), `docs/Linux-Binary-Portability.md`, and a new
+  metacraft-dev-guidelines policy section. Drafted policy wording: in `Q-1316.md`.
+
+### Q-1317 — a one-host failure is unexplained, not exempt (2026-12-04)
+
+- Decision: a new failure on one host counts against the change when it is in the code the change touches, unless the
+  test passes on that host at the change's base revision.
+- Applies to: metacraft-dev-guidelines `policies/branching-policy.md` § "Test Scope: Focused on `agents`, Complete at
+  Promotion".
+
+### Q-1314a — a chain is down above a 10% divergence rate (2026-12-04)
+
+- Decision (operator: "A rate threshold, must be quite a bit higher - e.g. 10%. We display the rate on the chain info
+  page if non-zero."): debug-down when the divergence rate over 24 h exceeds a configurable threshold, default 10%;
+  any non-zero rate is shown on the chain info page.
+- Applies to: codetracer-pm `spec/BlockTracer/Trace-Processing.md` §5.3 and the chain info page spec. Drafted wording:
+  in `Q-1314a.md`.
+
+### Q-1318 — a mandatory bounded park (2026-12-04)
+
+- Decision: the consumer parks on the wait word with a mandatory bound; never busy-polls.
+- Applies to: `RunQuota-Shared-Memory-Structures.md` § "The signalling rule" (drafted wording in `Q-1318.md`).
+
+### Q-1319 — nim-shm-queue recovers a stuck ticket by owner and deadline (2026-12-04)
+
+- Decision: reservations carry their owner; a ticket unpublished past a short, configurable deadline is skipped
+  (counted, owner recorded), whether its writer died or is wedged. The record of 2026-11-16 is resolved by it.
+- Applies to: nim-shm-queue `README.md` (Layer 1), nim-shm-lease `README.md` §M7 (the repair now exists), the record
+  `reprobuild-pm/issues/2026-11-16-shm-queue-ring-drain-stalls-for-good-on-a-producer-killed-between-reserve-and-publish.md`,
+  and a milestone for the owner anchor. Drafted wording: in `Q-1319.md`.
+
+### Q-1320 — the crumb shows the page's workspace (2026-12-04)
+
+- Decision: on a workspace's own pages the crumb is that workspace's, though it is not the selected one.
+- Applies to: WSIX-AREQ8 (drafted wording in `Q-1320.md`).
