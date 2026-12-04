@@ -712,6 +712,10 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///   bound to, which the hub reloads when it restarts (migration
 ///   `20261118000100_llm_proxy_usage_bindings`; LLM-Request-Capture.md
 ///   LRC-AREQ1, "A binding outlasts a hub restart");
+/// * `llm_proxy_usage_records`: the proxy's usage records, kept when the
+///   hub's `llm-proxy.persist-usage` is on (migration
+///   `20261204001000_llm_proxy_usage_records`; LLM-Request-Capture.md
+///   LRC-AREQ7);
 /// * `credential_pool_claims`: the claim authority's reserve-to-consume
 ///   claims of credential pool members (migration
 ///   `20261119000300_credential_pool_claims`; Credentials-Management.md
@@ -908,7 +912,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 56] = [
+const UNSERVED_TENANT_TABLES: [&str; 57] = [
     "agents",
     "runtimes",
     "operations",
@@ -921,6 +925,7 @@ const UNSERVED_TENANT_TABLES: [&str; 56] = [
     "llm_proxy_revoked_devices",
     "llm_proxy_registrations",
     "llm_proxy_usage_bindings",
+    "llm_proxy_usage_records",
     "credential_pool_claims",
     "account_limit_windows",
     "account_limit_observations",

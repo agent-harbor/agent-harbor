@@ -2812,7 +2812,9 @@ With the setting on:
   most 5 seconds, half of the proxy's 10-second post limit, and answers `503`
   with `Retry-After` when it cannot commit within it (the write lock not taken
   in time, the database failing); it answers `429` with `Retry-After` when its
-  writer is saturated and it does not try. Both are transient to the proxy,
+  writer is saturated and it does not try: at most four posts commit at once,
+  since SQLite takes one writer at a time and a fifth would wait past the
+  bound anyway. Both answers carry `Retry-After: 1`. Both are transient to the proxy,
   which keeps the items at the front of its backlog and posts them again. A
   busy hub never answers a final `4xx`, which would drop the batch. No commit
   the hub waits for outlasts the proxy's limit, so the proxy never re-posts a
@@ -2827,8 +2829,12 @@ With the setting on:
   already stores (LRC-AREQ1, "A binding outlasts a hub restart"); it is not
   written as a usage row.
 - **A retention bound.** A row is deleted `llm-proxy.usage-retention-days`
-  days after it was written (default 30), and with its session. The in-memory bounds of LRC-AREQ1 still bound the live channel;
-  they no longer drop what is stored.
+  days after it was written (default 30), by a sweep the hub runs at start
+  and hourly. A session deleted through the API
+  (`DELETE /api/v1/sessions/{id}`) takes its rows with it at once; the rows
+  of a session that ends any other way, or that the hub holds no row for,
+  go with the sweep. The in-memory bounds of LRC-AREQ1 still bound the live
+  channel; they no longer drop what is stored.
 - **Readers resume from the rows.** After a restart the hub serves a session's
   stored rows on `GET /api/v1/sessions/{id}/events`, ordered by capture
   session and `seq`, before the live records, so the device recorder and the
