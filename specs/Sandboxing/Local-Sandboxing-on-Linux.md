@@ -1,5 +1,5 @@
 <!-- cspell:ignore RMODE -->
-<!-- cspell:words buildx Buildah conmon graphroot runroot moby runquota vhost -->
+<!-- cspell:words buildx Buildah conmon graphroot runroot moby runquota runquotad unadmitted vhost -->
 
 # Local Sandboxing on Linux
 
@@ -704,75 +704,109 @@ overlay mounts live in its mount namespace and end with it.
   proposed §21 split.
 - The job's `pids.max`, `memory.max` and `cpu.max` therefore bound all its
   containers together.
-- **Each container is a leased tree** (decision of 2026‑12‑01 by the CI
-  campaign's owner). Container work is admitted by RunQuota like any other
-  leased work, so the rule that only leased work is gated holds for
-  containers too. Podman keeps `cgroups = "disabled"`, so it creates no
-  cgroups of its own. The service's OCI runtime is instead Agent Harbor's
-  wrapper around `crun` (`runtime = "ah-oci-runtime"` in the generated
-  `containers.conf`), and the wrapper gives each container a lease:
+- **Containers are admitted one by one only when the job's configuration
+  says so** (opt-in, restated 2026‑12‑04). By default nothing admits a
+  container: every container runs in the service's own cgroup inside the
+  job, under the job's bounds, as above. A host opts in through the job's
+  host integration
+  ([Configuration § Sandbox host integrations](../Configuration.md#sandbox-host-integrations)):
+  an integration in `[sandbox-jobs.integrations]` that delegates a cgroup
+  subtree (§21) may also name a `container-admission` program. Podman keeps
+  `cgroups = "disabled"`, so it creates no cgroups of its own. The service's
+  OCI runtime is Agent Harbor's wrapper around `crun`
+  (`runtime = "ah-oci-runtime"` in the generated `containers.conf`). With an
+  admission program configured, the wrapper hands each container to it:
   1. **Create.** `crun create` makes the container's init process, stopped
-     before its program runs. The wrapper then starts one lease holder for the
-     container: a small process of the wrapper that is a RunQuota client of
-     the job's carried endpoint (§5.4.2).
-  2. **Request.** The holder asks for one lease:
-     - width `1:<cores>`, or `1:N` when the container was started with
-       `--cpus N`;
-     - the container's `--memory` as the lease's memory, when given;
-     - stats key `ci/container/<image reference>`;
-     - session `ci/job/<AH_SANDBOX_JOB_ID>/containers`. This is the job's own
-       session group for its containers. The service starts before any step
-       has named its session, and session groups rank requests only within
-       the job's owner, so the step's session is not needed.
+     before its program runs. The wrapper then starts the admission program
+     for that container, as the workload, inside the sandbox. Its
+     environment names the container:
+     - `AH_CONTAINER_PID`: the init process, as the sandbox's pid namespace
+       sees it;
+     - `AH_CONTAINER_IMAGE`: the image reference;
+     - `AH_CONTAINER_CPUS` and `AH_CONTAINER_MEMORY` (bytes): the container's
+       `--cpus` and `--memory`, when given;
+     - `AH_SANDBOX_JOB_ID`;
+     - `AH_CONTAINER_CGROUP_ROOT`: the delegated subtree's path inside
+       (the integration's `{cgroup}`);
+     - the integration's own `env`.
+  2. **Admission.** The program decides how the container runs. It may wait
+     as long as it needs, for example in a resource governor's queue. When it
+     has placed the init process in a cgroup under the delegated subtree, it
+     writes the line `admitted` to its standard output. The wrapper then runs
+     `crun start`. The container and everything it starts run at the limits
+     the program set on that cgroup.
+  3. **Holding.** The program stays running while the container runs, and
+     exits when the init process exits; it may watch the process through a
+     pidfd. `crun delete` closes the program's standard input and, after a
+     grace period, ends it. Teardown's recursive `cgroup.kill` ends what is
+     left.
+  4. **Refusal.** The program may write `refused <reason>`, exit, or fail to
+     start. The container then runs **unadmitted**, in the service's own
+     cgroup inside `job/`, under `job/`'s bounds. The wrapper writes one
+     notice line to the container's log and to the job's standard error,
+     naming the reason. A container is never failed for want of admission.
+  5. **What the program cannot do.** It runs as the workload, so it can write
+     only inside the delegated subtree (§21). It cannot raise `job/`'s or the
+     job's own bounds, whatever it places.
 
-     The request waits in admission as a leased step does.
+  **The `runquota` preset** names Agent Harbor's built-in RunQuota holder,
+  `ah-oci-runtime runquota-hold`, as the program (decision of 2026‑12‑01 by
+  the CI campaign's owner that each container is a leased tree, applied only
+  where the preset is configured). The holder is a RunQuota client of the
+  job's carried endpoint (§5.4.2). It asks for one lease:
+  - width `1:<cores>`, or `1:N` when the container was started with
+    `--cpus N`;
+  - the container's `--memory` as the lease's memory, when given;
+  - stats key `ci/container/<image reference>`;
+  - session `ci/job/<AH_SANDBOX_JOB_ID>/containers`. This is the job's own
+    session group for its containers. The service starts before any step has
+    named its session, and session groups rank requests only within the job's
+    owner, so the step's session is not needed.
 
-     **A container started without `--memory`** asks for the learned peak of
-     its stats key (`ci/container/<image reference>`, RunQuota's measured
-     command shape). With no history yet, it asks for the client's default
-     request. Its leaf's memory cap then **measures without enforcing**
-     (`memory.max = max`, the client's advisory cap), so the container is not
-     OOM-killed by a guess. A leased container's leaf sits under
-     `runquota/`, not under `job/`, so `job/`'s `memory.max` (the bound on
-     unleased work) does not apply to it either. What bounds it is the job's
-     `sbx-<uuid>/` ceiling (the host-relative `memory-max`) and RunQuota's
-     memory-pressure gate on later grants. Its measured peak is recorded
-     under the stats key, so the next start of the same image asks for that.
-     With `--memory M`, the lease asks for `M` and the cap is enforced at `M`,
-     as Docker's flag promises.
+  The request waits in admission as a leased step does. **A container
+  started without `--memory`** asks for the learned peak of its stats key
+  (RunQuota's measured command shape). With no history yet, it asks for the
+  client's default request. Its leaf's memory cap then **measures without
+  enforcing** (`memory.max = max`, the client's advisory cap), so the
+  container is not OOM-killed by a guess. A leased container's leaf sits
+  under `runquota/`, not under `job/`, so `job/`'s `memory.max` (the bound on
+  unleased work) does not apply to it either. What bounds it is the job's
+  `sbx-<uuid>/` ceiling (the host-relative `memory-max`) and RunQuota's
+  memory-pressure gate on later grants. Its measured peak is recorded under
+  the stats key, so the next start of the same image asks for that. With
+  `--memory M`, the lease asks for `M` and the cap is enforced at `M`, as
+  Docker's flag promises. On the grant the holder creates the placement leaf
+  that RunQuota's client creates for a capped tree
+  (`runquota/group-<session>/cap-<…>/`, with `cpu.max` = the grant and
+  `memory.max` = the lease's memory), moves the init process there and writes
+  `admitted`. It releases the lease when the init process exits; if the holder
+  itself dies, the daemon reclaims the lease as it does for any lost
+  supervisor. A refused lease, or an unreachable endpoint, is a refusal
+  (step 4).
 
-  3. **Grant.** On the grant, the holder creates the placement leaf the
-     RunQuota client creates for a capped tree
-     (`RUNQUOTA_CGROUP_ROOT=/sys/fs/cgroup/runquota`:
-     `runquota/group-<session>/cap-<…>/` with `cpu.max` = the grant and
-     `memory.max` = the lease's memory). It moves the container's init
-     process into the leaf, and the wrapper runs `crun start`. The container
-     and everything it starts run at the granted width.
-  4. **Release.** The holder watches the init process through a pidfd. When
-     the process exits, the holder removes the leaf once it is empty and
-     closes its connection, which releases the lease. `crun delete` makes
-     sure of both. If the holder itself dies, the daemon reclaims the lease
-     as it does for any lost supervisor. Teardown's recursive `cgroup.kill`
-     ends what is left.
-  5. **Denial.** The daemon may refuse the request, or the endpoint may be
-     unreachable or not carried. Then the container runs **unleased**, in the
-     service's own cgroup inside `job/`, under `job/`'s bounds. The wrapper
-     writes one notice line to the container's log and to the job's standard
-     error, naming the reason. A container is never failed for want of a
-     lease.
+  Tests. The generic ones use an admission program the test writes, a shell
+  script that creates a cgroup under the delegated subtree, sets its
+  `cpu.max`, moves `AH_CONTAINER_PID` there and writes `admitted`. They need
+  no RunQuota:
+  - `t_ah_sandbox_job_container_runs_where_its_admission_program_placed_it`:
+    `docker run` of a busy loop runs at the test program's `cpu.max`, above
+    `job/`'s `cpu.max`, and the program saw the container's variables.
+  - `t_ah_sandbox_job_container_runs_unadmitted_when_refused`: a program that
+    writes `refused test` gives a container that still runs, within `job/`'s
+    `cpu.max`, with the notice line.
+  - `t_ah_sandbox_job_admission_program_ends_with_its_container`.
+  - Negative control, `t_ah_sandbox_job_without_admission_runs_containers_in_job`:
+    with no `container-admission`, no program runs and a busy container stays
+    within `job/`'s `cpu.max`.
+  - Preset, against a test-owned `runquotad`:
+    `t_ah_sandbox_job_container_holds_a_lease` (a lease in session
+    `ci/job/<id>/containers` in `leases --json`, and the container runs at the
+    granted width above `job/`'s `cpu.max`) and
+    `t_ah_sandbox_job_container_releases_its_lease_on_exit`.
 
-  Tests:
-  - `t_ah_sandbox_job_container_holds_a_lease`: `docker run` of a busy loop
-    shows a lease in session `ci/job/<id>/containers` in the daemon's
-    `leases --json`, and the container runs at the granted width above
-    `job/`'s `cpu.max`.
-  - `t_ah_sandbox_job_container_releases_its_lease_on_exit`.
-  - `t_ah_sandbox_job_container_runs_unleased_when_denied`: a daemon that
-    refuses gives a container that still runs, within `job/`'s `cpu.max`,
-    with the notice line.
-
-- Per‑container `--cpus` and `--memory` bound a leased container (above).
-  `--pids-limit`, and both flags for a container that runs unleased, are not
+- Per‑container `--cpus` and `--memory` bound a container only as its
+  admission program applies them (with the `runquota` preset, above).
+  `--pids-limit`, and both flags for an unadmitted container, are not
   enforced in this phase; the job's limits bound them. Test
   `t_ah_sandbox_job_docker_resource_flags_are_bounded_by_the_job` pins what the
   CLI reports.
