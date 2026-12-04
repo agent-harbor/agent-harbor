@@ -101,6 +101,76 @@ pub async fn run_reader(
     }
 }
 
+/// An [`crate::AcpAgentSession`]'s open turn-control link: the frames it brings,
+/// and the task reading them, which ends with the link.
+pub struct SessionLink {
+    controls: tokio::sync::mpsc::UnboundedReceiver<TurnControl>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SessionLink {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+/// Open `session_id`'s link for a launcher that drives `session` itself. With
+/// it open, the session holds the agent's permission requests; without it
+/// (no echo, or no task manager) the session approves them as before, and
+/// this says so.
+pub async fn open(
+    session: &crate::AcpAgentSession,
+    socket_path: &Path,
+    session_id: &str,
+) -> Option<SessionLink> {
+    match connect(socket_path, session_id).await {
+        Ok(stream) => {
+            session.set_hold_permission_requests(true);
+            let (sender, controls) = tokio::sync::mpsc::unbounded_channel();
+            let reader = tokio::spawn(run_reader(stream, sender));
+            Some(SessionLink { controls, reader })
+        }
+        Err(error) => {
+            tracing::warn!(
+                %session_id,
+                error = format!("{error:#}"),
+                "turn-control link unavailable: the agent's permission requests are \
+                 approved by this client and the turn cannot be interrupted"
+            );
+            None
+        }
+    }
+}
+
+/// The next frame of `link`. Pending for ever without a link, and once the
+/// link has closed (it is then dropped), so it can sit in a `select!`.
+pub async fn next(link: &mut Option<SessionLink>) -> TurnControl {
+    if let Some(open) = link.as_mut() {
+        if let Some(control) = open.controls.recv().await {
+            return control;
+        }
+    }
+    *link = None;
+    std::future::pending().await
+}
+
+/// Pass `control` to `session`: an answer to the permission request it holds,
+/// or an interrupt of its turn (`session/cancel`).
+pub async fn apply(session: &mut crate::AcpAgentSession, control: TurnControl) {
+    match control {
+        TurnControl::Answer(answer) => match session.answer_held_permission(&answer).await {
+            Ok(true) => tracing::debug!("answered the agent's held permission request"),
+            Ok(false) => tracing::warn!(%answer, "no held permission request takes the answer"),
+            Err(error) => tracing::warn!(%error, "could not answer the agent's permission request"),
+        },
+        TurnControl::Interrupt => {
+            if let Err(error) = session.cancel_turn().await {
+                tracing::warn!(%error, "could not interrupt the agent's turn");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

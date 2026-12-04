@@ -18751,34 +18751,10 @@ impl AgentStartArgs {
 
         // Start the session
         info!("Starting ACP session...");
-        // The session's turn-control link (`ah_agents::turn_control`), the
-        // one `ah tui acp-client` opens too: while it is open, the agent's
-        // permission requests are held as questions a person answers
-        // (`specs/REST-Service/API.md` § Answer a held question), and an
-        // interrupt of the turn reaches the agent as `session/cancel`. Opened
-        // before the session starts, because the initial prompt goes out then.
-        let (turn_control_tx, mut turn_control_rx) =
-            tokio::sync::mpsc::unbounded_channel::<ah_agents::turn_control::TurnControl>();
-        let turn_control_reader =
-            match ah_agents::turn_control::connect(socket_path, &session_id).await {
-                Ok(stream) => {
-                    session.set_hold_permission_requests(true);
-                    Some(tokio::spawn(ah_agents::turn_control::run_reader(
-                        stream,
-                        turn_control_tx,
-                    )))
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        session_id = %session_id,
-                        %error,
-                        "turn-control link unavailable: this launcher approves the agent's \
-                         permission requests and the turn cannot be interrupted"
-                    );
-                    None
-                }
-            };
-        let mut turn_control_open = turn_control_reader.is_some();
+        // Held permission gates and interrupts (`ah_agents::turn_control`):
+        // opened before the session starts, as the first prompt goes then.
+        let mut turn_control =
+            ah_agents::turn_control::open(&session, socket_path, &session_id).await;
 
         if let Err(error) = session.start().await {
             session.detach_sinks();
@@ -19061,21 +19037,9 @@ impl AgentStartArgs {
                         }
                     }
                 }
-                control = turn_control_rx.recv(), if turn_control_open => match control {
-                    Some(ah_agents::turn_control::TurnControl::Answer(answer)) => {
-                        match session.answer_held_permission(&answer).await {
-                            Ok(true) => tracing::debug!("answered the agent's held permission request"),
-                            Ok(false) => tracing::warn!(%answer, "no held permission request takes the answer"),
-                            Err(error) => tracing::warn!(%error, "could not answer the agent's permission request"),
-                        }
-                    }
-                    Some(ah_agents::turn_control::TurnControl::Interrupt) => {
-                        if let Err(error) = session.cancel_turn().await {
-                            tracing::warn!(%error, "could not interrupt the agent's turn");
-                        }
-                    }
-                    None => turn_control_open = false,
-                },
+                control = ah_agents::turn_control::next(&mut turn_control) => {
+                    ah_agents::turn_control::apply(&mut session, control).await;
+                }
                 res = session.run_until_ended() => {
                     // Successful turns remain repromptable. Process termination
                     // or a failed turn ends this consumer so the owner publishes
@@ -19085,9 +19049,7 @@ impl AgentStartArgs {
             }
         };
 
-        if let Some(reader) = turn_control_reader {
-            reader.abort();
-        }
+        drop(turn_control);
 
         if session_result.is_ok() {
             info!("ACP session completed");
